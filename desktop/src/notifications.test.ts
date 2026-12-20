@@ -9,7 +9,6 @@ import {
   MAX_NOTIFY_TITLE,
   parseBadgeCount,
   parseNotificationOptions,
-  parseNotificationTarget,
   sanitizeTag,
   type NativeNotificationHandle,
 } from './notifications';
@@ -59,39 +58,7 @@ test('parseNotificationOptions validates and sanitizes title, body, tag, silent,
   }
 });
 
-test('parseNotificationTarget accepts only valid pane, chat and panel targets and returns fresh copies', () => {
-  const paneIn = { kind: 'pane', machine: 'm1', pane: 't1' };
-  const paneOut = parseNotificationTarget(paneIn);
-  assert.deepEqual(paneOut, paneIn);
-  assert.notEqual(paneOut, paneIn);
-
-  assert.deepEqual(parseNotificationTarget({ kind: 'chat', machine: 'm1', chat: 'c123', agent: 'claude' }), {
-    kind: 'chat',
-    machine: 'm1',
-    chat: 'c123',
-    agent: 'claude',
-  });
-  assert.deepEqual(parseNotificationTarget({ kind: 'chat', machine: 'm1', chat: 'c123' }), {
-    kind: 'chat',
-    machine: 'm1',
-    chat: 'c123',
-  });
-  assert.deepEqual(parseNotificationTarget({ kind: 'panel', panel: 'usage' }), { kind: 'panel', panel: 'usage' });
-
-  for (const bad of [
-    null,
-    'pane',
-    { kind: 'pane', machine: '', pane: 't1' },
-    { kind: 'pane', machine: 'm1', pane: 't1', extra: 1 },
-    { kind: 'pane', machine: 'm\n1', pane: 't1' },
-    { kind: 'chat', machine: 'm1', chat: '' },
-    { kind: 'chat', machine: 'm1', chat: 'c1', extra: 1 },
-    { kind: 'chat', machine: 'm1', chat: 'c1', agent: '   ' },
-    { kind: 'panel', panel: '' },
-    { kind: 'panel', panel: 'usage', extra: 1 },
-  ]) {
-    assert.equal(parseNotificationTarget(bad), undefined, JSON.stringify(bad));
-  }
+test('rejects an oversized notification tag', () => {
   assert.equal(sanitizeTag('x'.repeat(300)), undefined);
 });
 

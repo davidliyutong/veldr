@@ -83,7 +83,6 @@ export const en = {
   'providers.enabled': 'Use this provider',
   'providers.usedBy': 'Used for',
   'providers.key.set': 'Key saved',
-  'providers.key.none': 'No key',
   'providers.key.replace': 'Replace',
   'providers.key.remove': 'Remove Key',
   'providers.key.save': 'Save Key',
@@ -109,7 +108,6 @@ export const en = {
   'providers.models.machine': 'Machine',
   'providers.purposes.intro': 'Choose the model each feature uses. Only features that are on are listed.',
   'providers.purposes.none': 'No feature that uses a model is on.',
-  'providers.purposes.openProvider': 'Open provider',
   'providers.purposes.backTo': 'Back to Purposes',
   'providers.models.followNew': 'Also show models the provider adds later',
 } as const;

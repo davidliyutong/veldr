@@ -4,6 +4,7 @@
 // machine's own download, else the hub's upload from an operator's
 // directory, its cache or its own download; every copy checked against the
 // pinned integrity; sdk_unavailable saying what each source said.
+import * as transport from '../../../../backend/kernel/agent.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -63,6 +64,7 @@ async function setup(
   if (seedBytes) writeFileSync(join(seedDir, f.pin.file), seedBytes);
   const logs: string[] = [];
   const p = new SdkProvision({
+    transport,
     pin: f.pin,
     registry: reg.url,
     seedDirs: [seedDir],
@@ -131,7 +133,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     expect(reg.hits.filter((ua) => !isCurl(ua))).toHaveLength(1);
     expect(audits.map((a) => `${a.source} ${a.ok}`)).toEqual(['download true', 'download true']);
     // A hub started again: from its cache.
-    const again = new SdkProvision({ pin: f.pin, registry: reg.url, cacheDir: join(dir, 'cache'), logger: () => {} });
+    const again = new SdkProvision({ transport, pin: f.pin, registry: reg.url, cacheDir: join(dir, 'cache'), logger: () => {} });
     const three = await sdkMachine(f.pin);
     await again.ensure(three.m, sig(), { audit });
     expect(installed(three.base, f)).toBe(true);
@@ -183,7 +185,9 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
 
   test('a registry with credentials is refused: the machines would get them on their command lines', () => {
     for (const registry of ['https://u:p@mirror.example/npm', 'https://mirror.example/npm?token=x', 'https://mirror.example/npm#y'])
-      expect(() => new SdkProvision({ registry, cacheDir: '/nonexistent', logger: () => {} })).toThrow(/user information|query|fragment/);
+      expect(() => new SdkProvision({ transport, registry, cacheDir: '/nonexistent', logger: () => {} })).toThrow(
+        /user information|query|fragment/,
+      );
   });
 
   // A directory or absent file under the pinned name in an operator's
@@ -251,7 +255,14 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     expect(readFileSync(cached).equals(f.bytes)).toBe(true);
     expect(audits.at(-1)).toMatchObject({ source: 'download', ok: true });
 
-    const off = new SdkProvision({ pin: f.pin, registry: reg.url, cacheDir: join(dir, 'cache'), offline: true, logger: () => {} });
+    const off = new SdkProvision({
+      transport,
+      pin: f.pin,
+      registry: reg.url,
+      cacheDir: join(dir, 'cache'),
+      offline: true,
+      logger: () => {},
+    });
     writeFileSync(cached, other.bytes);
     const two = await sdkMachine(f.pin);
     const e = await failure(off.ensure(two.m, sig(), { audit }));
@@ -309,13 +320,14 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     const mLegacy = machine(rLegacy.session, 'legacy');
 
     // 1. Compiled CLAUDE_SDK on legacy node: succeeds and caches ready.
-    const compiled = new SdkProvision({ cacheDir: join(dir, 'cache1'), offline: true, logger: () => {} });
+    const compiled = new SdkProvision({ transport, cacheDir: join(dir, 'cache1'), offline: true, logger: () => {} });
     await compiled.ensure(mLegacy, sig());
     expect(compiled.cachedStatus('legacy')).toMatchObject({ state: 'ready', version: CLAUDE_SDK.version });
 
     // 2. Overridden version pin on legacy node: fails explicitly with sdk_unavailable and never caches ready.
     const audits: Array<Record<string, unknown>> = [];
     const overridden = new SdkProvision({
+      transport,
       resolvePin: () => f.pin,
       cacheDir: join(dir, 'cache2'),
       offline: true,
@@ -334,6 +346,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     // 3. Same version as compiled CLAUDE_SDK but different entrySha256 on legacy node: also refused.
     const digestOverride: NpmTarball = { ...CLAUDE_SDK, entrySha256: 'a'.repeat(64) };
     const overriddenDigest = new SdkProvision({
+      transport,
       resolvePin: () => digestOverride,
       cacheDir: join(dir, 'cache3'),
       offline: true,
@@ -371,6 +384,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     const mModern = machine(rModern.session, 'modern');
     let now = Date.now();
     const dynamicProv = new SdkProvision({
+      transport,
       resolvePin: () => f.pin,
       registry: reg.url,
       cacheDir: join(dir, 'cache4'),

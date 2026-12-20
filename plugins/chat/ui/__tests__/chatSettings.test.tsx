@@ -26,9 +26,19 @@ import { settle } from '@test/hub';
 const ui = withTestRoot();
 
 const DEFS: SettingDef[] = [
-  { key: 'chat.permissionMode', type: 'enum', default: 'default', scope: 'machine', section: 'chat', order: 10 },
-  { key: 'chat.idleStopMinutes', type: 'number', default: 30, scope: 'machine', section: 'chat', order: 20 },
   {
+    owner: 'backend',
+    key: 'chat.permissionMode',
+    vocab: 'chat.mode',
+    type: 'enum',
+    default: 'default',
+    scope: 'machine',
+    section: 'chat',
+    order: 10,
+  },
+  { owner: 'backend', key: 'chat.idleStopMinutes', type: 'number', default: 30, scope: 'machine', section: 'chat', order: 20 },
+  {
+    owner: 'backend',
     key: 'chat.permissionMode.claude',
     type: 'enum',
     enum: ['inherit', 'default', 'plan'],
@@ -41,6 +51,7 @@ const DEFS: SettingDef[] = [
     entity: { kind: 'agent', id: 'claude' },
   },
   {
+    owner: 'ui',
     key: 'chat.newTabMenu.claude',
     type: 'bool',
     default: true,
@@ -50,7 +61,16 @@ const DEFS: SettingDef[] = [
     order: 100,
     entity: { kind: 'agent', id: 'claude' },
   },
-  { key: 'chat.lastModel.claude', type: 'string', default: '', scope: 'app', section: 'chat', group: 'chatAgents', order: 120 },
+  {
+    owner: 'backend',
+    key: 'chat.lastModel.claude',
+    type: 'string',
+    default: '',
+    scope: 'app',
+    section: 'chat',
+    group: 'chatAgents',
+    order: 120,
+  },
 ];
 
 const values = (v: Record<string, SettingValue>): Record<string, SettingState> =>

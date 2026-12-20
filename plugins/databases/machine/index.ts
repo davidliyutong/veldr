@@ -209,3 +209,5 @@ export const databasesMachine = (o: DatabasesMachineOptions = {}) =>
       },
     };
   });
+
+export { databasesMachine as createPlugin };

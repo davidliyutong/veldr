@@ -12,6 +12,7 @@ import { zhCN as messages_inspection } from '../../../plugins/inspection/ui/i18n
 import { zhCN as messages_gui } from '../../../plugins/gui/ui/i18n/zh-CN';
 import { zhCN as messages_vscode } from '../../../plugins/vscode/ui/i18n/zh-CN';
 import { zhCN as messages_browser } from '../../../plugins/browser/ui/i18n/zh-CN';
+import { zhCN as messages_webapps } from '../../../plugins/webapps/ui/i18n/zh-CN';
 import { zhCN as messages_files } from '../../../plugins/files/ui/i18n/zh-CN';
 import { zhCN as messages_mdpreview } from '../../../plugins/mdpreview/ui/i18n/zh-CN';
 import { zhCN as messages_search } from '../../../plugins/search/ui/i18n/zh-CN';
@@ -38,18 +39,19 @@ export const builtinMessages = {
   ...messages_terminals,
   ...messages_transfers,
   ...messages_remoteaccess,
-  ...messages_performance,
-  ...messages_pdf,
-  ...messages_quicklook,
+  ...(import.meta.env.PROD ? ({} as typeof messages_performance) : messages_performance),
+  ...(import.meta.env.PROD ? ({} as typeof messages_pdf) : messages_pdf),
+  ...(import.meta.env.PROD ? ({} as typeof messages_quicklook) : messages_quicklook),
   ...messages_inspection,
   ...messages_gui,
   ...messages_vscode,
   ...messages_browser,
+  ...messages_webapps,
   ...messages_files,
-  ...messages_mdpreview,
-  ...messages_search,
+  ...(import.meta.env.PROD ? ({} as typeof messages_mdpreview) : messages_mdpreview),
+  ...(import.meta.env.PROD ? ({} as typeof messages_search) : messages_search),
   ...messages_git,
-  ...messages_monitor,
+  ...(import.meta.env.PROD ? ({} as typeof messages_monitor) : messages_monitor),
   ...messages_pricing,
   ...messages_usage,
   ...messages_vault,
@@ -57,11 +59,11 @@ export const builtinMessages = {
   ...messages_chat,
   ...messages_history,
   ...messages_ai,
-  ...messages_whiteboard,
-  ...messages_databases,
+  ...(import.meta.env.PROD ? ({} as typeof messages_whiteboard) : messages_whiteboard),
+  ...(import.meta.env.PROD ? ({} as typeof messages_databases) : messages_databases),
   ...messages_collab,
-  ...messages_latex,
-  ...messages_statistics,
-  ...messages_basket,
-  ...messages_output,
+  ...(import.meta.env.PROD ? ({} as typeof messages_latex) : messages_latex),
+  ...(import.meta.env.PROD ? ({} as typeof messages_statistics) : messages_statistics),
+  ...(import.meta.env.PROD ? ({} as typeof messages_basket) : messages_basket),
+  ...(import.meta.env.PROD ? ({} as typeof messages_output) : messages_output),
 };

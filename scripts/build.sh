@@ -68,6 +68,11 @@ bun backend/scripts/fetch-hc.ts --out "$hc_dir" $HC_PLATFORMS
 
 echo "==> ${SLUG} (${TARGETS})"
 (cd backend && pnpm install --frozen-lockfile >/dev/null)
+plugins_out=(--plugins-out dist/plugins)
+plugin_key=()
+if [[ -n "${PLUGIN_SIGNING_KEY:-}" ]]; then
+  plugin_key=(--plugin-key "$PLUGIN_SIGNING_KEY")
+fi
 for p in $TARGETS; do
   os=${p%/*}; arch=${p#*/}
   exe=
@@ -76,7 +81,8 @@ for p in $TARGETS; do
   target=$(bun backend/scripts/targets.ts "$os-$arch")
   bun backend/scripts/build.ts --out "$out" --target "$target" --version "$VERSION" \
     --hc "$hc_dir" --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
-    --encoder dist/deps/encoder --native dist/native >/dev/null
+    --encoder dist/deps/encoder --native dist/native "${plugin_key[@]}" "${plugins_out[@]}" >/dev/null
+  plugins_out=()
   echo "    $out $(du -h "$out" | cut -f1)"
 done
 

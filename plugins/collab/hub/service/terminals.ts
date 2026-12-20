@@ -1,5 +1,5 @@
 // Terminal MCP tools: list_terminal, read_terminal, send_text, send_keys, wait_for, run_in_pane, close_terminal.
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import {
   type CollabSession,
   type TerminalBridge,

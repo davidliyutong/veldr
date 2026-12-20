@@ -253,21 +253,6 @@ export class HubPushDispatcher {
     return { ...base, dispatched: deliveries.some((d) => d.status === 'accepted' || d.status === 'deduplicated'), deliveries };
   }
 
-  /** decide(), then deliver() when the event notifies. */
-  async dispatchAgentEvent(event: HubAgentStatusEvent, targets: readonly MobilePushTarget[]): Promise<DispatchPushResult> {
-    const decision = this.decide(event);
-    if (!decision.notify) {
-      return {
-        dispatched: false,
-        suppressedReason: decision.reason,
-        ...(decision.eventId ? { eventId: decision.eventId } : {}),
-        targetKey: decision.targetKey,
-        deliveries: [],
-      };
-    }
-    return this.deliver(decision, targets);
-  }
-
   private async deliverSingleTarget(
     relay: PushRelay,
     target: MobilePushTarget,

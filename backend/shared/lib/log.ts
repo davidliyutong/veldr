@@ -18,9 +18,3 @@ export const stderrLogger =
 
 /** A logger that drops everything. */
 export const discard: Logger = () => {};
-
-/** A logger that adds prefix to each line of another. */
-export const prefixed =
-  (logger: Logger, prefix: string): Logger =>
-  (line) =>
-    logger(prefix + line);

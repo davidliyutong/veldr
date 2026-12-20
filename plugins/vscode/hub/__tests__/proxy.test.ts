@@ -262,21 +262,17 @@ describe('through a hub', () => {
   });
 
   test('code-server unreachable', async () => {
-    await ready(vc);
-    const socket = vc.agent.socket;
-    vc.agent.socket = '';
+    // A fresh pool forces a dial even if another test kept a socket alive.
+    const disconnected = await vscodeHub();
     try {
-      // A request that finds no code-server: 502, and the next one prepares
-      // it again.
-      vc.hub.machines.get('local');
-      let res: Response;
-      do res = await vc.request('GET', '/m/local/code/x');
-      while (res.status === 200);
+      await ready(disconnected);
+      disconnected.agent.socket = '';
+      const res = await disconnected.request('GET', '/m/local/code/x');
       expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([502, 'code_server_unavailable']);
-      const s = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean };
-      expect(s.ready).toBe(false);
+      const status = await disconnected.request('GET', '/api/m/local/code/status');
+      expect(await status.json()).toMatchObject({ ready: false });
     } finally {
-      vc.agent.socket = socket;
+      await disconnected.stop();
     }
   });
 });

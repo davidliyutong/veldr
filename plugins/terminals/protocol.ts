@@ -1,7 +1,3 @@
-// Declarative public /ws events and error codes for the terminals feature.
-
-export const WS_EVENTS = [{ type: 'theme', direction: 'in', owner: 'backend' }] as const;
-
 export const ERROR_CODES = [
   'machine_offline',
   'not_found',

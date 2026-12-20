@@ -2,7 +2,7 @@
 // All user-supplied code, diffs, filenames, branch names and chat text are
 // wrapped inside per-request nonce-delimited data tags and explicitly treated
 // as untrusted data.
-import { stripThinkingBlocks } from '../../../backend/shared/agents/model-output.ts';
+import { stripThinkingBlocks } from '../../../backend/plugin-api/agents.ts';
 import { randomBytes } from 'node:crypto';
 import type { ExplainRunRequest, PolishRunRequest, ReviewRunRequest, TranslateRunRequest } from '../protocol.ts';
 import type { CommitFormat } from '../shared/settings.ts';

@@ -1,11 +1,13 @@
+import type { manifest } from '../../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // Unlock, passphrase, lock, proof, and authenticator routes under /api/p/vault.
 import { VaultCode, type ProofChallenge, type ProofPurpose } from '../../shared/contract.ts';
 import { randomBytes } from 'node:crypto';
 import { z } from '../../../../backend/shared/vendor/zod.ts';
-import type { FeatureContext } from '../../../../backend/kernel/feature.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import type { Ctx } from '../../../../backend/kernel/http/env.ts';
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import type { PluginContext } from '../../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { b64url, isCode, Subject, unb64, unb64url } from '../crypto.ts';
 import { proofMessage } from '../desktop.ts';
 import { PROOF_TTL, type Purpose } from '../gate.ts';
@@ -15,8 +17,8 @@ import { assertionOf, For, ProofError, proofError, type UnlockBody, type UnlockR
 import { verifyAssertion, verifyRegistration } from '../webauthn.ts';
 import { bad, body, notFound, proof, str, type VaultGate } from './common.ts';
 
-export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, gate: VaultGate): void {
-  const { api } = ctx;
+export function authRoutes(ctx: Context, v: Vault, opts: VaultOptions, gate: VaultGate): void {
+  const { api } = ctx.http;
   const { unlocked } = gate;
   const open = () => v.open();
 
@@ -29,7 +31,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
     prf: z.object({ credential: str, output: str }).nullish(),
     assertion: proof.nullish(),
   });
-  api.post('/unlock', ctx.mutating('unlock'), async (c) => {
+  api.post('/unlock', async (c) => {
     const s = open();
     const b = await body(c, z.object({ passphrase: str, unlock: unlockSchema.nullish() }), 64 << 10);
     if (s.status().mode !== MODE_PASSPHRASE) throw new Fail('no_passphrase', 409, 'the vault has no passphrase yet');
@@ -95,7 +97,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
 
   // A new vault's passphrase ({passphrase}), or a change ({old, passphrase});
   // either unlocks the vault directly.
-  api.post('/passphrase', ctx.mutating('passphrase'), async (c) => {
+  api.post('/passphrase', async (c) => {
     const s = open();
     const b = await body(c, z.object({ old: z.string().nullish(), passphrase: z.string().default('') }), 64 << 10);
     const change = typeof b.old === 'string';
@@ -128,7 +130,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
 
   // Locks the vault (its key is forgotten and every nonce ends); with
   // {forget: true} also ends the passphrase's window, also while locked.
-  api.post('/lock', ctx.mutating('lock'), async (c) => {
+  api.post('/lock', async (c) => {
     const s = open();
     const b = await body(c, z.object({ forget: z.boolean().nullish() }), 1 << 10, true);
     if (b.forget) c.var.audit.forget = true;
@@ -144,7 +146,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
 
   // A nonce for biometric unlock ({for: 'session'}, while locked) or
   // authenticator enrollment ({for: 'register'}, while unlocked).
-  api.post('/proof', ctx.mutating('proof'), async (c) => {
+  api.post('/proof', async (c) => {
     const s = open();
     const b = await body(c, z.object({ for: str }), 4 << 10);
     let pu: ProofPurpose;
@@ -223,7 +225,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
     assertion: proof.nullish(),
     prf: z.string().default(''),
   });
-  api.post('/authenticators', ctx.mutating('authenticator_add'), unlocked, async (c) => {
+  api.post('/authenticators', unlocked, async (c) => {
     const s = open();
     const b = await body(c, addSchema, 64 << 10);
     const label = b.label.trim();
@@ -310,7 +312,7 @@ export function authRoutes(ctx: FeatureContext, v: Vault, opts: VaultOptions, ga
   });
 
   // Removes an authenticator; its unlock entries go in the same write.
-  api.delete('/authenticators/:id', ctx.mutating('authenticator_delete'), unlocked, async (c) => {
+  api.delete('/authenticators/:id', unlocked, async (c) => {
     const s = open();
     const id = c.req.param('id');
     let found = false;

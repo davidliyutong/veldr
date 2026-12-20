@@ -1,28 +1,4 @@
-// @state vscode-work | Hub | plugin disabled or hub stopped | next request obtains a new signal | abort requests and preparation together | Current VS Code enablement
-import { featureOff } from '../../../backend/kernel/fail.ts';
-
-/** All VS Code requests and preparations share one lifetime per activation. */
-export class Work {
-  private active?: AbortController;
-
-  private readonly enabled: () => boolean;
-
-  constructor(enabled: () => boolean) {
-    this.enabled = enabled;
-  }
-
-  signal(): AbortSignal {
-    if (!this.enabled()) throw featureOff();
-    return (this.active ??= new AbortController()).signal;
-  }
-
-  stop(): void {
-    const active = this.active;
-    this.active = undefined;
-    active?.abort(new Error('VS Code turned off'));
-  }
-}
-
+// @state vscode-work | Plugin activation and machine | last local user leaves | release on the original connection | stop idle timers on withdrawal | CodeServers and the node's lock
 interface Usage {
   refs: number;
   since?: number;

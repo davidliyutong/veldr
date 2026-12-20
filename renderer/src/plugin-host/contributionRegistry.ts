@@ -1,3 +1,4 @@
+export { onHubActivation, retainingPlugin } from '../core/hubPlugins';
 export { enablePlugin, preparePluginSwitch } from './switch';
 export {
   PANEL_VIEW,
@@ -26,6 +27,7 @@ export {
   useActivePlugins,
   useEditorPreview,
   usePluginList,
+  usePluginActivation,
   usePluginOn,
   useViewStatusOf,
   useViewsOf,

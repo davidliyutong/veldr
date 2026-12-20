@@ -24,8 +24,8 @@ import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { localSpec, sshSpec, testHub, testMachines } from '#kernel/testing.ts';
-import { machinesFeature } from '../../../../plugins/machines/hub/index.ts';
-import { vaultFeature } from '../../../../plugins/vault/hub/index.ts';
+import { machinesPlugin } from '../../../../plugins/machines/hub/index.ts';
+import { vaultPlugin } from '../../../../plugins/vault/hub/index.ts';
 import { Askpass, TRUST_HOST_KEY, type Prompt } from './askpass.ts';
 import { ASKPASS_CMD } from './askpass-client.ts';
 import { controlDir as makeControlDir } from './controldir.ts';
@@ -186,18 +186,17 @@ describe.skipIf((!process.env.EXTENDED_TESTS && !process.env.INTEGRATION_TESTS) 
       reg.put(spec);
       const machines = testMachines([localSpec(), spec], { registry: reg });
       const askpass = new Askpass({ dir: controlDir, hubSSH, ...(command ? { command } : {}) });
-      const vault = vaultFeature({
+      const vault = vaultPlugin({
         path: vaultPath,
         store: { kdf: { time: 1, memory: 8 << 10, threads: 1 } },
         accessLog: { db: '' },
       });
       const hub = testHub({
-        features: [
-          machinesFeature({
+        catalog: [
+          machinesPlugin({
             home: () => '',
             controlDir,
             hubSSH,
-            secrets: () => vault.ssh(),
             askpass,
             loginTiming: { promptTimeoutMs: 15_000, loginTimeoutMs: 30_000, autoTimeoutMs: 20_000 },
           }),

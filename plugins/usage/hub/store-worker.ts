@@ -1,6 +1,6 @@
-import { hubWorker } from '../../../backend/shared/lib/hub-worker.ts';
-import { StateWorker } from '../../../backend/shared/lib/state-worker.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { hubWorker } from '../../../backend/plugin-api/worker.ts';
+import { StateWorker } from '../../../backend/plugin-api/worker.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
 import type { Kept } from './history.ts';
 import type { UsageWorkerData, operations } from './state-worker.ts';
 import type { HistoryRecords, UsageStore } from './store.ts';
@@ -34,7 +34,7 @@ export class WorkerStore implements UsageStore {
 
   writeHistory(history: HistoryRecords, accounts: Iterable<Kept>) {
     return this.use((worker, signal) =>
-      worker.request('writeHistory', signal, { windows: history.windows, alerts: history.alerts }, [...accounts]),
+      worker.write('writeHistory', signal, { windows: history.windows, alerts: history.alerts }, [...accounts]),
     );
   }
 
@@ -43,11 +43,11 @@ export class WorkerStore implements UsageStore {
   }
 
   saveMachineCost(key: string, machine: string, entry: unknown, evicted: readonly string[]) {
-    return this.use((worker, signal) => worker.request('saveMachineCost', signal, key, machine, entry, evicted));
+    return this.use((worker, signal) => worker.write('saveMachineCost', signal, key, machine, entry, evicted));
   }
 
   deleteMachineCosts(machine: string) {
-    return this.use((worker, signal) => worker.request('deleteMachineCosts', signal, machine));
+    return this.use((worker, signal) => worker.write('deleteMachineCosts', signal, machine));
   }
 
   async close(): Promise<void> {

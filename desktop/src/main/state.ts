@@ -23,6 +23,7 @@ import type { DesktopError, HubHost } from '../hub';
 import type { DesktopBrowserBridge } from '../hubBridge';
 import type { RemoteHubManager } from '../hubs';
 import type { ResolvedIpcSender } from '../ipcContract';
+import type { LocalExtensions } from './extensions';
 import type { DesktopPluginController } from '../pluginHost';
 import { DEFAULT_MATERIAL } from '../material';
 import type { Binding } from '../menu';
@@ -86,6 +87,7 @@ export interface MainState {
   readonly windows: Map<string, TrackedWindow>;
 
   plugins?: DesktopPluginController;
+  extensions?: LocalExtensions;
   hub?: HubHost;
   profileWhitelist?: ProfileWhitelist;
   webAppIcons?: WebAppIcons;

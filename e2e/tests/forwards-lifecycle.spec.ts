@@ -1,3 +1,4 @@
+import { switchHot } from '../harness/settings.ts';
 // @covers-plugin browser machines
 // Kept port-forwards lifecycle & Desktop SSH askpass / saved login secrets:
 //   1. Kept remote forwards (`remote-forwards.json`) across BOTH a real
@@ -451,12 +452,12 @@ async function fetchRefused(url: string): Promise<boolean> {
       expect(await (await fetch(`http://127.0.0.1:${localPort}/`)).text()).toBe('HOST1-PAYLOAD');
 
       // 3. Sanity-check positive restore on the SAME host key (browser feature off -> on triggers SavedForwards restore).
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: false });
+      await switchHot(desktop, 'browser', false);
       await waitFor(() => fetchRefused(`http://127.0.0.1:${localPort}/`), {
         what: 'forward closed when browser plugin disabled',
         timeout: 10_000,
       });
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: true });
+      await switchHot(desktop, 'browser', true);
       await waitFor(
         async () => {
           const r = await desktop.api<{ forwards: Array<{ m: string; port: number; local: number }> }>('GET', '/api/p/browser/forwards');
@@ -471,7 +472,7 @@ async function fetchRefused(url: string): Promise<boolean> {
       //    remove host1, launch a BRAND-NEW container host2 on the EXACT SAME port with a fresh
       //    ed25519 host key, update hub known_hosts so SSH connects to host2, wait for host2's
       //    node to report its new Info.host_keys, then re-enable browser plugin to trigger restore!
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: false });
+      await switchHot(desktop, 'browser', false);
       await waitFor(() => fetchRefused(`http://127.0.0.1:${localPort}/`), {
         what: 'forward closed before host swap',
         timeout: 10_000,
@@ -507,7 +508,7 @@ async function fetchRefused(url: string): Promise<boolean> {
 
       // Re-enable browser plugin -> `Forwards.restore()` checks saved `hostKeys` vs live `Info.host_keys`
       // and MUST REFUSE to restore the forward with `error: 'machine_changed'`!
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: true });
+      await switchHot(desktop, 'browser', true);
 
       type ForwardsResp = {
         forwards: Array<{ m: string; port: number; local: number }>;

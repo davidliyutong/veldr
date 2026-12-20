@@ -1,10 +1,10 @@
 // @state vault-records | Hub namespace and vault file signature | lock or external edit | reload while locked and reject writes to a changed file | discard the unlocked key on lock and remove entries explicitly | Encrypted vault and sealed policy
 // @state-input host-file-versions | Publishing a vault change requires the file version the store read or wrote
 // The additional data binds each value to its name (with legacy v3 AD fallback).
-import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
+import { SerialQueue } from '../../../backend/plugin-api/async.ts';
 import type { GroupInput, PresetInput } from '../shared/contract.ts';
-import * as userfile from '../../../backend/shared/host/userfile.ts';
-import { parseRFC3339 } from '../../../backend/shared/lib/times.ts';
+import * as userfile from '../../../backend/plugin-api/userfile.ts';
+import { parseRFC3339 } from '../../../backend/plugin-api/async.ts';
 import { VaultError, type Key } from './crypto.ts';
 import type { UnlockEntry } from './unlock.ts';
 import {
@@ -82,52 +82,23 @@ import {
 
 export {
   checkImport,
-  DEFAULT_KDF,
-  FILE_VERSION,
   kdfProblem,
   KIND_DESKTOP,
   KIND_WEBAUTHN,
-  MAX_AUTHENTICATORS,
-  MAX_DESCRIPTION,
   MAX_ENTRIES,
-  MAX_GROUPS,
-  MAX_LABEL,
-  MAX_MACHINE_ID,
   MAX_NAME,
-  MAX_PASSPHRASE_DAYS,
-  MAX_PRESETS,
-  MAX_PRESETS_PER_WORKSPACE,
   MAX_VALUE,
-  MAX_WORKSPACE_ID,
-  MAX_WORKSPACE_LINKS,
-  MIN_PASSPHRASE_DAYS,
   MODE_PASSPHRASE,
   OpenError,
-  ownerOf,
-  validEntityId,
-  validLabel,
-  validMachineID,
-  validName,
-  validWorkspaceId,
   type Authenticator,
-  type Entry,
   type ExportVariable,
-  type Group,
-  type GroupUpdate,
   type Guard,
   type Import,
   type Info,
-  type Preset,
-  type PresetUpdate,
-  type ResolvedWorkspaceEnv,
-  type SSHInfo,
   type SSHSecret,
-  type SSHSecretKind,
-  type Status,
   type StoreOptions,
   type Update,
   type Window,
-  type WorkspaceLink,
 } from './store/types.ts';
 
 export class Store {

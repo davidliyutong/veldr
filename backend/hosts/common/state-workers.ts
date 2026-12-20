@@ -3,13 +3,11 @@ import { operations as worker_providers } from '../../../plugins/providers/hub/s
 import { operations as worker_usage } from '../../../plugins/usage/hub/state-worker.ts';
 import { operations as worker_vault } from '../../../plugins/vault/hub/state-worker.ts';
 import { operations as worker_ai } from '../../../plugins/ai/hub/state-worker.ts';
-import { operations as worker_whiteboard } from '../../../plugins/whiteboard/hub/state-worker.ts';
 export type PluginWorkerData =
   | Parameters<typeof worker_providers>[0]
   | Parameters<typeof worker_usage>[0]
   | Parameters<typeof worker_vault>[0]
-  | Parameters<typeof worker_ai>[0]
-  | Parameters<typeof worker_whiteboard>[0];
+  | Parameters<typeof worker_ai>[0];
 export function pluginOperations(data: PluginWorkerData) {
   switch (data.kind) {
     case 'providers':
@@ -20,8 +18,6 @@ export function pluginOperations(data: PluginWorkerData) {
       return worker_vault(data);
     case 'ai':
       return worker_ai(data);
-    case 'whiteboard':
-      return worker_whiteboard(data);
   }
   throw new Error('unknown plugin state worker');
 }

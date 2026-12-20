@@ -12,7 +12,7 @@ import { create } from '../../../../backend/shared/testdata/vendor/tar.ts';
 import { ChatProtoError, Code } from '../../../../backend/shared/proto/chatproto/index.ts';
 import { CLAUDE_SDK, SDK_DIR, sdkDir, type NpmTarball } from '../../shared/claudesdk.ts';
 import { tempDir } from './claude/testing.ts';
-import { installedSdk } from '../claude/load.ts';
+import { installedSdk } from '../../../../backend/hosts/machine/sdk.ts';
 import {
   ACTIVE_SDK_PIN_FILE,
   normalizeSdkPin,

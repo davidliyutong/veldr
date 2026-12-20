@@ -127,7 +127,7 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
       definitions: [{ key: 'appearance.theme', owner: 'ui' }],
       values: { 'appearance.theme': { value: 'dark' } },
     },
-    '/api/keybindings': { commands: [], effective: { mac: [{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }] } },
+    '/api/ui/keybindings': { commands: [], effective: { mac: [{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }] } },
   });
   const got: { bindings: Binding[][]; settings: ShellSettings[]; webApps: number } = { bindings: [], settings: [], webApps: 0 };
   const stop = followHub(hub, 'mac', {
@@ -141,7 +141,7 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
   assert.deepEqual(fetched, []);
   sockets[0].on.open();
   await settle();
-  assert.deepEqual(fetched.sort(), ['/api/keybindings', '/api/ui/settings']);
+  assert.deepEqual(fetched.sort(), ['/api/ui/keybindings', '/api/ui/settings']);
   assert.deepEqual(got.settings, [
     { theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque', mobileWhenDesktop: 'suppress_active' },
   ]);
@@ -182,7 +182,7 @@ test('reconnects once and ignores initial reads superseded by a push, close or s
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { hub, sockets } = fakeHub({
     '/api/ui/settings': { values: { 'appearance.theme': { value: 'dark' } } },
-    '/api/keybindings': { effective: { mac: [] } },
+    '/api/ui/keybindings': { effective: { mac: [] } },
   });
   const seen: string[] = [];
   const stop = followHub(hub, 'mac', { bindings: () => seen.push('keys'), settings: (s) => seen.push(s.theme) });

@@ -3,6 +3,9 @@ import { mainWindow } from '@workspace/ui/window';
 // @state-input browser-preferences | Detached windows share the saved selection
 // Selections can contain private text. Keep them local and resolve
 // references only when handing them to an agent.
+import { basketExtension } from './extension';
+import { bounded, type BasketRow, type Edit, type Delta } from '../shared/contract.ts';
+export { MAX_TEXT, MAX_ITEMS } from '../shared/contract.ts';
 import { create } from 'zustand';
 import { APP_SLUG, storage } from '@workspace/client-core/brand';
 import { scopedKey } from '@workspace/client-core/clientScope';
@@ -15,25 +18,11 @@ export interface BasketItem {
   at: number;
 }
 
-/** The most items the basket holds. */
-export const MAX_ITEMS = 100;
-/** The most characters of selected text the basket holds together. */
-export const MAX_TEXT = 256 * 1024;
-
 /** The browser storage's key (brand.ts adds the slug, the client's scope
  * its own). */
 const KEY = 'basket';
 
 const textOf = (r: ObjectRef): number => (r.kind === 'textSelection' ? r.text.length : 0);
-
-/** Items within the bounds: the newest MAX_ITEMS, then the newest whose
- * selections' text fits MAX_TEXT together. */
-function bounded(items: readonly BasketItem[]): BasketItem[] {
-  const out = items.slice(-MAX_ITEMS);
-  let chars = out.reduce((n, i) => n + textOf(i.ref), 0);
-  while (out.length && chars > MAX_TEXT) chars -= textOf(out.shift()!.ref);
-  return out;
-}
 
 /** The items kept in this browser: valid references only, once each. */
 function read(): BasketItem[] {
@@ -50,7 +39,7 @@ function read(): BasketItem[] {
     seen.add(key);
     out.push({ ref, at });
   }
-  return bounded(out);
+  return bounded(out, (i) => textOf(i.ref));
 }
 
 interface BasketState {
@@ -59,10 +48,48 @@ interface BasketState {
 
 export const useBasket = create<BasketState>(() => ({ items: read() }));
 
-const set = (items: BasketItem[]) => {
-  storage.write(scopedKey(KEY), items.length ? { v: 1, items } : undefined);
-  useBasket.setState({ items });
-};
+let revision = 0;
+let synced: Awaited<ReturnType<typeof basketExtension.connect>> | undefined;
+let tail = Promise.resolve();
+const row = ({ ref, at }: BasketItem): BasketRow => ({ key: refKey(ref), at, chars: textOf(ref) });
+
+/** Edits are ordered, but a storage event or a workspace switch invalidates
+ * the outstanding result. Preserve the object identity of surviving items
+ * for handoffs that are still waiting for a recipient. */
+function apply(change: Edit | ((items: BasketItem[]) => Edit), input: readonly BasketItem[] = []) {
+  const key = scopedKey(KEY);
+  const { signal } = basketExtension;
+  const task = tail.then(async () => {
+    signal.throwIfAborted();
+    const peer = await basketExtension.connect();
+    signal.throwIfAborted();
+    const items = useBasket.getState().items;
+    const edit = typeof change === 'function' ? change(items) : change;
+    if (key !== scopedKey(KEY)) throw Error('basket scope changed');
+    if (synced !== peer) peer.notify({ revision, rows: items.map(row) });
+    synced = undefined;
+    const { value: delta } = await peer.call('edit', { revision, edit });
+    signal.throwIfAborted();
+    if (key !== scopedKey(KEY) || items !== useBasket.getState().items) throw Error('basket changed');
+    synced = peer;
+    revision++;
+    const gone = delta.removed.map((index) => items[index]);
+    if (gone.length || delta.inserted.length) {
+      const remove = new Set(gone);
+      const next = items.filter((item) => !remove.has(item));
+      for (const { index, at } of delta.inserted) next.push({ ref: input[index].ref, at });
+      if (edit.kind === 'restore') next.sort((a, b) => a.at - b.at);
+      storage.write(key, next.length ? { v: 1, items: next } : undefined);
+      useBasket.setState({ items: next });
+    }
+    return { gone, delta };
+  });
+  tail = task.then(
+    () => {},
+    () => {},
+  );
+  return task;
+}
 
 /** The references in the basket, in the order added. */
 export const basketRefs = (): ObjectRef[] => useBasket.getState().items.map((i) => i.ref);
@@ -75,60 +102,34 @@ export function inBasket(ref: ObjectRef): boolean {
 
 /** What adding refs did: how many went in, how many were there already,
  * and how many older ones left to keep the bounds. */
-export interface AddResult {
-  added: number;
-  already: number;
-  dropped: number;
+export type AddResult = Pick<Delta, 'added' | 'already' | 'dropped'>;
+
+export async function addToBasket(refs: readonly ObjectRef[]): Promise<AddResult> {
+  const items = refs.map((ref) => ({ ref, at: 0 }));
+  const {
+    delta: { added, already, dropped },
+  } = await apply({ kind: 'add', rows: items.map(row) }, items);
+  return { added, already, dropped };
 }
 
-/** Adds references after those there, each once. */
-export function addToBasket(refs: readonly ObjectRef[]): AddResult {
-  const items = [...useBasket.getState().items];
-  const keys = new Set(items.map((i) => refKey(i.ref)));
-  // Each item's own time, after the last one's, so an Undo puts items
-  // back in their order.
-  let at = Math.max(Date.now(), ...items.map((i) => i.at + 1));
-  let added = 0;
-  let already = 0;
-  for (const ref of refs) {
-    const k = refKey(ref);
-    if (keys.has(k)) {
-      already++;
-      continue;
-    }
-    keys.add(k);
-    items.push({ ref, at: at++ });
-    added++;
-  }
-  if (!added) return { added, already, dropped: 0 };
-  const next = bounded(items);
-  set(next);
-  return { added, already, dropped: items.length - next.length };
+export async function removeFromBasket(refs: readonly ObjectRef[]): Promise<BasketItem[]> {
+  return (await apply({ kind: 'remove', keys: refs.map(refKey) })).gone;
 }
 
-/** Takes references out; resolves to the items taken, for an Undo. */
-export function removeFromBasket(refs: readonly ObjectRef[]): BasketItem[] {
-  const keys = new Set(refs.map(refKey));
-  const items = useBasket.getState().items;
-  const gone = items.filter((i) => keys.has(refKey(i.ref)));
-  if (gone.length) set(items.filter((i) => !keys.has(refKey(i.ref))));
-  return gone;
+// Compare identities at the head of the queue. A later addition of the
+// same path belongs to the next handoff, even if its edit is still pending.
+export async function removeHandedRefs(refs: readonly ObjectRef[]) {
+  const handed = new Set(refs);
+  return (await apply((items) => ({ kind: 'remove', keys: items.filter(({ ref }) => handed.has(ref)).map(({ ref }) => refKey(ref)) })))
+    .gone;
 }
 
-/** Empties the basket; answers what it held, for an Undo. */
-export function clearBasket(): BasketItem[] {
-  const items = useBasket.getState().items;
-  if (items.length) set([]);
-  return items;
+export async function clearBasket(): Promise<BasketItem[]> {
+  return (await apply({ kind: 'clear' })).gone;
 }
 
-/** Puts items taken out back where they were, by when they were added
- * (an Undo), beside what was added since. */
-export function restoreToBasket(items: readonly BasketItem[]) {
-  const now = useBasket.getState().items;
-  const keys = new Set(now.map((i) => refKey(i.ref)));
-  const merged = [...now, ...items.filter((i) => !keys.has(refKey(i.ref)))].sort((a, b) => a.at - b.at);
-  set(bounded(merged));
+export async function restoreToBasket(items: readonly BasketItem[]) {
+  await apply({ kind: 'restore', rows: items.map(row) }, items);
 }
 
 /** Follows what another window of this browser writes. */
@@ -136,13 +137,14 @@ export function followOtherWindows(): () => void {
   if (typeof mainWindow() === 'undefined') return () => {};
   const name = `${APP_SLUG}.${scopedKey(KEY)}`;
   const onStorage = (e: StorageEvent) => {
-    if (e.key === name || e.key === null) useBasket.setState({ items: read() });
+    if (e.key === name || e.key === null) reloadBasket();
   };
   mainWindow().addEventListener('storage', onStorage);
   return () => mainWindow().removeEventListener('storage', onStorage);
 }
 
-/** Reads the basket again from the browser's storage (tests). */
+/** A different writer supersedes any outstanding mirror. */
 export function reloadBasket() {
+  synced = undefined;
   useBasket.setState({ items: read() });
 }

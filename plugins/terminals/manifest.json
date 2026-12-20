@@ -1,11 +1,22 @@
 {
   "id": "terminals",
   "order": 4,
-  "messageNamespaces": ["fda", "terms"],
+  "messageNamespaces": [
+    "fda",
+    "terms"
+  ],
   "ui": "core",
-  "hub": "provided",
+  "hub": {
+    "toggle": false,
+    "uses": [
+      "agents"
+    ],
+    "provides": [
+      "cores",
+      "layouts"
+    ]
+  },
   "operation": "terminal",
-  "hubOrder": 15,
   "shortcuts": [
     {
       "id": "app.fullDiskAccess",
@@ -13,5 +24,10 @@
       "before": "app.undo",
       "order": 2
     }
-  ]
+  ],
+  "exports": {
+    "hub": [
+      "hub/contract.ts"
+    ]
+  }
 }

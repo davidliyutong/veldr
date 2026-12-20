@@ -117,6 +117,44 @@ export type ScreenPoint = z.output<typeof screenPointSchema>;
 export type DesktopPresenceState = Readonly<z.output<typeof desktopPresenceStateSchema>>;
 
 export const WINDOW_ENDPOINTS = {
+  'extensions.processes': {
+    name: 'extensions.processes',
+    channel: 'desktop:extension-processes',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: voidSchema,
+    result: z.nullable(
+      z.strictObject({
+        renderer: z.int().check(z.positive()),
+        extensions: boundedList(
+          z.strictObject({ id: text(64, 1), digest: z.optional(text(64, 64)), pid: z.int().check(z.positive()) }),
+          512,
+        ),
+      }),
+    ),
+    fallback: null,
+  },
+  'extensions.open': {
+    name: 'extensions.open',
+    channel: 'desktop:extension-open',
+    kind: 'send',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: z.strictObject({
+      id: text(64, 1).check(z.regex(/^[a-z][a-z0-9]*$/)),
+      ticket: text(32, 32).check(z.regex(/^[a-f0-9]{32}$/)),
+      digest: z.optional(text(64, 64).check(z.regex(/^[a-f0-9]{64}$/))),
+    }),
+  },
+  'extensions.port': {
+    name: 'extensions.port',
+    channel: 'desktop:extension-port',
+    kind: 'event',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: text(32, 32).check(z.regex(/^[a-f0-9]{32}$/)),
+  },
   // Menu
   'menu.command': {
     name: 'menu.command',

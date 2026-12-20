@@ -4,7 +4,7 @@ import { readLine } from '#shared/proto/agentproto/index.ts';
 import { writeLine } from '#shared/lib/streamio.ts';
 import { HubFileAction, isLocalHubPathDenied } from './access/hubstate.ts';
 import { Fail } from './fail.ts';
-import type { FeatureContext } from './feature.ts';
+import type { Context } from './plugins/runtime.ts';
 import type { Machine } from './machines/machine.ts';
 import { closeStream, type AgentStream } from './machines/transport/session.ts';
 import type { Page } from './pages.ts';
@@ -277,7 +277,7 @@ export class PathWatches<M> {
 }
 
 export function watchPaths<W extends Pick<PathWatches<unknown>, 'set' | 'drop' | 'forget' | 'machineChanged' | 'close'>>(
-  ctx: FeatureContext,
+  ctx: Pick<Context, 'id' | 'pages' | 'machines' | 'settings' | 'start'>,
   field: string,
   Watches: new (options: WatchOptions) => W,
   open: (machine: Machine, signal: AbortSignal) => Promise<{ conn: AgentStream }>,
@@ -302,7 +302,7 @@ export function watchPaths<W extends Pick<PathWatches<unknown>, 'set' | 'drop' |
   const pages = new WeakMap<Page, Watcher<unknown>>();
   ctx.pages.on(ctx.id + '.watch', (page, msg) => {
     const paths = msg[field];
-    if (typeof msg.m !== 'string' || !Array.isArray(paths) || !ctx.enabled()) return;
+    if (typeof msg.m !== 'string' || !Array.isArray(paths)) return;
     let watcher = pages.get(page);
     if (!watcher) {
       watcher = {
@@ -317,11 +317,8 @@ export function watchPaths<W extends Pick<PathWatches<unknown>, 'set' | 'drop' |
     if (watcher) watches.drop(watcher);
   });
   ctx.machines.subscribe({ state: (st) => watches.machineChanged(st.id) });
-  ctx.onForget((m) => watches.forget(m));
-  ctx.onEnabledChange((enabled) => {
-    if (!enabled) watches.close();
-  });
-  ctx.service('watches', async (signal) => {
+  ctx.machines.onForget((m) => watches.forget(m));
+  ctx.start(async (signal) => {
     if (!signal.aborted) await new Promise((done) => signal.addEventListener('abort', done, { once: true }));
     watches.close();
   });

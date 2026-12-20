@@ -46,7 +46,7 @@ import { useDictation } from '../dictation';
 import { DiffHunkOverlay } from '../DiffReview';
 import { resetDiffReviews } from '../diffReviews';
 import { extractReviewHunks } from '../hunks';
-import { AiHostBridge } from '../HostBridge';
+import { AiHostBridge, SpeechHostBridge } from '../HostBridge';
 import { pointAnchor, selectionMenuItems, type SelectionSurface } from '@host/selectionActions';
 import { COMPLETE_DEFAULTS, createInlineCompleteManager } from '../inlineComplete';
 import { LocalModelsPanel } from '../LocalModels';
@@ -55,12 +55,12 @@ import { taskLabel } from '../api';
 import { SpeechButton } from '../SpeechButton';
 import { startSpeechSession } from '../speechClient';
 import { useAi } from '../state';
-import { aiPlugin } from '..';
+import { aiPlugin, speechPlugin } from '..';
 import { testProvider } from '@test/providers';
 import { withPlugins } from '@test/plugins';
 import { tooltipText } from '@workspace/ui/testing';
 
-withPlugins([aiPlugin, gitPlugin]);
+withPlugins([aiPlugin, speechPlugin, gitPlugin]);
 
 const fullStatus: AiStatusResponse = {
   ...aiStatus(AI_TEXT_TASKS, {
@@ -133,7 +133,14 @@ it('pauses dictation on a real tab switch but not a reorder that keeps the same 
   show(['a', 'b'], 0);
   useDictation.setState({ pause });
   try {
-    await act(async () => root.render(createElement(AiHostBridge)));
+    await act(async () =>
+      root.render(
+        <>
+          <AiHostBridge />
+          <SpeechHostBridge />
+        </>,
+      ),
+    );
     await act(async () => show(['b', 'a'], 1));
     expect(pause).not.toHaveBeenCalled();
     await act(async () => show(['b', 'a'], 0));
@@ -168,6 +175,7 @@ describe('AiSettingsPage', () => {
   it("shows how commit messages are written, first after the models, with a language list like translation's", async () => {
     seedSettings({ 'plugins.ai.enabled': false });
     const def = (key: string, group: string, order: number, type: SettingDef['type'] = 'string'): SettingDef => ({
+      owner: 'backend',
       key,
       type,
       default: '',
@@ -777,7 +785,12 @@ describe('SpeechClient teardown, SpeechButton, Dictation Escape & HostBridge cle
     expect(useDictation.getState().phase).toBe('idle');
 
     // HostBridge unmount closes ResultOverlay & aborts in-flight requests.
-    await render(<AiHostBridge />);
+    await render(
+      <>
+        <AiHostBridge />
+        <SpeechHostBridge />
+      </>,
+    );
     await act(async () => {
       useAi.setState({
         overlay: { status: 'running', task: 'explain', text: 'x', targetLanguage: 'en' },
@@ -792,7 +805,12 @@ describe('SpeechClient teardown, SpeechButton, Dictation Escape & HostBridge cle
     vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
     const at = (surface: SelectionSurface) => ({ surface, anchor: pointAnchor(10, 20) });
     expect(selectionMenuItems('hello', at('chat'))).toEqual([]);
-    await render(<AiHostBridge />);
+    await render(
+      <>
+        <AiHostBridge />
+        <SpeechHostBridge />
+      </>,
+    );
     const items = selectionMenuItems('hello', at('chat'));
     expect(items.map((i) => i.label)).toEqual([t('ai.menu.explain'), t('ai.menu.translate')]);
     await act(async () => items[1]!.run!());
@@ -811,7 +829,12 @@ describe('SpeechClient teardown, SpeechButton, Dictation Escape & HostBridge cle
 
   it('unregisters terminal and composer targets cleanly after focus and preserves dynamic terminal label getter', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(fullStatus));
-    await render(<AiHostBridge />);
+    await render(
+      <>
+        <AiHostBridge />
+        <SpeechHostBridge />
+      </>,
+    );
 
     let liveTitle = 'zsh';
     const termId = 'm1\0t-dyn';
@@ -1266,6 +1289,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
 
   it('puts the opt-in switch on the opt-in agent’s page, and says how each agent’s tasks run', async () => {
     const def = {
+      owner: 'backend' as const,
       key: 'ai.allowOptInSubscriptions',
       type: 'bool' as const,
       default: false,
@@ -1332,6 +1356,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     });
     const defs = [
       {
+        owner: 'backend' as const,
         key: 'ai.allowOptInSubscriptions',
         type: 'bool' as const,
         default: false,

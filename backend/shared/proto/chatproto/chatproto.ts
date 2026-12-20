@@ -108,6 +108,9 @@ export const Op = {
    * State.Closed, until the host's limits remove it. A closed chat takes
    * prompts again: the host resumes its session. */
   Close: 'close',
+  /** Close only a live chat whose workspace and managed version still
+   * match. A stale observation cannot stop a replacement agent. */
+  CloseManaged: 'close_managed',
   /** Forgets Request.chat and its log, ending its agent process first. The
    * agent's own session files stay. */
   Delete: 'delete',

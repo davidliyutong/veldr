@@ -1,5 +1,5 @@
-import { hubWorker } from '../../../backend/shared/lib/hub-worker.ts';
-import { StateWorker } from '../../../backend/shared/lib/state-worker.ts';
+import { hubWorker } from '../../../backend/plugin-api/worker.ts';
+import { StateWorker } from '../../../backend/plugin-api/worker.ts';
 import type { AccessLogWorkerData, operations } from './state-worker.ts';
 import { AccessLog, Result, type Access, type AccessLogOptions } from './accesslog.ts';
 
@@ -21,7 +21,7 @@ export class WorkerAccessLog {
   async add(rec: Omit<Access, 'id'>, coalesce: boolean, durable: boolean): Promise<{ kept: Access; ok: boolean }> {
     if (this.memory) return this.memory.add(rec, coalesce, durable);
     try {
-      return await this.worker!.request('add', AbortSignal.timeout(15_000), rec, coalesce, durable);
+      return await this.worker!.write('add', AbortSignal.timeout(15_000), rec, coalesce, durable);
     } catch (e) {
       this.options.logger(`vault: access log: ${(e as Error).message}`);
       return { kept: { ...rec, id: 0, result: durable ? Result.LogFailed : rec.result }, ok: !durable };
@@ -42,7 +42,7 @@ export class WorkerAccessLog {
     this.memory?.close();
     if (!this.worker) return;
     try {
-      await this.worker.request('close', AbortSignal.timeout(1000));
+      await this.worker.write('close', AbortSignal.timeout(1000));
     } catch {
       // A stalled disk may outlast the hub.
     } finally {

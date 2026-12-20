@@ -143,7 +143,10 @@ test('disabling Markdown preview keeps unsaved text and the existing undo stack'
           (
             await fetch('/api/ui/settings', {
               method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Settings-Defs-Rev': String((await (await fetch('/api/ui/settings')).json()).defsRev),
+              },
               body: JSON.stringify({ key: 'files.markdownPreview', value: enabled }),
             })
           ).status,

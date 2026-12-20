@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
-import type { CollabChats } from '../routes.ts';
+import type { CollabChats } from '../contract.ts';
 import { MemoryHandoverStore } from '../handover.ts';
 import { rig, testChat, type Rig, type RigOptions } from '../../tests/fixtures/testing.ts';
 

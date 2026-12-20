@@ -1,4 +1,4 @@
-import { stateLog } from '../../../backend/shared/lib/state-worker.ts';
+import { stateLog } from '../../../backend/plugin-api/worker.ts';
 import type { Kept } from './history.ts';
 import { Store, type HistoryRecords } from './store.ts';
 

@@ -120,10 +120,19 @@ export async function serveHublinkChannel(
     if (post(closeFrame(code, reason)) && source === 'session') port.close();
   };
 
+  // A plugin may send its snapshot synchronously from the opener.
+  // Announce before the first frame, but never for a bare refusal.
+  let announced = false;
+  const announce = () => {
+    if (announced) return true;
+    announced = true;
+    return post({ t: 'open', protocol: '' });
+  };
   const ch: Channel = {
     send(data) {
       if (state.kind === 'closed' || state.kind === 'closing') return;
       if (exceedsLimit(data, maxMessage)) return ch.close(TOO_BIG, 'message too big');
+      if (state === opening && !announce()) return;
       buffered += channelSize(data);
       post(typeof data === 'string' ? data : compact(data));
     },
@@ -225,7 +234,7 @@ export async function serveHublinkChannel(
   }
   if (state !== opening) return;
   state = { kind: 'open', handlers: opening.handlers };
-  post({ t: 'open', protocol: '' });
+  announce();
   for (const data of opening.queue) take(data);
   opening.queue.length = 0;
   if (opening.kind === 'overflow') ch.close(TOO_BIG, 'message too big');

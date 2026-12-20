@@ -7,7 +7,7 @@
 //      the remote Hub.
 //   3. Remote loopback port forwards bind locally on 127.0.0.1 and tunnel HTTP
 //      over the hublink `forward` stream to the remote Hub's machine.
-//   4. Speech WebSocket (/api/p/ai/speech/ws) routes strictly to the local Hub.
+//   4. Speech WebSocket (/api/ui/p/ai/speech/ws) routes strictly to the local Hub.
 //   5. Revoking the paired device on the remote Hub disconnects immediately,
 //      closes local forward listeners, and surfaces the revoked disconnect banner.
 //
@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import type { Page } from '@playwright/test';
 import { expect, test } from '../harness/fixtures';
 import { paths } from '../harness/paths';
+import { newTerminalTab } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 
 test.use({
@@ -29,7 +30,7 @@ test.use({
     settings: {
       'plugins.browser.enabled': true,
       // Enable local AI dictation on the desktop's built-in Hub (while leaving
-      // it off on the remote Hub) so `/api/p/ai/speech/ws` positively opens on
+      // it off on the remote Hub) so `/api/ui/p/ai/speech/ws` positively opens on
       // the local built-in Hub both before and after remote revocation.
       'plugins.ai.enabled': true,
       'purpose.ai.speech': 'local/sensevoice-int8',
@@ -207,7 +208,10 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
     const putUiStatus = await remoteWin.evaluate(async () => {
       const r = await fetch('/api/ui/settings', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Settings-Defs-Rev': String((await (await fetch('/api/ui/settings')).json()).defsRev),
+        },
         body: JSON.stringify({ key: 'appearance.theme', value: 'light', machine: '' }),
       });
       return r.status;
@@ -250,11 +254,52 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
     expect(proxiedRes.status).toBe(200);
     expect(await proxiedRes.json()).toEqual({ ok: true, from: remoteHub.name, path: '/hello-remote' });
 
-    // 6. Speech WebSocket (/api/p/ai/speech/ws) routes strictly to the local
+    // 6. Speech WebSocket (/api/ui/p/ai/speech/ws) routes strictly to the local
     //    built-in Hub through `desktopChannels` and receives `{ t: 'open' }`
     //    (even though AI is disabled on the remote Hub).
-    const speechCheck = await probeDesktopChannel(remoteWin, '/api/p/ai/speech/ws');
+    await newTerminalTab(remoteWin);
+    const microphone = remoteWin.locator('[data-speech="terminal"]').first();
+    await expect(microphone).toBeVisible();
+    const speechCheck = await probeDesktopChannel(remoteWin, '/api/ui/p/ai/speech/ws');
     expect(speechCheck).toEqual({ opened: true });
+
+    const localView = () =>
+      remoteWin.evaluate(async () => {
+        const response = await fetch('/api/ui/capabilities');
+        return response.ok ? ((await response.json()) as { bootId: string; available: Record<string, number> }) : undefined;
+      });
+    const before = await localView();
+    expect(before?.available.speech).toBeGreaterThan(0);
+    expect(before).not.toHaveProperty('plugins');
+    const remoteBoot = await remoteHub.api<{ bootId: string }>('GET', '/api/plugins');
+    expect(await remoteWin.evaluate(async () => (await (await fetch('/api/plugins')).json()).bootId)).toBe(remoteBoot.bootId);
+    expect(await remoteWin.evaluate(async () => (await fetch('/api/ui/plugins/restart', { method: 'POST' })).status)).toBe(404);
+    expect(await remoteWin.evaluate(async () => (await fetch('/api/%75i/settings')).status)).toBe(400);
+    // The test's built-in hub restarts while the remote connection stays bound.
+    const child = await desktop.hubPid();
+    process.kill(child, 'SIGKILL');
+    await waitFor(
+      async () =>
+        remoteWin.evaluate(async () => {
+          try {
+            return (await fetch('/api/ui/settings')).status === 503;
+          } catch {
+            return false;
+          }
+        }),
+      { what: 'a local refusal during restart', interval: 25, timeout: 3_000 },
+    );
+    await desktop.hubPid(child);
+    await waitFor(
+      async () => {
+        const view = await localView();
+        return view?.bootId !== before?.bootId && view?.available.speech;
+      },
+      { what: 'the replacement local speech service' },
+    );
+    expect(await remoteWin.evaluate(async () => (await (await fetch('/api/plugins')).json()).bootId)).toBe(remoteBoot.bootId);
+
+    await expect(microphone).toBeVisible();
 
     // 7. Revoking the paired device on the remote Hub disconnects immediately,
     //    surfaces the revoked disconnect banner, and closes local loopback forwards!
@@ -280,7 +325,7 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
     expect(uiStillAlive).toBe(200);
 
     // Speech WS STILL opens on the local built-in Hub after remote revocation.
-    const speechAfterRevoke = await probeDesktopChannel(remoteWin, '/api/p/ai/speech/ws');
+    const speechAfterRevoke = await probeDesktopChannel(remoteWin, '/api/ui/p/ai/speech/ws');
     expect(speechAfterRevoke).toEqual({ opened: true });
 
     await expect(remoteWin.getByTestId('remote-disconnect-banner')).toBeVisible({ timeout: 15_000 });

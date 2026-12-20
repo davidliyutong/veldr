@@ -4,7 +4,8 @@ import { tempDir } from '#shared/testdata/tempdir.ts';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
 import { extended } from '#shared/testdata/extended.ts';
-import { createBunSubscriptionRunner, type BunSubscriptionOptions } from './ai-subscriptions.ts';
+import { oneShotHost, type BunSubscriptionOptions } from './ai-subscriptions.ts';
+import { createSubscriptionRunner, type SubscriptionRunnerOptions } from '../../../plugins/ai/hub/providers/subscription-runner.ts';
 
 function writeExec(path: string, body: string): void {
   writeFileSync(path, body, { mode: 0o700 });
@@ -12,20 +13,25 @@ function writeExec(path: string, body: string): void {
 }
 
 test.skipIf(process.platform !== 'win32')('the Bun host offers no subscription runner on Windows', () => {
-  expect(createBunSubscriptionRunner({ nodeInstance: 'test', logger: discard })).toBeUndefined();
+  expect(oneShotHost({ nodeInstance: 'test', logger: discard })).toBeUndefined();
 });
 
-function fixture(home: string, options: Partial<BunSubscriptionOptions>) {
+function fixture(home: string, options: Partial<BunSubscriptionOptions & SubscriptionRunnerOptions>) {
   const scratchRoot = join(home, 'scratch');
-  const runner = createBunSubscriptionRunner({
+  const host = oneShotHost({
     nodeInstance: 'test',
     baseDir: join(home, 'base'),
     scratchRoot,
     logger: discard,
     environ: async () => ({ HOME: home, PATH: '/usr/bin:/bin' }),
-    resolveBin: async () => undefined,
     ...options,
   })!;
+  const runner = createSubscriptionRunner({
+    resolveBin: async () => undefined,
+    ...options,
+    scratchRoot: host.scratchRoot,
+    runtime: host.create(),
+  });
   const signal = new AbortController().signal;
   const probe = async (abort = signal) => Object.fromEntries((await runner.probe(abort)).map((row) => [row.kind, row] as const));
   const list = (kind: string) => runner.listModels!(kind, signal);

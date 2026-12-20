@@ -15,7 +15,7 @@
 // A body that ends without the marker leaves nothing on the machine.
 import { MAX_PATTERNS, MAX_PATTERN, MAX_STAT } from './shared/contract.ts';
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** Bounds an editor's save (the agent's limit). */
 export const MAX_WRITE = 32 << 20;

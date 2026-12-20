@@ -3,9 +3,19 @@
   "order": 52,
   "ui": "lazy",
   "providerOrder": 0,
-  "hub": "provided",
+  "hub": {
+    "machineState": true,
+    "reload": false,
+    "requires": [
+      "providers",
+      "deps"
+    ],
+    "provides": [
+      "control",
+      "states"
+    ]
+  },
   "operation": "chat",
-  "hubOrder": 54,
   "machine": true,
   "machineOrder": 160,
   "shortcuts": [
@@ -14,5 +24,19 @@
       "section": "tab",
       "order": 40
     }
-  ]
+  ],
+  "exports": {
+    "hub": [
+      "hub/contract.ts",
+      "protocol.ts"
+    ]
+  },
+  "contracts": {
+    "machine": [
+      "collab"
+    ],
+    "hub": [
+      "collab"
+    ]
+  }
 }

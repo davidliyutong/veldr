@@ -1,8 +1,22 @@
 {
   "id": "basket",
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "ui": "ui/index.ts",
+    "extension": "extension/index.ts"
+  },
   "order": 1018,
   "ui": "startup",
-  "shortcutSection": { "id": "agent", "order": 90 },
+  "extension": true,
+  "shortcutSection": {
+    "id": "agent",
+    "order": 90
+  },
   "shortcuts": [
     {
       "id": "view.panel.basket",

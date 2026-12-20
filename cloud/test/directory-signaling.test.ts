@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { base64UrlEncode, randomBytes } from '../src/core/crypto';
+import type { CloudConfig } from '../src/types';
+import { base64UrlEncode, randomBytes, hmacBase64, timingSafeEqualString } from '../src/core/crypto';
 import { registerDevice, revokeDevice } from '../src/core/devices';
 import {
   heartbeatHub,
@@ -21,7 +22,6 @@ import {
   issueTurnCredentialsForAccount,
   MAX_TURN_TTL_SECONDS,
   redeemSignalingTicket,
-  verifyTurnCredentials,
 } from '../src/core/signaling';
 import {
   DEFAULT_PRESENCE_CHECK_INTERVAL_MS,
@@ -70,6 +70,17 @@ async function setupUserHubDevice(h: TestHarness) {
     deviceClass: 'desktop',
   });
   return { auth: { account: auth.user, token: auth.token }, hub, device };
+}
+
+async function verifyTurnCredentials(config: CloudConfig, input: { username: string; credential: string; now: number }): Promise<boolean> {
+  if (!config.turnSharedSecret) return false;
+  const colonIdx = input.username.indexOf(':');
+  if (colonIdx <= 0) return false;
+  const expSec = Number(input.username.slice(0, colonIdx));
+  if (!Number.isFinite(expSec) || expSec <= Math.floor(input.now / 1000)) return false;
+  const alg = config.turnHmacAlgorithm ?? 'SHA-1';
+  const expected = await hmacBase64(config.turnSharedSecret, input.username, alg);
+  return timingSafeEqualString(expected, input.credential);
 }
 
 function hubHeaders(hub: { hubId: string; accountId: string }, peer = 'hub:' + hub.hubId) {

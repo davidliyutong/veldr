@@ -5,10 +5,10 @@
 //   agents, including read-only SQLite for OpenCode), with optional long-poll wait.
 // - candidates: the sessions the user may choose from for a terminal's agent.
 // - choose: the user's choice of a terminal's agent's session.
-import { TERMINAL_ADDRESS } from '../../packages/hub-contract/src/terminal.ts';
+import { TERMINAL_ADDRESS } from '../../backend/shared/contracts/terminal.ts';
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { CandidateLimits, CandidateReason, TranscriptLimits } from '../../backend/shared/proto/agentproto/index.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { CandidateLimits, CandidateReason, TranscriptLimits } from '../../backend/shared/contracts/agentproto.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** How long a resolve may take: a search of the machine's session
  * directories for an id it does not know. */

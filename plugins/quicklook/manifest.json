@@ -1,5 +1,18 @@
 {
   "id": "quicklook",
+  "title": {
+    "en": "Quick Preview",
+    "zh-CN": "快速预览"
+  },
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "ui": "ui/index.ts"
+  },
   "order": 9,
   "ui": "resident"
 }

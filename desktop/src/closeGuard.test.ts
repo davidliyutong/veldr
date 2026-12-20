@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ACK_MS, closeGuard, isCloseAnswer, parseUnsaved, type CloseGuardHost } from './closeGuard';
+import { ACK_MS, closeGuard, type CloseGuardHost } from './closeGuard';
 
 function host(confirmNative?: () => Promise<boolean>) {
   const log: string[] = [];
@@ -116,14 +116,6 @@ test('a new page (or none) cancels a quit waiting on the old one, and its fallba
   assert.equal(g.onClose(), true, 'a new page has nothing unsaved until it says so');
   g.reset();
   assert.deepEqual(log, ['ask', 'cancelled'], 'a reset without a question cancels nothing');
-});
-
-test('only well-formed messages count', () => {
-  for (const v of ['asking', 'close', 'stay']) assert.ok(isCloseAnswer(v));
-  for (const v of ['', 'quit', 1, null, undefined, {}]) assert.equal(isCloseAnswer(v), false);
-  assert.equal(parseUnsaved(0), 0);
-  assert.equal(parseUnsaved(12), 12);
-  for (const v of [-1, 1.5, 10001, '3', NaN, null]) assert.equal(parseUnsaved(v), undefined);
 });
 
 // A hub switch replaces the window: the page is asked first, and the window

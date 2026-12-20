@@ -1,6 +1,6 @@
 // Both server SQL dialects validate before writing and compare exact values
 // under the row lock. Their drivers own transaction and read-back semantics.
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import {
   buildDeleteQuery,
   buildSelectByKeyQuery,

@@ -123,3 +123,5 @@ export function statisticsMachine() {
     };
   });
 }
+
+export { statisticsMachine as createPlugin };

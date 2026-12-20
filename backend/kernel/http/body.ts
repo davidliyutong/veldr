@@ -33,9 +33,8 @@ export interface Transfer {
 }
 
 /** Ends a response unfinished: the host drops the connection without the
- * body's end (its response is a breakableResponse), so the client sees a
- * failed transfer rather than a complete one that is short (an archive has
- * no length to check). No reason: Bun prints the reason of a response
+ * body's end. Clients must detect failure even for an archive without
+ * a known length. No reason: Bun prints the reason of a response
  * body's error as an uncaught error. */
 function breakOff(c: ReadableStreamDefaultController<Uint8Array>): void {
   try {

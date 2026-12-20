@@ -257,6 +257,8 @@ xref_runtime() { grep -vE '(\.(test|spec)\.tsx?$|/__tests__/|/tests/harness/|/te
 while IFS= read -r entry; do
   f=${entry%%:*}; rest=${entry#*:}; line=${rest%%:*}; spec=${rest#*:}
   target=$(xref_resolve "$f" "$spec")
+  # The import-free shell path declarations are checked against every hub route.
+  if [[ "$target" == packages/desktop-contract/src/shellPaths.ts && "$f" == backend/kernel/* ]]; then continue; fi
   if [[ "$target" == packages/desktop-contract/* && "$f" != renderer/* && "$f" != desktop/* && "$f" != plugins/*/ui/* && "$f" != plugins/*/desktop/* ]]; then
     echo "$f:$line: desktop-only contract '$spec'"
     xref_bad=1
@@ -265,6 +267,15 @@ while IFS= read -r entry; do
     # Generated entries and client ownership are checked from the resolved
     # package paths by plugin-boundaries.ts and contributions.ts.
     if [[ " $renderer_entries " == *" $f "* || "$f" == plugins/*/build.ts ]]; then
+      continue
+    fi
+    # Generated workbench catalogs run only in the utility process or web worker.
+    if [[ ( "$f" == desktop/src/extensionCatalog.ts || "$f" == renderer/src/plugin-host/extensionCatalog.ts ) && "$target" =~ ^plugins/[^/]+/extension/index(\.ts)?$ ]]; then
+      continue
+    fi
+    if [[ "$target" =~ ^plugins/[^/]+/extension(/|$) && "$f" != plugins/*/extension/* ]]; then
+      echo "$f:$line: only extension hosts may load '$spec'"
+      xref_bad=1
       continue
     fi
     # Generated desktop plugin catalog and endpoint registry wire plugins/<id>/desktop/{index,contract}.
@@ -276,7 +287,7 @@ while IFS= read -r entry; do
       continue
     fi
     # The shell shares only the import-free Web App catalog contract.
-    if [[ "$f" == desktop/* && "$target" =~ ^plugins/browser/shared/contract(\.ts)?$ ]]; then
+    if [[ "$f" == desktop/* && "$target" =~ ^plugins/webapps/shared/contract(\.ts)?$ ]]; then
       continue
     fi
     if [[ "$target" =~ ^plugins/[^/]+/ui(/|$) && "$f" != plugins/*/ui/* ]]; then
@@ -326,7 +337,7 @@ done < <(
     find cloud/src cloud/local -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
   } | xref_runtime | sort | xref_specs | grep -E ":[^:]*(^|/)(renderer|desktop|backend|mobile|cloud|spec|plugins|packages)/[^:]*$"
 )
-for f in packages/input/src/keys.ts packages/desktop-contract/src/portSocket.ts packages/hub-contract/src/pairing.ts; do
+for f in packages/desktop-contract/src/shellPaths.ts packages/input/src/keys.ts packages/desktop-contract/src/portSocket.ts packages/hub-contract/src/pairing.ts; do
   hits=$(grep -nE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]|import\(|require\()" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' || true)
   if [[ -n "$hits" ]]; then
     echo "$f must have no imports:"
@@ -437,6 +448,7 @@ bun scripts/dev.ts inventory --readers >/dev/null || fail=1
 
 echo "==> backend layer order and hublink transport boundaries"
 bun backend/scripts/layers.ts --check || fail=1
+bun backend/scripts/hub-boundaries.ts || fail=1
 
 echo "==> standard test hygiene"
 bun backend/scripts/test-hygiene.ts --check || fail=1

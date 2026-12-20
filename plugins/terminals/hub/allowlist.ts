@@ -5,22 +5,6 @@
 // itself) are not offered.
 import { isObject } from './records.ts';
 
-/** Methods every client may call. */
-export const METHODS: ReadonlySet<string> = new Set([
-  'terminal.list',
-  'terminal.get',
-  'terminal.read',
-  'doc.get',
-  'templates.list',
-  'terminal.run',
-  'terminal.kill',
-  'terminal.rm',
-  'terminal.keep',
-  'terminal.label',
-  'terminal.interrupt',
-  'doc.set',
-]);
-
 /** Calls recorded in the audit log, as the method's name. */
 export const AUDITED_METHODS: ReadonlySet<string> = new Set([
   'terminal.run',

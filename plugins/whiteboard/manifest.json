@@ -1,12 +1,24 @@
 {
   "id": "whiteboard",
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "hub": "hub/index.ts",
+    "ui": "ui/package.ts"
+  },
   "order": 64,
-  "build": true,
   "ui": "lazy",
-  "stateWorker": true,
-  "hub": "factory",
+  "hub": {
+    "host": "extension",
+    "machineState": true,
+    "reload": false,
+    "stateWorker": true
+  },
   "operation": "whiteboard",
-  "hubOrder": 63,
   "shortcuts": [
     {
       "id": "whiteboard.open",
@@ -18,5 +30,98 @@
       "section": "view",
       "order": 120
     }
+  ],
+  "contributes": {
+    "routes": [
+      {
+        "method": "GET",
+        "path": "/boards"
+      },
+      {
+        "method": "POST",
+        "path": "/boards",
+        "events": [
+          "whiteboard.create"
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/boards/:boardId"
+      },
+      {
+        "method": "PUT",
+        "path": "/boards/:boardId/files/:fileId",
+        "events": [
+          "whiteboard.file"
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/boards/:boardId/files/:fileId"
+      },
+      {
+        "method": "PUT",
+        "path": "/boards/:boardId/title",
+        "events": [
+          "whiteboard.rename"
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/boards/:boardId/workspaces",
+        "events": [
+          "whiteboard.bind"
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/boards/:boardId",
+        "events": [
+          "whiteboard.delete"
+        ]
+      }
+    ],
+    "wsEvents": [
+      {
+        "type": "whiteboard.open",
+        "direction": "in"
+      },
+      {
+        "type": "whiteboard.close",
+        "direction": "in"
+      },
+      {
+        "type": "whiteboard.claim",
+        "direction": "in"
+      },
+      {
+        "type": "whiteboard.take",
+        "direction": "in"
+      },
+      {
+        "type": "whiteboard.stroke",
+        "direction": "in"
+      },
+      {
+        "type": "whiteboard.release",
+        "direction": "in"
+      }
+    ],
+    "rejections": {
+      "whiteboard.open": {
+        "type": "unavailable",
+        "fields": [
+          "board"
+        ],
+        "required": [
+          "board",
+          "window"
+        ]
+      }
+    }
+  },
+  "libraries": [
+    "@excalidraw/excalidraw",
+    "@excalidraw/excalidraw/index.css"
   ]
 }

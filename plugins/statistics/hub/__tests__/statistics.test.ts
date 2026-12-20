@@ -3,7 +3,7 @@ import { readBody, writeLine, type Header } from '../../../../backend/shared/pro
 import { closeStream, type AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
 import { agentDialer, running, waitFor, localSpec, sshSpec, testHub, testMachines } from '../../../../backend/kernel/testing.ts';
 import { countFile } from '../../machine/lines.ts';
-import { statisticsFeature } from '../index.ts';
+import { statisticsPlugin } from '../index.ts';
 import vectors from '../../../../spec/vectors/file-language.json';
 test('shared language cases', () => {
   for (const { file, id, first } of vectors) expect(countFile(file, Buffer.from(first ?? '')).id).toBe(id ?? 'unknown');
@@ -44,7 +44,7 @@ test('physical lines keep original byte counts across mixed endings', () => {
 test('statistics requires an explicit absolute path, without client-supplied exclusions', async () => {
   const post = (body: unknown, enabled = true, id = 'local') =>
     testHub({
-      features: [statisticsFeature()],
+      catalog: [statisticsPlugin()],
       machines: testMachines([localSpec(), sshSpec('remote')]),
       settings: { 'plugins.statistics.enabled': enabled },
     }).request('POST', '/api/m/' + id + '/p/statistics/scan', { body: JSON.stringify(body) });
@@ -101,7 +101,7 @@ for (const outcome of ['valid', 'old', 'invalid'] as const) {
     };
     const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
     const tc = testHub({
-      features: [statisticsFeature()],
+      catalog: [statisticsPlugin()],
       machines,
       settings: { 'plugins.statistics.enabled': true },
     });

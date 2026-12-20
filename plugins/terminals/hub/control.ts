@@ -10,46 +10,13 @@
 //   - readVisibleScreen ALWAYS passes `lines: 0` to `terminal.read` so
 //     background reads never scroll programs on the alternate screen
 //     (AGENTS.md).
-import { LAYOUT_DOCUMENT, layoutTerminalWorkspaces } from '../../../backend/shared/lib/layout.ts';
-import { HCError, type Conn } from '../../../backend/shared/proto/hc/index.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { LAYOUT_DOCUMENT, layoutTerminalWorkspaces } from '../../../backend/plugin-api/layout.ts';
+import { HCError, type Conn } from '../../../backend/plugin-api/terminal.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { Backend } from './backend.ts';
 import { hiddenRecord, isObject, otherMachine, type Rec } from './records.ts';
 import { shells } from './shells.ts';
-
-/** Summary of a visible (non-hidden, local-to-core) terminal on a machine. */
-export interface TerminalSummary {
-  readonly id: string;
-  readonly nodeId: string;
-  readonly workspaceId?: string;
-  readonly title: string;
-  readonly state: string;
-  readonly cwd?: string;
-  readonly cols?: number;
-  readonly rows?: number;
-  readonly protected: boolean;
-}
-
-export interface TerminalSpawnOptions {
-  readonly command?: string;
-  readonly cwd?: string;
-  readonly workspaceId: string;
-  readonly label?: string;
-  readonly signal?: AbortSignal;
-}
-
-/** Programmatic terminal operations owned by features/terminals. */
-export interface TerminalControl {
-  list(machine: string, signal?: AbortSignal): Promise<TerminalSummary[]>;
-  /** Reads only the currently visible screen (strictly passes `lines: 0`). */
-  readVisibleScreen(machine: string, terminalId: string, signal?: AbortSignal): Promise<{ text: string }>;
-  /** Writes text or encoded key bytes into a visible terminal as a resumed viewer. */
-  writeInput(machine: string, terminalId: string, data: string, signal?: AbortSignal): Promise<void>;
-  /** Spawns a kept terminal tagged with workspace and optional pane name labels. */
-  spawn(machine: string, opts: TerminalSpawnOptions): Promise<{ terminalId: string }>;
-  /** Kills a visible terminal by address/target. */
-  close(machine: string, terminalId: string, signal?: AbortSignal): Promise<void>;
-}
+import type { TerminalSummary, TerminalControl } from './contract.ts';
 
 /** Reads the machine's layout document over conn and maps each placed terminal
  * address to its workspace id; returns an empty map when unavailable. */

@@ -13,10 +13,10 @@ import {
   type GUICommand,
   type GUILayer,
   type GUIWindow,
-} from '../../../backend/shared/proto/agentproto/index.ts';
+} from '../../../backend/plugin-api/agentproto.ts';
 import type { Limits, Timing } from './timing.ts';
 import type { Viewer } from './viewer.ts';
-import { parseAgentEvent, roleEvent, sharedCodecs, VIEWER_INPUT_COMMANDS, windowEvent, windowOf } from './wire.ts';
+import { parseAgentEvent, roleEvent, sharedCodecs, VIEWER_INPUT_COMMANDS, windowEvent, windowOf } from '../shared/wire.ts';
 
 export interface RouterDeps {
   /** Queues a command for the agent; nothing while not attached. */

@@ -343,7 +343,7 @@ function stubFetch() {
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     const url = new URL(input, 'http://x');
     const method = init?.method ?? 'GET';
-    if (url.pathname === '/api/settings' && method === 'PUT') return savedSettingResponse(init?.body);
+    if (url.pathname === '/api/ui/settings' && method === 'PUT') return savedSettingResponse(init?.body);
     if (url.pathname === '/api/m/m/file') {
       const range = new Headers(init?.headers).get('Range');
       fileRequests.push({ method, path: url.searchParams.get('path') ?? '', maxSize: url.searchParams.get('max_size'), range });
@@ -1176,7 +1176,7 @@ describe('EditorPane', () => {
         );
         await act(async () => button(t('files.sqlite.turnOn'))!.click());
         await flush();
-        expect(changes).toMatchObject([{ url: '/api/settings/application', body: { key, expected: false, value: true } }]);
+        expect(changes).toMatchObject([{ url: '/api/backend/settings/global', body: { key, expected: false, value: true } }]);
       } finally {
         await act(async () => useSettings.setState({ defs }));
         stubFetch();

@@ -156,6 +156,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   done
   cp "$OUT/machines/${SLUG}-$os-$arch" "$OUT/hub"
   cp "$OUT/machines-newer/${SLUG}-$os-$arch" "$OUT/hub-newer"
+  bun backend/scripts/build.ts --out "$OUT/plugin-hub" --version 0.0.0-1-g0000001 --main backend/hosts/bun/testdata/plugin-hub.ts "${common[@]}" >/dev/null
   # The desktop app's smoke test (tests/desktop.spec.ts) runs it unpackaged
   # spawning $OUT/hub (`<slug> desktop`) with $OUT/machines; it skips where
   # the desktop's packages are not installed.

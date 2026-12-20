@@ -280,27 +280,6 @@
   color: var(--done);
 }
 
-/* A QR code is dark on light whatever the theme (QrCode.tsx), its quiet
-   zone light too: the text color on the background in a light theme, the
-   two swapped in a dark one. */
-.qr-code {
-  --qr-light: var(--fg);
-  --qr-dark: var(--bg);
-  flex: none;
-  border-radius: var(--radius);
-}
-:root[data-theme='light'] .qr-code {
-  --qr-light: var(--bg);
-  --qr-dark: var(--fg);
-  box-shadow: 0 0 0 1px var(--line-2);
-}
-.qr-code-light {
-  fill: var(--qr-light);
-}
-.qr-code-dark {
-  fill: var(--qr-dark);
-}
-
 .access-badge {
   display: inline-flex;
   align-items: center;

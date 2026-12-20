@@ -3,10 +3,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
   parseBlockStorage,
-  parseBoottime,
   parseDF,
   parseIOAccelerator,
-  parseLoadAvg,
   parseNetstat,
   parsePS,
   parseSized,
@@ -219,9 +217,6 @@ Pages occupied by compressor:                 100000.
     expect([parseSized('1.5G'), parseSized('512K'), parseSized('7'), parseSized('x')]).toEqual([1.5 * 1024 ** 3, 512 * 1024, 7, 0]);
     expect(parseTopCPU('Processes: 1\nCPU usage: 10.5% user, 14.5% sys, 75.0% idle\n')).toBe(25);
     expect(parseTopCPU('nothing')).toBeNull();
-    expect(parseLoadAvg('{ 1.25 2.50 3.75 }')).toEqual([1.3, 2.5, 3.8]);
-    expect(parseBoottime('{ sec = 1000, usec = 156604 } Thu Jan  1 00:16:40 1970', 4_000_000)).toBe(3000);
-    expect(parseBoottime('garbage', 4_000_000)).toBe(0);
     expect(osCpuTicks([])).toBeNull();
     const t0 = osCpuTicks([
       { model: 'M4', speed: 2400, times: { user: 100, nice: 10, sys: 80, irq: 10, idle: 800 } },

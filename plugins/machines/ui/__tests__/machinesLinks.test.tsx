@@ -21,7 +21,7 @@ describe('the machines’ area', () => {
   it('links each of its pages to the others', async () => {
     seedMachines([readyMachine('a', { label: 'ws-0' }), readyMachine('b', { label: 'ws-1' })]);
     useSettings.setState({
-      defs: [{ key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 1 }],
+      defs: [{ owner: 'backend', key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 1 }],
     });
     const links = () => [...ui.host.querySelectorAll<HTMLButtonElement>('[data-machines-links] button')].map((b) => b.dataset.link);
     await ui.renderAsync(createElement(MachinesLinks, { here: 'all' }));

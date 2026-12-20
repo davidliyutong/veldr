@@ -1,9 +1,10 @@
+import { active, unpriced } from '../contract.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { afterEach, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
@@ -19,7 +20,7 @@ import {
   testPeer,
   type TestHub,
 } from '../../../../backend/kernel/testing.ts';
-import { pricingFeature, type PricingOptions } from '../index.ts';
+import { pricingPlugin, type PricingOptions } from '../index.ts';
 import { PricingStore } from '../store.ts';
 import { PriceUpdates } from '../updates.ts';
 import { liteLLMPricing } from '../litellm.ts';
@@ -28,17 +29,17 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-function makePricingHub(
+async function makePricingHub(
   o: {
     pricing?: PricingOptions;
     settings?: Record<string, string | boolean | string[]>;
   } = {},
 ) {
   const settingsPath = join(tempDir('pricing-hub-'), 'settings.json');
-  const pricing = pricingFeature(o.pricing);
+  const pricing = pricingPlugin({ offline: false, ...o.pricing });
   const features = [pricing];
-  const modules = hubModules(features);
-  const settingsStore = new Settings(settingsPath, { modules });
+  const catalog = catalogModules(features);
+  const settingsStore = new Settings(settingsPath, { catalog });
   settingsStore.load();
   for (const [k, v] of Object.entries(o.settings ?? {})) {
     settingsStore.set(k, '', v);
@@ -51,8 +52,9 @@ function makePricingHub(
     logger: discard,
     machines,
     settings: settingsStore,
-    features,
+    catalog: features,
   });
+  await hub.ready;
   const stop = running(hub);
   cleanups.push(stop);
 
@@ -61,7 +63,7 @@ function makePricingHub(
 
   const testHub: TestHub = {
     hub,
-    settings: {},
+    settings: settingsStore,
     audit,
     request: (method, path, r = {}) => {
       const host = r.host ?? TEST_HOST;
@@ -74,7 +76,8 @@ function makePricingHub(
     },
   };
 
-  return { pricing, settingsStore, settingsPath, audit, hub, req, testHub };
+  const prices = hub.plugins.optional(active);
+  return { pricing: { active: () => prices.current()?.active() ?? unpriced() }, settingsStore, settingsPath, audit, hub, req, testHub };
 }
 
 function table(date: string) {
@@ -121,7 +124,7 @@ test('LiteLLM tiers, aliases and price changes use the downloaded data', () => {
 });
 test('manual refresh activates valid data immediately, discards invalid replacements and protects the mutation', async () => {
   let data = table('2026-12-31');
-  const { req, pricing, testHub } = makePricingHub({ pricing: { fetch: async () => Response.json(data) } });
+  const { req, pricing, testHub } = await makePricingHub({ pricing: { fetch: async () => Response.json(data) } });
   const refresh = () => req('/api/p/pricing/check', { method: 'POST' });
   expect((await refresh()).status).toBe(200);
   const version = pricing.active().version;
@@ -133,7 +136,7 @@ test('manual refresh activates valid data immediately, discards invalid replacem
 });
 test('offline blocks manual requests and custom prices before any fetch', async () => {
   let calls = 0;
-  const { req, pricing } = makePricingHub({
+  const { req, pricing } = await makePricingHub({
     pricing: {
       offline: true,
       fetch: async () => {
@@ -167,7 +170,7 @@ test('restarts reuse the last good snapshot and the hub scope', () => {
 
 extended('startup refresh retries invalid data and stops when disabled', async () => {
   let calls = 0;
-  const { pricing, settingsStore } = makePricingHub({
+  const { pricing, settingsStore } = await makePricingHub({
     pricing: { autoCheckIntervalMs: 100, fetch: async () => Response.json(++calls === 1 ? {} : table('2027-01-01')) },
   });
   await waitFor('a complete snapshot after retry', () => pricing.active().enabled);

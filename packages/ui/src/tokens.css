@@ -21,7 +21,6 @@
   --ds-git-added: #81b88b;
   --ds-git-conflict: #e4676b;
   --ds-git-deleted: #c74e39;
-  --ds-git-ignored: #8c8c8c;
   --ds-git-modified: #e2c08d;
   --ds-git-renamed: #73c991;
   --ds-git-untracked: #73c991;
@@ -80,7 +79,6 @@
   --ds-metric-radius-large: 10px;
   --ds-metric-radius-small: 4px;
   --ds-metric-radius-tiny: 2px;
-  --ds-metric-sidebar-width: 232px;
   --ds-size-control: 1.8462rem;
   --ds-size-control-small: 1.5385rem;
   --ds-size-header: 2.6154rem;
@@ -98,7 +96,6 @@
   --ds-font-size-lg: 1.0769rem;
   --ds-font-size-md: 0.9231rem;
   --ds-font-size-sm: 0.8462rem;
-  --ds-font-size-terminal: 1rem;
   --ds-font-size-xl: 1.2308rem;
   --ds-font-size-xs: 0.7692rem;
   --ds-font-portal-root: 15px;
@@ -138,7 +135,6 @@
   --ds-git-added: #587c0c;
   --ds-git-conflict: #ad0707;
   --ds-git-deleted: #ad0707;
-  --ds-git-ignored: #8e8e90;
   --ds-git-modified: #895503;
   --ds-git-renamed: #007100;
   --ds-git-untracked: #007100;

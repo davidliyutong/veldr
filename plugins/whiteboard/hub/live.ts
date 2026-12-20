@@ -10,8 +10,8 @@
 // it is known again after a reconnect. Locks live only here: a hub restart
 // ends them, and a page that closes lets go of its own.
 import { randomBytes } from 'node:crypto';
-import type { Page } from '../../../backend/kernel/pages.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
+import type { Page } from '../../../backend/plugin-api/channels.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
 import type { BoardFile, Drawer, LiveEvent, LivePosition, StrokeRefusal } from '../shared/contract.ts';
 import { isElement, LiveScene, sceneAppState } from './scene.ts';
 import type { WhiteboardPersistence, WhiteboardRecord } from './types.ts';

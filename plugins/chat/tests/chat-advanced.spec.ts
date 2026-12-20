@@ -1,3 +1,4 @@
+import { switchHot } from '../../../e2e/harness/settings.ts';
 // Advanced chat, agent transcript, dictation habits, and collaboration E2E:
 //   - Hidden earlier sessions (hide, Show Hidden, persistence, unhide, Undo)
 //   - Claude JSONL structuredPatch & MultiEdit diff-line jump into Monaco editor
@@ -376,7 +377,7 @@ test('composer project and Git branch badge opens folder menu, opens Git panel, 
 });
 
 test('AI settings deletes a single dictation habit with Undo and context menu while keeping others', async ({ app, instance }) => {
-  await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: true });
+  await switchHot(instance, 'ai', true);
   await instance.api('POST', '/api/p/ai/dictation/habits', {
     surface: 'chat',
     raw: 'deploy cube net ease',
@@ -438,7 +439,7 @@ test('AI settings deletes a single dictation habit with Undo and context menu wh
 
 test('Agent Collaboration managed config removes an older version while protecting the newest', async ({ app, instance }) => {
   gitConfig(instance);
-  await instance.api('PUT', '/api/settings', { key: 'plugins.collab.enabled', value: true });
+  await switchHot(instance, 'collab', true);
 
   const r1 = await instance.api<{ release: { version: string } }>('POST', '/api/p/collab/config/publish', {
     files: [{ path: 'rules/style.md', content: '# Style v1\n' }],
@@ -485,7 +486,7 @@ test('Agent Collaboration managed config removes an older version while protecti
 });
 
 test('running fake-agent chat gets Collaboration MCP re-injected via UI restart while keeping session', async ({ app, instance, term }) => {
-  await instance.api('PUT', '/api/settings', { key: 'plugins.collab.enabled', value: true });
+  await switchHot(instance, 'collab', true);
 
   // Start chat while workspace Collaboration MCP is still OFF.
   const pane = await newChat(app);
@@ -541,7 +542,7 @@ test('running fake-agent chat gets Collaboration MCP re-injected via UI restart 
 });
 
 test('Agent Collaboration stops multiple selected agents and Resume restores them for follow-up work', async ({ app, instance, term }) => {
-  await instance.api('PUT', '/api/settings', { key: 'plugins.collab.enabled', value: true });
+  await switchHot(instance, 'collab', true);
   const wsId = String((await term.layout()).workspaces?.[0]?.id ?? '');
   expect(wsId).not.toBe('');
   await instance.api('PUT', `/api/p/collab/workspaces/local/${encodeURIComponent(wsId)}`, { mcpEnabled: true });

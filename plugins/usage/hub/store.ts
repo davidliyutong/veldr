@@ -3,8 +3,8 @@
 // @state-input usage-files | Machine log scans supply report totals
 // @state-input price-sessions | A mismatched pricing revision invalidates estimates
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { hubDBBeside, openSharedFeature, type DB } from '../../../backend/shared/store/index.ts';
-import { History, type Kept } from './history.ts';
+import { hubDBBeside, openSharedFeature, type DB } from '../../../backend/plugin-api/store.ts';
+import { History, removeLocations, type Kept } from './history.ts';
 import { account } from '../protocol.ts';
 
 const FEATURE = 'usage';
@@ -287,6 +287,26 @@ export class Store {
         for (const k of evicted) db.run('DELETE FROM usage_machine_costs WHERE mc_key = ?', k);
       });
     });
+  }
+
+  /** Machine identity is only part of an account. Keep observations and alert receipts. */
+  forgetMachine(machine: string): void {
+    const feature = openSharedFeature(this.file, FEATURE, MIGRATIONS);
+    try {
+      if (!feature.writable) throw feature.newer;
+      feature.db.update((db) => {
+        db.run('DELETE FROM usage_machine_costs WHERE machine = ?', machine);
+        for (const row of db.all<{ key: string; view: Uint8Array | string }>('SELECT key, view FROM usage_accounts')) {
+          const raw = JSON.parse(rawBytes(row.view).toString('utf8'));
+          if (!keptView.safeParse(raw).success || raw.key !== row.key) throw Error('unreadable usage account');
+          if (!raw.machines || !removeLocations(raw, (id) => id === machine)) continue;
+          if (raw.machines.length) db.run('UPDATE usage_accounts SET view = ? WHERE key = ?', json(raw), row.key);
+          else db.run('DELETE FROM usage_accounts WHERE key = ?', row.key);
+        }
+      });
+    } finally {
+      feature.db.close();
+    }
   }
 
   /** Removes a machine's cost reports. */

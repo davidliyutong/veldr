@@ -14,7 +14,7 @@ import { flushNativeViews, resetNativeViews } from '@host/nativeViews';
 import { Notifications } from '@host/notifications';
 import { closeMenu, isItem, useMenu } from '@workspace/ui/contextMenu';
 import { forwardRequested } from '../api';
-import { useWebApps } from '../webApps';
+import { useWebApps } from '../../../webapps/ui/webApps';
 import { click, createFakeDesktopHost, fakeBrowserApi, flush, json, mountPane, type FakeDesktopHost, type Harness } from './browserHarness';
 
 let h: Harness | undefined;

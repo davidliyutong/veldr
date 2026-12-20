@@ -10,7 +10,6 @@ import { join } from 'node:path';
 import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
-export const NATIVE_DIR = join(REPO, 'dist', 'native');
 
 export type Helper = 'pty-holder' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick';
 

@@ -450,19 +450,6 @@
   text-decoration: underline;
   z-index: 3;
 }
-.split-ghost {
-  position: absolute;
-  pointer-events: none;
-  background: var(--accent);
-  z-index: 2;
-}
-.split-ghost.h {
-  width: 2px;
-}
-.split-ghost.v {
-  height: 2px;
-}
-
 .pane-held {
   flex: none;
   background: var(--bg-1);

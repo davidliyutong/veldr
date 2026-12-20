@@ -11,11 +11,11 @@
 // and the local engine, and writes nothing until the first change.
 import { createHmac, randomBytes } from 'node:crypto';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { changedOnDisk, missing, read, readPrivateJson, sameSig, write, type Sig } from '../../../backend/shared/host/userfile.ts';
-import type { FileLockOptions } from '../../../backend/shared/host/filelock.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { changedOnDisk, missing, read, readPrivateJson, sameSig, write, type Sig } from '../../../backend/plugin-api/userfile.ts';
+import type { FileLockOptions } from '../../../backend/plugin-api/filesystem.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { defaultRedactor } from '../../../backend/plugin-api/log.ts';
 import { AGENT_KINDS, API_TYPES, FIM_STYLES, ID_RE, LOCAL_ID, MAX_MODELS, MAX_NAME, MODEL_ID_RE, type Entry } from '../shared/types.ts';
 import { checkBaseUrl } from './url.ts';
 

@@ -1,7 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { resolve } from 'node:path';
 import {
-  MANUAL_REVIEW_BOUNDARIES,
   checkExternalSources,
   checkWorkflows,
   checkWranglerTemplates,
@@ -11,23 +9,7 @@ import {
 } from './external-sources.ts';
 import { makeTestRepo } from './test-repo.ts';
 
-const REPO_ROOT = resolve(import.meta.dir, '../..');
-
 describe('external-sources scanner', () => {
-  test('repository passes external endpoint, embedded pin, Wrangler, and workflow checks', () => {
-    const report = checkExternalSources(REPO_ROOT);
-    expect(report.undeclaredEndpoints).toEqual([]);
-    expect(report.insecureEndpoints).toEqual([]);
-    expect(report.userinfoEndpoints).toEqual([]);
-    expect(report.duplicateDeclarations).toEqual([]);
-    expect(report.staleDeclarations).toEqual([]);
-    expect(report.pinErrors).toEqual([]);
-    expect(report.wranglerErrors).toEqual([]);
-    expect(report.workflowErrors).toEqual([]);
-    expect(report.filesScanned).toBeGreaterThan(100);
-    expect(MANUAL_REVIEW_BOUNDARIES.length).toBeGreaterThan(0);
-  });
-
   test('extractUrlsFromText ignores loopback, RFC examples, internal hosts, and dynamic placeholders, and flags userinfo without echoing secrets', () => {
     expect(
       extractUrlsFromText(

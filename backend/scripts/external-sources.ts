@@ -323,7 +323,7 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       purpose: 'Local credential store namespace prefix (not a network fetch)',
     },
     {
-      file: 'plugins/whiteboard/ui/excalidrawPatch.ts',
+      file: 'renderer/src/lib/vendor/excalidraw/excalidrawPatch.ts',
       host: 'esm.sh',
       category: 'offline-guard',
       purpose: 'Build-time patch target stripping Excalidraw remote CDN font URLs for offline execution',

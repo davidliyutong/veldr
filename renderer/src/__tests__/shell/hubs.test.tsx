@@ -22,7 +22,8 @@ import {
   type PairOfferArgs,
   type PairOfferResult,
 } from '@workspace/desktop-contract';
-import { HubSwitcher, RemoteHubNotice } from '../../components/hubs';
+import { HubSwitcher } from '../../components/hubs/HubSwitcher';
+import { RemoteHubNotice } from '../../components/hubs/RemoteHubNotice';
 import { t } from '../../i18n';
 import { countdownText, looksLikePairingCode, removePairedHub } from '../../components/hubs/HubSwitcher';
 import { applySettings, loadSettings, setSetting, useSettings } from '../../core/settings';
@@ -657,6 +658,7 @@ describe('hubs UI components & remote settings split', () => {
       calls.push({ method, url, body });
       if (url === '/api/ui/settings' && method === 'GET') {
         return Response.json({
+          defsRev: 0,
           sections: [{ id: 'appearance', order: 1 }],
           definitions: [
             { key: 'appearance.theme', section: 'appearance', order: 1, owner: 'ui', scope: 'app', type: 'string', default: 'dark' },
@@ -669,6 +671,7 @@ describe('hubs UI components & remote settings split', () => {
       }
       if (url === '/api/backend/settings' && method === 'GET') {
         return Response.json({
+          defsRev: 0,
           sections: [{ id: 'machines', order: 2 }],
           definitions: [
             { key: 'machines.autoConnect', section: 'machines', order: 1, owner: 'backend', scope: 'app', type: 'bool', default: true },
@@ -680,10 +683,10 @@ describe('hubs UI components & remote settings split', () => {
         });
       }
       if (url === '/api/ui/settings' && method === 'PUT') {
-        return Response.json({ values: { 'appearance.theme': { value: 'dark', source: 'global' } }, problems: [] });
+        return Response.json({ defsRev: 0, values: { 'appearance.theme': { value: 'dark', source: 'global' } }, problems: [] });
       }
       if (url === '/api/backend/settings' && method === 'PUT') {
-        return Response.json({ values: { 'machines.autoConnect': { value: true, source: 'global' } }, problems: [] });
+        return Response.json({ defsRev: 0, values: { 'machines.autoConnect': { value: true, source: 'global' } }, problems: [] });
       }
       return Response.json({ error: 'unexpected' }, { status: 404 });
     });
@@ -706,7 +709,7 @@ describe('hubs UI components & remote settings split', () => {
     expect(useSettings.getState().values['appearance.theme']?.value).toBe('dark');
 
     // Partial WS updates with owner filter never clobber the other half.
-    applySettings({ values: { 'appearance.theme': { value: 'system', source: 'global' } }, problems: [] }, 'ui');
+    applySettings({ defsRev: 0, values: { 'appearance.theme': { value: 'system', source: 'global' } }, problems: [] }, 'ui');
     expect(useSettings.getState().values['appearance.theme']?.value).toBe('system');
     expect(useSettings.getState().values['machines.autoConnect']?.value).toBe(true);
   });
@@ -716,6 +719,7 @@ describe('hubs UI components & remote settings split', () => {
 
     // Reset settings store to fresh boot state (empty defs).
     useSettings.setState({
+      ...useSettings.getInitialState(),
       loaded: false,
       sections: [],
       defs: [],
@@ -729,6 +733,7 @@ describe('hubs UI components & remote settings split', () => {
     //    keys must NOT overwrite ui-owned `appearance.theme` (falls back to registry.settingOwners).
     applySettings(
       {
+        defsRev: 0,
         values: {
           'appearance.theme': { value: 'dark', source: 'global' },
           'machines.download': { value: false, source: 'global' },
@@ -746,6 +751,7 @@ describe('hubs UI components & remote settings split', () => {
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (url === '/api/ui/settings' && (!init?.method || init.method === 'GET')) {
         return Response.json({
+          defsRev: 0,
           sections: [{ id: 'appearance', order: 1 }],
           definitions: [
             { key: 'appearance.theme', section: 'appearance', order: 1, owner: 'ui', scope: 'app', type: 'string', default: 'dark' },
@@ -759,6 +765,7 @@ describe('hubs UI components & remote settings split', () => {
       if (url === '/api/backend/settings' && (!init?.method || init.method === 'GET')) {
         if (!backendOnline) return Response.json({ error: 'hub_disconnected' }, { status: 503 });
         return Response.json({
+          defsRev: 0,
           sections: [{ id: 'machines', order: 2 }],
           definitions: [
             { key: 'machines.download', section: 'machines', order: 1, owner: 'backend', scope: 'app', type: 'bool', default: true },
@@ -770,7 +777,7 @@ describe('hubs UI components & remote settings split', () => {
         });
       }
       if (url === '/api/ui/settings' && init?.method === 'PUT') {
-        return Response.json({ values: { 'appearance.theme': { value: 'dark', source: 'global' } }, problems: [] });
+        return Response.json({ defsRev: 0, values: { 'appearance.theme': { value: 'dark', source: 'global' } }, problems: [] });
       }
       return Response.json({ error: 'unexpected' }, { status: 404 });
     });
@@ -787,10 +794,11 @@ describe('hubs UI components & remote settings split', () => {
     expect(secondOk).toBe(true);
     expect(useSettings.getState().defs.some((d) => d.key === 'machines.download')).toBe(true);
 
-    // Even with defs cleared again, setSetting('appearance.theme', ...) routes to /api/ui/settings via registry fallback.
-    useSettings.setState({ defs: [] });
-    const err = await setSetting('appearance.theme', 'dark');
-    expect(err).toBeUndefined();
-    expect(useSettings.getState().values['appearance.theme']?.value).toBe('dark');
+    // A removed definition cannot be resurrected from the build registry.
+    applySettings({ defsRev: 1, definitions: [], sections: [], values: {} }, 'ui');
+    applySettings({ defsRev: 0, values: { 'appearance.theme': { value: 'system', source: 'global' } } }, 'ui');
+    expect(await setSetting('appearance.theme', 'dark')).toBeTruthy();
+    expect(useSettings.getState().values['appearance.theme']).toBeUndefined();
+    expect(useSettings.getState().values['machines.download']?.value).toBe(true);
   });
 });

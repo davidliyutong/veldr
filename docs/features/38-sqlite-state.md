@@ -12,6 +12,10 @@ The features need transactions and crash safety without a compiled addon, on hom
 
 `open` and `openShared` of `backend/shared/store` use `node:sqlite`, which Bun and the desktop app's Node both have. Rejected: a native SQLite module, a compiled addon per platform. No two processes of different roles write one database (the hub's, a machine agent's, the chat host's), and several features of one owner share its database, each versioning its own tables. Non-goals: a database shared by processes of different roles, and replication.
 
+### Plugin state
+
+The hub owns installation records. The workspace Extension Host opens one SQLite database per plugin ID on this host. Updates keep the same database so an independent release can migrate its own tables without migrating the hub. Keep user settings in the settings service, and large files and replaceable cache entries in separate plugin directories so uninstall can discard the cache safely.
+
 ### Off the event loop
 
 Keep synchronous `node:sqlite` work off the event loop for the hub and machine state databases. Pairing registration is a bounded synchronous operation. Store the device and consume its pending request in one durable transaction. Only publish the key for handshakes after commit.

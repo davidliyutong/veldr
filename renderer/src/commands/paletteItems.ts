@@ -94,7 +94,7 @@ function commandEntries(detached: boolean): PaletteEntry[] {
   return useKeys.getState().commands.flatMap((c) => {
     if (HIDDEN.test(c.id) || c.gestures || (detached && !isDetachedCommandAllowed(c.id))) return [];
     const command = bindCommand(c.id);
-    if (!command.enabled) return [];
+    if (!command.enabled || (c.installed && !command.def)) return [];
     return [
       { id: `cmd:${c.id}`, label: commandLabel(c.id, undefined, command.def), hint: keyHint(c.id) || undefined, run: () => command.run() },
     ];

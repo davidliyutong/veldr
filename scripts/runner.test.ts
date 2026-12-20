@@ -492,8 +492,8 @@ describe('test-changed selection', () => {
   });
 
   test('a plugin build hook selects its own renderer suite without server integration', () => {
-    const plan = planChangedTests(['plugins/whiteboard/build.ts']);
-    expect(plan.selections.find((s) => s.suite === 'web')?.tests).toContain('plugins/whiteboard/ui/__tests__/whiteboardPatch.test.ts');
+    const plan = planChangedTests(['plugins/search/build.ts']);
+    expect(plan.selections.find((s) => s.suite === 'web')?.tests).toContain('plugins/search/ui/__tests__/searchRenderCount.test.tsx');
     expect(plan.checks.some((c) => c.command === 'make it')).toBe(false);
     expect(plan.checks.some((c) => c.command === 'pnpm -C renderer run build')).toBe(true);
   });
@@ -568,12 +568,12 @@ describe('test-changed selection', () => {
   });
 
   test('traces a shared Web App contract to all three consumers', () => {
-    const plan = planChangedTests(['plugins/browser/shared/contract.ts']);
+    const plan = planChangedTests(['plugins/webapps/shared/contract.ts']);
     expect(plan.selections.flatMap((s) => s.tests)).toEqual(
       expect.arrayContaining([
-        'plugins/browser/hub/__tests__/webapps.test.ts',
+        'plugins/webapps/hub/__tests__/webapps.test.ts',
         'desktop/src/webAppIcons.test.ts',
-        'plugins/browser/ui/__tests__/browserAppIcons.test.tsx',
+        'plugins/webapps/ui/__tests__/appIcons.test.tsx',
       ]),
     );
   });
@@ -653,7 +653,7 @@ describe('test-changed selection', () => {
   });
 
   test('evidence never counts predictions, skipped suites or unseen tests as passed', () => {
-    const plan = planChangedTests(['scripts/test-changed.ts', 'backend/scripts/describe-hub.test.ts']);
+    const plan = planChangedTests(['scripts/test-changed.ts', 'backend/scripts/hub-boundaries.test.ts']);
     const evidence = (counts?: { passed: number; skipped: number; failed: number }) =>
       executionEvidence(plan, [
         {

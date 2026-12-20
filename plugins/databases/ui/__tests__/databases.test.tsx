@@ -34,7 +34,7 @@ import {
   valueToInput,
   type DbObject,
 } from '../api';
-import { hasSqliteExtension, hasSqliteHeader, sniffSqliteFile, SQLITE_HEADER } from '../sqliteFile';
+import { hasSqliteExtension, hasSqliteHeader, sniffSqliteFile, SQLITE_HEADER } from '@host/sqliteSniff';
 import { connectionViewFields, connIdOf, DATABASES_PLUGIN, databaseViewTitle, sqlitePathOf, sqliteViewFields } from '../view';
 import {
   cellKind,

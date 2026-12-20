@@ -60,8 +60,8 @@ function setup() {
 }
 
 describe('ui routes', () => {
-  test('legacy UI cleanup leaves backend issues on the local hub alone', async () => {
-    const { call, audited, uiPushed, settings, stop } = setup();
+  test('the UI owner never exposes backend file issues or their cleanup tokens', async () => {
+    const { call, uiPushed, settings, stop } = setup();
     mkdirSync(dirname(settings.path), { recursive: true, mode: 0o700 });
     writeFileSync(settings.path, '{\n  // kept\n  "s.mode": "y",\n  "old.ui.key": 1,\n  "[machine:m1]": {"gone": 2}\n}\n');
     const future = new Date(Date.now() + 60_000);
@@ -71,14 +71,13 @@ describe('ui routes', () => {
 
     const before = readFileSync(settings.path, 'utf8');
     const beforePush = uiPushed.length;
-    const r = await call('DELETE', '/api/ui/settings/unknown');
+    const r = await call('GET', '/api/ui/settings');
     expect(r.status).toBe(200);
     expect(Object.keys(r.body.values)).toEqual(['s.mode']);
     expect(r.body.values['s.mode']).toEqual({ value: 'y', source: 'global' });
     expect(r.body.problems).toEqual([]);
     expect(readFileSync(settings.path, 'utf8')).toBe(before);
     expect(uiPushed).toHaveLength(beforePush);
-    expect(audited.at(-1)).toEqual({ event: 'settings.remove_unknown', fields: { removed: 0, status: 200 } });
     stop();
   });
 

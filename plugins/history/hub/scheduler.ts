@@ -9,11 +9,11 @@
 // failure up to clearRetryMaxMs, and at once when the machine connects
 // again.
 import { type HistoryCaptureParams } from '../protocol.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { retryDelay } from '../../../backend/shared/lib/wait.ts';
-import type { Audit } from '../../../backend/kernel/audit.ts';
-import type { Settings } from '../../../backend/kernel/config/settings/index.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { retryDelay } from '../../../backend/plugin-api/async.ts';
+import type { Audit } from '../../../backend/plugin-api/log.ts';
+import type { PluginSettings } from '../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import { LIMITS } from './settings.ts';
 
 export interface Timing {
@@ -47,8 +47,7 @@ export interface SchedulerOptions {
   onReadyChange?: (wake: (machine: string, ready: boolean) => void) => () => void;
   /** Wakes the scheduler when a machine's terminal core becomes ready. */
   onTerminalCoreReady?: (wake: (machine: string) => void) => () => void;
-  settings: Settings;
-  enabled: () => boolean;
+  settings: Pick<PluginSettings, 'bool' | 'number' | 'onChange'>;
   audit: Audit;
   logger: Logger;
   now?: () => number;
@@ -182,11 +181,9 @@ export class Scheduler {
     };
   }
 
-  /** Whether machine m keeps snapshots: history.capture with the feature
-   * on. The feature turned off counts as the setting turned off: its
-   * machines' snapshots go too. */
+  // Only changing capture while the scheduler is running clears snapshots.
   private keeps(m: string): boolean {
-    return this.o.enabled() && this.o.settings.bool('history.capture', m);
+    return this.o.settings.bool('history.capture', m);
   }
 
   /** Notes whether machine m keeps snapshots. Its snapshots are to be

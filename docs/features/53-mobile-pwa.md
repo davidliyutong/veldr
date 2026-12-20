@@ -1,6 +1,8 @@
 # 53 · Mobile PWA
 
-A [paired phone](08-web-access-and-security.md) has full control of the hub and its machines, including phones paired before Hub API 3. The mobile interface presents a subset of operations.
+A [paired phone](08-web-access-and-security.md) has full control of the hub and its machines. The mobile interface presents a subset of operations.
+
+The phone and desktop share the [plugin state reader](../../packages/client-core/src/plugins.ts). A live update can arrive before the initial read finishes. Accept only newer revisions from the connected hub and boot. Show chat costs only once the hub reports pricing active.
 
 ## Navigation
 

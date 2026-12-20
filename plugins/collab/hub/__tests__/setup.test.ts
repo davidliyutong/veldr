@@ -7,26 +7,29 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import { join } from 'node:path';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
-import {
-  Settings,
-  defineModule,
-  int as intSetting,
-  number as numSetting,
-  text as textSetting,
-} from '../../../../backend/kernel/config/settings/index.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
+import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import type { Peer } from '../../../../backend/kernel/http/env.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
 import type { Dialer } from '../../../../backend/kernel/machines/machine.ts';
-import { fakeAgent, memoryAudit, running, sshSpec, testMachines, waitFor, type FakeAgent } from '../../../../backend/kernel/testing.ts';
+import {
+  withDependencies,
+  fakeAgent,
+  memoryAudit,
+  running,
+  sshSpec,
+  testMachines,
+  waitFor,
+  type FakeAgent,
+} from '../../../../backend/kernel/testing.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { readLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { watchConfigFolders, type ConfigWatch } from '../configWatch.ts';
-import { collabFeature, type CollabOptions } from '../index.ts';
+import { collabPlugin, type CollabOptions } from '../index.ts';
 import { askHub, relayToHubs, type Rpc } from '../../machine/relay.ts';
 import { ManagedConfigRepo } from '../../shared/managedConfig.ts';
 import { KNOWN_SESSION } from '../../protocol.ts';
@@ -77,7 +80,7 @@ async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabO
     close: async (_node, id) => void calls.push(`close ${id}`),
   };
   let t = 1_000_000;
-  const feature = collabFeature({
+  const feature = collabPlugin({
     dbPath: join(dir, 'hub.db'),
     configRepoDir: join(dir, 'collab-config'),
     hubId: 'hub_s',
@@ -95,54 +98,19 @@ async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabO
     return { session: agent.session, platform: 'test/test' };
   };
   const machines = testMachines([sshSpec('gpu')], { dial });
-  const testChatModule = defineModule({
-    sections: [{ id: 'chat', order: 1 }],
-    settings: {
-      'chat.contextWindowTokens': intSetting({
-        owner: 'backend',
-        default: 0,
-        min: 0,
-        max: 10_000_000,
-        scope: 'machine',
-        section: 'chat',
-        order: 1,
-      }),
-      'chat.autoCompactRatio': numSetting({
-        owner: 'backend',
-        default: 0,
-        min: 0,
-        max: 0.99,
-        scope: 'machine',
-        section: 'chat',
-        order: 2,
-      }),
-      'chat.globalInstructions': textSetting({ owner: 'backend', default: '', scope: 'machine', section: 'chat', order: 3 }),
-      'purpose.chat.codex': textSetting({ owner: 'backend', default: 'codex/', scope: 'app', section: 'chat', order: 4 }),
-      'purpose.chat.claude': textSetting({ owner: 'backend', default: 'claude/', scope: 'app', section: 'chat', order: 5 }),
-      'chat.lastModel.codex': textSetting({ owner: 'backend', default: '', scope: 'app', section: 'chat', order: 6 }),
-    },
-  });
-  const settings = new Settings('', {
-    modules: [...hubModules([feature]), testChatModule],
-  });
+  const features = withDependencies([feature]);
+  const settings = new Settings('', { catalog: catalogModules(features) });
+  settings.set('plugins.chat.enabled', '', false);
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: memoryAudit().audit,
     logger: discard,
     machines,
     settings,
-    features: [feature],
+    catalog: features,
   });
-  // The hub's services (following the managed config's folders) run only
-  // when a test follows them; the hub's end then ends the collaboration.
-  const stop = o.watchConfig ? running(hub) : running(machines);
-  cleanups.push(async () => {
-    if (o.watchConfig) return stop();
-    void stop();
-    feature.service()?.disableAll();
-    feature.service()?.dispose();
-    feature.service()?.store.close();
-  });
+  cleanups.push(running(hub));
+  await hub.ready;
   await waitFor('the node', () => machines.get('gpu')?.ready === true);
   const service = feature.service()!;
   const told: Record<string, unknown>[] = [];
@@ -202,7 +170,7 @@ async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabO
       { full: o.full ?? false, stale: o.stale ?? false },
     );
   const view = (id: string) => service.agentViews().find((s) => s.sessionId === id);
-  return { dir, service, settings, req, relay, node, chat, chats, states, view, calls, told, advance: (ms: number) => (t += ms) };
+  return { dir, service, settings, machines, req, relay, node, chat, chats, states, view, calls, told, advance: (ms: number) => (t += ms) };
 }
 
 describe("whether a chat's agent has its collaboration server", () => {
@@ -554,8 +522,12 @@ describe('a version activated, then deactivated', () => {
     });
     expect(h.service.store.listNodeActivations()).toMatchObject([{ nodeId: 'gpu', activeVersion: null }]);
     expect(h.told.findLast((d) => d.kind === 'config_activated')).toMatchObject({ activation: { nodeId: 'gpu', activeVersion: null } });
-    // A node of an earlier build cannot: said by its code.
-    const old = await h.req('POST', '/api/p/collab/config/deactivate', { nodeIds: ['old'] });
+    const deactivate = () => h.req('POST', '/api/p/collab/config/deactivate', { nodeIds: ['old'] });
+    expect((await deactivate()).status).toBe(404);
+    // Only a configured machine can report an unsupported operation.
+    const machine = await h.machines.add({ id: 'old', label: 'old', target: 'old' });
+    await waitFor('the earlier node', () => machine.ready);
+    const old = await deactivate();
     expect(old.status).toBe(409);
     expect(await old.json()).toMatchObject({ error: 'outdated' });
   });
@@ -696,6 +668,11 @@ describe('managed config hub authority & harnessReports', () => {
         detail: '800000',
       });
       expect(cfgJson.harnessReports.agy!.find((i) => i.feature === 'rules')?.status).toBe('preamble_injected');
+
+      h.settings.set('chat.lastModel.codex', '', 'gpt-5.4');
+      h.settings.set('purpose.chat.codex', '', 'codex/@last');
+      const preview = (await (await h.req('GET', '/api/p/collab/config')).json()) as typeof cfgJson;
+      expect(preview.harnessReports.codex!.find((i) => i.feature === 'context_window')?.detail).toBe('unknown_model_max_window');
 
       // Before enabling workspace & activating node, managedConfigState fails closed.
       expect(h.service.managedConfigState('gpu', 'ws1')).toEqual({ enabled: false, version: '' });

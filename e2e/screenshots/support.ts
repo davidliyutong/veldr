@@ -26,7 +26,10 @@ export async function prepare(page: Page, instance: Instance) {
     const setUi = async (key: string, value: unknown) => {
       const r = await fetch('/api/ui/settings', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Settings-Defs-Rev': String((await (await fetch('/api/ui/settings')).json()).defsRev),
+        },
         body: JSON.stringify({ key, value, machine: '' }),
       });
       if (!r.ok) throw new Error(`PUT /api/ui/settings ${key}: ${r.status} ${await r.text()}`);
@@ -157,7 +160,7 @@ export async function installMonitorData(page: Page) {
 /** The usage panel's data, dated around demo.ts's day: for an app on the
  * demo clock (appOptions.fixedTime). */
 export async function installUsageData(page: Page, instance: Instance) {
-  await instance.api('PUT', '/api/settings', { key: 'usage.refresh', value: 'manual' });
+  await instance.api('PUT', '/api/backend/settings', { key: 'usage.refresh', value: 'manual' });
   await installJsonFetchMock(page, [
     { pattern: '^/api/p/usage$', body: usageSnapshot },
     { pattern: '^/api/p/usage/cost$', body: costReport },

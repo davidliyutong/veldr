@@ -4,6 +4,7 @@ import { workingCopies } from '../editor/workingCopy';
 // this version lacks it or its view, the pane says so and keeps its place.
 import { useCallback, useSyncExternalStore, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Eye, Puzzle } from 'lucide-react';
+import { useHubPlugins, pluginRow } from '../core/hubPlugins';
 import { enablePlugin } from '../plugin-host/switch';
 import { actions } from '../actions';
 import { registerPane } from '@workspace/terminal/panes';
@@ -51,7 +52,9 @@ export const PluginPane = memo(function PluginPane({
   const ref = useRef<HTMLDivElement>(null);
   // Re-rendered when a plugin is turned on or off, or finishes lazy-loading.
   useActivePlugins();
-  const state = paneViewState(view, m);
+  const retained = useHubPlugins((s) => s.retained.has(view.plugin));
+  const current = paneViewState(view, m);
+  const state = retained && current.kind === 'off' ? { kind: 'shown' as const, def: current.def } : current;
   const uri = ('def' in state && state.def.doc?.(m, view)) || '';
   const subscribe = useCallback((fn: () => void) => (uri ? workingCopies.onReplacement(uri, fn) : () => {}), [uri]);
   const generation = useSyncExternalStore(subscribe, () => workingCopies.generation(uri));
@@ -98,7 +101,15 @@ export const PluginPane = memo(function PluginPane({
   const [header] = useState(createPaneHeaderStore);
   useLayoutEffect(() => registerPaneHeader(paneHeaderKey(m, pane), header), [m, pane, header]);
   return (
-    <div ref={ref} className="plugin-pane" tabIndex={-1} onMouseDownCapture={activate} onFocusCapture={activate}>
+    <div
+      ref={ref}
+      aria-busy={retained}
+      inert={retained}
+      className="plugin-pane"
+      tabIndex={-1}
+      onMouseDownCapture={activate}
+      onFocusCapture={activate}
+    >
       {state.kind === 'shown' || state.kind === 'suspended' ? (
         <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} resetKey={JSON.stringify(view)}>
           {state.kind === 'shown' && (
@@ -136,12 +147,13 @@ function PaneAbsent({
   state: Extract<PaneViewState, { kind: 'off' | 'noView' | 'noPlugin' }>;
 }) {
   const name = pluginName(plugin);
+  const slot = useHubPlugins((s) => pluginRow(plugin, s));
   return (
     <div className="plugin-pane-off">
       <EmptyState
         icon={<Puzzle />}
         action={
-          state.kind === 'off'
+          state.kind === 'off' && (!slot || !slot.desired || slot.state.kind === 'active')
             ? {
                 label: t('plugins.paneTurnOn', { plugin: name }),
                 onPress: () =>
@@ -154,7 +166,9 @@ function PaneAbsent({
         secondary={{ label: t('command.pane.close'), onPress: () => void actions.closePane(m, pane) }}
       >
         {state.kind === 'off'
-          ? t('plugins.paneOff', { plugin: name })
+          ? slot && slot.state.kind !== 'off' && slot.state.kind !== 'active'
+            ? t('error.plugin_unavailable')
+            : t('plugins.paneOff', { plugin: name })
           : state.kind === 'noView'
             ? t('plugins.viewUnknown')
             : t('plugins.paneUnknown', { plugin: name })}

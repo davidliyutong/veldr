@@ -1,8 +1,8 @@
 // @state collaboration-sessions | Hub, workspace and authenticated session | transfer, close or workspace removal | follow the committed successor and child links | prune expired closed sessions with their agent objects | Collaboration session ownership
 // @state-input collaboration-workspaces | Removing a workspace ends its sessions
 import { randomBytes } from 'node:crypto';
-import { OWNER_USER } from '../../../../backend/kernel/access/types.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { OWNER_USER } from '../../../../backend/plugin-api/access.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import {
   isFirstWaveAgentKind,
   type CollabMessage,

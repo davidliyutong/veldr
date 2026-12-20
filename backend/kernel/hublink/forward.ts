@@ -6,13 +6,12 @@ import { DuplexEndTracker } from '#shared/proto/hublink/duplex.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
 import type { Audit } from '../audit.ts';
-import type { FeatureContext } from '../feature.ts';
 import type { PairedDevice } from '../devices/index.ts';
 import { failOf } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
 import type { Machines } from '../machines/manager.ts';
 
-export const FORWARD_CAPABILITY = 'forward.stream';
+export { FORWARD_CAPABILITY } from '#shared/proto/hublink/hello.ts';
 const MAX_CHUNK_BYTES = 32 * 1024;
 
 export interface ForwardTargetStream {
@@ -47,10 +46,10 @@ export function parseForwardOpen(payload: Uint8Array): ForwardOpenParams | null 
   return r.success ? { m: r.data.m, port: r.data.port } : null;
 }
 
-export interface ForwardProvider extends Pick<FeatureContext, 'enabled' | 'onEnabledChange'> {
-  readonly owner: string;
-  readonly dial: ForwardDialer;
-}
+export type ForwardProvider = { readonly owner: string } & (
+  | { error: 'plugin_disabled' | 'plugin_unavailable' | 'plugin_failed' }
+  | { run(serve: (dial: ForwardDialer, signal: AbortSignal) => Promise<void>): Promise<void> }
+);
 
 export interface ServeForwardDeps {
   readonly device: PairedDevice;
@@ -73,13 +72,24 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     return;
   }
 
-  const who = { user: deps.device.user };
   const { provider } = deps;
-  if (!provider || !provider.enabled()) {
-    stream.cancel(CancelCode.REFUSED, provider ? 'plugin_disabled' : 'forward_unavailable');
+  if (!provider || 'error' in provider) {
+    stream.cancel(CancelCode.REFUSED, provider ? provider.error : 'forward_unavailable');
     return;
   }
 
+  await provider.run((dial, signal) => relay(stream, deps, target, provider.owner, dial, signal));
+}
+
+async function relay(
+  stream: MuxStream,
+  deps: ServeForwardDeps,
+  target: ForwardOpenParams,
+  owner: string,
+  dial: ForwardDialer,
+  signal: AbortSignal,
+) {
+  const who = { user: deps.device.user };
   const machine = deps.machines.get(target.m);
   if (!machine) {
     stream.cancel(CancelCode.REFUSED, 'unknown_machine');
@@ -89,12 +99,11 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   // Pause inbound stream data until the target loopback connection opens.
   stream.pause();
   const abort = new AbortController();
-  let stopWatching: (() => void) | undefined;
   let remoteConn: ForwardTargetStream | undefined;
   const done = new Promise<void>((resolve) => abort.signal.addEventListener('abort', () => resolve(), { once: true }));
 
   const tracker = new DuplexEndTracker((outcome) => {
-    stopWatching?.();
+    signal.removeEventListener('abort', onRetire);
     deps.sessionSignal.removeEventListener('abort', onSessionAbort);
     abort.abort();
     try {
@@ -107,6 +116,12 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     }
   });
 
+  const onRetire = () =>
+    tracker.cancel({
+      cancelStream: true,
+      code: CancelCode.REFUSED,
+      reason: signal.reason === 'off' ? 'plugin_disabled' : 'plugin_unavailable',
+    });
   const onSessionAbort = () => tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'session closed' });
   if (deps.sessionSignal.aborted) {
     onSessionAbort();
@@ -114,13 +129,12 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   }
   deps.sessionSignal.addEventListener('abort', onSessionAbort, { once: true });
 
-  stopWatching = provider.onEnabledChange((enabled) => {
-    if (!enabled) tracker.cancel({ cancelStream: true, code: CancelCode.REFUSED, reason: 'plugin_disabled' });
-  });
+  if (signal.aborted) return void onRetire();
+  signal.addEventListener('abort', onRetire, { once: true });
   stream.onCancel(() => tracker.cancel({ cancelStream: false, reason: 'stream cancelled' }));
 
   try {
-    remoteConn = await provider.dial(machine, target.port, abort.signal);
+    remoteConn = await dial(machine, target.port, abort.signal);
     if (tracker.finished) {
       remoteConn.close();
       return;
@@ -128,7 +142,7 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   } catch (err) {
     if (tracker.finished) return;
     const f = failOf(err);
-    deps.audit.log(who, provider.owner + '.forward', {
+    deps.audit.log(who, owner + '.forward', {
       machine: target.m,
       port: target.port,
       device: deps.device.id,
@@ -145,7 +159,7 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     return;
   }
 
-  deps.audit.log(who, provider.owner + '.forward', {
+  deps.audit.log(who, owner + '.forward', {
     machine: target.m,
     port: target.port,
     device: deps.device.id,
@@ -203,6 +217,5 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   };
 
   stream.resume();
-  void pumpOutbound();
-  await done;
+  await Promise.all([pumpOutbound(), done]);
 }

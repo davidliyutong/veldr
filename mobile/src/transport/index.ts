@@ -54,7 +54,6 @@ export {
 } from './hublink.ts';
 
 export {
-  ABNORMAL_CLOSE,
   BridgeError,
   hubHost,
   hublinkChannel,

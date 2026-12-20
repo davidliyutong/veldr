@@ -20,6 +20,7 @@ import { BasketPanel } from './BasketPanel';
 import { addIcon, addWithToast, BASKET_PANEL, basketCommands, handIcon, selectionRef } from './commands';
 import { baseName } from './context';
 import { handMenu, pickAndHand } from './hand';
+import { basketExtension } from './extension';
 import { followOtherWindows } from './state';
 import { BasketStatusItem } from './StatusItem';
 
@@ -49,6 +50,7 @@ export const basketPlugin: PluginDef = {
     stop?.();
     const offs = [
       followOtherWindows(),
+      basketExtension.dispose,
       registerSelectionAction({
         id: 'basket.hand',
         label: 'basket.handSelection',
@@ -70,3 +72,5 @@ export const basketPlugin: PluginDef = {
     stop = undefined;
   },
 };
+
+export { basketPlugin as plugin };

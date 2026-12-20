@@ -1,0 +1,118 @@
+{
+  "routes": [
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/auth",
+      "kind": "ws"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/auth/login",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/auth/login",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/auth/secret",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/auth/secret",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/enabled",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/label",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/target",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/machines",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/machines",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/machines/known-hosts",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/machines/known-hosts/:id",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/machines/order",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/machines/resume",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/perf",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/ssh/hosts",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [
+      "retry",
+      "stop"
+    ],
+    "out": [
+      "agent",
+      "machine",
+      "machines"
+    ]
+  },
+  "errorCodes": [
+    "conflict",
+    "failed",
+    "forbidden",
+    "host_key_mismatch",
+    "invalid",
+    "invalid_target",
+    "login_gone",
+    "not_found",
+    "not_ssh",
+    "save",
+    "ssh_login_unsupported",
+    "unavailable",
+    "upgrade_required"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

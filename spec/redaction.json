@@ -55,15 +55,6 @@
     "x-amz-security-token",
     "x-amz-signature"
   ],
-  "sensitiveHeaders": [
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-csrf-token",
-    "x-api-key",
-    "x-goog-api-key"
-  ],
   "patterns": [
     {
       "name": "private_key_pem",

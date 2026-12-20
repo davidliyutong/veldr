@@ -1,6 +1,6 @@
 // The vault's settings (its page in Settings, under the plugins): auto-lock,
 // biometric unlock window, and what run_with_env's commands may take.
-import { defineModule, int } from '../../../backend/kernel/config/settings/index.ts';
+import { defineModule, int } from '../../../backend/plugin-api/settings.ts';
 
 const number = (def: number, min: number, max: number, order: number, group?: string, atMost?: string) =>
   int({ owner: 'backend', default: def, min, max, section: 'vault', order, ...(group ? { group } : {}), ...(atMost ? { atMost } : {}) });

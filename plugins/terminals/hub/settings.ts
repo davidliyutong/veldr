@@ -2,7 +2,7 @@
 // machines inherit SSH_CONNECTION/SSH_CLIENT (terminal.sshEnv) and which
 // terminal core a machine starts when none runs (machines.terminalCore).
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { bool, defineModule, enumOf } from '../../../backend/kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf } from '../../../backend/plugin-api/settings.ts';
 
 /** Read by the hub: whether the new terminals of an ssh machine get the
  * variables of its ssh session (SSH_CONNECTION, SSH_CLIENT). */

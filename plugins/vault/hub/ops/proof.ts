@@ -1,8 +1,8 @@
 // Desktop/WebAuthn authenticator enrollment, guard/unlock UI projections, and
 // biometric/enclave/PRF unlock operations.
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import type { Ctx } from '../../../../backend/kernel/http/env.ts';
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { b64url, isCode, unb64, unb64url, VaultError } from '../crypto.ts';
 import { desktopOf, relayAD, type Desktop } from '../desktop.ts';
 import type { Nonce } from '../gate.ts';

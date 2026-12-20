@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { UI } from '../../../../backend/kernel/config/ui/index.ts';
-import { settings as machinesSettings } from '../../../machines/hub/settings.ts';
+import { settings as machinesSettings } from '../../../../backend/kernel/machines/settings.ts';
 import { SSH_ENV, TERMINAL_CORE, TERMINAL_CORES, settings } from '../settings.ts';
 
 describe('terminals settings', () => {
@@ -16,7 +16,6 @@ describe('terminals settings', () => {
       scope: 'remote-machine',
       section: 'terminal',
       group: 'behavior',
-      order: 105,
       default: true,
     });
 
@@ -25,7 +24,6 @@ describe('terminals settings', () => {
       owner: 'backend',
       scope: 'machine',
       section: 'machines',
-      order: 60,
       default: 'auto',
       enum: [...TERMINAL_CORES],
       effect: 'coreStart',

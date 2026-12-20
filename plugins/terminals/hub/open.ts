@@ -1,6 +1,6 @@
 // term.open originates on a node. Validate and rate-limit the request,
 // then let the window that last typed in that terminal open the files.
-import { Bucket } from '../../../backend/shared/lib/bucket.ts';
+import { Bucket } from '../../../backend/plugin-api/async.ts';
 import {
   OpenAction,
   OpenCode,
@@ -9,9 +9,9 @@ import {
   writeLine,
   type Header,
   type Reply,
-} from '../../../backend/shared/proto/agentproto/index.ts';
-import { closeStream } from '../../../backend/shared/proto/yamux.ts';
-import type { AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
+} from '../../../backend/plugin-api/agentproto.ts';
+import { closeStream } from '../../../backend/plugin-api/streams.ts';
+import type { AgentStream } from '../../../backend/plugin-api/machines.ts';
 import type { Switchboard } from './switchboard.ts';
 
 /** The opens a machine may ask for in a burst, and the time each is

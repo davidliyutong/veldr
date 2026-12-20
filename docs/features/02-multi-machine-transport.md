@@ -36,6 +36,8 @@ Forget a rejected answer to avoid account lockout during retries. If SSH failed 
 
 ### The machines file
 
+Only explicit removal or replacement authorizes persistent plugin cleanup. Save the [cleanup record](../deployment.md#remote-resources) in the same machines file update, even for a temporary SSH machine. Block reuse of the old ID and drain its writers before calling every storage owner. Clear the record only after all owners succeed and the file still matches. A missing entry, unreadable file, filter or disconnect cannot authorize deletion.
+
 Preserve unknown entries and refuse to overwrite external edits. Replacing an SSH target assigns a fresh machine ID so secret access and cached data cannot follow a name to another host.
 
 Confirm against the original target, enabled state and connection. A reconnect invalidates an earlier decision. Preserve list position while the old connection closes. A list update can precede the HTTP reply, so a late reply cannot revive a removed machine or roll back connection state.

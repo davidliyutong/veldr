@@ -8,16 +8,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChunkReader, writeLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { checkGuarded, localSpec, sshSpec, testHub, testMachines, waitFor } from '../../../../backend/kernel/testing.ts';
-import { auditTargets, conflictOf, filesFeature, uploadParams, writeParams } from '../index.ts';
-import { fileTransfersFeature } from '../../../transfers/hub/index.ts';
+import { auditTargets, conflictOf, filesPlugin, uploadParams, writeParams } from '../index.ts';
+import { transfersPlugin } from '../../../transfers/hub/index.ts';
 import { MAX_STAT, MAX_UPLOAD, MAX_USAGE_PATHS, MAX_WRITE } from '../../protocol.ts';
 import type { PluginHandler } from '../../tests/fixtures/testdata/agent.ts';
-import { filesHub, type FilesHub } from '../../tests/fixtures/testdata/hub.ts';
+import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
+import { TEST_INFO } from '../../../../backend/kernel/testing.ts';
+import { filesHub, testPage, type FilesHub } from '../../tests/fixtures/testdata/hub.ts';
 
 const ON = { 'plugins.files.enabled': true };
 const hub = (o: { platform?: string } = {}) =>
   testHub({
-    features: [fileTransfersFeature(), filesFeature({ platform: o.platform ?? 'linux' })],
+    catalog: [transfersPlugin(), filesPlugin({ platform: o.platform ?? 'linux' })],
     machines: testMachines([localSpec('here', false), sshSpec('far', 'far', 'far', false)]),
     settings: { ...ON },
   });
@@ -57,12 +59,54 @@ test('the routes that change things are guarded', async () => {
 
 test('switched off, the explorer answers plugin_disabled; the transfers stay', async () => {
   const tc = hub();
-  tc.settings['plugins.files.enabled'] = false;
+  await tc.setSetting('plugins.files.enabled', false);
   let res = await tc.request('POST', '/api/m/local/p/files/stat', { body: '{"paths":["/"]}' });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([404, 'plugin_disabled']);
   // Here the machine is not connected: the listing's own failure.
   res = await tc.request('GET', '/api/m/local/list?path=/');
   expect(await res.json()).toEqual({ error: 'offline', message: 'machine not connected' });
+});
+
+test('file and transfer writes follow Git without delivering old requests to a new binding', async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const { tc, stop } = await filesHub({
+    root: { local: tempDir('mutations-'), posix: '/project' },
+    info: { ...TEST_INFO, upload_dir: '/project' },
+    plugin: async (_, params, conn) => {
+      if (params.path === '/late') {
+        started.resolve();
+        await finish.promise;
+      }
+      await writeLine(conn.stream, { ok: true, plugin: { paths: [params.path] } });
+    },
+  });
+  const page = testPage(tc.hub);
+  const notices = () => page.sent.filter((m) => m.plugin === 'git').map((m) => (m.data as { t: string }).t);
+  const make = (path: string) => tc.request('POST', '/api/m/local/p/files/mkdir', { body: JSON.stringify({ path }) });
+  const both = async (name: string) => {
+    expect((await make('/' + name)).status).toBe(200);
+    const uploaded = await tc.request('POST', '/api/m/local/upload?dir=/project&name=' + name, { body: 'saved' });
+    expect(uploaded.status).toBe(200);
+  };
+  try {
+    await both('first');
+    expect(notices()).toEqual(['files_mutated', 'files_mutated']);
+    const late = make('/late');
+    await started.promise;
+    await tc.setSetting('plugins.git.enabled', false);
+    await both('offline');
+    await tc.setSetting('plugins.git.enabled', true);
+    finish.resolve();
+    expect((await late).status).toBe(200);
+    expect(notices()).toHaveLength(2);
+    await both('last');
+    expect(notices()).toHaveLength(4);
+  } finally {
+    finish.resolve();
+    page.close();
+    await stop();
+  }
 });
 
 // Reveal in Finder only for the hub's own machine and the desktop app's

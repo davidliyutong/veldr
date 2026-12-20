@@ -82,7 +82,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'providers.enabled': '使用此提供方',
   'providers.usedBy': '用于',
   'providers.key.set': '已保存密钥',
-  'providers.key.none': '未设置密钥',
   'providers.key.replace': '更换',
   'providers.key.remove': '移除密钥',
   'providers.key.save': '保存密钥',
@@ -108,7 +107,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'providers.models.machine': '机器',
   'providers.purposes.intro': '为每项功能选择使用的模型。这里只列出已开启的功能。',
   'providers.purposes.none': '没有开启需要模型的功能。',
-  'providers.purposes.openProvider': '打开提供方',
   'providers.purposes.backTo': '返回用途',
   'providers.models.followNew': '同时显示提供方以后新增的模型',
 };

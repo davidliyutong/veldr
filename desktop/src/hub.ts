@@ -29,6 +29,8 @@ import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import { withoutForeignRuntimeVars } from '../../backend/shared/lib/bunenv';
 import { ENV_PREFIX, SLUG } from '../../backend/shared/lib/brand';
 import type { ShellKey } from '@workspace/desktop-contract/shell';
+import { windowChannelHead } from './protocol';
+import { uiPath } from '@workspace/hub-contract/path';
 import { APP_HOST, APP_ORIGIN } from './origin';
 import type { Platform } from './platform';
 
@@ -496,11 +498,13 @@ export class HubHost {
     return exit.promise;
   }
 
-  private async serving(): Promise<HubChild> {
+  private async serving(url: string): Promise<HubChild> {
     for (;;) {
       const phase = this.phase;
       if (phase.kind === 'serving') return phase.child;
-      if (!('gate' in phase)) throw new DesktopError('desktop.hubLost');
+      // A window's local settings and speech requests belong to this boot.
+      // Never replay them against a replacement hub.
+      if (uiPath(new URL(url).pathname) || !('gate' in phase)) throw new DesktopError('desktop.hubLost');
       // A restart may supersede a failed boot while the caller is waiting.
       await phase.gate.promise.catch(() => {});
     }
@@ -514,7 +518,7 @@ export class HubHost {
   async request(req: Request, origin?: string): Promise<Response> {
     let child: HubChild;
     try {
-      child = await this.serving();
+      child = await this.serving(req.url);
     } catch {
       return Response.json({ error: 'unavailable', message: 'the hub is not running' }, { status: 503 });
     }
@@ -557,7 +561,7 @@ export class HubHost {
   async connect(head: ChannelHead, end: unknown): Promise<void> {
     let child: HubChild;
     try {
-      child = await this.serving();
+      child = await this.serving(head.url);
     } catch {
       refuseChannel(this.o.spawner.port(end), 'the hub is not running');
       return;
@@ -616,29 +620,7 @@ export class HubHost {
  * The main process builds the head from what it knows of the frame (its
  * origin), not from what the page says. */
 export function channelHead(frameOrigin: string | undefined, path: unknown, protocols: unknown): ChannelHead | undefined {
-  if (frameOrigin !== APP_ORIGIN) return undefined;
-  if (typeof path !== 'string' || path.length > 8192 || !path.startsWith('/') || path.startsWith('//')) return undefined;
-  let url: URL;
-  try {
-    url = new URL(path, APP_ORIGIN);
-  } catch {
-    return undefined;
-  }
-  if (url.origin !== APP_ORIGIN) return undefined;
-  if (
-    !Array.isArray(protocols) ||
-    protocols.length > 16 ||
-    !protocols.every((p) => typeof p === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/.test(p))
-  )
-    return undefined;
-  const headers: [string, string][] = [
-    ['host', APP_HOST],
-    ['origin', APP_ORIGIN],
-    ['upgrade', 'websocket'],
-    ['connection', 'Upgrade'],
-  ];
-  if (protocols.length) headers.push(['sec-websocket-protocol', protocols.join(', ')]);
-  return { url: url.href, headers };
+  return windowChannelHead(frameOrigin, APP_ORIGIN, path, protocols);
 }
 
 /** A channel's id as the preload makes it. */

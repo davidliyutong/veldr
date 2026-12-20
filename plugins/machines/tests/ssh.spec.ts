@@ -387,12 +387,12 @@ test('global settings never write either machine override after revisiting machi
   const key = 'chat.globalInstructions';
   const overrides = { local: 'local fixture', [remoteId]: 'remote fixture' };
   for (const [machine, value] of Object.entries(overrides)) {
-    await instance.api('PUT', '/api/settings', { key, machine, value });
+    await instance.api('PUT', '/api/backend/settings', { key, machine, value });
   }
   const saved = async () => {
     const data = await instance.api<{ values: Record<string, { value: string; machines: Record<string, string> }> }>(
       'GET',
-      '/api/settings',
+      '/api/backend/settings',
     );
     return data.values[key];
   };

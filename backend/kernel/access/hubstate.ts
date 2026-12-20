@@ -299,7 +299,7 @@ export const HubFileAction = {
 export type HubFileAction = (typeof HubFileAction)[keyof typeof HubFileAction];
 
 export interface HubFileGuardInput {
-  machine: Machine;
+  machine: Pick<Machine, 'local' | 'state'>;
   action: HubFileAction;
   paths: readonly string[];
   /** Path to settings.json (from ctx.settings.path), if backed by disk. */
@@ -309,7 +309,7 @@ export interface HubFileGuardInput {
 }
 
 /** Collects the hub state directories to guard on the local machine. */
-export function protectedDataDirs(machine: Machine, settingsPath = '', extraDataDirs: readonly string[] = []): string[] {
+export function protectedDataDirs(machine: Pick<Machine, 'state'>, settingsPath = '', extraDataDirs: readonly string[] = []): string[] {
   const dirs = new Set<string>();
   if (settingsPath) dirs.add(dirname(settingsPath));
   const infoDir = machine.state().info?.data_dir;
@@ -318,7 +318,7 @@ export function protectedDataDirs(machine: Machine, settingsPath = '', extraData
   return [...dirs];
 }
 
-function candidateHomes(machine: Machine): string[] {
+function candidateHomes(machine: Pick<Machine, 'state'>): string[] {
   const homes = new Set<string>();
   const infoHome = machine.state().info?.home;
   if (infoHome) homes.add(infoHome);

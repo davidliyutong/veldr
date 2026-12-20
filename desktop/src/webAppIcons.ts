@@ -13,7 +13,7 @@
 // detected.
 import { Readable } from 'node:stream';
 import type { ClientRequest, ClientRequestConstructorOptions } from 'electron';
-import { MAX_WEB_APP_ICON_BYTES, sniffWebAppIconMime } from '../../plugins/browser/shared/contract';
+import { MAX_WEB_APP_ICON_BYTES, sniffWebAppIconMime } from '../../plugins/webapps/shared/contract';
 import { isNonPublicHost } from '../../backend/shared/lib/ip';
 import type { WebAppIconUpdate } from '@workspace/desktop-contract';
 import { safeWebUrl } from './policy';

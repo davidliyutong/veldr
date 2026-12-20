@@ -274,7 +274,6 @@ export const en = {
   // a provider read otherwise says so in its own description.
   'settings.usage.providers.$usageProvider': 'Show in AI usage',
   'settings.usage.providers.$usageProvider.desc': 'Read {name}’s limits on the machines, and the spend in its logs.',
-  'usage.settings.back': 'Back',
   'settings.group.usageClaude': 'Claude',
   'settings.group.usageCodex': 'Codex',
   'settings.group.usageGrok': 'Grok',

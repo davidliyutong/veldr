@@ -2,7 +2,7 @@
 // another has its own): the settings of the section codeServer, which the
 // web UI shows under VS Code.
 import { posix } from 'node:path';
-import { defineModule, enumOf, text } from '../../../backend/kernel/config/settings/index.ts';
+import { defineModule, enumOf, text } from '../../../backend/plugin-api/settings.ts';
 
 /** How a machine gets code-server (codeServer.install). */
 export const Install = {

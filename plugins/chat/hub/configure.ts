@@ -4,8 +4,8 @@
 // host the hub reaches takes the machine's settings unless that host
 // process took them as they are (prepare, ensure), and a watched host takes
 // them when they change (configure).
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
 import { asChatError } from './errors.ts';
 import type { HostConn, HostLink } from './hostconn.ts';
 import { sameSettings } from './settings.ts';

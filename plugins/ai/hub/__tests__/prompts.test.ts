@@ -1,7 +1,6 @@
 import { stripThinkingBlocks } from '../../../../backend/shared/agents/model-output.ts';
 import { describe, expect, test } from 'bun:test';
 import {
-  PROMPT_VERSION,
   buildCommitPrompt,
   buildExplainPrompt,
   buildPolishPrompt,
@@ -13,16 +12,6 @@ import {
 } from '../prompts.ts';
 
 describe('AI prompts & prompt-injection fencing', () => {
-  test('declares PROMPT_VERSION for every text task', () => {
-    expect(PROMPT_VERSION).toEqual({
-      commit: 'v2',
-      review: 'v1',
-      explain: 'v1',
-      translate: 'v3',
-      polish: 'v2',
-    });
-  });
-
   test('uses 128-bit randomized per-request boundary nonces referenced in system dataRule and escapes tags', () => {
     const a = buildExplainPrompt({ task: 'explain', text: 'const x = 1;' });
     const b = buildExplainPrompt({ task: 'explain', text: 'const x = 1;' });

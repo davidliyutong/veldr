@@ -5,7 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join } from 'node:path';
-import type * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
+import type * as chat from '../../../../backend/shared/contracts/chatproto.ts';
 import { validateMcpServerName, type ManagedMcpServerDef } from '../../../collab/protocol.ts';
 import {
   buildCompiledInstructions,
@@ -18,14 +18,8 @@ import { resolveClaudeModel, resolveCodexContextLimits } from './models.ts';
 import { compileCodexCliFlags, tomlKey } from './toml.ts';
 import type { CompiledHarnessPlan, CoreHarnessConfig, HarnessCompileInput, HarnessMcpServer } from './types.ts';
 
-export {
-  codexModelMaxWindow,
-  CODEX_MODEL_MAX_WINDOWS,
-  resolveClaudeModel,
-  resolveCodexContextLimits,
-  runtimeCodexModelMaxWindow,
-} from './models.ts';
-export { compileCodexCliFlags, tomlKey, toTomlLiteral } from './toml.ts';
+export { resolveClaudeModel, resolveCodexContextLimits, runtimeCodexModelMaxWindow } from './models.ts';
+export { compileCodexCliFlags, tomlKey } from './toml.ts';
 export {
   coreHarnessConfigFromSettings,
   patchAppliedReport,

@@ -1,3 +1,5 @@
+import { defineHubPlugin } from '../../../../backend/kernel/plugins/plugin.ts';
+import { launchEnv, type LaunchEnvironment } from '../../hub/contract.ts';
 // Helpers of the terminals feature's tests, never used by the product: a
 // terminal core in memory (FakeHC) that answers the calls the tests make,
 // echoes a stream's input as output and records what it receives; an
@@ -40,7 +42,7 @@ import {
 } from '../../../../backend/kernel/testing.ts';
 import type { DeviceClass } from '../../../../backend/kernel/access/index.ts';
 import type { Backend } from '../../hub/backend.ts';
-import { terminalsFeature, type TerminalsFeature, type TerminalsOptions } from '../../hub/index.ts';
+import { terminalsPlugin, type TerminalsPlugin, type TerminalsOptions } from '../../hub/index.ts';
 import type { Timing } from '../../hub/timing.ts';
 
 /** Durations short enough for tests. */
@@ -533,7 +535,7 @@ export interface RigOptions {
   settings?: Record<string, boolean>;
   /** The ssh session the agent reports. */
   ssh?: string;
-  options?: TerminalsOptions;
+  options?: TerminalsOptions & { paneEnv?: LaunchEnvironment['pane']; workspaceEnv?: LaunchEnvironment['workspace'] };
   /** Prepares the agent before the machine connects. */
   sim?: (s: AgentSim) => void;
   /** What the agents' hello says besides TEST_INFO. */
@@ -542,7 +544,7 @@ export interface RigOptions {
 
 export interface Rig {
   tc: ReturnType<typeof testHub>;
-  feature: TerminalsFeature;
+  feature: TerminalsPlugin;
   /** The agent of the first machine (x). */
   sim: AgentSim;
   /** The agent of each machine. */
@@ -561,6 +563,16 @@ export interface Rig {
 
 /** A hub with ssh machine x (or o.machines), whose agent is an AgentSim,
  * running. */
+export function terminalEnv(environment: LaunchEnvironment) {
+  return defineHubPlugin(
+    { id: 'testenv', order: 100, hub: { toggle: false, uses: ['terminals'] } },
+    { id: 'testenv', toggle: false, routes: [] },
+    (ctx) => {
+      ctx.contribute(launchEnv, environment);
+    },
+  );
+}
+
 export async function rig(o: RigOptions = {}): Promise<Rig> {
   const ids = o.machines ?? ['x'];
   const sims = new Map(ids.map((id) => [id, new AgentSim()]));
@@ -574,15 +586,16 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     ids.map((id) => sshSpec(id)),
     { dial },
   );
-  const feature = terminalsFeature({ ...o.options, timing: { ...FAST, ...o.options?.timing } });
+  const feature = terminalsPlugin({ ...o.options, timing: { ...FAST, ...o.options?.timing } });
   const tc = testHub({
-    features: [feature],
+    catalog: [feature, terminalEnv({ pane: o.options?.paneEnv, workspace: o.options?.workspaceEnv })],
     machines,
     settings: o.settings ?? { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
   });
   const ws: object[] = [];
   machines.subscribe({ agent: (ev) => void ws.push(ev.data as object) });
   const stop = running(tc.hub);
+  await tc.hub.ready;
   const clients: TestClient[] = [];
   for (const id of ids) await waitFor(`machine ${id}`, () => machines.get(id)!.ready);
   return {

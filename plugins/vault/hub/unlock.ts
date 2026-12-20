@@ -17,7 +17,7 @@
 // passphrase leaves the old entries unusable (keptEntries drops them).
 // Vectors: spec/vectors/vault-unlock/kek.json.
 import { createHash } from 'node:crypto';
-import { SLUG } from '../../../backend/shared/lib/brand.ts';
+import { SLUG } from '../../../backend/plugin-api/brand.ts';
 import { b64url, hkdf, htmlSafeJSON, unb64, validPoint, type Sealed } from './crypto.ts';
 
 export const UNLOCK_ENCLAVE = 'enclave';

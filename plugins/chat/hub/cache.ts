@@ -2,7 +2,7 @@
 // probes (Op.Sessions and Op.Agents). Prevents repeated subprocess spawns on
 // remote machines when panels mount, directories switch back and forth, or
 // multiple browser tabs request the same listing concurrently.
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
 
 /** How long a cached session listing page stays fresh on the hub. */
 export const SESSIONS_CACHE_TTL_MS = 60_000;

@@ -1,13 +1,26 @@
 {
   "id": "git",
+  "exports": {
+    "hub": [
+      "hub/contract.ts",
+      "protocol.ts"
+    ]
+  },
   "order": 32,
   "ui": "lazy",
-  "hub": "provided",
+  "hub": {
+    "reload": false,
+    "provides": [
+      "mutations"
+    ]
+  },
   "operation": "git",
-  "hubOrder": 39,
   "machine": true,
   "machineOrder": 120,
-  "shortcutSection": { "id": "git", "order": 80 },
+  "shortcutSection": {
+    "id": "git",
+    "order": 80
+  },
   "shortcuts": [
     {
       "id": "view.panel.git",
@@ -16,11 +29,16 @@
       "defaults": [
         {
           "key": "ctrl+shift+g",
-          "platforms": ["mac"]
+          "platforms": [
+            "mac"
+          ]
         },
         {
           "key": "ctrl+shift+g",
-          "platforms": ["windows", "linux"]
+          "platforms": [
+            "windows",
+            "linux"
+          ]
         }
       ]
     },

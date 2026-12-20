@@ -3,7 +3,7 @@
 // endpoints such as Ollama or LM Studio listen. No credentials, query or
 // fragment in it: the key travels in a header, never in the URL. Only
 // admins set it; the hub's requests to it refuse redirects.
-import { isPrivateNetworkHost } from '../../../backend/shared/lib/ip.ts';
+import { isPrivateNetworkHost } from '../../../backend/plugin-api/network.ts';
 
 /** The URL normalized (no trailing slash), or why it is refused. */
 export function checkBaseUrl(raw: string): { ok: true; url: string } | { ok: false; why: string } {

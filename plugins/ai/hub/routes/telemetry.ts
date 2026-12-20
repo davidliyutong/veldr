@@ -7,8 +7,8 @@
 //   POST   /api/p/ai/dictation/habits
 //   DELETE /api/p/ai/dictation/habits
 //   DELETE /api/p/ai/dictation/habits/:id
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { jsonBody } from '../../../../backend/kernel/http/app.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { jsonBody } from '../../../../backend/plugin-api/http.ts';
 import { eventsSchema, habitSchema, usageRangeSchema } from '../../protocol.ts';
 import { completeStats, speechStats } from '../stats.ts';
 import { HABITS_PER_USER, HABITS_TTL_DAYS, utcDay } from '../store.ts';
@@ -18,7 +18,7 @@ export function registerTelemetryRoutes(rctx: AiRouteContext): void {
   const { ctx, deps, completions } = rctx;
 
   // What the client saw of answers: counts only (never text).
-  ctx.api.post('/events', jsonBody(eventsSchema, { limit: 16 << 10 }), async (c) => {
+  ctx.http.api.post('/events', jsonBody(eventsSchema, { limit: 16 << 10 }), async (c) => {
     const day = utcDay(deps.now());
     const deltas = new Map<string, { kind: 'complete' | 'speech'; provider: string; model: string; counters: Record<string, number> }>();
     const add = (kind: 'complete' | 'speech', provider: string, model: string, name: string, n = 1) => {
@@ -50,7 +50,7 @@ export function registerTelemetryRoutes(rctx: AiRouteContext): void {
   // The user's last dictations (what was heard, what they kept), which
   // polishing learns their habits from: one list per user of a paired
   // device, one for the desktop app's own windows.
-  ctx.api.get('/dictation/habits', async (c) => {
+  ctx.http.api.get('/dictation/habits', async (c) => {
     return noStoreJson(c, {
       habits: await deps.store.listHabits(habitsUser(c.var.who), deps.now()),
       limit: HABITS_PER_USER,
@@ -58,13 +58,13 @@ export function registerTelemetryRoutes(rctx: AiRouteContext): void {
     });
   });
 
-  ctx.api.post('/dictation/habits', jsonBody(habitSchema, { limit: 32 << 10 }), async (c) => {
+  ctx.http.api.post('/dictation/habits', jsonBody(habitSchema, { limit: 32 << 10 }), async (c) => {
     await deps.store.addHabit(habitsUser(c.var.who), c.req.valid('json'), deps.now());
     ctx.broadcast({ type: 'habits_changed' });
     return c.json({ ok: true });
   });
 
-  ctx.api.delete('/dictation/habits', ctx.mutating('habits_clear'), async (c) => {
+  ctx.http.api.delete('/dictation/habits', async (c) => {
     const removed = await deps.store.clearHabits(habitsUser(c.var.who));
     c.var.audit.removed = removed;
     ctx.broadcast({ type: 'habits_changed' });
@@ -72,7 +72,7 @@ export function registerTelemetryRoutes(rctx: AiRouteContext): void {
   });
 
   // One of them, by the id the list gave; another user's is not there.
-  ctx.api.delete('/dictation/habits/:id', ctx.mutating('habits_delete'), async (c) => {
+  ctx.http.api.delete('/dictation/habits/:id', async (c) => {
     const id = Number(c.req.param('id'));
     if (!Number.isSafeInteger(id) || id < 1) throw new Fail('bad_request', 400, 'id: a dictation habit');
     const removed = await deps.store.deleteHabit(habitsUser(c.var.who), id);
@@ -81,14 +81,14 @@ export function registerTelemetryRoutes(rctx: AiRouteContext): void {
     return noStoreJson(c, { removed });
   });
 
-  ctx.api.get('/stats', async (c) => {
+  ctx.http.api.get('/stats', async (c) => {
     const parsed = usageRangeSchema.safeParse(c.req.query('range') ?? '30d');
     if (!parsed.success) throw new Fail('bad_request', 400, 'range must be one of 7d, 30d, 90d, 365d, all');
     const rows = await deps.store.queryCounters(parsed.data, deps.now());
     return noStoreJson(c, { range: parsed.data, complete: completeStats(rows), speech: speechStats(rows) });
   });
 
-  ctx.api.get('/usage', async (c) => {
+  ctx.http.api.get('/usage', async (c) => {
     const rawRange = c.req.query('range') ?? '30d';
     const parsed = usageRangeSchema.safeParse(rawRange);
     if (!parsed.success) throw new Fail('bad_request', 400, 'range must be one of 7d, 30d, 90d, 365d, all');

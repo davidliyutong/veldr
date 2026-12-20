@@ -12,6 +12,7 @@ import { loadWebLocale } from '../app/language.ts';
 import { useChatSource, type PhoneChatSource } from '../chat/source.ts';
 import type { Locale } from '../i18n/index.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
+import { activePlugin } from '@workspace/client-core/plugins';
 import { useMobileStore } from '../state/mobileStore.ts';
 
 /** How long after the last event shown the chat is marked seen up to it. */
@@ -68,7 +69,7 @@ function useSeen(source: PhoneChatSource | undefined, onSeen: (seq: number) => v
 
 export function ChatPage({ ops, machineId, chatId, locale, kind, onSeen, onSideChat }: ChatPageProps) {
   const source = useChatSource(ops, machineId, chatId);
-  const pricingEnabled = useMobileStore((s) => s.pluginSwitches.pricing ?? true);
+  const pricingEnabled = useMobileStore((s) => activePlugin(s.plugins, 'pricing'));
   useSeen(source, onSeen);
 
   // The web UI's messages follow the phone's language.

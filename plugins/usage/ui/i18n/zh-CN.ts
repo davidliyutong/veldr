@@ -265,7 +265,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.group.usageProviders': '提供方',
   'settings.usage.providers.$usageProvider': '在 AI 用量中显示',
   'settings.usage.providers.$usageProvider.desc': '读取各机器上 {name} 的额度，以及日志里的花费。',
-  'usage.settings.back': '返回',
   'settings.group.usageClaude': 'Claude',
   'settings.group.usageCodex': 'Codex',
   'settings.group.usageGrok': 'Grok',

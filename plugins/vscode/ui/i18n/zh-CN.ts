@@ -5,6 +5,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'command.section.code': 'VS Code',
   'settings.plugins.vscode.enabled': 'VS Code',
   'settings.plugins.vscode.enabled.desc': '在隔离来源的窗格里显示 VS Code 窗口（code-server，第一次在某台机器上打开时下载）。',
+  'plugins.vscode.release':
+    '此 Hub 将不再使用各台机器上的 code-server。如果同一节点没有其他 Hub 保持 VS Code 连接，code-server 会停止，VS Code 内置终端里的进程也会结束。',
   'plugins.vscode.title': 'VS Code',
   'plugins.vscode.description': '在窗格里打开任意机器上某个文件夹的 VS Code（code-server）：编辑器、更改和 Git Graph。',
   'settings.section.codeServer': 'VS Code',

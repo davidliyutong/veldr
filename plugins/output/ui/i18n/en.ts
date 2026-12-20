@@ -42,5 +42,4 @@ export const en = {
   'output.remoteLogTruncated': 'Showing the last 64 KiB (redacted).',
   'output.remoteLogError': 'Failed to load remote logs: {error}',
   'output.details': 'Details',
-  'output.errorCount': '{n} errors',
 } as const;

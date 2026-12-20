@@ -7,6 +7,8 @@ export const en = {
   'settings.plugins.vscode.enabled.desc':
     'VS Code windows in isolated-origin panes (code-server, fetched to a machine when first opened there).',
   // vscode plugin
+  'plugins.vscode.release':
+    'This hub will release code-server on each machine. If no other hub has a VS Code connection open on that node, code-server will stop and processes in its integrated terminals will end.',
   'plugins.vscode.title': 'VS Code',
   'plugins.vscode.description': 'VS Code (code-server) in panes, for a folder of any machine: its editor, its changes and Git Graph.',
   'settings.section.codeServer': 'VS Code',

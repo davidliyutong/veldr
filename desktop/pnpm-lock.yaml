@@ -181,6 +181,9 @@ importers:
       '@workspace/redaction':
         specifier: link:../packages/redaction
         version: link:../packages/redaction
+      '@workspace/services':
+        specifier: link:../packages/services
+        version: link:../packages/services
       electron:
         specifier: 45.4.1
         version: 45.4.1(supports-color@7.2.0)

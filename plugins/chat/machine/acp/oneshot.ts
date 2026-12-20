@@ -14,7 +14,7 @@ import type { Logger } from '../../../../backend/shared/lib/log.ts';
 import { ExitController, type ExitReason } from '../../../../backend/shared/lib/process-lifecycle.ts';
 import { agyUsageModel } from '../../../../backend/machine/agents/agyUsage.ts';
 import type { ChatSpec } from '../../../../backend/shared/agents/kinds.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
 import { compileHarnessPlan } from '../../shared/harness/index.ts';
 import { agentEnv, type Env } from '../host/env.ts';

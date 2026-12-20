@@ -1,6 +1,6 @@
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { Fail } from '../../../backend/shared/lib/fail.ts';
-import { publicMetadata, referenceUrl, type Reference, type MetadataOptions } from '../../../backend/shared/lib/http.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { publicMetadata, referenceUrl, type Reference, type MetadataOptions } from '../../../backend/plugin-api/network.ts';
 
 export const referenceParams = z.strictObject({ purpose: z.enum(['doi', 'arxiv']), id: z.string().min(1).max(200) });
 const field = z.string().min(1).max(2048);

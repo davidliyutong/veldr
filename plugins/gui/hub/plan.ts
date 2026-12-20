@@ -1,7 +1,7 @@
 // The decisions of preparing a machine's display, as pure functions: what
 // the agent is asked to do from its status, when to try again after a
 // failure, and what follows an attachment.
-import { GUIDisplay, type GUIStatus } from '../../../backend/shared/proto/agentproto/index.ts';
+import { GUIDisplay, type GUIStatus } from '../../../backend/plugin-api/agentproto.ts';
 import { AUTO_GPU } from './settings.ts';
 import { Phase } from './state.ts';
 import type { Timing } from './timing.ts';

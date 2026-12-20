@@ -18,10 +18,8 @@ export const PTY_HOLDER_PROTO_VERSION = 1;
 export const PTY_HOLDER_HEADER_SIZE = 5;
 export const PTY_HOLDER_MAX_PAYLOAD = 1024 * 1024;
 export const PTY_HOLDER_DEFAULT_RING_BYTES = 2 * 1024 * 1024;
-export const PTY_HOLDER_DEFAULT_EXIT_GRACE_MS = 5000;
 
 const DEFAULT_TIMEOUT_MS = 5000;
-const DEFAULT_DISCOVER_TIMEOUT_MS = 1000;
 const STOP_CLOSE_TIMEOUT_MS = 3000;
 // One noisy PTY must leave time for control RPCs and other holders.
 // Yield between complete frames without acknowledging unread output.
@@ -113,9 +111,6 @@ export interface AttachPtyHolderOptions {
   /** Only a refused connection to this exact socket can prove it stale. */
   pruneStale?: boolean;
 }
-
-/** Discovery uses a shorter per-socket handshake deadline. */
-export type DiscoverHoldersOptions = AttachPtyHolderOptions;
 
 /** A live adoptable `pty-holder` discovered in `<run>/pty/`. */
 export interface DiscoveredHolder {
@@ -978,25 +973,6 @@ export async function removeExitRecords(
   if (liveAddrs) {
     await removeOrphanExitReservations(dir, liveAddrs);
   }
-}
-
-/** Scans `<run>/pty/*.sock` for live adoptable `pty-holder` sockets.
- * Each candidate socket is probed via HELLO and immediately disconnected
- * without terminating the holder or its PTY child. */
-export async function discoverHolders(ptyDir: string, opts: DiscoverHoldersOptions = {}): Promise<DiscoveredHolder[]> {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS;
-  const results = await Promise.all(
-    (await holderSockets(ptyDir)).map(async ({ addr, sockPath }) => {
-      try {
-        const client = await attachPtyHolder(sockPath, { ...opts, timeoutMs });
-        client.disconnect();
-        return { addr, sockPath, info: client.info };
-      } catch {
-        return null;
-      }
-    }),
-  );
-  return results.filter((item) => item !== null);
 }
 
 /** The pty-holder sockets (files) of a directory, by name. */

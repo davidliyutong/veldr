@@ -1,7 +1,7 @@
 // Core types for AgentHarnessCompiler: decoupled global core harness config,
 // compilation inputs, per-agent compiled payloads, and transparent per-feature
 // applied reports.
-import type * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
+import type * as chat from '../../../../backend/shared/contracts/chatproto.ts';
 import type { ManagedMcpServerDef } from '../../../collab/protocol.ts';
 
 /** Stdio MCP server passed to or emitted by AgentHarnessCompiler.

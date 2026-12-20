@@ -33,7 +33,6 @@ import {
   DEFAULT_PROBE_TIMEOUT_MS,
   DEFAULT_REPLACE_CONFIRM_MS,
   GOAWAY_GRACE_MS,
-  HUBLINK_SERVER_CAPS,
   HandshakeBudget,
   HublinkCloseReason,
   budgetOf,
@@ -48,7 +47,6 @@ import {
 import { type CloudOwnerHandler, handleSocketOwnerCommand } from './socket-owner.ts';
 
 export {
-  BROWSER_CONTROL_CAPABILITY,
   DEFAULT_MAX_CONCURRENT_CHANNELS,
   DEFAULT_MAX_CONCURRENT_FORWARDS,
   DEFAULT_MAX_CONCURRENT_REQUESTS,
@@ -62,10 +60,7 @@ export {
   DEFAULT_PROBE_MISSES,
   DEFAULT_PROBE_TIMEOUT_MS,
   DEFAULT_REPLACE_CONFIRM_MS,
-  HUBLINK_SERVER_CAPS,
   HublinkCloseReason,
-  PAIRING_REQUEST_CAPABILITY,
-  VAULT_PROOF_CAPABILITY,
   replacesOwnSessions,
   type HublinkServerOptions,
 } from './server/types.ts';
@@ -288,7 +283,7 @@ export class HublinkServer {
     return {
       proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
       api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
-      caps: [...HUBLINK_SERVER_CAPS],
+      caps: [...this.opts.hub.plugins.capabilities],
       build: this.opts.build ?? VERSION,
     };
   }
@@ -395,6 +390,19 @@ export class HublinkServer {
 
     let session: HublinkSession;
     try {
+      // A transport can arrive in the same turn that queued the initial
+      // catalog. Negotiate from its committed reservations, never the empty
+      // bootstrap view. Admission limits already cover this wait.
+      try {
+        await this.opts.hub.ready;
+      } catch {
+        transport.close('hub unavailable');
+        return;
+      }
+      if (this.closed) {
+        transport.close('server closed');
+        return;
+      }
       session = await acceptServerSession(transport, {
         hello: this.serverHello(),
         staticKeyPair: this.opts.identity.staticKeyPair,

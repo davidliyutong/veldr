@@ -2,7 +2,7 @@
 
 ## Context
 
-Several profiles can keep independent sign-ins to the same site. The [built-in hub](../architecture.md#the-hubs-two-halves) owns the local catalog even in a remote window or with port forwarding disabled. The shell keeps cookies and storage on that computer. A shared layout can name an app and profile by ID but cannot supply their address, credentials or partition path.
+Several profiles can keep independent sign-ins to the same site. An always-on Web Apps plugin on the [built-in hub](../architecture.md#the-hubs-two-halves) owns the catalog. It remains manageable in remote windows and when the browser plugin is off. The shell keeps cookies and storage on that computer. A shared layout can name an app and profile by ID but cannot supply their address, credentials or partition path.
 
 ## Decisions
 
@@ -14,7 +14,7 @@ Move all views of a returning tab together, including hidden ones. Closing the s
 
 ### Profile lifetime
 
-Validate the complete catalog and use its normalized digest and file signature to guard edits across windows, external disk changes and restarts. A successful save retires earlier reads, and an external replacement invalidates any pending removal receipt. After a failed refresh, settings can retain the last good list and unsaved edits but must withdraw the write precondition and disable access to named profiles.
+Validate the complete catalog and use its normalized digest and file signature to guard edits across windows, external disk changes and restarts. A successful save retires earlier reads, and an external replacement invalidates any pending removal receipt. After a failed refresh, settings can retain the last good list and unsaved edits but must withdraw the write precondition and disable access to named profiles. During a plugin restart, an unavailable catalog cannot establish that a profile was removed. Refresh the shell’s copy as soon as the replacement starts.
 
 Recreating a profile can restore the exact catalog contents. Bind confirmation to remove a profile or clear its site data to the catalog revision as well as the digest. Recheck the affected tabs before pinning an inherited profile because a pane can move between windows or open a different page during confirmation.
 

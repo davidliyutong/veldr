@@ -7,7 +7,7 @@
 import type { Socket } from 'node:net';
 import { inUse } from '../../backend/shared/host/loopback';
 import { openHublinkForward } from '../../backend/shared/proto/hublink/bridge';
-import type { HublinkSession, MuxStream } from '../../backend/shared/proto/hublink/index';
+import { FORWARD_CAPABILITY, type HublinkSession, type MuxStream } from '../../backend/shared/proto/hublink/index';
 import type {
   RemoteForward,
   RemoteForwardListResult,
@@ -36,7 +36,7 @@ import type { RemoteSessionProvider } from './remoteRouter';
 
 export { listenLocalLoopback, MAX_REMOTE_FORWARD_LABEL_LEN, sanitizeForwardLabel, type ListenLoopbackOptions, type LoopbackListening };
 
-export const FORWARD_STREAM_CAPABILITY = 'forward.stream';
+export { FORWARD_CAPABILITY };
 export const MAX_REMOTE_FORWARD_CONNS = 128;
 const DEFAULT_IDLE_MINUTES = 30;
 const DEFAULT_USE_EVERY_MS = 1_000;
@@ -289,7 +289,7 @@ export class RemoteForwardsManager {
     if (snap.state === 'revoked') return { ok: false, error: 'revoked' };
     if (snap.state === 'upgrade_required') return { ok: false, error: 'upgrade_required' };
     if (snap.state !== 'connected') return { ok: false, error: 'disconnected' };
-    if (!snap.session.caps.includes(FORWARD_STREAM_CAPABILITY)) {
+    if (!snap.session.caps.includes(FORWARD_CAPABILITY)) {
       return { ok: false, error: 'upgrade_required' };
     }
     return { ok: true, session: snap.session };
@@ -529,7 +529,7 @@ export class RemoteForwardsManager {
     const deviceId = this.opts.getDeviceId(hubId);
     this.cancelPending(hubId, { deviceId, session });
     const strangers = this.forgetWhere((rec) => rec.hubId === hubId && rec.deviceId !== deviceId);
-    if (!session.caps.includes(FORWARD_STREAM_CAPABILITY)) {
+    if (!session.caps.includes(FORWARD_CAPABILITY)) {
       return this.closeForHub(hubId, 'upgrade_required');
     }
     let resumed = 0;

@@ -18,7 +18,7 @@
 import { z } from '../../backend/shared/vendor/zod.ts';
 import { userPricesSchema, type UserPrice } from '../pricing/shared/index.ts';
 import { providerSchema } from '../pricing/shared/index.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** How long the hub waits for each action. */
 export const LIMITS_MS = 60_000;
@@ -107,10 +107,12 @@ export const limitsParams = z.object({
 });
 export type LimitsParams = z.input<typeof limitsParams>;
 
+const pricingBinding = z.int().positive();
 const revision = z.string().regex(/^[0-9a-f]{64}$/);
 export const costParams = z.object({
   pricingScope: z.string().uuid().optional(),
   pricingDisabled: z.boolean().optional(),
+  pricingBinding: pricingBinding.optional(),
   pricingRevision: revision.optional(),
   since: z.number(),
   tzOffset: z.number().optional(),
@@ -186,10 +188,10 @@ export const sessionUsage = z.object({
 
 export const usageProtocol = defineProtocol('usage', {
   pricing: {
-    params: z.strictObject({
-      revision,
-      providers: providerSchema.optional(),
-    }),
+    params: z.union([
+      z.strictObject({ binding: pricingBinding, revision, providers: providerSchema.optional() }),
+      z.strictObject({ binding: pricingBinding, withdraw: z.literal(true) }),
+    ]),
     result: z.object({ present: z.boolean() }),
     timeoutMs: 10000,
   },
@@ -201,6 +203,7 @@ export const usageProtocol = defineProtocol('usage', {
     params: z.object({
       pricingScope: z.string().uuid().optional(),
       pricingDisabled: z.boolean().optional(),
+      pricingBinding: pricingBinding.optional(),
       pricingRevision: revision.optional(),
       kind: z.string(),
       session: z.string(),

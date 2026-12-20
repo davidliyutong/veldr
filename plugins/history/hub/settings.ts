@@ -3,7 +3,7 @@
 // bounds are the machine's hard limits (HistoryLimits), which it enforces
 // whatever it is asked.
 import { HistoryLimits, intervalSeconds } from '../shared/contract.ts';
-import { bool, defineModule, int } from '../../../backend/kernel/config/settings/index.ts';
+import { bool, defineModule, int } from '../../../backend/plugin-api/settings.ts';
 
 const section = 'history';
 

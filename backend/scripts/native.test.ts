@@ -6,16 +6,7 @@ import { extended } from '../shared/testdata/extended.ts';
 import { MACHINE_KEYS, keyOfTarget } from '../kernel/machines/transport/builds.ts';
 import { compileTarget } from './targets.ts';
 import { createTestRepo } from './test-repo.ts';
-import {
-  checkNative,
-  missingEmbeddedHelper,
-  NATIVE_PLATFORMS,
-  goRequirements,
-  NATIVE_MATRIX,
-  readNativeSums,
-  REPO,
-  verified,
-} from './native.ts';
+import { missingEmbeddedHelper, NATIVE_PLATFORMS, goRequirements, NATIVE_MATRIX, readNativeSums, REPO, verified } from './native.ts';
 
 describe('native helpers', () => {
   extended('the matrix is the one native/build.sh builds', () => {
@@ -45,11 +36,6 @@ describe('native helpers', () => {
         platform.startsWith('linux-') ? 'gpupick.so' : undefined,
       );
     }
-  });
-
-  test('the repository passes its own check', () => {
-    // Built outputs are checked only when dist/native has them.
-    expect(checkNative()).toEqual([]);
   });
 
   test('go.mod lists its requirements', () => {

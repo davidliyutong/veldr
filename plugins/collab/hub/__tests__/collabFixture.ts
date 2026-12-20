@@ -2,13 +2,14 @@
 // peers. Keep the node relay separate so its identity comes from the stream.
 import { afterEach } from 'bun:test';
 import { join } from 'node:path';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import type { Peer } from '../../../../backend/kernel/http/env.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
 import type { Machines } from '../../../../backend/kernel/machines/manager.ts';
 import {
+  withDependencies,
   fakeAgent,
   localSpec,
   memoryAudit,
@@ -21,7 +22,7 @@ import {
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { readLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { collabFeature, type CollabOptions } from '../index.ts';
+import { collabPlugin, type CollabOptions } from '../index.ts';
 import { askHub, type Rpc } from '../../machine/relay.ts';
 import { DESKTOP_PRINCIPAL } from '../../shared/types.ts';
 
@@ -53,11 +54,13 @@ function toolResult(raw: unknown) {
   return { isError: !!result.isError, body: JSON.parse(result.content[0]!.text) };
 }
 
-export function collabHub(cleanups: Cleanup[], options: CollabOptions, machines?: Machines) {
+export async function collabHub(cleanups: Cleanup[], options: CollabOptions, machines?: Machines) {
   const dir = tempDir('collab-hub-');
   const configRepoDir = join(dir, 'collab-config');
-  const feature = collabFeature({ dbPath: join(dir, 'hub.db'), configRepoDir, ...options });
-  const settings = new Settings('', { modules: hubModules([feature]) });
+  const feature = collabPlugin({ dbPath: join(dir, 'hub.db'), configRepoDir, ...options });
+  const features = withDependencies([feature]);
+  const settings = new Settings('', { catalog: catalogModules(features) });
+  settings.set('plugins.chat.enabled', '', false);
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
@@ -65,15 +68,14 @@ export function collabHub(cleanups: Cleanup[], options: CollabOptions, machines?
     logger: discard,
     machines: machines ?? testMachines([localSpec('Local'), sshSpec('gpu', 'gpu-host', 'GPU Box')]),
     settings,
-    features: [feature],
+    catalog: features,
   });
+  cleanups.push(async () => {
+    await hub.plugins.shutdown(AbortSignal.timeout(2000));
+    hub.presence.close();
+  });
+  await hub.ready;
   const service = feature.service()!;
-  cleanups.push(() => {
-    service.disableAll();
-    service.dispose();
-    service.store.close();
-  });
-
   const req = (path: string, init: RequestInit = {}, peer: Who = { desktop: true }) =>
     hub.fetch(new Request('http://127.0.0.1' + path, init), { remote: '127.0.0.1', ...peer });
   const json = (method: string, path: string, who: Who, body?: unknown, headers: Record<string, string> = {}) =>
@@ -89,7 +91,7 @@ export function collabHub(cleanups: Cleanup[], options: CollabOptions, machines?
 }
 
 export function registerLocal(
-  service: ReturnType<typeof collabHub>['service'],
+  service: Awaited<ReturnType<typeof collabHub>>['service'],
   sessionId: string,
   agentKind = 'claude',
   principal: string = DESKTOP_PRINCIPAL,

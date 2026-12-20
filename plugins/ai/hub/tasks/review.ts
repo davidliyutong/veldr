@@ -12,10 +12,10 @@
 // reported (an agent on its own default model names it only then), else
 // the one the purpose chose. The cache key keeps the purpose's choice.
 import { createHash } from 'node:crypto';
-import { modelJsonValues } from '../../../../backend/shared/agents/model-output.ts';
-import { waitForResult } from '../../../../backend/shared/lib/wait.ts';
+import { modelJsonValues } from '../../../../backend/plugin-api/agents.ts';
+import { waitForResult } from '../../../../backend/plugin-api/async.ts';
 import { z } from '../../../../backend/shared/vendor/zod.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import {
   MAX_REVIEW_HUNK_BYTES,
   MAX_REVIEW_HUNK_LINES,

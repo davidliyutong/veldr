@@ -2,7 +2,6 @@
 // "plugins".
 import { bool, defineModule, type Module, type Setting } from './settings/index.ts';
 
-/** What the switches depend on of a feature (FeatureDef's members). */
 export interface Switchable {
   /** Lower-case letters and digits, as in routes, settings and the UI. */
   id: string;

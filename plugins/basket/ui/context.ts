@@ -10,6 +10,9 @@
 // (PluginDef.agentContext): Git's changes and commits, the task manager's
 // processes. A vault variable is never one: its value must not reach a
 // conversation by a menu.
+import { assemble, basketExtension } from './extension';
+import { MAX_PART } from '../shared/contract.ts';
+export { MAX_PART, MAX_CONTEXT } from '../shared/contract.ts';
 import type { HandContext, HandPart, HandReadOptions } from '@host/contributions';
 import { captureMachine } from '@host/writeContext';
 import { pluginAgentContext } from '@host/registry';
@@ -25,13 +28,8 @@ import { terms } from '@host/terminals';
 /** The kinds an agent can be handed, the core's and the plugins'. */
 export const HAND_KINDS: readonly ObjectKind[] = ['file', 'dir', 'terminal', 'textSelection', 'gitChange', 'commit', 'process'];
 
-/** The most characters one object gives; past it, its text is cut. */
-export const MAX_PART = 64 * 1024;
 /** The most bytes of another machine's file read for its text. */
 export const MAX_FILE_BYTES = 64 * 1024;
-/** The most characters one hand-off gives together; the objects past it
- * are left out, and said to be. */
-export const MAX_CONTEXT = 512 * 1024;
 /** The most entries of another machine's folder listed. */
 export const MAX_ENTRIES = 200;
 
@@ -154,42 +152,27 @@ export interface ReadResult {
  * order: the text of each after the other's (a blank line between), its
  * files. */
 export async function readContext(sources: ReturnType<typeof captureContext>, target: string, signal: AbortSignal): Promise<ReadResult> {
-  const parts = await Promise.all(
-    sources.map(async ({ ref, read, current }): Promise<HandPart | { why: string } | undefined> => {
-      if (!read || !current() || signal.aborted) return { why: t('basket.reason.cannotHand') };
-      try {
-        return await read(ref, { target, signal });
-      } catch (e) {
-        return { why: e instanceof Error && e.message ? e.message : String(e) };
-      }
-    }),
+  signal = AbortSignal.any([signal, basketExtension.signal]);
+  const stale = t('basket.reason.cannotHand');
+  const result = await assemble(
+    sources.map(({ ref, read, current }) => ({
+      current: () => current() && !signal.aborted,
+      async read(portSignal) {
+        if (!read) return { why: stale };
+        try {
+          return (await read(ref, { target, signal: AbortSignal.any([signal, portSignal]) })) ?? null;
+        } catch (e) {
+          return { why: e instanceof Error && e.message ? e.message : String(e) };
+        }
+      },
+    })),
+    { stale, gone: t('basket.reason.gone'), cut: t('basket.context.cut', { size: sizeText(2 * MAX_PART) }) },
+    signal,
   );
-  const texts: string[] = [];
-  const files: { path: string; isDir?: boolean }[] = [];
-  const failed: ReadResult['failed'] = [];
-  let chars = 0;
-  let left = 0;
-  // A fast source can retire while a slower sibling is still reading.
-  const included: Array<() => boolean> = [];
-  parts.forEach((p, i) => {
-    const { ref, current } = sources[i];
-    if (!current() || signal.aborted) return void failed.push({ ref, why: t('basket.reason.cannotHand') });
-    if (!p) return void failed.push({ ref, why: t('basket.reason.gone') });
-    if ('why' in p) return void failed.push({ ref, why: p.why });
-    // A plugin's part cut where it is too long for one (each cuts its own
-    // text where it can, inside its fences).
-    const text = p.text ? cut(p.text, 2 * MAX_PART) : '';
-    if (chars + text.length > MAX_CONTEXT) return void left++;
-    included.push(current);
-    chars += text.length;
-    if (text) texts.push(text);
-    if (p.file && !files.some((f) => f.path === p.file!.path))
-      files.push(p.file.isDir ? { path: p.file.path, isDir: true } : { path: p.file.path });
-  });
   return {
-    current: () => !signal.aborted && included.every((valid) => valid()),
-    context: { text: texts.join('\n\n'), files },
-    failed,
-    left,
+    current: () => !signal.aborted && result.included.every((i) => sources[i].current()),
+    context: result.context,
+    failed: result.failed.map(({ index, why }) => ({ ref: sources[index].ref, why })),
+    left: result.left,
   };
 }

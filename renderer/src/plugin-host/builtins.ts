@@ -3,64 +3,69 @@ import type { PluginDef } from './api';
 export const builtinCommandOwners: Readonly<Record<string, string>> = {
   'app.addMachine': 'machines',
   'app.fullDiskAccess': 'terminals',
+  'transfers.show': 'transfers',
   'code.open': 'vscode',
-  'browser.open': 'browser',
-  'view.panel.files': 'files',
-  'git.graph': 'git',
-  'view.panel.vault': 'vault',
-  'agents.preview.cycle': 'agents',
-  'ai.pushToTalk': 'ai',
-  'agent.handTo': 'basket',
   'code.diff': 'vscode',
-  'browser.reload': 'browser',
-  'git.stage': 'git',
-  'view.panel.usage': 'usage',
-  'basket.add': 'basket',
   'code.gitGraph': 'vscode',
-  'browser.focusAddress': 'browser',
-  'view.panel.git': 'git',
-  'git.unstage': 'git',
-  'basket.handTo': 'basket',
   'code.reload': 'vscode',
-  'git.branch.create': 'git',
-  'view.panel.monitor': 'monitor',
-  'chat.new': 'chat',
-  'basket.clear': 'basket',
   'code.stop': 'vscode',
+  'browser.open': 'browser',
+  'browser.reload': 'browser',
+  'browser.focusAddress': 'browser',
+  'browser.forwards': 'browser',
+  'view.panel.files': 'files',
   'view.panel.search': 'search',
+  'view.panel.git': 'git',
+  'git.graph': 'git',
+  'git.stage': 'git',
+  'git.unstage': 'git',
+  'git.branch.create': 'git',
   'git.branch.createNoCheckout': 'git',
-  'whiteboard.open': 'whiteboard',
   'git.branch.rename': 'git',
-  'databases.open': 'databases',
-  'view.panel.collab': 'collab',
   'git.tag.create': 'git',
   'git.stash.push': 'git',
   'git.stash.pushTracked': 'git',
+  'view.panel.monitor': 'monitor',
+  'view.panel.usage': 'usage',
+  'view.panel.vault': 'vault',
+  'agents.preview.cycle': 'agents',
+  'chat.new': 'chat',
+  'ai.pushToTalk': 'ai',
+  'whiteboard.open': 'whiteboard',
+  'view.panel.whiteboard': 'whiteboard',
+  'databases.open': 'databases',
+  'view.panel.collab': 'collab',
   'view.panel.latex': 'latex',
   'view.panel.statistics': 'statistics',
-  'view.panel.whiteboard': 'whiteboard',
-  'transfers.show': 'transfers',
   'view.panel.basket': 'basket',
+  'agent.handTo': 'basket',
+  'basket.add': 'basket',
+  'basket.handTo': 'basket',
+  'basket.clear': 'basket',
   'view.panel.output': 'output',
-  'browser.forwards': 'browser',
 };
+import type { ResidentInstaller } from './platform/resident';
 import { install as install_providers } from '../../../plugins/providers/ui/index';
 import { install as install_deps } from '../../../plugins/deps/ui/index';
 import { install as install_machines } from '../../../plugins/machines/ui/index';
 import { install as install_terminals } from '../../../plugins/terminals/ui/index';
 import { install as install_remoteaccess } from '../../../plugins/remoteaccess/ui/index';
-import { install as install_performance } from '../../../plugins/performance/ui/index';
-import { install as install_quicklook } from '../../../plugins/quicklook/ui/index';
 import { install as install_inspection } from '../../../plugins/inspection/ui/index';
 import { install as install_agents } from '../../../plugins/agents/ui/window';
+export const sourceResidents: ReadonlyMap<string, ResidentInstaller> = new Map(
+  import.meta.env.PROD
+    ? []
+    : [
+        ['performance', (await import('../../../plugins/performance/ui/index')).install],
+        ['quicklook', (await import('../../../plugins/quicklook/ui/index')).install],
+      ],
+);
 export const builtinResidents = [
   install_providers,
   install_deps,
   install_machines,
   install_terminals,
   install_remoteaccess,
-  install_performance,
-  install_quicklook,
   install_inspection,
   install_agents,
 ];
@@ -70,15 +75,12 @@ import { panels as panels_ai } from '../../../plugins/ai/ui/providerPanels';
 import { lazyPlugin, manifestBase, type LazyPluginStub } from './lazy';
 import { updateBuiltin } from './registry';
 import { transfersPlugin } from '../../../plugins/transfers/ui/index';
-import { pdfManifest } from '../../../plugins/pdf/ui/manifest';
 import { guiManifest } from '../../../plugins/gui/ui/manifest';
 import { vscodeManifest } from '../../../plugins/vscode/ui/manifest';
 import { browserManifest } from '../../../plugins/browser/ui/manifest';
+import { webappsPlugin } from '../../../plugins/webapps/ui/index';
 import { filesPlugin } from '../../../plugins/files/ui/index';
-import { mdpreviewPlugin } from '../../../plugins/mdpreview/ui/index';
-import { searchManifest } from '../../../plugins/search/ui/manifest';
 import { gitManifest } from '../../../plugins/git/ui/manifest';
-import { monitorManifest } from '../../../plugins/monitor/ui/manifest';
 import { pricingManifest } from '../../../plugins/pricing/ui/manifest';
 import { usageManifest } from '../../../plugins/usage/ui/manifest';
 import { vaultManifest } from '../../../plugins/vault/ui/manifest';
@@ -86,11 +88,8 @@ import { agentsPlugin } from '../../../plugins/agents/ui/index';
 import { chatManifest } from '../../../plugins/chat/ui/manifest';
 import { historyManifest } from '../../../plugins/history/ui/manifest';
 import { aiManifest } from '../../../plugins/ai/ui/manifest';
-import { whiteboardManifest } from '../../../plugins/whiteboard/ui/manifest';
-import { databasesManifest } from '../../../plugins/databases/ui/manifest';
 import { collabManifest } from '../../../plugins/collab/ui/manifest';
-import { basketPlugin } from '../../../plugins/basket/ui/index';
-import { outputPlugin } from '../../../plugins/output/ui/index';
+import { speechManifest } from '../../../plugins/ai/ui/manifest';
 import { Sigma as icon_latex } from 'lucide-react';
 import { ChartNoAxesColumn as icon_statistics } from 'lucide-react';
 const stub_latex = {
@@ -114,17 +113,55 @@ export const builtinProviderPanels = [
   ...panels_usage.map((panel) => ({ ...panel, owner: 'usage' })),
   ...panels_ai.map((panel) => ({ ...panel, owner: 'ai' })),
 ];
+export const sourcePackageIds: ReadonlySet<string> = new Set(
+  import.meta.env.PROD
+    ? []
+    : [
+        'performance',
+        'pdf',
+        'quicklook',
+        'mdpreview',
+        'search',
+        'monitor',
+        'whiteboard',
+        'databases',
+        'latex',
+        'statistics',
+        'basket',
+        'output',
+      ],
+);
 export const builtins: PluginDef[] = [
+  lazyPlugin(speechManifest, () => import('../../../plugins/ai/ui').then((m) => m.speechPlugin)),
   transfersPlugin,
-  lazyPlugin({ ...pdfManifest }, () => import('../../../plugins/pdf/ui').then((m) => m.pdfPlugin)),
+  ...(import.meta.env.PROD
+    ? []
+    : [
+        lazyPlugin({ ...(await import('../../../plugins/pdf/ui/manifest')).pdfManifest }, () =>
+          import('../../../plugins/pdf/ui').then((m) => m.pdfPlugin),
+        ),
+      ]),
   lazyPlugin({ ...guiManifest }, () => import('../../../plugins/gui/ui').then((m) => m.guiPlugin)),
   lazyPlugin({ ...vscodeManifest }, () => import('../../../plugins/vscode/ui').then((m) => m.vscodePlugin)),
   lazyPlugin({ ...browserManifest }, () => import('../../../plugins/browser/ui').then((m) => m.browserPlugin)),
+  webappsPlugin,
   filesPlugin,
-  mdpreviewPlugin,
-  lazyPlugin({ ...searchManifest }, () => import('../../../plugins/search/ui').then((m) => m.searchPlugin)),
+  ...(import.meta.env.PROD ? [] : [(await import('../../../plugins/mdpreview/ui/index')).mdpreviewPlugin]),
+  ...(import.meta.env.PROD
+    ? []
+    : [
+        lazyPlugin({ ...(await import('../../../plugins/search/ui/manifest')).searchManifest }, () =>
+          import('../../../plugins/search/ui').then((m) => m.searchPlugin),
+        ),
+      ]),
   lazyPlugin({ ...gitManifest }, () => import('../../../plugins/git/ui').then((m) => m.gitPlugin)),
-  lazyPlugin({ ...monitorManifest }, () => import('../../../plugins/monitor/ui').then((m) => m.monitorPlugin)),
+  ...(import.meta.env.PROD
+    ? []
+    : [
+        lazyPlugin({ ...(await import('../../../plugins/monitor/ui/manifest')).monitorManifest }, () =>
+          import('../../../plugins/monitor/ui').then((m) => m.monitorPlugin),
+        ),
+      ]),
   lazyPlugin({ ...pricingManifest }, () => import('../../../plugins/pricing/ui').then((m) => m.pricingPlugin)),
   lazyPlugin({ ...usageManifest }, () => import('../../../plugins/usage/ui').then((m) => m.usagePlugin)),
   lazyPlugin({ ...vaultManifest }, () => import('../../../plugins/vault/ui').then((m) => m.vaultPlugin)),
@@ -132,29 +169,49 @@ export const builtins: PluginDef[] = [
   lazyPlugin({ ...chatManifest }, () => import('../../../plugins/chat/ui/entry').then((m) => m.chatPlugin)),
   lazyPlugin({ ...historyManifest }, () => import('../../../plugins/history/ui').then((m) => m.historyPlugin)),
   lazyPlugin({ ...aiManifest }, () => import('../../../plugins/ai/ui').then((m) => m.aiPlugin)),
-  lazyPlugin({ ...whiteboardManifest }, () => import('../../../plugins/whiteboard/ui').then((m) => m.whiteboardPlugin)),
-  lazyPlugin({ ...databasesManifest }, () => import('../../../plugins/databases/ui').then((m) => m.databasesPlugin)),
+  ...(import.meta.env.PROD
+    ? []
+    : [
+        lazyPlugin({ ...(await import('../../../plugins/whiteboard/ui/manifest')).whiteboardManifest }, () =>
+          import('../../../plugins/whiteboard/ui').then((m) => m.whiteboardPlugin),
+        ),
+      ]),
+  ...(import.meta.env.PROD
+    ? []
+    : [
+        lazyPlugin({ ...(await import('../../../plugins/databases/ui/manifest')).databasesManifest }, () =>
+          import('../../../plugins/databases/ui').then((m) => m.databasesPlugin),
+        ),
+      ]),
   lazyPlugin({ ...collabManifest }, () => import('../../../plugins/collab/ui').then((m) => m.collabPlugin)),
-  lazyPlugin(stub_latex, async () => {
-    const { default: component } = await import('../../../plugins/latex/ui');
+  ...(import.meta.env.PROD
+    ? []
+    : [
+        lazyPlugin(stub_latex, async () => {
+          const { default: component } = await import('../../../plugins/latex/ui');
 
-    return {
-      ...manifestBase(stub_latex),
+          return {
+            ...manifestBase(stub_latex),
 
-      panels: [{ ...stub_latex.panels[0], component }],
-    };
-  }),
-  lazyPlugin(stub_statistics, async () => {
-    const { default: component } = await import('../../../plugins/statistics/ui');
+            panels: [{ ...stub_latex.panels[0], component }],
+          };
+        }),
+      ]),
+  ...(import.meta.env.PROD
+    ? []
+    : [
+        lazyPlugin(stub_statistics, async () => {
+          const { default: component } = await import('../../../plugins/statistics/ui');
 
-    return {
-      ...manifestBase(stub_statistics),
+          return {
+            ...manifestBase(stub_statistics),
 
-      panels: [{ ...stub_statistics.panels[0], component }],
-    };
-  }),
-  basketPlugin,
-  outputPlugin,
+            panels: [{ ...stub_statistics.panels[0], component }],
+          };
+        }),
+      ]),
+  ...(import.meta.env.PROD ? [] : [(await import('../../../plugins/basket/ui/index')).basketPlugin]),
+  ...(import.meta.env.PROD ? [] : [(await import('../../../plugins/output/ui/index')).outputPlugin]),
 ];
 if (import.meta.hot) {
   const hot_latex = builtins.find((p) => p.id === 'latex')!;

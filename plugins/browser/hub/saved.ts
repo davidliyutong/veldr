@@ -1,6 +1,6 @@
 // @state saved-forwards | Hub, machine and remote port | manual forward changed or stopped | restore matching targets on activation | remove on stop, conversion to automatic or machine removal | Hub manual forward records
 // @state-input shared-database | A future browser schema blocks changes to manual registrations
-import { hubDBBeside, sharedFeature } from '../../../backend/shared/store/index.ts';
+import { hubDBBeside, sharedFeature } from '../../../backend/plugin-api/store.ts';
 import { MAX_FORWARDS, sanitizeLabel, type ForwardStore, type SavedForward } from './forwards.ts';
 
 const FEATURE = 'browser';
@@ -117,7 +117,8 @@ export class SavedForwards implements ForwardStore {
 
   removeMachine(m: string): void {
     this.#use?.((db, writable) => {
-      if (writable) db.run('DELETE FROM browser_forwards WHERE machine = ?', m);
+      if (!writable) throw Error('saved forwards are read-only');
+      db.run('DELETE FROM browser_forwards WHERE machine = ?', m);
     });
   }
 }

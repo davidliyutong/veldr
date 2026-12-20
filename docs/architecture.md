@@ -6,6 +6,7 @@ The map of the components and the protocols between them, and the rules that kee
 desktop app (Electron) ──stdio mux───────────────▶ hub: `veldr desktop` (in the app) or `veldr serve` (headless)
 remote desktop app ──────hublink SSH/WSS/WebRTC──▶   ├─ kernel: guards, pairing, event channels, machines
 Mobile PWA ──────────────hublink over WSS/WebRTC──▶   ├─ features' hub sides, settings, keybindings
+  │                                                    ├─ private pipes ──▶ workspace Extension Host
   │                                                    ├─ Cloud connector (optional) ──signaling, push──▶ Cloud Worker
   └─ sign-in ──▶ Cloud Worker (optional)               └─ one session per machine: ssh or the local socket, yamux (QUIC optional)
                                                             ▼
@@ -45,13 +46,36 @@ The shell stages renderer assets. Native helper protocols live with [native code
 
 A remote desktop window keeps its [UI preferences and shortcuts](features/13-settings-and-appearance.md) on the built-in hub. The selected hub supplies machines, terminals, files and chats. Every route, event and setting must therefore have one owner. Only that owner can confirm a plugin switch. Cleanup of unknown entries belongs to the hub whose file the user reviewed. Backend requests cannot acquire local authority through a UI route. Window assets always come from the installed app.
 
-The host derives route ownership from declarations. Plugins share a single registration and activation lifecycle. A disabled plugin can still need a cleanup operation to [release resources](features/10-remote-resource-lifecycle.md).
+The hub and renderer use the same [typed service registry](../packages/services/src/index.ts) with independent instances. A publication identifies one binding even when two activations share an implementation. Only the window adds React subscriptions. The [hub runtime design](features/27-plugins.md#hub-plugin-lifetimes) separates catalog ownership from the lifetime of an active handler.
+
+The hub starts with an empty catalog. One batch admits linked features and approved ZIPs together through the same validated operation used for later additions, removals and replacements. Membership reserves settings, routes, events and capabilities independently of activation. The generated ownership and [Hub API](reference.md#hub-plugins) snapshots check the build. Only the live catalog controls dispatch. The host keeps the router, connections and plugin state channel alive across a plugin restart. The desktop and phone learn what is running from the selected hub. The built-in hub reports local UI capabilities independently.
 
 The hub manages [verified dependencies](features/09-air-gapped-installs.md). Outbound HTTP(S) and Cloud signaling WebSocket calls share `backend/shared/lib/outbound.ts` and `proxy.ts` for uniform proxy, `NO_PROXY` and offline enforcement. Plugins own their cache keys and cancellation. A shared read must match the host, identity and input revision. Only the last consumer may cancel shared underlying work.
 
 ## Desktop app
 
-The shell runs the hub executable as a child process (`veldr desktop`, instance `desktop`, which is the default namespace) and speaks to it over a multiplex on its stdio; nothing listens. Both the desktop stdio multiplex and remote hublink share one HTTP/channel stream bridge (`backend/shared/proto/hublink/bridge`) and one `bulk` stream classifier (`classifyHttpStreamKind`), and the shell drives HTTP requests directly on that stream port rather than bouncing them through an extra `MessageChannelMain` (kept only for WebSocket ports handed across IPC to a renderer). Its main window loads `https://<slug>.localhost/`, which the app's session intercepts: a secure context, the same at every launch, whose UI files the shell answers itself and whose other requests and WebSockets it hands to the hub with the requesting frame's Origin, so the hub's guard refuses a page of another origin ([16](features/16-desktop-packaging.md)).
+Electron Main owns app and window lifetimes, native menus, updates and child processes. The hidden built-in hub is the **Shared Process** for the app's windows. It owns shared settings, keybindings and local background work even when a window selects a remote workspace. The renderer owns the workbench, Monaco, commands, keybindings and the UI side of plugin APIs.
+
+```
+Renderer  ─── MessagePort ──────────────────── local Extension Host (UtilityProcess)
+    │
+    └── Electron Main ─── stdio ────────────── Shared Process (built-in hub) ── workspace Extension Host
+                      └── authenticated link ─ remote hub ────────────────────── workspace Extension Host
+```
+
+Main checks the opener and transfers the ports. Plugin calls and results travel directly between the window and the local host. A browser workbench uses a module worker and a MessageChannel. Workspace requests use the selected hub's existing connection. The hub admits each request and services reverse calls against the same machine identity.
+
+Both transports use [asynchronous RPC](../packages/services/src/rpc.ts) with binary framing, typed calls in both directions and one-way events. Mirrors start from a snapshot and receive changes in order. Batching and byte acknowledgements bound queued traffic. Cancellation requests a stop while the caller keeps its resources until completion or host exit.
+
+Each hub owns its [plugin sources](features/27-plugins.md). A single-file executable materializes the bundled ZIPs in a host-private directory and pins their contents to the build. Its directory and user directories share a reader. Discovery supplies metadata and a way to reopen a specific release. The installer verifies the bytes again and retains approved copies independently of source availability. Dependencies enter the same catalog and storage transaction as the requested package.
+
+Settings sends a reviewed package change to the selected hub or to this device’s shared process. The desktop inspects a picked ZIP locally before sending its bytes. The target resolves dependencies from its own sources. A remote catalog cannot grant local approval. The installer rechecks the archive, signer continuity and target snapshot in the catalog transaction. The [package CLI](reference.md#plugin-packages) uses the namespace lock offline and a private, authenticated local pipe when a hub owns the lock. The shared process serves installed UI modules by ID and ZIP digest to desktop windows. Only locally approved packages enter this catalog, even when the window selects a remote hub. A workspace part is paired with client code by the same digest. The workspace Extension Host owns a separate SQLite store and data directories per plugin. User configuration stays in the hub’s settings service.
+
+The hub reconciles enabled machine modules over each [node connection](features/39-nodes.md). An inventory names the applied releases. The node requests only missing or damaged modules, then acknowledges the selection after verifying the bytes and retiring superseded workers. Calls carry the selected ZIP digest and wait for admission on that same transport. The node starts a worker on first use and keeps its resources scoped to the session and release. Settings reports the last acknowledged selection for each live session separately from process activity. Only the shell can identify the renderer and local Extension Host attached to the requesting window.
+
+The shell runs the hub executable as a child process (`veldr desktop`, instance `desktop`, the default namespace) over a multiplex on stdio. The package control pipe is local to the account. No TCP port is required. The desktop multiplex and remote hublink share an HTTP/channel stream bridge (`backend/shared/proto/hublink/bridge`) and a bulk stream classifier (`classifyHttpStreamKind`). HTTP requests use the stream port directly. WebSockets cross renderer IPC on `MessageChannelMain` ports.
+
+The main window loads `https://<slug>.localhost/`, a secure context stable across launches. The [path classifier](../packages/hub-contract/src/path.ts) reserves [shell navigation and assets](../packages/desktop-contract/src/shellPaths.ts) for local reads. HTTP and WebSocket requests under `/api/ui` go to the built-in hub. Other hub traffic goes to the selected hub with the requesting frame's Origin. The shell rejects ambiguous destinations before forwarding ([16](features/16-desktop-packaging.md)).
 
 A detached tab is a portal into a blank child of the main page. The app has one renderer workbench, hub connection, plugin host and registry of working copies. Each window owns its focus, menus and overlays. Devices share the layout. A [local display projection](features/04-layout-and-keyboard.md#a-local-view-of-shared-work) preserves displaced drafts without feeding local panes into writes or terminal recovery.
 
@@ -69,7 +93,7 @@ The protocol between clients and hubs, in three layers ([46](features/46-remote-
 
 The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.
 
-Paired sessions share the HTTP and WebSocket router used by the built-in desktop. Hub API 3 removed user and resource grants and moved model pricing routes under `/api/p/pricing` ([57](features/57-model-pricing.md)). Hub API 4 replaced saving a whiteboard's scene with its live session: `whiteboard.*` messages on `/ws` and routes for its images ([51](features/51-whiteboard.md)). Hub API 5 removes signed price import and selection. The hub sends normalized pricing snapshots over authenticated machine connections. Usage and chat share per-hub charges on the machine ([57](features/57-model-pricing.md)). The Noise handshake and wire framing remain at protocol version 1.
+Paired sessions and the built-in desktop use the same HTTP and WebSocket router. Hub API 6 separates local UI settings and capabilities from backend settings, effective plugin state and restart requests. The hello advertises the capabilities of the current hub catalog. Availability can change during a session without a new handshake. Noise and wire framing remain at protocol version 1.
 
 ## Hub ↔ node protocol
 
@@ -79,11 +103,13 @@ A machine may upgrade to authenticated QUIC. Failure leaves the SSH transport av
 
 Bulk traffic must not starve control messages. Flow credit bounds in-flight bytes. For a resumed copy, both nodes hash the prefix on the descriptors they will keep using. Resume only if both digests agree.
 
+Usage and Chat share [cost estimates](features/57-model-pricing.md) on the machine, partitioned by hub. The hub sends normalized rates on the authenticated machine connection and invalidates outstanding estimates when the pricing service changes.
+
 A [SQLite edit](features/50-database-viewer.md) names the file observed by the pane. The path and file identity travel together so a node that only accepts a bare path rejects the edit.
 
 ## Event channels
 
-The backend publishes workspace events on `/ws`. The local shell follows UI events on `/api/ui/ws`. Revoking a device closes its sessions and releases subscriptions.
+The backend publishes workspace events on `/ws`. The local shell follows UI events on `/api/ui/ws`. A plugin restart can end a [whiteboard session](features/51-whiteboard.md) while the page stays connected. Bind subscriptions to each activation so existing pages can rejoin and late replies cannot reach a replacement. Revoking a device closes its sessions and releases subscriptions.
 
 The desktop event, settings, chat and terminal channels share a connection lifecycle. Each attempt owns its callbacks. Disconnecting may schedule a retry. Explicit shutdown cancels it and discards queued commands. A reconnect invalidates pending reads even when a machine ID is reused.
 

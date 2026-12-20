@@ -85,7 +85,6 @@ export const en = {
 
   'deps.doctor.title': 'Dependency Doctor',
   'deps.doctor.note': 'Read-only diagnostics from cached Hub and machine state. Never reads macOS Keychain or spawns external CLIs.',
-  'deps.doctor.machines': 'Machines',
   'deps.doctor.machine': 'Machine',
   'deps.doctor.connection': 'Connection',
   'deps.doctor.platform': 'Platform',

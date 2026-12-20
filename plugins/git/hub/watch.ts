@@ -1,5 +1,5 @@
 import { MAX_PUSHED_REPOS } from '../shared/contract.ts';
-import { PathWatches, type WatchOptions } from '../../../backend/kernel/pathWatches.ts';
+import { PathWatches, type WatchOptions } from '../../../backend/plugin-api/watches.ts';
 import { GitWatchError, MAX_GIT_WATCH, MAX_GIT_WATCH_PATH, gitWatchEvent } from '../protocol.ts';
 
 type Refusal = (typeof GitWatchError)[keyof typeof GitWatchError] | 'denied' | 'offline';

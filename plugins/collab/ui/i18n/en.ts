@@ -23,12 +23,10 @@ export const en = {
   'collab.tab.messages': 'Messages',
   'collab.tab.config': 'Managed Config',
   'collab.refresh': 'Refresh',
-  'collab.loading': 'Loading…',
   'collab.copyId': 'Copy ID',
   'collab.rename': 'Rename',
   'collab.renameHint': 'Double-click to rename',
   'collab.selection.actions': 'Actions…',
-  'collab.undo': 'Undo',
   'collab.holdTo': 'Hold to stop: {what}',
   'collab.workspaces.hint':
     'Collaboration MCP and Managed Config are off by default. Turning off Collaboration MCP immediately rejects MCP calls and cancels the deliveries and approvals of that workspace.',

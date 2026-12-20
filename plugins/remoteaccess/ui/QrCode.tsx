@@ -16,7 +16,6 @@ export function QrCode({ text, label, size = 196 }: { text: string; label: strin
       encode={encodeQr}
       label={label}
       size={size}
-      className="qr-code"
       fallback={
         <p className="muted small" role="note" data-qr-too-long="">
           {t('remote.pair.qrTooLong')}

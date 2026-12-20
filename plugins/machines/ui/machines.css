@@ -64,20 +64,6 @@
   overflow-wrap: anywhere;
 }
 
-/* The Add Machine dialog's hosts of ~/.ssh/config: alias, then where it
-   connects, dimmed at the right. */
-.ssh-hosts-caption {
-  padding: 4px 8px 2px;
-}
-.ssh-hosts .dir-suggestion {
-  min-width: 0;
-}
-.ssh-host-detail {
-  margin-left: auto;
-  padding-left: 12px;
-  font-family: var(--mono);
-}
-
 /* The ssh sign-in prompt: ssh's own words over the field, the box that
    remembers the answer under it. */
 .ssh-prompt .dialog-body.form label.dialog-check {
@@ -135,12 +121,6 @@
 [data-deploy-stop] {
   flex: none;
   margin: -2px -4px -2px 0;
-}
-
-.settings-ssh-hosts {
-  margin-top: 6px;
-  width: 22rem;
-  max-width: 100%;
 }
 
 .core-inventory {

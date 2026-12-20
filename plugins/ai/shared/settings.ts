@@ -7,7 +7,7 @@
 // inline completion's tuning. Dictation's push-to-talk is a command with
 // keys (ai.pushToTalk, kernel/config/keybindings), bound where every other
 // key is.
-import { bool, defineModule, enumOf, int, text, type Setting } from '../../../backend/kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf, int, text, type Setting } from '../../../backend/plugin-api/settings.ts';
 import { PURPOSES_SECTION, purposeSettings } from '../../providers/shared/purpose.ts';
 import type { PurposeDecl } from '../../providers/shared/types.ts';
 

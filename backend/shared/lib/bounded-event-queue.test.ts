@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { BoundedEventQueue, MAX_WATCH_BACKLOG } from './bounded-event-queue.ts';
+import { BoundedEventQueue } from './bounded-event-queue.ts';
 
 function deferred<T = void>() {
   let resolve!: (v: T) => void;
@@ -156,8 +156,7 @@ describe('BoundedEventQueue', () => {
     expect(overflows).toBe(0);
   });
 
-  test('rejects invalid maxSize and exports MAX_WATCH_BACKLOG', () => {
-    expect(MAX_WATCH_BACKLOG).toBe(1024);
+  test('rejects invalid maxSize', () => {
     expect(() => new BoundedEventQueue({ maxSize: 0, send: () => {} })).toThrow(RangeError);
     expect(() => new BoundedEventQueue({ maxSize: -1, send: () => {} })).toThrow(RangeError);
     expect(() => new BoundedEventQueue({ maxSize: 1.5, send: () => {} })).toThrow(RangeError);

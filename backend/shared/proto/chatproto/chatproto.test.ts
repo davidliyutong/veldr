@@ -542,7 +542,7 @@ describe('chatproto', () => {
     expect(Object.values(PermissionKind).join(' ')).toBe('tool command file plan mcp other');
     expect(MODES.join(' ')).toBe('default acceptEdits plan auto full');
     expect(Object.values(Op).join(' ')).toBe(
-      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events collab',
+      'agents chats new attach close close_managed delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events collab',
     );
     expect(Object.values(CommandOp).join(' ')).toBe(
       'prompt cancel permission answer set_config cancel_queued steer_queued compact rename handoff stop_task rewind',

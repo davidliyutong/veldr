@@ -9,7 +9,7 @@ import type { Transport as BackendTransport } from '../../../backend/shared/prot
 import { base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import { codeDeadline, type DeviceClass, type PairCodeView } from '../../../backend/kernel/access/index.ts';
 import type { PairedDevice } from '../../../backend/kernel/devices/index.ts';
-import { HUBLINK_SERVER_CAPS, type HublinkServerOptions } from '../../../backend/kernel/hublink/server.ts';
+import type { HublinkServerOptions } from '../../../backend/kernel/hublink/server.ts';
 import { gpu, local, testHublink } from '../../../backend/kernel/hublink/testing.ts';
 import {
   LOCAL_ACCOUNT_ID,
@@ -111,7 +111,7 @@ export function hubRig(
       hello: {
         proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
         api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
-        caps: HUBLINK_SERVER_CAPS.filter((c) => c !== PAIRING_CODE_CAPABILITY),
+        caps: hub.plugins.capabilities.filter((c) => c !== PAIRING_CODE_CAPABILITY),
         build: 'old-hub',
       },
       staticKeyPair: identity.staticKeyPair,

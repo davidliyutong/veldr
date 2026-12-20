@@ -19,7 +19,7 @@ import {
   MAX_SUBS,
   MAX_SUBS_PER_MACHINE,
   stateOf,
-} from '../wire.ts';
+} from '../../shared/wire.ts';
 
 describe('wire', () => {
   // The WebSocket's messages as the page reads and writes them

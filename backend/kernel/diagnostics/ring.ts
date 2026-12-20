@@ -145,11 +145,6 @@ export class DiagnosticHub {
     return this.totalBytes;
   }
 
-  /** Latest assigned monotonic sequence number. */
-  get currentSeq(): number {
-    return this.seq;
-  }
-
   /** Records a new entry after scrubbing message and detail via SecretRedactor. */
   record(input: DiagnosticRecordInput): DiagnosticEntry {
     const message = this.redactor.redactText(input.message, { maxBytes: this.maxMessageBytes });

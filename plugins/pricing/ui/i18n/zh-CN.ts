@@ -26,7 +26,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'pricing.prices.add': '添加价格',
   'pricing.prices.addModel': '为 {model} 添加价格',
   'pricing.prices.remove': '删除 {model} 的价格',
-  'pricing.prices.thisRow': '这一行',
   'pricing.prices.row': '第 {row} 行',
   'pricing.prices.full': '最多 {max} 个价格。',
   'pricing.prices.unpriced': '没有价格的模型：',

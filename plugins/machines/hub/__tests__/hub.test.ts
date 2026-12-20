@@ -1,13 +1,15 @@
+import { defineHubPlugin } from '../../../../backend/kernel/plugins/plugin.ts';
+import { sshSecrets } from '../../../vault/hub/contract.ts';
+import { manifest as vault } from '../../../vault/manifest.gen.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { channelPair, CloseCode, type ChannelOpen, type Message } from '../../../../backend/kernel/channel.ts';
-import { defineFeature } from '../../../../backend/kernel/feature.ts';
 import { Registry } from '../../../../backend/kernel/machines/registry.ts';
 import { loadSpecs, LOCAL_ID, type State } from '../../../../backend/kernel/machines/spec.ts';
 import { authCommand } from '../../../../backend/kernel/machines/transport/ssh.ts';
 import type { Askpass } from '../../../../backend/kernel/machines/transport/askpass.ts';
-import type { SSHSecrets } from '../../../vault/hub/ops/ssh.ts';
+import type { SSHSecrets } from '../../../vault/hub/contract.ts';
 import type { Pty, SpawnPty } from '../../../../backend/kernel/pty.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
@@ -23,7 +25,7 @@ import {
   waitFor,
   type TestHub,
 } from '../../../../backend/kernel/testing.ts';
-import { machinesFeature, targetHost, type MachinesFeatureOptions } from '../index.ts';
+import { machinesPlugin, targetHost, type MachinesOptions } from '../index.ts';
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -33,15 +35,21 @@ afterEach(async () => {
 /** A hub with the local machine, a stored SSH machine (gpu) and an --ssh
  * machine (extra), over a machines file in a temporary directory. The
  * machines do not connect. */
-function fixture(o: Partial<MachinesFeatureOptions> = {}) {
+function fixture(o: Partial<MachinesOptions> = {}) {
   const path = join(tempDir('machines-'), 'machines.json');
   const reg = Registry.open(path);
   reg.put(sshSpec('gpu', 'u@gpu'));
   const machines = testMachines([localSpec(), sshSpec('gpu', 'u@gpu'), sshSpec('extra')], { registry: reg });
   const forgotten: string[] = [];
-  const forgetter = defineFeature({ id: 'forget', toggle: false, setup: (ctx) => ctx.onForget((id) => void forgotten.push(id)) });
-  const opts: MachinesFeatureOptions = { home: () => '', controlDir: '', ...o };
-  const rw = testHub({ features: [machinesFeature(opts), forgetter], machines });
+  const forgetter = defineHubPlugin(
+    { id: 'forget', order: 50, hub: { toggle: false } },
+    { id: 'forget', toggle: false, routes: [] },
+    (ctx) => {
+      ctx.machines.onForget((id) => void forgotten.push(id));
+    },
+  );
+  const opts: MachinesOptions = { home: () => '', controlDir: '', ...o };
+  const rw = testHub({ catalog: [machinesPlugin(opts), forgetter], machines });
   return {
     path,
     machines,
@@ -159,10 +167,18 @@ describe('machines API', () => {
       ['PUT', '/api/m/nope/target', '{"before":{"target":"","enabled":true},"after":"u@box"}', 404, '"error":"unknown"'],
     ]);
 
+    const settings = f.rw.settings;
+    settings.set('terminal.sshEnv', 'gpu', false);
     // Same target: returns the existing machine without replacing or forgetting.
     let res = await f.rw.request('PUT', '/api/m/gpu/target', { body: '{"before":{"target":"u@gpu","enabled":true},"after":" u@gpu "}' });
     let st = (await res.json()) as State;
-    expect([res.status, st.id, st.target, f.forgotten.length, f.rw.moved.length]).toEqual([200, 'gpu', 'u@gpu', 0, 0]);
+    expect([res.status, st.id, st.target, f.forgotten.length, settings.bool('terminal.sshEnv', 'gpu')]).toEqual([
+      200,
+      'gpu',
+      'u@gpu',
+      0,
+      false,
+    ]);
 
     // Rename gpu first to verify a custom label is kept, then replace its target.
     await f.rw.request('PUT', '/api/m/gpu/label', { body: '{"before":"gpu","after":"My GPU"}' });
@@ -174,7 +190,7 @@ describe('machines API', () => {
     expect(f.machines.states().map((s) => s.id)).toEqual([LOCAL_ID, st.id, 'extra']);
     expect(f.forgotten).toEqual(['gpu']);
     // Its own settings follow it to the new id.
-    expect(f.rw.moved).toEqual([['gpu', st.id]]);
+    expect([settings.bool('terminal.sshEnv', 'gpu'), settings.bool('terminal.sshEnv', st.id)]).toEqual([true, false]);
     expect(f.stored()).toEqual([{ id: st.id, label: 'My GPU', kind: 'ssh', target: 'u@gpu2', enabled: true }]);
     for (const want of ['"event":"machine.replace"', '"from":"u@gpu"', '"target":"u@gpu2"', `"next":"${st.id}"`])
       expect(f.audited()).toContain(want);
@@ -266,7 +282,7 @@ describe('machines API', () => {
       },
     });
     const spawned: string[][] = [];
-    const t = testHub({ features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: fakePty(spawned).spawn })], machines });
+    const t = testHub({ catalog: [machinesPlugin({ home: () => '', controlDir: '/tmp/ctl', pty: fakePty(spawned).spawn })], machines });
     const list = (await (await t.request('GET', '/api/machines')).json()) as State[];
     const { updated_at, ...bad } = list.find((s) => s.id === 'bad')!;
     expect(typeof updated_at).toBe('number');
@@ -353,7 +369,7 @@ describe('machines API', () => {
 test('mutating routes are guarded', async () => {
   const machines = testMachines([localSpec(), sshSpec('x')]);
   const hub = testHub({
-    features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl' })],
+    catalog: [machinesPlugin({ home: () => '', controlDir: '/tmp/ctl' })],
     machines,
     guard: { allowedOrigins: ['https://ide.example.com'] },
   });
@@ -477,12 +493,12 @@ describe('ssh login', () => {
       [{ controlDir: '/tmp/ctl' }, 501, 'ssh_login_unsupported'],
       [{ controlDir: '', pty: fakePty().spawn }, 501, 'ssh_login_unsupported'],
     ] as const) {
-      const t = testHub({ features: [machinesFeature({ home: () => '', ...o })], machines });
+      const t = testHub({ catalog: [machinesPlugin({ home: () => '', ...o })], machines });
       const res = await t.request('GET', '/api/m/gpu/auth', { upgrade });
       expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([status, code]);
     }
     const t = testHub({
-      features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: fakePty().spawn })],
+      catalog: [machinesPlugin({ home: () => '', controlDir: '/tmp/ctl', pty: fakePty().spawn })],
       machines: testMachines([localSpec(), sshSpec('gpu')]),
     });
     let res = await t.request('GET', '/api/m/gpu/auth');
@@ -501,7 +517,7 @@ describe('ssh login', () => {
     const pty = fakePty(spawned, sizes);
     const machines = testMachines([sshSpec('gpu', 'u@gpu')]);
     const t = testHub({
-      features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: pty.spawn, ptyDrainMs: 300 })],
+      catalog: [machinesPlugin({ home: () => '', controlDir: '/tmp/ctl', pty: pty.spawn, ptyDrainMs: 300 })],
       machines,
     });
     const { a, b } = channelPair();
@@ -573,7 +589,7 @@ describe('ssh login', () => {
     };
     const machines = testMachines([sshSpec('gpu', 'u@gpu')]);
     const t = testHub({
-      features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: spawn, ptyDrainMs: 500 })],
+      catalog: [machinesPlugin({ home: () => '', controlDir: '/tmp/ctl', pty: spawn, ptyDrainMs: 500 })],
       machines,
     });
     const { a, b } = channelPair();
@@ -598,12 +614,18 @@ describe('pages', () => {
   // agents' events; the event that sounds goes to the page used last.
   test('machine messages', async () => {
     const machines = testMachines([localSpec(), sshSpec('gpu')]);
-    const t = testHub({ features: [machinesFeature({ home: () => '', controlDir: '' })], machines });
+    const t = testHub({ catalog: [machinesPlugin({ home: () => '', controlDir: '' })], machines });
+    await t.hub.ready;
     const connect = () => {
       const { a, b } = channelPair();
       const got: Array<Record<string, unknown>> = [];
       a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', who: {} }));
-      b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
+      b.adopt(() => ({
+        message: (m) => {
+          const msg = JSON.parse(m as string);
+          if (msg.t !== 'plugins') got.push(msg);
+        },
+      }));
       return { got, send: (m: object) => b.send(JSON.stringify(m)), close: () => b.close() };
     };
     const p1 = connect();
@@ -638,7 +660,7 @@ describe('pages', () => {
   test('paired phones receive agent events from each machine', async () => {
     const machines = testMachines([localSpec(), sshSpec('gpu')]);
     const t = testHub({
-      features: [machinesFeature({ home: () => '', controlDir: '' })],
+      catalog: [machinesPlugin({ home: () => '', controlDir: '' })],
       machines,
     });
     const { a, b } = channelPair();
@@ -681,7 +703,7 @@ describe('pages', () => {
   test('retry', async () => {
     const dial = agentDialer();
     const machines = testMachines([sshSpec('x')], { dial });
-    const t = testHub({ features: [machinesFeature({ home: () => '', controlDir: '' })], machines });
+    const t = testHub({ catalog: [machinesPlugin({ home: () => '', controlDir: '' })], machines });
     stops.push(running(machines));
     const m = machines.get('x')!;
     await waitFor('ready', () => m.ready);
@@ -708,7 +730,7 @@ describe('pages', () => {
         throw new Error('connection refused');
       },
     });
-    const t = testHub({ features: [machinesFeature({ home: () => '', controlDir: '' })], machines });
+    const t = testHub({ catalog: [machinesPlugin({ home: () => '', controlDir: '' })], machines });
     stops.push(running(machines));
     const m = machines.get('x')!;
     await waitFor('auto-retrying', () => dials >= 1 && m.state().status === 'error' && m.state().recovery === 'retrying');
@@ -771,17 +793,20 @@ describe('pages', () => {
     machines.get('stopped')!.stop();
 
     const t = testHub({
-      features: [
-        machinesFeature({
+      catalog: [
+        machinesPlugin({
           home: () => '',
           controlDir: '/tmp/ctl',
           askpass: fakeAskpass,
-          secrets: () => fakeSecrets,
           loginTiming: { autoRetryMs: 60_000 },
+        }),
+        defineHubPlugin(vault, { id: 'vault', routes: [] }, (ctx) => {
+          ctx.provide(sshSecrets, fakeSecrets);
         }),
       ],
       machines,
     });
+    await t.hub.ready;
     const ac = new AbortController();
     const tryAuto = (id: string) => machines.storedLogin!(machines.get(id)!.spec(), ac.signal);
 

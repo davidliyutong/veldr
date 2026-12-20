@@ -1,8 +1,6 @@
-// ChatPage and MobileHubController respect the Hub's `plugins.pricing.enabled`
-// switch: initial `hub.settings` reads on connect, live `/ws` `settings.update`
-// pushes through `opsEvents.ts`, `settingsGen` race protection against stale
-// initial replies, and `<ChatPage>` hiding USD amounts in favor of Unknown cost
-// while preserving token counts.
+// Live pricing belongs to the activation that quoted it. A late snapshot
+// cannot revive withdrawn pricing or affect token counts.
+import { activePlugin } from '@workspace/client-core/plugins';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -123,10 +121,35 @@ async function mountChatPage(controller: MobileHubController, machineId: string,
   return container;
 }
 
+function pricing(active: boolean, revision: number) {
+  return {
+    hubId: 'hub_pricing',
+    bootId: 'process',
+    generation: 1,
+    revision,
+    catalogRevision: 1,
+    capabilities: [],
+    hubRestartRequired: false,
+    plugins: [
+      {
+        id: 'pricing',
+        reload: false,
+        desired: true,
+        applied: true,
+        state: active
+          ? { kind: 'active', activation: { generation: 1, seq: revision, plugin: 'pricing' } }
+          : { kind: 'failed', code: 'activate_failed' },
+      },
+    ],
+  };
+}
+
 describe('ChatPage pricing switch', () => {
   it('passes pricingEnabled from hub plugin switches to Conversation and updates live through opsEvents', async () => {
     const { controller, connectWithFake } = await createPairedController();
     const fake = await connectWithFake();
+    fake.sent.find((s) => s.op === 'hub.plugins')!.resolve(pricing(true, 1));
+    await nextTurn();
 
     const machineId = 'm1';
     const chatId = 'c0123456789abcdef';
@@ -213,12 +236,12 @@ describe('ChatPage pricing switch', () => {
     expect(pop!.textContent).toContain('$0.42');
     expect(pop!.textContent).not.toContain(sessionT('conversation.usage.costUnknown'));
 
-    // Live settings.update through opsEvents.ts disables pricing: USD cost becomes Unknown while tokens stay visible.
+    // Live plugins.update through opsEvents.ts disables pricing: USD cost becomes Unknown while tokens stay visible.
     await act(async () => {
       fake.emit({
         v: 1,
-        event: 'settings.update',
-        data: { values: { 'plugins.pricing.enabled': { value: false, source: 'global' } } },
+        event: 'plugins.update',
+        data: { document: pricing(false, 2) },
       });
     });
     expect(pop!.textContent).toContain('100k');
@@ -226,55 +249,55 @@ describe('ChatPage pricing switch', () => {
     expect(pop!.textContent).not.toContain('$0.42');
     expect(pop!.textContent).not.toContain('$0.00');
 
-    // Live settings.update re-enabling pricing restores the formatted cost.
+    // Live plugins.update re-enabling pricing restores the formatted cost.
     await act(async () => {
       fake.emit({
         v: 1,
-        event: 'settings.update',
-        data: { values: { 'plugins.pricing.enabled': { value: true, source: 'global' } } },
+        event: 'plugins.update',
+        data: { document: pricing(true, 3) },
       });
     });
     expect(pop!.textContent).toContain('$0.42');
     expect(pop!.textContent).not.toContain(sessionT('conversation.usage.costUnknown'));
   });
 
-  it('syncs pricingEnabled on HubController.connect, handles live settings.update, and discards stale initial replies via settingsGen', async () => {
+  it('syncs pricingEnabled on HubController.connect, handles live plugins.update, and discards stale initial replies', async () => {
     const { connectWithFake } = await createPairedController();
 
-    // 1. Initial hub.settings reply on connect updates pluginSwitches.pricing to false.
+    // 1. Initial hub.plugins reply on connect updates pricing to false.
     const fake1 = await connectWithFake();
-    const initialSettings1 = fake1.sent.find((s) => s.op === 'hub.settings');
+    const initialSettings1 = fake1.sent.find((s) => s.op === 'hub.plugins');
     expect(initialSettings1).toBeDefined();
-    expect(useMobileStore.getState().pluginSwitches.pricing).toBeUndefined();
+    expect(useMobileStore.getState().plugins).toBeUndefined();
 
-    initialSettings1!.resolve({ values: { 'plugins.pricing.enabled': { value: false, source: 'global' } } });
+    initialSettings1!.resolve(pricing(false, 1));
     await nextTurn();
-    expect(useMobileStore.getState().pluginSwitches.pricing).toBe(false);
+    expect(activePlugin(useMobileStore.getState().plugins, 'pricing')).toBe(false);
 
-    // 2. Live settings.update push through production opsEvents.ts updates pluginSwitches.pricing to true.
+    // 2. Live plugins.update push through production opsEvents.ts updates pricing to true.
     fake1.emit({
       v: 1,
-      event: 'settings.update',
-      data: { values: { 'plugins.pricing.enabled': { value: true, source: 'global' } } },
+      event: 'plugins.update',
+      data: { document: pricing(true, 3) },
     });
-    expect(useMobileStore.getState().pluginSwitches.pricing).toBe(true);
+    expect(activePlugin(useMobileStore.getState().plugins, 'pricing')).toBe(true);
 
-    // 3. Reconnect: a live settings.update push arrives BEFORE the in-flight initial hub.settings reply.
-    //    The settingsGen guard must discard the stale initial reply instead of overwriting the live toggle.
+    // 3. Reconnect: a live plugins.update push arrives BEFORE the in-flight initial hub.plugins reply.
+    //    The revision check must discard the stale initial reply instead of overwriting the live toggle.
     const fake2 = await connectWithFake();
-    const staleInitial = fake2.sent.find((s) => s.op === 'hub.settings');
+    const staleInitial = fake2.sent.find((s) => s.op === 'hub.plugins');
     expect(staleInitial).toBeDefined();
 
     fake2.emit({
       v: 1,
-      event: 'settings.update',
-      data: { values: { 'plugins.pricing.enabled': { value: false, source: 'global' } } },
+      event: 'plugins.update',
+      data: { document: pricing(false, 2) },
     });
-    expect(useMobileStore.getState().pluginSwitches.pricing).toBe(false);
+    expect(activePlugin(useMobileStore.getState().plugins, 'pricing')).toBe(false);
 
-    // Now the earlier in-flight initial hub.settings reply arrives with the stale `true` value.
-    staleInitial!.resolve({ values: { 'plugins.pricing.enabled': { value: true, source: 'global' } } });
+    // Now the earlier in-flight initial hub.plugins reply arrives with the stale `true` value.
+    staleInitial!.resolve(pricing(true, 1));
     await nextTurn();
-    expect(useMobileStore.getState().pluginSwitches.pricing).toBe(false);
+    expect(activePlugin(useMobileStore.getState().plugins, 'pricing')).toBe(false);
   });
 });

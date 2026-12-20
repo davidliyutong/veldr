@@ -30,3 +30,37 @@ export function sampleProject(wide = 0) {
   for (let i = 0; i < wide; i++) add('wide/' + i + '.txt');
   return dir;
 }
+
+export const readable = [
+  '.hidden.ts',
+  'bundle.js',
+  ...(process.getuid?.() === 0 ? ['private/file.ts'] : []),
+  'src/keep.log',
+  'src/real.js',
+  'vendor/lib.ts',
+];
+
+export function escapedProject() {
+  const dir = tempDir('project-ignore-');
+  mkdirSync(join(dir, '.git'));
+  mkdirSync(join(dir, 'src', 'nested'), { recursive: true });
+  writeFileSync(
+    join(dir, '.gitignore'),
+    ['\\#cache', '\\!local', 'literal\\*', 'src/**/temp', 'src/**/file?.ts', '!src/nested/file1.ts', ''].join('\r\n'),
+  );
+  for (const name of [
+    '#cache',
+    '!local',
+    'literal*',
+    'literalx',
+    'src/temp',
+    'src/nested/temp',
+    'src/file1.ts',
+    'src/nested/file1.ts',
+    'src/nested/file2.ts',
+  ])
+    writeFileSync(join(dir, name), 'needle\n');
+  return dir;
+}
+
+export const escapedVisible = ['literalx', 'src/nested/file1.ts'];

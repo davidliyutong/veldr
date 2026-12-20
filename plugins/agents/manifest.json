@@ -3,9 +3,13 @@
   "order": 48,
   "windowEntry": true,
   "ui": "startup",
-  "hub": "factory",
+  "hub": {
+    "reload": false,
+    "provides": [
+      "observation"
+    ]
+  },
   "operation": "attention",
-  "hubOrder": 51,
   "machine": true,
   "machineOrder": 145,
   "shortcuts": [
@@ -16,9 +20,16 @@
       "defaults": [
         {
           "key": "cmd+shift+v",
-          "platforms": ["mac"]
+          "platforms": [
+            "mac"
+          ]
         }
       ]
     }
-  ]
+  ],
+  "exports": {
+    "hub": [
+      "hub/contract.ts"
+    ]
+  }
 }

@@ -8,16 +8,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isoCBOR } from '../../../../backend/shared/vendor/webauthnHelpers.ts';
-import {
-  agentDialer,
-  checkGuarded,
-  running,
-  sshSpec,
-  testHub,
-  testMachines,
-  waitFor,
-  type TestHub,
-} from '../../../../backend/kernel/testing.ts';
+import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor } from '../../../../backend/kernel/testing.ts';
 import type { Spec } from '../../../../backend/kernel/machines/spec.ts';
 import { openShared } from '../../../../backend/shared/store/index.ts';
 import { readLine, type VaultResponse } from '../../../../backend/shared/proto/agentproto/index.ts';
@@ -25,7 +16,9 @@ import { REPO_ROOT } from '../../../../backend/shared/lib/repo.ts';
 import { deriveSessionVerifyKey } from '../../../../backend/shared/proto/hublink/verify.ts';
 import { hubDBBeside, Result } from '../accesslog.ts';
 import { relayKey } from '../desktop.ts';
-import { vaultFeature, type VaultFeature } from '../index.ts';
+import { AgentSim, TestClient } from '../../../terminals/tests/fixtures/testing.ts';
+import { FakeChatHost } from '../../../chat/tests/fixtures/testing.ts';
+import { vaultPlugin, type VaultPlugin } from '../index.ts';
 import type { VaultOptions } from '../vault.ts';
 
 const PASS = 'correct horse';
@@ -55,12 +48,9 @@ afterEach(async () => {
 });
 
 interface V {
-  t: TestHub;
-  feat: VaultFeature;
+  t: ReturnType<typeof testHub>;
+  feat: VaultPlugin;
   dir: string;
-  /** The feature's options: a test changes autoLockMs as a user would the
-   * setting it stands in for. */
-  opts: VaultOptions;
   /** A request as the page on ORIGIN sends it. */
   call(method: string, path: string, body?: unknown, o?: { desktop?: boolean; origin?: string }): Promise<{ status: number; json: any }>;
   /** A request of machine m1's MCP server, from the process chain. */
@@ -80,9 +70,9 @@ async function vault(o: VaultOptions = {}, setup = true, specs: Spec[] = [sshSpe
     ...o,
     store: { kdf: FAST, ...o.store },
   };
-  const feat = vaultFeature(opts);
+  const feat = vaultPlugin(opts);
   const t = testHub({
-    features: [feat],
+    catalog: [feat],
     machines,
     settings: { 'plugins.vault.enabled': true },
     guard: { allowedOrigins: [ORIGIN] },
@@ -93,7 +83,6 @@ async function vault(o: VaultOptions = {}, setup = true, specs: Spec[] = [sshSpe
     t,
     feat,
     dir,
-    opts,
     async call(method, path, body, r = {}) {
       const res = await t.request(method, `/api/p/vault${path}`, {
         host: HOST,
@@ -736,8 +725,9 @@ describe('time', () => {
   // the passphrase. An unlock by an authenticator gets at most the time sealed
   // with the passphrase's window, whatever the setting says then or after.
   test("the automatic lock follows the setting: a change shortens an unlock, never lengthens it; an authenticator's unlock is capped by the time sealed with the window", async () => {
-    const v = await vault({ autoLockMs: 30 * MIN });
-    const o = v.opts;
+    const v = await vault();
+    const setLockTime = (ms: number) => v.t.settings.set('vault.autoLock', '', ms / MIN);
+    setLockTime(30 * MIN);
     const after = async () => (await v.call('GET', '')).json.autoLock.after * 1000;
     const withPassphrase = async () => {
       await v.call('POST', '/lock');
@@ -752,16 +742,16 @@ describe('time', () => {
       [600 * MIN, 30 * MIN],
       [5 * MIN, 5 * MIN],
     ]) {
-      o.autoLockMs = set;
+      setLockTime(set);
       expect([set, await after()]).toEqual([set, want]);
     }
-    o.autoLockMs = 0;
+    setLockTime(0);
     await withPassphrase();
     expect(await after()).toBe(0);
 
     // The window seals 30 minutes, at the unlock and again with the
     // passphrase that adds the credential.
-    o.autoLockMs = 30 * MIN;
+    setLockTime(30 * MIN);
     await withPassphrase();
     const c = await addCredential(v);
     const byPRF = async () => {
@@ -769,19 +759,19 @@ describe('time', () => {
       const u = await unlockByPRF(v, c);
       expect(u.json).toMatchObject({ status: { locked: false } });
     };
-    o.autoLockMs = 0;
+    setLockTime(0);
     await byPRF();
     expect(await after()).toBe(30 * MIN); // never, set before the unlock
-    o.autoLockMs = 600 * MIN;
+    setLockTime(600 * MIN);
     expect(await after()).toBe(30 * MIN);
-    o.autoLockMs = 10 * MIN;
+    setLockTime(10 * MIN);
     expect(await after()).toBe(10 * MIN);
     await byPRF();
     expect(await after()).toBe(10 * MIN); // shorter at the unlock
     // Sealed never: the setting's time.
-    o.autoLockMs = 0;
+    setLockTime(0);
     await withPassphrase();
-    o.autoLockMs = 15 * MIN;
+    setLockTime(15 * MIN);
     await byPRF();
     expect(await after()).toBe(15 * MIN);
   });
@@ -893,16 +883,72 @@ describe('groups, presets and workspace env injection routes', () => {
     expect(v.t.audit.text()).not.toContain('super-secret');
   });
 
+  test('a live terminal channel and chat use only the currently unlocked vault', async () => {
+    const terms = new AgentSim();
+    const chats = new FakeChatHost();
+    const dial = agentDialer({ serve: (h, c) => (h.plugin === 'chat' ? chats.serve(h, c) : terms.serve(h, c)) });
+    const dir = mkdtempSync(join(tmpdir(), 'vault-hot-'));
+    dirs.push(dir);
+    const machines = testMachines([sshSpec('x')], { dial });
+    const t = testHub({
+      catalog: [vaultPlugin({ path: join(dir, 'vault.json'), store: { kdf: FAST } })],
+      machines,
+      settings: { 'plugins.vault.enabled': true },
+    });
+    stops.push(running(t.hub));
+    await t.hub.ready;
+    await waitFor('connected', () => machines.get('x')!.ready);
+    const client = await TestClient.open(t);
+    const put = async (path: string, body: unknown, method = 'PUT') => {
+      const res = await t.request(method, '/api/p/vault/' + path, { body: JSON.stringify(body) });
+      const result = (await res.json()) as { id?: string };
+      expect(res.status, path).toBe(200);
+      return result;
+    };
+    let n = 0;
+    const launch = async (expected?: string) => {
+      const before = terms.stagedEnvs.length;
+      const res = await client.call(++n, 'terminal.run', { workspace: 'ws-1', argv: ['sh'] });
+      expect(res.result).toBeDefined();
+      expect(terms.stagedEnvs.length - before).toBe(expected ? 1 : 0);
+      if (expected) expect(terms.stagedEnvs.at(-1)!.env).toEqual({ API_KEY: expected });
+      const chat = await t.request('POST', '/api/m/x/p/chat/new', {
+        body: JSON.stringify({ kind: 'kimi', workspace: 'ws-1', cwd: '/work' }),
+      });
+      expect(chat.status, await chat.text()).toBe(200);
+      expect(chats.requests.filter((q) => q.op === 'new').at(-1)!.env?.API_KEY).toBe(expected);
+    };
+    try {
+      await client.ready();
+      await put('passphrase', { passphrase: PASS }, 'POST');
+      await put('vars/API_KEY', { value: 'first-value' });
+      const preset = await put('presets', { name: 'Test', variables: ['API_KEY'] }, 'POST');
+      await put('workspaces/x/ws-1', { presets: [preset.id] });
+      await launch('first-value');
+      await t.setSetting('plugins.vault.enabled', false);
+      await launch();
+      await t.setSetting('plugins.vault.enabled', true);
+      await launch();
+      await put('unlock', { passphrase: PASS }, 'POST');
+      await put('vars/API_KEY', { value: 'second-value' });
+      await launch('second-value');
+      expect(t.audit.text()).not.toMatch(/first-value|second-value/);
+    } finally {
+      client.close();
+    }
+  });
+
   test('workspaceEnv: injects when unlocked, records access log, refuses when locked, disabled, or log fails', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'vault-ws-'));
     dirs.push(dir);
-    const feat = vaultFeature({ path: join(dir, 'vault.json'), store: { kdf: FAST }, changedEveryMs: 1 });
+    const feat = vaultPlugin({ path: join(dir, 'vault.json'), store: { kdf: FAST }, changedEveryMs: 1 });
     const t = testHub({
-      features: [feat],
+      catalog: [feat],
       machines: testMachines([sshSpec('m1', 'm1', 'gpu')]),
       settings: { 'plugins.vault.enabled': true },
       guard: { allowedOrigins: [ORIGIN] },
     });
+    stops.push(running(t.hub));
     const call = async (method: string, path: string, body?: unknown) => {
       const r = await t.request(method, `/api/p/vault${path}`, {
         host: HOST,
@@ -937,7 +983,7 @@ describe('groups, presets and workspace env injection routes', () => {
 
     // Unlock again, then disable the vault plugin: refuses injection.
     await call('POST', '/unlock', { passphrase: PASS });
-    t.settings['plugins.vault.enabled'] = false;
+    await t.setSetting('plugins.vault.enabled', false);
     expect(await feat.workspaceEnv('m1', 'ws-1', 'terminal')).toEqual({
       env: {},
       names: [],
@@ -945,7 +991,8 @@ describe('groups, presets and workspace env injection routes', () => {
       missing: [],
       locked: false,
     });
-    t.settings['plugins.vault.enabled'] = true;
+    await t.setSetting('plugins.vault.enabled', true);
+    await call('POST', '/unlock', { passphrase: PASS });
     const log2 = (await call('GET', '/log')).json.log as any[];
     expect(log2.some((e) => e.tool === 'chat' && e.result === 'vault_locked')).toBe(true);
 

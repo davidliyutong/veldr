@@ -16,34 +16,8 @@
 //      plan, with structured omission reference markers for omitted turns.
 //   3. Multi-hop transfers (A -> B -> C) preserve provenance per turn so each
 //      assistant turn stays attributed to the agent that actually wrote it.
-export {
-  DEFAULT_HANDOFF_BYTES,
-  MAX_HANDOFF_BYTES,
-  MIN_HANDOFF_BYTES,
-  type BuildSeedOptions,
-  type HandoffClarification,
-  type HandoffCommandResult,
-  type HandoffLineageEntry,
-  type HandoffSeed,
-  type HandoffSegment,
-  type HandoffSelection,
-  type HandoffToolAction,
-  type HandoffTurn,
-  type OmittedSpan,
-  type OmittedTurnRef,
-  type SelectHandoffOptions,
-} from './handoff/types.ts';
-export {
-  agentTitle,
-  bytesToTokenBudget,
-  clampHandoffBytes,
-  estimatePromptTokens,
-  estimateTokens,
-  relPath,
-  trimToBudget,
-  trimUtf8End,
-  trimUtf8Middle,
-} from './handoff/budget.ts';
+export { type HandoffSeed, type HandoffSegment } from './handoff/types.ts';
+export { clampHandoffBytes, estimatePromptTokens, estimateTokens } from './handoff/budget.ts';
 export { buildHandoffSeed, parseHandoffSeed } from './handoff/extract.ts';
 export { selectHandoff } from './handoff/select.ts';
 export {

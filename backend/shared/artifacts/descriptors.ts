@@ -208,7 +208,6 @@ export interface DepsResolver {
   resolve<K extends ManagedDepId>(id: K): EffectivePin<ManagedDepPinMap[K]>;
   artifactDirs(id: ManagedDepId): readonly string[];
   onChange(fn: () => void): () => void;
-  registerMachineSdkStatus?(fn: (machineId: string) => CachedMachineSdkStatus): void;
 }
 
 const SAFE_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;

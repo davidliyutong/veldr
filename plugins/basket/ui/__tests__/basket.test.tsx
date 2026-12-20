@@ -38,6 +38,9 @@ import { layoutOf, termTab, workspaceOf } from '@test/layout';
 import type { HandContext, HandTarget, PluginDef } from '../../../../renderer/src/plugin-host/api';
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { basketPlugin } from '..';
+import { basketExtension } from '../extension';
+import { connect } from '../../extension/index';
+import { messagePort } from '../../../../renderer/src/host/extensionPort';
 import { BasketPanel } from '../BasketPanel';
 import { fenceFor, fenced } from '@workspace/text/markdown';
 import { captureContext, cut, MAX_CONTEXT, MAX_PART, readContext } from '../context';
@@ -52,6 +55,7 @@ import {
   MAX_TEXT,
   reloadBasket,
   removeFromBasket,
+  removeHandedRefs,
   restoreToBasket,
   useBasket,
 } from '../state';
@@ -87,7 +91,19 @@ const chatsPlugin: PluginDef = {
 
 let hub: FakeHub;
 
+// jsdom has no worker realm. Use a real asynchronous MessageChannel
+// and the project's extension entry on its other end.
 beforeEach(async () => {
+  vi.stubGlobal(
+    'Worker',
+    class {
+      postMessage(id: string, [port]: MessagePort[]) {
+        if (id !== 'basket') throw Error('unexpected extension: ' + id);
+        connect(messagePort(port));
+      }
+      terminate() {}
+    },
+  );
   storage.remove('basket');
   reloadBasket();
   chats = [chatTarget('c1', 'Fix the bug · Kimi Code')];
@@ -111,13 +127,18 @@ beforeEach(async () => {
   useStore.setState({ toasts: [] });
 });
 
+afterEach(() => {
+  basketExtension.dispose();
+  vi.unstubAllGlobals();
+});
+
 const toasts = () => useStore.getState().toasts.map((x) => x.msg);
 const items = (entries: MenuEntry[]): MenuItem[] => entries.filter(isItem);
 
 describe('the basket', () => {
-  it('keeps each reference once, in this browser, in the order added', () => {
-    expect(addToBasket([file('/a'), sel('hello'), file('/a')])).toEqual({ added: 2, already: 1, dropped: 0 });
-    expect(addToBasket([file('/a')])).toEqual({ added: 0, already: 1, dropped: 0 });
+  it('keeps each reference once, in this browser, in the order added', async () => {
+    expect(await addToBasket([file('/a'), sel('hello'), file('/a')])).toEqual({ added: 2, already: 1, dropped: 0 });
+    expect(await addToBasket([file('/a')])).toEqual({ added: 0, already: 1, dropped: 0 });
     expect(basketRefs()).toEqual([file('/a'), sel('hello')]);
     // What another window or a reload reads.
     useBasket.setState({ items: [] });
@@ -140,23 +161,39 @@ describe('the basket', () => {
     expect(basketRefs()).toEqual([]);
   });
 
-  it('keeps its newest items within its bounds', () => {
+  it('keeps its newest items within its bounds', async () => {
     const many = Array.from({ length: MAX_ITEMS + 5 }, (_, i) => file(`/f${i}`));
-    expect(addToBasket(many)).toEqual({ added: MAX_ITEMS + 5, already: 0, dropped: 5 });
+    expect(await addToBasket(many)).toEqual({ added: MAX_ITEMS + 5, already: 0, dropped: 5 });
     expect(basketRefs()[0]).toEqual(file('/f5'));
-    clearBasket();
-    addToBasket([sel('x'.repeat(MAX_TEXT - 10)), sel('y'.repeat(20))]);
+    await clearBasket();
+    await addToBasket([sel('x'.repeat(MAX_TEXT - 10)), sel('y'.repeat(20))]);
     expect(basketRefs()).toEqual([sel('y'.repeat(20))]);
   });
 
-  it('puts back what was taken out where it was', () => {
-    addToBasket([file('/a')]);
-    addToBasket([file('/b')]);
-    addToBasket([file('/c')]);
-    const gone = removeFromBasket([file('/b')]);
+  it('puts back what was taken out where it was', async () => {
+    await addToBasket([file('/a')]);
+    await addToBasket([file('/b')]);
+    await addToBasket([file('/c')]);
+    const gone = await removeFromBasket([file('/b')]);
     expect(basketRefs()).toEqual([file('/a'), file('/c')]);
-    restoreToBasket(gone);
+    await restoreToBasket(gone);
     expect(basketRefs()).toEqual([file('/a'), file('/b'), file('/c')]);
+  });
+
+  it('keeps a newly collected copy when an earlier handoff finishes and drops queued edits on deactivation', async () => {
+    const ref = file('/same');
+    await addToBasket([ref]);
+    const cleared = clearBasket();
+    const added = addToBasket([file('/same')]);
+    const taken = removeHandedRefs([ref]);
+    await Promise.all([cleared, added, taken]);
+    expect(await taken).toEqual([]);
+    expect(basketRefs()).toEqual([ref]);
+    const edit = addToBasket([file('/late')]);
+    basketExtension.dispose();
+    await expect(edit).rejects.toThrow();
+    reloadBasket();
+    expect(basketRefs()).toEqual([ref]);
   });
 
   it("follows another window's changes", () => {
@@ -283,7 +320,7 @@ describe('handing to an agent', () => {
     );
     const taken = vi.fn();
     const pending = handTo([file('/remote', 'gpu'), { kind: 'process', m: 'm', pid: 42 }], chats[0], taken);
-    await settle();
+    await vi.waitFor(() => expect(processRead).toHaveBeenCalled());
     const state = useStore.getState();
     const gpu = state.machines.gpu;
     state.setMachines([state.machines.m]);
@@ -362,19 +399,19 @@ describe('the commands', () => {
     expect(items(item.submenu!)[0].label).toBe('Fix the bug · Kimi Code');
   });
 
-  it('says why they cannot act', () => {
-    addToBasket([file('/a')]);
+  it('says why they cannot act', async () => {
+    await addToBasket([file('/a')]);
     expect(commandItem('basket.add', [file('/a')])).toMatchObject({
       disabled: true,
       disabledReason: { text: t('basket.reason.inBasket') },
     });
-    clearBasket();
+    await clearBasket();
     expect(commandItem('basket.handTo')).toMatchObject({ disabled: true, disabledReason: { text: t('basket.reason.empty') } });
     expect(commandItem('basket.clear')).toMatchObject({ disabled: true });
   });
 
   it('empties the basket once it was handed, with Undo', async () => {
-    addToBasket([file('/src/a.ts'), sel('x')]);
+    await addToBasket([file('/src/a.ts'), sel('x')]);
     const item = commandItem('basket.handTo');
     items(item.submenu!)[0].run!();
     await vi.waitFor(() => expect(basketRefs()).toEqual([]));
@@ -384,12 +421,12 @@ describe('the commands', () => {
     await vi.waitFor(() => expect(basketRefs()).toHaveLength(2));
   });
 
-  it('adds to the basket, saying so while its panel is out of sight', () => {
+  it('adds to the basket, saying so while its panel is out of sight', async () => {
     commandItem('basket.add', [file('/a'), file('/b')]).run!();
-    expect(basketRefs()).toEqual([file('/a'), file('/b')]);
+    await vi.waitFor(() => expect(basketRefs()).toEqual([file('/a'), file('/b')]));
     expect(toasts()).toContain(t('basket.addedMany', { n: 2 }));
     commandItem('basket.clear').run!();
-    expect(basketRefs()).toEqual([]);
+    await vi.waitFor(() => expect(basketRefs()).toEqual([]));
   });
 });
 
@@ -407,7 +444,7 @@ describe('the panel', () => {
   });
 
   it('lists what was collected; a row is taken out with Undo', async () => {
-    addToBasket([
+    await addToBasket([
       file('/src/a.ts'),
       { kind: 'gitChange', m: 'm', repo: '/src', path: 'lib/b.ts', staged: true },
       { kind: 'process', m: 'm', pid: 7 },
@@ -420,12 +457,14 @@ describe('the panel', () => {
       `proc 7${t('basket.kind.pid', { pid: 7 })} · mac`,
     ]);
     const remove = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('basket.removeNamed', { name: 'a.ts' })}"]`)!;
-    await act(async () => remove.click());
-    expect(basketRefs()).toHaveLength(2);
+    await act(async () => {
+      remove.click();
+      await vi.waitFor(() => expect(basketRefs()).toHaveLength(2));
+    });
     expect(toasts()).toContain(t('basket.removed', { n: 1 }));
   });
 
-  it('takes objects an agent takes dropped on it, saying what it does; others pass it by', () => {
+  it('takes objects an agent takes dropped on it, saying what it does; others pass it by', async () => {
     act(() => root.render(createElement(BasketPanel)));
     const panel = host.querySelector('[data-basket]')!;
     /** A drag from another window: its kinds, its references at the drop. */
@@ -450,8 +489,10 @@ describe('the panel', () => {
     expect(fire('dragover', files).defaultPrevented).toBe(true);
     expect(panel.getAttribute('data-drop')).toBe('accept');
     expect(document.querySelector('.ui-drop-hint')?.textContent).toBe(t('basket.dropHint'));
-    expect(fire('drop', files).defaultPrevented).toBe(true);
-    expect(basketRefs()).toEqual([file('/dropped')]);
+    await act(async () => {
+      expect(fire('drop', files).defaultPrevented).toBe(true);
+      await vi.waitFor(() => expect(basketRefs()).toEqual([file('/dropped')]));
+    });
     expect(panel.getAttribute('data-drop')).toBeNull();
   });
 });

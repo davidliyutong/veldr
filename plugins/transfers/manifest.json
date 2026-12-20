@@ -1,11 +1,11 @@
 {
   "id": "transfers",
+  "contracts": { "hub": ["files"] },
   "order": 4,
   "ui": "startup",
   "messageNamespaces": ["downloads"],
-  "hub": "provided",
+  "hub": { "toggle": false, "uses": ["git"] },
   "operation": "files",
-  "hubOrder": 30,
   "shortcuts": [
     {
       "id": "transfers.show",

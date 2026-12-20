@@ -144,7 +144,7 @@ export class HubOpsLink implements MobileOpLink {
       '/ws',
       (data) => {
         if (typeof data !== 'string') return;
-        let m: { t?: unknown; plugin?: unknown; m?: unknown; data?: unknown; list?: unknown; state?: unknown; values?: unknown };
+        let m: { t?: unknown; plugin?: unknown; m?: unknown; data?: unknown; list?: unknown; state?: unknown; document?: unknown };
         try {
           m = JSON.parse(data) as typeof m;
         } catch {
@@ -158,8 +158,8 @@ export class HubOpsLink implements MobileOpLink {
           this.emit('machines.update', { full: false, state: m.state });
           return;
         }
-        if (m.t === 'settings' && m.values && typeof m.values === 'object') {
-          this.emit('settings.update', { values: m.values });
+        if (m.t === 'plugins') {
+          this.emit('plugins.update', { document: m.document });
           return;
         }
         if (isChatPluginEnvelope(m)) {

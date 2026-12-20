@@ -159,3 +159,13 @@ export class History {
       ?.find((p) => p[0] >= from);
   }
 }
+
+/** Remove only the affected locations of a shared account. */
+export function removeLocations(account: Pick<Kept, 'machines' | 'issues'>, gone: (machine: string) => boolean): boolean {
+  const remaining = account.machines.filter((id) => !gone(id));
+  if (remaining.length === account.machines.length) return false;
+  account.machines = remaining;
+  const issues = account.issues?.filter((issue) => remaining.includes(issue.machine));
+  account.issues = issues?.length ? issues : undefined;
+  return true;
+}

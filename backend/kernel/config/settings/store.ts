@@ -17,6 +17,7 @@
 // file that is not JSON keeps the values read before and refuses changes
 // until it is fixed. A change applies to the file as it is then, and
 // watch reads what the other hubs change.
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import type { Node } from 'jsonc-parser';
 import { getNodeValue, parseTree } from 'jsonc-parser';
@@ -81,8 +82,10 @@ export interface SettingFlag {
 }
 
 export interface SettingsOptions {
-  /** Every module of the hub: the kernel's, the features'. */
+  /** Permanent definitions, independent of plugin membership. */
   modules?: readonly Module[];
+  /** Initial catalog, replaced as a unit when its membership changes. */
+  catalog?: readonly Module[];
   /** The command line's values by flag name (the values of others are
    * ignored): they set and lock their settings. */
   flags?: Readonly<Record<string, unknown>>;
@@ -127,6 +130,26 @@ const byName = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 interface Values {
   global: Map<string, SettingValue>;
   machines: Map<string, Map<string, SettingValue>>;
+}
+
+function compileCatalog(modules: readonly Module[], args: SettingsOptions['flags']) {
+  const { sections, defs } = definitions(modules);
+  const flags = new Map<string, SettingValue>();
+  const atMostOf = new Map<string, Def[]>();
+  for (const d of defs) {
+    if (d.atMost) atMostOf.set(d.atMost, [...(atMostOf.get(d.atMost) ?? []), d]);
+    const value = d.flag ? args?.[d.flag] : undefined;
+    if (typeof value === 'string') flags.set(d.key, fromFlag(d, value));
+  }
+  return {
+    sections,
+    defs,
+    flags,
+    atMostOf,
+    defsByName: [...defs].sort((a, b) => byName(a.key, b.key)),
+    byKey: new Map(defs.map((d) => [d.key, d])),
+    defsJSON: undefined as DefJSON[] | undefined,
+  };
 }
 
 /** The flags of the modules' settings, in UI order. */
@@ -271,15 +294,14 @@ export function hintsOf(d: Def): SettingHints {
 /** Holds the definitions and the current values. S types the keys of a
  * store made of known modules (of). */
 export class Settings<S extends Defs = Defs> {
-  readonly #file: UserFile;
-  readonly #sections: readonly Section[];
-  readonly #defs: readonly Def[];
-  readonly #defsByName: readonly Def[];
-  readonly #byKey: ReadonlyMap<string, Def>;
-  /** The number settings that may not exceed each one (atMost). */
-  readonly #atMostOf = new Map<string, Def[]>();
-  #defsJSON?: DefJSON[];
-  readonly #flags = new Map<string, SettingValue>();
+  #file: UserFile;
+  #catalog: ReturnType<typeof compileCatalog>;
+  readonly #initial: readonly Module[];
+  readonly #arguments: SettingsOptions['flags'];
+  readonly #registered = new Map<symbol, readonly Module[]>();
+  readonly #catalogKey = Symbol();
+  readonly #revision = { backend: 0, ui: 0 };
+  readonly #guards = new Set<(key: string, value: SettingValue) => void>();
   readonly #subs = new Set<(changes: Change[]) => void>();
   readonly #pollMs: number;
   // The file's text as last read or written: changes are edits of it.
@@ -303,16 +325,71 @@ export class Settings<S extends Defs = Defs> {
     this.#file = new UserFile(path);
     this.#pollMs = o.pollMs ?? 2000;
     this.#log = o.logger ?? (() => {});
-    const { sections, defs } = definitions(o.modules ?? []);
-    this.#sections = sections;
-    this.#defs = defs;
-    this.#defsByName = [...defs].sort((a, b) => byName(a.key, b.key));
-    this.#byKey = new Map(defs.map((d) => [d.key, d]));
-    for (const d of defs) if (d.atMost) this.#atMostOf.set(d.atMost, [...(this.#atMostOf.get(d.atMost) ?? []), d]);
-    for (const d of defs) {
-      const text = d.flag ? o.flags?.[d.flag] : undefined;
-      if (typeof text === 'string') this.#flags.set(d.key, fromFlag(d, text));
-    }
+    this.#initial = [...(o.modules ?? [])];
+    this.#arguments = { ...o.flags };
+    if (o.catalog) this.#registered.set(this.#catalogKey, o.catalog);
+    this.#catalog = compileCatalog([...this.#initial, ...(o.catalog ?? [])], this.#arguments);
+  }
+
+  defsRev(owner: SettingOwner) {
+    return this.#revision[owner];
+  }
+
+  /** Validate before retiring any old owner. Use the latest text at commit:
+   * another client can edit values while a plugin drains. No file is written. */
+  prepareCatalog(modules: readonly Module[]) {
+    return this.#prepare(this.#catalogKey, modules);
+  }
+
+  #prepare(key: symbol, modules?: readonly Module[]) {
+    const next = new Map(this.#registered);
+    if (modules) next.set(key, modules);
+    else next.delete(key);
+    const catalog = compileCatalog([...this.#initial, ...[...next.values()].flat()], this.#arguments);
+    const changed = (['backend', 'ui'] as const).filter((owner) => {
+      const defs = catalog.defs.filter((d) => d.owner === owner);
+      const used = new Set(defs.map((d) => d.section));
+      return (
+        !isDeepStrictEqual(this.defs(owner), defs) ||
+        !isDeepStrictEqual(
+          this.sections(owner),
+          catalog.sections.filter((s) => used.has(s.id)),
+        )
+      );
+    });
+    return () => {
+      if (modules) this.#registered.set(key, modules);
+      else this.#registered.delete(key);
+      const before = this.#effective();
+      const problems = JSON.stringify(this.#problems);
+      // Catch a hand edit even before the directory watcher has fired.
+      // A transient read error must not lose our last good values.
+      if (this.path) {
+        try {
+          this.#read(true);
+        } catch (error) {
+          this.#log('settings: ' + String(error));
+        }
+      }
+      this.#catalog = catalog;
+      if (changed.length && !this.#broken) this.#apply(this.#text, members(parseTree(this.#text)) ?? new Map());
+      for (const owner of changed) this.#revision[owner]++;
+      const changes = diff(before, this.#effective());
+      const notify = changed.length || changes.length || JSON.stringify(this.#problems) !== problems;
+      return () => {
+        if (notify) this.#notify(changes);
+      };
+    };
+  }
+
+  register(modules: readonly Module[]) {
+    const key = Symbol();
+    this.#prepare(key, modules)()();
+    return {
+      dispose: () => {
+        if (this.#registered.has(key)) this.#prepare(key)()();
+      },
+    };
   }
 
   /** The settings file ("" in memory). */
@@ -323,31 +400,32 @@ export class Settings<S extends Defs = Defs> {
   /** The same store, typed by a module registered in it: of(m).get(key)
    * has the type of the key's setting. */
   of<T extends Defs>(m: Module<T>): Settings<T> {
-    for (const key of Object.keys(m.settings ?? {})) if (!this.#byKey.has(key)) throw new Error(`settings: ${key} is not registered`);
+    for (const key of Object.keys(m.settings ?? {}))
+      if (!this.#catalog.byKey.has(key)) throw new Error(`settings: ${key} is not registered`);
     return this as unknown as Settings<T>;
   }
 
   /** The sections in UI order (when owner is given, only those with at
    * least one setting of that owner). */
   sections(owner?: SettingOwner): Section[] {
-    if (!owner) return this.#sections.map((s) => ({ ...s }));
-    const used = new Set(this.#defs.filter((d) => d.owner === owner).map((d) => d.section));
-    return this.#sections.filter((s) => used.has(s.id)).map((s) => ({ ...s }));
+    if (!owner) return this.#catalog.sections.map((s) => ({ ...s }));
+    const used = new Set(this.#catalog.defs.filter((d) => d.owner === owner).map((d) => d.section));
+    return this.#catalog.sections.filter((s) => used.has(s.id)).map((s) => ({ ...s }));
   }
 
   /** The definitions in UI order (optionally filtered by owner). */
   defs(owner?: SettingOwner): readonly Def[] {
-    return owner ? this.#defs.filter((d) => d.owner === owner) : this.#defs;
+    return owner ? this.#catalog.defs.filter((d) => d.owner === owner) : this.#catalog.defs;
   }
 
   /** A setting's definition. */
   lookup(key: string): Def | undefined {
-    return this.#byKey.get(key);
+    return this.#catalog.byKey.get(key);
   }
 
   /** The definitions for the API, in UI order (optionally filtered by owner). */
   definitions(owner?: SettingOwner): DefJSON[] {
-    this.#defsJSON ??= this.#defs.map((d) => ({
+    this.#catalog.defsJSON ??= this.#catalog.defs.map((d) => ({
       key: d.key,
       type: d.type,
       default: clone(d.default),
@@ -367,7 +445,7 @@ export class Settings<S extends Defs = Defs> {
       ...(d.flag ? { flag: d.flag } : {}),
       ...hintsOf(d),
     }));
-    const list = owner ? this.#defsJSON.filter((d) => d.owner === owner) : this.#defsJSON;
+    const list = owner ? this.#catalog.defsJSON.filter((d) => d.owner === owner) : this.#catalog.defsJSON;
     return structuredClone(list);
   }
 
@@ -571,7 +649,7 @@ export class Settings<S extends Defs = Defs> {
         const limit = this.#valueFor(this.#known(d.atMost), m)[0];
         if (typeof limit === 'number' && value > limit) invalid(`must be at most ${d.atMost} (${limit})`);
       }
-      for (const below of this.#atMostOf.get(d.key) ?? []) {
+      for (const below of this.#catalog.atMostOf.get(d.key) ?? []) {
         const v = this.#valueFor(below, m)[0];
         if (typeof v === 'number' && value < v) invalid(`must be at least ${below.key} (${v})`);
       }
@@ -595,50 +673,13 @@ export class Settings<S extends Defs = Defs> {
     return Object.keys(own).length;
   }
 
-  /** Moves the global value the file keeps under an unknown key (a setting
-   * that was renamed) to the registered key `to`, once: when `to` already
-   * has a value in the file, the old value is moved to `<from> (not migrated)`
-   * (or `<from> (not migrated N)` if taken) for review so it is never migrated
-   * later; otherwise it moves only when the value validates for `to` and
-   * satisfies its bounds. Returns whether it moved to `to`. Throws as set. */
-  moveUnknown(from: string, to: string): boolean {
-    const d = this.#known(to);
-    this.#fresh(true);
-    if (!this.#problems.some((p) => p.code === 'unknown' && !p.machine && p.key === from)) return false;
-    const tree = parseTree(this.#text);
-    const entry = editableMember(tree, from);
-    if (!entry) return false;
-    const top = members(tree);
-    if (top?.has(to)) {
-      let parked = `${from} (not migrated)`;
-      for (let n = 2; top.has(parked); n++) parked = `${from} (not migrated ${n})`;
-      let text = removeValue(this.#text, [from]);
-      text = setValue(text, [parked], getNodeValue(entry), globalSlot(parked));
-      this.#save(text, []);
-      return false;
-    }
-    const r = validate(d, getNodeValue(entry));
-    if (!r.ok) return false;
-    try {
-      this.#bounded(d, '', r.value);
-    } catch {
-      return false;
-    }
-    let text = removeValue(this.#text, [from]);
-    text = setValue(text, [to], r.value, globalSlot(to));
-    this.#save(text, [{ key: to, machine: '' }]);
-    return true;
-  }
-
-  removeUnknown(entries?: readonly string[]): number {
+  removeUnknown(entries: readonly string[]): number {
     this.#fresh(true);
     const ignored = this.#problems.filter((p) => p.code === 'unknown');
-    if (entries) {
-      const expected = new Set(entries);
-      if (entries.length !== expected.size) throw new ConfigFail('invalid', 400, 'duplicate settings entry');
-      if (expected.size !== ignored.length || ignored.some((p) => !expected.has(p.token)))
-        throw new ConfigFail('conflict', 409, 'unknown settings changed');
-    }
+    const expected = new Set(entries);
+    if (entries.length !== expected.size) throw new ConfigFail('invalid', 400, 'duplicate settings entry');
+    if (expected.size !== ignored.length || ignored.some((p) => !expected.has(p.token)))
+      throw new ConfigFail('conflict', 409, 'unknown settings changed');
     if (ignored.length === 0) return 0;
     const tree = parseTree(this.#text);
     const machines = new Map<string, Node | undefined>();
@@ -657,6 +698,13 @@ export class Settings<S extends Defs = Defs> {
     return ignored.length;
   }
 
+  /** Validate the effective user value before any write, including a reset.
+   * External edits still load and are reconciled by the owning component. */
+  beforeWrite(check: (key: string, value: SettingValue) => void): () => void {
+    this.#guards.add(check);
+    return () => this.#guards.delete(check);
+  }
+
   /** Calls fn after values change (through set and reset, or an edit of
    * the file); changes are empty when only the problems did. Returns what
    * unsubscribes it. */
@@ -669,10 +717,12 @@ export class Settings<S extends Defs = Defs> {
    * is given, only that owner's settings and their problems (parse errors
    * apply to both halves; unknown keys and invalid machine blocks belong
    * to the backend half). */
-  state(owner?: SettingOwner): State {
+  state(): State;
+  state(owner: SettingOwner): State & { defsRev: number };
+  state(owner?: SettingOwner) {
     const values: Record<string, Value> = {};
     const machines = [...this.#values.machines.keys()].sort(byName);
-    for (const d of this.#defsByName) {
+    for (const d of this.#catalog.defsByName) {
       if (owner && d.owner !== owner) continue;
       const [value, source] = this.#valueFor(d, '');
       const e: Value = { value: clone(value), source };
@@ -689,29 +739,29 @@ export class Settings<S extends Defs = Defs> {
       ? this.#problems
           .filter((p) => {
             if (p.code === 'parse') return true;
-            const d = p.key !== undefined ? this.#byKey.get(p.key) : undefined;
+            const d = p.key !== undefined ? this.#catalog.byKey.get(p.key) : undefined;
             if (d) return d.owner === owner;
             return owner === 'backend';
           })
           .map((p) => ({ ...p }))
       : this.#problems.map((p) => ({ ...p }));
-    return { values, problems };
+    return owner ? { values, problems, defsRev: this.defsRev(owner) } : { values, problems };
   }
 
   #def(key: string): Def {
-    const d = this.#byKey.get(key);
+    const d = this.#catalog.byKey.get(key);
     if (!d) throw new Error(`settings: unknown setting ${key}`);
     return d;
   }
 
   #known(key: string): Def {
-    const d = this.#byKey.get(key);
+    const d = this.#catalog.byKey.get(key);
     if (!d) throw new ConfigFail('unknown', 404, `unknown setting: ${key}`);
     return d;
   }
 
   #valueFor(d: Def, machine: string): [SettingValue, Source] {
-    const flag = this.#flags.get(d.key);
+    const flag = this.#catalog.flags.get(d.key);
     if (flag !== undefined) return [flag, 'flag'];
     if (machine && d.scope !== 'app') {
       const v = this.#values.machines.get(machine)?.get(d.key);
@@ -764,7 +814,7 @@ export class Settings<S extends Defs = Defs> {
       const node = top.get(k)!;
       const id = machineOf(k);
       if (id === undefined) {
-        const d = this.#byKey.get(k);
+        const d = this.#catalog.byKey.get(k);
         if (!d) {
           problems.push({ key: k, code: 'unknown', token: randomUUID() });
           continue;
@@ -781,7 +831,7 @@ export class Settings<S extends Defs = Defs> {
         continue;
       }
       for (const key of [...own.keys()].sort(byName)) {
-        const d = this.#byKey.get(key);
+        const d = this.#catalog.byKey.get(key);
         if (!d) {
           problems.push({ key, machine: id, code: 'unknown', token: randomUUID() });
         } else if (d.scope === 'app') {
@@ -805,10 +855,13 @@ export class Settings<S extends Defs = Defs> {
 
   /** Saves value (undefined removes it) and notifies the subscribers. */
   #change(d: Def, machine: string, value: SettingValue | undefined, check?: () => boolean): void {
-    if (this.#flags.has(d.key)) throw new ConfigFail('locked', 409, `setting is fixed by a command-line flag: --${d.flag}`);
+    if (this.#catalog.flags.has(d.key)) throw new ConfigFail('locked', 409, `setting is fixed by a command-line flag: --${d.flag}`);
     this.#fresh(!!check);
     if (check && !check()) return;
-    if (!machine) editableMember(parseTree(this.#text), d.key);
+    if (!machine) {
+      editableMember(parseTree(this.#text), d.key);
+      for (const guard of this.#guards) guard(d.key, value ?? d.default);
+    }
     // Bounds and inherited values also depend on external edits just read.
     this.#bounded(d, machine, value ?? (machine ? this.#valueFor(d, '')[0] : d.default));
     const text = machine
@@ -866,7 +919,13 @@ export class Settings<S extends Defs = Defs> {
   }
 
   #notify(changes: Change[]): void {
-    for (const fn of [...this.#subs]) fn(changes);
+    for (const fn of [...this.#subs]) {
+      try {
+        fn(changes);
+      } catch (error) {
+        this.#log('settings subscriber: ' + String(error));
+      }
+    }
   }
 }
 

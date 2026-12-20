@@ -1,7 +1,7 @@
 // @state browser-profiles | Local hub and profile | configuration or directory identity changes | synchronize with a verified profile list | require confirmed removal and matching partition | Hub profile manifest
 // @state-input web-profiles | Catalog changes invalidate permitted views and outstanding deletion receipts
 // Desktop Web Apps support:
-// 1. Profile partition whitelist synced from the built-in Hub's `/api/web-apps`,
+// 1. Profile partition whitelist synced from the built-in Hub's `/api/ui/web-apps`,
 //    refusing unknown or deleted profiles, clearing partitions when a profile is
 //    explicitly deleted.
 // 2. Bounded local favicon cache (at most 64 icons, each at most 32 KiB) for
@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ProfilePartitionReclaimer, type PartitionConfirmResult, type PartitionReclaimDecision } from './partition';
-import { sniffWebAppIconMime } from '../../plugins/browser/shared/contract';
+import { sniffWebAppIconMime } from '../../plugins/webapps/shared/contract';
 import { CONTRACT_LIMITS, type BrowserViewError, type EndpointParams, type ProfileSyncResult } from '@workspace/desktop-contract';
 import {
   BROWSER_PARTITION,
@@ -38,10 +38,10 @@ const ALLOWED_FAVICON_MIMES: ReadonlySet<string> = new Set([
 ]);
 
 export interface HubWebAppsLink {
-  fetch(path: string, init?: RequestInit): Promise<{ ok: boolean; json(): Promise<unknown> }>;
+  fetch(path: string, init?: RequestInit): Promise<{ ok: boolean; status?: number; json(): Promise<unknown> }>;
 }
 
-/** Parses valid whitelisted profile IDs from a `GET /api/web-apps` payload. */
+/** Parses valid whitelisted profile IDs from a `GET /api/ui/web-apps` payload. */
 export function parseWebAppsProfileIds(reply: unknown): string[] | undefined {
   if (typeof reply !== 'object' || reply === null) return undefined;
   const rawProfiles = (reply as { profiles?: unknown }).profiles;
@@ -59,7 +59,7 @@ export function parseWebAppsProfileIds(reply: unknown): string[] | undefined {
   return out;
 }
 
-/** What the main process keeps of a Web App from `GET /api/web-apps`: where
+/** What the main process keeps of a Web App from `GET /api/ui/web-apps`: where
  * its start page is, its profile, the user agent of that profile, and whether
  * its icon is detected (`auto`). Names and images stay with the page. */
 export interface SyncedWebApp {
@@ -70,8 +70,8 @@ export interface SyncedWebApp {
   readonly autoIcon: boolean;
 }
 
-/** Parses the apps of a `GET /api/web-apps` payload (as the built-in Hub
- * validated them: plugins/browser/hub/webapps/store.ts), or undefined when one does
+/** Parses the apps of a `GET /api/ui/web-apps` payload (as the built-in Hub
+ * validated them: plugins/webapps/hub/store.ts), or undefined when one does
  * not read, so that a sync fails closed. */
 export function parseWebAppsApps(reply: unknown): SyncedWebApp[] | undefined {
   if (typeof reply !== 'object' || reply === null) return undefined;
@@ -132,7 +132,7 @@ export interface ProfileWhitelistOptions {
 }
 
 /** Authoritative main-process whitelist of browser identity profiles read from
- * the built-in Hub's `/api/web-apps`. Refuses views for unknown or deleted
+ * the built-in Hub's `/api/ui/web-apps`. Refuses views for unknown or deleted
  * profiles. Only an explicit committed deletion may clear site data. */
 export class ProfileWhitelist {
   private readonly allowed = new Set<string>();
@@ -188,7 +188,7 @@ export class ProfileWhitelist {
     return { ok: false, error: 'unknown_profile' };
   }
 
-  /** Fetches `/api/web-apps` from the built-in Hub, updates the whitelist,
+  /** Fetches `/api/ui/web-apps` from the built-in Hub, updates the whitelist,
    * and disables views for profiles no longer listed. */
   sync(): Promise<ProfileSyncResult> {
     if (this.syncing) {
@@ -201,8 +201,11 @@ export class ProfileWhitelist {
       let result: ProfileSyncResult;
       do {
         this.refreshPending = false;
-        result = await this.doSync();
-        if (!result.ok && !this.refreshPending) {
+        const read = await this.doSync();
+        // A reservation is not a new whitelist. Keep active profiles, but
+        // require a fresh catalog for any clear or removal.
+        result = read === 'retiring' ? { ok: false, profiles: this.list() } : read;
+        if (read !== 'retiring' && !result.ok && !this.refreshPending) {
           const wasSynced = this.catalog;
           this.catalog = undefined;
           if (wasSynced) for (const id of this.allowed) this.o.onProfileDisabled?.(id);
@@ -217,13 +220,16 @@ export class ProfileWhitelist {
     return run;
   }
 
-  private async doSync(): Promise<ProfileSyncResult> {
+  private async doSync(): Promise<ProfileSyncResult | 'retiring'> {
     let ids: string[] | undefined;
     let apps: SyncedWebApp[] | undefined;
     let catalog: typeof this.catalog;
     try {
-      const res = await this.o.hub.fetch('/api/web-apps?cleanup=explicit', { signal: AbortSignal.timeout(5_000) });
-      if (!res.ok) return { ok: false, profiles: this.list() };
+      const res = await this.o.hub.fetch('/api/ui/web-apps?cleanup=explicit', { signal: AbortSignal.timeout(5_000) });
+      if (!res.ok) {
+        if (res.status === 503 && ((await res.json()) as { error?: string })?.error === 'plugin_unavailable') return 'retiring';
+        return { ok: false, profiles: this.list() };
+      }
       const reply = await res.json();
       if (!reply || typeof reply !== 'object' || !('version' in reply) || reply.version !== 1 || !('apps' in reply))
         return { ok: false, profiles: this.list() };
@@ -273,7 +279,7 @@ export class ProfileWhitelist {
 
   /** Clears a profile's site data (cookies, storage, cache) with `clear`
    * given its partition: the Default profile's (`''`, `persist:browser`) or
-   * a profile the whitelist has after a refresh from `/api/web-apps`; any
+   * a profile the whitelist has after a refresh from `/api/ui/web-apps`; any
    * other id clears nothing. */
   async clearData(target: EndpointParams<'profiles.clearData'>, clear: (partition: string) => Promise<boolean>): Promise<boolean> {
     if (target === '') return clear(BROWSER_PARTITION);

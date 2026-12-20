@@ -163,6 +163,8 @@ export interface DesktopShell {
   detached?: boolean;
   /** Hub mode for this window ('local' integrated hub, or 'remote' hub). Defaults to 'local'. */
   mode?: HostMode;
+  pluginProcesses?: CallMethod<'extensions.processes'>;
+  openExtension?: (id: string, digest?: string) => string;
   onCommand: EventMethod<'menu.command'>;
   /** Where a file the user dropped on the page (or picked) is on disk; empty
    * for anything else. Implemented purely in preload via webUtils.getPathForFile. */

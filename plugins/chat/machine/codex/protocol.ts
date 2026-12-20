@@ -43,9 +43,6 @@ export const PERMISSION_OPTIONS: chat.PermissionOption[] = [
   { optionId: OPTION_REJECT_ONCE, name: 'Reject', kind: chat.OptionKind.RejectOnce },
 ];
 
-/** The default plan approval options (without full access). */
-export const PLAN_OPTIONS: chat.PermissionOption[] = planOptions([Mode.Default, Mode.AcceptEdits]);
-
 /** Plan approval options for Codex: includes full access when allowed and
  * places preferred (the pre-plan permission mode) first as the primary choice. */
 export const codexPlanOptions = (allowFull: boolean, preferred?: string): chat.PermissionOption[] =>

@@ -1,3 +1,4 @@
+import { switchHot } from '../../../e2e/harness/settings.ts';
 // Hub AI Assistant (docs/features/43-ai-assistant.md): default-off plugin
 // gating, Settings › Plugins enablement and AI Settings UI, offline API
 // validation and same-origin AudioWorklet CSP, Git panel
@@ -145,7 +146,7 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   });
   expect(created).toMatchObject({ id: 'local-llm', key: { set: true, hint: 'sk-…6789' } });
   expect(JSON.stringify(await instance.api('GET', '/api/p/providers'))).not.toContain('sk-e2e-secret');
-  expect(JSON.stringify(await instance.api('GET', '/api/settings'))).not.toContain('sk-e2e-secret');
+  expect(JSON.stringify(await instance.api('GET', '/api/backend/settings'))).not.toContain('sk-e2e-secret');
   // An http endpoint on a public host is refused.
   expect(
     (await instance.fetch('POST', '/api/p/providers', { type: 'openai-compatible', name: 'x', baseUrl: 'http://example.com/v1' })).status,
@@ -155,7 +156,7 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   const unconfigured = await instance.fetch('POST', '/api/p/ai/run', { task: 'explain', text: 'const x = 1;' });
   expect(unconfigured.status).toBe(400);
   expect(await unconfigured.json()).toMatchObject({ error: 'not_configured' });
-  await instance.fetch('PUT', '/api/settings', { key: 'purpose.ai.explain', value: 'local-llm/qwen2.5' });
+  await instance.fetch('PUT', '/api/backend/settings', { key: 'purpose.ai.explain', value: 'local-llm/qwen2.5' });
   const unreachable = await instance.fetch('POST', '/api/p/ai/run', { task: 'explain', text: 'const x = 1;' });
   expect(unreachable.status).toBe(502);
   // Which entry and model (provider), and what the network said (detail: the host and its error code).
@@ -168,7 +169,8 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   await expect
     .poll(
       async () =>
-        (await instance.api<{ values: Record<string, { value: unknown }> }>('GET', '/api/settings')).values['purpose.ai.explain']?.value,
+        (await instance.api<{ values: Record<string, { value: unknown }> }>('GET', '/api/backend/settings')).values['purpose.ai.explain']
+          ?.value,
     )
     .toBe('');
 
@@ -212,7 +214,7 @@ test("Git Source Control mounts the CommitButton when AI Assistant is enabled, o
   repo(instance, workRepo, { 'hello.ts': 'export const n = 1;\n' });
   writeFileSync(join(workRepo, 'hello.ts'), 'export const n = 2;\n');
 
-  await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: true });
+  await switchHot(instance, 'ai', true);
 
   await newTerminalTab(app);
   await cdInTerminal(app, term, await terminalOfPane(term, 1), workRepo);
@@ -225,12 +227,12 @@ test("Git Source Control mounts the CommitButton when AI Assistant is enabled, o
   await expect(app.locator('[role=tabpanel] .settings-page .providers-purpose[data-key="purpose.ai.commit"]')).toBeVisible();
   // With a model chosen and nothing staged, it is disabled.
   await instance.api('POST', '/api/p/providers', { type: 'openai', name: 'Work', apiKey: 'sk-e2e-0123456789abcd' });
-  await instance.api('PUT', '/api/settings', { key: 'purpose.ai.commit', value: 'work/gpt-5-mini' });
+  await instance.api('PUT', '/api/backend/settings', { key: 'purpose.ai.commit', value: 'work/gpt-5-mini' });
   await app.locator('.tab:not(.settings-tab)').first().click();
   await expect(commitBtn).toBeDisabled();
 
   // Turning plugins.ai.enabled back off detaches AI UI hooks cleanly.
-  await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: false });
+  await switchHot(instance, 'ai', false);
   await expect(commitBtn).toHaveCount(0);
 });
 
@@ -263,7 +265,7 @@ test("a diff's hunk review: each hunk's chip in a row of its own above it, cover
     const edited = lines.map((l, i) => (i === 0 ? `1. **Renamed**: ${long}` : i === 5 ? `6. **Audit**: ${long}` : l));
     writeFileSync(join(workRepo, 'NOTES.md'), edited.join('\n') + '\n');
 
-    await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: true });
+    await switchHot(instance, 'ai', true);
     const port = (server.address() as AddressInfo).port;
     const provider = await instance.api<{ id: string }>('POST', '/api/p/providers', {
       type: 'openai-compatible',
@@ -271,7 +273,7 @@ test("a diff's hunk review: each hunk's chip in a row of its own above it, cover
       baseUrl: `http://127.0.0.1:${port}/v1`,
       apiKey: 'sk-e2e-fake-0123456789',
     });
-    await instance.api('PUT', '/api/settings', { key: 'purpose.ai.review', value: `${provider.id}/fake-model` });
+    await instance.api('PUT', '/api/backend/settings', { key: 'purpose.ai.review', value: `${provider.id}/fake-model` });
 
     await newTerminalTab(app);
     await cdInTerminal(app, term, await terminalOfPane(term, 1), workRepo);

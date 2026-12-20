@@ -1,3 +1,4 @@
+import { Pending } from '../../../backend/plugin-api/async.ts';
 // Delivery of the agents' messages into their receivers' work
 // (docs/features/47-agent-collab.md): each agent's receive queue goes to its
 // chat by priority, so that no agent has to look for its messages:
@@ -13,7 +14,7 @@
 // agent whose automatic delivery the user turned off (its messages wait
 // for it to check them).
 import { randomBytes } from 'node:crypto';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { CollabStore } from './store.ts';
 import {
   MAX_DELIVERIES_PER_HOUR,
@@ -129,6 +130,7 @@ export class DeliveryQueue {
   private readonly o: DeliveryOptions;
   private readonly now: () => number;
   /** The turn of messages that runs in each agent (turn, interrupt). */
+  private readonly pending = new Pending();
   private readonly turns = new Map<string, Delivery>();
   /** Steered and chat-queued deliveries not yet taken, per agent. */
   private readonly side = new Map<string, Set<Delivery>>();
@@ -298,21 +300,27 @@ export class DeliveryQueue {
     }
     this.o.onEvent?.({ kind: 'started', receiver, via, messages });
     const text = messages.map((m) => messagePrompt(m, this.o.nameOf?.(m.fromSessionId))).join('\n\n');
-    this.o
-      .chats!.promptAgent({
-        nodeId: receiver.nodeId,
-        sessionId: sid,
-        clientId: `collab-delivery-${d.id}`,
-        text,
-        ...(via === 'turn' ? {} : { delivery: via }),
-        until: via === 'turn' || via === 'interrupt' ? 'turnEnded' : 'taken',
-        onTaken: () => this.tookIt(d),
-        signal: d.controller.signal,
-      })
-      .then(
-        () => this.finish(d),
-        (e: unknown) => this.finish(d, e),
-      );
+    void this.pending.track(
+      this.o
+        .chats!.promptAgent({
+          nodeId: receiver.nodeId,
+          sessionId: sid,
+          clientId: `collab-delivery-${d.id}`,
+          text,
+          ...(via === 'turn' ? {} : { delivery: via }),
+          until: via === 'turn' || via === 'interrupt' ? 'turnEnded' : 'taken',
+          onTaken: () => this.tookIt(d),
+          signal: d.controller.signal,
+        })
+        .then(
+          () => this.finish(d),
+          (e: unknown) => this.finish(d, e),
+        ),
+    );
+  }
+
+  idle() {
+    return this.pending.idle();
   }
 
   /** The agent took delivery d: its messages are delivered. */

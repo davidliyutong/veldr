@@ -617,107 +617,6 @@ describe('settings', () => {
     expect((readFile(path) as Record<string, unknown>)['[machine:taken]']).toEqual({ 'b.on': true });
   });
 
-  test('a renamed setting moves its global value once without overwriting or accepting invalid values', () => {
-    const { s, path } = newStore(`{"old.size": 18, "old.mode": "y", "a.mode": "x", "old.bad": "nope"}`);
-    const changes: Change[][] = [];
-    s.onChange((cs) => changes.push(cs));
-
-    expect(s.moveUnknown('old.size', 'a.size')).toBe(true);
-    expect(s.get('a.size')).toBe(18);
-    expect(readFile(path)).toEqual({ 'a.size': 18, 'old.mode': 'y', 'a.mode': 'x', 'old.bad': 'nope' });
-    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.size')).toBe(false);
-    expect(changes).toEqual([[{ key: 'a.size', machine: '' }]]);
-
-    expect(s.moveUnknown('old.size', 'a.size')).toBe(false);
-    expect(changes).toHaveLength(1);
-
-    expect(s.moveUnknown('old.mode', 'a.mode')).toBe(false);
-    expect(s.string('a.mode')).toBe('x');
-    expect(readFile(path)).toEqual({ 'a.size': 18, 'a.mode': 'x', 'old.bad': 'nope', 'old.mode (not migrated)': 'y' });
-    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode')).toBe(false);
-    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode (not migrated)')).toBe(true);
-    expect(changes).toEqual([[{ key: 'a.size', machine: '' }], []]);
-
-    // Resetting the new key must not revive the parked old value on a later startup.
-    s.reset('a.mode', '');
-    expect(s.moveUnknown('old.mode', 'a.mode')).toBe(false);
-    expect(s.state().values['a.mode']).toEqual({ value: 'x', source: 'default' });
-    expect(readFile(path)).toEqual({ 'a.size': 18, 'old.bad': 'nope', 'old.mode (not migrated)': 'y' });
-    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode (not migrated)')).toBe(true);
-
-    const beforeBad = changes.length;
-    expect(s.moveUnknown('old.bad', 'a.lines')).toBe(false);
-    expect(s.get('a.lines')).toBe(100);
-    expect(readFile(path)).toEqual({ 'a.size': 18, 'old.bad': 'nope', 'old.mode (not migrated)': 'y' });
-    expect(s.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.bad')).toBe(true);
-    expect(changes).toHaveLength(beforeBad);
-
-    // If a parked review key already exists, number the new reconciliation key
-    // so the source key is always moved out and cannot resurrect later.
-    const existingText = `{"old.mode": "y", "a.mode": "x", "old.mode (not migrated)": "earlier"}`;
-    const { s: kept, path: keptPath } = newStore(existingText);
-    const keptChanges: Change[][] = [];
-    kept.onChange((cs) => keptChanges.push(cs));
-    expect(kept.moveUnknown('old.mode', 'a.mode')).toBe(false);
-    expect(readFile(keptPath)).toEqual({
-      'a.mode': 'x',
-      'old.mode (not migrated)': 'earlier',
-      'old.mode (not migrated 2)': 'y',
-    });
-    expect(kept.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode')).toBe(false);
-    expect(kept.state().problems.some((p) => p.code === 'unknown' && p.key === 'old.mode (not migrated 2)')).toBe(true);
-    expect(keptChanges).toEqual([[]]);
-    // Resetting a.mode cannot revive the old key.
-    kept.reset('a.mode', '');
-    expect(kept.moveUnknown('old.mode', 'a.mode')).toBe(false);
-    expect(kept.state().values['a.mode']).toEqual({ value: 'x', source: 'default' });
-  });
-
-  test('moveUnknown enforces atMost bounds and skips numbering past taken reconciliation keys', () => {
-    const bounded = defineModule({
-      sections: [{ id: 'r', order: 1 }],
-      settings: {
-        'r.fast': int({ owner: 'backend', default: 5, min: 1, max: 60, section: 'r', order: 1, atMost: 'r.slow' }),
-        'r.slow': int({ owner: 'backend', default: 10, min: 1, max: 60, section: 'r', order: 2 }),
-      },
-    });
-    const path = join(tempDir(), 'bounded', 'settings.json');
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileSync(
-      path,
-      JSON.stringify({
-        'old.fast': 20,
-        'old.slow': 3,
-        'r.slow': 10,
-        'old.slow (not migrated)': 1,
-        'old.slow (not migrated 2)': 2,
-      }),
-      { mode: 0o600 },
-    );
-    const s = new Settings(path, { modules: [bounded] }).of(bounded);
-    s.load();
-
-    // old.fast = 20 validates against min/max (1..60) but exceeds r.slow (10).
-    expect(s.moveUnknown('old.fast', 'r.fast')).toBe(false);
-    expect(s.get('r.fast')).toBe(5);
-    expect((readFile(path) as Record<string, unknown>)['old.fast']).toBe(20);
-
-    // Raising r.slow allows migrating old.fast = 20.
-    s.set('r.slow', '', 30);
-    expect(s.moveUnknown('old.fast', 'r.fast')).toBe(true);
-    expect(s.get('r.fast')).toBe(20);
-
-    // Repeat collision skips both (not migrated) and (not migrated 2) to use (not migrated 3).
-    expect(s.moveUnknown('old.slow', 'r.slow')).toBe(false);
-    expect(readFile(path)).toEqual({
-      'r.fast': 20,
-      'r.slow': 30,
-      'old.slow (not migrated)': 1,
-      'old.slow (not migrated 2)': 2,
-      'old.slow (not migrated 3)': 3,
-    });
-  });
-
   test('state and definitions as JSON', () => {
     const { s } = newStore(`{"[machine:z]": {"b.on": false}, "[machine:a]": {"b.on": true, "b.path": "/p"}}`);
     expect(JSON.stringify(s.state().values['b.on'])).toBe('{"value":true,"source":"default","machines":{"a":true,"z":false}}');
@@ -787,4 +686,38 @@ describe('settings', () => {
     expect(s.get('a.size')).toBe(14);
     chmodSync(path, 0o600);
   });
+});
+
+test('module changes preserve disk text, revalidate overrides and flags and invalidate unknown cleanup consent', () => {
+  const path = join(tempDir(), 'settings.json');
+  const source = '{// keep\n"b.on":false,"[machine:box]":{"b.on":true},"a.mode":"x"}';
+  writeFileSync(path, source, { mode: 0o600 });
+  const store = new Settings(path, { flags: { mode: 'y' } });
+  store.load();
+  const tokens = () => store.state().problems.flatMap((p) => (p.code === 'unknown' ? [p.token] : []));
+  const initial = tokens();
+  expect(store.definitions()).toEqual([]);
+  const module = defineModule({
+    sections: MODULE.sections,
+    settings: { 'b.on': MODULE.settings['b.on'], 'a.mode': MODULE.settings['a.mode'] },
+  });
+  // Another writer can edit this key while its previous owner drains.
+  const updated = '{// keep\n"b.on":true,"[machine:box]":{"b.on":false},"a.mode":"x"}';
+  writeFileSync(path, updated);
+  const registration = store.register([module]);
+  expect(store.defsRev('backend')).toBe(1);
+  expect(store.defsRev('ui')).toBe(0);
+  expect(store.state().values['b.on']).toMatchObject({ value: true, machines: { box: false } });
+  expect(store.state().values['a.mode']).toMatchObject({ value: 'y', locked: true });
+  const defs = store.definitions();
+  expect(() => store.register([MODULE])).toThrow();
+  expect(store.definitions()).toEqual(defs);
+  expect(store.defsRev('backend')).toBe(1);
+  registration.dispose();
+  registration.dispose();
+  expect(store.defsRev('backend')).toBe(2);
+  expect(store.definitions()).toEqual([]);
+  expect(tokens()).toHaveLength(initial.length);
+  expect(failOf(() => store.removeUnknown(initial)).code).toBe('conflict');
+  expect(readFileSync(path, 'utf8')).toBe(updated);
 });

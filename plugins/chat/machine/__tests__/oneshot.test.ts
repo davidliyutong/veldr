@@ -1,3 +1,5 @@
+import { createSubscriptionRunner } from '../../../ai/hub/providers/subscription-runner.ts';
+import { installedSdk } from '../../../../backend/hosts/machine/sdk.ts';
 import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,7 +8,7 @@ import { discard } from '../../../../backend/shared/lib/log.ts';
 import { chatSpec } from '../../../../backend/shared/agents/kinds.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
 import { compareVersions, DEFAULT_SUBSCRIPTION_GATE, parseCliVersion } from '../../../ai/hub/providers/subscription-runner.ts';
-import { createBunSubscriptionRunner } from '../../../../backend/hosts/bun/ai-subscriptions.ts';
+import { oneShotHost } from '../../../../backend/hosts/bun/ai-subscriptions.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import { runAcpOneshot } from '../acp/oneshot.ts';
 import { listClaudeModels, runClaudeOneshot } from '../claude/oneshot.ts';
@@ -635,12 +637,16 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
     const baseDir = mkdtempSync(join(tmpdir(), 'ai-runner-base-'));
     try {
       // 1. Default 3-tier gate enables strict (claude/codex) & ephemeral_home (kimi/grok) and gates opt_in (agy) behind opt_in_required.
-      const defaultRunner = createBunSubscriptionRunner({
+      const defaultRunnerHost = oneShotHost({
         nodeInstance: 'test',
         baseDir,
         scratchRoot,
         logger: discard,
         environ: async () => ({ PATH: '/usr/bin' }),
+      })!;
+      const defaultRunner = createSubscriptionRunner({
+        scratchRoot: defaultRunnerHost.scratchRoot,
+        runtime: defaultRunnerHost.create(),
         resolveBin: async () => '/bin/true',
         probeVersion: async (kind) => (kind === 'claude' ? '2.1.0' : kind === 'codex' ? '0.172.0' : '1.0.0'),
       })!;
@@ -672,13 +678,17 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
       }
 
       // 2. minVersion gate blocks older CLI and allows >= minVersion; offline blocks missing Claude SDK.
-      const versioned = createBunSubscriptionRunner({
+      const versionedHost = oneShotHost({
         nodeInstance: 'test',
         baseDir,
         scratchRoot,
         offline: true,
         logger: discard,
         environ: async () => ({ PATH: '/usr/bin' }),
+      })!;
+      const versioned = createSubscriptionRunner({
+        scratchRoot: versionedHost.scratchRoot,
+        runtime: versionedHost.create(),
         resolveBin: async () => '/bin/true',
         probeVersion: async (kind) => (kind === 'codex' ? '0.170.0' : '2.1.0'),
         gate: {
@@ -746,6 +756,7 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
       writeFileSync(join(seedDir, f.pin.file), f.bytes);
       const badEntryPin = { ...f.pin, entrySha256: '0'.repeat(64) };
       const rt = createChatOneshotRuntime({
+        installedSdk,
         baseDir,
         logger: discard,
         seedDirs: [seedDir],

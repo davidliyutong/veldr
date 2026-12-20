@@ -16,14 +16,14 @@ import { mod, showPanel } from '../harness/ui';
 
 import { drawRectangle } from '../harness/whiteboard';
 const sample = `
-import {activePlugins,pluginCommand,ensurePluginLoaded} from './src/plugin-host/registry';
-import {activeFindTarget} from './src/workbench/findTarget';
+import {activePlugins,pluginCommand,ensurePluginLoaded} from './plugin-host/registry';
+import {activeFindTarget} from './workbench/findTarget';
 window.searchDraft=()=>activeFindTarget().open('unsaved');
-import {serviceRegistry,FileOpenerService,pluginHost} from './src/plugin-host/platform';
+import {serviceRegistry,FileOpenerService,pluginHost} from './plugin-host/platform';
 window.openDraft=path=>serviceRegistry.get(FileOpenerService).openEditor('local',path);
-import {workingCopies} from './src/editor/workingCopy';
-import {workingCopyState} from './src/core/workingCopy';
-import {openExistingWhiteboard} from '../plugins/whiteboard/ui/state';
+import {workingCopies} from './editor/workingCopy';
+import {workingCopyState} from './core/workingCopy';
+import {openExistingWhiteboard} from '../../plugins/whiteboard/ui/state';
 window.openBoardPane=id=>openExistingWhiteboard('local',id);
 const sampleDraft=workingCopyState();
 let updates=0;
@@ -50,7 +50,7 @@ window.startSample=async()=>{
     const startup=activePlugins().filter(p=>p.activationEvents?.includes('onStartupFinished')).map(p=>p.id);
     const old=pluginCommand('whiteboard.open');
     const files=serviceRegistry.binding(FileOpenerService);
-    await import('./src/app/plugins.ts?replacement');
+    await import('./app/plugins.ts?replacement');
     release();
     old.run();
     if(!startup.length || startup.some(id=>!['active','activating'].includes(pluginHost.getState(id))))throw Error('startup lost');
@@ -109,19 +109,19 @@ test('Electron development window retains drafts and restores generated and cust
     cpSync(join(repoRoot, 'plugins'), join(root, 'plugins'), { recursive: true });
     cpSync(join(repoRoot, 'spec'), join(root, 'spec'), { recursive: true });
     for (const file of [...clientBuildHelpers, ...rendererBuildFiles]) cpSync(join(repoRoot, file), join(root, file));
-    for (const item of ['src', 'public', 'package.json', 'tsconfig.json']) {
+    for (const item of ['src', 'build', 'public', 'package.json', 'tsconfig.json']) {
       cpSync(join(source, item), join(web, item), { recursive: true });
     }
     symlinkSync(join(source, 'node_modules'), join(web, 'node_modules'), 'junction');
     writeFileSync(
       join(web, 'index.html'),
-      readFileSync(join(source, 'index.html'), 'utf8').replace('</body>', '<script type="module" src="/sample.ts"></script></body>'),
+      readFileSync(join(source, 'index.html'), 'utf8').replace('</body>', '<script type="module" src="/src/sample.ts"></script></body>'),
     );
     // Re-evaluate the actual window assembly and release the prior owner
     // afterwards. Only the isolated Vite copy exposes its disposal handle.
     const assembly = join(web, 'src/app/plugins.ts');
     writeFileSync(assembly, readFileSync(assembly, 'utf8') + '\nwindow.releaseCatalog = release;\n');
-    writeFileSync(join(web, 'sample.ts'), sample);
+    writeFileSync(join(web, 'src/sample.ts'), sample);
     const port = await vitePort();
     process.env.VITE_DESKTOP_HMR_PORT = String(port);
     const { createServer } = await import(pathToFileURL(require.resolve('vite')).href);

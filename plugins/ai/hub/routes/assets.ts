@@ -9,15 +9,15 @@
 //   POST   /api/p/ai/runtime/install
 //   DELETE /api/p/ai/runtime/install
 //   DELETE /api/p/ai/runtime
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { jsonBody } from '../../../../backend/kernel/http/app.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { jsonBody } from '../../../../backend/plugin-api/http.ts';
 import { cacheFilesQuerySchema, clearCacheSchema } from '../../protocol.ts';
 import { noStoreJson, type AiRouteContext } from './context.ts';
 
 export function registerAssetRoutes(rctx: AiRouteContext): void {
   const { ctx, deps } = rctx;
 
-  ctx.api.get('/cache', async (c) => {
+  ctx.http.api.get('/cache', async (c) => {
     const machine = c.req.query('machine');
     const repo = c.req.query('repo');
     const paths = c.req.queries('path') ?? [];
@@ -34,43 +34,52 @@ export function registerAssetRoutes(rctx: AiRouteContext): void {
     return noStoreJson(c, { ...summary, files: listing.files, filesTruncated: listing.truncated });
   });
 
-  ctx.api.delete('/cache', ctx.mutating('cache_clear'), jsonBody(clearCacheSchema), async (c) => {
-    const req = c.req.valid('json');
-    if (req.scope === 'machine' && !req.machine) throw new Fail('bad_request', 400, 'machine is required');
-    if (req.scope === 'repo' && (!req.machine || !req.repo)) throw new Fail('bad_request', 400, 'machine and repo are required');
-    if (req.scope === 'file' && (!req.machine || !req.repo || !req.path)) {
-      throw new Fail('bad_request', 400, 'machine, repo and path are required');
-    }
-    if (req.scope === 'hunk' && (!req.machine || !req.repo || !req.path || !req.hunkDigest)) {
-      throw new Fail('bad_request', 400, 'machine, repo, path and hunkDigest are required');
-    }
-    deps.onCacheCleared?.(req);
-    const removed = await deps.store.clearCache(req);
-    ctx.broadcast({ type: 'cache_changed', scope: req.scope });
-    c.var.audit.scope = req.scope;
-    c.var.audit.removed = removed;
-    return noStoreJson(c, { ok: true, removed });
-  });
+  ctx.http.api.delete(
+    '/cache',
+    jsonBody(clearCacheSchema, {
+      capture: () => {
+        const write = ctx.machines.captureWrites();
+        return (req, next) => (req.machine ? write([req.machine], next) : next());
+      },
+    }),
+    async (c) => {
+      const req = c.req.valid('json');
+      if (req.scope === 'machine' && !req.machine) throw new Fail('bad_request', 400, 'machine is required');
+      if (req.scope === 'repo' && (!req.machine || !req.repo)) throw new Fail('bad_request', 400, 'machine and repo are required');
+      if (req.scope === 'file' && (!req.machine || !req.repo || !req.path)) {
+        throw new Fail('bad_request', 400, 'machine, repo and path are required');
+      }
+      if (req.scope === 'hunk' && (!req.machine || !req.repo || !req.path || !req.hunkDigest)) {
+        throw new Fail('bad_request', 400, 'machine, repo, path and hunkDigest are required');
+      }
+      deps.onCacheCleared?.(req);
+      const removed = await deps.store.clearCache(req);
+      ctx.broadcast({ type: 'cache_changed', scope: req.scope });
+      c.var.audit.scope = req.scope;
+      c.var.audit.removed = removed;
+      return noStoreJson(c, { ok: true, removed });
+    },
+  );
 
-  ctx.api.get('/models', (c) => {
+  ctx.http.api.get('/models', (c) => {
     return noStoreJson(c, { models: deps.models.list() });
   });
 
-  ctx.api.post('/models/:id/install', ctx.mutating('model_install'), (c) => {
+  ctx.http.api.post('/models/:id/install', (c) => {
     const id = c.req.param('id') ?? '';
     const view = deps.models.startInstall(id);
     c.var.audit.model = id;
     return noStoreJson(c, view, 202);
   });
 
-  ctx.api.delete('/models/:id/install', ctx.mutating('model_cancel'), (c) => {
+  ctx.http.api.delete('/models/:id/install', (c) => {
     const id = c.req.param('id') ?? '';
     const cancelled = deps.models.cancelInstall(id);
     c.var.audit.model = id;
     return noStoreJson(c, { ok: true, cancelled });
   });
 
-  ctx.api.delete('/models/:id', ctx.mutating('model_remove'), async (c) => {
+  ctx.http.api.delete('/models/:id', async (c) => {
     const id = c.req.param('id') ?? '';
     const removed = await deps.models.remove(id);
     c.var.audit.model = id;
@@ -78,19 +87,19 @@ export function registerAssetRoutes(rctx: AiRouteContext): void {
     return noStoreJson(c, { ok: true, removed });
   });
 
-  ctx.api.post('/runtime/install', ctx.mutating('runtime_install'), (c) => {
+  ctx.http.api.post('/runtime/install', (c) => {
     const status = deps.runtime.startInstall();
     c.var.audit.version = status.version;
     return noStoreJson(c, status, 202);
   });
 
-  ctx.api.delete('/runtime/install', ctx.mutating('runtime_cancel'), (c) => {
+  ctx.http.api.delete('/runtime/install', (c) => {
     const res = deps.runtime.cancelInstall();
     c.var.audit.cancelled = res.cancelled;
     return noStoreJson(c, { ok: true, cancelled: res.cancelled });
   });
 
-  ctx.api.delete('/runtime', ctx.mutating('runtime_remove'), async (c) => {
+  ctx.http.api.delete('/runtime', async (c) => {
     const res = await deps.runtime.remove();
     c.var.audit.removed = res.removed;
     return noStoreJson(c, { ok: true, removed: res.removed });

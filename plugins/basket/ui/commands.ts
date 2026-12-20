@@ -20,7 +20,7 @@ import type { DisabledReason } from '@workspace/ui/disabled';
 import { showToast, undoToast } from '@workspace/ui/toast';
 import { handable, HAND_KINDS } from './context';
 import { handMenu, pickAndHand } from './hand';
-import { addToBasket, basketRefs, clearBasket, inBasket, MAX_TEXT, removeFromBasket, restoreToBasket } from './state';
+import { addToBasket, basketRefs, clearBasket, inBasket, MAX_TEXT, removeHandedRefs, restoreToBasket } from './state';
 
 /** The basket's panel. */
 export const BASKET_PANEL = 'basket';
@@ -42,13 +42,18 @@ function basketShown(): boolean {
   return s.panel === BASKET_PANEL || s.dock === BASKET_PANEL;
 }
 
+export function basketUnavailable() {
+  showToast(t('error.plugin_unavailable'), 'error');
+}
+
 /** Adds refs to the basket and says so where the basket is out of sight
  * (with Show), or when nothing or not all went in. */
-export function addWithToast(refs: readonly ObjectRef[]) {
+export async function addWithToast(refs: readonly ObjectRef[]) {
   const long = refs.filter((r) => r.kind === 'textSelection' && r.text.length > MAX_TEXT);
   const fit = refs.filter((r) => !long.includes(r));
   if (!fit.length) return void showToast(t('basket.tooLong'), 'warning');
-  const r = addToBasket(fit);
+  const r = await addToBasket(fit).catch(basketUnavailable);
+  if (!r) return;
   const show = { label: t('basket.show'), run: () => showPanel(BASKET_PANEL) };
   if (!r.added) return void showToast(t('basket.already'), 'info');
   if (r.dropped) return void showToast(t('basket.full', { n: r.dropped }), 'warning', show);
@@ -57,17 +62,17 @@ export function addWithToast(refs: readonly ObjectRef[]) {
 }
 
 /** Leave anything added or replaced while the hand-off was pending. */
-function emptyAfterHand(target: HandTarget, refs: readonly ObjectRef[]) {
-  const items = removeFromBasket(basketRefs().filter((ref) => refs.includes(ref)));
-  if (!items.length) return;
+async function emptyAfterHand(target: HandTarget, refs: readonly ObjectRef[]) {
+  const items = await removeHandedRefs(refs).catch(basketUnavailable);
+  if (!items?.length) return;
   const message = basketRefs().length ? 'basket.handed' : 'basket.handedBasket';
-  undoToast(t(message, { agent: target.label }), () => restoreToBasket(items));
+  undoToast(t(message, { agent: target.label }), () => void restoreToBasket(items).catch(basketUnavailable));
 }
 
 /** Empties the basket, with Undo. */
-export function clearWithUndo() {
-  const items = clearBasket();
-  if (items.length) undoToast(t('basket.cleared', { n: items.length }), () => restoreToBasket(items));
+export async function clearWithUndo() {
+  const items = await clearBasket().catch(basketUnavailable);
+  if (items?.length) undoToast(t('basket.cleared', { n: items.length }), () => void restoreToBasket(items).catch(basketUnavailable));
 }
 
 /** Hand to Agent's and Add to Basket's objects: the targets, else the

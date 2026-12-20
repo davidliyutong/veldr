@@ -2,16 +2,16 @@
 // @state-input usage-history | Read the database baseline before replacing retained observations
 // @state-input machine-list | A departed machine cannot publish to its replacement
 // @state-input plugin-activation | Retiring usage ends queued consent and in-flight reads
-import { Fail } from '../../../backend/shared/lib/fail.ts';
-import { mapLimit, Pending, waitForResult, Wake } from '../../../backend/shared/lib/wait.ts';
-import { publicMetadata, STATUS_URLS, type FetchLike } from '../../../backend/shared/lib/http.ts';
-import { responseText } from '../../../backend/shared/lib/response-body.ts';
-import type { ActivePricing, PricingService } from '../../pricing/hub/index.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import type { Store as Settings } from '../../../backend/kernel/config/settings/index.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { mapLimit, Pending, waitForResult, Wake } from '../../../backend/plugin-api/async.ts';
+import { publicMetadata, STATUS_URLS, type FetchLike } from '../../../backend/plugin-api/network.ts';
+import { responseText } from '../../../backend/plugin-api/network.ts';
+import type { ActivePricing, PricingReader } from '../../pricing/hub/contract.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import type { Store as Settings } from '../../../backend/plugin-api/settings.ts';
 import { ALERT_KEEP, fireAlerts, thresholds, type Alert } from './alerts.ts';
 import { codeOf, jsonETag, Spend, type SpendDeps } from './cost.ts';
-import { History, pace, windowIDs, type Issue, type Kept, type WindowView } from './history.ts';
+import { History, removeLocations, pace, windowIDs, type Issue, type Kept, type WindowView } from './history.ts';
 import type { Account, LimitsParams, Window } from '../protocol.ts';
 import { PROVIDERS, REFRESH_MODES } from './settings.ts';
 import { keptJSON, type UsageStore } from './store.ts';
@@ -142,16 +142,6 @@ function statusObservation(provider: string, value: unknown): Omit<StatusPage, '
   if (validDescription(status.description)) return { indicator: status.indicator, description: status.description || undefined };
 }
 
-/** Remove only the affected locations of a shared account. */
-function removeLocations(account: Kept, gone: (machine: string) => boolean): boolean {
-  const remaining = account.machines.filter((id) => !gone(id));
-  if (remaining.length === account.machines.length) return false;
-  account.machines = remaining;
-  const issues = account.issues?.filter((issue) => remaining.includes(issue.machine));
-  account.issues = issues?.length ? issues : undefined;
-  return true;
-}
-
 /** An account's key: provider:id, else per machine (and Codex home). */
 const keyOf = (a: Account, machine: string) => (a.id ? `${a.provider}:${a.id}` : `${a.provider}:@${machine}${a.home ? `:${a.home}` : ''}`);
 /** The skipLocal entry of an account without an id. */
@@ -216,7 +206,7 @@ type HistoryLoad = { kind: 'unread' } | { kind: 'loading'; done: Promise<void> }
 
 export interface UsageDeps {
   offline?: boolean;
-  pricing: PricingService;
+  pricing: PricingReader;
   settings: Pick<Settings, 'bool' | 'string' | 'number' | 'get'> & Partial<Pick<Settings, 'onChange'>>;
   limits(m: string, p: LimitsParams, signal: AbortSignal): Promise<Account[]>;
   cost: SpendDeps['cost'];
@@ -226,8 +216,6 @@ export interface UsageDeps {
   known(m: string): boolean;
   /** Whether a machine is actively disabled by the user. */
   disabled?(m: string): boolean;
-  /** Whether the feature is on. */
-  enabled(): boolean;
   broadcast(s: Snapshot): void;
   log: Logger;
   store: UsageStore;
@@ -385,7 +373,7 @@ export class Usage {
   }
 
   due(): boolean {
-    if (this.d.offline || this.life.signal.aborted || !this.d.enabled() || this.polling || !this.d.ready().length) return false;
+    if (this.d.offline || this.life.signal.aborted || this.polling || !this.d.ready().length) return false;
     const now = this.now();
     return now >= this.pollAt(now);
   }
@@ -398,7 +386,7 @@ export class Usage {
   }
 
   nextWakeMs(now = this.now()): number | null {
-    if (this.d.offline || this.life.signal.aborted || !this.d.enabled()) return null;
+    if (this.d.offline || this.life.signal.aborted) return null;
     let at = this.statusAt();
     if (!this.polling && this.d.ready().length) {
       if (this.joined.size && this.mode() !== 'manual') return 0;
@@ -461,8 +449,9 @@ export class Usage {
   }
 
   /** Drops what is kept of a removed machine (its last spend too). */
-  forget(m: string): void {
-    this.spend.forget(m);
+  async forget(m: string): Promise<void> {
+    const costs = this.spend.forget(m);
+    let saved: Promise<void> | undefined;
     let touched = this.machines.delete(m);
     this.retireMachine(m, true);
     this.readyNow.delete(m);
@@ -475,9 +464,11 @@ export class Usage {
     }
     if (this.d.store.file && (touched || this.historyLoad.kind !== 'ready')) {
       this.removed = new Set(this.removed).add(m);
-      this.track(this.save());
+      saved = this.save();
+      this.track(saved);
     }
     if (touched) this.broadcast();
+    await Promise.all([costs, saved]);
   }
 
   /** Runs the scheduler until signal ends. */
@@ -486,18 +477,15 @@ export class Usage {
     if (signal.aborted) stop();
     else signal.addEventListener('abort', stop, { once: true });
     const offSettings = this.d.settings.onChange?.((changes) => {
-      const activation = changes.some((c) => c.key.startsWith('plugins.usage.'));
-      if (!activation && !changes.some((c) => c.key.startsWith('usage.'))) return;
+      if (!changes.some((c) => c.key.startsWith('usage.'))) return;
       const providers = changes.some((c) => c.key.startsWith('usage.providers.'));
-      if (activation) this.manual = undefined;
-      else if (changes.some((c) => c.key === 'usage.providers.antigravity')) this.manual?.clear();
+      if (changes.some((c) => c.key === 'usage.providers.antigravity')) this.manual?.clear();
       if (
-        activation ||
         providers ||
         changes.some((c) => ['usage.claudeKeychain', 'usage.antigravityCli', 'usage.kimiRefresh', 'usage.codexHomes'].includes(c.key))
       )
         this.retirePoll();
-      if (activation || providers) {
+      if (providers) {
         if (this.statusPoll?.kind === 'running') this.statusPoll.owner.abort();
         const on = this.options().providers;
         for (const p of this.status.keys()) if (!on.includes(p)) this.status.delete(p);
@@ -506,10 +494,11 @@ export class Usage {
     });
     try {
       if (this.d.store.file) await this.loadHistory();
+      if (signal.aborted) return;
       for (const m of this.d.ready()) this.readyNow.add(m);
       while (!signal.aborted) {
         this.scheduler.clear();
-        if (!this.d.offline && this.d.enabled()) {
+        if (!this.d.offline) {
           const now = this.now();
           if (now >= this.statusAt(!!this.manual || this.isWatching(now))) this.track(this.pollStatus(signal));
           await this.pollDue(signal);
@@ -523,7 +512,7 @@ export class Usage {
       stop();
       this.manual = undefined;
       this.retirePoll();
-      await this.tasks.idle();
+      await Promise.all([this.tasks.idle(), this.spend.idle()]);
     }
   }
 
@@ -545,7 +534,7 @@ export class Usage {
    * since the last poll, which skip the accounts read within the cadence
    * and leave the cadence as it was. */
   async poll(signal: AbortSignal, only?: string[]): Promise<void> {
-    if (this.polling || this.d.offline || signal.aborted || this.life.signal.aborted || !this.d.enabled()) return;
+    if (this.polling || this.d.offline || signal.aborted || this.life.signal.aborted) return;
     const ready = only ?? this.d.ready();
     if (!ready.length) return;
     const joined = only !== undefined;
@@ -629,7 +618,7 @@ export class Usage {
       const primary = ready.find((m) => !this.d.disabled?.(m));
       const first = primary === undefined ? undefined : await pollOne(primary);
       const outcomes = await mapLimit(ready, POLL_CONCURRENCY, async (m) => (m === primary ? first : pollOne(m)));
-      if (stop.aborted || !this.d.enabled()) return;
+      if (stop.aborted) return;
 
       const seen = new Map<string, string[]>();
       const results = new Map<string, MachineView>();
@@ -785,7 +774,7 @@ export class Usage {
       await this.save();
     } finally {
       this.active = undefined;
-      if (!stop.aborted && this.d.enabled()) this.broadcast();
+      if (!stop.aborted) this.broadcast();
     }
   }
 
@@ -925,7 +914,7 @@ export class Usage {
   }
 
   async pollStatus(signal: AbortSignal): Promise<void> {
-    if (this.d.offline || signal.aborted || this.life.signal.aborted || !this.d.enabled()) return;
+    if (this.d.offline || signal.aborted || this.life.signal.aborted) return;
     const previous = this.statusPoll;
     const poll: StatusPoll = { kind: 'running', at: this.now(), owner: new AbortController() };
     this.statusPoll = poll;
@@ -939,7 +928,7 @@ export class Usage {
     );
     if (this.statusPoll !== poll) return;
     this.statusPoll = { kind: 'done', at: poll.at };
-    if (stop.aborted || !this.d.enabled()) return;
+    if (stop.aborted) return;
     const visible = this.options().providers;
     this.status = new Map(pages.filter(([provider]) => visible.includes(provider)));
     this.broadcast();

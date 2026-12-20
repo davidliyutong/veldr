@@ -48,7 +48,7 @@ const APP_HOST = `${APP_SLUG}.localhost`;
  * any scheme and port, which the desktop shell answers. No hub listens on
  * a loopback port for pages: every other loopback address is another
  * program's. The same rule as the desktop shell's (desktop/src/policy.ts
- * leadsToHub) and the hub's (plugins/browser/hub/webapps/url.ts isHubAddress),
+ * leadsToHub) and the hub's (plugins/webapps/hub/url.ts isHubAddress),
  * run against spec/vectors/app-address.json. */
 export function isOwnAddress(u: URL, page: PageAddress | undefined = globalThis.location): boolean {
   const targetHost = normalizeHost(u.hostname);

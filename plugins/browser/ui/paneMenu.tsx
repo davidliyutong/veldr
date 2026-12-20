@@ -9,32 +9,33 @@ import { Copy, ExternalLink, Pencil, RotateCw, Terminal, Trash2, UsersRound } fr
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { host, hostCaps } from '@host/desktop';
 import { t } from '@host/i18n';
-import { useStore } from '@host/windowState';
 import type { PluginView } from '@host/layout';
 import { copyWithFeedback } from '@workspace/ui/toast';
 import { frameKey, openDevTools, reloadPage, useFrames } from './frames';
-import { confirmAndClearProfileData, effectiveProfileId, isAppView, resolveApp, resolveProfile, webAppRow, WEBAPPS_PAGE } from './webApps';
+import { WebAppsService } from '@host/contracts';
+import { serviceRegistry } from '@host/services';
 
 export function browserPaneMenu(m: string, view: PluginView): MenuEntry[] {
   const k = frameKey(m, view.id);
   const { pages, nav } = useFrames.getState();
   const page = pages[k];
-  const app = isAppView(view) && typeof view.app === 'string' ? resolveApp(view.app) : undefined;
+  const catalog = serviceRegistry.get(WebAppsService);
+  const app = typeof view.app === 'string' ? catalog?.app(view.app) : undefined;
   // The address as the user means it (http://localhost:3000/docs), and the
   // one loaded (through a forward), which the system's browser can reach.
   const shown = nav[k]?.url || page?.url || (typeof view.url === 'string' ? view.url : '') || app?.url || '';
   const loaded = page?.src ?? '';
 
-  const profiles = hostCaps().webApps;
-  const profileId = effectiveProfileId(view);
-  const profileName = resolveProfile(profileId)?.name ?? t('browser.profile.default');
+  const profiles = hostCaps().webApps && catalog;
+  const profileId = catalog?.profileId(view);
+  const profileName = catalog?.profile(profileId)?.name ?? t('identity.defaultProfile');
   return [
     ...(page ? [{ label: t('browser.reload'), icon: <RotateCw />, run: () => reloadPage(k) }] : []),
-    ...(shown ? [{ label: t('browser.copyAddress'), icon: <Copy />, run: () => void copyWithFeedback(shown) }] : []),
+    ...(shown ? [{ label: t('action.copyAddress'), icon: <Copy />, run: () => void copyWithFeedback(shown) }] : []),
     ...(loaded
       ? [
           {
-            label: t('browser.openOutside'),
+            label: t('action.openOutside'),
             icon: <ExternalLink />,
             run: () => void commandWindow().open(loaded, '_blank', 'noopener,noreferrer'),
           },
@@ -44,10 +45,10 @@ export function browserPaneMenu(m: string, view: PluginView): MenuEntry[] {
     ...(profiles && page && host().profiles.canClearData
       ? [
           {
-            label: t('browser.webApps.clearData'),
+            label: t('identity.clearSiteData'),
             icon: <Trash2 />,
             run: () =>
-              void confirmAndClearProfileData(profileId ?? '', profileName).then((cleared) => {
+              void profiles.clear(profileId ?? '', profileName).then((cleared) => {
                 if (cleared) reloadPage(k);
               }),
           },
@@ -59,16 +60,16 @@ export function browserPaneMenu(m: string, view: PluginView): MenuEntry[] {
           {
             label: t('browser.manageProfiles'),
             icon: <UsersRound />,
-            run: () => useStore.getState().openSettings({ page: WEBAPPS_PAGE }),
+            run: () => profiles.manage(),
           },
         ]
       : []),
     ...(app
       ? [
           {
-            label: t('browser.webApps.editApp'),
+            label: t('browser.editApp'),
             icon: <Pencil />,
-            run: () => useStore.getState().openSettings({ page: WEBAPPS_PAGE, row: webAppRow('app', app.id) }),
+            run: () => catalog?.manage(app.id),
           },
         ]
       : []),

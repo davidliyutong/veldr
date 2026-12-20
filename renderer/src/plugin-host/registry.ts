@@ -1,3 +1,4 @@
+import { bindHubPlugin, hasHubPlugin, useHubPlugins } from '../core/hubPlugins';
 import { installDocumentLookup } from '../state/panes';
 // The plugins the app has and which of them are on (api.ts).
 import { createElement, memo, type ComponentType, useMemo, useSyncExternalStore } from 'react';
@@ -43,6 +44,7 @@ import { PanelPaneBody, PanelPaneHeader } from './panelHeader';
 
 import {
   prepareCatalog,
+  changeCatalog,
   validateCatalog,
   loaderFor,
   currentPlugin,
@@ -54,7 +56,6 @@ import {
   usePluginList,
   pluginOn,
   pluginEnabled,
-  pluginSwitchOn,
   enabledOn,
   activePlugins,
   useActivePlugins,
@@ -82,6 +83,7 @@ export {
   activePlugins,
   isPluginOn,
   useActivePlugins,
+  usePluginActivation,
   usePluginOn,
   pluginSwitchesOn,
   capturePluginAction,
@@ -90,6 +92,10 @@ export {
 // Callers preflight the catalog before acquiring any window resources.
 export function preparePlugins(list: readonly PluginDef[], command?: (panel: PanelDef) => CommandDef) {
   return prepareCatalog(list, registerInHost, command);
+}
+
+export function changePlugins(remove: ReadonlySet<PluginDef>, add: readonly PluginDef[]) {
+  changeCatalog(remove, add, registerInHost);
 }
 
 export function definePlugins(list: readonly PluginDef[]) {
@@ -111,6 +117,7 @@ function registerInHost(p: PluginDef) {
     load: loader
       ? async () => {
           const next = loader.prepare(await loader.load());
+          if (hasHubPlugin(p)) bindHubPlugin(next);
           if (currentPlugin(p.id) !== p || !pluginOn(next)) throw new Error('Plugin registration changed during loading');
           // Standalone windows must be routable before any activation.
           // Keep their original route identity when the stub becomes live.
@@ -184,6 +191,7 @@ function previewEnabled(preview: EditorPreview, machine: string, values = useSet
 export function useEditorPreview(machine: string, path: string) {
   const list = usePluginList((s) => s.list);
   const suspended = useSuspendedPlugins();
+  useHubPlugins();
   const values = useSettings((s) => s.values);
   const match = useMemo(() => {
     const candidates = list.flatMap((owner) => {
@@ -263,9 +271,10 @@ function terminalOverlayStateKey(list: readonly PluginDef[], fn: (p: PluginDef) 
  * re-render terminals. */
 export function useTerminalOverlays(machine?: string): Array<{ plugin: PluginDef; overlay: TerminalOverlayDef }> {
   const list = usePluginList((s) => s.list);
-  const enabledKey = useSettings((s) =>
-    terminalOverlayStateKey(list, (p) => (machine ? enabledOn(p, machine, s.values) : pluginSwitchOn(p, s.values))),
-  );
+  const key = () => terminalOverlayStateKey(list, (p) => pluginEnabled(p, undefined, machine));
+  useHubPlugins(key);
+  useSettings(key);
+  const enabledKey = key();
   const suspendedKey = useSyncExternalStore(subscribeSuspendedPlugins, () => terminalOverlayStateKey(list, (p) => isPluginSuspended(p.id)));
   return useMemo(() => {
     const out: Array<{ plugin: PluginDef; overlay: TerminalOverlayDef }> = [];

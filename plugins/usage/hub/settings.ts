@@ -2,7 +2,7 @@
 // by plugins/usage/ui/SettingsPage.tsx): how often to read, the status
 // bar and alerts, then one group per provider with its switch and its own
 // options.
-import { bool, defineModule, enumOf, int, stringList, type Setting } from '../../../backend/kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf, int, stringList, type Setting } from '../../../backend/plugin-api/settings.ts';
 import { LIMITS_PROVIDERS, PROVIDERS } from '../shared/providers.ts';
 
 /** The providers, in the order the UIs list them (providers.ts). */

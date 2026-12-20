@@ -16,14 +16,16 @@ import { retainBoardSummaries, openWhiteboardLanding, useWhiteboards } from './s
 import { dropBoards } from './board';
 import { boardIdOf, WHITEBOARD_OPEN_COMMAND, WHITEBOARD_VIEW } from './view';
 import { WhiteboardPane } from './paneBody';
-import { updatePanelCommand, updatePaneBody } from '@host/registry';
+import { retainingPlugin, updatePanelCommand, updatePaneBody } from '@host/registry';
 import { openBoard, WhiteboardsPanel } from './panelCommand';
 
 export let whiteboardPlugin: PluginDef = {
   ...manifestBase(whiteboardManifest),
   activate(ctx) {
     ctx.onDeactivate(retainBoardSummaries());
-    ctx.onDeactivate(dropBoards);
+    ctx.onDeactivate(() => {
+      if (!retainingPlugin('whiteboard')) dropBoards();
+    });
   },
   panels: [{ ...whiteboardManifest.panels[0], component: WhiteboardsPanel }],
   paneViews: {

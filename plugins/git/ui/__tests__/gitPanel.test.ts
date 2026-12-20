@@ -315,7 +315,7 @@ describe('GitPanel', () => {
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       const action = url.pathname.split('/').pop()!;
-      if (url.pathname === '/api/settings' && init?.method === 'PUT') return savedSettingResponse(init.body);
+      if (url.pathname === '/api/ui/settings' && init?.method === 'PUT') return savedSettingResponse(init.body);
       if (init?.method === 'POST') {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         posts.push({ action, body });

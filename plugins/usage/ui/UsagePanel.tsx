@@ -16,7 +16,7 @@ import { useSettings } from '@host/settings';
 import { useStore } from '@host/windowState';
 import { t } from '@host/i18n';
 import { codeText } from '@host/http';
-import { usePluginOn } from '@host/registry';
+import { usePluginActivation } from '@host/registry';
 import { OverviewLogo, ProviderLogo, providerColor } from '@workspace/session-views/components/AgentIcon';
 import {
   ErrorState,
@@ -123,8 +123,7 @@ export function UsagePanel() {
     return startVisiblePolling(60_000, look, { maxBackoffMs: 60_000, immediate: true, runOnShow: true });
   }, [access]);
   // Refresh on rate changes to pick up newly priced records.
-  const pricingOn = usePluginOn('pricing');
-  const pricingEnabled = useSettings((s) => s.values['plugins.pricing.enabled']?.value);
+  const pricingActivation = usePluginActivation('pricing');
   const own = useSettings((s) => JSON.stringify(s.values['pricing.prices']?.value));
   const pricing = useSettings((s) =>
     JSON.stringify(
@@ -133,18 +132,17 @@ export function UsagePanel() {
         .map(([k, v]) => [k, v?.value]),
     ),
   );
-  const pricingSeen = useRef({ pricing, own, pricingOn, pricingEnabled });
+  const pricingSeen = useRef({ pricing, own, pricingActivation });
   useEffect(() => {
     const previous = pricingSeen.current;
-    pricingSeen.current = { pricing, own, pricingOn, pricingEnabled };
+    pricingSeen.current = { pricing, own, pricingActivation };
     if (
       previous.pricing !== pricing ||
-      previous.pricingOn !== pricingOn ||
-      previous.pricingEnabled !== pricingEnabled ||
+      previous.pricingActivation !== pricingActivation ||
       (!snapshot?.priceRevision && previous.own !== own)
     )
       void fetchCost();
-  }, [pricing, own, pricingOn, pricingEnabled, snapshot?.priceRevision]);
+  }, [pricing, own, pricingActivation, snapshot?.priceRevision]);
   const now = useNow();
   const accounts = useMemo(() => sortAccounts(snapshot?.accounts ?? [], now, cost), [snapshot, now, cost]);
   const providers = useMemo(() => shownProviders(accounts, cost, snapshot), [accounts, cost, snapshot]);

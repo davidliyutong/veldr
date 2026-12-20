@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import snapshot from '../../../spec/hub-api/snapshot.json';
+import terminal from '../../../plugins/terminals/hub-api.json';
+import chat from '../../../plugins/chat/hub-api.json';
 import {
   answer,
   apiErrorText,
@@ -176,14 +178,15 @@ describe('every code the hub sends', () => {
     });
 
   it('has a text in English and Chinese', () => {
-    // The hub's routes and the machines' agents (backend/scripts/hub-api.ts
-    // scanBackendErrorCodes): the common texts, which any place shows.
-    expect(missing(snapshot.errorCodes, [])).toEqual([]);
+    // Every plugin contributes to the common error vocabulary.
+    const plugins = import.meta.glob<{ errorCodes: string[] }>('../../../plugins/*/hub-api.json', { eager: true, import: 'default' });
+    const codes = [...snapshot.errorCodes, ...Object.values(plugins).flatMap((p) => p.errorCodes)];
+    expect(missing(codes, [])).toEqual([]);
     // The terminal protocol's, which say the terminal service's state.
-    expect(missing(snapshot.protocols.term.errorCodes, ['backend'])).toEqual([]);
+    expect(missing(terminal.protocols.term.errorCodes, ['backend'])).toEqual([]);
     // The chat protocol's, which the chat says in its own words.
-    expect(missing(snapshot.protocols.chat.errorCodes, ['conversation.error', 'chat.error', 'chat.reason'])).toEqual([]);
-    expect(snapshot.errorCodes.length).toBeGreaterThan(100);
+    expect(missing(chat.protocols.chat.errorCodes, ['conversation.error', 'chat.error', 'chat.reason'])).toEqual([]);
+    expect(new Set(codes).size).toBeGreaterThan(100);
   });
 
   it('and the app’s own', () => {

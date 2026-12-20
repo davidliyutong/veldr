@@ -11,7 +11,8 @@ import { mapSqliteError, SqliteDriver } from '../../shared/drivers/sqlite.ts';
 import {
   cellDigest,
   ConflictFail,
-  isTruncatedCell,
+  isTruncatedRef,
+  type TruncatedCell,
   MAX_CELL_PREVIEW_BYTES,
   MAX_ROWS_RESPONSE_BYTES,
   normalizeRowsBounded,
@@ -21,6 +22,8 @@ import {
   verifyTruncatedColumns,
   type DbDriver,
 } from '../../shared/types.ts';
+
+const isTruncatedCell = (v: unknown): v is TruncatedCell => isTruncatedRef(v) && typeof v.preview === 'string';
 
 const drivers: DbDriver[] = [];
 afterEach(async () => {

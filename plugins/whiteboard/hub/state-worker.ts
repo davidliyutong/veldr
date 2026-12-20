@@ -1,14 +1,16 @@
-import { stateLog } from '../../../backend/shared/lib/state-worker.ts';
-import { WhiteboardStore } from './store.ts';
+import { stateLog } from '../../../backend/plugin-api/worker.ts';
+import { WhiteboardStore, prepareBoardStorage } from './store.ts';
 import type { BindWorkspacesInput, CreateBoardInput, SaveBoardInput, WhiteboardListFilter } from './types.ts';
 
 /** What the worker thread of the whiteboard store starts with. */
 export interface WhiteboardWorkerData {
   kind: 'whiteboard';
   path: string;
+  settingsFile?: string;
 }
 
-export function operations({ path }: WhiteboardWorkerData) {
+export function operations({ path, settingsFile }: WhiteboardWorkerData) {
+  if (settingsFile) prepareBoardStorage(settingsFile, path);
   const store = new WhiteboardStore(path, stateLog);
   return {
     list: (_signal: AbortSignal, filter?: WhiteboardListFilter) => store.list(filter),

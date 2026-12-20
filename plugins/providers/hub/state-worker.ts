@@ -1,4 +1,4 @@
-import { stateLog } from '../../../backend/shared/lib/state-worker.ts';
+import { stateLog } from '../../../backend/plugin-api/worker.ts';
 import type { ModelInfo } from '../shared/types.ts';
 import { ModelCacheStore } from './modelcache.ts';
 

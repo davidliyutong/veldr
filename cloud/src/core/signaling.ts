@@ -7,7 +7,7 @@ import {
   type SignalingRole,
   type TurnCredentials,
 } from '../types';
-import { hmacBase64, randomId, randomToken, sha256Hex, timingSafeEqualString } from './crypto';
+import { hmacBase64, randomId, randomToken, sha256Hex } from './crypto';
 import { getDeviceById } from './devices';
 import { getHubById, requireOwnedHub } from './directory';
 import { assertCloudSessionAuthorized, issueSessionLease, MAX_LEASE_TTL_MS } from './leases';
@@ -299,23 +299,6 @@ async function resolveIceCredentials(
     ttlSeconds: 0,
     expiresAt: input.now,
   };
-}
-
-/**
- * Verifies a TURN REST API username/credential pair (useful for TURN server checks and tests).
- */
-export async function verifyTurnCredentials(
-  config: CloudConfig,
-  input: { username: string; credential: string; now: number },
-): Promise<boolean> {
-  if (!config.turnSharedSecret) return false;
-  const colonIdx = input.username.indexOf(':');
-  if (colonIdx <= 0) return false;
-  const expSec = Number(input.username.slice(0, colonIdx));
-  if (!Number.isFinite(expSec) || expSec <= Math.floor(input.now / 1000)) return false;
-  const alg = config.turnHmacAlgorithm ?? 'SHA-1';
-  const expected = await hmacBase64(config.turnSharedSecret, input.username, alg);
-  return timingSafeEqualString(expected, input.credential);
 }
 
 /**

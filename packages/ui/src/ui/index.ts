@@ -3,7 +3,7 @@
 // global (ui.css), so a component never renders unstyled for want of a
 // chunk.
 export { ActionBar, actionMenuItem, fitActions, PINNED, type ActionBarItem, type ActionBarProps, type Fit, type Widths } from './ActionBar';
-export { Badge, StatusBadge, StatusDot, StatusText } from './Badge';
+export { Badge, ColorDot, StatusBadge, StatusDot, StatusText } from './Badge';
 export { Card } from './Card';
 export { ColorField, hexColor, type ColorFieldProps } from './ColorField';
 export { ContentHints, type ContentHintsProps } from './ContentHints';

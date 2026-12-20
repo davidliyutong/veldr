@@ -1,6 +1,20 @@
 {
   "id": "pdf",
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "ui": "ui/package.ts"
+  },
   "order": 8,
-  "build": true,
-  "ui": "lazy"
+  "ui": "lazy",
+  "libraries": [
+    "pdfjs-dist",
+    "pdfjs-dist/build/pdf.worker.min.mjs?url",
+    "pdfjs-dist/web/pdf_viewer.css",
+    "pdfjs-dist/web/pdf_viewer.mjs"
+  ]
 }

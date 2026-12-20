@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
-import { chatFeature } from '../index.ts';
+import { chatPlugin } from '../index.ts';
 import { FAST, rig, testChat, type Rig } from '../../tests/fixtures/testing.ts';
 
 const rigs: Rig[] = [];
@@ -13,7 +13,7 @@ const ID = chat.newChatID();
 
 describe('ChatControl', () => {
   test('fails closed with chat_unavailable before setup while onStates and stateOf stay safe', async () => {
-    const feat = chatFeature();
+    const feat = chatPlugin();
     expect(feat.control.stateOf('gpu', ID)).toBeUndefined();
     const stop = feat.control.onStates(() => {});
     stop();
@@ -192,7 +192,7 @@ describe('ChatControl', () => {
     enabled = false;
     const stopped = await r.feature.control.stopManagedChats({ machine: 'gpu', workspaceId: 'ws-1' });
     expect(stopped).toEqual([managedChatA]);
-    expect(r.host.requests.filter((req) => req.op === chat.Op.Close).map((req) => req.chat)).toEqual([managedChatA]);
+    expect(r.host.requests.filter((req) => req.op === chat.Op.CloseManaged).map((req) => req.chat)).toEqual([managedChatA]);
 
     // Prompting the chat after disable stamps managed: { enabled: false, version: '' }.
     await r.feature.control.prompt({ machine: 'gpu', chatId, clientId: 'after-disable', text: 'wake' });

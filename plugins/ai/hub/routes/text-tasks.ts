@@ -1,11 +1,11 @@
 // Task executors for POST /api/p/ai/run: cache-only and live diff review, plus
 // text tasks (commit, explain, translate, polish) with prompt assembly and
 // output post-processing.
-import { stripThinkingBlocks } from '../../../../backend/shared/agents/model-output.ts';
-import { ProviderFail } from '../../../providers/hub/errors.ts';
+import { stripThinkingBlocks } from '../../../../backend/plugin-api/agents.ts';
+import { ProviderFail } from '../../../providers/hub/contract.ts';
 import { parsePurpose } from '../../../providers/shared/purpose.ts';
-import { Fail, failOf, offline, unknownMachine } from '../../../../backend/kernel/fail.ts';
-import type { Ctx } from '../../../../backend/kernel/http/env.ts';
+import { Fail, failOf, offline, unknownMachine } from '../../../../backend/plugin-api/errors.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
 import { failForAbort, linkTaskSignal } from '../limits.ts';
 import {
   buildCommitPrompt,

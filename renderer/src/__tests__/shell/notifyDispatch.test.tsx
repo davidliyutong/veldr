@@ -218,7 +218,7 @@ describe('unified notification dispatcher', () => {
     useSettings.setState({
       loaded: true,
       sections: [{ id: 'notifications', order: 1 }],
-      defs: [{ key: 'notifications.system', type: 'bool', default: true, scope: 'app', section: 'notifications', order: 20 }],
+      defs: [{ owner: 'ui', key: 'notifications.system', type: 'bool', default: true, scope: 'app', section: 'notifications', order: 20 }],
       values: { 'notifications.system': { value: true, source: 'default' } },
     });
     useStore.getState().openSettings({ page: 'notifications' });

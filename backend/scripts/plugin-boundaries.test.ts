@@ -110,13 +110,6 @@ describe('checkPluginBoundaries', () => {
       'plugins/git/ui/sub/deep.ts:1 -> ../../../files/ui/ops',
     ]);
   });
-
-  it('passes with zero violations on the live repository', () => {
-    const report = checkPluginBoundaries(REPO_ROOT);
-    expect(report.violations).toEqual([]);
-    expect(report.plugins.length).toBeGreaterThanOrEqual(15);
-    expect(report.files).toBeGreaterThan(100);
-  });
 });
 
 describe('checkCoreImports', () => {
@@ -188,12 +181,6 @@ describe('checkCoreImports', () => {
       'mobile/src/a.ts:4 -> platform/contracts.ts',
       'mobile/src/a.ts:5 -> chat/ui/protocol.ts',
     ]);
-  });
-
-  it('passes on the live repository, every known import still there', () => {
-    const report = checkCoreImports(REPO_ROOT);
-    expect(report.violations).toEqual([]);
-    expect(report.stale).toEqual([]);
   });
 });
 

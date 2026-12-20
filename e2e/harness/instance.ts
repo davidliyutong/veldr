@@ -1,3 +1,4 @@
+import { settingHeaders } from './settings.ts';
 import { isDeepStrictEqual } from 'node:util';
 // One isolated headless Hub backend instance for a test, listening ONLY on its
 // `client.sock` (no TCP listener, no `--listen`, no `--local-only`): a home of
@@ -37,6 +38,7 @@ import {
   type X25519KeyPair,
 } from './hublink';
 import { paths } from './paths';
+import { restartRequest, type PluginsDocument } from '../../packages/hub-contract/src/plugins';
 import { waitFor } from './wait';
 
 export interface Machine {
@@ -244,9 +246,12 @@ export class Instance {
 
   private async ready() {
     // The instance's settings were read (home.ts): the keychain stays shut.
-    const st = await this.api<{ values?: Record<string, { value?: unknown }> }>('GET', '/api/settings');
+    const owners = await Promise.all(
+      ['ui', 'backend'].map((owner) => this.api<{ values: Record<string, { value?: unknown }> }>('GET', '/api/' + owner + '/settings')),
+    );
+
     for (const [k, v] of Object.entries(this.h.settings)) {
-      const got = st.values?.[k]?.value;
+      const got = owners.find(({ values }) => Object.hasOwn(values, k))?.values[k]?.value;
       if (!isDeepStrictEqual(got, v)) throw new Error(`setting ${k} is ${JSON.stringify(got)}, not ${JSON.stringify(v)}`);
     }
     await waitFor(async () => (await this.machine()).status === 'ready', { what: 'the local machine to connect', timeout: 20_000 });
@@ -273,14 +278,31 @@ export class Instance {
     return m;
   }
 
+  /** Restart one generation over the same hublink session. */
+  async restartPlugins() {
+    const plugins = () => this.api<PluginsDocument>('GET', '/api/plugins');
+    const before = await plugins();
+    const { restart } = await this.api<{ restart: string }>('POST', '/api/plugins/restart', restartRequest(before));
+    const after = await waitFor(
+      async () => {
+        const doc = await plugins();
+        return doc.restart?.phase === 'finished' && doc.restart.id === restart ? doc : undefined;
+      },
+      { what: 'plugins to restart', timeout: 25_000 },
+    );
+    if (after.bootId !== before.bootId || after.generation !== before.generation + 1 || after.hubRestartRequired)
+      throw Error('unexpected plugin restart result: ' + JSON.stringify(after));
+    return after;
+  }
+
   /** A request to the hub's API over hublink, its JSON answer; throws on an error status. */
-  api<T = unknown>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
-    return this.requireClient().api<T>(method, path, body, headers);
+  async api<T = unknown>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+    return this.requireClient().api<T>(method, path, body, { ...(await settingHeaders(this, method, path)), ...headers });
   }
 
   /** A request to the hub's API over hublink, its response as it came. */
-  fetch(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response> {
-    return this.requireClient().fetch(method, path, body, headers);
+  async fetch(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response> {
+    return this.requireClient().fetch(method, path, body, { ...(await settingHeaders(this, method, path)), ...headers });
   }
 
   /** Opens a WebSocket channel over this instance's hublink session (e.g. `/api/v1/term`). */

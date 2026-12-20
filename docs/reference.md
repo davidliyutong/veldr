@@ -15,6 +15,7 @@ The hub's executable is also the machine build of its platform ([42](features/42
 - `veldr pair --cloud [--instance NAME]` opens a short directory pairing window. Compare both fingerprints on the hub and the client before approving.
 - `veldr devices [--instance NAME] [list | revoke ID] [--json]`: lists paired devices or revokes one.
 - `veldr fetch-assets [flags] DIR`: downloads code-server releases and extensions for an offline site ([deployment](deployment.md#air-gapped-networks)); `--help` lists its flags.
+- `veldr plugin` builds and manages [plugin packages](#plugin-packages).
 - `veldr version`: the version.
 - `veldr node [--instance NAME] [--takeover]`: a machine's node ([39](features/39-nodes.md)), started by the hubs and ending after the last one leaves; `--takeover` replaces the running node.
 - `veldr node dial [--instance NAME] [--client ID]`: what a hub runs over ssh: connects to the node, starting one if none answers.
@@ -26,6 +27,48 @@ The hub's executable is also the machine build of its platform ([42](features/42
 - `veldr-gui gui-wm`, `gui-probe`, `gui-keep`, `gui-wl`: the GUI helper of program windows on Linux machines, started by the node ([14](features/14-gui-windows.md)).
 
 The terminals the product starts find `~/.veldr[-<instance>]/bin` first in `PATH`, with `veldr` and `veldr-mcp`; add that directory to `PATH` to have them in other shells.
+
+## Plugin packages
+
+Use the executable or `bun scripts/dev.ts plugin` from a checkout. See the [standalone example](../CONTRIBUTING.md#standalone-packages) and [deployment instructions](deployment.md#installing-plugins).
+
+| Command | Effect |
+| --- | --- |
+| `bun scripts/dev.ts plugin sdk DIR [--id ID]` | Export a portable TypeScript workspace for one bundled ZIP project or all of them. Run from the checkout. |
+| `veldr plugin init DIR [--id ID]` | Create a standalone TypeScript project in an empty directory. The directory name supplies the ID unless overridden. |
+| `veldr plugin keygen FILE.pem` | Create an Ed25519 private key in a new file and print the SHA-256 fingerprint of its public key. |
+| `veldr plugin pack DIR [--key FILE.pem] [--out FILE.zip]` | Compile and bundle each entry point. Supply a private key to sign the package. The default output is `ID-VERSION.zip` in the working directory. |
+| `veldr plugin export ID [--out FILE.zip]` | Copy a bundled ZIP from this build, even if it was replaced or uninstalled. |
+| `veldr plugin inspect FILE.zip` | Validate the archive and any signature. Print its manifest, ZIP SHA-256, signer fingerprint (`null` for an unsigned package), this host’s plugin API version and whether it satisfies `engines.host`. |
+| `veldr plugin sources [--instance NAME]` | Rescan the built-in and additional directories. List the source IDs, ZIPs, versions, signatures and rejected files. |
+| `veldr plugin source add DIR [--instance NAME]` | Add the directory to this host’s sources. Resolves the path on the CLI host. |
+| `veldr plugin source remove DIR [--instance NAME]` | Forget a directory. A source ID also works if the folder is offline. The built-in source stays registered. |
+| `veldr plugin install PACKAGE [--source SOURCE] [--approve SHA256] [--allow-unsigned SHA256] [--instance NAME]` | Install a trusted package on the hub and synchronize enabled machine entries. Existing and linked IDs are reserved. |
+| `veldr plugin update PACKAGE [--source SOURCE] [--approve SHA256] [--allow-unsigned SHA256] [--instance NAME]` | Replace a package under its existing ID. The version must increase in SemVer precedence. |
+| `veldr plugin uninstall ID [--instance NAME]` | Remove the package and withdraw its contributions. |
+| `veldr plugin list [--instance NAME]` | Read installed distributions, runtime state and pending changes. |
+| `veldr plugin restart [--instance NAME]` | Apply the running hub’s complete pending selection using its [restart transaction](#hub-plugins). |
+
+`PACKAGE` accepts a ZIP path, `ID` or `ID@VERSION`. Use `--source builtin`, a directory path or a source ID to select the requested release from a specific source. Dependencies are resolved across the configured sources. Installed versions stay fixed. Review the list of additional packages and repeat with the printed `--approve SHA256`. The approval binds the root ZIP and the chosen sources and digests of all additions.
+
+For an unsigned install or update, pass the reviewed ZIP’s lowercase SHA-256 as `--allow-unsigned`. If additional packages are included, pass the approval hash from the plan instead. A bad signature is always an error. A signed installation or pending update requires the same signing key for later updates. Set `PLUGIN_SIGNING_KEY` to a private key path when running `make build` to sign the bundled ZIPs.
+
+The root `manifest.json` uses the [plugin manifest schema](../backend/shared/plugins/package.ts). Provide a lowercase alphanumeric `id` beginning with a letter, a SemVer `version`, an `engines.host` SemVer range and a map of relative source paths in `entrypoints`. The `1.0.0` plugin API is independent of the hub wire version. The packer writes ZIP format 1 with the manifest, one `dist/<side>.mjs` per entry and its SHA-256 under `integrity`. A signed archive includes the base64 DER SubjectPublicKeyInfo in `signingKey`. The `signature.ed25519` entry contains the 64 raw signature bytes over the ASCII string `plugin-zip-v1`, one zero byte and the exact `manifest.json` bytes. The signer fingerprint is the lowercase SHA-256 of the DER bytes. The ZIP limit is 16 MiB, expanded total 24 MiB, module 8 MiB and manifest 64 KiB.
+
+The optional `dependencies` map specifies required plugin IDs and SemVer ranges, for example `{"files":"*","pdf":"^1.0.0"}`. Linked services accept `"*"`. `hub.requires` declares an unversioned service requirement. Use one declaration per provider. `uiRequires` orders UI contributions without requesting installation. The repository build reads `defaultInstall: true` from the project manifest only.
+
+| Entry | Exports and execution |
+| --- | --- |
+| `hub` | `activate(ctx)` in the workspace Extension Host. Set `hub.host` to `"extension"`. Declare HTTP routes relative to `/api/p/<id>`, or `/api/m/:id/p/<id>` for `machine: true`. Register matching handlers on `ctx.http.api` or `ctx.http.machine`. |
+| `ui` | `activate(ctx)` in the workbench. Register the declared commands and use `ctx.call` for local extension actions and `ctx.request` for workspace routes. |
+| `extension` | An `actions` object in the local utility process or web worker. Without a UI entry, command IDs directly name actions. |
+| `machine` | An `actions` object on the target machine. Declare the action names in `contributes.actions`. A workspace machine route can invoke them with `ctx.callMachine`. |
+
+Declare `routes`, `settings`, `wsEvents`, `capabilities`, `commands` and `actions` under `contributes`. Prefix setting keys, event names, capabilities and command IDs with the plugin ID and a dot. Use distinct route parameter names. Machine routes already bind `:id`. Settings take a Boolean, number or string as the initial value. Titles use `en` and optional `zh-CN` text. The generated `api.d.ts` describes the [host APIs](../packages/services/src/plugin.ts).
+
+A workspace activation has `ctx.state` for JSON values in its own SQLite database, `ctx.storagePath` for retained files and `ctx.cachePath` for disposable files. A machine action gets a separate `ctx.cachePath` for its hub and release. Local actions running in the desktop UtilityProcess have `ctx.storage` with the same state and directory APIs in the window’s private partition. Browser workers have no filesystem.
+
+Packages using `api: "workbench"` use the same ZIP and lifecycle. Their workspace and machine entries export `createPlugin`. A UI module exports `plugin` at startup, `manifest` and `loadPlugin` for lazy activation, `loadPanel` for a simple panel or `install` for a resident contribution, and a local Extension Host module can export `connect` for a typed MessagePort protocol. Use `order` for the initial display order. List other installed plugins under `uiRequires` to place their views first. List host-provided lazy library imports in `libraries`. Resolve them through `@host/libraries`. The compiler checks the public workbench exports and available libraries before installation. See [developing a shipped plugin](../CONTRIBUTING.md#developing-a-shipped-plugin).
 
 ## `serve` flags
 
@@ -208,13 +251,13 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `collab.managedConfig.default` | `true`, `false` | `false` | – | – | `backend` |
 | `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
-| `plugins.pricing.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
 | `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.search.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.git.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.monitor.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.pricing.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.usage.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.vault.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.agents.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -448,7 +491,7 @@ Frame timing covers 12 consecutive intervals. `elapsedMs` and `longestMs` are ro
 Keep the main window focused for `sidebar.show` and `plugins.apply`, and avoid retrying automatically after a missing reply because a change can persist even if the reply is lost.
 
 - **Sidebar** saves the same visibility preference as opening it manually. Close any modal first.
-- **Plugin switch** takes `plugin: { id, enabled }` for an application switch or `{ id, scope: 'machine', enabled }` (`true`, `false`, or `null` to inherit) for the current machine. Close a plugin's panes before disabling it.
+- **Plugin switch** takes `plugin: { id, enabled }` for an application switch or `{ id, scope: 'machine', enabled }` (`true`, `false`, or `null` to inherit) for the current machine. Changes requiring interactive confirmation, including turning off VS Code, must be made in Settings. The launcher cannot confirm a plugin restart.
 - **Screenshot** shares the whole focused window. The layout preview omits pixels. Detected environment assignments, password controls and likely keys are masked. Images, custom renderers and changing content can still reveal sensitive information. JSON returns base64 PNG data in `image.data` with a 5 MiB limit on the PNG.
 
 ## Isolated development inspection
@@ -476,7 +519,7 @@ Run `bun scripts/dev.ts inspect --playground` for an isolated sample in Chromium
 
 `bun scripts/dev.ts dataset --list --json` reports all declared external data sources, owners, version information and offline samples. Private provider model lists report a null baseline and version. The inventory reads repository declarations only. Use `dataset <id> --list` to see the replay command or omit `--list` to run it.
 
-`bun scripts/dev.ts inventory --plugin <id>` reports the package, commands, routes and related integration checks. `mountedBy` identifies the feature that registered a route. `enabledBy` identifies its switch, if any.
+`bun scripts/dev.ts inventory --plugin <id>` reports the package, commands, routes and related integration checks. `contributions.extension` identifies device-local extension code. A `contributions.hub.host` value of `"extension"` selects the workspace Extension Host. `mountedBy` identifies the plugin that declares a route. `enabledBy` identifies its switch, if any.
 
 `bun scripts/dev.ts inventory --operation <name>` accepts a layout operation, MCP tool or SDK method, for example `sidebar.show`, `show_sidebar` or `showSidebar`. The offline report includes its target, consent requirements, effect, audit event names and cancellation and retry behavior. It cannot determine the permissions of a running window.
 
@@ -488,7 +531,7 @@ Preview a trusted repository contribution with `bun scripts/dev.ts plugin new pa
 
 Use `bun scripts/dev.ts guide --index --json` to compare the source files in the state inventory with the local Codegraph database. Files outside that inventory and the completeness of graph edges remain unchecked.
 
-Run `bun scripts/dev.ts inventory` offline. To inspect a single declaration use `--route 'POST /api/m/:id/p/latex/compile'` or `--state media`. Add `--symbol updateSession` to `--state mobile-sessions` to find calls and references in the owner's TypeScript projects. With both options, `--all-projects` extends the search to TypeScript projects in every package scanned by the inventory. For a backend owner, including a plugin Hub or machine module, use `--state price-snapshots --store` to locate calls to the shared SQLite wrapper in the owner and its immediate backend importers. Run this separately from a symbol query. The route selector matches a registered pattern exactly. The route entry names its owning plugin and default audit events. See the [contributor guide](../CONTRIBUTING.md).
+Run `bun scripts/dev.ts inventory` offline. To inspect a single declaration use `--route 'POST /api/m/:id/p/latex/compile'` or `--state media`. Add `--symbol updateSession` to `--state mobile-sessions` to find calls and references in the owner's TypeScript projects. With both options, `--all-projects` extends the search to TypeScript projects in every package scanned by the inventory. For a backend owner, including a plugin Hub or machine module, use `--state price-snapshots --store` to locate calls to the shared SQLite wrapper in the owner and its immediate backend importers. Run this separately from a symbol query. The route selector matches a declared pattern exactly. The route entry names its owning plugin and default audit events. See the [contributor guide](../CONTRIBUTING.md).
 
 Run `bun scripts/dev.ts inventory --readers` to resolve shared reader calls in the renderer and plugin UIs. The command reports the owning state declarations at each call site and exits with a failure for a direct production call in a file without a declaration. Review indirect uses and unresolved references separately.
 
@@ -504,26 +547,54 @@ Run `bun scripts/dev.ts replay REPORT.json.gz` to see which scenarios have enoug
 
 ### Hub
 
+Read each owner’s settings when its connection opens. For every settings PUT or DELETE, send the `defsRev` from that owner’s snapshot in `X-Settings-Defs-Rev`. Follow `settings` on `/ws` and `ui.settings` on `/api/ui/ws` independently. A missing or stale revision returns 409 `conflict`. Read that owner’s snapshot again and review the edit. A key sent to the wrong owner returns 400 `owner`.
+
 | Endpoint | Purpose |
 | --- | --- |
 | `/` | The guard every request passes: Host, Origin and the caller's authentication ([SECURITY.md](../SECURITY.md)). |
 | `GET /ws` | The hub's event channel (WebSocket). |
-| `GET /api/ui/ws` | The UI's event channel (WebSocket): its settings, keybindings and Web Apps. |
+| `GET /api/ui/ws` | The UI event channel for local settings, shortcuts, Web Apps and capabilities (WebSocket). |
 | `GET /api/v1/term` | The terminal protocol (WebSocket, [22](features/22-terminal-protocol.md)). |
 | `GET /api/config`, `GET /api/backend/config`, `GET /api/ui/config` | Application and hub versions, session identity and connection features. |
-| `GET /api/settings`, `PUT /api/settings`, `DELETE /api/settings`, `DELETE /api/settings/unknown` | Settings: definitions and values; set or remove one; remove the keys no setting has. |
-| `PUT /api/settings/application` | Built-in desktop only. Compare an application setting by `key`, `expected` and `source` (`default` or `global`) before saving `value`. Null restores the default. An equal non-null value preserves its source. A conflict returns 409. Success includes the combined settings snapshot and `applied` with the key and scope `app`. |
-| `PUT /api/backend/settings/unknown` | Remove the unknown entries shown in the Hub settings. Send `entries` with the distinct `token` strings of all unknown problems. Refresh and review again after a conflict. Success includes the backend settings snapshot and `applied.removed`. Do not retry with the legacy delete endpoints. |
+| `GET /api/ui/capabilities` | Read-only availability of local services such as dictation. Follow `ui.capabilities` on `/api/ui/ws`. |
+| `PUT /api/backend/settings/unknown` | Remove the unknown entries shown in the Hub settings. Send `entries` with the distinct `token` strings of all unknown problems. Refresh and review again after a conflict. Success includes the backend settings snapshot and `applied.removed`. |
 | `PUT /api/backend/settings/global` and `PUT /api/ui/settings/global` | Compare the key’s global `source` and `expected` value with its owner before setting `value`. Null restores the default. A setting with machine scope also requires `overrides`, the full map of machine IDs to explicit values, even when empty. A conflict returns 409. Success includes the owner’s snapshot and `applied` with the key and scope `global`. Never retry against an unconditional endpoint. |
 | `PUT /api/backend/settings/machine` | Conditional machine setting change. Send `key`, `machine`, `expected` and `value`. Null means no stored override. For an edit based on an inherited value, send that value as `inherited` with `expected: null`. When removing an override, `inherited` can also guard the fallback that will take effect. Optional `destination` with `kind` and `target` checks that the machine still points to the same host. A copy includes `from` and requires its current override to equal `value`. For a removed machine, include `orphan: true`. A conflict returns 409. Success includes `applied` with the key and machine and a backend settings snapshot. |
-| `GET /api/backend/settings`, `PUT /api/backend/settings`, `DELETE /api/backend/settings`, `DELETE /api/backend/settings/unknown` | The same for the hub's own settings, per machine too. On either settings route use `DELETE` with `key`, `machine` and `orphan=1` to clear an existing override for a removed machine. |
-| `GET /api/ui/settings`, `PUT /api/ui/settings`, `DELETE /api/ui/settings`, `DELETE /api/ui/settings/unknown` | Read, set or reset UI-owned settings. The legacy cleanup request leaves the file unchanged because unknown entries belong to the backend snapshot. |
-| `GET /api/keybindings`, `PUT /api/keybindings` | GET includes the ordered user rules and their revision. PUT replaces the array. PUT requires `?expectedRevision=…` and returns HTTP 409 for a missing or stale revision. |
-| `GET /api/web-apps`, `PUT /api/web-apps` | Desktop-only [Web Apps](features/45-web-apps.md). Use `GET /api/web-apps?cleanup=explicit` to opt into explicit partition cleanup. Without the query parameter GET returns 409 for a readable catalog. Send the GET `digest` with PUT. To remove a profile, also send the same response's `rev` and name the profile in `deleteProfile`. Reload on 409. A catalog that cannot be read returns 503. After a removal, PUT and the current GET identify the same `removedProfile` and `removalId`. The main window supplies both values to the desktop shell for a single cleanup attempt. |
+| `GET /api/backend/settings`, `PUT /api/backend/settings`, `DELETE /api/backend/settings` | Backend definitions and values, including per-machine overrides. To clear an existing override for a removed machine use `DELETE` with `key`, `machine` and `orphan=1`. |
+| `GET /api/ui/settings`, `PUT /api/ui/settings`, `DELETE /api/ui/settings` | Read, set or reset local UI settings. |
+| `GET /api/ui/keybindings`, `PUT /api/ui/keybindings` | GET includes the ordered user rules and their revision. PUT replaces the array. PUT requires `?expectedRevision=…` and returns HTTP 409 for a missing or stale revision. |
+| `GET /api/ui/web-apps`, `PUT /api/ui/web-apps` | Desktop-only [Web Apps](features/45-web-apps.md). Use `GET /api/ui/web-apps?cleanup=explicit` to opt into explicit partition cleanup. Without the query parameter GET returns 409 for a readable catalog. Send the GET `digest` with PUT. To remove a profile, also send the same response's `rev` and name the profile in `deleteProfile`. Reload on 409. A catalog that cannot be read returns 503. After a removal, PUT and the current GET identify the same `removedProfile` and `removalId`. The main window supplies both values to the desktop shell for a single cleanup attempt. |
 | `GET /api/perf` | The hub process's CPU and memory use. |
 | `GET /api/diagnostics`, `DELETE /api/diagnostics` | Read redacted diagnostics or clear the hub log buffer. |
 | `GET /api/m/{id}/diagnostics` | Read redacted diagnostics for this machine. |
 | `GET /api/m/{id}/diagnostics/logs` | Read up to 64 KiB from the end of a supported log file on the machine. |
+
+### Hub plugins
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/ui/extensions/{id}/{digest}/{side}` | Read the locally approved `ui` or `extension` JavaScript module over desktop stdio. A different digest or remote caller receives 404. |
+| `GET /api/plugins/packages` | Read installed and pending releases, verification and process information, and each Node’s last acknowledged selection on the current connection. `canChange` indicates whether this connection can change the catalog. |
+| `POST /api/plugins/packages/sources` | List or change the workspace hub’s sources or resolve a package plan. Requires permission to change that hub. |
+| `POST /api/plugins/packages` | Apply a reviewed install, update or uninstall on the selected hub. A published desktop accepts changes only through its own desktop connection. |
+| `GET /api/ui/plugin-packages` | Read the built-in hub’s local inventory over desktop stdio. |
+| `POST /api/ui/plugin-packages/inspect` | Validate ZIP bytes locally and return a [preview](../packages/hub-contract/src/plugins.ts) with version, entry points, signer and digest. |
+| `POST /api/ui/plugin-packages/sources` | Manage local sources or plan installation on this device over desktop stdio. |
+| `POST /api/ui/plugin-packages` | Apply a reviewed change on this device over desktop stdio. |
+| `GET /api/plugins` | Read plugin state on the selected hub. Follow `plugins` messages on `/ws` and read again on reconnect. Accept only newer revisions for the same hub and boot. |
+| `POST /api/plugins/restart` | Send the confirmed `hubId`, `bootId`, `catalogRevision`, `generation` and `applied`, a map of every reload plugin ID to its confirmed `desired` value. HTTP 202 returns the `restart` ID. Identical requests join the same operation while it is in progress. |
+
+Send the current inventory’s `hubId`, `bootId` and `catalogRevision` together with a `request` to the corresponding sources endpoint. Use `action` of `sources` to rescan, `addSource` with an absolute `directory`, or `removeSource` with a `source` ID. For `plan` include a `spec` with the proposed `id`, `version`, `digest` and `dependencies`. Review the returned additional releases and any disabled dependencies. A plan sends no code and grants no approval.
+
+For a package change, send the [`PackageChange`](../packages/hub-contract/src/plugins.ts) JSON as `X-Plugin-Review`. Bind the action and ID to the inventory’s hub, boot, catalog revision, previous ZIP digest and pending selection. Use `null` for absent selections and `"remove"` for a pending removal. Specify the reviewed SHA-256 in `digest`. Supply a ZIP as the raw body or set `source` to a source ID and leave the body empty. Include the plan’s `approval` when dependencies will also be installed. For any unsigned ZIP repeat this approval, or the single digest, in `unsigned` only after the second confirmation. An uninstall sends no body and a null digest. On a conflict or lost reply, read the inventory again before acting.
+
+The installation inventory’s `requiredBy` lists consumers that prevent uninstall. The runtime document’s `requiredBy` lists consumers that prevent switching a plugin off. An installed package includes its effective `version` and ZIP `digest`. `catalogRevision` changes with membership and pending updates. A row marked `pending: "remove"` or `pending: "replace"` describes the still-installed version until restart. A removed plugin disappears from the document. `capabilities` reports the live catalog. Each hublink handshake negotiates capabilities for that connection.
+
+Use `state.kind` to determine availability. The switch records `desired`, and `applied` records the selection for the current generation. A plugin can fail to start even when both are true. A failed state reports `activate_failed`, `activate_timeout` or `commit_invalid`. A blocked state identifies a required plugin or specifies `hubRestart`.
+
+Disabled routes return 404 `plugin_disabled`. Failed plugins return 503 `plugin_failed`. Blocked, starting and retiring plugins return 503 `plugin_unavailable`, with `Retry-After` while starting or retiring.
+
+Follow `restart.phase` through `finished` and check each result. A 409 includes the current document. Review the selection again on `plugins_changed`. Wait for the current operation on `restart_pending`. If the reply is lost, read the document before retrying. When `hubRestartRequired` is true, recovery requires a [hub process restart](deployment.md#processes-and-connections).
 
 ### Access
 
@@ -561,6 +632,8 @@ The [self-hosted service](deployment.md#self-hosting-cloud--mobile-pwa-on-cloudf
 
 ### Machines
 
+If the persistent machine registry is unavailable, removal and replacement return 503 `machine_registry_unavailable`. Reusing an ID before [cleanup](deployment.md#remote-resources) succeeds returns 409 `machine_cleanup_pending`.
+
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/machines` | The machines the caller may see, with their state. |
@@ -591,7 +664,7 @@ The [self-hosted service](deployment.md#self-hosting-cloud--mobile-pwa-on-cloudf
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/m/{id}/code/status`, `POST /api/m/{id}/code/start`, `POST /api/m/{id}/code/stop` | code-server's state; installs and starts it; stops it ([05](features/05-vscode-panes.md)). |
+| `GET /api/m/{id}/code/status`, `POST /api/m/{id}/code/start`, `POST /api/m/{id}/code/stop` | Read code-server state, prepare the workbench or explicitly stop its server. All three require [VS Code](features/05-vscode-panes.md) to be active. |
 | `/m/{id}/code/` | code-server behind the hub's proxy (`/m/{id}/code` redirects there). |
 | `POST /api/m/{id}/bridge` | A command for a VS Code window: open, diff, Git Graph. |
 | `GET /api/gui` | The program windows of every machine ([14](features/14-gui-windows.md)). |
@@ -602,7 +675,7 @@ The [self-hosted service](deployment.md#self-hosting-cloud--mobile-pwa-on-cloudf
 
 ### Plugins
 
-A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([27](features/27-plugins.md)).
+The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/`. Local UI operations use `/api/ui/`.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -644,7 +717,7 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `GET /api/p/ai/status` | The AI assistant's readiness per task, its engines and local models ([43](features/43-ai-assistant.md)). |
 | `POST /api/p/ai/run` | Runs a task: `commit`, `review`, `explain`, `translate`, `polish`, `complete`. |
 | `POST /api/p/ai/complete/warm` | Loads the local completion model. |
-| `GET /api/p/ai/speech/ws` | Dictation audio to local speech recognition (WebSocket). |
+| `GET /api/ui/p/ai/speech/ws` | Dictation audio to local speech recognition (WebSocket). |
 | `POST /api/p/ai/events` | What the client did with answers, as counts. |
 | `GET /api/p/ai/dictation/habits`, `POST /api/p/ai/dictation/habits`, `DELETE /api/p/ai/dictation/habits` | The user's last dictations, which polishing learns from. |
 | `DELETE /api/p/ai/dictation/habits/{id}` | Forgets one of them. |
@@ -784,6 +857,9 @@ Build scripts and tests take their variables as their headers and [`.env.example
 On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 
 - `settings.json`, `keybindings.json`: settings and key rules, editable by hand.
+- `hosts/<host>/plugin-source/` is the application-managed cache of bundled ZIPs. Use separate directories for your sources.
+- `hosts/<host>/plugins.db` stores directory registrations, approved installations, deliberate removals and pending changes. Use the [plugin commands](#plugin-packages) to change it.
+- `pkg.sock` and `pkg.key` in the private run directory serve the local plugin CLI. Windows uses a named pipe in place of the socket.
 - `machines.json`: the SSH machines and their order.
 - `known_hosts`: the host keys the hub's ssh trusts, apart from the user's ([02](features/02-multi-machine-transport.md)); `ssh_config` beside it on Windows, where there is no control directory.
 - `vault.json`: the variable vault, its values encrypted ([30](features/30-variable-vault.md)).

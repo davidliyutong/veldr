@@ -6,18 +6,9 @@
 // carries the chat host's protocol (#shared/proto/chatproto) as it is, the
 // host's Hello first.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { MODES as chatModes } from '../../backend/shared/proto/chatproto/index.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
-export {
-  compileHarnessPlan,
-  compileHarnessPreview,
-  coreHarnessConfigFromSettings,
-  type CompiledHarnessPlan,
-  type CoreHarnessConfig,
-  type HarnessCompileInput,
-  type HarnessSurface,
-  type ManagedHarnessState,
-} from './shared/harness/index.ts';
+import { MODES as chatModes } from '../../backend/shared/contracts/chatproto.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
+export { compileHarnessPreview } from './shared/harness/index.ts';
 
 /** The machine side's answer to an open that may not start the chat host
  * (start false) when none serves. */

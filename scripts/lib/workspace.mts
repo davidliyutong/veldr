@@ -85,6 +85,7 @@ export const rendererEntries = [
   'renderer/src/core/builtinContracts.ts',
   buildCatalog,
   'renderer/src/plugin-host/coreCommands.ts',
+  'renderer/src/plugin-host/extensionCatalog.ts',
   'renderer/src/plugin-host/builtins.ts',
   ...rendererCatalogs.map(({ path }) => path),
 ];
@@ -103,8 +104,8 @@ export function backendSource(path: string) {
   if (pluginScenario(path) || pluginE2eHelper(path)) return false;
   return (
     path.startsWith('backend/') ||
-    /^packages\/(?:hub-contract|redaction|text)\/src\//.test(path) ||
-    /^plugins\/[^/]+\/(?:hub\/|shared\/|machine\/|tests\/|protocol\.ts$)/.test(path)
+    /^packages\/(?:hub-contract|redaction|services|text)\/src\//.test(path) ||
+    /^plugins\/[^/]+\/(?:hub\/|shared\/|machine\/|tests\/|manifest\.gen\.ts$|protocol\.ts$)/.test(path)
   );
 }
 
@@ -113,23 +114,24 @@ export function pluginBuild(path: string) {
 }
 
 export function pluginClientSource(path: string) {
-  return /^plugins\/[^/]+\/ui(?:\/|$)/.test(path) || pluginBuild(path);
+  return /^plugins\/[^/]+\/(?:ui|extension)(?:\/|$)/.test(path) || pluginBuild(path);
 }
 
 export function pluginDesktopSource(path: string) {
-  return /^plugins\/[^/]+\/desktop(?:\/|$)/.test(path);
+  return /^plugins\/[^/]+\/(?:desktop|extension)(?:\/|$)/.test(path);
 }
 
 // Standalone renderer snapshots need the same build helpers as the checkout.
 export const clientBuildHelpers = [
   'scripts/lib/workspace.mts',
+  'scripts/lib/workbench-manifests.mts',
   'scripts/client-boundaries.mts',
   'scripts/lib/playgroundSample.mjs',
   'scripts/lib/playgroundSample.d.mts',
 ];
 export const rendererBuildFiles = [buildCatalog, 'renderer/build.ts', 'renderer/vite.config.ts'];
 export function rendererBuild(path: string) {
-  return pluginBuild(path) || rendererBuildFiles.includes(path);
+  return pluginBuild(path) || path.startsWith('renderer/build/') || rendererBuildFiles.includes(path);
 }
 
 export function rendererSource(path: string) {
@@ -137,7 +139,7 @@ export function rendererSource(path: string) {
     path.startsWith('packages/') ||
     path.startsWith('renderer/src/') ||
     pluginClientSource(path) ||
-    rendererBuildFiles.includes(path) ||
+    rendererBuild(path) ||
     /^plugins\/[^/]+\/(?:shared|desktop)\/contract\.ts$/.test(path)
   );
 }

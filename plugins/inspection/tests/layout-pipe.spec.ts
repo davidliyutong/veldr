@@ -379,7 +379,7 @@ for (const scenario of ['stdio', 'mcp', 'sdk', 'denied', 'capture', 'machine'] a
             target: shown.target,
             pluginSwitch: { id: 'whiteboard', enabled: false },
           });
-          expect(await d.api('GET', '/api/settings')).toMatchObject({
+          expect(await d.api('GET', '/api/backend/settings')).toMatchObject({
             values: { 'plugins.whiteboard.enabled': { value: false, source: 'global' } },
           });
           const switched = await current();

@@ -140,8 +140,9 @@ function setting<T extends SettingValue>(
   };
 }
 
+const booleanValue = z.boolean({ error: 'must be true or false' });
 export function bool(o: Options<boolean>): Setting<boolean> {
-  return setting('bool', z.boolean({ error: 'must be true or false' }), o);
+  return setting('bool', booleanValue, o);
 }
 
 type NumberOptions = Options<number> & {

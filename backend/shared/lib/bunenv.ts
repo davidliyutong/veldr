@@ -22,10 +22,20 @@ export const FOREIGN_RUNTIME_PREFIX = 'BUN_CONFIG_';
 export const isForeignRuntimeVar = (k: string): boolean =>
   (FOREIGN_RUNTIME_VARS as readonly string[]).includes(k) || k.startsWith(FOREIGN_RUNTIME_PREFIX);
 
+/** Removes the variables that would make a compiled Bun executable run
+ * other code or be another program from env: the
+ * processes this one starts (another node, the terminal core, helpers)
+ * never get them. A compiled executable reads no .env and no bunfig.toml
+ * (compiled without their autoloading), ignores NODE_OPTIONS and
+ * transpiles nothing at run time, so it writes no transpiler cache. */
+export function dropForeignRuntimeVars(env: NodeJS.ProcessEnv = process.env): void {
+  for (const k of Object.keys(env)) if (isForeignRuntimeVar(k)) delete env[k];
+}
+
 /** env without them. */
 export function withoutForeignRuntimeVars(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out = { ...env };
-  for (const k of Object.keys(out)) if (isForeignRuntimeVar(k)) delete out[k];
+  dropForeignRuntimeVars(out);
   return out;
 }
 

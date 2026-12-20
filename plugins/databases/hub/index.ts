@@ -1,22 +1,24 @@
 // External database connections live on the hub. SQLite queries run on the
 // selected machine. Keep passwords and row contents out of audit records.
+import { manifest } from '../manifest.gen.ts';
+import { declarations } from './declarations.ts';
 import { dirname, join } from 'node:path';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { watchFiles } from '../../../backend/shared/host/userfile.ts';
-import { PeriodicTask } from '../../../backend/shared/lib/periodic-task.ts';
-import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
-import { assertLocalHubPathAllowed } from '../../../backend/kernel/access/hubstate.ts';
-import { besideSettings } from '../../../backend/kernel/config/paths.ts';
-import { defineFeature, type FeatureDef } from '../../../backend/kernel/feature.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { jsonBody } from '../../../backend/kernel/http/app.ts';
-import type { Ctx } from '../../../backend/kernel/http/env.ts';
+import { watchFiles } from '../../../backend/plugin-api/userfile.ts';
+import { PeriodicTask } from '../../../backend/plugin-api/async.ts';
+import { defaultRedactor } from '../../../backend/plugin-api/log.ts';
+import { assertLocalHubPathAllowed } from '../../../backend/plugin-api/access.ts';
+import { besideSettings } from '../../../backend/plugin-api/store.ts';
+import { defineExtensionPlugin, type ExtensionPlugin } from '../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { jsonBody } from '../../../backend/plugin-api/http.ts';
+import type { ExtensionCtx as Ctx } from '../../../backend/plugin-api/http.ts';
 import { MongoDriver } from './drivers/mongodb.ts';
 import { MysqlDriver } from './drivers/mysql.ts';
 import { PostgresDriver } from './drivers/postgres.ts';
-import { databasesProtocol, ERROR_CODES } from '../protocol.ts';
-import { DEFAULT_IDLE_MINUTES, DEFAULT_MAX_SESSIONS, SessionManager } from './sessions.ts';
-import { settings } from './settings.ts';
+import { databasesProtocol } from '../protocol.ts';
+import { DEFAULT_IDLE_MINUTES, DEFAULT_MAX_SESSIONS } from './settings.ts';
+import { SessionManager } from './sessions.ts';
 import { ConnectionStore } from './store.ts';
 import {
   CONN_ID_RE,
@@ -75,7 +77,7 @@ export interface DatabasesOptions {
   now?: () => number;
 }
 
-export interface DatabasesFeature extends FeatureDef {
+export interface DatabasesPlugin extends ExtensionPlugin {
   store(): ConnectionStore | undefined;
   sessions(): SessionManager | undefined;
   /** Whether a single-shot idle-reap timer is currently armed (for tests). */
@@ -264,428 +266,378 @@ export function mapMachineError(e: unknown): never {
   throw e;
 }
 
-export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
+export function databasesPlugin(o: DatabasesOptions = {}): DatabasesPlugin {
   let storeRef: ConnectionStore | undefined;
   let sessionsRef: SessionManager | undefined;
   let hasReapTimerRef = () => false;
 
-  const def = defineFeature({
-    id: 'databases',
-    operation: 'databases',
-    defaultOff: true,
-    settings,
-    errorCodes: ERROR_CODES,
-    setup(ctx) {
-      const settingsFile = ctx.settings.path;
-      const openDriver = o.openDriver ?? defaultOpenDriver;
-      const now = o.now ?? Date.now;
+  const def = defineExtensionPlugin(manifest, declarations, (ctx) => {
+    const settingsFile = ctx.settings.path;
+    const openDriver = o.openDriver ?? defaultOpenDriver;
+    const now = o.now ?? Date.now;
 
-      const store =
-        o.store ??
-        new ConnectionStore({
-          metaFile: settingsFile ? besideSettings(settingsFile, 'databases') : '',
-          credentialsFile: settingsFile ? besideSettings(settingsFile, 'databases-credentials') : '',
-          keyFile: settingsFile ? join(dirname(settingsFile), 'databases.key') : '',
-          logger: ctx.logger,
-          ...(o.now ? { now: () => new Date(o.now!()) } : {}),
-        });
-      storeRef = store;
-
-      const readMaxSessions = () => {
-        const n = ctx.settings.number?.('databases.maxSessions');
-        return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_SESSIONS;
-      };
-      const readIdleMs = () => {
-        const mins = ctx.settings.number?.('databases.sessionIdle');
-        const effective = Number.isFinite(mins) && mins > 0 ? mins : DEFAULT_IDLE_MINUTES;
-        return effective * 60_000;
-      };
-
-      const sessions =
-        o.sessions ??
-        new SessionManager({
-          maxSessions: readMaxSessions,
-          idleMs: readIdleMs,
-          now: o.now,
-          logger: ctx.logger,
-        });
-      sessionsRef = sessions;
-
-      const reaper = new PeriodicTask({
-        nextDelay: () => {
-          if (sessions.size === 0) return undefined;
-          const idleMs = readIdleMs();
-          let earliest = Infinity;
-          for (const s of sessions.list()) {
-            if (s.inFlight > 0) continue;
-            const t = Date.parse(s.lastUsed);
-            if (Number.isFinite(t) && t < earliest) earliest = t;
-          }
-          if (!Number.isFinite(earliest)) return undefined;
-          let delay = Math.max(1, earliest + idleMs - now());
-          if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
-          return delay;
-        },
-        run: async () => {
-          const n = await sessions.reap(readIdleMs(), !ctx.enabled());
-          if (n > 0) ctx.broadcast({ t: 'changed', kind: 'sessions' });
-        },
+    const store =
+      o.store ??
+      new ConnectionStore({
+        metaFile: settingsFile ? besideSettings(settingsFile, 'databases') : '',
+        credentialsFile: settingsFile ? besideSettings(settingsFile, 'databases-credentials') : '',
+        keyFile: settingsFile ? join(dirname(settingsFile), 'databases.key') : '',
+        logger: ctx.logger,
+        ...(o.now ? { now: () => new Date(o.now!()) } : {}),
       });
-      hasReapTimerRef = () => reaper.armed;
+    storeRef = store;
 
-      ctx.service('sessions', async (signal) => {
-        const offSwitch = ctx.onEnabledChange((enabled) => {
-          if (!enabled) void sessions.reap(readIdleMs(), true).finally(() => reaper.reschedule());
-        });
-        const unsubSettings = ctx.settings.onChange((changes) => {
-          if (changes.some((ch) => ch.key === 'databases.sessionIdle')) reaper.reschedule();
-        });
-        reaper.start();
-        await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        reaper.dispose();
-        offSwitch();
-        unsubSettings();
-        await sessions.closeAll();
-        store.close();
+    const readMaxSessions = () => {
+      const n = ctx.settings.number?.('databases.maxSessions');
+      return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_SESSIONS;
+    };
+    const readIdleMs = () => {
+      const mins = ctx.settings.number?.('databases.sessionIdle');
+      const effective = Number.isFinite(mins) && mins > 0 ? mins : DEFAULT_IDLE_MINUTES;
+      return effective * 60_000;
+    };
+
+    const sessions =
+      o.sessions ??
+      new SessionManager({
+        maxSessions: readMaxSessions,
+        idleMs: readIdleMs,
+        now: o.now,
+        logger: ctx.logger,
       });
+    sessionsRef = sessions;
 
-      const reloadConnections = () => {
-        const changed = store.reload((id) => {
-          // close retires this ID synchronously, including a pending open.
-          void sessions.close(id).finally(() => reaper.reschedule());
-        });
-        if (changed) ctx.broadcast({ t: 'changed', kind: 'connections' });
-      };
-      const files = [store.metaFile, store.credentialsFile, store.keyFile].filter(Boolean);
-      if (files.length) ctx.service('files', (signal) => watchFiles(signal, files, reloadConnections));
-
-      const runWithConnection = async <T>(
-        connId: string,
-        fn: (driver: DbDriver, summary: DbConnectionSummary) => Promise<T>,
-        probe?: Ctx,
-      ): Promise<T> => {
-        reloadConnections();
-        const { summary, credentials } = store.resolve(connId);
-        if (probe) Object.assign(probe.var.audit, { connId, engine: summary.engine });
-        const disposePassword = credentials.password ? defaultRedactor.register(credentials.password, `db:${connId}`) : undefined;
-        try {
-          return await sessions.withSession(
-            probe ? { probe: connId, signal: probe.req.raw.signal } : connId,
-            summary.engine,
-            () => openDriver(summary, credentials),
-            (driver) => fn(driver, summary),
-            disposePassword,
-          );
-        } finally {
-          reaper.reschedule();
+    const reaper = new PeriodicTask({
+      nextDelay: () => {
+        if (sessions.size === 0) return undefined;
+        const idleMs = readIdleMs();
+        let earliest = Infinity;
+        for (const s of sessions.list()) {
+          if (s.inFlight > 0) continue;
+          const t = Date.parse(s.lastUsed);
+          if (Number.isFinite(t) && t < earliest) earliest = t;
         }
-      };
+        if (!Number.isFinite(earliest)) return undefined;
+        let delay = Math.max(1, earliest + idleMs - now());
+        if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
+        return delay;
+      },
+      run: async () => {
+        const n = await sessions.reap(readIdleMs(), false);
+        if (n > 0) ctx.broadcast({ t: 'changed', kind: 'sessions' });
+      },
+    });
+    hasReapTimerRef = () => reaper.armed;
 
-      // ---- External database connection management & browsing (/api/p/databases/*) ----
+    ctx.dispose(async () => {
+      await sessions.closeAll();
+      store.close();
+    });
+    ctx.settings.onChange((changes) => {
+      if (changes.some((ch) => ch.key === 'databases.sessionIdle')) reaper.reschedule();
+    });
+    ctx.start(async (signal) => {
+      reaper.start();
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      reaper.dispose();
+    });
 
-      ctx.api.get('/connections', (c) => {
-        reloadConnections();
-        return json(c, { connections: store.list('current'), sessions: sessions.list(), maxSessions: readMaxSessions() });
+    const reloadConnections = () => {
+      const changed = store.reload((id) => {
+        // close retires this ID synchronously, including a pending open.
+        void sessions.close(id).finally(() => reaper.reschedule());
       });
+      if (changed) ctx.broadcast({ t: 'changed', kind: 'connections' });
+    };
+    const files = [store.metaFile, store.credentialsFile, store.keyFile].filter(Boolean);
+    if (files.length) ctx.start((signal) => watchFiles(signal, files, reloadConnections));
 
-      ctx.api.post('/connections', ctx.mutating('connection_create'), jsonBody(createConnectionSchema, { limit: MAX_BODY }), (c) => {
-        const input = c.req.valid('json');
-        const created = store.create(input);
-        // Never audit passwords, TLS keys, or raw connection strings.
-        Object.assign(c.var.audit, {
-          connId: created.id,
-          engine: created.engine,
-          host: created.host,
-          port: created.port,
-          readOnly: created.readOnly,
-        });
-        ctx.broadcast({ t: 'changed', kind: 'connections' });
-        return json(c, { connection: created }, 201);
-      });
-
-      ctx.api.patch(
-        '/connections/:connId',
-        ctx.mutating('connection_update'),
-        jsonBody(updateConnectionSchema, { limit: MAX_BODY }),
-        async (c) => {
-          const connId = parseConnId(c.req.param('connId'));
-          const patch = c.req.valid('json');
-          const updated = store.update(connId, patch);
-          await sessions.close(connId);
-          reaper.reschedule();
-          Object.assign(c.var.audit, {
-            connId: updated.id,
-            engine: updated.engine,
-            host: updated.host,
-            port: updated.port,
-            readOnly: updated.readOnly,
-          });
-          ctx.broadcast({ t: 'changed', kind: 'connections' });
-          return json(c, { connection: updated });
-        },
-      );
-
-      ctx.api.delete('/connections/:connId', ctx.mutating('connection_delete'), async (c) => {
-        const connId = parseConnId(c.req.param('connId'));
-        // Retire the metadata before yielding to the driver's pool shutdown.
-        if (!store.delete(connId)) throw new Fail('not_found', 404, 'unknown database connection');
-        await sessions.close(connId);
-        reaper.reschedule();
-        c.var.audit.connId = connId;
-        ctx.broadcast({ t: 'changed', kind: 'connections' });
-        return json(c, { ok: true });
-      });
-
-      ctx.api.post('/connections/:connId/test', ctx.mutating('connection_test'), async (c) => {
-        const connId = parseConnId(c.req.param('connId'));
-        const start = Date.now();
-        return runWithConnection(
-          connId,
-          async (driver) => {
-            await driver.ping(c.req.raw.signal);
-            return json(c, { ok: true, latencyMs: Date.now() - start });
-          },
-          c,
+    const runWithConnection = async <T>(
+      connId: string,
+      fn: (driver: DbDriver, summary: DbConnectionSummary) => Promise<T>,
+      probe?: Ctx,
+    ): Promise<T> => {
+      reloadConnections();
+      const { summary, credentials } = store.resolve(connId);
+      if (probe) Object.assign(probe.var.audit, { connId, engine: summary.engine });
+      const disposePassword = credentials.password ? defaultRedactor.register(credentials.password, `db:${connId}`) : undefined;
+      try {
+        return await sessions.withSession(
+          probe ? { probe: connId, signal: probe.req.raw.signal } : connId,
+          summary.engine,
+          () => openDriver(summary, credentials),
+          (driver) => fn(driver, summary),
+          disposePassword,
         );
-      });
-
-      ctx.api.delete('/connections/:connId/session', ctx.mutating('session_close'), async (c) => {
-        const connId = parseConnId(c.req.param('connId'));
-        c.var.audit.connId = connId;
-        const closed = await sessions.close(connId);
+      } finally {
         reaper.reschedule();
-        if (closed) ctx.broadcast({ t: 'changed', kind: 'sessions', sessionId: connId });
-        return json(c, { ok: true, closed });
-      });
+      }
+    };
 
-      ctx.api.get('/connections/:connId/schema', async (c) => {
-        const connId = parseConnId(c.req.param('connId'));
-        const res = await runWithConnection(connId, (driver) => driver.schema(c.req.raw.signal));
+    // ---- External database connection management & browsing (/api/p/databases/*) ----
+
+    ctx.http.api.get('/connections', (c) => {
+      reloadConnections();
+      return json(c, { connections: store.list('current'), sessions: sessions.list(), maxSessions: readMaxSessions() });
+    });
+
+    ctx.http.api.post('/connections', jsonBody(createConnectionSchema, { limit: MAX_BODY }), (c) => {
+      const input = c.req.valid('json');
+      const created = store.create(input);
+      // Never audit passwords, TLS keys, or raw connection strings.
+      Object.assign(c.var.audit, {
+        connId: created.id,
+        engine: created.engine,
+        host: created.host,
+        port: created.port,
+        readOnly: created.readOnly,
+      });
+      ctx.broadcast({ t: 'changed', kind: 'connections' });
+      return json(c, { connection: created }, 201);
+    });
+
+    ctx.http.api.patch('/connections/:connId', jsonBody(updateConnectionSchema, { limit: MAX_BODY }), async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const patch = c.req.valid('json');
+      const updated = store.update(connId, patch);
+      await sessions.close(connId);
+      reaper.reschedule();
+      Object.assign(c.var.audit, {
+        connId: updated.id,
+        engine: updated.engine,
+        host: updated.host,
+        port: updated.port,
+        readOnly: updated.readOnly,
+      });
+      ctx.broadcast({ t: 'changed', kind: 'connections' });
+      return json(c, { connection: updated });
+    });
+
+    ctx.http.api.delete('/connections/:connId', async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      // Retire the metadata before yielding to the driver's pool shutdown.
+      if (!store.delete(connId)) throw new Fail('not_found', 404, 'unknown database connection');
+      await sessions.close(connId);
+      reaper.reschedule();
+      c.var.audit.connId = connId;
+      ctx.broadcast({ t: 'changed', kind: 'connections' });
+      return json(c, { ok: true });
+    });
+
+    ctx.http.api.post('/connections/:connId/test', async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const start = Date.now();
+      return runWithConnection(
+        connId,
+        async (driver) => {
+          await driver.ping(c.req.raw.signal);
+          return json(c, { ok: true, latencyMs: Date.now() - start });
+        },
+        c,
+      );
+    });
+
+    ctx.http.api.delete('/connections/:connId/session', async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      c.var.audit.connId = connId;
+      const closed = await sessions.close(connId);
+      reaper.reschedule();
+      if (closed) ctx.broadcast({ t: 'changed', kind: 'sessions', sessionId: connId });
+      return json(c, { ok: true, closed });
+    });
+
+    ctx.http.api.get('/connections/:connId/schema', async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const res = await runWithConnection(connId, (driver) => driver.schema(c.req.raw.signal));
+      return json(c, res);
+    });
+
+    ctx.http.api.get('/connections/:connId/rows', async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const query = parseRowsQueryParams(new URL(c.req.url).searchParams);
+      const res = await runWithConnection(connId, (driver) => driver.queryRows(query, c.req.raw.signal));
+      return json(c, res);
+    });
+
+    ctx.http.api.post('/connections/:connId/cell', jsonBody(fetchCellBodySchema, { limit: MAX_BODY }), async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const body = c.req.valid('json');
+      const maxBytes = body.download ? MAX_CELL_EXPORT_BYTES : MAX_CELL_FULL_BYTES;
+      const res = await runWithConnection(connId, (driver) =>
+        driver.fetchCell(
+          {
+            ...(body.schema ? { schema: body.schema } : {}),
+            table: body.table,
+            key: body.key,
+            column: body.column,
+            maxBytes,
+          },
+          c.req.raw.signal,
+        ),
+      );
+      if (body.download) return cellDownloadResponse(body.table, body.column, res);
+      return json(c, res);
+    });
+
+    ctx.http.api.post('/connections/:connId/rows', jsonBody(insertRowBodySchema, { limit: MAX_ROW_BODY }), async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const body = c.req.valid('json');
+      Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
+      const res = await runWithConnection(connId, (driver) => driver.insertRow(body, c.req.raw.signal));
+      ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
+      return json(c, res, 201);
+    });
+
+    ctx.http.api.patch('/connections/:connId/rows', jsonBody(updateRowBodySchema, { limit: MAX_ROW_BODY }), async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const body = c.req.valid('json');
+      Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
+      const res = await runWithConnection(connId, (driver) => driver.updateRow(body, c.req.raw.signal));
+      ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
+      return json(c, res);
+    });
+
+    ctx.http.api.post('/connections/:connId/rows/delete', jsonBody(deleteRowBodySchema, { limit: MAX_BODY }), async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const body = c.req.valid('json');
+      Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
+      const res = await runWithConnection(connId, (driver) => driver.deleteRow(body, c.req.raw.signal));
+      ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
+      return json(c, res);
+    });
+
+    // Several rows (at most a page's) in one transaction: all or none. The
+    // audit says how many, never which.
+    ctx.http.api.post('/connections/:connId/rows/delete-many', jsonBody(deleteRowsBodySchema, { limit: MAX_DELETE_BODY }), async (c) => {
+      const connId = parseConnId(c.req.param('connId'));
+      const body = c.req.valid('json');
+      Object.assign(c.var.audit, {
+        connId,
+        table: body.table,
+        ...(body.schema ? { schema: body.schema } : {}),
+        rows: body.rows.length,
+      });
+      const res = await runWithConnection(connId, (driver) => driver.deleteRows(body, c.req.raw.signal));
+      ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
+      return json(c, res);
+    });
+
+    // ---- Machine-scoped SQLite endpoints (/api/m/:id/p/databases/sqlite/*) ----
+
+    function checkSqlitePath(c: Ctx, path: string, action: 'read' | 'write') {
+      assertLocalHubPathAllowed({ machine: c.var.machine, action, paths: [path], settingsPath: ctx.settings.path });
+    }
+
+    ctx.http.machine.get('/sqlite/schema', async (c) => {
+      const path = parseSqlitePathQuery(new URL(c.req.url).searchParams);
+      checkSqlitePath(c, path, 'read');
+      try {
+        const res = await ctx.call(c.var.machine, databasesProtocol, 'schema', { path, allowWrite: false }, { signal: c.req.raw.signal });
         return json(c, res);
-      });
+      } catch (e) {
+        mapMachineError(e);
+      }
+    });
 
-      ctx.api.get('/connections/:connId/rows', async (c) => {
-        const connId = parseConnId(c.req.param('connId'));
-        const query = parseRowsQueryParams(new URL(c.req.url).searchParams);
-        const res = await runWithConnection(connId, (driver) => driver.queryRows(query, c.req.raw.signal));
+    ctx.http.machine.get('/sqlite/rows', async (c) => {
+      const q = new URL(c.req.url).searchParams;
+      const path = parseSqlitePathQuery(q);
+      const query = parseRowsQueryParams(q);
+      checkSqlitePath(c, path, 'read');
+      try {
+        const res = await ctx.call(
+          c.var.machine,
+          databasesProtocol,
+          'rows',
+          { path, ...query, allowWrite: false },
+          { signal: c.req.raw.signal },
+        );
         return json(c, res);
-      });
+      } catch (e) {
+        mapMachineError(e);
+      }
+    });
 
-      ctx.api.post('/connections/:connId/cell', jsonBody(fetchCellBodySchema, { limit: MAX_BODY }), async (c) => {
-        const connId = parseConnId(c.req.param('connId'));
-        const body = c.req.valid('json');
-        const maxBytes = body.download ? MAX_CELL_EXPORT_BYTES : MAX_CELL_FULL_BYTES;
-        const res = await runWithConnection(connId, (driver) =>
-          driver.fetchCell(
-            {
-              ...(body.schema ? { schema: body.schema } : {}),
-              table: body.table,
-              key: body.key,
-              column: body.column,
-              maxBytes,
-            },
-            c.req.raw.signal,
-          ),
+    ctx.http.machine.post('/sqlite/cell', jsonBody(sqliteFetchCellBodySchema, { limit: MAX_BODY }), async (c) => {
+      const body = c.req.valid('json');
+      checkSqlitePath(c, body.path, 'read');
+      const maxBytes = body.download ? MAX_CELL_EXPORT_BYTES : MAX_CELL_FULL_BYTES;
+      try {
+        const res = await ctx.call(
+          c.var.machine,
+          databasesProtocol,
+          'cell',
+          {
+            path: body.path,
+            table: body.table,
+            key: body.key,
+            column: body.column,
+            maxBytes,
+          },
+          { signal: c.req.raw.signal },
         );
         if (body.download) return cellDownloadResponse(body.table, body.column, res);
         return json(c, res);
-      });
-
-      ctx.api.post(
-        '/connections/:connId/rows',
-        ctx.mutating('row_insert'),
-        jsonBody(insertRowBodySchema, { limit: MAX_ROW_BODY }),
-        async (c) => {
-          const connId = parseConnId(c.req.param('connId'));
-          const body = c.req.valid('json');
-          Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
-          const res = await runWithConnection(connId, (driver) => driver.insertRow(body, c.req.raw.signal));
-          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
-          return json(c, res, 201);
-        },
-      );
-
-      ctx.api.patch(
-        '/connections/:connId/rows',
-        ctx.mutating('row_update'),
-        jsonBody(updateRowBodySchema, { limit: MAX_ROW_BODY }),
-        async (c) => {
-          const connId = parseConnId(c.req.param('connId'));
-          const body = c.req.valid('json');
-          Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
-          const res = await runWithConnection(connId, (driver) => driver.updateRow(body, c.req.raw.signal));
-          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
-          return json(c, res);
-        },
-      );
-
-      ctx.api.post(
-        '/connections/:connId/rows/delete',
-        ctx.mutating('row_delete'),
-        jsonBody(deleteRowBodySchema, { limit: MAX_BODY }),
-        async (c) => {
-          const connId = parseConnId(c.req.param('connId'));
-          const body = c.req.valid('json');
-          Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
-          const res = await runWithConnection(connId, (driver) => driver.deleteRow(body, c.req.raw.signal));
-          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
-          return json(c, res);
-        },
-      );
-
-      // Several rows (at most a page's) in one transaction: all or none. The
-      // audit says how many, never which.
-      ctx.api.post(
-        '/connections/:connId/rows/delete-many',
-        ctx.mutating('rows_delete'),
-        jsonBody(deleteRowsBodySchema, { limit: MAX_DELETE_BODY }),
-        async (c) => {
-          const connId = parseConnId(c.req.param('connId'));
-          const body = c.req.valid('json');
-          Object.assign(c.var.audit, {
-            connId,
-            table: body.table,
-            ...(body.schema ? { schema: body.schema } : {}),
-            rows: body.rows.length,
-          });
-          const res = await runWithConnection(connId, (driver) => driver.deleteRows(body, c.req.raw.signal));
-          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
-          return json(c, res);
-        },
-      );
-
-      // ---- Machine-scoped SQLite endpoints (/api/m/:id/p/databases/sqlite/*) ----
-
-      function checkSqlitePath(c: Ctx, path: string, action: 'read' | 'write') {
-        assertLocalHubPathAllowed({ machine: c.var.machine, action, paths: [path], settingsPath: ctx.settings.path });
+      } catch (e) {
+        if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
+          throw new Fail('outdated', 400, "the machine's node does not support single-cell fetch");
+        }
+        mapMachineError(e);
       }
+    });
 
-      ctx.machineApi.get('/sqlite/schema', async (c) => {
-        const path = parseSqlitePathQuery(new URL(c.req.url).searchParams);
-        checkSqlitePath(c, path, 'read');
-        try {
-          const res = await ctx.call(c.var.machine, databasesProtocol, 'schema', { path, allowWrite: false }, { signal: c.req.raw.signal });
-          return json(c, res);
-        } catch (e) {
-          mapMachineError(e);
+    async function editSqlite<T extends SqliteEdit & { rows?: unknown[] }>(
+      c: Ctx,
+      body: T,
+      run: (params: Omit<T, keyof SqliteFile> & { file: SqliteFile }) => Promise<object>,
+      status: 200 | 201 = 200,
+    ) {
+      const { path, fileId, ...params } = body;
+      Object.assign(c.var.audit, { path, table: body.table, ...(body.rows && { rows: body.rows.length }) });
+      checkSqlitePath(c, path, 'write');
+      if (!body.allowWrite) throw new Fail('read_only', 403, 'SQLite editing must be explicitly enabled');
+      try {
+        const result = await run({ ...params, file: { path, fileId } });
+        ctx.broadcast({ t: 'changed', kind: 'table', table: body.table }, c.var.machine.id);
+        return json(c, result, status);
+      } catch (e) {
+        // The hub already validated the request. Legacy nodes require a bare path.
+        if (
+          e instanceof Fail &&
+          e.code === 'bad_params' &&
+          /unknown action|databases\.(insert|update|delete|deleteMany):/.test(e.message)
+        ) {
+          throw new Fail('outdated', 400, "the machine's node cannot check the SQLite file identity");
         }
-      });
-
-      ctx.machineApi.get('/sqlite/rows', async (c) => {
-        const q = new URL(c.req.url).searchParams;
-        const path = parseSqlitePathQuery(q);
-        const query = parseRowsQueryParams(q);
-        checkSqlitePath(c, path, 'read');
-        try {
-          const res = await ctx.call(
-            c.var.machine,
-            databasesProtocol,
-            'rows',
-            { path, ...query, allowWrite: false },
-            { signal: c.req.raw.signal },
-          );
-          return json(c, res);
-        } catch (e) {
-          mapMachineError(e);
-        }
-      });
-
-      ctx.machineApi.post('/sqlite/cell', jsonBody(sqliteFetchCellBodySchema, { limit: MAX_BODY }), async (c) => {
-        const body = c.req.valid('json');
-        checkSqlitePath(c, body.path, 'read');
-        const maxBytes = body.download ? MAX_CELL_EXPORT_BYTES : MAX_CELL_FULL_BYTES;
-        try {
-          const res = await ctx.call(
-            c.var.machine,
-            databasesProtocol,
-            'cell',
-            {
-              path: body.path,
-              table: body.table,
-              key: body.key,
-              column: body.column,
-              maxBytes,
-            },
-            { signal: c.req.raw.signal },
-          );
-          if (body.download) return cellDownloadResponse(body.table, body.column, res);
-          return json(c, res);
-        } catch (e) {
-          if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
-            throw new Fail('outdated', 400, "the machine's node does not support single-cell fetch");
-          }
-          mapMachineError(e);
-        }
-      });
-
-      async function editSqlite<T extends SqliteEdit & { rows?: unknown[] }>(
-        c: Ctx,
-        body: T,
-        run: (params: Omit<T, keyof SqliteFile> & { file: SqliteFile }) => Promise<object>,
-        status: 200 | 201 = 200,
-      ) {
-        const { path, fileId, ...params } = body;
-        Object.assign(c.var.audit, { path, table: body.table, ...(body.rows && { rows: body.rows.length }) });
-        checkSqlitePath(c, path, 'write');
-        if (!body.allowWrite) throw new Fail('read_only', 403, 'SQLite editing must be explicitly enabled');
-        try {
-          const result = await run({ ...params, file: { path, fileId } });
-          ctx.broadcast({ t: 'changed', kind: 'table', table: body.table }, c.var.machine.id);
-          return json(c, result, status);
-        } catch (e) {
-          // The hub already validated the request. Legacy nodes require a bare path.
-          if (
-            e instanceof Fail &&
-            e.code === 'bad_params' &&
-            /unknown action|databases\.(insert|update|delete|deleteMany):/.test(e.message)
-          ) {
-            throw new Fail('outdated', 400, "the machine's node cannot check the SQLite file identity");
-          }
-          mapMachineError(e);
-        }
+        mapMachineError(e);
       }
+    }
 
-      ctx.machineApi.post('/sqlite/rows', ctx.mutating('sqlite_insert'), jsonBody(sqliteInsertBodySchema, { limit: MAX_ROW_BODY }), (c) =>
-        editSqlite(
-          c,
-          c.req.valid('json'),
-          (p) => ctx.call(c.var.machine, databasesProtocol, 'insert', p, { signal: c.req.raw.signal }),
-          201,
-        ),
-      );
-      ctx.machineApi.patch('/sqlite/rows', ctx.mutating('sqlite_update'), jsonBody(sqliteUpdateBodySchema, { limit: MAX_ROW_BODY }), (c) =>
-        editSqlite(c, c.req.valid('json'), (p) => ctx.call(c.var.machine, databasesProtocol, 'update', p, { signal: c.req.raw.signal })),
-      );
-      ctx.machineApi.post(
-        '/sqlite/rows/delete',
-        ctx.mutating('sqlite_delete'),
-        jsonBody(sqliteDeleteBodySchema, { limit: MAX_BODY }),
-        (c) =>
-          editSqlite(c, c.req.valid('json'), (p) => ctx.call(c.var.machine, databasesProtocol, 'delete', p, { signal: c.req.raw.signal })),
-      );
-      ctx.machineApi.post(
-        '/sqlite/rows/delete-many',
-        ctx.mutating('sqlite_rows_delete'),
-        jsonBody(sqliteDeleteRowsBodySchema, { limit: MAX_DELETE_BODY }),
-        (c) =>
-          editSqlite(c, c.req.valid('json'), (p) =>
-            ctx.call(c.var.machine, databasesProtocol, 'deleteMany', p, { signal: c.req.raw.signal }),
-          ),
-      );
+    ctx.http.machine.post('/sqlite/rows', jsonBody(sqliteInsertBodySchema, { limit: MAX_ROW_BODY }), (c) =>
+      editSqlite(c, c.req.valid('json'), (p) => ctx.call(c.var.machine, databasesProtocol, 'insert', p, { signal: c.req.raw.signal }), 201),
+    );
+    ctx.http.machine.patch('/sqlite/rows', jsonBody(sqliteUpdateBodySchema, { limit: MAX_ROW_BODY }), (c) =>
+      editSqlite(c, c.req.valid('json'), (p) => ctx.call(c.var.machine, databasesProtocol, 'update', p, { signal: c.req.raw.signal })),
+    );
+    ctx.http.machine.post('/sqlite/rows/delete', jsonBody(sqliteDeleteBodySchema, { limit: MAX_BODY }), (c) =>
+      editSqlite(c, c.req.valid('json'), (p) => ctx.call(c.var.machine, databasesProtocol, 'delete', p, { signal: c.req.raw.signal })),
+    );
+    ctx.http.machine.post('/sqlite/rows/delete-many', jsonBody(sqliteDeleteRowsBodySchema, { limit: MAX_DELETE_BODY }), (c) =>
+      editSqlite(c, c.req.valid('json'), (p) => ctx.call(c.var.machine, databasesProtocol, 'deleteMany', p, { signal: c.req.raw.signal })),
+    );
 
-      ctx.machineApi.delete('/sqlite/session', ctx.mutating('sqlite_close'), async (c) => {
-        const path = parseSqlitePathQuery(new URL(c.req.url).searchParams);
-        c.var.audit.path = path;
-        checkSqlitePath(c, path, 'read');
-        try {
-          const res = await ctx.call(c.var.machine, databasesProtocol, 'close', { path }, { signal: c.req.raw.signal });
-          ctx.broadcast({ t: 'changed', kind: 'sessions' }, c.var.machine.id);
-          return json(c, { ok: true, ...res });
-        } catch (e) {
-          mapMachineError(e);
-        }
-      });
-    },
+    ctx.http.machine.delete('/sqlite/session', async (c) => {
+      const path = parseSqlitePathQuery(new URL(c.req.url).searchParams);
+      c.var.audit.path = path;
+      checkSqlitePath(c, path, 'read');
+      try {
+        const res = await ctx.call(c.var.machine, databasesProtocol, 'close', { path }, { signal: c.req.raw.signal });
+        ctx.broadcast({ t: 'changed', kind: 'sessions' }, c.var.machine.id);
+        return json(c, { ok: true, ...res });
+      } catch (e) {
+        mapMachineError(e);
+      }
+    });
   });
 
   return Object.assign(def, {
@@ -694,3 +646,5 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
     hasReapTimer: () => hasReapTimerRef(),
   });
 }
+
+export { databasesPlugin as createPlugin };

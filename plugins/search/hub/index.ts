@@ -11,6 +11,8 @@
 //
 // Exclude local hub secrets before the walk so they cannot spend the
 // search budget. Check the results again for hard links elsewhere.
+import { manifest } from '../manifest.gen.ts';
+import { declarations } from './declarations.ts';
 import { posix } from 'node:path';
 import { z } from '../../../backend/shared/vendor/zod.ts';
 import {
@@ -19,22 +21,12 @@ import {
   isLocalHubPathDenied,
   localHubReadDenier,
   type HubReadScope,
-} from '../../../backend/kernel/access/hubstate.ts';
-import { machineReply } from '../../../backend/kernel/access/machine-reply.ts';
-import { defineFeature } from '../../../backend/kernel/feature.ts';
-import { Fail, forbidden } from '../../../backend/kernel/fail.ts';
-import { readBody } from '../../../backend/kernel/http/app.ts';
-import {
-  ERROR_CODES,
-  MAX_GLOBS,
-  MAX_QUERY,
-  MAX_RESULTS,
-  SEARCH_MS,
-  searchProtocol,
-  type searchResult,
-  type SearchParams,
-} from '../protocol.ts';
-import { settings } from './settings.ts';
+} from '../../../backend/plugin-api/access.ts';
+import { machineReply } from '../../../backend/plugin-api/http.ts';
+import { defineExtensionPlugin } from '../../../backend/plugin-api/plugin.ts';
+import { Fail, forbidden } from '../../../backend/plugin-api/errors.ts';
+import { readBody } from '../../../backend/plugin-api/http.ts';
+import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type searchResult, type SearchParams } from '../protocol.ts';
 
 /** Bounds a search's JSON. */
 export const MAX_BODY = 16 << 10;
@@ -124,43 +116,39 @@ export function withoutDenied(r: SearchAnswer, denied: ((abs: string) => boolean
   return { answer: { ...r, files, matchCount }, dropped };
 }
 
-export const searchFeature = (o: SearchOptions = {}) =>
-  defineFeature({
-    id: 'search',
-    operation: 'search',
-    settings,
-    errorCodes: ERROR_CODES,
-    setup(ctx) {
-      const limit = o.timeoutMs ?? SEARCH_MS;
-      ctx.machineApi.post('/search', async (c) => {
-        const p = await searchOf(c.req.raw);
-        const scope: HubReadScope = { machine: c.var.machine, settingsPath: ctx.settings.path };
-        const refuse = () => {
-          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir });
-          return forbidden();
-        };
-        if (isLocalHubPathDenied({ ...scope, action: HubFileAction.Read, paths: [p.dir] })) throw refuse();
-        const extra = hubStateExcludes({ ...scope, dir: p.dir });
-        if (!extra) throw refuse();
-        const exclude = withExcludes(p.exclude, extra);
-        if (exclude !== undefined) p.exclude = exclude;
-        return machineReply(ctx, c, async (signal) => {
-          const deadline = AbortSignal.timeout(limit);
-          try {
-            // The session's own limit comes after the deadline: the deadline
-            // is what answers timeout.
-            const r = await ctx.call(c.var.machine, searchProtocol, 'search', p, {
-              signal: AbortSignal.any([signal, deadline]),
-              timeoutMs: limit + 5_000,
-            });
-            const { answer, dropped } = withoutDenied(r, localHubReadDenier(scope));
-            if (dropped > 0) ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir, files: dropped });
-            return answer;
-          } catch (e) {
-            if (deadline.aborted) throw new Fail('timeout', 504, 'the machine did not answer in time');
-            throw e;
-          }
-        });
+export const searchPlugin = (o: SearchOptions = {}) =>
+  defineExtensionPlugin(manifest, declarations, (ctx) => {
+    const limit = o.timeoutMs ?? SEARCH_MS;
+    ctx.http.machine.post('/search', async (c) => {
+      const p = await searchOf(c.req.raw);
+      const scope: HubReadScope = { machine: c.var.machine, settingsPath: ctx.settings.path };
+      const refuse = () => {
+        ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir });
+        return forbidden();
+      };
+      if (isLocalHubPathDenied({ ...scope, action: HubFileAction.Read, paths: [p.dir] })) throw refuse();
+      const extra = hubStateExcludes({ ...scope, dir: p.dir });
+      if (!extra) throw refuse();
+      const exclude = withExcludes(p.exclude, extra);
+      if (exclude !== undefined) p.exclude = exclude;
+      return machineReply(c, async (signal) => {
+        const deadline = AbortSignal.timeout(limit);
+        try {
+          // The session's own limit comes after the deadline: the deadline
+          // is what answers timeout.
+          const r = await ctx.call(c.var.machine, searchProtocol, 'search', p, {
+            signal: AbortSignal.any([signal, deadline]),
+            timeoutMs: limit + 5_000,
+          });
+          const { answer, dropped } = withoutDenied(r, localHubReadDenier(scope));
+          if (dropped > 0) ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir, files: dropped });
+          return answer;
+        } catch (e) {
+          if (deadline.aborted) throw new Fail('timeout', 504, 'the machine did not answer in time');
+          throw e;
+        }
       });
-    },
+    });
   });
+
+export { searchPlugin as createPlugin };

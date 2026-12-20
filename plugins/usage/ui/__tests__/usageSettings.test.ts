@@ -11,7 +11,7 @@ import { act, createElement } from 'react';
 import { withTestRoot } from '@test/teardown';
 
 import { SettingsPage } from '../../../../renderer/src/components/SettingsPage';
-import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../../../../renderer/src/core/settings';
+import { builtinDefaults, useSettings, type SettingDef, type SettingState } from '../../../../renderer/src/core/settings';
 import { useStore } from '../../../../renderer/src/state/store';
 import { t } from '@host/i18n';
 import { usagePlugin } from '..';
@@ -21,6 +21,7 @@ import { fakeSettingsApi } from '@test/settings';
 import { withPlugins } from '@test/plugins';
 
 const usage = (key: string, type: SettingDef['type'], group: string, order: number, extra: Partial<SettingDef> = {}): SettingDef => ({
+  owner: 'backend',
   key,
   type,
   default: type === 'bool' ? true : type === 'list' ? [] : 'adaptive',
@@ -45,7 +46,7 @@ const defs: SettingDef[] = [
   usage('usage.providers.codex', 'bool', 'usageCodex', 34),
   usage('usage.codexHomes', 'list', 'usageCodex', 35, { item: 'string' }),
   usage('usage.providers.opencode', 'bool', 'usageOpencode', 54),
-  { key: 'plugins.usage.enabled', type: 'bool', default: true, scope: 'app', section: 'plugins', order: 40 },
+  { owner: 'backend', key: 'plugins.usage.enabled', type: 'bool', default: true, scope: 'app', section: 'plugins', order: 40 },
 ];
 
 const state = (): Record<string, SettingState> => {
@@ -88,7 +89,7 @@ describe('the AI usage settings page', () => {
     await act(async () => useStore.getState().openSettings(false));
     await ui.unmount();
     useUsage.setState({ cost: undefined });
-    applySettings({ values: state(), problems: [] });
+    useSettings.setState({ values: state(), problems: [] });
     vi.unstubAllGlobals();
   });
 

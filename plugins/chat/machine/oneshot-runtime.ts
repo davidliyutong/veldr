@@ -10,12 +10,12 @@ import { userHomeDir } from '../../../backend/shared/host/hostdirs.ts';
 import { lookPath } from '../../../backend/shared/host/path.ts';
 import { readRegular } from '../../../backend/shared/host/regular.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import type { ClaudeSdkPin, SubscriptionExecutionRuntime } from '../../ai/shared/providers/subscription.ts';
+import { Fail } from '../../../backend/shared/lib/fail.ts';
+import type { ClaudeSdkPin, SubscriptionExecutionRuntime } from '../../../backend/shared/contracts/oneshot.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, NPM_REGISTRY, integrityRefusal, tarballURL, type NpmTarball } from '../shared/claudesdk.ts';
 import { AcpWarmPool, listAcpModels, runAcpOneshot } from './acp/oneshot.ts';
 import { AgentProcesses } from './agentproc.ts';
-import { installedSdk, type SdkSource } from './claude/load.ts';
+import type { SdkSource } from './claude/load.ts';
 import { listClaudeModels, runClaudeOneshot } from './claude/oneshot.ts';
 import { listPiModels, runPiOneshot } from './pi/oneshot.ts';
 import { listCodexModels, runCodexOneshot } from './codex/oneshot.ts';
@@ -28,6 +28,7 @@ const DEFAULT_ACP_WARM_IDLE_MS = 60_000;
 
 export interface ChatOneshotRuntimeOptions {
   baseDir: string;
+  installedSdk: (base: string, pin: NpmTarball) => SdkSource;
   logger: Logger;
   /** Override user home directory used for login-shell startup file stamps. */
   home?: string;
@@ -95,7 +96,7 @@ export function createChatOneshotRuntime(o: ChatOneshotRuntimeOptions): Subscrip
     const key = pinCacheKey(pin);
     let src = loadersByPin.get(key);
     if (!src) {
-      src = installedSdk(o.baseDir, pin);
+      src = o.installedSdk(o.baseDir, pin);
       loadersByPin.set(key, src);
     }
     return src;

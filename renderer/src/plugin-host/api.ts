@@ -1,8 +1,7 @@
 // The web UI's side of plugins: features built into the app that add
 // panels to the right sidebar, kinds of panes, commands, status bar items,
 // palette items and handlers of their messages from the hub (/ws
-// plugin {plugin, m, data}). The hub's side of each is in backend/kernel/feature.ts;
-// docs/features/27-plugins.md has the design. Plugins are compiled in.
+// plugin {plugin, m, data}). See docs/features/27-plugins.md.
 import type { ComponentType, ReactNode } from 'react';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import type { EditorPreview } from '../editor/preview';
@@ -600,7 +599,7 @@ export interface PluginDef {
   terminalPreview?: boolean;
   /** Document renderers for the focused file. Heavy bodies can be lazy. */
   editorPreviews?: readonly EditorPreview[];
-  /** As the hub's plugin (backend/kernel/feature.ts): lower-case letters and digits. */
+  /** Lower-case letters and digits, as in the manifest. */
   id: string;
   title: MessageKey;
   description?: MessageKey;
@@ -648,6 +647,8 @@ export interface PluginDef {
   /** When true, disabling this plugin with open panes shows the stronger
    * "live views will close" danger confirmation dialog (Browser, VS Code). */
   liveViews?: boolean;
+  /** Consequences outside this window, requiring confirmation even with no local pane. */
+  releaseNotice?: MessageKey;
   /** Its items in the kernel's menus of objects, by the objects' kind
    * (PluginMenusDef). */
   menus?: PluginMenusDef;

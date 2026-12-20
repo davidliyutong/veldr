@@ -18,6 +18,7 @@ import { useSettings, type SettingDef } from '@host/settings';
 
 const defs: SettingDef[] = [
   {
+    owner: 'backend',
     key: 'machines.terminalCore',
     type: 'enum',
     enum: ['auto', 'internal', 'herdr-core'],

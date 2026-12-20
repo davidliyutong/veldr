@@ -4,13 +4,12 @@
 // not change; a content type that never makes a file an active document
 // of the UI's origin (kernel/http/content.ts).
 import { posix } from 'node:path';
-import { Op, type Stat } from '../../../backend/shared/proto/agentproto/index.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { agentBody, type Transfer } from '../../../backend/kernel/http/body.ts';
-import { breakableResponse } from '../../../backend/kernel/http/breakable.ts';
-import { FILE_CSP, contentType } from '../../../backend/kernel/http/content.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import { AgentError, closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
+import { Op, type Stat } from '../../../backend/plugin-api/agentproto.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { agentBody, type Transfer } from '../../../backend/plugin-api/transfer.ts';
+import { FILE_CSP, contentType } from '../../../backend/plugin-api/transfer.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import { AgentError, closeStream, type AgentStream } from '../../../backend/plugin-api/machines.ts';
 
 /** A position in a Range header: digits. */
 const INT = /^\d+$/;
@@ -240,7 +239,7 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
       return answer(h, 200);
     }
     opened.conn.stream.growWindow?.(BULK_STREAM_WINDOW);
-    return breakableResponse(agentBody(opened.conn, { length: size }, t), { status: 200, headers: h });
+    return new Response(agentBody(opened.conn, { length: size }, t), { status: 200, headers: h });
   };
 
   if (!partial) return serveFull(await openRead(0, 0));
@@ -264,7 +263,7 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
   h.set('Content-Range', `bytes ${start}-${start + servedLength - 1}/${opened.stat.size}`);
   t.range?.(start, servedLength, opened.stat.size);
   opened.conn.stream.growWindow?.(BULK_STREAM_WINDOW);
-  return breakableResponse(agentBody(opened.conn, { length: servedLength }, t), { status: 206, headers: h });
+  return new Response(agentBody(opened.conn, { length: servedLength }, t), { status: 206, headers: h });
 }
 
 /** Serves a whole file in one agent round-trip (Op.FsRead returns stat on the
@@ -328,5 +327,5 @@ export async function serveFileDirect(
     return new Response(null, { status: 200, headers: h });
   }
   conn.stream.growWindow?.(BULK_STREAM_WINDOW);
-  return breakableResponse(agentBody(conn, { length: st.size }, t), { status: 200, headers: h });
+  return new Response(agentBody(conn, { length: st.size }, t), { status: 200, headers: h });
 }

@@ -207,8 +207,8 @@ test('VS Code partition protocol handler forwards strictly to the bound machine 
   const refused = [
     req(`${info.origin}/m/other/code/`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/m/other/code/status`, { initiatorOrigin: info.origin }),
-    req(`${info.origin}/api/settings`, { initiatorOrigin: info.origin }),
-    req(`${info.origin}/api/web-apps`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/api/backend/settings`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/api/ui/web-apps`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/p/vault/variables`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/m/gpu-1/files`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/m/gpu-1/bridge`, { method: 'POST', initiatorOrigin: info.origin }),
@@ -225,7 +225,7 @@ test('VS Code partition protocol handler forwards strictly to the bound machine 
     req(`${info.origin}/m/gpu-1/code/%zz`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/m/gpu-1/code/`, { initiatorOrigin: 'null' }),
     req(`${info.origin}/m/gpu-1/code/`, { initiatorOrigin: 'https://evil.example' }),
-    req(`${APP_ORIGIN}/api/settings`, { initiatorOrigin: info.origin }),
+    req(`${APP_ORIGIN}/api/backend/settings`, { initiatorOrigin: info.origin }),
     req(`https://other.code.local.${APP_HOST}/m/other/code/`, { initiatorOrigin: info.origin }),
   ];
   for (const r of refused) {
@@ -256,7 +256,7 @@ test('VS Code MessagePort WebSocket channel routing allows ONLY the bound machin
   for (const badPath of [
     '/ws',
     '/api/v1/term?m=gpu-1',
-    '/api/p/ai/speech/ws',
+    '/api/ui/p/ai/speech/ws',
     '/m/other/code/',
     '/m/gpu-1/code/proxy/3000/',
     '/m/gpu-1/code/absproxy/8080/',

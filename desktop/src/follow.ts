@@ -1,7 +1,7 @@
 // What the shell takes from its local built-in hub's UI half: the
 // keybindings in effect on its platform (for the menu), the theme, the
 // language, the zoom and the windows' material. It follows only local
-// UI-side endpoints: once /api/ui/ws is open it reads GET /api/keybindings
+// UI-side endpoints: once /api/ui/ws is open it reads GET /api/ui/keybindings
 // and GET /api/ui/settings, then applies the "keybindings" and "ui.settings"
 // messages the hub sends after every change. The hub is the shell's own
 // utility process, reached directly (hub.ts), not over a network; the
@@ -39,7 +39,7 @@ export interface ShellSettings {
   mobileWhenDesktop: MobileWhenDesktopSetting;
 }
 
-/** The bindings in effect on platform in a /api/keybindings reply or a
+/** The bindings in effect on platform in a /api/ui/keybindings reply or a
  * "keybindings" message; undefined for one without them. */
 export function bindingsOf(reply: unknown, platform: string): Binding[] | undefined {
   const list = (reply as { effective?: Record<string, unknown> } | null)?.effective?.[platform];
@@ -129,7 +129,7 @@ export function followHub(hub: HubLink, platform: string, on: Follower): () => v
       };
     };
     const settings = source('/api/ui/settings', settingsOf, on.settings);
-    const keys = source('/api/keybindings', (reply) => bindingsOf(reply, platform), on.bindings);
+    const keys = source('/api/ui/keybindings', (reply) => bindingsOf(reply, platform), on.bindings);
     const cancel = () => {
       settings.cancel();
       keys.cancel();

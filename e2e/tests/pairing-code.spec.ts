@@ -42,8 +42,8 @@ test('a phone pairs by a one-time code over the WSS endpoint once the desktop ap
   const keyFile = join(instance.home, 'wss-key.pem');
   writeFileSync(certFile, cert.certPem);
   writeFileSync(keyFile, cert.keyPem, { mode: 0o600 });
-  await instance.api('PUT', '/api/settings', { key: 'remote.wss.cert', value: certFile });
-  await instance.api('PUT', '/api/settings', { key: 'remote.wss.key', value: keyFile });
+  await instance.api('PUT', '/api/backend/settings', { key: 'remote.wss.cert', value: certFile });
+  await instance.api('PUT', '/api/backend/settings', { key: 'remote.wss.key', value: keyFile });
   const { wss } = await waitFor(
     async () => {
       const s = await instance.api<RemoteStatus>('GET', '/api/remote');

@@ -518,7 +518,7 @@ describe('keybindings', () => {
     const path = join(tempDir(), 'keybindings.json');
     const s = new Keybindings(path);
     s.load();
-    const changed = new Promise<void>((resolve) => s.onChange(resolve));
+    const changed = new Promise<void>((resolve) => s.onChange(() => resolve()));
     const ac = new AbortController();
     const done = s.watch(ac.signal, 10);
     writeFileSync(path, `[{"key": "ctrl+k m", "command": "tab.new"}]`);
@@ -604,4 +604,24 @@ describe('keybindings', () => {
     expect(third.user).toEqual([{ key: 'ctrl+k n', command: 'tab.new' }]);
     expect(effective(third, 'mac', 'tab.new')).toEqual(['cmd+t@terminal', 'ctrl+k n@terminal']);
   });
+});
+
+test('a package contributes sections and defaults for precisely its live registration', () => {
+  const keys = new Keybindings('', { packages: true });
+  const before = keys.allDefaults();
+  const command = {
+    id: 'test.quick',
+    section: 'custom',
+    when: 'terminal',
+    defaults: [{ key: 'ctrl+alt+shift+8', platforms: [] }],
+  } as const;
+  const attach = keys.prepareCommands([{ owner: 'test', order: 1, command }], [{ id: 'custom', order: 100 }])!;
+  expect(keys.allDefaults()).toEqual(before);
+  attach()();
+  expect(keys.sections.some((s) => s.id === 'custom')).toBe(true);
+  expect(keys.allDefaults().mac.some((c) => c.command === command.id)).toBe(true);
+  expect(() => keys.prepareCommands([{ owner: 'test', order: 1, command }], [])).toThrow('unknown shortcut section');
+  keys.prepareCommands([], [])!()();
+  expect(keys.sections.some((s) => s.id === 'custom')).toBe(false);
+  expect(keys.allDefaults()).toEqual(before);
 });

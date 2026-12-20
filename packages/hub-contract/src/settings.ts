@@ -124,3 +124,6 @@ export interface SettingState {
   machines?: Record<string, SettingValue>;
   locked?: boolean;
 }
+
+/** Mutations are scoped to the definitions read from this owner. */
+export const DEFS_HEADER = 'X-Settings-Defs-Rev';

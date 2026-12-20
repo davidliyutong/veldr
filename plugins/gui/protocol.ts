@@ -3,7 +3,7 @@
 // (status, install, start, pick, shells, video, video-install, keep,
 // attach) the hub sends as the header's action (features/gui/agent.ts is
 // the hub's side).
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 export const guiProtocol = defineProtocol('gui', {});
 

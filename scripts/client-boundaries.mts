@@ -8,8 +8,9 @@ export const layers: Record<string, readonly string[]> = {
   'desktop-contract': [],
   'hub-contract': [],
   redaction: [],
+  services: [],
   text: [],
-  'client-core': [],
+  'client-core': ['hub-contract'],
   ui: ['input', 'client-core'],
   'session-i18n': ['ui'],
   terminal: ['client-core', 'hub-contract', 'session-i18n'],
@@ -18,7 +19,7 @@ export const layers: Record<string, readonly string[]> = {
 };
 
 export const clientRoots: Record<string, readonly string[]> = {
-  desktop: ['desktop-contract', 'hub-contract', 'input', 'redaction'],
+  desktop: ['desktop-contract', 'hub-contract', 'input', 'redaction', 'services'],
   'cloud/web': ['client-core', 'ui'],
   'mobile-worker': ['client-core'],
   mobile: ['client-core', 'conversation', 'hub-contract', 'session-i18n', 'session-views', 'terminal', 'ui'],

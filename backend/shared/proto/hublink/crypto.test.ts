@@ -5,14 +5,12 @@ import { join } from 'node:path';
 import {
   AEAD_TAG_LEN,
   CryptoError,
-  HAS_NATIVE_BLAKE2S,
-  HAS_NATIVE_CHACHAPOLY,
   blake2s256,
-  blake2s256Fallback,
+  blake2s256Pure,
   chacha20Poly1305Decrypt,
-  chacha20Poly1305DecryptFallback,
+  chacha20Poly1305DecryptPure,
   chacha20Poly1305Encrypt,
-  chacha20Poly1305EncryptFallback,
+  chacha20Poly1305EncryptPure,
   generateX25519KeyPair,
   hmacBlake2s,
   nodeCryptoProvider,
@@ -67,21 +65,20 @@ describe('BLAKE2s-256 and HMAC-BLAKE2s', () => {
     const abcWant = '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982';
 
     expect(toHex(blake2s256(new Uint8Array(0)))).toBe(emptyWant);
-    expect(toHex(blake2s256Fallback(new Uint8Array(0)))).toBe(emptyWant);
+    expect(toHex(blake2s256Pure(new Uint8Array(0)))).toBe(emptyWant);
     expect(toHex(blake2s256(Buffer.from('abc')))).toBe(abcWant);
-    expect(toHex(blake2s256Fallback(Buffer.from('abc')))).toBe(abcWant);
+    expect(toHex(blake2s256Pure(Buffer.from('abc')))).toBe(abcWant);
 
     // Cross-check edge block boundaries (0, 1, 63, 64, 65, 127, 128, 129, 1000)
     for (const len of [0, 1, 63, 64, 65, 127, 128, 129, 1000]) {
       const data = Uint8Array.from({ length: len }, (_, i) => (i * 31 + 17) & 0xff);
-      expect(toHex(blake2s256Fallback(data))).toBe(toHex(blake2s256(data)));
+      expect(toHex(blake2s256Pure(data))).toBe(toHex(blake2s256(data)));
       // Multi-part hashing equals single-part hashing
       if (len >= 2) {
         const mid = len >> 1;
-        expect(toHex(blake2s256Fallback(data.subarray(0, mid), data.subarray(mid)))).toBe(toHex(blake2s256(data)));
+        expect(toHex(blake2s256Pure(data.subarray(0, mid), data.subarray(mid)))).toBe(toHex(blake2s256(data)));
       }
     }
-    expect(typeof HAS_NATIVE_BLAKE2S).toBe('boolean');
   });
 
   test('HMAC-BLAKE2s matches reference and handles keys longer than 64 bytes', () => {
@@ -117,14 +114,13 @@ describe('ChaCha20-Poly1305 AEAD (RFC 8439)', () => {
       '3ff4def08e4b7a9de576d26586cec64b6116';
     const wantTag = '1ae10b594f09e26a7e902ecbd0600691';
 
-    const encFallback = chacha20Poly1305EncryptFallback(key, nonce, ad, pt);
+    const encFallback = chacha20Poly1305EncryptPure(key, nonce, ad, pt);
     expect(toHex(encFallback)).toBe(wantCt + wantTag);
-    expect(toHex(chacha20Poly1305DecryptFallback(key, nonce, ad, encFallback))).toBe(toHex(pt));
+    expect(toHex(chacha20Poly1305DecryptPure(key, nonce, ad, encFallback))).toBe(toHex(pt));
 
     const encActive = chacha20Poly1305Encrypt(key, nonce, ad, pt);
     expect(toHex(encActive)).toBe(wantCt + wantTag);
     expect(toHex(chacha20Poly1305Decrypt(key, nonce, ad, encActive))).toBe(toHex(pt));
-    expect(typeof HAS_NATIVE_CHACHAPOLY).toBe('boolean');
   });
 
   test('rejects tampered ciphertext, tag, AD, or truncated input and handles edge lengths', () => {
@@ -135,11 +131,11 @@ describe('ChaCha20-Poly1305 AEAD (RFC 8439)', () => {
         const pt = new Uint8Array(randomBytes(ptLen));
         const ad = new Uint8Array(randomBytes(adLen));
         const ct = chacha20Poly1305Encrypt(key, nonce, ad, pt);
-        const ctFb = chacha20Poly1305EncryptFallback(key, nonce, ad, pt);
+        const ctFb = chacha20Poly1305EncryptPure(key, nonce, ad, pt);
         expect(toHex(ct)).toBe(toHex(ctFb));
         expect(ct.byteLength).toBe(ptLen + AEAD_TAG_LEN);
         expect(toHex(chacha20Poly1305Decrypt(key, nonce, ad, ct))).toBe(toHex(pt));
-        expect(toHex(chacha20Poly1305DecryptFallback(key, nonce, ad, ct))).toBe(toHex(pt));
+        expect(toHex(chacha20Poly1305DecryptPure(key, nonce, ad, ct))).toBe(toHex(pt));
       }
     }
 
@@ -151,13 +147,13 @@ describe('ChaCha20-Poly1305 AEAD (RFC 8439)', () => {
     const badCt = ct.slice();
     badCt[0] = badCt[0]! ^ 1;
     expect(() => chacha20Poly1305Decrypt(key, nonce, ad, badCt)).toThrow(CryptoError);
-    expect(() => chacha20Poly1305DecryptFallback(key, nonce, ad, badCt)).toThrow(CryptoError);
+    expect(() => chacha20Poly1305DecryptPure(key, nonce, ad, badCt)).toThrow(CryptoError);
 
     // Flip tag byte
     const badTag = ct.slice();
     badTag[badTag.length - 1] = badTag[badTag.length - 1]! ^ 0x80;
     expect(() => chacha20Poly1305Decrypt(key, nonce, ad, badTag)).toThrow(CryptoError);
-    expect(() => chacha20Poly1305DecryptFallback(key, nonce, ad, badTag)).toThrow(CryptoError);
+    expect(() => chacha20Poly1305DecryptPure(key, nonce, ad, badTag)).toThrow(CryptoError);
 
     // Wrong AD
     expect(() => chacha20Poly1305Decrypt(key, nonce, Buffer.from('ad-bytez'), ct)).toThrow(CryptoError);

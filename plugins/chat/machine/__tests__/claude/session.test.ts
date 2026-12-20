@@ -495,7 +495,18 @@ describe('full access', () => {
       request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Step 1' }, tool_use_id: 'tu_plan' },
     });
     const { r, s } = await started(
-      [...initLines(), userIn('go'), stateOut('running'), textOut('msg_1', 'working'), exitPlanReq, resultOut(), stateOut('idle')],
+      [
+        ...initLines(),
+        userIn('go'),
+        stateOut('running'),
+        textOut('msg_1', 'working'),
+        // ExitPlanMode is only possible after the adapter has requested Plan.
+        inL({ type: 'control_request', request_id: 'enter_plan', request: { subtype: 'set_permission_mode', mode: 'plan' } }),
+        outL({ type: 'control_response', response: { subtype: 'success', request_id: 'enter_plan', response: { mode: 'plan' } } }),
+        exitPlanReq,
+        resultOut(),
+        stateOut('idle'),
+      ],
       {
         edit: (p, run) => {
           p.settings = { ...p.settings, allowFull: true };

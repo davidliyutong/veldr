@@ -7,7 +7,7 @@
 import { MAX_EXPORT_FILE, MIN_EXPORT_PASSPHRASE } from '../shared/contract.ts';
 import { randomBytes } from 'node:crypto';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { SLUG } from '../../../backend/shared/lib/brand.ts';
+import { SLUG } from '../../../backend/plugin-api/brand.ts';
 import { b64, derive, open, seal, unb64, VaultError } from './crypto.ts';
 import { kdfProblem, MAX_ENTRIES, type ExportVariable } from './store.ts';
 

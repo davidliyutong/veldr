@@ -9,16 +9,18 @@
 // Before a request that may start
 // an agent, the hub gives the host the machine's settings unless that host
 // process took them already.
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import type { Audit } from '../../../backend/kernel/audit.ts';
-import type { ChannelHandlers, Channel } from '../../../backend/kernel/channel.ts';
-import type { PresenceArbitrator } from '../../../backend/kernel/devices/presence.ts';
-import type { Change, Store } from '../../../backend/kernel/config/settings/index.ts';
-import type { AgentEvent, Machines } from '../../../backend/kernel/machines/manager.ts';
-import { Adapter, chatSpec, requiresFull } from '../../../backend/shared/agents/kinds.ts';
-import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import type { Audit } from '../../../backend/plugin-api/log.ts';
+import type { ChannelHandlers, Channel } from '../../../backend/plugin-api/channels.ts';
+import type { PresenceArbitrator } from '../../../backend/plugin-api/channels.ts';
+import type { PluginSettings } from '../../../backend/plugin-api/plugin.ts';
+import type { Change } from '../../../backend/plugin-api/settings.ts';
+import type { PluginMachines } from '../../../backend/plugin-api/plugin.ts';
+import type { AgentEvent } from '../../../backend/plugin-api/machines.ts';
+import { Adapter, chatSpec, requiresFull } from '../../../backend/plugin-api/agents.ts';
+import { CoalesceCache } from '../../../backend/plugin-api/async.ts';
 import { OVERVIEW_CACHE_TTL_MS, type HostOverview } from './overview.ts';
 import { Configurer } from './configure.ts';
 import { statusOf } from './errors.ts';
@@ -38,14 +40,14 @@ import { ChatPage, type PageDeps } from './page.ts';
 import { hostSettings, isHostSettingKey } from './settings.ts';
 import type { Limits, Timing } from './timing.ts';
 import { Watcher } from './watch.ts';
-import { HubCode, type StatesData } from './wire.ts';
+import { HubCode, type StatesData } from '../shared/wire.ts';
 
 export interface SwitchboardOptions {
-  machines: Machines;
-  settings: Store;
+  signal: AbortSignal;
+  machines: Pick<PluginMachines, 'get' | 'states' | 'subscribe' | 'list'>;
+  settings: Pick<PluginSettings, 'get' | 'string' | 'bool' | 'number' | 'onChange'>;
   audit: Audit;
   logger: Logger;
-  enabled: () => boolean;
   broadcast: (data: StatesData, m: string) => void;
   publishAgent: (ev: AgentEvent) => void;
   open: Opener;
@@ -166,11 +168,9 @@ export class ChatSwitchboard {
       link: this.link,
       config: this.config,
       machines: o.machines,
-      enabled: o.enabled,
       handedOverTo: o.handedOverTo,
       broadcast: o.broadcast,
       publishAgent: o.publishAgent,
-      turnedOff: () => this.closeAll(HubCode.PluginDisabled),
       onOffline: (m) => this.invalidateMachine(m),
       version: o.version,
       now: o.now,
@@ -241,7 +241,11 @@ export class ChatSwitchboard {
   }
 
   /** Sends one request to machine m's chat host and returns its answer. */
-  async request(m: string, req: chat.Request, o: { start: boolean; agent: boolean; signal: AbortSignal }): Promise<Response> {
+  async request(
+    m: string,
+    req: chat.Request,
+    o: { start: boolean; agent: boolean; signal: AbortSignal; check?: () => void },
+  ): Promise<Response> {
     const enroll = req.op === chat.Op.Collab && req.chat;
     if (enroll) this.requireWritable(m, enroll);
     const c = await this.connect(m, o);
@@ -250,6 +254,9 @@ export class ChatSwitchboard {
       if ((req.op === chat.Op.New || req.op === chat.Op.Switch) && req.options?.mode === chat.Mode.Auto && !c.supportsAutoMode) {
         throw new Fail('chat_host_outdated', 409, "the machine's chat host is of an earlier build");
       }
+      o.signal.throwIfAborted();
+      o.check?.();
+      if (req.managed && req.op !== chat.Op.CloseManaged) req = { ...req, managed: this.managedFor(m, req.workspaceId) };
       return await c.send(req);
     } finally {
       c.close();

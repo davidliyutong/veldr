@@ -2,14 +2,14 @@
 // detaches the bridge and only the next session can reconnect it.
 import type { DesktopControlMessage, DesktopRpcRequest } from '../../backend/hosts/desktop/control';
 import type { ChannelClient } from '../../backend/shared/proto/hublink/bridge';
-import type { HublinkSession } from '../../backend/shared/proto/hublink/index';
+import { BROWSER_CONTROL_CAPABILITY, type HublinkSession } from '../../backend/shared/proto/hublink/index';
 import type { DesktopBrowserBridge } from './hubBridge';
 import { openHublinkChannel } from './remoteRouter';
 
 /** The hub's route a paired desktop attaches its browser to (plugins/collab/hub/index.ts). */
 export const BROWSER_CONTROL_PATH = '/api/p/collab/desktop';
 /** The hello capability of a hub that serves it (backend/kernel/hublink/server.ts). */
-export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
+export { BROWSER_CONTROL_CAPABILITY };
 
 /** The largest call the app takes from a hub: calls carry a view id, an
  * action and its few parameters. */

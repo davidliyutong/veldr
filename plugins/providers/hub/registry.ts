@@ -12,21 +12,21 @@
 import { projectModels, shows, type Addable, type ProviderModelsResponse } from '../shared/contract.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
-import { waitForResult } from '../../../backend/shared/lib/wait.ts';
+import { waitForResult } from '../../../backend/plugin-api/async.ts';
 import {
   BundleRollbackError,
   commitBundle,
   recoverBundle,
   withTargetLocks,
   type BundleEntry,
-} from '../../../backend/shared/host/bundle.ts';
-import type { FileLockOptions } from '../../../backend/shared/host/filelock.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import type { Settings } from '../../../backend/kernel/config/settings/index.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
+} from '../../../backend/plugin-api/filesystem.ts';
+import type { FileLockOptions } from '../../../backend/plugin-api/filesystem.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import type { PluginSettings as Settings } from '../../../backend/plugin-api/plugin.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { createOutboundFetch } from '../../../backend/plugin-api/network.ts';
 import { fim as fimCall, generate as generateCall, listModels, MODELS_TIMEOUT_MS, type Call } from './clients.ts';
-import { ProviderFail } from './errors.ts';
+import { ProviderFail } from './contract.ts';
 import { Credentials, providerChanged, ProvidersFile, type CredentialChange } from './files.ts';
 import type { ModelCache } from './modelcache.ts';
 import { fallbackKey, LAST, parsePurpose, purposeKey } from '../shared/purpose.ts';
@@ -61,39 +61,7 @@ import {
 } from '../shared/types.ts';
 import { checkBaseUrl } from './url.ts';
 
-/** What a feature adds to the agent or local entries. */
-export interface Extension {
-  /** What the entry can do through this feature. */
-  caps?(entry: Entry): Capability[];
-  /** Why the entry cannot be used now through this feature (undefined: it can). */
-  status?(entry: Entry): EntryStatus | undefined;
-  /** Isolation tier of an agent entry when one-shot subscriptions know it. */
-  isolation?(entry: Entry): AgentIsolation | undefined;
-  /** Why the entry lacks a capability through this feature (an error
-   * code), when it has a reason to say. */
-  missing?(entry: Entry, cap: Capability): string | undefined;
-  /** The models it offers; refresh asks the source again (a chat host, a
-   * CLI), else what was read last. Undefined when this feature cannot tell
-   * (it is off): the next extension is asked. A source that keeps no list
-   * of its own keeps it in the registry's (cache: the entry's row). */
-  models?(entry: Entry, o: { machine?: string; refresh: boolean; signal: AbortSignal; cache: EntryModels }): Promise<ModelList | undefined>;
-}
-
-/** An entry's row of the model cache. */
-export interface EntryModels {
-  get(): Promise<ModelList | undefined>;
-  /** Take ownership before calling the CLI, so replies cannot reverse two refreshes. */
-  refresh(read: () => Promise<ModelInfo[]>): Promise<ModelList>;
-}
-
-/** A purpose's own choice, or its backup's. */
-export type Which = 'own' | 'fallback';
-
-/** What a purpose resolves to. */
-export type Resolution =
-  | { ok: true; decl: PurposeDecl; entry: Entry; model: string; caps: Capability[] }
-  | { ok: false; decl?: PurposeDecl; code: string; status: number; detail: { provider?: string; model?: string } };
-
+import type { Extension, EntryModels, Which, Resolution } from './contract.ts';
 /** A change of an entry, as the routes take it. */
 export interface EntryPatch {
   name?: string;
@@ -157,7 +125,16 @@ function cleanName(name: unknown): string {
 export class Registry {
   readonly file: ProvidersFile;
   readonly credentials: Credentials;
-  readonly purposes: readonly PurposeDecl[];
+  #purposes: readonly PurposeDecl[];
+  get purposes() {
+    return this.#purposes;
+  }
+
+  replacePurposes(next: readonly PurposeDecl[]) {
+    if (next.length === this.#purposes.length && next.every((p, i) => this.#purposes[i] === p)) return;
+    this.#purposes = next;
+    this.notifyChanged();
+  }
   readonly #cache: ModelCache;
   readonly #fetch: FetchLike;
   readonly #log: Logger;
@@ -165,6 +142,13 @@ export class Registry {
   readonly #ext: { agent: Extension[]; local: Extension[] } = { agent: [], local: [] };
   readonly #listeners = new Set<(providerId?: string) => void>();
   #dynamicRev = 0;
+  #extensionsRev = 0;
+
+  replaceExtensions(type: 'agent' | 'local', extensions: Extension[]) {
+    this.#ext[type] = extensions;
+    this.#extensionsRev++;
+    this.notifyChanged();
+  }
   // Each cache row has one publication order. Machine chat hosts do not
   // participate unless the extension explicitly uses the shared cache.
   readonly #discoveries = new WeakMap<Entry, symbol>();
@@ -209,7 +193,7 @@ export class Registry {
     this.#lockOpts = o.lock;
     this.file = new ProvidersFile(o.providersFile, o.logger);
     this.credentials = new Credentials(o.credentialsFile, o.logger, this.file);
-    this.purposes = o.purposes;
+    this.#purposes = o.purposes;
     this.#cache = o.cache;
     this.#fetch = o.fetch ?? createOutboundFetch({ policy: { kind: 'credentialed' } });
     this.#log = o.logger;
@@ -467,6 +451,7 @@ export class Registry {
     if (this.#closed) throw stale();
     this.reload();
     if (this.#closed || this.get(e.id) !== e) throw stale();
+    const extensionsRev = this.#extensionsRev;
     const source = isApiEntry(e) ? this.#modelSource(e) : undefined;
     const scope = source?.scope ?? e.type;
     const controller = new AbortController();
@@ -478,7 +463,7 @@ export class Registry {
     const valid = () =>
       !this.#closed &&
       this.get(e.id) === e &&
-      (!source || this.#modelSources.get(e.id) === source) &&
+      (source ? this.#modelSources.get(e.id) === source : extensionsRev === this.#extensionsRev) &&
       (!claim || this.#discoveries.get(e) === claim.token);
     const read = { entry: e, valid, stop: () => controller.abort(stale()) };
     const check = () => {

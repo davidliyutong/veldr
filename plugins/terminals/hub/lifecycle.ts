@@ -5,22 +5,14 @@
 // core, the executable this build carries is installed where it differs; the
 // agent hashes it again and runs it only when it is the build's. Nodes of
 // earlier releases report no kind: they run herdr-core.
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
-import { classifyErrnoName, classifySystemError } from '../../../backend/shared/lib/syserr.ts';
-import {
-  ChunkWriter,
-  HCCode,
-  Op,
-  readLine,
-  type CoreChoice,
-  type HCStatus,
-  type Reply,
-} from '../../../backend/shared/proto/agentproto/index.ts';
-import type { Audit } from '../../../backend/kernel/audit.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import { AgentError, closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
-import { Code } from './messages.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { defaultRedactor } from '../../../backend/plugin-api/log.ts';
+import { classifyErrnoName, classifySystemError } from '../../../backend/plugin-api/errors.ts';
+import { ChunkWriter, HCCode, Op, readLine, type CoreChoice, type HCStatus, type Reply } from '../../../backend/plugin-api/agentproto.ts';
+import type { Audit } from '../../../backend/plugin-api/log.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import { AgentError, closeStream, type AgentStream } from '../../../backend/plugin-api/machines.ts';
+import { Code } from '../shared/messages.ts';
 
 /** herdr-core for a platform (os linux or darwin, arch amd64 or arm64, as
  * the release archives name them): gzip-compressed, and

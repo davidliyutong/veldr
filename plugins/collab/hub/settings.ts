@@ -1,7 +1,7 @@
 // Settings for Agent Collaboration (P8, docs/features/47-agent-collab.md).
 // All settings are backend-owned (owner: 'backend'); Collaboration MCP and
 // Managed Config default OFF and are enabled per workspace by the user.
-import { bool, defineModule, int } from '../../../backend/kernel/config/settings/index.ts';
+import { bool, defineModule, int } from '../../../backend/plugin-api/settings.ts';
 
 const section = 'collab';
 

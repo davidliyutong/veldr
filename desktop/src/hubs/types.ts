@@ -1,7 +1,15 @@
 // Shared types, constants, and key/address validation helpers for desktop remote Hubs.
 import type { ChannelClient } from '../../../backend/shared/proto/hublink/bridge';
 import type { RemoteSessionSnapshot } from '../remoteRouter';
-import { SAVE_PRECONDITIONS_CAPABILITY, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
+import {
+  BROWSER_CONTROL_CAPABILITY,
+  FORWARD_CAPABILITY,
+  PAIRING_REQUEST_CAPABILITY,
+  VAULT_PROOF_CAPABILITY,
+  SAVE_PRECONDITIONS_CAPABILITY,
+  type HublinkSession,
+  type Transport,
+} from '../../../backend/shared/proto/hublink/index';
 import { PAIRING_CODE_CAPABILITY } from '../../../backend/shared/proto/pairing/request';
 import {
   CONTRACT_LIMITS,
@@ -18,11 +26,11 @@ export const DEVICE_KEY_FILE = 'device-key.json';
 export const HUBS_FILE = 'hubs.json';
 export const MAX_PAIRED_HUBS = CONTRACT_LIMITS.maxHubs;
 export const CLIENT_HUBLINK_CAPS = [
-  'forward.stream',
-  'pairing.request',
+  FORWARD_CAPABILITY,
+  PAIRING_REQUEST_CAPABILITY,
   PAIRING_CODE_CAPABILITY,
-  'vault.proof',
-  'browser.control',
+  VAULT_PROOF_CAPABILITY,
+  BROWSER_CONTROL_CAPABILITY,
   SAVE_PRECONDITIONS_CAPABILITY,
 ] as const;
 

@@ -7,7 +7,7 @@ import type { MachineState } from '../../lib/machine';
 import type { PluginDef, PluginSettingsDef } from '../../plugin-host/api';
 import { restoreOptionalBoolean, usePersistentState } from '@workspace/ui/persistentState';
 import { PluginSettingsBoundary } from '../../plugin-host/registry';
-import { builtinSettingOwners, useSettings, type SettingDef } from '../../core/settings';
+import { useSettings, type SettingDef } from '../../core/settings';
 import { ThemeColors } from './Colors';
 import { useSectionExtensions } from '../../plugin-host/settingsCatalog';
 import { useStore } from '../../state/store';
@@ -71,8 +71,7 @@ export function SectionView({
   const schemes = rows.filter((d) => d.key.startsWith('terminal.colorScheme.'));
   // Where most of the page's settings are saved: said once at its top; a
   // row saved elsewhere says so itself.
-  const ownerOf = (d: SettingDef) => d.owner ?? builtinSettingOwners[d.key];
-  const backend = rows.filter((d) => ownerOf(d) === 'backend').length;
+  const backend = rows.filter((d) => d.owner === 'backend').length;
   const pageOwner = rows.length ? (backend * 2 >= rows.length ? 'backend' : 'ui') : undefined;
   const rowOf = (d: SettingDef, requirementAbove = false) => (
     <SettingRow

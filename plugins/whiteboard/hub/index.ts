@@ -2,15 +2,15 @@
 // which only a scene write moves (docs/features/51-whiteboard.md). The scene
 // itself changes only through the board's live session (live.ts): windows
 // send strokes over /ws, and nothing else writes it.
+import { manifest } from '../manifest.gen.ts';
+import { declarations } from './declarations.ts';
 import type { z } from '../../../backend/shared/vendor/zod.ts';
-import { defineFeature, type FeatureDef } from '../../../backend/kernel/feature.ts';
-import type { Inbound, Page } from '../../../backend/kernel/pages.ts';
-import { ERROR_CODES, WS_EVENTS } from '../protocol.ts';
+import { defineExtensionPlugin, type ExtensionPlugin } from '../../../backend/plugin-api/plugin.ts';
+import type { Inbound, Page } from '../../../backend/plugin-api/channels.ts';
 import { LiveRequestType, type LiveEvent, type LivePosition } from '../shared/contract.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { readBody } from '../../../backend/kernel/http/app.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { readBody } from '../../../backend/plugin-api/http.ts';
 import { LiveBoards } from './live.ts';
-import { whiteboardHubDBFile } from './store.ts';
 import { WorkerWhiteboardStore } from './store-worker.ts';
 import {
   bindWorkspacesBodySchema,
@@ -39,8 +39,7 @@ export interface WhiteboardOptions {
   retryMs?: readonly number[];
 }
 
-/** A window's token: tells its pages apart across reconnects. */
-const WINDOW_RE = /^[A-Za-z0-9_-]{1,64}$/;
+import { openBoard } from '../protocol.ts';
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 
@@ -87,223 +86,212 @@ function requireFileId(raw: string | undefined): string {
   return id;
 }
 
-export function whiteboardFeature(o: WhiteboardOptions = {}): FeatureDef {
-  return defineFeature({
-    id: 'whiteboard',
-    operation: 'whiteboard',
-    errorCodes: ERROR_CODES,
-    wsEvents: WS_EVENTS,
-    setup(ctx) {
-      const store: WhiteboardPersistence = o.store ?? new WorkerWhiteboardStore(whiteboardHubDBFile(ctx.settings.path), ctx.logger);
-      const maxPayloadBytes = o.maxPayloadBytes ?? WHITEBOARD_MAX_PAYLOAD_BYTES;
-      const now = o.now ?? (() => Date.now());
-      const send = (page: Page, event: LiveEvent) => page.send({ t: 'plugin', plugin: ctx.id, m: '', data: event });
-      const live = new LiveBoards({
-        store,
-        maxPayloadBytes,
-        now,
-        logger: ctx.logger,
-        send,
-        stored: (boardId, version, updatedAt) => ctx.broadcast({ t: 'changed', kind: 'updated', boardId, version, updatedAt }),
-        drew: (page, boardId) => ctx.audit.log(page.who, 'whiteboard.draw', { plugin: ctx.id, boardId }),
-        writeIntervalMs: o.writeIntervalMs ?? 1000,
-        handoverMs: o.handoverMs ?? 2000,
-        retryMs: o.retryMs ?? [1000, 5000, 15_000],
-      });
+export function whiteboardPlugin(o: WhiteboardOptions = {}): ExtensionPlugin {
+  return defineExtensionPlugin(manifest, declarations, (ctx) => {
+    const store: WhiteboardPersistence =
+      o.store ?? new WorkerWhiteboardStore(ctx.storage?.database ?? '', ctx.logger, { spawn: ctx.worker, settingsFile: ctx.settings.path });
+    ctx.dispose(async () => {
+      await store.close?.();
+    });
+    const maxPayloadBytes = o.maxPayloadBytes ?? WHITEBOARD_MAX_PAYLOAD_BYTES;
+    const now = o.now ?? (() => Date.now());
+    const send = (page: Page, event: LiveEvent) => page.send({ t: 'plugin', plugin: ctx.id, m: '', data: event });
+    const live = new LiveBoards({
+      store,
+      maxPayloadBytes,
+      now,
+      logger: ctx.logger,
+      send,
+      stored: (boardId, version, updatedAt) => ctx.broadcast({ t: 'changed', kind: 'updated', boardId, version, updatedAt }),
+      drew: (page, boardId) => ctx.audit.log(page.who, 'whiteboard.draw', { plugin: ctx.id, boardId }),
+      writeIntervalMs: o.writeIntervalMs ?? 1000,
+      handoverMs: o.handoverMs ?? 2000,
+      retryMs: o.retryMs ?? [1000, 5000, 15_000],
+    });
 
-      // The live board protocol (shared/contract.ts). While the plugin is off
-      // its windows are told so and nothing is applied.
-      const board = (p: Page, m: Inbound, run: (id: string) => void) => {
-        const id = str(m.board);
-        if (!id || !isValidBoardId(id)) return;
-        if (!ctx.enabled()) {
-          send(p, { t: 'unavailable', board: id, code: 'plugin_disabled' });
-          return;
+    ctx.dispose(() => live.stop());
+
+    const board = (m: Inbound, run: (id: string) => void) => {
+      const id = str(m.board);
+      if (!id || !isValidBoardId(id)) return;
+      run(id);
+    };
+    ctx.pages.on(LiveRequestType.Open, (p, m) => {
+      const request = openBoard.safeParse(m);
+      if (request.success) board(m, (id) => live.open(p, id, request.data.window));
+    });
+    ctx.pages.on(LiveRequestType.Close, (p, m) => board(m, (id) => live.get(id)?.leave(p)));
+    ctx.pages.on(LiveRequestType.Claim, (p, m) =>
+      board(m, (id) => {
+        const at = positionOf(m.at);
+        const session = live.get(id);
+        if (at && session) session.claim(p, at, Number.isSafeInteger(m.version) ? (m.version as number) : undefined);
+        else send(p, { t: 'claim', board: id, granted: false });
+      }),
+    );
+    ctx.pages.on(LiveRequestType.Take, (p, m) =>
+      board(m, (id) => {
+        const session = live.get(id);
+        if (session) session.take(p);
+        else send(p, { t: 'claim', board: id, granted: false });
+      }),
+    );
+    ctx.pages.on(LiveRequestType.Stroke, (p, m) =>
+      board(m, (id) => {
+        const n = m.n;
+        if (!Number.isSafeInteger(n) || (n as number) < 1 || !Array.isArray(m.elements)) return;
+        const session = live.get(id);
+        if (session) session.stroke(p, n as number, m.elements, m.appState);
+        else send(p, { t: 'refused', board: id, n: n as number, code: 'not_drawing' });
+      }),
+    );
+    ctx.pages.on(LiveRequestType.Release, (p, m) => board(m, (id) => live.get(id)?.release(p)));
+    ctx.pages.onOpen((p) => () => live.pageClosed(p));
+    ctx.http.api.get('/boards', async (c) => {
+      const machine = c.req.query('machine')?.trim() || undefined;
+      const workspace = c.req.query('workspace')?.trim() || undefined;
+      if (workspace && !machine) {
+        throw new Fail('bad_request', 400, 'workspace filter requires machine');
+      }
+      const boards = await store.list({ machine, workspace });
+      c.header('Cache-Control', 'no-store');
+      return c.json({ boards });
+    });
+
+    ctx.http.api.post('/boards', async (c) => {
+      const write = ctx.machines.captureWrites();
+      const body = await parseBoundedJson(c.req.raw, createBoardBodySchema, maxPayloadBytes);
+      const res = await write(
+        (body.workspaces ?? []).map((w) => w.machine),
+        () =>
+          store.create({
+            title: body.title,
+            data: body.data,
+            workspaces: body.workspaces,
+            nowMs: now(),
+          }),
+      );
+      if (!res.ok) {
+        if (res.reason === 'payload_too_large') {
+          throw new Fail('payload_too_large', 413, `whiteboard payload exceeds ${res.maxBytes} bytes`);
         }
-        run(id);
-      };
-      ctx.pages.on(LiveRequestType.Open, (p, m) =>
-        board(p, m, (id) => {
-          const token = str(m.window);
-          if (token && WINDOW_RE.test(token)) live.open(p, id, token);
-        }),
-      );
-      ctx.pages.on(LiveRequestType.Close, (p, m) => board(p, m, (id) => live.get(id)?.leave(p)));
-      ctx.pages.on(LiveRequestType.Claim, (p, m) =>
-        board(p, m, (id) => {
-          const at = positionOf(m.at);
-          const session = live.get(id);
-          if (at && session) session.claim(p, at, Number.isSafeInteger(m.version) ? (m.version as number) : undefined);
-          else send(p, { t: 'claim', board: id, granted: false });
-        }),
-      );
-      ctx.pages.on(LiveRequestType.Take, (p, m) =>
-        board(p, m, (id) => {
-          const session = live.get(id);
-          if (session) session.take(p);
-          else send(p, { t: 'claim', board: id, granted: false });
-        }),
-      );
-      ctx.pages.on(LiveRequestType.Stroke, (p, m) =>
-        board(p, m, (id) => {
-          const n = m.n;
-          if (!Number.isSafeInteger(n) || (n as number) < 1 || !Array.isArray(m.elements)) return;
-          const session = live.get(id);
-          if (session) session.stroke(p, n as number, m.elements, m.appState);
-          else send(p, { t: 'refused', board: id, n: n as number, code: 'not_drawing' });
-        }),
-      );
-      ctx.pages.on(LiveRequestType.Release, (p, m) => board(p, m, (id) => live.get(id)?.release(p)));
-      ctx.pages.onOpen((p) => () => live.pageClosed(p));
-      ctx.onEnabledChange((on) => {
-        if (!on) void live.stop((boardId) => ({ t: 'unavailable', board: boardId, code: 'plugin_disabled' }));
-      });
-
-      ctx.api.get('/boards', async (c) => {
-        const machine = c.req.query('machine')?.trim() || undefined;
-        const workspace = c.req.query('workspace')?.trim() || undefined;
-        if (workspace && !machine) {
-          throw new Fail('bad_request', 400, 'workspace filter requires machine');
+        if (res.reason === 'limit_exceeded') {
+          throw new Fail('limit_exceeded', 409, `whiteboard limit reached (${res.maxBoards})`);
         }
-        const boards = await store.list({ machine, workspace });
-        c.header('Cache-Control', 'no-store');
-        return c.json({ boards });
-      });
+        throw new Fail('read_only', 403, 'whiteboard database is read-only');
+      }
+      c.var.audit.boardId = res.board.id;
+      c.var.audit.bytes = res.board.bytes;
+      ctx.broadcast({ t: 'changed', kind: 'created', boardId: res.board.id, version: res.board.version });
+      c.header('Cache-Control', 'no-store');
+      return c.json(res.board, 201);
+    });
 
-      ctx.api.post('/boards', ctx.mutating('create'), async (c) => {
-        const body = await parseBoundedJson(c.req.raw, createBoardBodySchema, maxPayloadBytes);
-        const res = await store.create({
-          title: body.title,
-          data: body.data,
-          workspaces: body.workspaces,
-          nowMs: now(),
+    // An open board is read from its session, with the place in it the
+    // scene is at: the strokes after it reach the reader over /ws.
+    ctx.http.api.get('/boards/:boardId', async (c) => {
+      const boardId = requireBoardId(c.req.param('boardId'));
+      const scene = await live.get(boardId)?.read();
+      const board = scene ? await store.summary(boardId) : await store.get(boardId);
+      if (!board) throw new Fail('not_found', 404, 'whiteboard not found');
+      c.header('Cache-Control', 'no-store');
+      return c.json(scene ? { ...board, data: scene.data, bytes: scene.bytes, live: scene.at } : board);
+    });
+
+    // Images go apart from strokes, so a stroke never carries one again.
+    // An image is kept for an open board and stored with the elements
+    // that reference it.
+    ctx.http.api.put('/boards/:boardId/files/:fileId', async (c) => {
+      const boardId = requireBoardId(c.req.param('boardId'));
+      const fileId = requireFileId(c.req.param('fileId'));
+      const file = await parseBoundedJson(c.req.raw, boardFileSchema, maxPayloadBytes);
+      if (file.id !== fileId) throw new Fail('bad_request', 400, 'file id mismatch');
+      const session = live.get(boardId);
+      const res = session ? session.putFile(file) : 'not_open';
+      if (res === 'not_open') throw new Fail('not_open', 409, 'whiteboard not open');
+      if (res === 'too_large') throw new Fail('payload_too_large', 413, `whiteboard payload exceeds ${maxPayloadBytes} bytes`);
+      c.var.audit.boardId = boardId;
+      return c.json({ ok: true });
+    });
+
+    ctx.http.api.get('/boards/:boardId/files/:fileId', async (c) => {
+      const boardId = requireBoardId(c.req.param('boardId'));
+      const fileId = requireFileId(c.req.param('fileId'));
+      const session = live.get(boardId);
+      const files = session ? undefined : (await store.get(boardId))?.data.files;
+      const file = session
+        ? (await session.read(), session.file(fileId))
+        : files && Object.hasOwn(files, fileId)
+          ? files[fileId]
+          : undefined;
+      if (!file) throw new Fail('not_found', 404, 'whiteboard file not found');
+      c.header('Cache-Control', 'no-store');
+      return c.json(file);
+    });
+
+    ctx.http.api.put('/boards/:boardId/title', async (c) => {
+      const boardId = requireBoardId(c.req.param('boardId'));
+      const body = await parseBoundedJson(c.req.raw, renameBoardBodySchema, WHITEBOARD_MAX_META_BODY_BYTES);
+      const res = await store.rename(boardId, body.title, now());
+      if (!res.ok) {
+        if (res.reason === 'not_found') throw new Fail('not_found', 404, 'whiteboard not found');
+        throw new Fail('read_only', 403, 'whiteboard database is read-only');
+      }
+      if (res.changed) {
+        ctx.broadcast({
+          t: 'changed',
+          kind: 'renamed',
+          boardId: res.board.id,
+          version: res.board.version,
+          updatedAt: res.board.updatedAt,
         });
-        if (!res.ok) {
-          if (res.reason === 'payload_too_large') {
-            throw new Fail('payload_too_large', 413, `whiteboard payload exceeds ${res.maxBytes} bytes`);
-          }
-          if (res.reason === 'limit_exceeded') {
-            throw new Fail('limit_exceeded', 409, `whiteboard limit reached (${res.maxBoards})`);
-          }
-          throw new Fail('read_only', 403, 'whiteboard database is read-only');
-        }
-        c.var.audit.boardId = res.board.id;
-        c.var.audit.bytes = res.board.bytes;
-        ctx.broadcast({ t: 'changed', kind: 'created', boardId: res.board.id, version: res.board.version });
-        c.header('Cache-Control', 'no-store');
-        return c.json(res.board, 201);
-      });
+      }
+      c.header('Cache-Control', 'no-store');
+      return c.json(res.board);
+    });
 
-      // An open board is read from its session, with the place in it the
-      // scene is at: the strokes after it reach the reader over /ws.
-      ctx.api.get('/boards/:boardId', async (c) => {
-        const boardId = requireBoardId(c.req.param('boardId'));
-        const scene = await live.get(boardId)?.read();
-        const board = scene ? await store.summary(boardId) : await store.get(boardId);
-        if (!board) throw new Fail('not_found', 404, 'whiteboard not found');
-        c.header('Cache-Control', 'no-store');
-        return c.json(scene ? { ...board, data: scene.data, bytes: scene.bytes, live: scene.at } : board);
-      });
+    ctx.http.api.put('/boards/:boardId/workspaces', async (c) => {
+      const boardId = requireBoardId(c.req.param('boardId'));
+      const write = ctx.machines.captureWrites();
+      const body = await parseBoundedJson(c.req.raw, bindWorkspacesBodySchema, WHITEBOARD_MAX_META_BODY_BYTES);
+      const res = await write(
+        body.workspaces.map((w) => w.machine),
+        () => store.setWorkspaces(boardId, { ...body, nowMs: now() }),
+      );
+      if (!res.ok) {
+        if (res.reason === 'bindings_conflict') throw new Fail('bindings_conflict', 409, 'whiteboard bindings changed');
+        if (res.reason === 'not_found') throw new Fail('not_found', 404, 'whiteboard not found');
+        throw new Fail('read_only', 403, 'whiteboard database is read-only');
+      }
+      c.var.audit.workspaces = res.workspaces.length;
+      ctx.broadcast({ t: 'changed', kind: 'bindings', boardId: res.id, version: res.version });
+      c.header('Cache-Control', 'no-store');
+      const { ok: _ok, ...summary } = res;
+      return c.json(summary);
+    });
 
-      // Images go apart from strokes, so a stroke never carries one again.
-      // An image is kept for an open board and stored with the elements
-      // that reference it.
-      ctx.api.put('/boards/:boardId/files/:fileId', ctx.mutating('file'), async (c) => {
-        const boardId = requireBoardId(c.req.param('boardId'));
-        const fileId = requireFileId(c.req.param('fileId'));
-        const file = await parseBoundedJson(c.req.raw, boardFileSchema, maxPayloadBytes);
-        if (file.id !== fileId) throw new Fail('bad_request', 400, 'file id mismatch');
-        const session = live.get(boardId);
-        const res = session ? session.putFile(file) : 'not_open';
-        if (res === 'not_open') throw new Fail('not_open', 409, 'whiteboard not open');
-        if (res === 'too_large') throw new Fail('payload_too_large', 413, `whiteboard payload exceeds ${maxPayloadBytes} bytes`);
-        c.var.audit.boardId = boardId;
-        return c.json({ ok: true });
-      });
+    ctx.http.api.delete('/boards/:boardId', async (c) => {
+      const boardId = requireBoardId(c.req.param('boardId'));
+      const res = await store.delete(boardId);
+      if (!res.ok) {
+        if (res.reason === 'not_found') throw new Fail('not_found', 404, 'whiteboard not found');
+        throw new Fail('read_only', 403, 'whiteboard database is read-only');
+      }
+      live.deleted(res.id);
+      ctx.broadcast({ t: 'changed', kind: 'deleted', boardId: res.id });
+      c.header('Cache-Control', 'no-store');
+      return c.json({ ok: true, id: res.id });
+    });
 
-      ctx.api.get('/boards/:boardId/files/:fileId', async (c) => {
-        const boardId = requireBoardId(c.req.param('boardId'));
-        const fileId = requireFileId(c.req.param('fileId'));
-        const session = live.get(boardId);
-        const files = session ? undefined : (await store.get(boardId))?.data.files;
-        const file = session
-          ? (await session.read(), session.file(fileId))
-          : files && Object.hasOwn(files, fileId)
-            ? files[fileId]
-            : undefined;
-        if (!file) throw new Fail('not_found', 404, 'whiteboard file not found');
-        c.header('Cache-Control', 'no-store');
-        return c.json(file);
+    if (!ctx.settings.path)
+      ctx.machines.onForget(async (machine) => {
+        await store.forgetMachine(machine);
       });
-
-      ctx.api.put('/boards/:boardId/title', ctx.mutating('rename'), async (c) => {
-        const boardId = requireBoardId(c.req.param('boardId'));
-        const body = await parseBoundedJson(c.req.raw, renameBoardBodySchema, WHITEBOARD_MAX_META_BODY_BYTES);
-        const res = await store.rename(boardId, body.title, now());
-        if (!res.ok) {
-          if (res.reason === 'not_found') throw new Fail('not_found', 404, 'whiteboard not found');
-          throw new Fail('read_only', 403, 'whiteboard database is read-only');
-        }
-        if (res.changed) {
-          ctx.broadcast({
-            t: 'changed',
-            kind: 'renamed',
-            boardId: res.board.id,
-            version: res.board.version,
-            updatedAt: res.board.updatedAt,
-          });
-        }
-        c.header('Cache-Control', 'no-store');
-        return c.json(res.board);
-      });
-
-      ctx.api.put('/boards/:boardId/workspaces', ctx.mutating('bind'), async (c) => {
-        const boardId = requireBoardId(c.req.param('boardId'));
-        const body = await parseBoundedJson(c.req.raw, bindWorkspacesBodySchema, WHITEBOARD_MAX_META_BODY_BYTES);
-        const res = await store.setWorkspaces(boardId, { ...body, nowMs: now() });
-        if (!res.ok) {
-          if (res.reason === 'bindings_conflict') throw new Fail('bindings_conflict', 409, 'whiteboard bindings changed');
-          if (res.reason === 'not_found') throw new Fail('not_found', 404, 'whiteboard not found');
-          throw new Fail('read_only', 403, 'whiteboard database is read-only');
-        }
-        c.var.audit.workspaces = res.workspaces.length;
-        ctx.broadcast({ t: 'changed', kind: 'bindings', boardId: res.id, version: res.version });
-        c.header('Cache-Control', 'no-store');
-        const { ok: _ok, ...summary } = res;
-        return c.json(summary);
-      });
-
-      ctx.api.delete('/boards/:boardId', ctx.mutating('delete'), async (c) => {
-        const boardId = requireBoardId(c.req.param('boardId'));
-        const res = await store.delete(boardId);
-        if (!res.ok) {
-          if (res.reason === 'not_found') throw new Fail('not_found', 404, 'whiteboard not found');
-          throw new Fail('read_only', 403, 'whiteboard database is read-only');
-        }
-        live.deleted(res.id);
-        ctx.broadcast({ t: 'changed', kind: 'deleted', boardId: res.id });
-        c.header('Cache-Control', 'no-store');
-        return c.json({ ok: true, id: res.id });
-      });
-
-      ctx.onForget((machine) => {
-        void store
-          .forgetMachine(machine)
-          .then((removed) => {
-            if (removed > 0) ctx.broadcast({ t: 'changed', kind: 'bindings', boardId: '' });
-          })
-          .catch((e) => ctx.logger(`whiteboard forget ${machine}: ${(e as Error).message}`));
-      });
-
-      // The hub stopping stores what the sessions hold before the store closes.
-      ctx.service('store', async (signal) => {
-        await new Promise<void>((resolve) => {
-          if (signal.aborted) resolve();
-          else signal.addEventListener('abort', () => resolve(), { once: true });
-        });
-        await live.stop();
-        await store.close?.();
-      });
-    },
+    ctx.machines.subscribe({
+      forgotten: () => ctx.broadcast({ t: 'changed', kind: 'bindings', boardId: '' }),
+    });
   });
 }
+
+export { whiteboardPlugin as createPlugin };
+export { operations } from './state-worker.ts';

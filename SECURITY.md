@@ -5,7 +5,7 @@
 **Pair a device only if you would give its holder a shell on the hub host and every connected machine.** Trust is all or nothing: there are no roles, scopes or restricted devices.
 
 - Every paired device, phones included, can run programs, manage machines, change settings and pair other devices. A client that shows fewer controls still has the same access.
-- Every plugin is compiled into its host and runs with the host's full access. Switching a plugin off controls availability and does not isolate its code.
+- Installing a ZIP grants its code the account’s access, including execution on connected nodes for machine entries and workbench access for UI entries. Install only packages from sources you trust. The processes provide fault isolation. Package checksums detect corruption and identify the installed bytes. They do not authenticate the publisher.
 - A program running as the hub's operating system account can use its local sockets, edit its files and use its SSH connections.
 
 Use separate accounts and hubs for people who should have different access.
@@ -41,7 +41,11 @@ Terminal input and quick approvals are never replayed after a disconnect. A lost
 
 ### Desktop and web content
 
-The desktop shell serves the installed UI to sandboxed, context-isolated windows. The main process validates senders, origins and payloads before handing out native operations.
+The desktop shell serves the installed UI to sandboxed, context-isolated windows. The main process validates senders, origins and payloads before handing out native operations. Only the registered workbench top frame can request a local extension port. Main checks the installed extension ID before transferring the direct port. Workspace extension traffic uses the hub’s private child pipes and opens no additional listener.
+
+For HTTP requests and channel opens, the shell and hub reject malformed paths and paths whose raw, router-decoded and fully decoded forms disagree on the destination. The shell serves only declared files and navigation paths outside `/api`, on GET or HEAD without an upgrade. The built-in hub owns `/api/ui` and its descendants, including upgrades. If that hub is starting or disconnected, the request fails locally. All remaining requests go to the hub bound to the window, over its authenticated hublink session for a remote hub.
+
+A remote window gets a read-only view of local capabilities such as dictation. Its **Restart Plugins** command affects only the remote hub. The isolated [VS Code](docs/features/05-vscode-panes.md) partition may access only the proxy, status and start routes for its bound machine, with the methods allowed by the installed app. The shell blocks the workbench’s port proxy. A remote declaration cannot expand this access. The hub reserves these routes across plugin removal and replacement so unrelated handlers cannot inherit workbench access.
 
 A detached tab inherits the opener's origin and may inherit its preload. Neither grants it native IPC or a hub MessagePort. The desktop bridge accepts calls only from the main window’s registered top frame. It resolves a child as a target only after verifying the opener. The hub channel also accepts frames of registered program windows on their own hub origin and isolated VS Code guests through their separate origin and machine checks. Unknown senders and unregistered frame trees are denied.
 
@@ -52,6 +56,20 @@ The child disallows scripts, embedded content and further popups. First-party UI
 [Browser panes](docs/features/32-browser-and-ports.md) run without the app preload and cannot navigate to the app's origin. Web Apps use distinct profile partitions. A layout describes known objects and cannot create a partition or start a port forward. Forwards listen on loopback, where other processes on the desktop host may reach them. [VS Code](docs/features/05-vscode-panes.md) extensions and a workspace's tools can execute code on the machine.
 
 Treat Markdown, terminal links, output and filenames as untrusted. Rendering sanitizes active content, and displaying a target never opens it or copies it. Review a paste before sending it to a shell.
+
+### Plugin installation
+
+The local CLI requires ownership of the hub lock or the private package control endpoint and its startup secret. The endpoint has no TCP or paired-device route. Settings uses the same installer through the authenticated hub API. Paired devices can manage packages on a headless hub. A published desktop exposes a read-only workspace inventory to its peers. For API requests, only the desktop transport may inspect archives locally or modify that desktop’s catalog.
+
+ZIP validation bounds compressed and expanded bytes, rejects unexpected files and links, checks the central and local names, checksums and module digests, and never extracts a supplied pathname. The installer reads declarative metadata without importing plugin code.
+
+The packer can sign the manifest and its executable digests with Ed25519. Installation and startup verify the signature and all module hashes. The signer fingerprint is a key identifier. Users establish trust by checking it independently. An update cannot replace an accepted key or drop the signature. Invalid and incomplete signatures are rejected. Unsigned external packages require separate approval bound to the exact ZIP digest or the reviewed set of digests. The desktop repeats the warning before accepting that approval. Defaults embedded in a build inherit the build’s trust on first use.
+
+Only the build selects default installations and supplies their pinned digests. The hub checks the private directory against those pins. Additional folders are discovery inputs. The installer reopens regular files without following ZIP symlinks and rechecks digests and signatures at installation. Changing the selected dependencies invalidates approval. Only a connection able to install on a host can browse or change its plugin sources.
+
+The desktop reviews immutable bytes locally before sending them to the selected hub. A reviewed write checks the destination, catalog and current and pending releases before publication. A changed catalog requires fresh review. The renderer and local utility process obtain modules only from the built-in hub over its desktop connection. A remote workspace cannot supply executable code to a paired desktop. The local catalog must approve the same archive digest.
+
+A hub can already run programs under the account of each machine it reaches. Its [approved plugins](docs/deployment.md#installing-plugins) use the existing local or SSH node connection. The node accepts only declared actions of the release admitted for that session. It validates the host API range and bounded inventory, verifies transferred bytes before publication and checks the loaded bytes again in the worker. Cache paths separate hubs, IDs and releases. A cached file alone grants no admission.
 
 ### Machines, files and downloads
 
@@ -123,7 +141,7 @@ The [legacy terminal core](docs/features/21-terminal-core.md) ships with pinned 
 
 ## Desktop layout delegation
 
-The [inspection plugin](docs/reference.md#local-layout-inspection) requires an explicit launch pipe (`--layout-stdio` or `--layout-mcp`) and one native confirmation before serving requests. Once confirmed, the launcher receives all layout inspection capabilities (reads, pane activity, plugin listing and switches, sidebar visibility, frame timing and window screenshots) until the user stops sharing, the launch pipes close (the launcher and any process it handed them to are gone), or the window, workspace, hub or paired device session ends. Results already delivered remain with the launcher. Screenshot masking may miss credentials in images, embedded views or fast-changing content.
+The [inspection plugin](docs/reference.md#local-layout-inspection) requires an explicit launch pipe (`--layout-stdio` or `--layout-mcp`) and one native confirmation before serving requests. Once confirmed, the launcher receives all layout inspection capabilities (reads, pane activity, plugin listing and switches, sidebar visibility, frame timing and window screenshots) until the user stops sharing, the launch pipes close (the launcher and any process it handed them to are gone), or the window, workspace, hub or paired device session ends. The launcher cannot confirm a plugin restart or a switch that requires interactive confirmation. Results already delivered remain with the launcher. Screenshot masking may miss credentials in images, embedded views or fast-changing content.
 
 ## Isolated development inspection
 

@@ -10,7 +10,6 @@ import {
   redactProxyUrl,
   resolveProxy,
   subprocessProxyEnv,
-  useEnvProxy,
 } from './proxy.ts';
 
 test("the proxy settings: the user's, lower case first, loopback never proxied", () => {
@@ -29,10 +28,6 @@ test("the proxy settings: the user's, lower case first, loopback never proxied",
     ALL_PROXY: 'http://all:8080',
     NO_PROXY: 'localhost,.localhost,127.0.0.1,::1',
   });
-});
-
-test('Bun sets nothing: its fetch reads the environment itself', () => {
-  expect(useEnvProxy({ HTTPS_PROXY: 'http://127.0.0.1:9' })).toBe(false);
 });
 
 test('resolveProxy enforces protocol precedence, ALL_PROXY fallback, loopback bypass and fail-closed schemes', () => {

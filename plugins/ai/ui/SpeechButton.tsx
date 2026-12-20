@@ -1,13 +1,12 @@
-// Microphone dictation buttons (MicButton) for Chat Composers and Terminal
-// pane headers when plugins.ai.enabled is on and dictation has a model (purpose.ai.speech).
-import { useSettings } from '@host/settings';
+// The window's local hub owns dictation, including in remote workspaces.
+import { useDictationAvailable } from './available';
 import type { ComposerSpeechProps } from '@workspace/session-views/conversation/aiHooks';
 import { useTerminalAiHooks } from '@host/terminalHooks';
 import type { HeaderActionsComponent } from '@host/contributions';
 import { MicButton } from './MicButton';
 
 export function SpeechButton({ targetId, label, disabled, viewOnly }: ComposerSpeechProps) {
-  const speechEnabled = useSettings((s) => Boolean(s.values['purpose.ai.speech']?.value));
+  const speechEnabled = useDictationAvailable();
 
   if (!speechEnabled || viewOnly) return null;
   return <MicButton kind="chat" id={targetId} target={() => ({ kind: 'chat', id: targetId, label })} disabled={disabled} />;
@@ -16,7 +15,7 @@ export function SpeechButton({ targetId, label, disabled, viewOnly }: ComposerSp
 /** Terminal pane header mic button so voice dictation works without
  * push-to-talk's keys (ai.pushToTalk), or with them unbound. */
 export const TerminalSpeechButton: HeaderActionsComponent = ({ m, terminal }) => {
-  const speechEnabled = useSettings((s) => Boolean(s.values['purpose.ai.speech']?.value));
+  const speechEnabled = useDictationAvailable();
   const id = `${m}\0${terminal}`;
   const target = useTerminalAiHooks((s) => s.targets[id]);
 

@@ -4,7 +4,7 @@ import {
   WEB_APP_USER_AGENTS as BROWSER_USER_AGENT_MODES,
   DEFAULT_WEB_APP_USER_AGENT as DEFAULT_BROWSER_USER_AGENT_MODE,
   type WebAppUserAgent as BrowserUserAgentMode,
-} from '../../plugins/browser/shared/contract';
+} from '../../plugins/webapps/shared/contract';
 import { APP_HOST, DNS_LABEL_RE, HUB_PARTITION_PREFIX } from './origin';
 
 // Only the owned hub may be shown in native windows. External HTTP(S) links
@@ -178,7 +178,7 @@ export function isValidProfileId(id: string): boolean {
 
 /** Returns `persist:profile-<id>` for a syntactically valid profile id, or
  * undefined otherwise. Callers must also verify whitelist membership against
- * the built-in Hub's `/api/web-apps` before creating a view. */
+ * the built-in Hub's `/api/ui/web-apps` before creating a view. */
 export function profilePartition(id: string): string | undefined {
   return isValidProfileId(id) ? `${PROFILE_PARTITION_PREFIX}${id}` : undefined;
 }
@@ -246,7 +246,7 @@ const normalizeHost = (host: string) => host.toLowerCase().replace(/\.+$/, '');
  * spellings); a URL or origin that does not read counts as the app's, so that
  * nothing is taken for another page by mistake. The same rule as the UI's
  * (renderer/src/lib/webUrl.ts isOwnAddress) and the hub's
- * (plugins/browser/hub/webapps/url.ts isHubAddress), run against
+ * (plugins/webapps/hub/url.ts isHubAddress), run against
  * spec/vectors/app-address.json. */
 export function leadsToHub(url: string, origin: string): boolean {
   try {
@@ -305,7 +305,7 @@ export function allowGuestPermission(permission: string): boolean {
 }
 
 /** The user agents a browser session may have (WEB_APP_USER_AGENTS of
- * plugins/browser/shared/contract.ts): `standard` is Chromium's without
+ * plugins/webapps/shared/contract.ts): `standard` is Chromium's without
  * `Electron/…` and the app's name, what every partition has unless a Web App's
  * own profile asks for `embedded`, which keeps `Electron/…` (never the app's
  * name). A session has one of them for every page, frame, redirect and

@@ -432,10 +432,6 @@ const GROUP_TITLE: Record<Group, MessageKey> = {
   untracked: 'git.group.untracked',
 };
 
-/** The paths a file's unstaging names: a rename's old path too (else its
- * deletion stays staged). */
-export const unstagePaths = (f: StatusFile) => (f.orig ? [f.path, f.orig] : [f.path]);
-
 /** What a group's Stage All and Unstage All send: the whole index or
  * working tree when the group is all of it (no paths to list, however
  * many; only tracked files while untracked ones are shown apart), else

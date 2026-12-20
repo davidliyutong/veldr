@@ -276,11 +276,11 @@ test('machine snapshots validate shape and version and are isolated by connectio
     a = {},
     b = {},
     snapshot = price();
-  expect(cache.offer(a, snapshot.version)).toBe(false);
-  expect(() => cache.offer(a, snapshot.version, price(3).providers)).toThrow();
-  expect(cache.offer(a, snapshot.version, snapshot.providers)).toBe(true);
-  expect(cache.select(a, snapshot.version)?.version).toBe(snapshot.version);
-  expect(() => cache.select(b, snapshot.version)).toThrow();
-  for (const v of [price(3), price(4)]) cache.offer(a, v.version, v.providers);
-  expect(cache.offer(a, snapshot.version)).toBe(false);
+  expect(cache.offer(a, 1, snapshot.version)).toBe(false);
+  expect(() => cache.offer(a, 1, snapshot.version, price(3).providers)).toThrow();
+  expect(cache.offer(a, 1, snapshot.version, snapshot.providers)).toBe(true);
+  expect(cache.select(a, 1, snapshot.version)?.snapshot.version).toBe(snapshot.version);
+  expect(() => cache.select(b, 1, snapshot.version)).toThrow();
+  for (const v of [price(3), price(4)]) cache.offer(a, 1, v.version, v.providers);
+  expect(cache.offer(a, 1, snapshot.version)).toBe(false);
 });

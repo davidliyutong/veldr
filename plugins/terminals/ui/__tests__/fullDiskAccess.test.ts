@@ -50,10 +50,22 @@ const mac: DesktopShell = {
 };
 
 const defs: SettingDef[] = [
-  { key: 'terminal.fontSize', type: 'number', default: 13, min: 6, max: 40, scope: 'app', section: 'terminal', group: 'text', order: 20 },
-  { key: 'terminal.cursorBlink', type: 'bool', default: true, scope: 'app', section: 'terminal', group: 'cursor', order: 60 },
-  { key: 'notifications.sound', type: 'bool', default: true, scope: 'app', section: 'notifications', order: 10 },
   {
+    owner: 'ui',
+    key: 'terminal.fontSize',
+    type: 'number',
+    default: 13,
+    min: 6,
+    max: 40,
+    scope: 'app',
+    section: 'terminal',
+    group: 'text',
+    order: 20,
+  },
+  { owner: 'ui', key: 'terminal.cursorBlink', type: 'bool', default: true, scope: 'app', section: 'terminal', group: 'cursor', order: 60 },
+  { owner: 'ui', key: 'notifications.sound', type: 'bool', default: true, scope: 'app', section: 'notifications', order: 10 },
+  {
+    owner: 'backend',
     key: 'codeServer.install',
     type: 'enum',
     enum: ['push', 'existing'],

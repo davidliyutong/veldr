@@ -1,3 +1,8 @@
+// @covers-plugin usage pricing ai
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { PluginsDocument } from '../../../packages/hub-contract/src/plugins';
+import { switchHot } from '../../../e2e/harness/settings';
 import { execFileSync } from 'node:child_process';
 import { paths, repoRoot } from '../../../e2e/harness/paths';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -78,10 +83,74 @@ test('AI usage retains recorded charges when a custom rate changes', async ({ ap
 
   seedCost(instance, '2');
   // The user's price for the model: $1 in, $0.5 cached, $10 out → $2.
-  await instance.api('PUT', '/api/settings', { key: 'pricing.prices', value: ['claude-opus-5-5 1 0.5 10'] });
+  await instance.api('PUT', '/api/backend/settings', { key: 'pricing.prices', value: ['claude-opus-5-5 1 0.5 10'] });
   const after = await instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0');
   expect(after.rows).toEqual([expect.objectContaining({ cost: 8, priced: true, priceBasis: expect.arrayContaining(['exact', 'user']) })]);
   await expect(panel).toContainText('Claude $8.00');
+});
+
+test('AI and usage stay live when pricing is withdrawn and reprice after publication', async ({ app, instance }) => {
+  const server = createServer((req, res) => {
+    if (req.url !== '/v1/chat/completions') {
+      res.writeHead(404).end();
+      return;
+    }
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        model: 'quoted-test',
+        choices: [{ message: { role: 'assistant', content: 'ok' } }],
+        usage: { prompt_tokens: 100, completion_tokens: 50 },
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const doc = () => instance.api<PluginsDocument>('GET', '/api/plugins');
+  const consumers = (d: PluginsDocument) => d.plugins.filter((p) => p.id === 'ai' || p.id === 'usage').map((p) => p.state);
+  const set = (key: string, value: unknown) => instance.api('PUT', '/api/backend/settings', { key, value });
+  const totals = async () =>
+    (await instance.api<{ totals: { requests: number; costUsdMicros: number } }>('GET', '/api/p/ai/usage?range=all')).totals;
+  const run = (text: string) => instance.api('POST', '/api/p/ai/run', { task: 'explain', text });
+  const cost = () => instance.api<Cost>('GET', '/api/p/usage/cost?days=7&tz=0');
+  try {
+    await set('usage.refresh', 'manual');
+    await set('pricing.prices', ['quoted-test 10 1 20']);
+    await switchHot(instance, 'ai', true);
+    const provider = await instance.api<{ id: string }>('POST', '/api/p/providers', {
+      type: 'openai-compatible',
+      name: 'Cost Test',
+      baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1',
+      apiKey: 'fixture-only',
+    });
+    await set('purpose.ai.explain', provider.id + '/quoted-test');
+    const before = await doc();
+    expect(consumers(before)).toEqual([expect.objectContaining({ kind: 'active' }), expect.objectContaining({ kind: 'active' })]);
+    await switchHot(instance, 'pricing', false);
+    seedCost(instance);
+    expect((await cost()).rows[0]).toMatchObject({ input: 1_000_000, cost: 0, priced: false });
+    expect(await run('no quote')).toMatchObject({ text: 'ok' });
+    expect(await totals()).toMatchObject({ requests: 1, inputTokens: 100, outputTokens: 50, costUsdMicros: 0 });
+    expect(consumers(await doc())).toEqual(consumers(before));
+    const panel = await showPanel(app, 'AI Usage');
+    await expect(panel.locator('[data-pricing-off]')).toBeVisible();
+    await expect(panel.locator('[data-ai-usage-summary]')).toBeVisible();
+    await switchHot(instance, 'pricing', true);
+    await expect(panel.locator('[data-pricing-off]')).toHaveCount(0);
+    await expect(panel).toContainText('Claude $6.00');
+    expect((await cost()).rows[0]).toMatchObject({ cost: 6, priced: true });
+    expect(await run('fresh quote')).toMatchObject({ text: 'ok' });
+    await expect.poll(totals).toMatchObject({ requests: 2, costUsdMicros: 4000 });
+    const after = await doc();
+    expect([after.generation, after.bootId, consumers(after)]).toEqual([before.generation, before.bootId, consumers(before)]);
+    await switchHot(instance, 'ai', false);
+    await expect(panel.locator('[data-ai-usage-summary]')).toHaveCount(0);
+    await switchHot(instance, 'ai', true);
+    await expect(panel.locator('[data-ai-usage-summary]')).toBeVisible();
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test('AI usage reads OpenCode’s database on the machine, its steps at the cost OpenCode recorded', async ({ instance }) => {

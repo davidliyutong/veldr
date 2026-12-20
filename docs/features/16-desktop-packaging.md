@@ -20,7 +20,7 @@ Local requests use the same stream priorities as remote connections so bulk tran
 
 ### The UI's files
 
-The shell carries the built web UI and serves it to every window itself, from `app.asar/ui`; no hub carries the UI. A remote hub's windows get the same files at their own origin, so a hub of another release never decides what this app's pages run ([46](46-remote-mode.md)). Which requests are the shell's is `isShellAsset` of `backend/kernel/ownership.ts`. Without the UI's files the app reports it and does not start; packaging refuses such an app too.
+The shell serves the built web UI from `app.asar/ui` at each window’s own origin. This prevents a [paired hub](46-remote-mode.md) from selecting code the desktop runs. Reserve navigation and static files explicitly, and allow the fallback to `index.html` only for navigation. The packaged UI and development server share the [path declarations](../../packages/desktop-contract/src/shellPaths.ts). Packaging and startup both require the UI files.
 
 ### Hub lifetime is tied to the shell
 

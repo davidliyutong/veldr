@@ -1,5 +1,5 @@
 // Desktop Web Apps partition whitelist, cleanup, and favicon cache tests (PLAN.md §13 Step 2):
-// - Strict profile whitelist synced from built-in Hub `/api/web-apps`.
+// - Strict profile whitelist synced from built-in Hub `/api/ui/web-apps`.
 // - Refuses unknown and deleted profiles; allows default `persist:browser`.
 // - Deleting a profile clears its partition (callback + `<userData>/Partitions/profile-<id>`).
 // - Startup preserves unlisted partitions. Explicit deletion checks identity before and after clearing.
@@ -51,7 +51,7 @@ test('parseWebAppsProfileIds validates IDs and enforces 64-profile cap', () => {
 });
 
 test(
-  'ProfileWhitelist syncs from /api/web-apps, refuses unknown/deleted profiles, retains unlisted partitions on startup, and clears deleted partitions',
+  'ProfileWhitelist syncs from /api/ui/web-apps, refuses unknown/deleted profiles, retains unlisted partitions on startup, and clears deleted partitions',
   withTempDir(async (userData) => {
     const partDir = join(userData, 'Partitions');
     mkdirSync(join(partDir, 'profile-work'), { recursive: true });
@@ -72,7 +72,7 @@ test(
     const wl = new ProfileWhitelist({
       hub: {
         fetch: async (path) => {
-          assert.equal(path, '/api/web-apps?cleanup=explicit');
+          assert.equal(path, '/api/ui/web-apps?cleanup=explicit');
           if (!hubOk) return { ok: false, json: async () => ({}) };
           return {
             ok: true,
@@ -117,11 +117,11 @@ test(
     assert.equal(existsSync(join(partDir, 'code-local_local')), true, 'code partition preserved');
     assert.equal(existsSync(outside), true, 'symlink target untouched');
 
-    // deletePartition refuses while profile is still active in /api/web-apps.
+    // deletePartition refuses while profile is still active in /api/ui/web-apps.
     assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
     assert.equal(existsSync(join(partDir, 'profile-work')), true);
 
-    // After removing `work` from /api/web-apps, deletePartition clears its partition and marks it deleted.
+    // After removing `work` from /api/ui/web-apps, deletePartition clears its partition and marks it deleted.
     hubProfiles = ['personal'];
     await wl.sync();
     assert.deepEqual(removedCallbacks, []);
@@ -444,6 +444,34 @@ test('a second sync during a pending profile read rechecks the whitelist', async
   assert.deepEqual(published, [[]]);
   assert.equal(wl.resolve('work').ok, false);
 });
+
+test(
+  'plugin retirement preserves the last verified catalog until publication',
+  withTempDir(async (userDataDir) => {
+    let current: string | undefined = 'work';
+    const disabled: string[] = [];
+    const wl = new ProfileWhitelist({
+      userDataDir,
+      onProfileDisabled: (id) => disabled.push(id),
+      hub: {
+        fetch: async () =>
+          current
+            ? Response.json({ version: 1, profiles: [{ id: current }], apps: [] })
+            : Response.json({ error: 'plugin_unavailable' }, { status: 503 }),
+      },
+    });
+    await wl.sync();
+    current = undefined;
+
+    assert.deepEqual(await wl.sync(), { ok: false, profiles: ['work'] });
+    assert.equal(wl.resolve('work').ok, true);
+    assert.deepEqual(disabled, []);
+    current = 'home';
+    await wl.sync();
+    assert.deepEqual(wl.list(), ['home']);
+    assert.equal(wl.resolve('work').ok, false);
+  }),
+);
 
 test(
   'a failed refresh disables live profiles without clearing their storage and recovery permits new views',

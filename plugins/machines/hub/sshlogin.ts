@@ -18,13 +18,14 @@
 // password), so a changed password is never offered twice and no account
 // is locked out by retries.
 import { randomBytes } from 'node:crypto';
-import type { Audit, Who } from '../../../backend/kernel/audit.ts';
-import { Fail, failOf } from '../../../backend/kernel/fail.ts';
-import type { Spec } from '../../../backend/kernel/machines/spec.ts';
-import { TRUST_HOST_KEY, type Askpass, type LoginResult, type Prompt } from '../../../backend/kernel/machines/transport/askpass.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import type { SSHSecrets, SSHUse } from '../../vault/hub/ops/ssh.ts';
-import type { SSHSecret } from '../../vault/hub/store.ts';
+import type { Audit, Who } from '../../../backend/plugin-api/log.ts';
+import { Fail, failOf } from '../../../backend/plugin-api/errors.ts';
+import type { Spec } from '../../../backend/plugin-api/machines.ts';
+import { TRUST_HOST_KEY, type Askpass, type LoginResult, type Prompt } from '../../../backend/plugin-api/owned/machines.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { Pending } from '../../../backend/plugin-api/async.ts';
+import type { ServiceRef } from '../../../backend/plugin-api/plugin.ts';
+import type { SSHSecret, SSHSecrets, SSHUse } from '../../vault/hub/contract.ts';
 import { isSecretKind, type SecretKind, type SecretStatus } from '../shared/contract.ts';
 
 /** What a page is asked or told next: ssh's prompt to answer (remember:
@@ -46,8 +47,7 @@ export type LoginStep =
 
 export interface SSHLoginsOptions {
   askpass: Askpass;
-  /** The vault's part; undefined when the hub has none. */
-  secrets: () => SSHSecrets | undefined;
+  secrets: ServiceRef<SSHSecrets>;
   audit: Audit;
   logger: Logger;
   /** How long a prompt waits for the page's answer. */
@@ -68,6 +68,7 @@ interface Login {
   pending?: { prompt: Prompt; resolve: (v: string | null) => void; timer: ReturnType<typeof setTimeout> };
   /** The answers to keep once ssh has authenticated, one per prompt. */
   remember: SSHSecret[];
+  vault?: ServiceRef<SSHSecrets>;
   done?: Extract<LoginStep, { done: true }>;
   wake?: () => void;
 }
@@ -77,6 +78,7 @@ export const MAX_ANSWER = 4 << 10;
 
 export class SSHLogins {
   private readonly o: SSHLoginsOptions;
+  private readonly work = new Pending();
   private readonly logins = new Map<string, Login>();
   /** Until when no ssh is run with a machine's saved secret: its last
    * attempt did not come to the secret's prompt. A page's sign-in ends it. */
@@ -91,8 +93,8 @@ export class SSHLogins {
   }
 
   status(machine: string): SecretStatus {
-    const secrets = this.o.secrets();
-    if (!secrets) return { secrets: [], vault: 'unavailable' };
+    const secrets = this.o.secrets.current();
+    if (!secrets) return { secrets: [], vault: 'off' };
     const list = secrets
       .infos(machine)
       .map((i) => ({ kind: i.kind, updated: i.updated }))
@@ -103,11 +105,11 @@ export class SSHLogins {
   /** Removes a machine's saved secrets, or the one of kind; whether it had any. */
   async forget(machine: string, kind?: SecretKind): Promise<boolean> {
     this.quiet.delete(machine);
-    return (await this.o.secrets()?.forget(machine, kind)) ?? false;
+    return (await this.o.secrets.call((api) => api.forget(machine, kind))) ?? false;
   }
 
   /** Clears in-memory login and quiet state for a forgotten machine without
-   * rewriting vault persistence (owned by vaultFeature's ctx.onForget). */
+   * rewriting the vault's own persistent state. */
   forgetLocal(machine: string): void {
     this.cancel(machine);
     this.quiet.delete(machine);
@@ -130,32 +132,35 @@ export class SSHLogins {
       target: m.target,
       stop: new AbortController(),
       remember: [],
+      vault: this.o.secrets.capture(),
     };
     this.logins.set(m.id, login);
-    void this.o.askpass
-      .login({
-        target: m.target,
-        signal: login.stop.signal,
-        timeoutMs: this.o.loginTimeoutMs ?? 5 * 60_000,
-        // A key never seen is the page's to accept (acceptHostKey).
-        hostKeys: true,
-        ask: (prompt) =>
-          new Promise<string | null>((resolve) => {
-            // ssh asks one thing at a time; a prompt left unanswered is refused.
-            login.pending?.resolve(null);
-            const timer = setTimeout(
-              () => {
-                if (login.pending?.resolve === resolve) login.pending = undefined;
-                resolve(null);
-              },
-              this.o.promptTimeoutMs ?? 2 * 60_000,
-            );
-            login.pending = { prompt, resolve, timer };
-            login.wake?.();
-          }),
-      })
-      .catch((e): LoginResult => ({ ok: false, code: 'failed', detail: (e as Error).message }))
-      .then((r) => this.finish(login, r));
+    void this.work.track(
+      this.o.askpass
+        .login({
+          target: m.target,
+          signal: login.stop.signal,
+          timeoutMs: this.o.loginTimeoutMs ?? 5 * 60_000,
+          // A key never seen is the page's to accept (acceptHostKey).
+          hostKeys: true,
+          ask: (prompt) =>
+            new Promise<string | null>((resolve) => {
+              // ssh asks one thing at a time; a prompt left unanswered is refused.
+              login.pending?.resolve(null);
+              const timer = setTimeout(
+                () => {
+                  if (login.pending?.resolve === resolve) login.pending = undefined;
+                  resolve(null);
+                },
+                this.o.promptTimeoutMs ?? 2 * 60_000,
+              );
+              login.pending = { prompt, resolve, timer };
+              login.wake?.();
+            }),
+        })
+        .catch((e): LoginResult => ({ ok: false, code: 'failed', detail: (e as Error).message }))
+        .then((r) => this.finish(login, r)),
+    );
     return this.step(login);
   }
 
@@ -210,8 +215,9 @@ export class SSHLogins {
   }
 
   /** Ends every sign-in (the hub stops). */
-  close(): void {
+  async close(): Promise<void> {
     for (const m of [...this.logins.keys()]) this.cancel(m);
+    await this.work.idle();
   }
 
   private async step(login: Login): Promise<LoginStep> {
@@ -237,12 +243,15 @@ export class SSHLogins {
     if (r.detail) done.detail = r.detail;
     const keep = login.remember;
     login.remember = [];
-    if (r.ok && keep.length) {
+    if (r.ok && keep.length && !login.stop.signal.aborted) {
       try {
-        const secrets = this.o.secrets();
-        if (!secrets) throw new Fail('unavailable', 503);
         for (const k of keep) {
-          await secrets.save(login.machine, login.target, k);
+          login.stop.signal.throwIfAborted();
+          const saved = await login.vault?.call(async (secrets) => {
+            await secrets.save(login.machine, login.target, k);
+            return true;
+          });
+          if (!saved) throw new Fail('plugin_disabled', 404);
           this.o.audit.log(null, 'machine.ssh.secret_saved', { machine: login.machine, kind: k.kind });
         }
         done.saved = true;
@@ -265,14 +274,16 @@ export class SSHLogins {
    * leaves them, and the machine's next attempts wait a while before ssh
    * is run for it again. */
   async auto(spec: Spec, signal: AbortSignal): Promise<boolean> {
-    const secrets = this.o.secrets();
-    const target = spec.target ?? '';
-    if (spec.kind !== 'ssh' || !target || !secrets || !this.supported) return false;
+    if (spec.kind !== 'ssh' || !spec.target || !this.supported) return false;
+    return (await this.o.secrets.call((api, stop) => this.withVault(api, spec, spec.target!, AbortSignal.any([signal, stop])))) ?? false;
+  }
+
+  private async withVault(secrets: SSHSecrets, spec: Spec, target: string, signal: AbortSignal): Promise<boolean> {
     // The user is signing in themselves.
     if (this.logins.has(spec.id)) return false;
     if ((this.quiet.get(spec.id) ?? 0) > Date.now()) return false;
     const uses = await secrets.use(spec.id, target).catch(() => []);
-    if (!uses.length) return false;
+    if (signal.aborted || !uses.length) return false;
     const asked = new Set<SSHUse>();
     const given: SSHUse[] = [];
     /** Kinds given that ssh showed were wrong, forgotten whatever the end. */
@@ -291,6 +302,7 @@ export class SSHLogins {
           if (!s) return null;
           asked.add(s);
           const secret = await s.take();
+          if (signal.aborted) return null;
           if (secret !== null) given.push(s);
           return secret;
         },
@@ -298,6 +310,7 @@ export class SSHLogins {
     } catch (e) {
       r = { ok: false, code: 'failed', detail: (e as Error).message };
     }
+    if (signal.aborted) return false;
     const forget = async (kind: SecretKind, reason: string) => {
       await secrets.forget(spec.id, kind).catch(() => false);
       this.o.audit.log(null, 'machine.ssh.secret_forgotten', { machine: spec.id, kind, reason });

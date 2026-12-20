@@ -242,18 +242,6 @@ export function isPrivateOrReservedIpv6(g: Ipv6Groups, opts: IpClassifyOptions =
   return false;
 }
 
-/** Whether `rawIp` (v4 or v6, optional `[brackets]` for v6) is a valid non-public
- * IP address. Returns `false` for non-IP strings (such as DNS hostnames). */
-export function isPrivateOrReservedIp(rawIp: string, opts: IpClassifyOptions = {}): boolean {
-  const unwrapped = unwrapIpLiteral(rawIp.trim());
-  if (!unwrapped) return false;
-  const v4 = parseIpv4(unwrapped);
-  if (v4) return isPrivateOrReservedIpv4(v4);
-  const v6 = parseIpv6(unwrapped, { allowZone: false });
-  if (v6) return isPrivateOrReservedIpv6(v6, opts);
-  return false;
-}
-
 /** Returns 4 or 6 when `address` is a loopback IP of that family (IPv4-mapped
  * `::ffff:127.0.0.0/8` returns 4), or `null` otherwise. Accepts valid RFC 4007
  * `%zone` suffixes on IPv6 by default; pass `{ allowZone: false }` to reject. */

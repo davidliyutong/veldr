@@ -77,7 +77,6 @@ export const zhCN = {
 
   'deps.doctor.title': '依赖诊断',
   'deps.doctor.note': '仅读取 Hub 与机器已缓存的只读状态，绝不访问 macOS 钥匙串，也不启动外部 CLI 进程。',
-  'deps.doctor.machines': '机器状态',
   'deps.doctor.machine': '机器',
   'deps.doctor.connection': '连接',
   'deps.doctor.platform': '平台',

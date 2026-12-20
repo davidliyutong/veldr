@@ -1,15 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import vectors from '../../../spec/vectors/ip-hosts.json';
-import {
-  ipLoopbackFamily,
-  isExactLoopbackHost,
-  isLoopbackIp,
-  isNonPublicHost,
-  isPrivateNetworkHost,
-  isPrivateOrReservedIp,
-  parseIpv4,
-  parseIpv6,
-} from './ip.ts';
+import { ipLoopbackFamily, isExactLoopbackHost, isLoopbackIp, isNonPublicHost, isPrivateNetworkHost, parseIpv4, parseIpv6 } from './ip.ts';
 
 describe('shared IP & host classification', () => {
   test('parses strict canonical IPv4 and rejects leading zeros or invalid quads', () => {
@@ -37,8 +28,7 @@ describe('shared IP & host classification', () => {
   test('classifies every shared private/reserved vector consistently', () => {
     expect([...vectors.privateNetworkIps, ...vectors.reservedNonPrivateIps].sort()).toEqual([...vectors.privateOrReservedIps].sort());
     for (const ip of vectors.privateOrReservedIps) {
-      expect(isPrivateOrReservedIp(ip)).toBe(true);
-      expect(isPrivateOrReservedIp(ip, { blockAllIpv4Mapped: false })).toBe(true);
+      expect(isNonPublicHost(ip, { blockAllIpv4Mapped: false })).toBe(true);
       expect(isNonPublicHost(ip)).toBe(true);
     }
     for (const ip of vectors.privateNetworkIps) {
@@ -48,13 +38,12 @@ describe('shared IP & host classification', () => {
       expect(isPrivateNetworkHost(ip)).toBe(false);
     }
     for (const ip of vectors.publicIps) {
-      expect(isPrivateOrReservedIp(ip)).toBe(false);
       expect(isNonPublicHost(ip)).toBe(false);
       expect(isPrivateNetworkHost(ip)).toBe(false);
     }
     for (const ip of vectors.mappedPublicIpv4) {
-      expect(isPrivateOrReservedIp(ip, { blockAllIpv4Mapped: true })).toBe(true);
-      expect(isPrivateOrReservedIp(ip, { blockAllIpv4Mapped: false })).toBe(false);
+      expect(isNonPublicHost(ip, { blockAllIpv4Mapped: true })).toBe(true);
+      expect(isNonPublicHost(ip, { blockAllIpv4Mapped: false })).toBe(false);
       expect(isPrivateNetworkHost(ip)).toBe(false);
     }
     // Special-use IPv6 prefix boundaries (RFC 5180, RFC 4843, RFC 7343, RFC 9637)
@@ -68,12 +57,10 @@ describe('shared IP & host classification', () => {
       '3fff::',
       '3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff',
     ]) {
-      expect(isPrivateOrReservedIp(ip)).toBe(true);
       expect(isNonPublicHost(ip)).toBe(true);
       expect(isPrivateNetworkHost(ip)).toBe(false);
     }
     for (const ip of ['2001:2:1::1', '2001:30::1', '3ffe::1', '3fff:1000::1']) {
-      expect(isPrivateOrReservedIp(ip)).toBe(false);
       expect(isNonPublicHost(ip)).toBe(false);
       expect(isPrivateNetworkHost(ip)).toBe(false);
     }

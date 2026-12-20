@@ -1,5 +1,5 @@
 // The browser pane's settings (its page in Settings › Plugins).
-import { defineModule, enumOf, int } from '../../../backend/kernel/config/settings/index.ts';
+import { defineModule, enumOf, int } from '../../../backend/plugin-api/settings.ts';
 
 const section = 'browser';
 

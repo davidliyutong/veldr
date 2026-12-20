@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./shellPaths": "./src/shellPaths.ts",
     ".": "./src/contract.ts",
     "./detachedMenu": "./src/detachedMenu.ts",
     "./portSocket": "./src/portSocket.ts",

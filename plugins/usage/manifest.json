@@ -1,12 +1,22 @@
 {
   "id": "usage",
+  "contracts": {
+    "machine": [
+      "pricing"
+    ]
+  },
   "order": 40,
   "ui": "lazy",
   "providerOrder": 10,
-  "stateWorker": true,
-  "hub": "provided",
+  "hub": {
+    "machineState": true,
+    "reload": false,
+    "stateWorker": true,
+    "uses": [
+      "pricing"
+    ]
+  },
   "operation": "usage",
-  "hubOrder": 45,
   "machine": true,
   "machineOrder": 150,
   "shortcuts": [

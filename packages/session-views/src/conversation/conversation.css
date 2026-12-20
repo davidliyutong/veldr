@@ -1039,9 +1039,6 @@
   flex: 1;
   min-width: 0;
 }
-.conv-banner-what {
-  color: var(--fg);
-}
 .conv-banner .conv-link {
   flex: none;
 }
@@ -1170,31 +1167,6 @@ button.conv-stop > .lucide {
   cursor: default;
   filter: none;
 }
-.conv-meter {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-variant-numeric: tabular-nums;
-}
-.conv-meter-bar {
-  width: 44px;
-  height: 4px;
-  overflow: hidden;
-  border-radius: var(--radius-xs);
-  background: var(--line-2);
-}
-.conv-meter-bar > span {
-  display: block;
-  height: 100%;
-  background: var(--fg-mute);
-}
-.conv-meter[data-level='mid'] .conv-meter-bar > span {
-  background: var(--warning);
-}
-.conv-meter[data-level='high'] .conv-meter-bar > span {
-  background: var(--error);
-}
-
 /* Markdown still arriving: keep compact block rhythm matching settled output. */
 .conv-stream > .markdown + .markdown {
   margin-top: 0.75em;

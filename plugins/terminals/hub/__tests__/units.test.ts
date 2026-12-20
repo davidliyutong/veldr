@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { addEnv } from '../allowlist.ts';
 import { detectEvent } from '../agents.ts';
-import { parseInbound } from '../messages.ts';
+import { parseInbound } from '../../shared/messages.ts';
 import { localName, visibleList } from '../records.ts';
 import { sshEnv } from '../sshenv.ts';
 import { rig, type Rig, type TestClient } from '../../tests/fixtures/testing.ts';
@@ -35,12 +35,12 @@ test('sshEnv', () => {
 });
 
 test('the local machine gets no ssh session', async () => {
-  const { terminalsFeature } = await import('../index.ts');
+  const { terminalsPlugin } = await import('../index.ts');
   const { testHub, testMachines, localSpec, agentDialer, running, waitFor } = await import('../../../../backend/kernel/testing.ts');
   const { AgentSim } = await import('../../tests/fixtures/testing.ts');
   const sim = new AgentSim();
   const machines = testMachines([localSpec()], { dial: agentDialer({ ssh: '10.0.0.2 1 10.0.0.9 22', serve: (h, c) => sim.serve(h, c) }) });
-  const tc = testHub({ features: [terminalsFeature()], machines, settings: { 'terminal.sshEnv': true } });
+  const tc = testHub({ catalog: [terminalsPlugin()], machines, settings: { 'terminal.sshEnv': true } });
   const stop = running(tc.hub);
   try {
     await waitFor('ready', () => machines.get('local')!.ready);
@@ -192,14 +192,14 @@ describe('terminal.read', () => {
 // starts runs without HC_SESSION and HC_SOCKET, the one given, a line as
 // the core runs one, or the machine's shell as its node names it.
 test("programs start without the core's session and socket, the shell as the node names it", async () => {
-  const { terminalsFeature } = await import('../index.ts');
+  const { terminalsPlugin } = await import('../index.ts');
   const { testHub, testMachines, localSpec, agentDialer, running, waitFor, TEST_INFO } =
     await import('../../../../backend/kernel/testing.ts');
   const { AgentSim, TestClient } = await import('../../tests/fixtures/testing.ts');
   const sim = new AgentSim();
   const info = { ...TEST_INFO, shell: ['/bin/zsh', '-l'] };
   const machines = testMachines([localSpec()], { dial: agentDialer({ info, serve: (h, c) => sim.serve(h, c) }) });
-  const tc = testHub({ features: [terminalsFeature()], machines });
+  const tc = testHub({ catalog: [terminalsPlugin()], machines });
   const stop = running(tc.hub);
   try {
     await waitFor('ready', () => machines.get('local')!.ready);
@@ -222,7 +222,7 @@ test("programs start without the core's session and socket, the shell as the nod
 });
 
 test('lifecycle.ensure and POST /api/m/:id/hc/start preserve classified no_space and redacted detail', async () => {
-  const { terminalsFeature } = await import('../index.ts');
+  const { terminalsPlugin } = await import('../index.ts');
   const { testHub, testMachines, localSpec, agentDialer, running, waitFor } = await import('../../../../backend/kernel/testing.ts');
   const { Op, writeLine } = await import('../../../../backend/shared/proto/agentproto/index.ts');
   const rawSecret = 'sk-ant-api03-verysecretvalue1234567890abcd';
@@ -249,7 +249,7 @@ test('lifecycle.ensure and POST /api/m/:id/hc/start preserve classified no_space
       },
     }),
   });
-  const tc = testHub({ features: [terminalsFeature()], machines });
+  const tc = testHub({ catalog: [terminalsPlugin()], machines });
   const stop = running(tc.hub);
   try {
     await waitFor('ready', () => machines.get('local')!.ready);

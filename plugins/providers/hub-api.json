@@ -1,0 +1,74 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/p/providers",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/providers",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/providers/:pid",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/p/providers/:pid",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/providers/:pid/key",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/providers/:pid/key",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/providers/:pid/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/providers/:pid/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/providers/:pid/test",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "auth_failed",
+    "auth_required",
+    "bad_request",
+    "exists",
+    "invalid_response",
+    "model_unavailable",
+    "not_configured",
+    "not_found",
+    "provider_changed",
+    "provider_disabled",
+    "provider_missing",
+    "quota_exceeded",
+    "rate_limited",
+    "upstream_error",
+    "upstream_rejected",
+    "upstream_unreachable"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

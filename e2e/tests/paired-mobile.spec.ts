@@ -63,8 +63,8 @@ async function publishOperatorWss(instance: Instance): Promise<CertPair> {
   const keyFile = join(instance.home, 'wss-key.pem');
   writeFileSync(certFile, cert.certPem);
   writeFileSync(keyFile, cert.keyPem, { mode: 0o600 });
-  await instance.api('PUT', '/api/settings', { key: 'remote.wss.cert', value: certFile });
-  await instance.api('PUT', '/api/settings', { key: 'remote.wss.key', value: keyFile });
+  await instance.api('PUT', '/api/backend/settings', { key: 'remote.wss.cert', value: certFile });
+  await instance.api('PUT', '/api/backend/settings', { key: 'remote.wss.key', value: keyFile });
   await waitFor(
     async () => {
       const s = await instance.api<{ wss: { listening: boolean; selfSigned?: boolean } }>('GET', '/api/remote');
@@ -349,7 +349,7 @@ test('a paired phone answers requests after reconnect, opens sheets and controls
   await expect(chat.locator('.chat-state')).toHaveText('Waiting for you', { timeout: 20_000 });
   const chatInfo = await onlyChat(instance);
 
-  await instance.api('PUT', '/api/settings', { key: 'remote.name', value: 'Mobile Hub' });
+  await instance.api('PUT', '/api/backend/settings', { key: 'remote.name', value: 'Mobile Hub' });
   const cert = await publishOperatorWss(instance);
 
   const pwa = await serveMobilePwa(cert);
@@ -908,50 +908,5 @@ test('two IndexedDB connections merge pairing changes and reject stale notificat
   } finally {
     await mobile?.close();
     await pwa.close();
-  }
-});
-
-test('a failed phone navigation releases the test window while keeping the borrowed desktop alive', async ({}, info) => {
-  const why = desktopUnavailable();
-  info.skip(!!why, why);
-  const cert = generateSelfSignedCert({ commonName: 'localhost', dnsNames: ['localhost'], ipAddresses: ['127.0.0.1'] });
-  const desktop = await Desktop.launch();
-  try {
-    await desktop.localReady();
-    const ids = () =>
-      desktop.app.evaluate(({ BrowserWindow }) =>
-        BrowserWindow.getAllWindows()
-          .map((w: { id: number }) => w.id)
-          .sort(),
-      );
-    const initial = await ids();
-    await expect(openElectronPhone('http://[', cert, desktop)).rejects.toThrow(/page.goto/);
-    expect(await ids()).toEqual(initial);
-    expect(desktop.win.isClosed()).toBe(false);
-    const pwa = await serveMobilePwa(cert);
-    let phone: MobileBrowserHandle | undefined;
-    try {
-      phone = await openElectronPhone(pwa.url + '/config.json', cert, desktop);
-      expect((await ids()).length).toBe(initial.length + 1);
-      await expect(phone.page.locator('body')).toContainText('{}');
-    } finally {
-      await phone?.close();
-      await pwa.close();
-    }
-    expect(await ids()).toEqual(initial);
-  } finally {
-    await desktop.close();
-  }
-});
-
-test('a navigation failure after standalone Chromium launch closes the browser and preserves the error', async ({}, info) => {
-  const executablePath = chromium.executablePath();
-  info.skip(!existsSync(executablePath), 'Standalone Playwright Chromium is unavailable');
-  const browser = await chromium.launch({ executablePath, headless: true });
-  try {
-    await expect(openChromiumPhone(browser, 'http://[')).rejects.toThrow(/page.goto/);
-    expect(browser.isConnected()).toBe(false);
-  } finally {
-    await browser.close();
   }
 });

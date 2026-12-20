@@ -3,7 +3,7 @@
 // declares no plugin actions of its own; it registers the vault machine
 // side with the agent's lifecycle (defineMachine).
 import { VaultCode } from './shared/contract.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** The node's vault socket name in the instance's run directory (10 bytes,
  * within SOCKET_NAME_BYTES). */

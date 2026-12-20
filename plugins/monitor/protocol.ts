@@ -5,7 +5,7 @@
 // passes results on to the page as the agent wrote them, so they are loose
 // objects: typed, and a member a later agent adds still reaches the page.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 const num = z.number();
 const opt = z.number().optional();

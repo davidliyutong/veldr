@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
-import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
+import { type ActivePricing, type PricingService } from '../../../pricing/hub/contract.ts';
 import { parsePrices, pricingKey, type UserPrice } from '../../../pricing/shared/index.ts';
 import type { PricingSnapshot } from '../../../pricing/shared/index.ts';
 import { account, costReport, window, type Account, type CostParams, type CostReport, type LimitsParams } from '../../protocol.ts';
@@ -82,12 +82,15 @@ export function fakePricing(
   const notify = () => {
     for (const fn of [...listeners]) fn();
   };
+  const signal = new AbortController().signal;
   const active = (): ActivePricing => {
     if (!state.enabled) return { enabled: false, key: 'disabled', version: '', revision: '' };
     const snapshot = state.selected ?? fixturePricing;
     const { key, revision } = pricingKey(snapshot, state.own);
     return {
       enabled: true,
+      binding: 1,
+      signal,
       snapshot,
 
       ...(state.own ? { own: state.own } : {}),
@@ -105,9 +108,7 @@ export function fakePricing(
     },
     notify,
     scope: () => '00000000-0000-4000-8000-000000000001',
-    enabled: () => state.enabled,
     active,
-    aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(active(), provider, model, inputTokens, outputTokens),
     onChanged(fn: () => void) {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -146,7 +147,6 @@ export function testUsage(
     ready: () => env.ready,
     known: (m) => (o.known ?? env.ready).includes(m),
     disabled: (m) => env.disabled.includes(m),
-    enabled: () => true,
     offline: o.offline,
     broadcast: (s) => void sent.push(s),
     log: discard,

@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { SECURITY_HEADERS } from '../../backend/shared/lib/securityHeaders';
 import { devAppCSP } from './csp';
 import { ENV_PREFIX } from './hub';
+import { badPath, requestPath } from './paths';
 import type { ShellAssets } from './uiAssets';
 
 export const LOOPBACK_DEBUG_ADDRESS = '127.0.0.1';
@@ -276,6 +277,9 @@ export function viteAssets(viteOrigin: string): ShellAssets {
         { status: 403, headers: { 'Cache-Control': 'no-store', ...SECURITY_HEADERS } },
       );
     }
+    const destination = requestPath(req);
+    if (!destination) return badPath();
+    if (destination !== 'navigation' && destination !== 'file') return Response.json({ error: 'not_found' }, { status: 404 });
     const url = new URL(req.url);
     const target = new URL(url.pathname + url.search, normalizedVite);
     const reqHeaders = new Headers();

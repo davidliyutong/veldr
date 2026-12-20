@@ -2,20 +2,21 @@ import { describe, expect, test } from 'bun:test';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { channelPair } from '../../../../backend/kernel/channel.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { cleanAfterEach, collabHub, pairedPeer, type Who } from './collabFixture.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
-import { agentDialer, memoryAudit, running, sshSpec, testMachines, waitFor } from '../../../../backend/kernel/testing.ts';
+import { withDependencies, agentDialer, memoryAudit, running, sshSpec, testMachines, waitFor } from '../../../../backend/kernel/testing.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
+import { restartRequest } from '../../../../packages/hub-contract/src/plugins.ts';
+import { Op, readLine, writeLine } from '../../../../backend/shared/proto/agentproto/index.ts';
 import * as chatProto from '../../../../backend/shared/proto/chatproto/index.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
-import { chatFeature } from '../../../chat/hub/index.ts';
+import { chatPlugin } from '../../../chat/hub/index.ts';
 import { FakeChatHost, FAST, testChat } from '../../../chat/tests/fixtures/testing.ts';
-import { buildCollabChatBridge } from '../../../../backend/hosts/common/collab-bridge.ts';
-import { collabFeature, type CollabFeature } from '../index.ts';
+import { collabPlugin } from '../index.ts';
 import {
   DESKTOP_PRINCIPAL,
   devicePrincipal,
@@ -40,45 +41,28 @@ async function makeFullChatCollabHub() {
   const dial = agentDialer({ serve: (h, conn) => host.serve(h, conn) });
   const machines = testMachines([sshSpec('gpu')], { dial });
 
-  let collabRef: CollabFeature | undefined;
-  const chatFeat = chatFeature({
+  const chatFeat = chatPlugin({
     sdk: { offline: true, cacheDir: realpathSync(tempDir('collab-p02-sdk-')) },
     timing: FAST,
-    collabChats: {
-      enabled: (m, ws) => collabRef?.chatCollaborates(m, ws) ?? false,
-      started: (c, made) => collabRef?.registerChat(c, made),
-      deleted: (m, id) => collabRef?.endChat(m, id),
-      checkSupersede: (c, m, id) => collabRef?.checkSupersedeChat(c, m, id),
-      supersede: (m, ws, fromId, toChat) => collabRef!.supersedeChat(m, ws, fromId, toChat),
-      supersededBy: (m, id) => collabRef?.chatSupersededBy(m, id),
-      workspaceOf: (m, id) => collabRef?.chatWorkspace(m, id),
-    },
   });
-  const collab = collabFeature({
+  const collab = collabPlugin({
     dbPath: join(dir, 'hub.db'),
     configRepoDir: join(dir, 'collab-config'),
     hubId: 'hub_p02',
-    chats: buildCollabChatBridge(chatFeat),
   });
-  collabRef = collab;
+  const features = withDependencies([chatFeat, collab]);
 
-  const settings = new Settings('', { modules: hubModules([chatFeat, collab]) });
+  const settings = new Settings('', { catalog: catalogModules(features) });
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: memoryAudit().audit,
     logger: discard,
     machines,
     settings,
-    features: [chatFeat, collab],
+    catalog: features,
   });
-  const stop = running(hub);
-  cleanups.push(async () => {
-    await stop();
-    collab.service()?.disableAll();
-    collab.service()?.dispose();
-    collab.service()?.store.close();
-  });
-
+  cleanups.push(running(hub));
+  await hub.ready;
   await waitFor('gpu ready', () => machines.get('gpu')?.ready === true);
   const service = collab.service()!;
   service.setWorkspace('gpu', 'ws1', { mcpEnabled: true });
@@ -107,10 +91,103 @@ async function makeFullChatCollabHub() {
     expect(response.status).toBe(200);
     return ((await response.json()) as { chat: { id: string } }).chat.id;
   };
-  return { host, hub, chatFeat, collab, service, req, callTool, newChat };
+  return { host, hub, chatFeat, collab, service, req, callTool, newChat, settings, agent: dial.agents[0]! };
 }
 
-function makeMultiUserHub(opts: {
+test('hot chat and collaboration withdrawals leave the node connected and distinguish disable from restart', async () => {
+  const h = await makeFullChatCollabHub();
+  const { hub, host, agent, collab } = h;
+  const peer = hub.machines.get('gpu')!.live();
+  const toggle = async (id: string, on: boolean) => {
+    h.settings.set('plugins.' + id + '.enabled', '', on);
+    await hub.plugins.idle();
+    expect(hub.plugins.document().plugins.find((p) => p.id === id)!.state.kind).toBe(on ? 'active' : 'off');
+    expect(hub.machines.get('gpu')!.live()).toBe(peer);
+  };
+  const stream = async () => {
+    const conn = await agent.open({ op: Op.CollabMcp });
+    expect(await readLine(conn.reader)).toEqual({ ok: true });
+    return conn;
+  };
+  const lead = await h.newChat();
+  const plain = await h.newChat('other');
+  const version = 'v1-abc12345';
+  const session = {
+    kind: 'claude',
+    cwd: '/repo',
+    title: 'existing',
+    state: chatProto.State.Working,
+    status: chatProto.Status.Working,
+    updated: '2026-01-01T00:00:00Z',
+    bytes: 0,
+  };
+  host.hostStatus = {
+    proto: chatProto.PROTO,
+    version: 'test',
+    pid: 1,
+    startedAt: session.updated,
+    conns: 1,
+    watchers: 1,
+    liveAgents: 2,
+    totalChats: 2,
+    totalBytes: 0,
+    ending: 0,
+    settings: chatProto.defaultHostSettings(),
+    sessions: [
+      { ...session, sessionId: 's-a', chat: lead, workspaceId: 'ws1', managedVersion: version },
+      { ...session, sessionId: 's-b', chat: plain, workspaceId: 'other' },
+    ],
+  };
+  const stops = () => host.requests.filter((r) => r.op === chatProto.Op.CloseManaged || r.op === chatProto.Op.Close);
+  const first = await stream();
+  await toggle('chat', false);
+  await writeLine(first.stream, {
+    session: lead,
+    rpc: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'whoami', arguments: {} } },
+  });
+  expect(await readLine(first.reader)).toMatchObject({ id: 1, result: { isError: false } });
+  first.stream.end();
+  await expect(h.callTool(lead, 'start_agent', { agentKind: 'codex' })).rejects.toMatchObject({ code: 'chat_unavailable' });
+  await toggle('chat', true);
+  expect((await h.callTool(lead, 'start_agent', { agentKind: 'codex' })).sessionId).toBeString();
+  expect(stops()).toEqual([]);
+
+  const next = await stream();
+  const closed = next.reader.chunk().catch(() => null);
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  host.beforeRequest = async (req) => {
+    if (req.op === chatProto.Op.CloseManaged) {
+      entered.resolve();
+      await release.promise;
+    }
+  };
+  try {
+    const off = toggle('collab', false);
+    await entered.promise;
+    expect(await closed).toBeNull();
+    expect(hub.plugins.document().plugins.find((p) => p.id === 'collab')!.state.kind).toBe('retiring');
+    release.resolve();
+    await off;
+  } finally {
+    release.resolve();
+    host.beforeRequest = undefined;
+  }
+  expect(stops()).toMatchObject([{ op: chatProto.Op.CloseManaged, chat: lead, workspaceId: 'ws1', managed: { enabled: true, version } }]);
+  const detached = await h.newChat();
+  await toggle('collab', true);
+  expect(collab.service()!.store.getSession(detached)).toBeUndefined();
+  const after = await h.newChat();
+  expect(collab.service()!.store.getSession(after)).toBeDefined();
+  expect(hub.plugins.restart(restartRequest(hub.plugins.document()))).toHaveProperty('restart');
+  await hub.plugins.idle();
+  expect(hub.plugins.document().hubRestartRequired).toBe(false);
+  expect(collab.service()!.store.getSession(after)).toBeDefined();
+  expect(stops()).toHaveLength(1);
+  expect(hub.machines.get('gpu')!.live()).toBe(peer);
+});
+
+async function makeMultiUserHub(opts: {
   machines?: string[];
   terminals?: TerminalBridge;
   chats?: ChatBridge;
@@ -118,7 +195,7 @@ function makeMultiUserHub(opts: {
   browserCdp?: BrowserCdpBridge;
 }) {
   const { machines = ['m1', 'm2', 'm3'], ...bridges } = opts;
-  const h = collabHub(cleanups, { hubId: 'hub_auth', ...bridges }, testMachines(machines.map((id) => sshSpec(id))));
+  const h = await collabHub(cleanups, { hubId: 'hub_auth', ...bridges }, testMachines(machines.map((id) => sshSpec(id))));
   const register = async (who: Who, sessionId: string, workspaceId: string, agentKind: string, cwd: string) => {
     const response = await h.json('POST', '/api/p/collab/sessions', who, { sessionId, nodeId: 'm1', workspaceId, agentKind, cwd });
     expect(response.status).toBe(200);
@@ -396,7 +473,7 @@ describe('Interrupt semantics, canSteer, and busy hint', () => {
       deleteAgent: async () => {},
       agentState: (_node, id) => (states.has(id) ? { state: states.get(id)! } : undefined),
     };
-    const h = makeMultiUserHub({
+    const h = await makeMultiUserHub({
       machines: ['m1'],
       chats,
     });
@@ -509,7 +586,7 @@ describe('Workspace and session ownership', () => {
       deleteAgent: async () => {},
       agentState: () => ({ state: 'idle' }),
     };
-    const h = makeMultiUserHub({ machines: ['m1', 'm2'], terminals, chats });
+    const h = await makeMultiUserHub({ machines: ['m1', 'm2'], terminals, chats });
     expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws_alice', ALICE, { mcpEnabled: true })).status).toBe(200);
     expect((await h.req('PUT', '/api/p/collab/workspaces/m2/ws_alice_2', ALICE, { mcpEnabled: true })).status).toBe(200);
     expect((await h.req('PUT', '/api/p/collab/workspaces/m1/ws_bob', BOB, { mcpEnabled: true })).status).toBe(200);
@@ -555,7 +632,7 @@ describe('Workspace and session ownership', () => {
       reauthorize: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
       takeoverStatus: async (viewId) => ({ status: 'ok', viewId, takenOver: false }),
     };
-    const h = makeMultiUserHub({
+    const h = await makeMultiUserHub({
       machines: ['m1', 'm2'],
       browserCdp,
     });
@@ -686,7 +763,7 @@ describe('Retained single-use confirmations vs zero inter-agent popups', () => {
       reauthorize: async () => ({ status: 'ok', viewId: 'm1|bv1', takenOver: false }),
       takeoverStatus: async () => ({ status: 'ok', viewId: 'm1|bv1', takenOver: false }),
     };
-    const h = makeMultiUserHub({
+    const h = await makeMultiUserHub({
       machines: ['m1'],
       terminals,
       chats,
@@ -742,7 +819,7 @@ describe('Retained single-use confirmations vs zero inter-agent popups', () => {
 
 describe('Security & concurrency regressions', () => {
   test('shared machine m1: alice cannot hijack bob workspace ownership, stop/delete ws_bob, or register a session in ws_bob', async () => {
-    const h = makeMultiUserHub({
+    const h = await makeMultiUserHub({
       machines: ['m1'],
     });
     // Bob enables his workspace and registers a session on shared machine m1.
@@ -795,7 +872,7 @@ describe('Security & concurrency regressions', () => {
         o.onTaken?.();
       },
     };
-    const h = makeMultiUserHub({ machines: ['m1'], chats });
+    const h = await makeMultiUserHub({ machines: ['m1'], chats });
     const svc = h.service;
     svc.setWorkspace('m1', 'ws1', { mcpEnabled: true });
     for (const id of ['sender', 'prior', 'fresh']) h.session(id, nodePrincipal('m1'));
@@ -852,7 +929,7 @@ describe('Security & concurrency regressions', () => {
         }
       },
     };
-    const h = makeMultiUserHub({ machines: ['m1'], chats });
+    const h = await makeMultiUserHub({ machines: ['m1'], chats });
     h.service.setWorkspace('m1', 'ws1', { mcpEnabled: true });
     for (const id of ['s_sender', 's_a', 's_a2']) {
       h.session(id, id === 's_sender' ? DESKTOP_PRINCIPAL : nodePrincipal('m1'));
@@ -889,7 +966,7 @@ describe('Security & concurrency regressions', () => {
       deleteAgent: async () => {},
       agentState: (_n, id) => (id === 's_waiter' || id === 's_wake_off' ? { state: 'working' } : { state: 'idle' }),
     };
-    const h = makeMultiUserHub({ machines: ['m1'], chats });
+    const h = await makeMultiUserHub({ machines: ['m1'], chats });
     h.service.setWorkspace('m1', 'ws1', { mcpEnabled: true });
     for (const id of ['s_orch', 's_waiter', 's_wake_off']) {
       h.session(id, id === 's_orch' ? DESKTOP_PRINCIPAL : nodePrincipal('m1'), 'agy');
@@ -990,7 +1067,7 @@ describe('Security & concurrency regressions', () => {
         throw new Error('simulated close race error');
       },
     };
-    const h = makeMultiUserHub({ machines: ['m1'], chats });
+    const h = await makeMultiUserHub({ machines: ['m1'], chats });
     h.service.setWorkspace('m1', 'ws1', { mcpEnabled: true });
     for (const id of ['s_from', 's_to']) {
       h.session(id, DESKTOP_PRINCIPAL);
@@ -1032,7 +1109,7 @@ describe('Security & concurrency regressions', () => {
         return undefined;
       },
     };
-    const h = makeMultiUserHub({
+    const h = await makeMultiUserHub({
       machines: ['m1'],
       browserCdp,
     });
@@ -1197,7 +1274,7 @@ describe('Security & concurrency regressions', () => {
         return { status: 'ok', viewId, takenOver: false };
       },
     };
-    const h = makeMultiUserHub({
+    const h = await makeMultiUserHub({
       machines: ['m1', 'm2'],
       browser,
       browserCdp,
@@ -1308,7 +1385,7 @@ describe('Security & concurrency regressions', () => {
         return undefined;
       },
     };
-    const h = makeMultiUserHub({
+    const h = await makeMultiUserHub({
       machines: ['m1'],
       browserCdp,
     });

@@ -1,8 +1,8 @@
 // @state chat-handovers | Hub, machine and source chat | transfer or uncertain commit | verify the durable successor before compensation | remove on source deletion or machine removal | Standalone chat handover records
 // The write-through map avoids a database read per command. Its durable
 // source remains authoritative even when collaboration is disabled.
-import { Fail } from '../../../backend/shared/lib/fail.ts';
-import { sharedFeature } from '../../../backend/shared/store/index.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { sharedFeature } from '../../../backend/plugin-api/store.ts';
 
 const FEATURE = 'chat_handovers';
 const MIGRATIONS = [
@@ -125,25 +125,16 @@ export class SavedHandoverStore implements HandoverStore {
   }
 
   removeMachine(machine: string): void {
-    this.#ensureLoaded();
     const prefix = `${machine}\0`;
-    try {
-      this.#use((db, writable) => {
-        if (!writable) return;
-        db.run('DELETE FROM chat_handovers WHERE machine = ?', machine);
-        for (const k of this.#cache.keys()) if (k.startsWith(prefix)) this.#cache.delete(k);
-      });
-    } catch (e) {
-      this.#log(`chat: failed to remove handover records for ${machine}: ${(e as Error).message}`);
-    }
+    this.#use((db, writable) => {
+      if (!writable) throw Error('chat handover store is read-only');
+      db.run('DELETE FROM chat_handovers WHERE machine = ?', machine);
+      for (const k of this.#cache.keys()) if (k.startsWith(prefix)) this.#cache.delete(k);
+    });
   }
 }
 
-export interface TransferResult {
-  redirectedMessages: number;
-  reparentedChildren: string[];
-  activeWorkers: readonly unknown[];
-}
+import type { TransferResult } from './contract.ts';
 
 /** In-flight ownership belongs to one hub, durable succession belongs to
  * the source's store. Normal switch and fork do not acquire this guard. */

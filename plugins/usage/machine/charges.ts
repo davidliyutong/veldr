@@ -6,6 +6,8 @@ export interface ChargeBatch {
   scope: string;
   now: number;
   keys: string[];
+  /** Visible while a synchronous worker waits for the SQLite write lock. */
+  cancelled?: Int32Array;
   save?: { key: string; quote: CostQuote; version: string }[];
 }
 export type Ledger = (batch: ChargeBatch, signal: AbortSignal) => Promise<(CostQuote | null)[]>;
@@ -41,6 +43,7 @@ export async function charges(
         : [];
     const batch = ledger && scope ? { scope, keys, now } : undefined;
     const existing = batch ? await ledger!(batch, signal) : [];
+    signal.throwIfAborted();
     const save: NonNullable<ChargeBatch['save']> = [];
     const quotes = part.map(({ prov, r }, i) => {
       if (existing[i]) return existing[i]!;
@@ -61,6 +64,7 @@ export async function charges(
       return quote;
     });
     if (batch && save.length) {
+      signal.throwIfAborted();
       const committed = await ledger!({ ...batch, save }, signal);
       for (const [i, q] of quotes.entries()) result.push(committed[i] ?? (q.priced ? { ...q, priced: false, cost: 0 } : q));
     } else result.push(...quotes);

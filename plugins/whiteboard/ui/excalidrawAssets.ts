@@ -4,7 +4,7 @@ import { mainWindow } from '@workspace/ui/window';
 // Must be imported before @excalidraw/excalidraw so window.EXCALIDRAW_ASSET_PATH
 // is set prior to font face initialization.
 
-import { EXCALIDRAW_ASSET_PATH } from './assetPath';
+import { EXCALIDRAW_ASSET_PATH } from '@host/libraries';
 export { EXCALIDRAW_ASSET_PATH };
 
 declare global {

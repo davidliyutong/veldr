@@ -18,6 +18,7 @@ import type { McpServer } from '../../adapter.ts';
 import { forkParams, modelListParams, policy, threadParams, turnParams, userMcpNames } from '../../codex/config.ts';
 import { toUserInput } from '../../codex/mapping.ts';
 import { ServerRequest, type Conn } from '../../codex/rpc.ts';
+import { QUIET } from '../../codex/protocol.ts';
 import { initialize, refuse } from '../../codex/session.ts';
 import { SCHEMA_FILE, SPEC, invalid, paramsOf, resultOf } from './testing.ts';
 
@@ -43,6 +44,10 @@ describe("Codex's app-server schema", () => {
     expect(readFileSync(join(SPEC, 'VERSION'), 'utf8').trim()).toBe(CODEX_VERSION);
     // The recordings are of that version (spec/vectors/chat/README.md).
     expect(readFileSync(join(VECTORS, '..', 'README.md'), 'utf8')).toContain(`Codex ${CODEX_VERSION}`);
+  });
+
+  test('ignored notifications exist in the pinned schema', () => {
+    for (const method of QUIET) expect(paramsOf('ServerNotification', method)).toBeTruthy();
   });
 
   test('every message of the recordings is what the schema allows', () => {
@@ -153,6 +158,19 @@ describe("Codex's app-server schema", () => {
     // and still gets the session's own; config/read's answer names them.
     const off = userMcpNames({ config: { mcp_servers: { mine: { command: '/x' }, 'test-collab': {}, 'bad name': {} } }, origins: {} }, mcp);
     expect(off).toEqual(['mine']);
+    expect(userMcpNames({ config: { mcp_servers: { 'has.dot': {}, '': {}, ['a'.repeat(65)]: {}, 'also-good': {} } } })).toEqual([
+      'also-good',
+    ]);
+    expect(threadParams('t', '/w', '', [], off).config).toEqual({ 'mcp_servers.mine.enabled': false });
+    const fork = forkParams('t', '/w', { beforeTurnId: 'u', lastTurnId: 'v' });
+    expect(fork).toMatchObject({
+      beforeTurnId: 'u',
+      sandbox: 'read-only',
+      excludeTurns: true,
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+    });
+    expect(fork.lastTurnId).toBeUndefined();
     expect(threadParams('t', '/w', '', mcp, off).config).toEqual({ 'mcp_servers.mine.enabled': false, ...config });
     expect(request('thread/resume', threadParams('t', '/w', 'm', mcp, off))).toBe('');
     expect(request('config/read', { cwd: '/w' })).toBe('');

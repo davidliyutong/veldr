@@ -1,0 +1,42 @@
+import { manifest } from '../manifest.gen.ts';
+import { declareHub, BROWSER_CONTROL_CAPABILITY } from '../../../backend/plugin-api/plugin.ts';
+import { ERROR_CODES } from '../protocol.ts';
+import { settings } from './settings.ts';
+export const declarations = declareHub(manifest, {
+  capabilities: [BROWSER_CONTROL_CAPABILITY],
+  settings,
+  errorCodes: ERROR_CODES,
+  agentOps: ['collab.mcp'],
+  routes: [
+    { method: 'GET', path: '/api/p/collab' },
+    { method: 'POST', path: '/api/p/collab/mcp', events: ['collab.mcp'] },
+    { method: 'GET', path: '/api/p/collab/workspaces' },
+    { method: 'PUT', path: '/api/p/collab/workspaces/:node/:workspace', machineParam: 'node', events: ['collab.workspace'] },
+    { method: 'POST', path: '/api/p/collab/workspaces/:node/:workspace/stop', machineParam: 'node', events: ['collab.workspace_stop'] },
+    { method: 'DELETE', path: '/api/p/collab/workspaces/:node/:workspace', machineParam: 'node', events: ['collab.workspace_remove'] },
+    { method: 'GET', path: '/api/p/collab/sessions' },
+    { method: 'POST', path: '/api/p/collab/openings/:id/done' },
+    { method: 'POST', path: '/api/p/collab/sessions', events: ['collab.session_register'] },
+    { method: 'DELETE', path: '/api/p/collab/sessions/:sessionId', events: ['collab.session_end'] },
+    { method: 'PUT', path: '/api/p/collab/sessions/:sessionId/wake', events: ['collab.wake_toggle'] },
+    { method: 'POST', path: '/api/p/collab/sessions/:sessionId/resume', events: ['collab.session_resume'] },
+    { method: 'GET', path: '/api/p/collab/approvals' },
+    { method: 'POST', path: '/api/p/collab/approvals/:id', events: ['collab.approval'] },
+    { method: 'GET', path: '/api/p/collab/questions' },
+    { method: 'POST', path: '/api/p/collab/questions/:id', events: ['collab.question'] },
+    { method: 'POST', path: '/api/p/collab/messages/:id/withdraw', events: ['collab.message_withdraw'] },
+    { method: 'GET', path: '/api/p/collab/messages/:sessionId' },
+    { method: 'GET', path: '/api/p/collab/config' },
+    { method: 'POST', path: '/api/p/collab/config/save', events: ['collab.config_save'] },
+    { method: 'POST', path: '/api/p/collab/config/file', events: ['collab.config_file'] },
+    { method: 'POST', path: '/api/p/collab/config/folders', events: ['collab.config_folders'] },
+    { method: 'POST', path: '/api/p/collab/config/publish', events: ['collab.config_publish'] },
+    { method: 'POST', path: '/api/p/collab/config/activate', events: ['collab.config_activate'] },
+    { method: 'DELETE', path: '/api/p/collab/config/releases/:version', events: ['collab.config_release_remove'] },
+    { method: 'POST', path: '/api/p/collab/config/deactivate', events: ['collab.config_deactivate'] },
+    { method: 'GET', path: '/api/p/collab/browser/:viewId/status' },
+    { method: 'POST', path: '/api/p/collab/browser/:viewId/takeover', events: ['collab.browser_takeover'] },
+    { method: 'POST', path: '/api/p/collab/browser/:viewId/reauthorize', events: ['collab.browser_reauthorize'] },
+    { method: 'GET', path: '/api/p/collab/desktop', kind: 'ws' },
+  ],
+});

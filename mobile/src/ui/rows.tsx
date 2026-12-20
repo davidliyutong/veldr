@@ -7,7 +7,7 @@
 // check mark that a tap or a hold sets or clears, and opens nothing.
 import { BellOff, MoreHorizontal, SquareTerminal } from 'lucide-react';
 import { AgentIcon } from '@workspace/session-views/components/AgentIcon';
-import { StatusDot as DesktopStatusDot, statusLabel } from '@workspace/session-views/components/StatusDot';
+import { StatusDot as DesktopStatusDot } from '@workspace/session-views/components/StatusDot';
 import '@workspace/session-views/styles/status-dots.css';
 import { IconButton } from '@workspace/ui/IconButton';
 import { ListRow } from '@workspace/ui/ListRow';
@@ -16,9 +16,6 @@ import { t } from '../i18n/index.ts';
 import type { AgentStatus, WorkspaceAgentItem, WorkspaceTerminalItem } from '../model/workspaces.ts';
 import { useLongPress } from './longPress.ts';
 import { CheckMark } from './Selecting.tsx';
-
-/** What an agent's state is called, beside its dot. */
-export const agentStatusText = statusLabel;
 
 /** An agent's state (a chat's or a terminal's) as the desktop app draws it
  * (packages/session-views/src/components/StatusDot.tsx): the accent for one waiting for the

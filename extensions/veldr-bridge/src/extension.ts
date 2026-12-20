@@ -146,12 +146,6 @@ async function run(msg: any) {
       await vscode.window.showTextDocument(uri, { selection: new vscode.Range(pos, pos), preview: false });
       return;
     }
-    case 'openMedia':
-      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(msg.path), { preview: false });
-      return;
-    case 'reveal':
-      await vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(msg.path));
-      return;
     case 'openDiff': {
       await repoRoot(msg.repo);
       await vscode.commands.executeCommand('workbench.view.scm');

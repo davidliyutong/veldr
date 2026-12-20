@@ -90,7 +90,7 @@ describe('registry', () => {
   // A stored record whose target is refused is kept: it is stored, written
   // back with the file's other entries and the fields this version does not
   // know, and listed; new records with such a target are refused.
-  test('keeps invalid targets, unknown entries and fields', () => {
+  test('keeps invalid targets, unknown entries and fields', async () => {
     const path = tempFile();
     writeFileSync(
       path,
@@ -149,7 +149,7 @@ describe('registry', () => {
     r = Registry.open(path);
     expect([r.specs().length, r.kept()]).toEqual([3, 4]);
 
-    expect(failCode(() => testMachines([]).add({ id: 'p3', label: 'p3', target: '-oProxyCommand=x' }))).toBe('invalid_target');
+    expect(await asyncFailCode(testMachines([]).add({ id: 'p3', label: 'p3', target: '-oProxyCommand=x' }))).toBe('invalid_target');
   });
 
   // A newer file's version is kept; the order is written only when set.
@@ -943,15 +943,15 @@ describe('machines', () => {
     const stop = running(mg);
 
     const spec = { id: 'x', label: 'x', target: 'u@x' };
-    mg.add(spec);
+    await mg.add(spec);
     for (const dup of [
       spec,
       { id: 'y', label: 'y', target: 'u@x' },
       { id: 'z', label: 'z', target: 'u@elsewhere' },
       { id: 'off', label: 'o', target: 'new' },
     ])
-      expect(failCode(() => mg.add(dup))).toBe('machine_exists');
-    expect(failCode(() => mg.add({ id: '', label: '', target: 'fresh' }))).toBe('machine_exists');
+      expect(await asyncFailCode(mg.add(dup))).toBe('machine_exists');
+    expect(await asyncFailCode(mg.add({ id: '', label: '', target: 'fresh' }))).toBe('machine_exists');
     const m = mg.get('x')!;
     await waitFor("the added machine's session", () => m.ready);
     const states = mg.states();

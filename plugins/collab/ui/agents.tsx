@@ -67,14 +67,6 @@ export async function showAgent(s: Pick<CollabSession, 'nodeId' | 'sessionId' | 
   await chat?.viewStatus?.openTarget?.({ kind: 'chat', machine: s.nodeId, chat: s.sessionId, agent: s.agentKind });
 }
 
-/** A workspace's name as the sidebar shows it, once this page has read its
- * machine's layout; its id until then. */
-export function workspaceName(node: string, id: string): string {
-  const w = layoutOf(node)?.workspaces.find((x) => x.id === id);
-  return w ? workspaceTitle(node, w) : id;
-}
-
-/** workspaceName, kept current. */
 export function WorkspaceName({ node, id }: { node: string; id: string }) {
   const layout = useTerms((s) => s.machines[node]?.layout);
   const w = layout?.workspaces.find((x) => x.id === id);

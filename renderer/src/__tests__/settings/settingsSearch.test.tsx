@@ -39,9 +39,9 @@ const sections: Section[] = [
 ];
 
 const defs: SettingDef[] = [
-  { key: 'appearance.uiFontSize', type: 'number', default: 13, scope: 'app', section: 'appearance', order: 5 },
-  { key: 'terminal.lineHeight', type: 'number', default: 1.2, scope: 'app', section: 'terminal', group: 'text', order: 10 },
-  { key: 'terminal.fontSize', type: 'number', default: 13, scope: 'app', section: 'terminal', group: 'text', order: 20 },
+  { owner: 'ui', key: 'appearance.uiFontSize', type: 'number', default: 13, scope: 'app', section: 'appearance', order: 5 },
+  { owner: 'ui', key: 'terminal.lineHeight', type: 'number', default: 1.2, scope: 'app', section: 'terminal', group: 'text', order: 10 },
+  { owner: 'ui', key: 'terminal.fontSize', type: 'number', default: 13, scope: 'app', section: 'terminal', group: 'text', order: 20 },
   { key: 'files.showHidden', type: 'bool', default: false, scope: 'app', section: 'files', order: 10, owner: 'ui' },
 ];
 

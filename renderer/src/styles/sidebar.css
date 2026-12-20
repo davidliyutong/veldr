@@ -115,9 +115,6 @@ body.resizing .sidebar-resizer::after {
   font-weight: 600;
   user-select: none;
 }
-.machine-platform {
-  font-weight: 400;
-}
 /* A machine's state and workspaces, under its head: never wider than the
    sidebar, whatever a workspace's name. */
 .machine-body {

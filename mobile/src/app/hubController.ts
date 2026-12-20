@@ -203,7 +203,6 @@ export class MobileHubController {
     return 'session' in this.link ? this.link.session : null;
   }
   private syncGen = 0;
-  private settingsGen = 0;
   // An inbox read spans machines. Retiring one invalidates only its portion.
   private inboxRead?: Set<string>;
   // A missing full snapshot cannot be repaired by a push for one machine.
@@ -270,9 +269,6 @@ export class MobileHubController {
           rows.set(update.id, update);
           this.publishMachines([...rows.values()], update.id);
         }
-      },
-      onSettingsUpdate: () => {
-        this.settingsGen++;
       },
       reviewOwner: () => this.reviewOwner,
       approvalProbe: this.approvalProbe,
@@ -655,18 +651,19 @@ export class MobileHubController {
       const resolvedTransportKind = session.transportKind === 'wss' ? 'wss' : 'rtc';
       this.resetInbox();
       this.approvalProbe.reset();
+      useMobileStore.setState({ plugins: undefined });
+      if (!current()) return;
       this.ops.attachLink(new HubOpsLink(session, { hubId: pairing.hubId }));
       if (!current()) return;
 
       persistConnectedSession(this.storage, pairing, resolvedTransportKind, leaseExpires);
       // The Hub's own name and plugin switches, as it tells them now.
       void learnHubName(this.storage, this.ops, pairing, current);
-      const seenSettingsGen = this.settingsGen;
       void this.ops
-        .call('hub.settings', {})
+        .call('hub.plugins', {})
         .promise.then((reply) => {
-          if (current() && reply.ok && this.settingsGen === seenSettingsGen) {
-            useMobileStore.getState().applyHubSettings(reply.result);
+          if (current() && reply.ok) {
+            useMobileStore.getState().applyPlugins(reply.result);
           }
         })
         .catch(() => {});

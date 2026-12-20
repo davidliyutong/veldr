@@ -197,8 +197,8 @@ test('the hub starts with what the main process holds for it, and answers the sh
   const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost'), log: (t) => logged.push(t) });
   await host.start();
   assert.deepEqual(children[0].got[0], { t: 'start', start: START });
-  const res = await host.fetch('/api/settings');
-  assert.deepEqual(await res.json(), { url: `${APP_ORIGIN}/api/settings`, host: APP_HOST });
+  const res = await host.fetch('/api/backend/settings');
+  assert.deepEqual(await res.json(), { url: `${APP_ORIGIN}/api/backend/settings`, host: APP_HOST });
   assert.match(host.diagnostics, /hub: starting/);
   assert.deepEqual(logged, ['hub: starting\n']);
   await host.stop();
@@ -237,6 +237,7 @@ test('a hub that cannot start fails the start, and is not started again', async 
   const silent = spawner(['silent']);
   const slow = new HubHost({ spawner: silent.s, start: START, lost: () => {}, startMs: 30 });
   const starting = slow.start();
+  assert.equal((await slow.fetch('/api/ui/settings')).status, 503);
   t.mock.timers.tick(30);
   await assert.rejects(starting, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubTimeout');
   t.mock.timers.tick(500);
@@ -253,6 +254,14 @@ test('a crash restarts the hub, the requests meanwhile wait for it; crashing on 
   const host = new HubHost({ spawner: s, start: START, lost: (e) => lost.push(e), maxRestarts: 2, restartWindowMs: 1000, now: () => now });
   await host.start();
   children[0].exit(9);
+  assert.equal((await host.fetch('/api/ui/keybindings')).status, 503);
+  const failed = Promise.withResolvers<string>();
+  host.channel('/api/ui/ws', {
+    open: () => failed.reject(new Error('opened across a restart')),
+    message: () => {},
+    close: () => failed.resolve('closed'),
+  });
+  assert.equal(await failed.promise, 'closed');
   const req1 = host.fetch('/x');
   t.mock.timers.tick(500);
   const res = await req1;

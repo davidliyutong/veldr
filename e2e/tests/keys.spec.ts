@@ -1,3 +1,4 @@
+import { switchHot } from '../harness/settings.ts';
 // The keyboard's help (docs/features/04-layout-and-keyboard.md, "Closing
 // and undo" and "Keybindings"):
 // - Undo (⌘Z, Ctrl+Z on Windows and Linux) brings back what was closed, the
@@ -163,7 +164,7 @@ test('native menu follows plugin switches and delivers a command to the active p
     desktop.app.evaluate(({ Menu }, command) => Menu.getApplicationMenu()?.getMenuItemById(command)?.enabled, id);
   await newTerminalTab(page);
   const setCode = async (value: boolean) => {
-    await desktop.api('PUT', '/api/settings', { key: 'plugins.vscode.enabled', value });
+    await switchHot(desktop, 'vscode', value);
     await expect.poll(() => enabled('code.open')).toBe(value);
   };
   await setCode(true);

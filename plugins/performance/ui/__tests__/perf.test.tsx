@@ -70,7 +70,7 @@ describe('performance', () => {
     expect([...table.querySelectorAll('[role=columnheader]')].map((h) => h.textContent)).toEqual(['Part of the app', 'CPU', 'Memory']);
     expect(table.querySelector('[data-sel-id="hub"]')?.textContent).toContain('64 MB');
     expect(table.querySelector('[data-sel-id="total"]')).toBeNull();
-    expect([...host.querySelectorAll('.perf-facts dd')].slice(0, 2).map((d) => d.textContent)).toEqual(['1', '2']);
+    expect([...host.querySelectorAll('.settings-facts dd')].slice(0, 2).map((d) => d.textContent)).toEqual(['1', '2']);
     await act(async () => root.unmount());
     host.remove();
   });

@@ -21,12 +21,16 @@ export function dispatchUiEvent(msg: Record<string, unknown>): void {
 }
 
 /** Connects /api/ui/ws and keeps reconnecting until the returned cleanup function is called. */
-export function startUiChannel(opts: { reconnectMs?: number } = {}): () => void {
+export function startUiChannel(opts: { reconnectMs?: number; connection?(open: boolean): void } = {}): () => void {
   const channel = new SocketCycle(
     () => openChannel('/api/ui/ws'),
     (attempt) => {
-      attempt.socket.onopen = attempt.opened;
-      attempt.socket.onclose = attempt.dropped;
+      attempt.socket.onopen = () => {
+        if (attempt.opened()) opts.connection?.(true);
+      };
+      attempt.socket.onclose = () => {
+        if (attempt.dropped()) opts.connection?.(false);
+      };
       attempt.socket.onmessage = (event) => {
         if (!attempt.current()) return;
         const message = eventMessage(event);

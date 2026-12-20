@@ -9,10 +9,9 @@ import { t } from '@host/i18n';
 import { Markdown } from '@workspace/session-views/markdown/Markdown';
 import { selectScope } from '@workspace/session-views/selectionScope';
 import { copyWithFeedback, EmptyState, usePaneHeader } from '@workspace/ui';
-import type { PaneViewDef, PaneViewProps } from '@host/contributions';
+import type { PaneViewProps } from '@host/contributions';
 import { sourceLabel } from './api';
 import { pinnedResult } from './pinned';
-import { RESULT_ICON, resultIconFor, resultTitle } from './resultView';
 
 export function ResultPane({ m, view }: PaneViewProps) {
   const pinned = useMemo(() => pinnedResult(m, view.id), [m, view.id]);
@@ -35,10 +34,3 @@ export function ResultPane({ m, view }: PaneViewProps) {
     </div>
   );
 }
-
-export const resultPaneView: PaneViewDef = {
-  icon: RESULT_ICON,
-  iconFor: (_m, view) => resultIconFor(view),
-  title: (_m, view) => resultTitle(view),
-  component: ResultPane,
-};

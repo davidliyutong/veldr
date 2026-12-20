@@ -1180,7 +1180,6 @@ test('claudeKeychain is only sent while watching or on manual refresh, and defer
 // when idle/manual/disabled) and wakes immediately on machine ready, settings
 // changes, watch, refresh, and agent activity without a 10s polling loop.
 test('nextWakeMs computes exact deadlines and run() wakes immediately on events', async () => {
-  let enabled = false;
   const t = testUsage({ ready: ['local'] });
   const env = { ready: [] as string[] };
   let polls = 0;
@@ -1196,7 +1195,6 @@ test('nextWakeMs computes exact deadlines and run() wakes immediately on events'
     cost: () => Promise.resolve(report({})),
     ready: () => env.ready,
     known: (m) => env.ready.includes(m),
-    enabled: () => enabled,
     broadcast: () => {},
     log: () => {},
     store: { file: '' } as never,
@@ -1204,11 +1202,7 @@ test('nextWakeMs computes exact deadlines and run() wakes immediately on events'
     status: () => Promise.reject(new Error('offline')),
   });
 
-  // Disabled: infinite wait.
-  expect(u.nextWakeMs()).toBeNull();
-
   // Start in manual mode with no machines connected; no tickMs override (pure event-driven).
-  enabled = true;
   t.st.set('usage.refresh', '', 'manual');
   expect(u.nextWakeMs()).toBe(0); // initial status check due
 

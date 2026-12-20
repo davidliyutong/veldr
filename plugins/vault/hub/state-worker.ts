@@ -1,4 +1,4 @@
-import { stateLog } from '../../../backend/shared/lib/state-worker.ts';
+import { stateLog } from '../../../backend/plugin-api/worker.ts';
 import { AccessLog, type AccessLogOptions } from './accesslog.ts';
 
 /** What the worker thread of the access log starts with. */

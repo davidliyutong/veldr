@@ -17,7 +17,6 @@ import {
   is7dWindow,
   pastReset,
   primaryWindowsOf,
-  tightestWindow,
   windowApplies,
 } from './windows';
 import { accountUsedPct } from './valuation';
@@ -184,34 +183,4 @@ export function statusBarSelection(
   }
   const hit = pickFrom(previewAccounts(s?.accounts ?? [], now, opts.cost));
   return hit ? { account: hit.account, primary: hit.primary, secondary: hit.secondary, showLogo: false } : undefined;
-}
-
-/** The tightest window of all accounts (merging multi-account providers
- * using their cycle-consistent summary), for the status bar. */
-export function tightest(
-  s: UsageSnapshot | undefined,
-  now = Date.now() / 1000,
-  cost?: CostReport,
-): { account: UsageAccount; window: UsageWindow } | undefined {
-  for (const a of previewAccounts(s?.accounts ?? [], now, cost)) {
-    if (isMergedAccount(a) && a.summary.usedPct !== undefined) {
-      return {
-        account: a,
-        window: {
-          id: SUMMARY_WINDOW_ID,
-          kind: a.summary.window?.kind ?? 'monthly',
-          windowSec: a.summary.window?.windowSec,
-          usedPct: a.summary.usedPct,
-          resetsAt: a.summary.resetsAt,
-        },
-      };
-    }
-    const w = tightestWindow(a, now);
-    if (w) return { account: a, window: w };
-    const pct = accountUsedPct(a, now);
-    if (pct !== undefined) {
-      return { account: a, window: { kind: 'monthly', usedPct: pct } };
-    }
-  }
-  return undefined;
 }

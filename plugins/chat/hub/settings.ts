@@ -2,18 +2,9 @@
 // what the machine's chat host runs and keeps (chatproto's host settings,
 // whose bounds these are), and reach each machine's host with Op.Configure
 // (hostSettings).
-import {
-  bool,
-  defineModule,
-  enumOf,
-  int,
-  number as num,
-  text,
-  type Setting,
-  type Store,
-} from '../../../backend/kernel/config/settings/index.ts';
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import * as agentkinds from '../../../backend/shared/agents/kinds.ts';
+import { bool, defineModule, enumOf, int, number as num, text, type Setting } from '../../../backend/plugin-api/settings.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import * as agentkinds from '../../../backend/plugin-api/agents.ts';
 import { PURPOSES_SECTION, purposeSettings } from '../../providers/shared/purpose.ts';
 import type { PurposeDecl } from '../../providers/shared/types.ts';
 
@@ -31,13 +22,9 @@ export const PROVIDER_PERMISSION_MODES: Readonly<Record<ChatProvider, readonly [
   agentkinds.chatKinds().map((k) => [k.id, ['inherit', ...k.chat!.modes] as const]),
 );
 
-/** The model a new chat starts with when it is the one chosen last
- * (chat.lastModel.<kind>); no model id begins with "@". */
-export const LAST_MODEL = '@last';
-
 /** Chats with each agent are a purpose of the AI provider registry
  * (purpose.chat.<kind> = "<kind>/<model>"): '' hides the agent in chats,
- * an empty model starts with the agent's default, LAST_MODEL with the one
+ * an empty model starts with the agent's default, `@last` with the one
  * chosen last. Which of the agent's models are shown is the registry
  * entry's (shared with every other purpose). */
 export const CHAT_PURPOSES: readonly PurposeDecl[] = CHAT_PROVIDERS.map((k, i): PurposeDecl => ({
@@ -231,8 +218,9 @@ const HOST_SETTING_KEYS = new Set<string>([
 export const isHostSettingKey = (key: string): boolean => HOST_SETTING_KEYS.has(key) || key.startsWith('chat.permissionMode.');
 
 /** Machine m's settings for its chat host, clamped. */
-export function hostSettings(store: Store, m: string): chat.ClampedHostSettings {
-  const s = store.of(settings);
+import type { PluginSettings } from '../../../backend/plugin-api/plugin.ts';
+export function hostSettings(store: Pick<PluginSettings, 'get' | 'bool' | 'string' | 'number'>, m: string): chat.ClampedHostSettings {
+  const s = store;
   const defaultModes: Record<string, string> = {};
   for (const k of CHAT_PROVIDERS) {
     const raw = store.get(`chat.permissionMode.${k}`, m);

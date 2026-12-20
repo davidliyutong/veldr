@@ -29,13 +29,12 @@ import {
   testMachines,
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
-import { auditFields, blobTag, gitFeature, MAX_BODY, MAX_WRITE_INDEX_BODY, queryParams } from '../index.ts';
+import { auditFields, blobTag, gitPlugin, MAX_BODY, MAX_WRITE_INDEX_BODY, queryParams } from '../index.ts';
 import { BODY_READS, gitProtocol, MAX_RAW, READ_MS, READS, STREAM_READS, WRITE_MS, WRITES } from '../../protocol.ts';
 import { settings } from '../settings.ts';
 
 const ON = { 'plugins.git.enabled': true };
-const offlineHub = () =>
-  testHub({ features: [gitFeature()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), settings: { ...ON } });
+const offlineHub = () => testHub({ catalog: [gitPlugin()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), settings: { ...ON } });
 
 const stops: Array<() => Promise<void>> = [];
 const dirs: string[] = [];
@@ -87,7 +86,7 @@ async function withMachine(
   const machines = o.local
     ? testMachines([localSpec()], { dial: agentDialer({ serve, info: o.local }) })
     : testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const tc = testHub({ features: [gitFeature()], machines, settings: { ...ON } });
+  const tc = testHub({ catalog: [gitPlugin()], machines, settings: { ...ON } });
   stops.push(running(tc.hub));
   await waitFor(`${id} ready`, () => machines.get(id)!.ready);
   return { tc, calls };
@@ -97,11 +96,12 @@ async function withMachine(
 // refused to other sites; every change is a POST, refused to other sites.
 test('routes', async () => {
   const bodyReads = BODY_READS.map((r) => `POST /api/m/:id/p/git/${r}`);
-  const { problems, checked } = await checkGuarded(offlineHub(), { machine: 'x' });
+  const tc = offlineHub();
+  const { problems, checked } = await checkGuarded(tc, { machine: 'x' });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual([...WRITES.map((w) => `POST /api/m/:id/p/git/${w}`), ...bodyReads].sort());
-  const reads = offlineHub()
-    .hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.startsWith('/api/m/:id/p/git/'))
+  const reads = tc.hub.http.app.routes
+    .filter((r) => r.method === 'GET' && r.path.startsWith('/api/m/:id/p/git/'))
     .map((r) => r.path.slice('/api/m/:id/p/git/'.length));
   expect([...new Set(reads)].sort()).toEqual([...READS, ...STREAM_READS].sort());
   expect(new Set([...READS, ...STREAM_READS, ...BODY_READS, ...WRITES]).size).toBe(
@@ -290,7 +290,7 @@ test('through the machine', async () => {
     ['git.checkout.done', true, undefined],
   ]);
   // Off, every route answers plugin_disabled.
-  tc.settings['plugins.git.enabled'] = false;
+  await tc.setSetting('plugins.git.enabled', false);
   res = await tc.request('GET', '/api/m/x/p/git/status?repo=/r');
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([404, 'plugin_disabled']);
 });
@@ -563,7 +563,7 @@ test('caches reads within TTL, coalesces concurrent reads, and invalidates on wr
     }
   };
   const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const tc = testHub({ features: [gitFeature({ now: () => now })], machines, settings: { ...ON } });
+  const tc = testHub({ catalog: [gitPlugin({ now: () => now })], machines, settings: { ...ON } });
   stops.push(running(tc.hub));
   await waitFor('x ready', () => machines.get('x')!.ready);
 
@@ -615,7 +615,7 @@ test('bounds read cache memory with maxBytes so large blobs evict LRU and oversi
   const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
   // Budget fits two 300-char blobs, not three, and rejects the 2000-char blob.
   const tc = testHub({
-    features: [gitFeature({ now: () => now, cacheMaxBytes: oneBlobBytes * 2 + 16 })],
+    catalog: [gitPlugin({ now: () => now, cacheMaxBytes: oneBlobBytes * 2 + 16 })],
     machines,
     settings: { ...ON },
   });

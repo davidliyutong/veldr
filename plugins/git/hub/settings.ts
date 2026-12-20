@@ -1,6 +1,6 @@
 // The Git feature's settings (its page in Settings › Plugins), which the
 // web UI reads (plugins/git/ui, renderer/src/eol.ts).
-import { bool, defineModule, enumOf, int } from '../../../backend/kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf, int } from '../../../backend/plugin-api/settings.ts';
 
 const section = 'git';
 

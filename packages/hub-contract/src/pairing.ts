@@ -106,7 +106,7 @@ export interface PairCodeClaim {
   decideBy: number;
 }
 
-interface PairCode {
+export interface PairCode {
   id: string;
   user: string;
   deviceClass: DeviceClass;

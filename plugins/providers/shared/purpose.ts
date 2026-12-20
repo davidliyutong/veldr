@@ -9,7 +9,7 @@
 // A feature declares its purposes in its settings module with
 // purposeSettings and passes the declarations to the registry
 // (hosts/common/compose.ts).
-import { text, type Setting } from '../../../backend/kernel/config/settings/index.ts';
+import { text, type Setting } from '../../../backend/plugin-api/settings.ts';
 import { ID_RE, MODEL_ID_RE, type PurposeDecl } from './types.ts';
 
 import { LAST, parsePurpose, purposeKey } from './contract.ts';

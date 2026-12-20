@@ -89,6 +89,7 @@ export function copyInputs(root: string, dest: string) {
       '--exclude-standard',
       '--',
       'Makefile',
+      'LICENSE',
       'scripts/platform.sh',
       'scripts/install-client-packages.sh',
       'backend',
@@ -131,7 +132,11 @@ export function linkPackages(root: string, dest: string) {
     const modules = join(dest, pkg, 'node_modules');
     mkdirSync(modules);
     for (const entry of readdirSync(installed, { withFileTypes: true })) {
-      if (entry.name.startsWith('.') && entry.name !== '.bin') continue;
+      // pnpm may rewrite shims with absolute paths during generation.
+      // Keep those writes inside the temporary checkout.
+      if (entry.name === '.bin') cpSync(join(installed, entry.name), join(modules, entry.name), { recursive: true });
+      // Executable shims resolve their targets relative to the virtual store.
+      if (entry.name.startsWith('.') && entry.name !== '.pnpm') continue;
       if (entry.name === '@workspace') {
         const scope = join(modules, entry.name);
         mkdirSync(scope);

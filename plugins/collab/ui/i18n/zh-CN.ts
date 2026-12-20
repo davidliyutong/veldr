@@ -21,12 +21,10 @@ export const zhCN: Record<keyof typeof en, string> = {
   'collab.tab.messages': '消息',
   'collab.tab.config': '托管配置',
   'collab.refresh': '刷新',
-  'collab.loading': '正在加载…',
   'collab.copyId': '复制 ID',
   'collab.rename': '重命名',
   'collab.renameHint': '双击重命名',
   'collab.selection.actions': '操作…',
-  'collab.undo': '撤销',
   'collab.holdTo': '按住以停止：{what}',
   'collab.workspaces.hint':
     '协作 MCP 与托管配置默认关闭。关闭工作区的协作 MCP 会立即拒绝后续 MCP 调用，并撤销该工作区正在进行的投递和审批。',

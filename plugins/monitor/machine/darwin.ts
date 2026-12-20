@@ -88,23 +88,6 @@ export function parseTopCPU(raw: string): number | null {
   return null;
 }
 
-/** `sysctl -n vm.loadavg`: "{ 1.78 2.19 2.35 }". */
-export function parseLoadAvg(raw: string): [number, number, number] {
-  const f = fields(raw.trim().replace(/^\{+|\}+$/g, ''));
-  if (f.length < 3) return [0, 0, 0];
-  return [round1(parseNum(f[0]) ?? 0), round1(parseNum(f[1]) ?? 0), round1(parseNum(f[2]) ?? 0)];
-}
-
-/** `sysctl -n kern.boottime`: "{ sec = 1795076341, usec = 156604 } …", as
- * the seconds since then; 0 when it cannot be read. */
-export function parseBoottime(raw: string, now: number): number {
-  const m = /sec = ([^, }]*)/.exec(raw);
-  const sec = m ? parseInt10(m[1].trim()) : null;
-  const nowSec = Math.floor(now / 1000);
-  if (sec === null || sec <= 0 || nowSec < sec) return 0;
-  return nowSec - sec;
-}
-
 /** `netstat -ibn`'s Link rows: bytes received and sent by interface,
  * without the loopback; the first row of a name counts. */
 export function parseNetstat(raw: string): Map<string, NetCounter> {

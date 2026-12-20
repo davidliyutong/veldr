@@ -47,3 +47,5 @@ export const outputPlugin: PluginDef = {
     );
   },
 };
+
+export { outputPlugin as plugin };

@@ -5,9 +5,10 @@
 // lists. One request each, redirects refused, answers read within a bound;
 // keys travel in headers only and appear in no message.
 import type { ApiEntry, FetchLike, FimRequest, FimResult, ModelInfo, TextRequest, TextResult } from '../shared/types.ts';
-import { credentialedRequest } from '../../../backend/shared/lib/credentialed-http.ts';
-import { readBoundedText } from '../../../backend/shared/lib/response-body.ts';
-import { invalidResponse, ProviderFail, providerDetail, unreachable, upstreamFail } from './errors.ts';
+import { credentialedRequest } from '../../../backend/plugin-api/network.ts';
+import { readBoundedText } from '../../../backend/plugin-api/network.ts';
+import { ProviderFail } from './contract.ts';
+import { invalidResponse, providerDetail, unreachable, upstreamFail } from './errors.ts';
 
 export const ANTHROPIC_VERSION = '2023-06-01';
 /** The most of an answer read (UTF-8 bytes). */

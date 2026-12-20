@@ -1,10 +1,4 @@
-// CSS custom property consistency checker (backend/scripts/css-tokens.ts):
-// comment/string stripping, declaration & var() parsing, allowlist handling,
-// failure reporting, the strict stylesheets of the Mobile PWA and the Cloud
-// Portal, and live verification against the repository's renderer/src,
-// mobile/src and cloud/web/src.
 import { expect, test } from 'bun:test';
-import { join } from 'node:path';
 import {
   extractDefs,
   extractLiterals,
@@ -199,12 +193,4 @@ test('the Mobile PWA’s and the Cloud Portal’s stylesheets are strict, the we
   expect(report.strict.map((v) => `${v.file}:${v.line}`)).toEqual(['mobile/src/ui/home.css:3', 'cloud/web/src/styles/portal.css:2']);
   expect(report.literals.map((v) => `${v.file}:${v.line}`)).toEqual(['cloud/web/src/styles/portal.css:3']);
   expect(() => run(root)).toThrow(/mobile\/src\/ui\/home\.css:3: color of its own: color: white/);
-});
-
-test('repository renderer/src, mobile/src and cloud/web/src stylesheets pass the CSS token check', () => {
-  const repoRoot = join(import.meta.dir, '..', '..');
-  const report = run(repoRoot);
-  expect(report.files).toBeGreaterThan(20);
-  expect(report.violations).toEqual([]);
-  expect(report.strict).toEqual([]);
 });

@@ -79,9 +79,6 @@ function restoreServiceRegistry(): void {
 
 // A mock can keep returning the original module after vi.resetModules().
 // Register each evaluated instance instead, without changing module identity.
-declare global {
-  var registerRendererReset: (phase: 'host' | 'catalog' | 'state', reset: () => void) => void;
-}
 const resets = {
   host: new Set<() => void>(),
   catalog: new Set<() => void>(),

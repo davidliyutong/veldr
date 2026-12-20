@@ -3,6 +3,8 @@ import { app, ipcMain, shell, type WebContents } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isWebAppIcon, type PluginEndpointRegistry } from '@workspace/desktop-contract';
+import { localModulePath } from '@workspace/hub-contract/plugins';
+import { LocalExtensions } from './extensions';
 import { channels } from '../bridge';
 import { builtinDesktopPluginEndpoints } from '../pluginEndpoints';
 import { dockNativeViews } from '../nativeDock';
@@ -60,6 +62,26 @@ export function registerMainIpc(
     const entry = state.windows.get(windowIdOf(ctx));
     return ctx.detached ?? (entry?.win.webContents === ctx.sender ? entry : undefined);
   };
+  ipc.handle('extensions.processes', (ctx) => {
+    const entry = owner(ctx);
+    if (state.quitting || entry?.kind !== 'main') return null;
+    const contents = entry.win.webContents;
+    return { renderer: contents.getOSProcessId(), extensions: state.extensions?.processes(contents) ?? [] };
+  });
+  ipc.on('extensions.open', (ctx, { id, ticket, digest }) => {
+    const entry = owner(ctx);
+    if (state.quitting || entry?.kind !== 'main') return;
+    // Always ask the built-in shared process. Neither a remote hub nor
+    // a renderer may supply a path or program to the utility process.
+    const load = digest
+      ? async (signal: AbortSignal) => {
+          const response = await state.hub?.fetch(localModulePath(id, digest, 'extension'), { signal });
+          if (!response?.ok) throw Error('extension_unavailable');
+          return new Uint8Array(await response.arrayBuffer());
+        }
+      : undefined;
+    void (state.extensions ??= new LocalExtensions()).connect(entry.win.webContents, id, ticket, load, digest);
+  });
   ipc.on('menu.setDisabled', (ctx, value) => {
     const entry = owner(ctx);
     const next = parseDisabled(value);

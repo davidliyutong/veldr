@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // The application owns the first registration in this window. The synthetic
 // registries in startup.test must not pre-activate or replace any of it.
+import { fakeHubPlugins } from '../fakeSettings';
 import { expect, it } from 'vitest';
 import '../../app/plugins';
 import { resolveSettingsPage } from '../../plugin-host/settingsCatalog';
@@ -8,14 +9,15 @@ import { FileExplorerService, FileOpenerService, pluginHost, resolveService, ser
 import { allPlugins, ensurePluginLoaded, isPluginPending, isSettingHiddenByPlugin } from '../../plugin-host/registry';
 
 it('resolves settings from the startup catalog and activates Git only when the explorer loads', async () => {
-  expect(['webapps', 'webApps', 'providers', 'vscode', 'terminal', undefined].map(resolveSettingsPage)).toEqual([
-    'browser',
-    'browser',
+  expect(['webapps', 'providers', 'vscode', 'terminal', undefined].map(resolveSettingsPage)).toEqual([
+    'webapps',
     'aiproviders',
     'codeServer',
     'terminal',
     undefined,
   ]);
+  expect(serviceRegistry.peek(FileOpenerService)).toBeUndefined();
+  fakeHubPlugins();
   expect(isSettingHiddenByPlugin('chat.lastModel.claude')).toBe(true);
 
   expect(isPluginPending('files')).toBe(false);

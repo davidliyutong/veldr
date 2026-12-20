@@ -1,3 +1,4 @@
+import { ColorDot } from '@workspace/ui';
 import { commandWindow, useWindow } from '@workspace/ui/window';
 // The browser pane ({view: {plugin: 'browser', kind: 'page', ...}}):
 //   - Dev page: { plugin: 'browser', kind: 'page', id, url, m?, port?, profile? }
@@ -26,7 +27,7 @@ import { terms } from '@host/terminals';
 import * as L from '@host/layout';
 import { t } from '@host/i18n';
 import { hostCaps } from '@host/desktop';
-import { CollabLinkService, useService } from '@host/services';
+import { CollabLinkService, useService, useServiceValue } from '@host/services';
 import {
   Dropdown,
   EmptyState,
@@ -70,7 +71,9 @@ import {
 } from './frames';
 import { BrowserSlot } from './BrowserLayer';
 import { listeningFresh, readListening, useListening } from './listening';
-import { effectiveProfileId, isAppView, profileFieldForView, resolveApp, resolveProfile, useWebApps, type WebProfile } from './webApps';
+import { WebAppsService, type WebProfile } from '@host/contracts';
+
+const noDeletedProfiles: Readonly<Record<string, true>> = {};
 import { BrowserCommand, FORWARDS_PANEL } from './view';
 import { ClientCode } from '@host/http';
 
@@ -104,7 +107,7 @@ const OTHER_MACHINE = 'other_machine';
  * after Maximize (it is how another port of the machine is reached), Open
  * Outside first (the pane's menu has it too, folded or not). */
 const PORTS = 'browser.ports';
-const OUTSIDE = 'browser.openOutside';
+const OUTSIDE = 'action.openOutside';
 export const BROWSER_PRIORITY = { ports: 35, outside: 15 } as const;
 
 /** How often a pane whose port nothing listens on reads the machine's ports
@@ -135,7 +138,7 @@ export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
   const document = useWindow()?.document;
 
   const appId = typeof view.app === 'string' && view.app ? view.app : undefined;
-  const appTab = isAppView(view);
+  const appTab = !!appId;
   const viewUrl = typeof view.url === 'string' ? view.url : '';
   const vm = appTab ? undefined : typeof view.m === 'string' ? view.m : undefined;
   const port = appTab ? undefined : typeof view.port === 'number' ? view.port : undefined;
@@ -152,15 +155,15 @@ export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
   const profileViewError = viewError === 'deleted_profile' || viewError === 'unknown_profile' ? viewError : undefined;
   const stoppedForward = useFrames((s) => (vm && port !== undefined ? s.forwardIntent[forwardKey(vm, port)] === 'stopped' : false));
 
-  const apps = useWebApps((s) => s.apps);
-  const profiles = useWebApps((s) => s.profiles);
-  const webAppsLoaded = useWebApps((s) => s.loaded);
-  const deletedProfiles = useWebApps((s) => s.deletedProfiles);
-
+  const catalog = useService(WebAppsService);
+  const config = useServiceValue(catalog?.store, (state) => state);
+  const profiles = config?.profiles ?? [];
+  const webAppsLoaded = config?.loaded;
+  const deletedProfiles = config?.deletedProfiles ?? noDeletedProfiles;
   const caps = hostCaps();
-  const appDef = appId ? resolveApp(appId, apps) : undefined;
-  const profileId = effectiveProfileId(view, apps);
-  const profileDef = resolveProfile(profileId, profiles);
+  const appDef = appId ? catalog?.app(appId) : undefined;
+  const profileId = catalog ? catalog.profileId(view) : (typeof view.profile === 'string' && view.profile) || undefined;
+  const profileDef = catalog?.profile(profileId);
   const url = appTab ? (appDef?.url ?? '') : viewUrl;
   // Where the page is: a machine's port (forwarded), or one of this
   // computer's when the machine is (no forward).
@@ -368,11 +371,11 @@ export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
   /** Switches this tab's identity profile and reloads the current URL in the target session. */
   const selectProfile = useCallback(
     (nextProfileId: string | undefined) => {
-      const nextField = profileFieldForView(view, nextProfileId, apps);
+      const nextField = catalog?.profileField(view, nextProfileId);
       // App tabs: touch ONLY `profile` (never `url` or `title`).
       terms.mutate(m, (l) => L.setViewFields(l, pane, { profile: nextField }));
     },
-    [m, pane, view, apps],
+    [m, pane, view, catalog],
   );
 
   /** Unknown Web App ID has no known URL: a clean Default-profile tab. */
@@ -409,7 +412,7 @@ export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
     },
     {
       id: OUTSIDE,
-      label: t('browser.openOutside'),
+      label: t('action.openOutside'),
       icon: ExternalLink,
       priority: BROWSER_PRIORITY.outside,
       // Folded, the pane's menu offers it already.
@@ -584,7 +587,7 @@ function Cover({
           <EmptyState
             action={{ label: t('browser.profile.openDefault'), onPress: onOpenBlank, 'data-testid': 'browser-open-default-profile' }}
           >
-            {t('browser.webApps.unknownApp', { id: status.appId })}
+            {t('browser.unknownApp', { id: status.appId })}
           </EmptyState>
         </div>
       );
@@ -681,16 +684,6 @@ function LoadFailed({ failure }: { failure: LoadFailure }) {
 }
 
 /** The dot of a profile: its color, the Default's muted. */
-function ProfileDot({ color }: { color?: string }) {
-  return (
-    <span
-      className={`browser-profile-dot ${color ? '' : 'is-default'}`}
-      style={color ? { backgroundColor: color } : undefined}
-      data-profile-color={color}
-      aria-hidden
-    />
-  );
-}
 
 /** The profiles a page opens under, Default first: a dropdown, since
  * profiles are added (52, "Choosing a control"). */
@@ -705,13 +698,13 @@ function ProfileSelect({
 }) {
   const items = useMemo<DropdownItem[]>(
     () => [
-      { value: DEFAULT_PROFILE, label: t('browser.profile.default'), icon: <ProfileDot /> },
-      ...profiles.map((p) => ({ value: p.id, label: p.name, icon: <ProfileDot color={p.color} /> })),
+      { value: DEFAULT_PROFILE, label: t('identity.defaultProfile'), icon: <ColorDot /> },
+      ...profiles.map((p) => ({ value: p.id, label: p.name, icon: <ColorDot color={p.color} /> })),
     ],
     [profiles],
   );
   const current = value ? profiles.find((p) => p.id === value) : undefined;
-  const name = value ? (current?.name ?? value) : t('browser.profile.default');
+  const name = value ? (current?.name ?? value) : t('identity.defaultProfile');
   return (
     <Dropdown<string>
       className="browser-profile"
@@ -719,9 +712,9 @@ function ProfileSelect({
       keepOrder
       value={value ?? DEFAULT_PROFILE}
       onChange={(v) => onChange(v === DEFAULT_PROFILE ? undefined : v)}
-      label={t('browser.webApps.profilesHeading')}
+      label={t('identity.profilesHeading')}
       aria-label={t('browser.profile.selector', { name })}
-      display={{ label: name, icon: <ProfileDot color={current?.color} /> }}
+      display={{ label: name, icon: <ColorDot color={current?.color} /> }}
     />
   );
 }

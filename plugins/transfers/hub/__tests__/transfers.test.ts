@@ -34,8 +34,8 @@ import {
 } from '../../../../backend/kernel/testing.ts';
 import { statStatus } from '../../../../backend/kernel/http/fileCopy.ts';
 import { ERROR_CODE_HEADER, offline } from '../../../../backend/kernel/fail.ts';
-import { filesFeature } from '../../../files/hub/index.ts';
-import { fileTransfersFeature } from '../index.ts';
+import { filesPlugin } from '../../../files/hub/index.ts';
+import { transfersPlugin } from '../index.ts';
 import { serveFile, TransferFail } from '../serve.ts';
 import { fsAgent } from '../../../files/tests/fixtures/testdata/agent.ts';
 import { filesHub, testPage, type FilesHub } from '../../../files/tests/fixtures/testdata/hub.ts';
@@ -266,7 +266,7 @@ describe('file', () => {
       },
     });
     const machines = testMachines([localSpec()], { dial });
-    const tc = testHub({ features: [fileTransfersFeature()], machines });
+    const tc = testHub({ catalog: [transfersPlugin()], machines });
     const stopHub = running(tc.hub);
     try {
       await waitFor('legacy local ready', () => machines.get('local')!.ready);
@@ -337,7 +337,7 @@ test('list', async () => {
   // An offline/disabled machine returns 409 for /list and 502 for direct /file
   // (never masquerading as 404).
   const offlineHub = testHub({
-    features: [fileTransfersFeature()],
+    catalog: [transfersPlugin()],
     machines: testMachines([sshSpec('off', 'off', 'off', false)]),
   });
   const offRes = await offlineHub.request('GET', '/api/m/off/list?path=/tmp');
@@ -873,7 +873,7 @@ describe('downloads panel', () => {
       },
     });
     const machines = testMachines([localSpec(), sshSpec('off', 'off', 'off', false)], { dial });
-    const tc = testHub({ features: [fileTransfersFeature()], machines });
+    const tc = testHub({ catalog: [transfersPlugin()], machines });
     const stopHub = running(tc.hub);
     try {
       await waitFor('local ready', () => machines.get('local')!.ready);
@@ -981,7 +981,7 @@ describe('downloads panel', () => {
       });
       const machines = testMachines([localSpec(), sshSpec('far', 'far', 'far')], { dial });
       const tc = testHub({
-        features: [fileTransfersFeature(), filesFeature({ platform: 'linux' })],
+        catalog: [transfersPlugin(), filesPlugin({ platform: 'linux' })],
         machines,
         settings: { 'plugins.files.enabled': true },
       });

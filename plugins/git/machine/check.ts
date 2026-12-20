@@ -5,7 +5,7 @@
 // page without what could be a credential.
 import { posix } from 'node:path';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
-import { isHostPort, redactRemoteURL } from '../../../backend/shared/lib/redact.ts';
+import { redactRemoteURL } from '../../../backend/shared/lib/redact.ts';
 
 /** Bounds the entries of a status, the ignored paths it lists besides
  * them and the paths of one change (as many as a status lists). */
@@ -105,6 +105,3 @@ export function remoteURLs(out: string): Record<string, string> {
 
 /** A remote's URL without what may hold a token (delegated to SecretRedactor). */
 export const redactURL = redactRemoteURL;
-
-/** Whether s reads as a URL's host with an optional port. */
-export const hostPort = isHostPort;

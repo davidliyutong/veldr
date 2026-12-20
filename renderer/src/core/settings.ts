@@ -1,8 +1,7 @@
 // @state effective-settings | Hub and optional machine | settings pushes or scope changes | request current definitions and values | discard derived values only | Hub settings and UI preferences
 // @state-input server-settings | The local UI and the selected hub supply distinct owners
 // The settings of the hub and of the user interfaces (backend/kernel/config/settings):
-// definitions and values from GET /api/settings, kept current by the hub's
-// "settings" pushes on /ws, changed with PUT and DELETE. The settings tab
+// Each owner supplies its own definitions, values and pushes. The settings tab
 // renders itself from the definitions; prefs.ts reads the values the UI
 // uses. Until the hub answers, the defaults of spec/generated/registry.json
 // apply (the same build's registry).
@@ -12,7 +11,7 @@ import { create } from 'zustand';
 import * as z from 'zod/mini';
 import registry from '../../../spec/generated/registry.json';
 import { latestLoad } from '../lib/listReader';
-import { hostCaps } from '../host';
+import { DEFS_HEADER } from '@workspace/hub-contract/settings';
 import {
   ApiError,
   ClientCode,
@@ -33,7 +32,6 @@ import type {
   SettingState,
   SettingValue,
   SettingOwner as Owner,
-  Scope,
   Section,
   Domain as SettingsDomainId,
 } from '@workspace/hub-contract/settings';
@@ -49,8 +47,7 @@ export {
   type Entity as SettingEntity,
 } from '@workspace/hub-contract/settings';
 
-// Definitions from older hubs can omit the owner. The local registry fills it in.
-export type SettingDef = SettingDefinition | (Omit<SettingDefinition, 'owner' | 'scope'> & { owner?: undefined; scope: Scope });
+export type SettingDef = SettingDefinition;
 const valueSchema: z.ZodMiniType<SettingValue> = z.union([z.boolean(), z.number(), z.string(), z.array(z.string())]);
 
 /** Whether a machine can have its own value of a setting. */
@@ -71,6 +68,8 @@ export type Client = 'remote' | 'desktop';
 
 interface SettingsStore {
   loaded: boolean;
+  catalog: Partial<Record<Owner, { sections: Section[]; defsRev: number }>>;
+  issues: Record<Owner, SettingProblem[]>;
   sections: Section[];
   defs: SettingDef[];
   values: Record<string, SettingState>;
@@ -89,39 +88,9 @@ export const builtinDefaults = registry.settings as Record<string, SettingValue>
  * so remote `/ws` pushes can never overwrite local UI settings. */
 export const builtinSettingOwners = registry.settingOwners as Record<string, Owner>;
 
-/** What the UIs need to render each built-in setting beyond its type
- * (requirements, vocabulary…), for a hub of an earlier release that does
- * not send it with the definitions. */
-export const builtinSettingHints = (registry as { settingHints?: Record<string, SettingHints> }).settingHints ?? {};
-
-/** Where the build's sections are in the navigation (registry.json
- * "sections"), for a hub of an earlier release that does not say. */
-export const builtinSectionPlacement =
-  (registry as { sections?: Record<string, { domain: SettingsDomainId; order: number }> }).sections ?? {};
-
-/** A section from the hub, placed as the build's registry says when the
- * hub does not (its order then was another scheme's too). */
-export function placedSection(s: Section): Section {
-  const p = s.domain ? undefined : builtinSectionPlacement[s.id];
-  return p ? { ...s, domain: p.domain, order: p.order } : s;
-}
-
-/** A definition from the hub, completed with the build's hints. */
-function withHints(d: SettingDef): SettingDef {
-  const h = builtinSettingHints[d.key];
-  return h ? { ...h, ...d } : d;
-}
-
-function lookupOwner(key: string, defsByKey: ReadonlyMap<string, Owner | undefined>): Owner | undefined {
-  return defsByKey.get(key) ?? builtinSettingOwners[key];
-}
-
-// Unknown keys have no definition on this Hub. A local desktop may
-// recognize the spelling, but that cannot change ownership of the issue.
-function problemOwner(problem: SettingProblem, defs: ReadonlyMap<string, Owner | undefined>) {
-  if (problem.code === 'unknown') return 'backend';
-  return problem.key ? (lookupOwner(problem.key, defs) ?? 'backend') : undefined;
-}
+/** Presentation metadata for the first render and pages contributed by the UI alone. */
+export const builtinSettingHints = registry.settingHints as Record<string, SettingHints>;
+export const builtinSectionPlacement = registry.sections as Record<string, { domain: SettingsDomainId; order: number }>;
 
 function defaultValues(): Record<string, SettingState> {
   const out: Record<string, SettingState> = {};
@@ -131,6 +100,8 @@ function defaultValues(): Record<string, SettingState> {
 
 export const useSettings = create<SettingsStore>(() => ({
   loaded: false,
+  catalog: {},
+  issues: { ui: [], backend: [] },
   sections: [],
   defs: [],
   values: defaultValues(),
@@ -143,171 +114,148 @@ export const useSettings = create<SettingsStore>(() => ({
 /** Labels can be needed before definitions arrive or with only part of the metadata. */
 export function defOf(key: string): Partial<SettingDef> | undefined {
   const def = useSettings.getState().defs.find((d) => d.key === key);
-  return def ? withHints(def) : builtinSettingHints[key];
+  return def ?? (useSettings.getState().catalog[ownerOf(key)] ? undefined : builtinSettingHints[key]);
 }
 
 /** A setting's global value: the hub's, else the built-in default. */
 export function settingValue(key: string): SettingValue | undefined {
-  return useSettings.getState().values[key]?.value ?? builtinDefaults[key];
+  const { values, catalog } = useSettings.getState();
+  return values[key]?.value ?? (catalog[ownerOf(key)] ? undefined : builtinDefaults[key]);
 }
 
-// Write replies include the entire file. Overlapping writers cannot order
-// those snapshots from response arrival times. Reconcile once they settle.
-const channel = () => ({ pending: 0, revision: 0, refresh: false, keys: new Set<string>() });
-const channels = { ui: channel(), backend: channel(), combined: channel() };
-function published(owner?: Owner) {
-  channels.combined.revision++;
-  if (owner !== 'ui') channels.backend.revision++;
-  if (owner !== 'backend') channels.ui.revision++;
+// Each socket owns an independent definition version and write barrier.
+// An answer captured on a previous connection cannot update its replacement.
+const channel = () => ({ pending: 0, revision: 0, version: undefined as number | undefined, refresh: false, keys: new Set<string>() });
+const channels = { ui: channel(), backend: channel() };
+
+export function disconnectSettings(owner: Owner) {
+  channels[owner] = channel();
 }
-function snapshot(m: unknown): m is { values: Record<string, SettingState>; problems?: unknown; applied?: unknown } {
-  return !!m && typeof m === 'object' && 'values' in m && !!m.values && typeof m.values === 'object' && !Array.isArray(m.values);
+
+interface Snapshot {
+  defsRev: number;
+  values: Record<string, SettingState>;
+  applied?: unknown;
+  problems?: SettingProblem[];
+  sections?: Section[];
+  definitions?: SettingDefinition[];
+  file?: string;
+  client?: Client;
 }
-// A successful write may have been normalized by the owner. Its
-// snapshot must still describe the setting the control just changed.
+
+function snapshot(m: unknown): m is Snapshot {
+  return (
+    !!m &&
+    typeof m === 'object' &&
+    'values' in m &&
+    !!m.values &&
+    typeof m.values === 'object' &&
+    !Array.isArray(m.values) &&
+    'defsRev' in m &&
+    typeof m.defsRev === 'number' &&
+    Number.isSafeInteger(m.defsRev) &&
+    m.defsRev >= 0
+  );
+}
+
 function hasSetting(values: Record<string, SettingState>, key: string) {
   if (!Object.hasOwn(values, key)) return false;
   const row = values[key];
-  if (!row || typeof row !== 'object' || !Object.hasOwn(row, 'value')) return false;
-  return valueSchema.safeParse(row.value).success;
+  return !!row && typeof row === 'object' && Object.hasOwn(row, 'value') && valueSchema.safeParse(row.value).success;
 }
-async function reconcile(owner: Owner | undefined, keys: readonly string[]) {
-  const state = channels[owner ?? 'combined'];
+
+function ownerOf(key: string, defs = useSettings.getState().defs): Owner {
+  return defs.find((d) => d.key === key)?.owner ?? builtinSettingOwners[key] ?? 'backend';
+}
+
+function publish(m: Snapshot, owner: Owner, metadataOnly = false) {
+  const state = channels[owner];
+  if (state.version !== undefined && m.defsRev < state.version) return false;
+  const prev = useSettings.getState();
+  const other = owner === 'ui' ? 'backend' : 'ui';
+  const received = Array.isArray(m.definitions) ? m.definitions : undefined;
+  if (!received && state.version !== undefined && m.defsRev > state.version) {
+    void loadOwner[owner]();
+    return false;
+  }
+  const known = prev.catalog[owner];
+  const definitions = received?.filter((d) => d.owner === owner && (!builtinSettingOwners[d.key] || builtinSettingOwners[d.key] === owner));
+  const retained = prev.defs.filter((d) => d.owner !== owner);
+  const defs = definitions ? [...retained, ...definitions] : prev.defs;
+  const allowed = definitions || known ? new Set(defs.filter((d) => d.owner === owner).map((d) => d.key)) : undefined;
+  const values = { ...prev.values };
+  if (definitions) {
+    const old = new Map(prev.defs.map((d) => [d.key, d.owner]));
+    for (const key of Object.keys(values)) {
+      if ((old.get(key) ?? builtinSettingOwners[key]) === owner && !allowed!.has(key)) delete values[key];
+    }
+    state.version = m.defsRev;
+  }
+  if (!metadataOnly) {
+    for (const [key, row] of Object.entries(m.values)) {
+      if (allowed ? allowed.has(key) : (builtinSettingOwners[key] ?? owner) === owner) values[key] = row;
+    }
+  }
+  const catalog = { ...prev.catalog };
+  if (definitions) catalog[owner] = { sections: m.sections ?? [], defsRev: m.defsRev };
+  const sections = new Map<string, Section>();
+  for (const group of [catalog.ui, catalog.backend]) {
+    for (const s of group?.sections ?? []) if (!sections.has(s.id)) sections.set(s.id, s);
+  }
+  const issues = { ...prev.issues };
+  if (!metadataOnly) issues[owner] = Array.isArray(m.problems) ? m.problems : [];
+  state.revision++;
+  useSettings.setState({
+    catalog,
+    loaded: !!catalog.ui || !!catalog.backend,
+    defs,
+    sections: definitions ? [...sections.values()].sort((a, b) => a.order - b.order) : prev.sections,
+    values,
+    issues,
+    problems: [...issues.ui, ...issues.backend],
+    uiFile: owner === 'ui' ? (m.file ?? prev.uiFile) : prev.uiFile,
+    file: owner === 'backend' || (!catalog[other] && !prev.file) ? (m.file ?? prev.file) : prev.file,
+    client: owner === 'ui' || !catalog.ui ? (m.client ?? prev.client) : prev.client,
+  });
+  return true;
+}
+
+export function applySettings(m: unknown, owner: Owner) {
+  if (snapshot(m)) publish(m, owner);
+}
+
+async function readOwner(owner: Owner, signal: AbortSignal, reconcile?: readonly string[]) {
+  const state = channels[owner];
   const revision = state.revision;
   try {
-    const r = await request(owner ? `/api/${owner}/settings` : '/api/settings', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-    if (!r.ok) return;
-    const body = await jsonBody(r);
-    if (state.revision === revision && !state.pending && snapshot(body) && keys.every((key) => hasSetting(body.values, key)))
-      applySettings(body, owner);
-  } catch {
-    // A disconnected client receives another snapshot on reconnect.
-  }
-}
-
-/** Applies a "settings" push (or a change's reply): every value and the problems.
- * In remote mode, `owner` restricts updates to either `'ui'` (local built-in Hub)
- * or `'backend'` (remote Hub) keys so the two halves never clobber each other. */
-export function applySettings(m: { values?: unknown; problems?: unknown }, owner?: Owner) {
-  if (!snapshot(m)) return;
-  published(owner);
-  const incoming = m.values as Record<string, SettingState>;
-  const incomingProblems = Array.isArray(m.problems) ? (m.problems as SettingProblem[]) : [];
-  if (!owner) {
-    useSettings.setState({
-      values: incoming,
-      problems: incomingProblems,
-    });
-    return;
-  }
-  const prev = useSettings.getState();
-  const defsByKey = new Map(prev.defs.map((d) => [d.key, d.owner]));
-  const nextValues: Record<string, SettingState> = { ...prev.values };
-  for (const [k, v] of Object.entries(incoming)) {
-    const defOwner = lookupOwner(k, defsByKey);
-    if (defOwner === undefined || defOwner === owner) nextValues[k] = v;
-  }
-  const keepProblems = prev.problems.filter((p) => {
-    const pOwner = problemOwner(p, defsByKey);
-    return pOwner !== undefined && pOwner !== owner;
-  });
-  useSettings.setState({
-    values: nextValues,
-    problems: [...keepProblems, ...incomingProblems],
-  });
-}
-
-function mergeSections(a: Section[], b: Section[]): Section[] {
-  const byId = new Map<string, Section>();
-  for (const s of [...a, ...b]) {
-    if (!byId.has(s.id)) byId.set(s.id, placedSection(s));
-  }
-  return [...byId.values()].sort((x, y) => x.order - y.order);
-}
-
-/** Reads the definitions and values. In remote mode, reads UI-owned settings
- * from the local built-in Hub (`/api/ui/settings`) and backend-owned settings
- * from the remote Hub (`/api/backend/settings`) in parallel and merges them.
- * Apply local UI settings immediately. Retry until both halves have loaded. */
-export const loadSettings = latestLoad(async (signal) => {
-  const start = { ui: channels.ui.revision, backend: channels.backend.revision, combined: channels.combined.revision };
-  if (hostCaps().mode === 'remote') {
-    const readJson = async (url: string) => {
-      try {
-        const r = await fetch(url, { signal });
-        return r.ok ? await r.json() : null;
-      } catch {
-        return null;
-      }
-    };
-    const [ui, be] = await Promise.all([readJson('/api/ui/settings'), readJson('/api/backend/settings')]);
-    if (signal.aborted || (!ui && !be)) return false;
-    const prev = useSettings.getState();
-    const prevHadBackend = prev.defs.some((d) => (d.owner ?? builtinSettingOwners[d.key]) === 'backend');
-    const uiDefs: SettingDef[] = ui ? (ui.definitions ?? []) : prev.defs.filter((d) => (d.owner ?? builtinSettingOwners[d.key]) === 'ui');
-    const beDefs: SettingDef[] = be
-      ? (be.definitions ?? [])
-      : prev.defs.filter((d) => (d.owner ?? builtinSettingOwners[d.key]) === 'backend');
-    const defs: SettingDef[] = [...uiDefs, ...beDefs].map(withHints);
-    const defsByKey = new Map(defs.map((d) => [d.key, d.owner]));
-
-    const sections = mergeSections(ui ? (ui.sections ?? []) : prev.sections, be ? (be.sections ?? []) : prev.sections);
-
-    const freshUi = start.ui === channels.ui.revision && !channels.ui.pending;
-    const freshBe = start.backend === channels.backend.revision && !channels.backend.pending;
-    const values: Record<string, SettingState> = { ...prev.values };
-    if (freshBe && be?.values && typeof be.values === 'object') {
-      for (const [k, v] of Object.entries(be.values as Record<string, SettingState>)) {
-        const o = lookupOwner(k, defsByKey);
-        if (o === undefined || o === 'backend') values[k] = v;
-      }
-    }
-    if (freshUi && ui?.values && typeof ui.values === 'object') {
-      for (const [k, v] of Object.entries(ui.values as Record<string, SettingState>)) {
-        const o = lookupOwner(k, defsByKey);
-        if (o === undefined || o === 'ui') values[k] = v;
-      }
-    }
-
-    const uiProblems: SettingProblem[] =
-      ui && freshUi ? (ui.problems ?? []) : prev.problems.filter((p) => problemOwner(p, defsByKey) === 'ui');
-    const beProblems: SettingProblem[] =
-      be && freshBe ? (be.problems ?? []) : prev.problems.filter((p) => problemOwner(p, defsByKey) !== 'ui');
-    const problems: SettingProblem[] = [...uiProblems, ...beProblems];
-
-    if (freshUi && ui) published('ui');
-    if (freshBe && be) published('backend');
-    useSettings.setState({
-      loaded: true,
-      sections,
-      defs,
-      values,
-      problems,
-      file: be?.file ?? (prevHadBackend ? prev.file : (ui?.file ?? '')),
-      uiFile: ui?.file ?? prev.uiFile,
-      client: ui?.client === 'desktop' ? 'desktop' : be?.client === 'desktop' ? 'desktop' : prev.client,
-    });
-    return Boolean(ui && be);
-  }
-  try {
-    const r = await fetch('/api/settings', { signal });
-    if (!r.ok) return false;
-    const j = await r.json();
-    if (signal.aborted) return false;
-    useSettings.setState({
-      loaded: true,
-      sections: ((j.sections ?? []) as Section[]).map(placedSection),
-      defs: ((j.definitions ?? []) as SettingDef[]).map(withHints),
-      file: j.file ?? '',
-      uiFile: j.file ?? '',
-      client: j.client === 'desktop' ? 'desktop' : 'remote',
-    });
-    if (!signal.aborted && start.combined === channels.combined.revision && !channels.combined.pending) applySettings(j);
-    return true;
+    const response = await request('/api/' + owner + '/settings', { signal, cache: 'no-store' });
+    if (!response.ok) return false;
+    const body = await jsonBody(response);
+    if (!snapshot(body) || signal.aborted || state !== channels[owner]) return false;
+    const stale = state.revision !== revision || !!state.pending;
+    if (
+      reconcile &&
+      (stale ||
+        !reconcile.every(
+          (key) => hasSetting(body.values, key) || (Array.isArray(body.definitions) && !body.definitions.some((d) => d.key === key)),
+        ))
+    )
+      return false;
+    return publish(body, owner, stale);
   } catch {
     return false;
   }
-});
+}
+
+export const loadOwner = {
+  ui: latestLoad((signal) => readOwner('ui', signal)),
+  backend: latestLoad((signal) => readOwner('backend', signal)),
+};
+
+export async function loadSettings() {
+  const loaded = await Promise.all([loadOwner.ui(), loadOwner.backend()]);
+  return loaded.every(Boolean);
+}
 
 /** Where the settings' and keybindings' failure codes have texts of their
  * own (settings.error.<code>), before the common ones. */
@@ -359,10 +307,7 @@ function matchesOverrides(expected: GlobalEdit['overrides'], actual: SettingStat
   );
 }
 
-type ConditionalEdit =
-  | { kind: 'app'; body: GlobalEdit; fallback: SettingValue }
-  | { kind: 'global'; owner: Owner; body: GlobalEdit; fallback: SettingValue }
-  | { kind: 'machine'; body: MachineEdit };
+type ConditionalEdit = { kind: 'global'; owner: Owner; body: GlobalEdit; fallback: SettingValue } | { kind: 'machine'; body: MachineEdit };
 type SettingsChange =
   | ConditionalEdit
   | { kind: 'set'; body: { key: string; value: SettingValue }; before: SettingsStore['values'] }
@@ -370,7 +315,7 @@ type SettingsChange =
   | { kind: 'removeUnknown'; body: { entries: string[] } };
 
 const machineReceipt = z.object({ key: z.string(), machine: z.string(), scope: z.exactOptional(z.never()) });
-const globalReceipt = z.object({ key: z.string(), scope: z.enum(['app', 'global']), machine: z.exactOptional(z.never()) });
+const globalReceipt = z.object({ key: z.string(), scope: z.literal('global'), machine: z.exactOptional(z.never()) });
 const sameValue = (a: SettingValue | undefined, b: SettingValue) => JSON.stringify(a) === JSON.stringify(b);
 
 function confirmed(edit: ConditionalEdit, receipt: unknown, row: SettingState) {
@@ -397,14 +342,10 @@ function confirmed(edit: ConditionalEdit, receipt: unknown, row: SettingState) {
   );
 }
 
-// The operation determines the route and which part of its reply can be
-// published. A combined local file still has just one writer and recovery read.
-function destination(edit: SettingsChange, remote: boolean): { url: string; owner?: Owner } {
+function destination(edit: SettingsChange): { url: string; owner: Owner } {
   switch (edit.kind) {
     case 'machine':
       return { url: '/api/backend/settings/machine', owner: 'backend' };
-    case 'app':
-      return { url: '/api/settings/application' };
     case 'global':
       return { url: `/api/${edit.owner}/settings/global`, owner: edit.owner };
     case 'removeUnknown':
@@ -412,23 +353,26 @@ function destination(edit: SettingsChange, remote: boolean): { url: string; owne
     case 'reset':
     case 'set': {
       const key = edit.kind === 'reset' ? edit.key : edit.body.key;
-      const owner = remote ? remoteOwnerFor(key) : undefined;
-      const path = owner ? `/api/${owner}/settings` : '/api/settings';
+      const owner = ownerOf(key);
+      const path = '/api/' + owner + '/settings';
       return { url: edit.kind === 'reset' ? path + '?' + new URLSearchParams({ key }) : path, owner };
     }
   }
 }
 
 async function change(edit: SettingsChange): Promise<string | undefined> {
-  const remote = hostCaps().mode === 'remote';
-  const { url, owner: replyOwner } = destination(edit, remote);
-  const owner = remote ? replyOwner : undefined;
+  const { url, owner } = destination(edit);
   const body = 'body' in edit ? edit.body : undefined;
   const key = edit.kind === 'reset' ? edit.key : edit.kind === 'removeUnknown' ? undefined : edit.body.key;
   const before = edit.kind === 'set' ? edit.before : undefined;
-  const comparison = edit.kind === 'machine' || edit.kind === 'app' || edit.kind === 'global' ? edit : undefined;
+  const comparison = edit.kind === 'machine' || edit.kind === 'global' ? edit : undefined;
   const checked = comparison !== undefined || edit.kind === 'removeUnknown';
-  const state = channels[owner ?? 'combined'];
+  const state = channels[owner];
+  if (state.version === undefined && useSettings.getState().catalog[owner]) {
+    if (before) useSettings.setState({ values: before });
+    return t('settings.error.conflict');
+  }
+  const version = state.version ?? 0;
   if (key !== undefined) state.keys.add(key);
   state.pending++;
   if (state.pending > 1) state.refresh = true;
@@ -444,17 +388,18 @@ async function change(edit: SettingsChange): Promise<string | undefined> {
     return t('settings.error.unconfirmed');
   };
   try {
-    const r = await request(url, jsonInit(body ? 'PUT' : 'DELETE', body));
+    const r = await request(url, jsonInit(body ? 'PUT' : 'DELETE', body, { [DEFS_HEADER]: String(version) }));
     const j = await jsonBody(r);
+    if (channels[owner] !== state) return t('settings.error.unconfirmed');
     if (!r.ok) {
       const code = failureCode(r, j ?? {});
       if (isUnconfirmedCode(code)) return uncertain();
-      if (checked && code === 'conflict') state.refresh = true;
+      if (code === 'conflict') state.refresh = true;
       if (checked && (code === 'not_found' || code === 'http_404' || code === 'http_405')) return t('settings.error.compareUnsupported');
       restore();
       return settingsFailure(r, j ?? {}, (code) => code === 'save' || code === 'invalid');
     }
-    if (!snapshot(j) || (key !== undefined && !hasSetting(j.values, key))) return uncertain();
+    if (!snapshot(j) || j.defsRev !== version || (key !== undefined && !hasSetting(j.values, key))) return uncertain();
     if (
       edit.kind === 'removeUnknown' &&
       (cleanupReceipt.safeParse(j.applied).data?.removed !== edit.body.entries.length ||
@@ -463,9 +408,10 @@ async function change(edit: SettingsChange): Promise<string | undefined> {
     )
       return uncertain();
     if (comparison && !confirmed(comparison, j.applied, j.values[comparison.body.key])) return uncertain();
-    if (!state.refresh && revision === state.revision) applySettings(j, replyOwner);
+    if (!state.refresh && revision === state.revision) publish(j, owner);
     return undefined;
   } catch (e) {
+    if (channels[owner] !== state) return t('settings.error.unconfirmed');
     if (isUnconfirmedWrite(e)) return uncertain();
     restore();
     return codeText(e instanceof ApiError ? e.code : ClientCode.Network, SETTINGS_ERRORS);
@@ -477,16 +423,10 @@ async function change(edit: SettingsChange): Promise<string | undefined> {
       state.keys.clear();
       if (state.refresh) {
         state.refresh = false;
-        await reconcile(owner, keys);
+        if (channels[owner] === state) await readOwner(owner, AbortSignal.timeout(10_000), keys);
       }
     }
   }
-}
-
-function remoteOwnerFor(key: string): Owner {
-  const def = useSettings.getState().defs.find((d) => d.key === key);
-  const owner = def?.owner ?? builtinSettingOwners[key];
-  return owner === 'ui' ? 'ui' : 'backend';
 }
 
 // Compare the exact row shown to the user, including which machines
@@ -496,9 +436,8 @@ export async function compareGlobalSetting(key: string, seen: SettingState, valu
   const def = settings.defs.find((d) => d.key === key);
   if (!def || settings.values[key] !== seen || (seen.source !== 'default' && seen.source !== 'global')) return t('settings.error.conflict');
   const body: GlobalEdit = { key, source: seen.source, expected: seen.value, value };
-  if (hostCaps().mode !== 'remote' && def.scope === 'app') return change({ kind: 'app', body, fallback: def.default });
   if (def.scope !== 'app') body.overrides = seen.machines ?? {};
-  return change({ kind: 'global', owner: remoteOwnerFor(key), body, fallback: def.default });
+  return change({ kind: 'global', owner: ownerOf(key), body, fallback: def.default });
 }
 
 /** Ordinary global edits display immediately. Switches that activate
@@ -507,6 +446,7 @@ export function setSetting(key: string, value: SettingValue, machine?: string): 
   if (machine === '') return Promise.resolve(t('settings.error.scope'));
   const s = useSettings.getState();
   const cur = s.values[key];
+  if (s.catalog[ownerOf(key)] && !s.defs.some((d) => d.key === key)) return Promise.resolve(t('settings.error.conflict'));
   if (machine) return editMachineSetting(key, machine, cur, value);
   const before = s.values;
   if (!cur?.locked) {

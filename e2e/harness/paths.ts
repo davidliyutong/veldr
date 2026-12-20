@@ -20,6 +20,7 @@ export const paths = {
   /** The hub, built with the host's native helpers (the pty-holder of the
    * node's own terminal core) and herdr-core embedded. */
   hub: join(dir, 'hub'),
+  pluginHub: join(dir, 'plugin-hub'),
   /** The built web UI, which the desktop app serves from its own
    * resources (<PREFIX>UI_DIR): this run's, so runs with their own E2E_DIR
    * do not serve each other's. */

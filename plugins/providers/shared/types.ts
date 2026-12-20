@@ -5,8 +5,8 @@
 // speaks OpenAI's Chat Completions), a coding agent signed in on the
 // machines (its CLI), or the hub's local engine. Its key, when it has one,
 // is kept apart (files.ts Credentials) and never leaves the hub.
-import * as agentkinds from '../../../backend/shared/agents/kinds.ts';
-import type { Entity } from '../../../backend/kernel/config/settings/index.ts';
+import * as agentkinds from '../../../backend/shared/contracts/agents.ts';
+import type { Entity } from '../../../backend/plugin-api/settings.ts';
 
 import {
   isApiType,
@@ -128,12 +128,7 @@ export interface TextRequest {
   signal: AbortSignal;
 }
 
-export interface TextResult {
-  text: string;
-  model: string;
-  inputTokens?: number;
-  outputTokens?: number;
-}
+export type { TextResult } from '../../../backend/shared/contracts/oneshot.ts';
 
 /** A request for the code between a prefix and a suffix. */
 export interface FimRequest {

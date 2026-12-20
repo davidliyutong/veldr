@@ -1605,7 +1605,7 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   );
 
   // ui-owned routes MUST go to local built-in Hub (rewritten to APP_ORIGIN).
-  for (const path of ['/api/ui/settings', '/api/ui/config', '/api/keybindings', '/api/web-apps']) {
+  for (const path of ['/api/ui', '/api/ui/new', '/api/ui/settings', '/api/ui/config', '/api/ui/keybindings', '/api/ui/web-apps']) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(res.status, 200, `expected 200 for ${path}`);
     const body = (await res.json()) as { hub: string; path: string };
@@ -1615,13 +1615,28 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   assert.ok(local.requests.every((r) => r.origin === APP_ORIGIN));
 
   // Backend-owned routes & code-server proxies MUST route over remote hublink!
-  for (const path of ['/api/machines', '/api/backend/settings', '/api/devices', '/m/local/code/index.html']) {
+  for (const path of [
+    '/api/machines',
+    '/api/backend/settings',
+    '/api/devices',
+    '/m/local/code/index.html',
+    '/api/uiX',
+    '/api/unknown',
+    '/new',
+    '/m/local/gui/0',
+  ]) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(res.status, 200, `expected 200 for ${path}`);
     const body = (await res.json()) as { hub: string; path: string };
     assert.equal(body.hub, 'prod-hub', `${path} must route to remote Hub`);
   }
-  assert.equal(remote.requests.length, 4);
+  assert.equal(remote.requests.length, 8);
+  for (const path of ['/%61pi/ui/settings', '/api/%75i/settings', '/api/ui%2Fplugins/restart', '/%61ssets/x.js', '/ws%zz', '//host']) {
+    const res: Response = await protocolHandler(new Request(hubOrigin + path));
+    assert.equal(res.status, 400, path);
+  }
+  assert.equal(remote.requests.length, 8);
+  assert.equal(local.requests.length, 6);
 
   // Cross-origin requests (APP_ORIGIN or another remote hub) MUST be refused with 403.
   const crossLocal = await protocolHandler(new Request(`${APP_ORIGIN}/api/machines`));
@@ -1629,7 +1644,7 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   const crossOtherHub = await protocolHandler(new Request(`${remoteHubOrigin('other-hub')}/api/machines`));
   assert.equal(crossOtherHub.status, 403);
 
-  // WebSocket ownership dispatch: /api/ui/ws and /api/p/ai/speech/ws -> local; /ws and /api/v1/term -> remote hublink!
+  // WebSocket ownership dispatch: /api/ui/ws and /api/ui/p/ai/speech/ws -> local; /ws and /api/v1/term -> remote hublink!
   const checkWs = async (path: string, expectedPrefix: string) => {
     const [pagePort, hostPort] = makeFakePortPair();
     void router.connectChannel({ url: `${hubOrigin}${path}`, headers: [] }, hostPort);
@@ -1651,10 +1666,12 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
     assert.equal(reply, `${expectedPrefix}:ping`, `WS ${path} routed to wrong hub`);
   };
 
+  await checkWs('/api/ui/future', 'local-hub');
   await checkWs('/api/ui/ws', 'local-hub');
-  await checkWs('/api/p/ai/speech/ws', 'local-hub');
+  await checkWs('/api/ui/p/ai/speech/ws', 'local-hub');
   await checkWs('/ws', 'prod-hub');
   await checkWs('/api/v1/term', 'prod-hub');
+  await checkWs('/assets/main.js', 'prod-hub');
 
   // Revoked state -> backend returns 401 device_revoked, while UI routes STILL work locally!
   currentSnap = { state: 'revoked' };

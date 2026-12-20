@@ -93,3 +93,5 @@ export function searchMachine(o: SearchMachineOptions = {}) {
     };
   });
 }
+
+export { searchMachine as createPlugin };

@@ -25,13 +25,14 @@
 // number of times, and again when its machine connects (retry) or the user
 // asks. Its record goes when it is stopped, its machine removed, or it
 // becomes an auto forward, which is never kept: it ends when unused.
+import { Pending } from '../../../backend/plugin-api/async.ts';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
-import type { ForwardTargetStream as Dialed } from '../../../backend/kernel/hublink/forward.ts';
-import { pipeSocket } from '../../../backend/shared/proto/socketPipe.ts';
-import { formatRFC3339 } from '../../../backend/shared/lib/times.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { inUse, other } from '../../../backend/shared/host/loopback.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import type { ForwardTargetStream as Dialed } from '../../../backend/plugin-api/channels.ts';
+import { pipeSocket } from '../../../backend/plugin-api/streams.ts';
+import { formatRFC3339 } from '../../../backend/plugin-api/async.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { inUse, other } from '../../../backend/plugin-api/loopback.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 
 /** Whether a forward expires when idle ('auto') or stays until explicitly
  * stopped, its machine removed, the plugin disabled, or the hub exits
@@ -335,6 +336,7 @@ export class Forwards {
   private readonly waiting = new Map<string, Waiting>();
   private _rev = 0;
   private closed = false;
+  private readonly work = new Pending();
 
   constructor(o: ForwardsOptions) {
     this.o = o;
@@ -465,7 +467,7 @@ export class Forwards {
       const k = key(rec.m, rec.port);
       if (this.entries.has(k) || this.making.has(k) || this.waiting.has(k)) continue;
       this.waiting.set(k, { rec, error: '', attempts: 0, busy: false });
-      void this.attempt(k);
+      void this.work.track(this.attempt(k));
     }
   }
 
@@ -475,7 +477,7 @@ export class Forwards {
     for (const [k, w] of this.waiting) {
       if (w.rec.m !== m || w.busy) continue;
       w.attempts = 0;
-      void this.attempt(k);
+      void this.work.track(this.attempt(k));
     }
   }
 
@@ -556,7 +558,7 @@ export class Forwards {
     if (delay !== undefined) {
       w.timer = setTimeout(() => {
         w.timer = undefined;
-        void this.attempt(k);
+        void this.work.track(this.attempt(k));
       }, delay);
       w.timer.unref?.();
     }
@@ -797,9 +799,10 @@ export class Forwards {
   }
 
   /** Ends every forward and makes no more; the kept ones stay kept. */
-  close(): void {
+  async close(): Promise<void> {
     this.closed = true;
     this.closeWhere(() => true, { silent: true });
+    await this.work.idle();
   }
 
   /** The forward of port on machine m, for tests. */
@@ -825,7 +828,7 @@ export class Forwards {
       f.sockets.delete(sock);
     });
     sock.on('error', () => {});
-    void this.carry(f, sock);
+    void this.work.track(this.carry(f, sock));
   }
 
   /** Connects sock to the forward's port on its machine and copies both

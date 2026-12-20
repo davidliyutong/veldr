@@ -14,13 +14,13 @@ import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublin
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { connectWssTransport } from '#shared/proto/hublink-transports/wss.ts';
 import { connectSocket } from '#shared/proto/hublink/socket.ts';
-import { hubModules } from '#kernel/config/registry.ts';
+import { catalogModules } from '#kernel/config/registry.ts';
 import { RemoteKey } from '#kernel/config/remote.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
 import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import type { RemoteStatus } from '#kernel/hublink/remote-types.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
-import { describedFeatures } from '#hosts/common/compose.ts';
+import { builtins } from '#hosts/common/builtins.ts';
 import { cloudFlagsRefusal, OPTIONS, urlFlagsRefusal, wssFlagsRefusal } from './serve.ts';
 
 /** A home for serve's instances; it and their runtime directories (outside
@@ -115,7 +115,7 @@ describe('serve', () => {
 
   test("the WSS flags are the remote.wss settings' (off by default): an address, a certificate with its key or neither", () => {
     // They set and lock their settings; serve's own flags do not hold them.
-    const flags = settingFlags(hubModules(describedFeatures()));
+    const flags = settingFlags(catalogModules(builtins()));
     for (const [name, key] of [
       ['wss-listen', RemoteKey.WssListen],
       ['wss-cert', RemoteKey.WssCert],
@@ -360,7 +360,7 @@ describe('serve', () => {
           sendHublinkRequest(admin, {
             method,
             url: `https://${host}${path}`,
-            headers: { Host: host, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+            headers: { Host: host, 'X-Settings-Defs-Rev': '0', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
             ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           });
         const status = async () => (await (await call('GET', '/api/remote')).json()) as RemoteStatus;
@@ -409,7 +409,7 @@ describe('serve', () => {
           const put = await sendHublinkRequest(admin, {
             method: 'PUT',
             url: `https://${host}/api/backend/settings`,
-            headers: { Host: host, 'Content-Type': 'application/json' },
+            headers: { Host: host, 'X-Settings-Defs-Rev': '0', 'Content-Type': 'application/json' },
             body: JSON.stringify({ key: RemoteKey.WssListen, value: '127.0.0.1:0' }),
           });
           expect(put.status).toBe(409);

@@ -5,7 +5,7 @@
 // bridge extension's connections are streams of op bridge the agent opens
 // towards the hub (bridge.ts). The protocol names the feature, and the
 // sockets are the names both sides use in the agent's run directory.
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 export const vscodeProtocol = defineProtocol('vscode', {});
 
@@ -16,6 +16,7 @@ export const BRIDGE_SOCKET = 'bridge.sock';
 
 /** Public /ws events emitted by the VS Code bridge feature. */
 export const WS_EVENTS = [
+  { type: 'theme', direction: 'in', owner: 'backend' },
   { type: 'bridge.send', direction: 'out', owner: 'backend' },
   { type: 'bridge.download', direction: 'out', owner: 'backend' },
   { type: 'bridge.focus', direction: 'out', owner: 'backend' },

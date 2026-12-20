@@ -119,7 +119,7 @@ export type LiveEvent =
   /** The hub has no such board (it was deleted). */
   | { t: 'gone'; board: string }
   /** The board could not be read; the code says why. Opening it again retries. */
-  | { t: 'unavailable'; board: string; code: string };
+  | { t: 'unavailable'; board: string; code: string; transient?: boolean };
 
 /** An image of a board, as Excalidraw keeps it (BinaryFileData). */
 export interface BoardFile {

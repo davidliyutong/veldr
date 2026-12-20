@@ -161,7 +161,7 @@ export function Performance() {
       </div>
       <p className="setting-desc">{t(processes ? 'perf.note.desktop' : 'perf.note.window')}</p>
       <h4 className="settings-group">{t('perf.terminals')}</h4>
-      <dl className="perf-facts">
+      <dl className="settings-facts">
         <dt>{t('perf.terminals.shown')}</dt>
         <dd>{page.shown}</dd>
         <dt>{t('perf.terminals.kept')}</dt>
@@ -183,7 +183,7 @@ export function Performance() {
           {t('perf.reset')}
         </button>
       </div>
-      <dl className="perf-facts" data-perf-rendering>
+      <dl className="settings-facts" data-perf-rendering>
         <dt>{t('perf.longTasks')}</dt>
         <dd data-perf-longtasks>
           {longTasks.count > 0

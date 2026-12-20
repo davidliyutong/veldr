@@ -3,6 +3,7 @@
 // @state-input plugin-activation | A retired registration can no longer notify consumers
 // @state-input effective-settings | A plugin switch changes the visible contributions
 import { evidence } from '../platform/diagnosticEvidence';
+import { useHubPlugins } from '../core/hubPlugins';
 import { useSettings } from '../core/settings';
 import type { PluginDef } from './api';
 import { DisposableStore, pluginHost, safeInvoke, subscribeSuspendedPlugins } from './platform';
@@ -141,6 +142,7 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
           if (next.values !== prev.values) sync();
         }),
       );
+      store.addFn(useHubPlugins.subscribe(() => sync()));
       store.addFn(subscribeSuspendedPlugins(sync));
       store.addFn(
         pluginHost.subscribeState(() => {

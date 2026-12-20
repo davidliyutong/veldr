@@ -1,3 +1,9 @@
+import { useHubPlugins } from '../../../../renderer/src/core/hubPlugins';
+export function localSpeech(on: boolean) {
+  useHubPlugins.setState({
+    local: { bootId: 'local', revision: (useHubPlugins.getState().local?.revision ?? 0) + 1, available: on ? { speech: 1 } : {} },
+  });
+}
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { builtinDefaults, useSettings, type SettingValue } from '@host/settings';
@@ -27,6 +33,7 @@ export function seedSettings(overrides: Record<string, SettingValue> = {}) {
   for (const [k, value] of Object.entries(builtinDefaults)) values[k] = { value, source: 'default' };
   for (const [k, value] of Object.entries(overrides)) values[k] = { value, source: 'global' };
   useSettings.setState({ values });
+  localSpeech(!!overrides['purpose.ai.speech']);
 }
 
 export let host: HTMLElement;

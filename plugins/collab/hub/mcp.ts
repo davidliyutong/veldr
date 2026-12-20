@@ -3,10 +3,10 @@
 // (`browser_act`, `browser_takeover_status`) with JSON Schemas and enforces
 // verified workspace session context before invoking CollabService.
 import type { Tool } from '../../../backend/shared/vendor/mcp.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import type { Client } from '../../../backend/kernel/http/env.ts';
-import { NAME } from '../../../backend/shared/lib/brand.ts';
-import { VERSION } from '../../../backend/shared/proto/agentproto/index.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import type { Client } from '../../../backend/plugin-api/http.ts';
+import { NAME } from '../../../backend/plugin-api/brand.ts';
+import { VERSION } from '../../../backend/plugin-api/agentproto.ts';
 import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from '../protocol.ts';
 import type { CollabService } from './service.ts';
 import { BROWSER_CDP_ACTIONS, FIRST_WAVE_AGENT_KINDS, MESSAGE_PRIORITIES } from '../shared/types.ts';

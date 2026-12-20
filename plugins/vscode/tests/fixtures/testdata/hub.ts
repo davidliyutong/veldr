@@ -12,7 +12,7 @@ import type { Server, ServerWebSocket } from 'bun';
 import { discard } from '../../../../../backend/shared/lib/log.ts';
 import { ChunkReader, Op, writeLine, type Header, type Reply } from '../../../../../backend/shared/proto/agentproto/index.ts';
 import { channelPair, type Channel, type Message } from '../../../../../backend/kernel/channel.ts';
-import { hubModules } from '../../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../../backend/kernel/config/settings/index.ts';
 import { createHub, type Hub } from '../../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../../backend/kernel/http/guard.ts';
@@ -20,6 +20,7 @@ import type { Peer } from '../../../../../backend/kernel/http/env.ts';
 import { closeStream, type AgentStream } from '../../../../../backend/kernel/machines/transport/session.ts';
 import type { Machines } from '../../../../../backend/kernel/machines/manager.ts';
 import {
+  withDependencies,
   agentDialer,
   localSpec,
   memoryAudit,
@@ -32,8 +33,7 @@ import {
   type FakeAgent,
 } from '../../../../../backend/kernel/testing.ts';
 import type { Spec } from '../../../../../backend/kernel/machines/spec.ts';
-import { codestopFeature } from '../../../../codestop/hub/index.ts';
-import { vscodeFeature, type VSCodeOptions } from '../../../hub/index.ts';
+import { vscodePlugin, type VSCodeOptions } from '../../../hub/index.ts';
 
 /** The fake code-server: what it was asked, and its WebSockets. */
 export interface FakeCodeServer {
@@ -124,6 +124,7 @@ export interface AgentState {
   /** Holds the answer to start until it resolves. */
   hold?: Promise<void>;
   stopFails?: boolean;
+  releaseHold?: Promise<void>;
 }
 
 export const agentState = (socket = ''): AgentState => ({
@@ -214,7 +215,8 @@ export function codeServerAgent(st: AgentState) {
         break;
       case 'stop':
       case 'release':
-        await reply(st.stopFails ? { ok: false, error: 'stop failed' } : { ok: true, cs: cs() });
+        if (h.action === 'release') await st.releaseHold;
+        await reply(st.stopFails ? { ok: false, error: 'stop failed' } : { ok: true, cs: cs() }).catch(() => {});
         break;
       default:
         await reply({ ok: false, error: `code-server: unknown action "${h.action}"` });
@@ -233,6 +235,7 @@ export interface VSCodeHubOptions extends VSCodeOptions {
 export interface VSCodeHub {
   hub: Hub;
   settings: Settings;
+  enable(on: boolean): Promise<void>;
   machines: Machines;
   audit: ReturnType<typeof memoryAudit>;
   agent: AgentState;
@@ -267,9 +270,9 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
   const machines = testMachines(o.specs ?? [localSpec()], { dial });
   // Tests never reach the network.
   const noNetwork = (() => Promise.reject(new Error('no network in tests'))) as unknown as typeof fetch;
-  const vscode = vscodeFeature({ cacheDir: join(dir, 'cache'), extensions: [], fetch: noNetwork, ...o });
-  const features = [vscode, codestopFeature(vscode.stop)];
-  const settings = new Settings('', { modules: hubModules(features) });
+  const vscode = vscodePlugin({ cacheDir: join(dir, 'cache'), extensions: [], fetch: noNetwork, ...o });
+  const features = withDependencies([vscode]);
+  const settings = new Settings('', { catalog: catalogModules(features) });
   settings.set('plugins.vscode.enabled', '', o.enabled ?? true);
   const audit = memoryAudit();
   const hub = createHub({
@@ -278,9 +281,10 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
     logger: discard,
     machines,
     settings,
-    features,
+    catalog: features,
   });
   const stopHub = running(hub);
+  await hub.ready;
   for (const m of machines.list()) if (m.state().enabled) await waitFor(`${m.id} ready`, () => m.ready);
   const request: VSCodeHub['request'] = (method, path, r = {}) => {
     const headers = new Headers(r.headers);
@@ -289,8 +293,12 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
     return hub.fetch(req, testPeer(r));
   };
   return {
-    hub: hub,
+    hub,
     settings,
+    enable(on) {
+      settings.set('plugins.vscode.enabled', '', on);
+      return hub.plugins.idle();
+    },
     machines,
     audit,
     agent,

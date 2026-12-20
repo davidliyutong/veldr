@@ -28,7 +28,6 @@ export const en = {
   'pricing.prices.add': 'Add a price',
   'pricing.prices.addModel': 'Add a price for {model}',
   'pricing.prices.remove': 'Remove the price of {model}',
-  'pricing.prices.thisRow': 'this row',
   'pricing.prices.row': 'Row {row}',
   'pricing.prices.full': 'At most {max} prices.',
   'pricing.prices.unpriced': 'Without a price:',

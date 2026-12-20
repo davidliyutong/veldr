@@ -10,7 +10,7 @@ The assistant starts disabled. A request that needs Git data depends on the Git 
 
 The local engine uses verified workers on the hub host. A readiness check or download plan must use one catalog revision, since an update can change a model's requirements. Unloading can overlap another install. Before deleting dependencies, check their identity and whether another model still uses them.
 
-Subscription tasks run outside chat sessions and project directories. The hub requires a verified isolation policy for the installed agent version. An agent that depends on shared sign-in requires explicit consent. Startup and probes must never launch Antigravity or prompt for Keychain access. A warm agent must prove its credentials are still current before reuse. Pi needs a private agent directory even with persistence disabled because user configuration can execute commands or inject context.
+Subscription tasks run outside chat sessions and project directories. The assistant owns the worker pool for one activation, so turning off Chat leaves these tasks available. Drain the pool before starting a new activation. The hub requires a verified isolation policy for the installed agent version. An agent that depends on shared sign-in requires explicit consent. Startup and probes must never launch Antigravity or prompt for Keychain access. A warm agent must prove its credentials are still current before reuse. Pi needs a private agent directory even with persistence disabled because user configuration can execute commands or inject context.
 
 ## Provider choice and fallback
 
@@ -40,7 +40,7 @@ A pinned result stays with the originating client. Putting its text in the layou
 
 ## Dictation
 
-The desktop grants audio capture only to its own top-level frame. Transcription runs locally and audio stays in memory. Optional polish can send the transcript and the user's bounded history of corrections to the selected provider. A chat correction becomes eligible only after a confirmed send. Its pending record expires or is released when the composer is replaced, the plugin stops or the destination changes.
+The desktop grants audio capture only to its own top-level frame. Transcription runs locally and audio stays in memory. Even in a remote window, follow the built-in hub’s [speech capability](../reference.md#hub) independently of the selected hub’s assistant. Optional polish can send the transcript and the user's bounded history of corrections to the selected provider. A chat correction becomes eligible only after a confirmed send. Its pending record expires or is released when the composer is replaced, the plugin stops or the destination changes.
 
 A recording belongs to a registration of a particular composer, terminal or editor document. Reusing an address cannot transfer late recognition, polish, undo, learning or keyboard focus to its replacement. Each session sequences its own utterances so a slow response cannot hold up the next recording.
 

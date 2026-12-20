@@ -1,3 +1,5 @@
+import type { manifest } from '../../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // Export and import routes under /api/p/vault: variables leave in an encrypted
 // file the hub builds, so values never reach a browser, and come back in one
 // write. An export is recorded durably before the file is sent. An import sends
@@ -6,11 +8,11 @@
 import { MAX_EXPORT_FILE, MIN_EXPORT_PASSPHRASE, type ImportPreview } from '../../shared/contract.ts';
 import type { MiddlewareHandler } from '../../../../backend/shared/vendor/hono.ts';
 import { z } from '../../../../backend/shared/vendor/zod.ts';
-import type { FeatureContext } from '../../../../backend/kernel/feature.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import type { Ctx, Env } from '../../../../backend/kernel/http/env.ts';
-import { SLUG } from '../../../../backend/shared/lib/brand.ts';
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import type { PluginContext } from '../../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import type { Ctx, Env } from '../../../../backend/plugin-api/http.ts';
+import { SLUG } from '../../../../backend/plugin-api/brand.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { Result } from '../accesslog.ts';
 import { isCode } from '../crypto.ts';
 import { openExport, sealExport, weakExport } from '../exportfile.ts';
@@ -18,10 +20,10 @@ import { checkImport, MAX_ENTRIES, MODE_PASSPHRASE, type ExportVariable, type Im
 import type { Vault } from '../vault.ts';
 import { bad, body, str } from './common.ts';
 
-export function transferRoutes(ctx: FeatureContext, v: Vault, unlocked: MiddlewareHandler<Env>): void {
-  const { api } = ctx;
+export function transferRoutes(ctx: Context, v: Vault, unlocked: MiddlewareHandler<Env>): void {
+  const { api } = ctx.http;
 
-  api.post('/export', ctx.mutating('export'), unlocked, async (c) => {
+  api.post('/export', unlocked, async (c) => {
     const s = v.open();
     const b = await body(
       c,
@@ -86,7 +88,7 @@ export function transferRoutes(ctx: FeatureContext, v: Vault, unlocked: Middlewa
   });
 
   // What a file holds, without values.
-  api.post('/import/preview', ctx.mutating('import_preview'), unlocked, async (c) => {
+  api.post('/import/preview', unlocked, async (c) => {
     const s = v.open();
     const { e } = await readImport(c);
     const variables = e.variables.map((x) => {
@@ -103,7 +105,7 @@ export function transferRoutes(ctx: FeatureContext, v: Vault, unlocked: Middlewa
   });
 
   // Imports a file's variables as chosen, in one write.
-  api.post('/import', ctx.mutating('import'), unlocked, async (c) => {
+  api.post('/import', unlocked, async (c) => {
     const s = v.open();
     const { b, e } = await readImport(c);
     const list: Import[] = [];

@@ -1,15 +1,12 @@
-// Standalone GUI program window route parser (/m/{machine}/gui/{window}).
-// Kept dependency-free so plugins/index.ts can register standaloneRoutes
-// without bundling GuiWindowPage or GUI state into the main entry chunk.
+import { programWindow } from '@workspace/desktop-contract/shellPaths';
+import { navigationParams } from '@workspace/hub-contract/path';
 
 /** Parses a GUI window page path: /m/{machine}/gui/{window}. */
 export function parseGuiPath(path: string): { m: string; id: number } | undefined {
-  const r = /^\/m\/([^/]+)\/gui\/(\d+)\/?$/.exec(path);
-  if (!r) return undefined;
-  const id = Number(r[2]);
-  if (!Number.isSafeInteger(id) || id <= 0) return undefined;
+  const params = navigationParams(programWindow, path.endsWith('/') ? path.slice(0, -1) : path);
+  if (!params) return;
   try {
-    return { m: decodeURIComponent(r[1]), id };
+    return { m: decodeURIComponent(params.id!), id: Number(params.positive) };
   } catch {
     return undefined;
   }

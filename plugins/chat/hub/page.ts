@@ -11,11 +11,12 @@
 // messages (answers to attaches and commands, ends of subscriptions) take
 // the rest: a page that falls that far behind is disconnected (1013, try
 // again later), and so is one that takes nothing for Timing.pageWriteMs.
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import type { Peer, Vars } from '../../../backend/kernel/http/env.ts';
-import type { AuditFields } from '../../../backend/kernel/audit.ts';
-import { CloseCode, type Channel, type ChannelHandlers, type Message } from '../../../backend/kernel/channel.ts';
-import type { PresenceArbitrator } from '../../../backend/kernel/devices/presence.ts';
+import { Pending as Tasks } from '../../../backend/plugin-api/async.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import type { Peer, Vars } from '../../../backend/plugin-api/http.ts';
+import type { AuditFields } from '../../../backend/plugin-api/log.ts';
+import { CloseCode, type Channel, type ChannelHandlers, type Message } from '../../../backend/plugin-api/channels.ts';
+import type { PresenceArbitrator } from '../../../backend/plugin-api/channels.ts';
 import { auditOf, auditText, type AuditRecord } from './audit.ts';
 import { asChatError, statusOf, TIMEOUT } from './errors.ts';
 import { readError, type HostConn, type Response } from './hostconn.ts';
@@ -46,7 +47,7 @@ import {
   MAX_SUBS_PER_MACHINE,
   type ClientMessage,
   type PageCommand,
-} from './wire.ts';
+} from '../shared/wire.ts';
 
 /** Try again later: the page is too far behind. */
 const TRY_AGAIN_LATER = 1013;
@@ -84,6 +85,7 @@ interface PageClose {
 let nextChatPresenceSeq = 0;
 
 export class ChatPage {
+  readonly tasks = new Tasks();
   readonly d: PageDeps;
   private readonly presenceSessionId = `chat:${++nextChatPresenceSeq}`;
   /** The subscriptions, by the page's id. */
@@ -118,6 +120,7 @@ export class ChatPage {
       close: () => {
         this.shut();
         gone();
+        return this.tasks.idle();
       },
       drain: () => this.flush(),
     };
@@ -289,7 +292,7 @@ export class ChatPage {
     const s = new Sub(this, m.sub, m.m, m.chat, m.from, tail, m.around);
     this.subs.set(m.sub, s);
     this.d.board.watch.inUse(s.m, 1);
-    void s.run();
+    void this.tasks.track(s.run());
   }
 
   private detach(id: string): void {
@@ -515,7 +518,7 @@ export class Sub {
     if (this.cmds.length >= this.page.d.limits.subCommands) return { code: chat.Code.Busy, message: 'too many commands wait to be sent' };
     this.cmds.push({ cmd, hub });
     this.pending.set(hub, pending);
-    void this.write(hub);
+    void this.page.tasks.track(this.write(hub));
     return undefined;
   }
 
@@ -566,15 +569,17 @@ export class Sub {
     const pending = this.pending;
     this.pending = new Map();
     const pg = this.page;
-    if (!byPage && pg.subs.get(this.id) === this) pg.subs.delete(this.id);
-    e ??= pg.d.board.isReady(this.m)
-      ? { code: HubCode.Lost, message: 'the connection to the chat host ended' }
-      : { code: HubCode.Offline, message: 'machine not connected' };
-    if (!byPage) pg.send(detached(this.id, e));
-    const ackErr = byPage ? { code: HubCode.NotAttached, message: 'the page detached the subscription' } : e;
+    if (byPage || pg.d.board.o.signal.aborted) e = { code: HubCode.NotAttached, message: 'the page detached the subscription' };
+    else {
+      if (pg.subs.get(this.id) === this) pg.subs.delete(this.id);
+      e ??= pg.d.board.isReady(this.m)
+        ? { code: HubCode.Lost, message: 'the connection to the chat host ended' }
+        : { code: HubCode.Offline, message: 'machine not connected' };
+      pg.send(detached(this.id, e));
+    }
     for (const c of pending.values()) {
-      pg.audit(c.rec, ackErr);
-      pg.ack(c.id, ackErr);
+      pg.audit(c.rec, e);
+      pg.ack(c.id, e);
     }
     pg.d.board.watch.inUse(this.m, -1);
   }
@@ -624,11 +629,13 @@ export class Sub {
       // it failed to lately.
       const kind = (res.chat as { kind?: unknown } | undefined)?.kind;
       if (typeof kind === 'string')
-        board
-          .ensureSdk(this.m, kind, AbortSignal.any([signal, AbortSignal.timeout(pg.d.timing.sdkMs)]), { audit: pg.d.audit })
-          .catch((e: unknown) => {
-            if (isSubActive(this.lifecycle)) pg.d.board.o.logger(`chat: the Agent SDK on ${this.m}: ${asChatError(e).message}`);
-          });
+        void pg.tasks.track(
+          board
+            .ensureSdk(this.m, kind, AbortSignal.any([signal, AbortSignal.timeout(pg.d.timing.sdkMs)]), { audit: pg.d.audit })
+            .catch((e: unknown) => {
+              if (isSubActive(this.lifecycle)) pg.d.board.o.logger(`chat: the Agent SDK on ${this.m}: ${asChatError(e).message}`);
+            }),
+        );
       const win =
         res.replayFrom || res.replayTo || res.hasLater
           ? {
@@ -642,7 +649,7 @@ export class Sub {
       if (!attachedNext.transitioned) return undefined;
       this.lifecycle = attachedNext.state;
       pg.enqueue(attached(this.id, res.chat ?? undefined, res.first ?? 0, win), this);
-      void this.write();
+      void pg.tasks.track(this.write());
       const prefix = eventPrefix(this.id);
       for (;;) {
         let line: Buffer;

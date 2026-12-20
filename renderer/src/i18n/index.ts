@@ -1,8 +1,9 @@
 // Synchronous dictionaries for tests and Node. Vite substitutes renderer.ts.
-import { desktopMessages, type MessageKey } from './runtime';
+import { desktopMessages, type Locale, type MessageKey } from './runtime';
 import { en } from './en';
 import { zhCN } from './zh-CN';
-export { detectLocale, systemLocale, locales, localeName, locale, onLocaleChange, type Locale, type MessageKey } from './runtime';
+export { detectLocale, systemLocale, locales, localeName, locale, onLocaleChange } from './runtime';
+export type { Locale, MessageKey };
 export const { loadLocale, setLocale, t, translate, hasMessage } = desktopMessages({ en, 'zh-CN': zhCN });
 setLocale('auto');
 

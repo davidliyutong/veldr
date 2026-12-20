@@ -50,7 +50,7 @@ function testHttp(o: GuardOptions = {}) {
 }
 
 describe('guard', () => {
-  test('offline guard descriptions do not evaluate dynamic events or override audit decisions', async () => {
+  test('dynamic audit events run once and handlers can override or skip their event', async () => {
     const { http, request, audit } = testHttp();
     let calls = 0;
     const dynamic = http.mutating(() => {
@@ -58,8 +58,6 @@ describe('guard', () => {
       return 'runtime';
     });
     const plugin = http.mutating({ prefix: 'plugin', name: 'default' });
-    expect(http.defaultAuditEvent(dynamic)).toBeNull();
-    expect(http.defaultAuditEvent(plugin)).toBe('plugin.default');
     expect(calls).toBe(0);
     http.app.post('/dynamic', dynamic, (c) => c.text('ok'));
     http.app.post('/override', plugin, (c) => {

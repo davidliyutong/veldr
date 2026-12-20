@@ -19,21 +19,21 @@
 import { createHash } from 'node:crypto';
 import { rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
-import { downloadArtifactResumable } from '../../../backend/shared/artifacts/downloader.ts';
-import { readRegular } from '../../../backend/shared/host/regular.ts';
-import { Fail } from '../../../backend/shared/lib/fail.ts';
-import type { FetchLike } from '../../../backend/shared/lib/http.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
-import { redactURLs, shownURL, downloadURLRefusal } from '../../../backend/shared/lib/urls.ts';
-import { SerialQueue, waitForResult } from '../../../backend/shared/lib/wait.ts';
-import { ChunkWriter, readLine } from '../../../backend/shared/proto/agentproto/index.ts';
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import { closeStream } from '../../../backend/shared/proto/yamux.ts';
-import type { AuditFields } from '../../../backend/kernel/audit.ts';
-import { call, open as openStream } from '../../../backend/kernel/agent.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import { pruneCache } from '../../../backend/kernel/machines/transport/release.ts';
+import { downloadArtifactResumable } from '../../../backend/plugin-api/downloads.ts';
+import { readRegular } from '../../../backend/plugin-api/filesystem.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import type { FetchLike } from '../../../backend/plugin-api/network.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { createOutboundFetch } from '../../../backend/plugin-api/network.ts';
+import { redactURLs, shownURL, downloadURLRefusal } from '../../../backend/plugin-api/network.ts';
+import { SerialQueue, waitForResult } from '../../../backend/plugin-api/async.ts';
+import { ChunkWriter, readLine } from '../../../backend/plugin-api/agentproto.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import { closeStream } from '../../../backend/plugin-api/streams.ts';
+import type { AuditFields } from '../../../backend/plugin-api/log.ts';
+import type { Context } from '../../../backend/plugin-api/plugin.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import { pruneCache } from '../../../backend/plugin-api/downloads.ts';
 import { auditText } from './audit.ts';
 import {
   CLAUDE_SDK,
@@ -47,6 +47,7 @@ import {
 import { chatProtocol } from '../protocol.ts';
 
 export interface SdkProvisionOptions {
+  transport: Pick<Context, 'call' | 'open'>;
   /** The operator's directories of artifacts (--seed-dir), searched first. */
   seedDirs?: readonly string[];
   /** Additional dynamic seed directories (e.g. deps ArtifactStore claude-agent-sdk cache). */
@@ -300,7 +301,7 @@ export class SdkProvision {
     };
     let res: { installed: boolean; fetched?: boolean; version?: string; error?: string };
     try {
-      res = await call(
+      res = await this.o.transport.call(
         m,
         chatProtocol,
         'sdk',
@@ -472,7 +473,7 @@ export class SdkProvision {
     pin: { name: string; version: string; file: string; integrity: string; entry: string; entrySha256: string; files: string[] },
     signal: AbortSignal,
   ): Promise<void> {
-    const { conn } = await openStream(m, chatProtocol, 'sdkUpload', { pin }, { signal });
+    const { conn } = await this.o.transport.open(m, chatProtocol, 'sdkUpload', { pin }, { signal });
     try {
       const cw = new ChunkWriter(conn.stream);
       await cw.write(tarball);

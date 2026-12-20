@@ -24,7 +24,6 @@ export const en = {
   'transfers.clearFinished': 'Clear Finished',
   'transfers.preview': 'Preview',
   'transfers.copyPath': 'Copy path',
-  'transfers.copied': 'Copied {path}',
   'transfers.forget': 'Remove from the list',
   'transfers.someFailed': '{n} of {total} files failed, {name} first: {error}',
   'transfers.cleared': 'Finished transfers cleared',

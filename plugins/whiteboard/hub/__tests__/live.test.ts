@@ -4,13 +4,14 @@
 // when its window lets go, closes or the board goes; a window back after a
 // reconnect carries on only if the board did not change.
 import { describe, expect, jest, test } from 'bun:test';
+import { setImmediate as delivered } from 'node:timers/promises';
 import { join } from 'node:path';
 import type { Channel } from '../../../../backend/kernel/channel.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { running, testHub, waitFor } from '../../../../backend/kernel/testing.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import type { LiveEvent, LivePosition } from '../../shared/contract.ts';
-import { whiteboardFeature, type WhiteboardOptions } from '../index.ts';
+import { whiteboardPlugin, type WhiteboardOptions } from '../index.ts';
 import { LiveScene } from '../scene.ts';
 import { MemoryWhiteboardStore } from '../store.ts';
 import { WorkerWhiteboardStore } from '../store-worker.ts';
@@ -41,7 +42,7 @@ type Event = LiveEvent | { t: 'changed'; kind: string; boardId: string; version?
 function harness(o: Partial<WhiteboardOptions> & { store?: WhiteboardPersistence } = {}) {
   const store = o.store ?? new MemoryWhiteboardStore();
   const h = testHub({
-    features: [whiteboardFeature({ writeIntervalMs: 0, handoverMs: 40, retryMs: [5], ...o, store })],
+    catalog: [whiteboardPlugin({ writeIntervalMs: 0, handoverMs: 40, retryMs: [5], ...o, store })],
     settings: { [SWITCH]: true },
   });
   /** A window's /ws page: the desktop app's own by default, else a paired device's. */
@@ -56,7 +57,12 @@ function harness(o: Partial<WhiteboardOptions> & { store?: WhiteboardPersistence
       close() {},
     };
     const handlers = h.hub.pages.connect(ch, device ? { client: 'remote', who: {}, deviceId: device } : { client: 'desktop', who: {} });
-    const send = (msg: Record<string, unknown>) => handlers.message(JSON.stringify(msg));
+    // The in-memory transport delivers a batch and its replies as microtasks.
+    // Await only the last message of a burst before observing the replies.
+    const send = (msg: Record<string, unknown>) => {
+      handlers.message(JSON.stringify(msg));
+      return delivered();
+    };
     const of = <T extends Event['t']>(t: T) => events.filter((e): e is Extract<Event, { t: T }> => e.t === t);
     return {
       window,
@@ -71,12 +77,16 @@ function harness(o: Partial<WhiteboardOptions> & { store?: WhiteboardPersistence
       release: (board: string) => send({ t: 'whiteboard.release', board }),
       stroke: (board: string, n: number, elements: unknown[], appState?: Record<string, unknown>) =>
         send({ t: 'whiteboard.stroke', board, n, elements, ...(appState ? { appState } : {}) }),
-      disconnect: () => handlers.close?.(1000, ''),
+      disconnect: () => {
+        handlers.close?.(1000, '');
+        return delivered();
+      },
       /** The board's place when the page joined. */
       joined: () => of('joined').at(-1)!,
     };
   };
   const board = async (elements: unknown[] = []) => {
+    await h.hub.ready;
     const made = await (store as MemoryWhiteboardStore).create({ title: 'Live', data: { elements, appState: {}, files: {} } });
     if (!made.ok) throw Error('create failed');
     return made.board;
@@ -102,11 +112,11 @@ describe('one window draws, the others follow', () => {
     expect(a.joined()).toMatchObject({ board: b.id, at: { seq: 0 }, version: 1, by: { kind: 'nobody' } });
 
     store.held = true;
-    a.claim(b.id, at);
+    await a.claim(b.id, at);
     expect(a.last('claim')).toEqual({ t: 'claim', board: b.id, granted: true, seq: 0 });
     expect(v.last('drawing')).toEqual({ t: 'drawing', board: b.id, by: { kind: 'elsewhere', device: 'laptop' }, seq: 0 });
     a.stroke(b.id, 1, [el('r1')]);
-    a.stroke(b.id, 2, [el('r1', 2, { x: 5 }), el('r2')], { gridModeEnabled: true, theme: 'dark' });
+    await a.stroke(b.id, 2, [el('r1', 2, { x: 5 }), el('r2')], { gridModeEnabled: true, theme: 'dark' });
     expect(v.of('stroke')).toEqual([
       { t: 'stroke', board: b.id, seq: 1, elements: [el('r1')] },
       // The settings a board keeps, and nothing else of appState.
@@ -143,40 +153,41 @@ describe('one window draws, the others follow', () => {
     await waitFor('joined', () => [one, two, other].every((p) => p.of('joined').length));
     const at = one.joined().at;
     one.claim(b.id, at);
-    one.stroke(b.id, 1, [el('a')]);
+    await one.stroke(b.id, 1, [el('a')]);
     expect(two.last('drawing')?.by).toEqual({ kind: 'here' });
 
     // Window two draws: window one is asked to let go, nobody is asked, and
     // what window one still sends (the last keys typed) counts and reaches
     // window two before the lock does.
-    two.claim(b.id, at);
+    await two.claim(b.id, at);
     expect(one.last('release')).toEqual({ t: 'release', board: b.id });
     expect(two.of('claim')).toEqual([]);
-    one.stroke(b.id, 2, [el('typed')]);
+    await one.stroke(b.id, 2, [el('typed')]);
     expect(two.last('stroke')).toMatchObject({ seq: 2, elements: [el('typed')] });
-    one.release(b.id);
+    await one.release(b.id);
     expect(two.last('claim')).toMatchObject({ granted: true, seq: 2 });
     expect(one.last('drawing')).toEqual({ t: 'drawing', board: b.id, by: { kind: 'here' }, seq: 2 });
     // What window one sends now is refused.
-    one.stroke(b.id, 3, [el('late')]);
+    await one.stroke(b.id, 3, [el('late')]);
     expect(one.last('refused')).toEqual({ t: 'refused', board: b.id, n: 3, code: 'not_drawing' });
     // Another device does not take over by drawing.
-    other.claim(b.id, { session: at.session, seq: 2 });
+    await other.claim(b.id, { session: at.session, seq: 2 });
     expect(other.last('claim')).toEqual({ t: 'claim', board: b.id, granted: false });
 
     // A window that does not let go loses the lock at the deadline.
     jest.useFakeTimers();
     try {
-      one.claim(b.id, { session: at.session, seq: 2 });
+      await one.claim(b.id, { session: at.session, seq: 2 });
       expect(two.last('release')).toEqual({ t: 'release', board: b.id });
       jest.advanceTimersByTime(40);
+      await delivered();
       expect(one.last('claim')).toMatchObject({ granted: true, seq: 2 });
     } finally {
       jest.useRealTimers();
     }
     // Nobody draws: a claim from before the last stroke is refused.
     one.release(b.id);
-    other.claim(b.id, at);
+    await other.claim(b.id, at);
     expect(other.last('claim')).toEqual({ t: 'claim', board: b.id, granted: false });
     expect((await h.read(b.id)).data.elements).toEqual([el('a'), el('typed')]);
   });
@@ -192,35 +203,37 @@ describe('one window draws, the others follow', () => {
     a.claim(b.id, a.joined().at);
     a.stroke(b.id, 1, [el('one')]);
 
-    bb.take(b.id);
+    await bb.take(b.id);
     expect(a.last('release')).toEqual({ t: 'release', board: b.id });
     // Until it lets go, its last strokes still count.
-    a.stroke(b.id, 2, [el('last')]);
+    await a.stroke(b.id, 2, [el('last')]);
     expect(bb.last('stroke')).toMatchObject({ seq: 2, elements: [el('last')] });
-    a.release(b.id);
+    await a.release(b.id);
     expect(bb.last('claim')).toMatchObject({ granted: true, seq: 2 });
     expect(a.last('drawing')).toEqual({ t: 'drawing', board: b.id, by: { kind: 'elsewhere', device: 'b' }, seq: 2 });
     // Letting go writes at once, though writes are a minute apart.
     await waitFor('stored on letting go', () => a.of('saved').some((s) => s.n === 2));
 
     // A window that does not answer loses the lock at the deadline.
-    bb.stroke(b.id, 1, [el('b1')]);
+    await bb.stroke(b.id, 1, [el('b1')]);
     const claims = a.of('claim').length;
     const drawings = bb.of('drawing').length;
     jest.useFakeTimers();
     try {
-      a.take(b.id);
+      await a.take(b.id);
       expect(bb.last('release')).toBeDefined();
       jest.advanceTimersByTime(39);
+      await delivered();
       expect(a.of('claim').length).toBe(claims);
       jest.advanceTimersByTime(1);
+      await delivered();
     } finally {
       jest.useRealTimers();
     }
     expect(a.last('claim')).toMatchObject({ granted: true, seq: 3 });
     expect(bb.of('drawing').length).toBe(drawings + 1);
     expect(bb.last('drawing')?.by).toEqual({ kind: 'elsewhere', device: 'a' });
-    bb.stroke(b.id, 2, [el('too-late')]);
+    await bb.stroke(b.id, 2, [el('too-late')]);
     expect(bb.last('refused')).toMatchObject({ n: 2, code: 'not_drawing' });
     expect((await h.read(b.id)).data.elements).toEqual([el('one'), el('last'), el('b1')]);
   });
@@ -236,12 +249,12 @@ describe('one window draws, the others follow', () => {
     await waitFor('joined', () => !!a.of('joined').length && !!v.of('joined').length);
     a.claim(b.id, a.joined().at);
     a.stroke(b.id, 1, [el('x')]);
-    a.close(b.id);
+    await a.close(b.id);
     expect(v.last('drawing')?.by).toEqual({ kind: 'nobody' });
     // Its strokes are written at once and acknowledged though it left.
     await waitFor('acknowledged after leaving', () => a.of('saved').some((s) => s.n === 1));
 
-    v.claim(b.id, { session: a.joined().at.session, seq: 1 });
+    await v.claim(b.id, { session: a.joined().at.session, seq: 1 });
     expect(v.last('claim')).toMatchObject({ granted: true });
     const w = h.page('w');
     w.open(b.id);
@@ -249,7 +262,7 @@ describe('one window draws, the others follow', () => {
     expect(w.joined().by).toEqual({ kind: 'elsewhere', device: 'v' });
     v.stroke(b.id, 1, [el('y')]);
     store.held = true;
-    v.disconnect();
+    await v.disconnect();
     expect(w.last('drawing')?.by).toEqual({ kind: 'nobody' });
 
     // The last window leaves: its stroke is stored before the session ends.
@@ -271,7 +284,7 @@ describe('limits and endings', () => {
     await waitFor('joined', () => !!a.of('joined').length);
     a.claim(b.id, a.joined().at);
     a.stroke(b.id, 1, [el('small')]);
-    a.stroke(b.id, 2, [el('big', 1, { text: 'x'.repeat(600) })]);
+    await a.stroke(b.id, 2, [el('big', 1, { text: 'x'.repeat(600) })]);
     expect(a.last('refused')).toEqual({ t: 'refused', board: b.id, n: 2, code: 'payload_too_large' });
     expect((await h.read(b.id)).live?.seq).toBe(1);
 
@@ -315,9 +328,9 @@ describe('limits and endings', () => {
     a.open(b.id);
     await waitFor('joined again', () => a.of('joined').length === 2);
     expect(a.joined().by).toEqual({ kind: 'you' });
-    a.close(b.id);
+    await a.close(b.id);
     expect(other.last('drawing')?.by).toEqual({ kind: 'nobody' });
-    other.claim(b.id, other.joined().at);
+    await other.claim(b.id, other.joined().at);
     expect(other.last('claim')).toMatchObject({ granted: true });
   });
 
@@ -357,11 +370,11 @@ describe('limits and endings', () => {
     v.open(b.id);
     await waitFor('joined', () => !!a.of('joined').length && !!v.of('joined').length);
     a.claim(b.id, a.joined().at);
-    a.stroke(b.id, 1, [el('doomed')]);
+    await a.stroke(b.id, 1, [el('doomed')]);
     expect((await h.request('DELETE', `/api/p/whiteboard/boards/${b.id}`)).status).toBe(200);
     expect(a.last('gone')).toEqual({ t: 'gone', board: b.id });
     expect(v.last('gone')).toEqual({ t: 'gone', board: b.id });
-    a.stroke(b.id, 2, [el('after')]);
+    await a.stroke(b.id, 2, [el('after')]);
     expect(a.last('refused')).toMatchObject({ n: 2, code: 'not_drawing' });
     expect(store.saves).toEqual([]);
     // Opening it again finds no board.
@@ -371,7 +384,7 @@ describe('limits and endings', () => {
     expect((await h.request('GET', `/api/p/whiteboard/boards/${b.id}`)).status).toBe(404);
   });
 
-  test('turning the plugin off stores what the sessions hold, tells their windows, and applies nothing while off', async () => {
+  test('turning the plugin off flushes without late replies and only refuses opens while off', async () => {
     const h = harness({ writeIntervalMs: 60_000 });
     const b = await h.board();
     const a = h.page();
@@ -379,15 +392,16 @@ describe('limits and endings', () => {
     await waitFor('joined', () => !!a.of('joined').length);
     a.claim(b.id, a.joined().at);
     a.stroke(b.id, 1, [el('kept')]);
-    h.setSetting(SWITCH, false);
-    await waitFor('told', () => a.of('unavailable').length > 0);
-    expect(a.of('saved').at(-1)).toMatchObject({ n: 1 });
-    expect(a.last('unavailable')).toEqual({ t: 'unavailable', board: b.id, code: 'plugin_disabled' });
+    await h.setSetting(SWITCH, false);
+    expect(a.of('saved')).toHaveLength(0);
     expect((await h.store.get(b.id))!.data.elements).toEqual([el('kept')]);
     a.stroke(b.id, 2, [el('ignored')]);
     a.open(b.id);
-    expect(a.of('unavailable').length).toBe(3);
-    h.setSetting(SWITCH, true);
+    expect(a.of('unavailable')).toEqual([{ t: 'unavailable', board: b.id, code: 'plugin_disabled', transient: false }]);
+    await h.setSetting(SWITCH, true);
+    const previous = a.joined().at.session;
+    a.open(b.id);
+    await waitFor('a new session on the same page', () => a.joined().at.session !== previous);
     expect((await h.read(b.id)).data.elements).toEqual([el('kept')]);
   });
 
@@ -428,16 +442,16 @@ describe('a window back after a reconnect', () => {
     a.claim(b.id, at);
     a.stroke(b.id, 1, [el('applied')]);
     // Its page closes before stroke 2 arrives: the lock lapses at once.
-    a.disconnect();
+    await a.disconnect();
     expect(v.last('drawing')?.by).toEqual({ kind: 'nobody' });
 
     const back = h.page('a', 'window-a');
     back.open(b.id);
     await waitFor('joined', () => !!back.of('joined').length);
     expect(back.joined()).toMatchObject({ at: { session: at.session, seq: 1 }, applied: 1 });
-    back.claim(b.id, at);
+    await back.claim(b.id, at);
     expect(back.last('claim')).toMatchObject({ granted: true, applied: 1 });
-    back.stroke(b.id, 2, [el('resent')]);
+    await back.stroke(b.id, 2, [el('resent')]);
     expect(v.last('stroke')).toMatchObject({ seq: 2, elements: [el('resent')] });
   });
 
@@ -458,7 +472,7 @@ describe('a window back after a reconnect', () => {
     const back = h.page('a', 'window-a');
     back.open(b.id);
     await waitFor('joined', () => !!back.of('joined').length);
-    back.claim(b.id, at);
+    await back.claim(b.id, at);
     expect(back.last('claim')).toEqual({ t: 'claim', board: b.id, granted: false });
 
     // Alone on another board: its page closes, the session stores its
@@ -476,7 +490,7 @@ describe('a window back after a reconnect', () => {
     sBack.open(solo.id);
     await waitFor('joined', () => !!sBack.of('joined').length);
     expect(sBack.joined()).toMatchObject({ at: { seq: 0 }, applied: 1, stored: 1 });
-    sBack.claim(solo.id, soloAt);
+    await sBack.claim(solo.id, soloAt);
     expect(sBack.last('claim')).toMatchObject({ granted: true, applied: 1 });
     sBack.stroke(solo.id, 2, [el('next')]);
     await waitFor('applied', async () => (await h.read(solo.id)).live?.seq === 1);
@@ -503,10 +517,11 @@ describe('a window back after the hub restarted', () => {
     store.held = false;
 
     const second = harness({ store });
+    await second.hub.ready;
     const stale = second.page('z', 'window-z');
     stale.open(b.id);
     await waitFor('joined', () => !!stale.of('joined').length);
-    stale.claim(b.id, at, known - 1);
+    await stale.claim(b.id, at, known - 1);
     expect(stale.last('claim')).toEqual({ t: 'claim', board: b.id, granted: false });
     const back = second.page('a', 'window-a');
     back.open(b.id);
@@ -518,7 +533,7 @@ describe('a window back after the hub restarted', () => {
       version: known,
       by: { kind: 'nobody' },
     });
-    back.claim(b.id, at, known);
+    await back.claim(b.id, at, known);
     expect(back.last('claim')).toEqual({ t: 'claim', board: b.id, granted: true, seq: 0 });
     back.stroke(b.id, 3, [el('applied, not stored')]);
     await waitFor('stored again', () => back.of('saved').length > 0);

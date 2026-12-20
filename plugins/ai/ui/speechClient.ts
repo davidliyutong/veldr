@@ -1,5 +1,5 @@
 import { commandWindow } from '@workspace/ui/window';
-// Live microphone PCM streaming client for GET /api/p/ai/speech/ws:
+// Live microphone PCM streaming client for GET /api/ui/p/ai/speech/ws:
 // captures 16 kHz mono Int16LE PCM via same-origin AudioWorklet
 // (/ai-pcm-worklet.js, CSP-safe) and streams binary frames over openChannel
 // (browser WebSocket or Electron PortSocket). Routes the worklet through a

@@ -3,7 +3,7 @@
 // from user configuration before a prompt ever reaches the model.
 import { constants, fstatSync, mkdirSync, mkdtempSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { closeQuietly, openNoLinks } from '../../../../backend/machine/sys/fs.ts';
 import { ensurePrivateDirSync } from '../../../../backend/shared/host/hostdirs.ts';
 import { waitForResult } from '../../../../backend/shared/lib/wait.ts';

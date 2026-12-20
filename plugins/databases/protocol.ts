@@ -3,7 +3,7 @@
 // SQLite files open read-only by default; writes require allowWrite: true and
 // optimistic concurrency verification against original row values.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 import {
   deleteRowsSchema,
   MAX_CELL_EXPORT_BYTES,

@@ -19,13 +19,75 @@ The desktop app builds on the system it is for; on Windows, run `scripts/desktop
 
 ## Creating a plugin
 
-Keep an implementation, its translations and its tests together in `plugins/<id>/`. The build discovers every plugin through `manifest.json`. A hub plugin that owns a store worker declares `stateWorker: true` and exports `operations` from `hub/state-worker.ts`. Its input uses the plugin ID as the `kind` discriminant. Use named `@host/` imports for renderer services. Plugin UI tests use `@test/` for shared fixtures. Only Vitest resolves those names. Declare startup dependencies in the manifest, including host injection when needed. Run `make tokens` after changing declarations.
+### Standalone packages
+
+Use the installed executable, or substitute `bun scripts/dev.ts plugin` for `veldr plugin` in a checkout. Run these commands in a scratch directory. The generated project includes TypeScript declarations, a compiler configuration and a working command. It needs no imports from this repository.
+
+```sh
+veldr plugin init welcome
+veldr plugin keygen publisher.pem
+veldr plugin pack welcome --key publisher.pem --out welcome.zip
+veldr plugin inspect welcome.zip
+veldr plugin install welcome.zip --instance dev
+veldr plugin list --instance dev
+```
+
+Keep the signing key outside the project, back it up securely and share its public fingerprint separately from the ZIP. Reuse the key for updates. Never put the private key in source control or an SDK. To build unsigned, omit `--key` and use the [unsigned package confirmation](docs/deployment.md#installing-plugins).
+
+In a development desktop using the same namespace, run **welcome · Say hello** in the command palette. Edit `extension/index.ts` and increase `version` in `manifest.json`. Keep the ID unchanged.
+
+```sh
+veldr plugin pack welcome --key publisher.pem --out welcome.zip
+veldr plugin update welcome.zip --instance dev
+veldr plugin uninstall welcome --instance dev
+```
+
+Use `tsc -p welcome` for a type check. Packing bundles local imports and installed dependencies. Install dependencies in the standalone project before building. Keep one self-contained ESM output per side and use the [package contract](docs/reference.md#plugin-packages). Remove any unused entry points and their declarations. Review [where each part runs](docs/deployment.md#installing-plugins) before sharing a package.
+
+### Developing a shipped plugin
+
+Generate a standalone TypeScript workspace with `bun scripts/dev.ts plugin sdk /tmp/my-project --id search`. Choose a new output directory. Omit `--id search` for all bundled ZIP projects. The directory includes the declarations of the public SDK and each selected project's runtime sources. You can move it outside the checkout. Run `pnpm install --ignore-scripts` there for editor support. Run `pnpm typecheck` to refresh manifest types and check the sources. Pack one project with `veldr plugin pack plugins/search`. The generated workspace does not include the repository’s test fixtures.
+
+Declare required plugins under `dependencies` in `manifest.json`. Use a SemVer range for each ZIP ID and `"*"` for a linked service. The [LaTeX package](plugins/latex/manifest.json) uses both. Keep optional integrations in the service registry. UI ordering alone belongs in `uiRequires`. Test against a separate folder with `veldr plugin source add DIR --instance dev` and `veldr plugin sources --instance dev`.
+
+The [workbench examples](plugins/) with `api` set to `workbench` are independently buildable projects. Copy a whole project directory, including its `package.json`. Update `manifest.json` and the implementation together. Increase the version before replacing the shipped copy. Set `PLUGIN_SIGNING_KEY` to the absolute path of the original signing key for a signed installation. To develop with your own key in a disposable instance, uninstall the shipped plugin in that instance first and use `install` for the first build.
+
+```sh
+project=$(mktemp -d)
+cp -R plugins/search "$project/search"
+# Edit the copied project and increase the version in its manifest.
+veldr plugin pack "$project/search" --key "$PLUGIN_SIGNING_KEY" --out my-search.zip
+veldr plugin inspect my-search.zip
+veldr plugin update my-search.zip --instance dev
+```
+
+The packer resolves the [backend SDK](backend/shared/plugins/workbench.ts) and the renderer’s public exports without a sibling checkout. The source manifest supplies the declaration data for both the host and the package. Keep runtime imports within the project or the versioned SDK. For libraries that require local workers or fonts, declare the supported imports under `libraries` and load them through `@host/libraries`. The [PDF project](plugins/pdf/ui/pdfjs.ts) shows how to load its worker on demand. The CLI checks the modules available to the target host. A ZIP update can use those modules without rebuilding the app. Changing the [vendor adapters](renderer/build) or the SDK itself requires a host build.
+
+A workspace package declaring `hub.machineState` registers a [machine-removal handler](plugins/whiteboard/hub/machines.ts) inside the first transaction on its private database. Its trigger receives `NEW.machine`. Make cleanup idempotent. The host can deliver a removal before the first activation and after the ZIP has been uninstalled. In a checkout run `make tokens` after editing a descriptor. The standalone compiler reads the source manifest directly.
+
+A repository workbench project joins the bundled directory automatically. To preinstall it, set `"defaultInstall": true` in its project manifest and run `make tokens`. Each required package must also be preinstalled. The packer leaves this build choice out of the distribution manifest. Use `hub.defaultOff` for a plugin that starts disabled.
+
+Stage 1 also uses `PLUGIN_SIGNING_KEY` when set. It writes the same ZIPs it embeds to `dist/plugins/`. Use `veldr plugin export ID` for the original ZIP from an installed build. Each machine receives only its selected machine module. See [deployment](docs/deployment.md#installing-plugins) for the desktop trust boundary.
+
+### Built-in source packages
+
+Keep an implementation, its translations and its tests together in `plugins/<id>/`. The build discovers every plugin through `manifest.json`. Keep renderer ordering in `uiRequires`. Use named `@host/` imports for renderer services and `@test/` for shared UI test fixtures. Only Vitest resolves the fixture names.
+
+Put hub metadata in `hub/declarations.ts` so tooling can inspect it without activating the plugin. Use the [public hub modules](backend/README.md#layers) for services. Declare required providers in `hub.requires` and optional providers or extension points in `hub.uses`. Both grant access to the provider’s declared `exports.hub`. For a contract alone, list its provider in `contracts.hub` or `contracts.machine`. Only files exported for that same side are available.
+
+For a workspace extension, set `hub.host` to `"extension"` and use `defineExtensionPlugin`. Keep the machine protocol in the declarations if the extension calls node actions. The hub supplies the machine captured for the request. Only the child loads the implementation.
+
+For device-local work, declare `"extension": true`, export `connect` from `extension/index.ts` and share an import-free `shared/contract.ts`. Use `localExtension` from `@host/extensions` on the workbench side and `RpcPeer` from `@workspace/services/rpc` in the host. Keep DOM operations in the window and seed each new connection before sending deltas. See [Basket](plugins/basket/extension/index.ts).
+
+A plugin that owns a store worker declares `hub.stateWorker: true` and exports `operations` from `hub/state-worker.ts`. Its input uses the plugin ID as the `kind` discriminant. If machine removal must clear persisted data even while the plugin is off, declare `hub.machineState: true` and export `machineState` from `hub/machines.ts`. Its `forget` operation must be safe to repeat after a crash.
+
+Run `make tokens` after editing manifests or declarations. Commit the regenerated `manifest.gen.ts` and `hub-api.json` files with the changes. The [Hub API](docs/reference.md#hub) has one version across the core and plugin snapshots.
 
 A startup plugin can declare `windowEntry: true` and export `install` from `ui/window.ts` for contributions that must survive disabling the feature. A core plugin can declare `publicContract: true` to expose its import-free `shared/contract.ts` to the renderer under its plugin ID. Keep private types and server behavior outside that file.
 
 Put tests in the owning side’s `__tests__/` directory, and keep shared-package unit tests in `packages/<pkg>/__tests__/` (run with `make test TEST_ARGS='--suites packages'` or `pnpm -C renderer test:packages`; never import `renderer/` or `plugins/` there). Keep cross-side scenarios and shared fixtures under the plugin’s `tests/`. Run `make test TEST_ARGS='--plugin git'` for both sides. From the repository root, run `(cd backend && bun run test --plugin git)` for a plugin’s server tests and `pnpm -C renderer test ../plugins/git/ui/__tests__` for its UI. Use `make test` for the standard suites. A bare `bun test` in the backend only discovers files inside that directory.
 
-For a plugin with offline assets, third-party notices, source transforms or React Compiler support, set `"build": true` in its manifest and default-export a `BuildContribution` from `plugins/<id>/build.ts`. Use a type-only import from `../../renderer/build`. Put shared paths or transforms in import-free modules under that plugin’s `ui/` and use explicit `.ts` extensions. Run `make tokens` and `pnpm -C renderer run build`, then check the packaged assets and `renderer/dist/licenses.md`. The generated build catalog is separate from the code a window loads.
+For a linked feature with offline assets, third-party notices, source transforms or React Compiler support, set `"build": true` in its manifest and default-export a `BuildContribution` from `plugins/<id>/build.ts`. Use a type-only import from `../../renderer/build`. Put shared paths or transforms in import-free modules under that plugin’s `ui/` and use explicit `.ts` extensions. Run `make tokens` and `pnpm -C renderer run build`, then check the packaged assets and `renderer/dist/licenses.md`. The generated build catalog is separate from the code a window loads.
 
 For a custom startup or lazy plugin, put bindable commands in `shortcuts` in its manifest. Keep handlers and panel actions in its UI. Use a host section and an order within it, or declare the plugin’s own `shortcutSection` and translate `command.section.<id>`. Put `command.<id>` in both plugin dictionaries unless the desktop shell already owns its menu title. Use `before` only to retain a position before a host command in that section. See `plugins/browser/manifest.json` for platform defaults. Template panels and simple commands already contribute their shortcuts. Run `bun scripts/dev.ts inventory --command agent.handTo` to trace a binding to the package that supplies it.
 
@@ -35,11 +97,11 @@ Run `make tokens`, then the test printed by the command and `make check`. The te
 
 For `ui: "core"` and `ui: "settings"`, export an `install` function typed as `ResidentInstaller` from the package’s UI entry. Give each registration’s cleanup to `own` immediately so a failed startup or development reload can release it.
 
-After adding or changing a Hub route, run `make tokens && pnpm -C desktop build` before reusing an isolated desktop build. The paired desktop checks its bundled route table before forwarding a request to the Hub.
+After changing a [reserved desktop path](packages/desktop-contract/src/shellPaths.ts) or a route exposed to the isolated VS Code workbench, run `make tokens && pnpm -C desktop build` before reusing an isolated desktop build. The shell uses its bundled rules even when connected to a paired hub.
 
 With `make dev-desktop`, activate the template plugin before editing its panel or command handlers. Keep every declared command in the module when saving. A missing handler leaves the previous set active. A panel that fails to mount falls back to its last working version. After changing a manifest, regenerate with `make tokens` and reload the window.
 
-Use `bun scripts/dev.ts plugin verify --packages` to preview a merge of existing features. With `--run` the command puts LaTeX and Statistics source, translations and tests on separate branches in a temporary Git repository. It builds each branch and both merge orders against the same local source snapshot. Regenerate shared catalogs after combining the package sources. The report compares generated reference tables and route ownership, a compiled Hub without native payloads, and staged desktop files. The Mobile PWA and Cloud Portal runtime files must also remain identical across the four builds. The full renderer digest includes debug source maps.
+Use `bun scripts/dev.ts plugin verify --packages` to preview a merge of existing features. With `--run` the command puts LaTeX and Statistics source, translations and tests on separate branches in a temporary Git repository. It builds each branch and both merge orders against the same local source snapshot. Regenerate shared catalogs after combining the package sources. The report compares generated reference tables and route ownership, a compiled Hub without native payloads, exported ZIPs and staged desktop files. The renderer must leave those packages’ implementations out of its linked chunks. The Mobile PWA and Cloud Portal runtime files must also remain identical across the four builds. The full renderer digest includes debug source maps. A final build removes all default ZIP projects from the temporary source tree, type-checks the standalone projects and uses the empty host to pack them again. The installed digests must match the original archives.
 
 Use `bun scripts/dev.ts plugin verify` to preview the merge exercise. Run `bun scripts/dev.ts plugin verify --run` from a trusted checkout after installing dependencies. It snapshots local source files, builds the sample panel and command in both orders and checks activation, unload and lazy loading. It also builds the Mobile PWA and Cloud Portal to check that the desktop identifiers stay out of their runtime files. The report on standard output compares generated trees and the UI files staged by `scripts/desktop.sh`. It lists differences in the full build too. Source maps can contain build-specific asset references and are left out of the desktop package. The exercise uses temporary copies with links to the installed dependencies. It neither installs packages nor submits changes.
 
@@ -47,9 +109,9 @@ Use `bun scripts/dev.ts plugin verify` to preview the merge exercise. Run `bun s
 
 Run `make guide` for the affected suites and additional integration checks. The guide does not run them. Use `bun scripts/dev.ts inventory` for the static command, backend route, collaboration tool and browser bridge inventories. It includes desktop-local routes, WebSocket events, MCP parameter names and operation categories. A category's eligibility for mobile or view access leaves the caller, resource and handler checks to the running service.
 
-Compare `bun scripts/dev.ts inventory --plugin vscode` with `bun scripts/dev.ts inventory --plugin codestop` to see how a separate cleanup route retains the editor's authorization tag. Use `bun scripts/dev.ts inventory --operation show_sidebar` to review what a desktop launcher can request before changing consent or retry behavior. Both commands run offline and omit the unrelated state scan.
+Use `bun scripts/dev.ts inventory --plugin vscode` to review the editor’s routes, including the stop operation. Use `bun scripts/dev.ts inventory --operation show_sidebar` to review what a desktop launcher can request before changing consent or retry behavior. Both commands run offline and omit the unrelated state scan.
 
-Use `bun scripts/dev.ts inventory --route 'POST /api/m/:id/p/latex/compile'` with a declared method and path. The offline hub reports which feature mounted the route and its default audit events. Inspect the handler for overrides, cancellation and retry semantics.
+Use `bun scripts/dev.ts inventory --route 'POST /api/m/:id/p/latex/compile'` with a declared method and path. The inventory reads the route owner and default audit events from the declarations. Inspect the handler for overrides, cancellation and retry semantics.
 
 Use `bun scripts/dev.ts inventory --state chat-revisions` to trace one state owner across packages. Owners declare `// @state id | scope | invalidation | recovery | deletion | authority` once at the source. The inventory distinguishes type references, literal dynamic imports, direct consumers and tests that import the owner or a direct consumer. The full inventory groups declarations, unclassified files and computed imports by directory. Start with `discovery.intersections` for files combining storage or write guards with subscriptions, watches or reconnection. Cancellation, input events and ambiguous change callbacks remain visible in the full list. The `viaHost` entries name plugin consumers one public host module away from an owner. They are candidates because an entry may expose several independent functions. Check computed imports, runtime subscriptions and longer re-export chains manually.
 

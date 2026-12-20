@@ -1,7 +1,9 @@
+import type { manifest } from '../../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // Variable, group, preset, workspace-link and reveal routes under /api/p/vault.
 import { z } from '../../../../backend/shared/vendor/zod.ts';
-import type { FeatureContext } from '../../../../backend/kernel/feature.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import type { PluginContext } from '../../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import { Result } from '../accesslog.ts';
 import { isCode } from '../crypto.ts';
 import { MAX_VALUE, type Info, type Update } from '../store.ts';
@@ -11,8 +13,8 @@ import { body, opt, str, type VaultGate } from './common.ts';
 /** The most variables one request deletes. */
 const MAX_BATCH = 1000;
 
-export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void {
-  const { api } = ctx;
+export function dataRoutes(ctx: Context, v: Vault, gate: VaultGate): void {
+  const { api } = ctx.http;
   const { unlocked } = gate;
   const open = () => v.open();
 
@@ -22,7 +24,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     group: str,
     value: str,
   });
-  api.put('/vars/:name', ctx.mutating('set'), unlocked, async (c) => {
+  api.put('/vars/:name', unlocked, async (c) => {
     const s = open();
     const b = await body(c, setBody, MAX_VALUE * 8);
     const u: Update = {
@@ -50,7 +52,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     return c.json(i);
   });
 
-  api.delete('/vars/:name', ctx.mutating('delete'), unlocked, async (c) => {
+  api.delete('/vars/:name', unlocked, async (c) => {
     const name = c.req.param('name');
     await open().delete(name);
     v.audit(c, 'vault.deleted', { name });
@@ -60,7 +62,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
 
   // Several variables in one request: pages reload once (one changed()). A name
   // that is not there is skipped and reported; any other failure stops.
-  api.post('/vars/delete', ctx.mutating('delete'), unlocked, async (c) => {
+  api.post('/vars/delete', unlocked, async (c) => {
     const s = open();
     const b = await body(c, z.object({ names: z.array(z.string()).max(MAX_BATCH).default([]) }), 256 << 10);
     const deleted: string[] = [];
@@ -84,7 +86,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
 
   // Groups: organize variables cleanly, with ungrouped fallback on delete.
   const groupBody = z.object({ name: str, description: str });
-  api.post('/groups', ctx.mutating('group_add'), unlocked, async (c) => {
+  api.post('/groups', unlocked, async (c) => {
     const s = open();
     const b = await body(c, groupBody, 16 << 10);
     const g = await s.createGroup({ name: b.name ?? '', description: opt(b.description) });
@@ -93,7 +95,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     return c.json(g);
   });
 
-  api.put('/groups/:id', ctx.mutating('group_set'), unlocked, async (c) => {
+  api.put('/groups/:id', unlocked, async (c) => {
     const s = open();
     const id = c.req.param('id');
     const b = await body(c, groupBody, 16 << 10);
@@ -103,7 +105,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     return c.json(g);
   });
 
-  api.delete('/groups/:id', ctx.mutating('group_delete'), unlocked, async (c) => {
+  api.delete('/groups/:id', unlocked, async (c) => {
     const id = c.req.param('id');
     await open().deleteGroup(id);
     v.audit(c, 'vault.group_deleted', { id });
@@ -111,7 +113,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     return c.json({ ok: true });
   });
 
-  api.post('/groups/assign', ctx.mutating('group_assign'), unlocked, async (c) => {
+  api.post('/groups/assign', unlocked, async (c) => {
     const s = open();
     const b = await body(c, z.object({ names: z.array(z.string()).default([]), group: z.string().default('') }), 64 << 10);
     await s.assignGroup(b.names, b.group);
@@ -127,7 +129,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     variables: z.array(z.string()).nullish(),
     groups: z.array(z.string()).nullish(),
   });
-  api.post('/presets', ctx.mutating('preset_add'), unlocked, async (c) => {
+  api.post('/presets', unlocked, async (c) => {
     const s = open();
     const b = await body(c, presetBody, 128 << 10);
     const p = await s.createPreset({
@@ -141,7 +143,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     return c.json(p);
   });
 
-  api.put('/presets/:id', ctx.mutating('preset_set'), unlocked, async (c) => {
+  api.put('/presets/:id', unlocked, async (c) => {
     const s = open();
     const id = c.req.param('id');
     const b = await body(c, presetBody, 128 << 10);
@@ -156,7 +158,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     return c.json(p);
   });
 
-  api.delete('/presets/:id', ctx.mutating('preset_delete'), unlocked, async (c) => {
+  api.delete('/presets/:id', unlocked, async (c) => {
     const id = c.req.param('id');
     await open().deletePreset(id);
     v.audit(c, 'vault.preset_deleted', { id });
@@ -166,13 +168,14 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
 
   // Linking presets to a workspace on a machine: injected into new
   // terminals and chats of that workspace while the vault is unlocked.
-  api.put('/workspaces/:machine/:workspace', ctx.mutating('workspace_link'), unlocked, async (c) => {
+  api.put('/workspaces/:machine/:workspace', unlocked, async (c) => {
     const s = open();
     const machine = c.req.param('machine');
     const workspace = c.req.param('workspace');
+    const write = ctx.machines.captureWrites();
     const b = await body(c, z.object({ presets: z.array(z.string()).default([]) }), 16 << 10);
     if (b.presets.length > 0 && !ctx.machines.get(machine)) throw new Fail('unknown_machine', 400, `no machine ${clip(machine, 64)}`);
-    const link = await s.setWorkspacePresets(machine, workspace, b.presets);
+    const link = await write([machine], () => s.setWorkspacePresets(machine, workspace, b.presets));
     v.audit(c, 'vault.workspace_linked', { machine, workspace, presets: b.presets });
     v.changed();
     return c.json({ link });
@@ -180,7 +183,7 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
 
   // The only way a value reaches a browser: audited, and durably recorded
   // before it leaves.
-  api.post('/vars/:name/reveal', ctx.mutating('reveal'), unlocked, async (c) => {
+  api.post('/vars/:name/reveal', unlocked, async (c) => {
     const s = open();
     const name = c.req.param('name');
     const gen = v.unlockGeneration();

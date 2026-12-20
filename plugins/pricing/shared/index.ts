@@ -377,3 +377,19 @@ export function disabledCostPricer(): CostPricer {
     },
   };
 }
+
+/** A synchronous worker cannot service a cancellation message while
+ * waiting for SQLite. Recheck the shared flag inside its transaction. */
+export async function pricingWrite<T>(signal: AbortSignal | undefined, commit: (cancelled?: Int32Array) => T | Promise<T>): Promise<T> {
+  if (!signal) return commit();
+  const cancelled = new Int32Array(new SharedArrayBuffer(4));
+  const cancel = () => Atomics.store(cancelled, 0, 1);
+  if (signal.aborted) cancel();
+  else signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await commit(cancelled);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+export const priceWithdrawn = (cancelled?: Int32Array) => !!cancelled && Atomics.load(cancelled, 0) !== 0;

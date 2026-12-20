@@ -1,9 +1,9 @@
 // Machine MCP request handling (op vault): while unlocked, list returns names
 // and descriptions, and get/env return values directly after committing a
 // durable access log record; while locked, get/env return vault_locked.
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { closeStream, type AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { closeStream, type AgentStream } from '../../../../backend/plugin-api/machines.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import {
   readLine,
   VaultTool,
@@ -12,7 +12,7 @@ import {
   type VaultProcess,
   type VaultRequest,
   type VaultResponse,
-} from '../../../../backend/shared/proto/agentproto/index.ts';
+} from '../../../../backend/plugin-api/agentproto.ts';
 import { released, Result, type Access } from '../accesslog.ts';
 import { MAX_NAME, type Store } from '../store.ts';
 import { commitRelease } from './access.ts';

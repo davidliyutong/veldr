@@ -1,0 +1,11 @@
+{
+  "routes": [],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [],
+  "capabilities": [],
+  "protocols": {}
+}

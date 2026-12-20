@@ -2,9 +2,15 @@
   "id": "collab",
   "order": 72,
   "ui": "lazy",
-  "hub": "provided",
+  "hub": {
+    "machineState": true,
+    "reload": false,
+    "uses": [
+      "chat",
+      "terminals"
+    ]
+  },
   "operation": "collab",
-  "hubOrder": 69,
   "machine": true,
   "machineOrder": 170,
   "shortcuts": [
@@ -13,5 +19,13 @@
       "section": "view",
       "order": 60
     }
-  ]
+  ],
+  "exports": {
+    "machine": [
+      "protocol.ts"
+    ],
+    "hub": [
+      "protocol.ts"
+    ]
+  }
 }

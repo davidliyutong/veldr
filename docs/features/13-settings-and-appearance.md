@@ -12,6 +12,8 @@ See the [settings catalog](../reference.md#settings) for scopes and ownership an
 
 The [two halves of a hub](../architecture.md#the-hubs-two-halves) have distinct authority. The desktop's built-in hub owns appearance, shortcuts and other UI preferences even in paired windows. The selected hub owns backend behavior shared by its clients. Only backend settings can vary by machine. A remote hub cannot grant itself control of the desktop.
 
+Treat the build registry as a first-paint cache. A live catalog supersedes it, including removals. Revalidate flags and the source file against the entire candidate catalog before publishing a registration or removal. Keep unfamiliar values on disk so a returning definition can recover them. Each owner has its own connection and [definition revision](../reference.md#hub) so a local reconnect cannot invalidate edits to a remote hub. A stale edit requires a fresh review.
+
 A definition describes both the value and what an editor must know about it. Validation alone cannot tell a client which controls belong together, what a change depends on or when it takes effect. Derive the settings pages, search and reference tables from these declarations. For an option set that grows with available data, use a dropdown even when there are only two choices today. Adding a provider or language should not change how the control works.
 
 ### Files, scopes and precedence
@@ -26,7 +28,7 @@ Unknown entries belong to the file that reported them. A paired window reviewing
 
 An explicit override that matches its parent today has independent meaning when the parent changes. Compare both the stored value and its origin after reading external edits. Editing an inherited value or removing an override also depends on the visible parent. Copying an override depends on the source. Conditional writes need a distinct operation so an older hub cannot silently discard these checks. Comparing values cannot detect a change followed by a change back.
 
-A [plugin switch](27-plugins.md#a-switch-per-plugin) can start or stop work. For a global switch, check the visible overrides in the same operation because they determine which machines inherit it. A delegated machine switch must still target the machine kind and destination the user approved. Even an unchanged request must pass its checks. Avoid creating a new override or announcing a change when nothing changed.
+A [plugin switch](27-plugins.md#a-switch-per-plugin) can start or stop work. For a global switch, check the visible overrides in the same operation because they determine which machines inherit it. A delegated machine switch must still target the machine kind and destination the user approved. Even an unchanged request must pass its checks. Avoid creating a new override or announcing a change when nothing changed. A saved switch cannot authorize a [plugin restart](27-plugins.md#hub-plugin-lifetimes).
 
 An editor can preserve a file's size and modification time when replacing it. Check the file's identity and version again under a short-lived advisory commit lock before publishing, so concurrent hub writers serialize without blocking unrelated external editors. Because external editors do not hold that lock, an external write landing in the microsecond window between that check and the rename (including during bundled commits) can still be overwritten; the hub accepts that residual window rather than relying on platform-specific filesystem tricks. Keybindings replace an ordered array. Bind an edit to the rules the window saw and undo to the rules its save produced. Comments alone can change without invalidating the edit. A newer push takes precedence over a delayed save reply.
 
@@ -43,6 +45,8 @@ A repeated first stroke that has no matching chord goes through the terminal's n
 ### The settings tab
 
 Settings belongs to the window because devices share machine layouts. Opening global settings returns to the last global page. Selecting an open tab resumes its actual scope. Undo restores the closed tab's destination even if it had no explicit page. Never turn an unavailable or malformed machine target into an editable global page.
+
+A paired window separates the workspace catalog from the device catalog. Package review names the target and the exact bytes before a transfer. Losing a write response triggers a fresh read because repeating the action could replace a newer selection. A Node counts as synchronized only after it acknowledges the selected modules on its current connection.
 
 Navigation and search use the same plugin registrations and effective switches for the selected scope. Keep routes available through deactivation so switching off a plugin cannot strand a page. Retain a suspended plugin's recovery action. Only opening a contribution needs its implementation.
 

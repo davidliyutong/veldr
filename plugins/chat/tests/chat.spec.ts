@@ -208,6 +208,22 @@ test('a chat resumes its session after the chat host and the terminal core resta
   expect(await chats(instance)).toHaveLength(1);
 });
 
+test('a plugin restart reconnects the open chat and delivers the next turn once', async ({ app, instance }) => {
+  const pane = await newChat(app);
+  await send(pane, 'before plugin restart');
+  await expect(log(pane)).toContainText('Echo #1: before plugin restart');
+  await expect(pane.locator('.chat-state')).toHaveText('Ready');
+  const original = await onlyChat(instance);
+  await instance.restartPlugins();
+  await expect(pane.getByRole('textbox', { name: `Message to ${AGENT}` })).toBeEnabled({ timeout: 15_000 });
+  await send(pane, 'after plugin restart');
+  await expect(log(pane)).toContainText('Echo #2: after plugin restart', { timeout: 20_000 });
+  expect((await onlyChat(instance)).id).toBe(original.id);
+  const history = await log(pane).innerText();
+  expect(history.match(/Echo #1: before plugin restart/g)).toHaveLength(1);
+  expect(history.match(/Echo #2: after plugin restart/g)).toHaveLength(1);
+});
+
 test('manual host replacement keeps the same journal and resumes delivery once', async ({ app, instance }) => {
   const pane = await newChat(app);
   await send(pane, 'before replacement');

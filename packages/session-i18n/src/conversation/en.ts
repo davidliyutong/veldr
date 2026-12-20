@@ -7,7 +7,6 @@ import { timelineEn } from './timeline.en';
 export const en = {
   ...timelineEn,
   ...composerEn,
-  'conversation.copy': 'Copy',
   'conversation.copyMessage': 'Copy message',
   'conversation.copyPlan': 'Copy plan',
   'conversation.copyTool': 'Copy tool content',

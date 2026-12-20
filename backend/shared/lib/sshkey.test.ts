@@ -7,7 +7,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { blobFingerprint, FINGERPRINT, fingerprintOf } from './sshkey.ts';
+import { blobFingerprint, fingerprintOf } from './sshkey.ts';
+
+const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 // Throwaway public keys verified against `ssh-keygen -l -E sha256`.
 const VECTORS = [
@@ -69,25 +71,6 @@ describe('sshkey', () => {
       `ssh-ed25519 ${tooShort} comment`,
     ]) {
       expect(fingerprintOf(badLine)).toBeUndefined();
-    }
-  });
-
-  test('FINGERPRINT regex accepts only unpadded 43-char SHA256 base64 digests', () => {
-    const valid = VECTORS[0].fp;
-    expect(FINGERPRINT.test(valid)).toBe(true);
-    for (const bad of [
-      '',
-      `${valid}=`,
-      valid.slice(0, -1),
-      `${valid}A`,
-      valid.replace('SHA256:', 'sha256:'),
-      valid.replace('SHA256:', 'MD5:'),
-      ` ${valid}`,
-      `${valid}\n`,
-      'SHA256:' + 'a'.repeat(42) + '-',
-      'SHA256:' + 'a'.repeat(42) + '_',
-    ]) {
-      expect(FINGERPRINT.test(bad)).toBe(false);
     }
   });
 

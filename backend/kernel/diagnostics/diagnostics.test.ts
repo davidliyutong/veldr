@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { defaultRedactor } from '#shared/lib/redact.ts';
 import { Op, writeLine } from '#shared/proto/agentproto/index.ts';
+import { Settings } from '../config/settings/index.ts';
 import { createHub } from '../hub.ts';
 import { Fail } from '../fail.ts';
 import { Guard } from '../http/guard.ts';
@@ -10,7 +11,6 @@ import { Registry } from '../machines/registry.ts';
 import {
   agentDialer,
   checkGuarded,
-  fakeSettings,
   memoryAudit,
   running,
   sshSpec,
@@ -159,8 +159,8 @@ describe('Diagnostic HTTP routes', () => {
       audit: memoryAudit().audit,
       logger: () => {},
       machines,
-      settings: fakeSettings(),
-      features: [],
+      settings: new Settings(),
+      catalog: [],
       diagnostics,
     });
     diagnosticRoutes(hub.http, { diagnostics, machines });
@@ -240,13 +240,13 @@ describe('Diagnostic HTTP routes', () => {
   });
 
   test('Http.onError records 5xx and 4xx Fails into DiagnosticHub and passes checkGuarded', async () => {
-    const rw = testHub({ features: [], machines: testMachines([sshSpec('m1')]) });
+    const rw = testHub({ catalog: [], machines: testMachines([sshSpec('m1')]) });
     diagnosticRoutes(rw.hub.http, { diagnostics: rw.hub.diagnostics, machines: rw.hub.machines });
     const { problems } = await checkGuarded(rw, { machine: 'm1' });
     expect(problems).toEqual([]);
 
     // Verify app.onError records 502 Fails on a fresh hub before matcher freeze.
-    const tcErr = testHub({ features: [], machines: testMachines([sshSpec('m1')]) });
+    const tcErr = testHub({ catalog: [], machines: testMachines([sshSpec('m1')]) });
     tcErr.hub.http.app.get('/api/test-fail-502', () => {
       throw new Fail('upstream_down', 502, 'remote failed', { detail: 'Bearer tok_secret1234567890' });
     });

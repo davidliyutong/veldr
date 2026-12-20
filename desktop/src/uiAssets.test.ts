@@ -121,7 +121,7 @@ test('client-side routes get the app shell; a missing asset is 404', async () =>
     const assets = dirAssets(f.root);
     // The main window and a program window's page
     // (whatever the machine's id) are the app shell, with its policy.
-    for (const path of ['/m/x/gui/1', '/m/ssh%3A%2F%2Fuser%40host%3A22/gui/7', '/settings/', '/favicon.ico']) {
+    for (const path of ['/m/x/gui/1', '/m/user%40host%3A22/gui/7/']) {
       const res = await assets(req(path), at());
       assert.equal(res.status, 200, path);
       assert.equal(await res.text(), INDEX, path);
@@ -129,7 +129,7 @@ test('client-side routes get the app shell; a missing asset is 404', async () =>
       assert.equal(res.headers.get('Cache-Control'), 'no-cache', path);
       assert.equal(res.headers.get('Content-Security-Policy'), appCSP(), path);
     }
-    for (const path of ['/assets/missing.js', '/assets/pdfjs', '/assets/a%2f..%2f..%2fsecret.txt']) {
+    for (const path of ['/assets/missing.js', '/assets/pdfjs', '/settings/', '/favicon.ico', '/m/local/gui/0', '/m/local/gui/42/ws']) {
       const res = await assets(req(path), at());
       assert.equal(res.status, 404, path);
       assert.equal(res.headers.get('Cache-Control'), 'no-store', path);
@@ -145,6 +145,7 @@ test('no path reaches a file outside the root', async () => {
     const assets = dirAssets(f.root);
     for (const path of [
       '/..%2fsecret.txt',
+      '/assets/a%2f..%2f..%2fsecret.txt',
       '/%2e%2e/secret.txt',
       '/%2e%2e%2fsecret.txt',
       '/..%5csecret.txt',
@@ -161,7 +162,7 @@ test('no path reaches a file outside the root', async () => {
       const res = await assets(req(path), at());
       const body = await res.text();
       assert.notEqual(body, 'secret', path);
-      assert.ok(res.status === 200 ? body === INDEX : res.status === 404, `${path}: ${res.status}`);
+      assert.ok(res.status === 400 || res.status === 404, `${path}: ${res.status}`);
     }
     // A malformed percent encoding names nothing.
     assert.equal((await assets(req('/%zz'), at())).status, 400);
@@ -171,7 +172,7 @@ test('no path reaches a file outside the root', async () => {
       symlinkSync(f.base, join(f.root, 'outside'));
       assert.equal((await assets(req('/assets/leak.txt'), at())).status, 404);
       const viaDir = await assets(req('/outside/secret.txt'), at());
-      assert.equal(await viaDir.text(), INDEX);
+      assert.equal(viaDir.status, 404);
     }
   } finally {
     f.cleanup();

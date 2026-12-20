@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import './fakeWindow';
+import { posted } from './fakeWindow';
 import {
   CONTRACT_LIMITS,
   HOST_ENDPOINT_LIST,
@@ -28,8 +28,10 @@ const common = [
   'onCloseRequest',
   'onCommand',
   'onOpenFolders',
+  'openExtension',
   'pathForFile',
   'plugin',
+  'pluginProcesses',
   'profiles',
   'setDisabledCommands',
   'setUnsaved',
@@ -51,8 +53,10 @@ const remoteCommon = [
   'notifications',
   'onCloseRequest',
   'onCommand',
+  'openExtension',
   'pathForFile',
   'plugin',
+  'pluginProcesses',
   'profiles',
   'setDisabledCommands',
   'setUnsaved',
@@ -60,6 +64,20 @@ const remoteCommon = [
   'vscode',
   'windows',
 ];
+
+test('only the workbench can request a local extension port and receive the matching ticket', () => {
+  const ticket = shell.openExtension!('basket');
+  assert.match(ticket, /^[a-f0-9]{32}$/);
+  assert.deepEqual(sent.at(-1), { channel: channels.openExtension, value: { id: 'basket', ticket } });
+  const before = sent.length;
+  shell.openExtension!('../escape');
+  assert.equal(sent.length, before);
+  assert.equal('openExtension' in desktopShellFor('linux', 'second'), false);
+  assert.equal('pluginProcesses' in desktopShellFor('linux', 'second'), false);
+  const port = {};
+  receive(channels.extensionPort, ticket, [port]);
+  assert.deepEqual(posted.at(-1), [{ extensionPort: ticket }, self.origin, [port]]);
+});
 
 test('the page gets its channels and the desktopShell bridge, with these functions', () => {
   assert.deepEqual(Object.keys(exposed), ['desktopChannels', 'desktopShell']);
@@ -266,6 +284,16 @@ test('detached tab windows bridge exposes only per-window methods and validates 
   assert.deepEqual(sent, []);
   invoked.length = 0;
   sent.length = 0;
+});
+
+test('the main window reads validated plugin processes only', async () => {
+  const row = { renderer: 42, extensions: [{ id: 'sample', pid: 13, digest: 'a'.repeat(64) }] };
+  answers.set(channels.pluginProcesses, row);
+  assert.deepEqual(await shell.pluginProcesses!(), row);
+  for (const bad of [undefined, { renderer: 0, extensions: [] }, { ...row, extensions: [{ pid: 13 }] }, new Error('gone')]) {
+    answers.set(channels.pluginProcesses, bad);
+    assert.equal(await shell.pluginProcesses!(), null);
+  }
 });
 
 test('metrics passes on processes with a kind, as amounts and short text', async () => {

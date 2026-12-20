@@ -3,6 +3,8 @@ import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { PassThrough } from 'node:stream';
+import { SLUG } from '#shared/lib/brand.ts';
+import type { PluginsDocument } from '../../../packages/hub-contract/src/plugins.ts';
 import { UNIX_PATH_BYTES } from '#shared/host/hostdirs.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
@@ -165,6 +167,36 @@ describe.skipIf(process.platform === 'win32')('client.sock, socket-owner scope, 
 });
 
 describe('Hublink sessions: auth mapping, device class, revocation, limits, and audit', () => {
+  test('a connected desktop follows membership while each new handshake negotiates the current catalog', async () => {
+    const rig = makeTestRig();
+    const kp = generateX25519KeyPair();
+    rig.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner', deviceClass: 'desktop' });
+    const connect = () => dial(rig, kp, 'wss').opening;
+    const original = await connect();
+    const host = rig.identity.hubId + '.hub.' + SLUG + '.localhost';
+    const read = async () => {
+      const response = await sendHublinkRequest(original, {
+        method: 'GET',
+        url: 'https://' + host + '/api/plugins',
+        headers: { Host: host },
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as PluginsDocument;
+    };
+    const before = await read();
+    const feature = rig.catalog.find((e) => e.declarations().forward)!;
+    await rig.hub.plugins.change({ remove: [feature.manifest.id] });
+    const removed = await read();
+    expect(removed.bootId).toBe(before.bootId);
+    expect(removed.plugins.map((p) => p.id)).not.toContain(feature.manifest.id);
+    expect(removed.capabilities).not.toContain(FORWARD_CAPABILITY);
+    expect(original.caps).toContain(FORWARD_CAPABILITY);
+    expect((await connect()).caps).not.toContain(FORWARD_CAPABILITY);
+    await rig.hub.plugins.change({ add: [feature] });
+    expect((await read()).capabilities).toEqual(before.capabilities);
+    expect((await connect()).caps).toContain(FORWARD_CAPABILITY);
+  });
+
   test('routes HTTP and /ws through Hub guards with mapped user, ignores spoofed user header, enforces sameHost=false', async () => {
     const rig = makeTestRig();
 
@@ -891,6 +923,7 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     };
 
     const rig = makeTestRig({ dialForward });
+    await rig.hub.ready;
     const opKp = generateX25519KeyPair();
     const opDev = rig.devices.register({ pubkey: opKp.publicKey, name: 'Phone', user: 'viewer', deviceClass: 'mobile' });
     const [co, so] = memoryTransportPair();
@@ -945,6 +978,7 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     };
 
     const rig = makeTestRig({ dialForward, serverOpts: { maxConcurrentForwards: 2 } });
+    await rig.hub.ready;
     const kp = generateX25519KeyPair();
     rig.devices.register({ pubkey: kp.publicKey, name: 'Op Mac', user: 'op', deviceClass: 'desktop' });
 
@@ -995,6 +1029,10 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     dial.resolve();
     expect(await Promise.all(stopped)).toEqual(['plugin_disabled', 'plugin_disabled']);
     await waitFor('late dial closed', () => closedCount === 3);
+    await rig.hub.plugins.idle();
+    rig.settings.set('plugins.browser.enabled', '', true);
+    await rig.hub.plugins.idle();
+    await echoOnce(openHublinkForward(sess, 'm1', 5173), 'restored');
   });
 
   test('sequential HTTP requests past maxConcurrentStreams (1024) retire hublink streams back to 0', async () => {

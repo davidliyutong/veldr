@@ -9,8 +9,8 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { defaultRedactor, detectSecretPatterns } from '../../../backend/shared/lib/redact.ts';
+import { Fail } from '../../../backend/shared/contracts/errors.ts';
+import { defaultRedactor, detectSecretPatterns } from '../../../backend/shared/contracts/errors.ts';
 import { MANAGED_CONFIG_CATEGORIES, parseManagedMcpJson, RESERVED_MCP_PREFIX, type ManagedMcpParseProblem } from '../protocol.ts';
 import type { ManagedConfigFile } from './types.ts';
 import type {

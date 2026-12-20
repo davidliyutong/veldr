@@ -10,7 +10,7 @@ Several hubs can share a machine. A connection can disappear, a [node](39-nodes.
 
 The node can exit after its last client leaves. Terminal programs must survive that exit and the next upgrade. The [terminal core](21-terminal-core.md#every-pty-holder-has-an-owner-and-ends-without-one) keeps ownership through detached holders or a running herdr-core. The [chat host](37-agent-chats.md#the-chat-host) runs in a hidden terminal and exits when idle.
 
-[VS Code](05-vscode-panes.md) can consume substantial memory for days if its lifetime follows the node. Release an idle server only when no other hub uses it. Transfer ownership during takeover. Before stopping a recorded process, verify its start identity or, for older records, its relationship to the listening socket. A PID can be reused.
+[VS Code](05-vscode-panes.md) can consume substantial memory for days if its lifetime follows the node. A hub releases the server when idle or when its editor plugin retires. The node checks for open VS Code connections from other hubs before stopping the process. Transfer ownership during node takeover. Before stopping a recorded process, verify its start identity or, for older records, its relationship to the listening socket. A PID can be reused.
 
 ### Work in progress
 

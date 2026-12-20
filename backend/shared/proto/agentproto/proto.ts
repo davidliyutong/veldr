@@ -4,7 +4,7 @@
 // Every yamux stream starts with one JSON header line written by the
 // opener, answered by one JSON reply line. After a successful reply the
 // stream carries op-specific raw bytes (a socket pipe, file contents…).
-import type { Readable, Writable } from 'node:stream';
+import type { Writable } from 'node:stream';
 import { EOFError, Reader, write, writeLine } from '#shared/lib/streamio.ts';
 import type { OpenProbe } from './open.ts';
 import type { VaultProcess } from './vault.ts';
@@ -96,6 +96,8 @@ export const Op = {
   Privacy: 'privacy',
   /** Runs action of the agent's side of plugin with params. */
   Plugin: 'plugin',
+  /** Hub-owned inventory and verified machine-only modules, scoped to this connection. */
+  PluginSync: 'plugin.sync',
   /** Opened by the agent towards the hub for each vault MCP connection. */
   Vault: 'vault',
   /** Stages or drops a one-time environment for a new terminal. */
@@ -332,6 +334,7 @@ export interface PrivacyStatus {
 }
 
 export interface Info {
+  pid?: number;
   version: string;
   os: string;
   arch: string;
@@ -512,11 +515,6 @@ export async function readBody(r: Reader, n: number): Promise<unknown> {
   return JSON.parse(b.toString('utf8'));
 }
 
-/** Writes a failed reply. */
-export function fail(w: Writable, err: Error | string): Promise<void> {
-  return writeLine(w, { ok: false, error: typeof err === 'string' ? err : err.message } satisfies Reply);
-}
-
 /** Frames a byte stream as [u32 big-endian length][data] chunks ended by a
  * zero-length chunk, so an upload can end its data and still read a reply. */
 export class ChunkWriter {
@@ -580,6 +578,3 @@ export class ChunkReader {
     for (let b = await this.read(); b !== null; b = await this.read()) yield b;
   }
 }
-
-/** A Reader over a stream, for the functions above. */
-export const reader = (s: Readable): Reader => new Reader(s);

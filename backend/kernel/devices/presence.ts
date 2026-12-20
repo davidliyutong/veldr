@@ -26,9 +26,6 @@ export const MAX_PRESENCE_IDLE_MS = 30 * 24 * 3600_000;
 
 export type MobilePushPolicy = 'always' | 'suppress_when_desktop_active' | 'never_when_desktop_open';
 
-/** Values of the UI setting `notifications.mobileWhenDesktop`. */
-export type MobilePushSetting = 'suppress_active' | 'suppress_open' | 'always';
-
 export interface DesktopPresenceReport {
   readonly sessionId: string;
   readonly client: 'desktop' | 'local' | 'remote';
@@ -391,16 +388,6 @@ export class PresenceArbitrator {
   onMobilePresence(fn: (deviceId: string) => void): () => void {
     this.mobilePresenceListeners.add(fn);
     return () => void this.mobilePresenceListeners.delete(fn);
-  }
-
-  /** Checks all currently active desktop leases against `now()` and emits
-   * `onDesktopInactive` for any user whose lease has expired. */
-  checkExpired(): void {
-    if (this.closed) return;
-    const now = this.now();
-    for (const user of [...this.holdingUsers]) {
-      this.reconcileUser(user, now);
-    }
   }
 
   /** Stops all timers and drops listeners. */

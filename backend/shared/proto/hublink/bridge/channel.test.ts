@@ -107,6 +107,30 @@ test('a failed immediate ACK ends the client before its message callback', () =>
   expect(events).toEqual([ABNORMAL]);
 });
 
+test('a synchronous initial snapshot reaches the page after open, even if the viewer is already gone', async () => {
+  for (const gone of [false, true]) {
+    const { hub, page, flush, retired } = pair();
+    const seen: unknown[] = [];
+    const client = channelClient(page, {
+      open: () => seen.push('open'),
+      message: (m) => seen.push(m),
+      close: (code) => seen.push(code),
+    });
+    await serveHublinkChannel(hub, head, async (_, upgrade) =>
+      upgrade((ch) => {
+        ch.send(gone ? 'gone' : 'snapshot');
+        if (gone) ch.close();
+        else ch.send('role');
+        return { message() {} };
+      }),
+    );
+    flush();
+    if (!gone) client.close();
+    retired();
+    expect(seen).toEqual(gone ? ['open', 'gone', 1000] : ['open', 'snapshot', 'role', 1000]);
+  }
+});
+
 test('closing inside the opener sends no open and retires its handlers once before late ACKs', async () => {
   const { hub, page, flush, retired } = pair();
   const frames: unknown[] = [];

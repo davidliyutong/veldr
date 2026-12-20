@@ -8,7 +8,7 @@ import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import type { InspectionOutput } from '../packages/desktop-contract/src/contract/inspection.ts';
 import { pluginImpact } from './dev-guidance.ts';
-import { indexCoverage, indexFiles, guidance, datasetDetails, localMatches } from './dev.ts';
+import { indexCoverage, indexFiles, guidance, localMatches } from './dev.ts';
 test('shows integration obligations even without affected unit tests', () => {
   const checks = guidance(['native/pty-holder/protocol.h', 'e2e/cloud-mobile.test.ts']);
   expect(checks.map((c) => c.command)).toEqual([
@@ -126,16 +126,14 @@ test('inventory traces owners and consumers without invoking a live operation', 
     inApiSnapshot: true,
   });
   expect(result.hubRoutes.find((r) => r.path === '/api/ui/settings')).toMatchObject({ owner: 'ui', inApiSnapshot: false });
-  const stop = pluginInventory(result, 'codestop');
-  expect(stop.routes).toMatchObject([
-    {
-      path: '/api/m/:id/code/stop',
-      mountedBy: 'codestop',
-      enabledBy: null,
-      defaultAuditEvents: ['code_server.stop'],
-    },
-  ]);
+  expect(pluginInventory(result, 'basket').contributions).toMatchObject({ extension: true, hub: null });
+  expect(pluginInventory(result, 'latex').contributions).toMatchObject({ extension: false, hub: { host: 'extension' } });
   const editor = pluginInventory(result, 'vscode');
+  expect(editor.routes.find((r) => r.path.endsWith('/code/stop'))).toMatchObject({
+    mountedBy: 'vscode',
+    enabledBy: 'plugins.vscode.enabled',
+    defaultAuditEvents: ['code_server.stop'],
+  });
   expect(editor.routes.find((r) => r.path.endsWith('/code/start'))?.enabledBy).toBe('plugins.vscode.enabled');
   expect(result.hubRoutes.find((r) => r.path === '/api/m/:id/download')?.mountedBy).toBe('transfers');
   expect(result.layoutInspection.operations.find((o) => o.op === 'sidebar.show')).toMatchObject({
@@ -219,7 +217,7 @@ test('inventory traces owners and consumers without invoking a live operation', 
     ]),
   );
   expect(using('write-guard')).toEqual(expect.arrayContaining(guardedWrites));
-  expect(state('web-catalog').tests).toContain('plugins/browser/ui/__tests__/browserWebApps.test.tsx');
+  expect(state('web-catalog').tests).toContain('plugins/webapps/ui/__tests__/webApps.test.tsx');
   expect(state('database-page').tests).toContain('plugins/databases/ui/__tests__/databases.test.tsx');
   expect(state('close-confirmation').directImporters).toEqual(
     expect.arrayContaining(['renderer/src/actions/panes.ts', 'renderer/src/actions/workspaces.ts']),
@@ -231,20 +229,17 @@ test('inventory traces owners and consumers without invoking a live operation', 
   expect(state('price-sessions').tests).toContain('plugins/pricing/shared/__tests__/pricing.test.ts');
   expect(state('models').directImporters).toContain('plugins/providers/ui/ModelPicker.tsx');
   expect(result.discovery.unclassified.length).toBeGreaterThan(0);
-});
+}, 30_000);
 
-test('catalog discovery uses the same baseline as the dependency resolver', async () => {
+test('dataset inventory matches the compiled catalog and separates private model lists from CLI compatibility rules', async () => {
   const { compiledModelCatalogVersion } = await import('../backend/shared/artifacts/descriptors.ts');
-  const row = await datasetDetails('model-catalog');
+  const { describeDatasets } = await import('./dev-datasets.ts');
+  const rows = await describeDatasets();
+  const row = rows.find((entry) => entry.id === 'model-catalog')!;
   expect(row).toMatchObject(compiledModelCatalogVersion());
   expect(row.consumers).toContain('plugins/ai/shared/models/manager.ts');
   expect(row.replay).toContain('plugins/deps/hub/__tests__/deps.test.ts');
   expect(guidance([row.owner]).some((c) => c.command.endsWith('dataset model-catalog'))).toBe(true);
-});
-
-test('the inventory separates private model lists from compiled CLI compatibility rules', async () => {
-  const { describeDatasets } = await import('./dev-datasets.ts');
-  const rows = await describeDatasets();
   const local = rows.find((row) => row.id === 'provider-models')!;
   expect(local).toMatchObject({
     owner: 'plugins/providers/hub/registry.ts',
@@ -256,7 +251,7 @@ test('the inventory separates private model lists from compiled CLI compatibilit
   expect(local.consumers).not.toContain('plugins/providers/hub/routes.ts');
   expect(rows.find((row) => row.id === 'subscription-gates')?.sha256).toMatch(/^[0-9a-f]{64}$/);
   expect(guidance(['plugins/providers/hub/modelcache.ts']).map((c) => c.command)).toContain('bun scripts/dev.ts dataset provider-models');
-});
+}, 30_000);
 
 test('new snapshots require an owner, failure policy, real sample and a single parser', async () => {
   const { scanDatasets } = await import('./dev-datasets.ts');

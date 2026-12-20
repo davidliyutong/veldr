@@ -251,7 +251,7 @@ describe('through a hub', () => {
     const reader = new Reader(conn.stream);
     // Off: the agent's stream is refused.
     expect(JSON.parse(await reader.line(1 << 20))).toMatchObject({ ok: false, code: 'plugin_disabled' });
-    vc.settings.set('plugins.vscode.enabled', '', true);
+    await vc.enable(true);
     const w = await vc.agents[0].open({ op: Op.Bridge });
     const r = new Reader(w.stream);
     expect(JSON.parse(await r.line(1 << 20))).toEqual({ ok: true });
@@ -259,14 +259,16 @@ describe('through a hub', () => {
     say({ type: 'hello', id: 'w', folders: ['/x'] });
     say({ type: 'sendToAgent', text: '@x' });
     await waitFor('desktop and phone', () => desktop.bridge().length === 1 && phone.bridge().length === 1);
-    vc.settings.set('plugins.vscode.enabled', '', false);
+    const withdrawn = vc.enable(false);
     say({ type: 'sendToAgent', text: '@y' });
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
+    await withdrawn;
     expect(desktop.bridge().length).toBe(1);
-    vc.settings.set('plugins.vscode.enabled', '', true);
+    await vc.enable(true);
+    const next = await vc.agents[0].open({ op: Op.Bridge });
+    expect(JSON.parse(await next.reader.line(1 << 20))).toEqual({ ok: true });
+    next.stream.write(JSON.stringify({ type: 'hello', id: 'w2', folders: ['/x'] }) + '\n');
     desktop.send({ t: 'theme', kind: 'dark' });
-    expect(JSON.parse(await r.line(1 << 20))).toEqual({ type: 'theme', kind: 'dark' });
-    w.stream.end();
+    expect(JSON.parse(await next.reader.line(1 << 20))).toEqual({ type: 'theme', kind: 'dark' });
+    next.stream.end();
   });
 });

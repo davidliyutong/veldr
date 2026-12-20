@@ -11,6 +11,7 @@ import { mainWindow } from '@workspace/ui/window';
 // edits to it without recording them for its undo, and sends the edits it
 // reports while this window may draw. The hub holds the board; the window
 // holds only strokes on their way to it.
+import { onHubActivation } from '@host/registry';
 import { useAccess } from '@host/access';
 import { conn } from '@host/connection';
 import { setUnsaved } from '@host/panes';
@@ -258,11 +259,16 @@ class BoardConnection {
   /** Whether the hub counts this window among the board's viewers. */
   #listed = false;
   readonly #offConnected: () => void;
+  readonly #offActivation: () => void;
   readonly #publish = boardSummaryWriter();
 
   constructor(boardId: string, user: string | null) {
     this.boardId = boardId;
     this.user = user;
+    this.#offActivation = onHubActivation('whiteboard', (active) => {
+      if (active && this.#listed) this.#connected(false);
+      this.#connected(active);
+    });
     this.#offConnected = useStore.subscribe((next, prev) => {
       if (next.connected !== prev.connected) this.#connected(next.connected);
     });
@@ -376,7 +382,7 @@ class BoardConnection {
       case 'gone':
         return this.gone();
       case 'unavailable':
-        return this.#unavailable(e.code);
+        return e.transient ? this.#connected(false) : this.#unavailable(e.code);
     }
   }
 
@@ -1034,6 +1040,7 @@ class BoardConnection {
     if (this.#letGoTimer !== undefined) clearTimeout(this.#letGoTimer);
     this.#report(false);
     this.#offConnected();
+    this.#offActivation();
     this.#listeners.clear();
   }
 

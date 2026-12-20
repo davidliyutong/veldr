@@ -1,4 +1,4 @@
-import { stateLog } from '../../../backend/shared/lib/state-worker.ts';
+import { stateLog } from '../../../backend/plugin-api/worker.ts';
 import type { ClearCacheRequest, UsageRange } from '../protocol.ts';
 import { AiStore, type CounterDelta, type DictationHabit, type ReviewCacheEntry, type UsageDelta } from './store.ts';
 
@@ -12,9 +12,9 @@ export interface AiWorkerData {
 export function operations({ path, readOnly = false }: AiWorkerData) {
   const store = new AiStore(path, stateLog, { readOnly });
   return {
-    resolvePrices: (_signal: AbortSignal, rates: import('./store.ts').PendingRates | undefined, now: number) =>
-      store.resolvePrices(rates, now),
-    recordUsage: (_signal: AbortSignal, delta: UsageDelta) => store.recordUsage(delta),
+    resolvePrices: (_signal: AbortSignal, rates: import('./store.ts').PendingRates | undefined, now: number, cancelled?: Int32Array) =>
+      store.resolvePrices(rates, now, cancelled),
+    recordUsage: (_signal: AbortSignal, delta: UsageDelta, cancelled?: Int32Array) => store.recordUsage(delta, cancelled),
     queryUsage: (_signal: AbortSignal, range: UsageRange, nowMs?: number) => store.queryUsage(range, nowMs),
     addCounters: (_signal: AbortSignal, delta: CounterDelta) => store.addCounters(delta),
     queryCounters: (_signal: AbortSignal, range: UsageRange, nowMs?: number) => store.queryCounters(range, nowMs),
@@ -24,7 +24,6 @@ export function operations({ path, readOnly = false }: AiWorkerData) {
     cacheFiles: (_signal: AbortSignal, machine: string, repo: string, paths?: readonly string[], nowMs?: number) =>
       store.cacheFiles(machine, repo, paths, nowMs),
     clearCache: (_signal: AbortSignal, req: ClearCacheRequest) => store.clearCache(req),
-    forgetMachine: (_signal: AbortSignal, machine: string) => store.forgetMachine(machine),
     addHabit: (_signal: AbortSignal, user: string, habit: Omit<DictationHabit, 'at'>, nowMs?: number) => store.addHabit(user, habit, nowMs),
     listHabits: (_signal: AbortSignal, user: string, nowMs?: number) => store.listHabits(user, nowMs),
     clearHabits: (_signal: AbortSignal, user: string) => store.clearHabits(user),

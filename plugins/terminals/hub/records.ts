@@ -2,8 +2,8 @@
 // with every field the core sent, without the terminals that are none of
 // the clients' — the product's own helpers (hidden terminals, the chat
 // host) and the terminals of other machines the terminal core has.
-import { HIDDEN_LABEL, hidden } from '../../../backend/shared/proto/agentproto/index.ts';
-import { stripPath, type CoreInfo } from '../../../backend/shared/proto/hc/index.ts';
+import { HIDDEN_LABEL, hidden } from '../../../backend/plugin-api/agentproto.ts';
+import { stripPath, type CoreInfo } from '../../../backend/plugin-api/terminal.ts';
 
 /** A terminal's record, with every field the core sent. */
 export type Rec = Record<string, unknown>;

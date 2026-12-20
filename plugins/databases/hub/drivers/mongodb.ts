@@ -4,8 +4,8 @@
 // operators), and single-document updates/deletes verify original field
 // values atomically to detect concurrent conflicts (409 conflict).
 import { BSON, MongoClient, ObjectId, type MongoClientOptions } from '../../../../backend/shared/vendor/mongodb.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { classifySystemError } from '../../../../backend/plugin-api/errors.ts';
 import {
   assertMongoCollection,
   assertMongoField,

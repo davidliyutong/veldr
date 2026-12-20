@@ -218,6 +218,3 @@ export function remapOf(f: Forward): 'privileged' | 'inUse' | undefined {
   if (f.local === f.port) return undefined;
   return f.port < 1024 ? 'privileged' : 'inUse';
 }
-
-/** Whether the port number is one the user may ask a forward for. */
-export const validPort = (n: number, min = 1): boolean => Number.isInteger(n) && n >= min && n <= 65535;

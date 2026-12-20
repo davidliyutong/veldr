@@ -1,9 +1,9 @@
 // Hub-side worker proxy for Whiteboard SQLite persistence, offloading
 // synchronous node:sqlite reads/writes (up to 16 MiB) onto a dedicated thread.
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { hubWorker } from '../../../backend/shared/lib/hub-worker.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { StateWorker } from '../../../backend/shared/lib/state-worker.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { hubWorker } from '../../../backend/plugin-api/worker.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { StateWorker } from '../../../backend/plugin-api/worker.ts';
 import type { WhiteboardWorkerData, operations } from './state-worker.ts';
 import { MemoryWhiteboardStore } from './store.ts';
 import type {
@@ -28,6 +28,8 @@ export interface WorkerWhiteboardStoreOptions {
   timeoutMs?: number;
   /** Override StateWorker instance (tests). */
   worker?: Worker;
+  spawn?: typeof hubWorker;
+  settingsFile?: string;
 }
 
 const DEFAULT_WORKER_TIMEOUT_MS = 20_000;
@@ -44,7 +46,11 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
     this.log = log;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
     if (opts.worker) this.worker = opts.worker;
-    else if (file) this.worker = new StateWorker(() => hubWorker<WhiteboardWorkerData>({ kind: 'whiteboard', path: file }), log);
+    else if (file)
+      this.worker = new StateWorker(
+        () => (opts.spawn ?? hubWorker)<WhiteboardWorkerData>({ kind: 'whiteboard', path: file, settingsFile: opts.settingsFile }),
+        log,
+      );
     else this.fallback = new MemoryWhiteboardStore();
   }
 
@@ -80,7 +86,7 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
 
   create(input: CreateBoardInput): Promise<CreateBoardResult> {
     if (this.fallback) return this.fallback.create(input);
-    return this.run((w, s) => w.request('create', s, input));
+    return this.run((w, s) => w.write('create', s, input));
   }
 
   save(id: string, input: SaveBoardInput): Promise<SaveBoardResult> {
@@ -90,7 +96,7 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
 
   setWorkspaces(id: string, input: BindWorkspacesInput): Promise<BindWorkspacesResult> {
     if (this.fallback) return this.fallback.setWorkspaces(id, input);
-    return this.run((w, s) => w.request('setWorkspaces', s, id, input));
+    return this.run((w, s) => w.write('setWorkspaces', s, id, input));
   }
 
   rename(id: string, title: string, nowMs?: number): Promise<RenameBoardResult> {
@@ -105,11 +111,7 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
 
   async forgetMachine(machine: string): Promise<number> {
     if (this.fallback) return this.fallback.forgetMachine(machine);
-    try {
-      return await this.run((w, s) => w.request('forgetMachine', s, machine));
-    } catch {
-      return 0;
-    }
+    return this.run((w, s) => w.write('forgetMachine', s, machine));
   }
 
   async close(): Promise<void> {

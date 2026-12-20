@@ -1,11 +1,20 @@
 {
   "id": "machines",
   "order": 3,
-  "messageNamespaces": ["machine", "auth", "addMachine", "core"],
+  "messageNamespaces": [
+    "machine",
+    "auth",
+    "addMachine",
+    "core"
+  ],
   "ui": "core",
-  "hub": "provided",
+  "hub": {
+    "toggle": false,
+    "uses": [
+      "vault"
+    ]
+  },
   "operation": "machines",
-  "hubOrder": 12,
   "shortcuts": [
     {
       "id": "app.addMachine",
@@ -13,5 +22,10 @@
       "before": "app.undo",
       "order": 1
     }
-  ]
+  ],
+  "exports": {
+    "hub": [
+      "shared/contract.ts"
+    ]
+  }
 }

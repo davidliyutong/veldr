@@ -1,3 +1,4 @@
+import { priceWithdrawn } from '../../pricing/shared/index.ts';
 // @state usage-files | Machine and source log | file content or schema changes | rescan available records | retain historical totals lacking source data | Agent usage logs
 // The cost scan's cache in the machine's database (machine-<host>.db in
 // the agent's data directory, MACHINE_DB, named after the host): a row per
@@ -81,7 +82,9 @@ export function chargeBatch(base: string, b: ChargeBatch) {
           JSON.stringify(quote),
           version,
         );
-      return read();
+      const rows = read();
+      if (priceWithdrawn(b.cancelled)) throw Error('price selection withdrawn');
+      return rows;
     });
   } finally {
     db.close();

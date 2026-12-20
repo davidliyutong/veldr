@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { ProviderFail } from '../../../providers/hub/errors.ts';
-import type { Registry, Resolution } from '../../../providers/hub/registry.ts';
+import { ProviderFail } from '../../../providers/hub/contract.ts';
+import type { Registry, Resolution } from '../../../providers/hub/contract.ts';
 import type { Capability, Entry, PurposeDecl } from '../../../providers/shared/types.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { ConcurrencyLane } from '../limits.ts';

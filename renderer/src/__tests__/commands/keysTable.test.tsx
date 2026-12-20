@@ -184,7 +184,7 @@ describe('recording a gesture', () => {
       await tapAlt();
       await tapAlt();
       await key('keydown', { key: 'Enter', code: 'Enter' });
-      expect(put.mock.calls.map(([url]) => url)).toEqual(['/api/keybindings?expectedRevision=initial']);
+      expect(put.mock.calls.map(([url]) => url)).toEqual(['/api/ui/keybindings?expectedRevision=initial']);
       expect(JSON.parse(String(put.mock.calls[0][1]!.body))).toEqual([{ key: 'alt alt', command: 'x.ptt' }]);
     } finally {
       vi.unstubAllGlobals();

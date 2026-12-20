@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "name": "backend-layers",
-  "description": "Pre-existing backend imports that cross layer or feature boundaries (backend/scripts/layers.ts). Shrink-only: entries may only be removed.",
-  "owner": "backend/scripts/layers.ts",
-  "entries": []
-}

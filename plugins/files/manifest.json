@@ -1,10 +1,10 @@
 {
   "id": "files",
+  "exports": { "hub": ["protocol.ts"] },
   "order": 24,
   "ui": "startup",
-  "hub": "provided",
+  "hub": { "reload": false, "uses": ["git"] },
   "operation": "files",
-  "hubOrder": 33,
   "machine": true,
   "machineOrder": 115,
   "shortcuts": [

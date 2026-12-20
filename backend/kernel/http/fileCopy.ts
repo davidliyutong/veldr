@@ -1,7 +1,7 @@
 // Both file destinations use the same source authorization and prefix proof.
 import { createHash } from 'node:crypto';
 import { Op, type Reply, type Stat } from '../../shared/proto/agentproto/index.ts';
-import type { FeatureContext } from '../feature.ts';
+import type { Capabilities } from '../plugins/context.ts';
 import { Fail } from '../fail.ts';
 import { HubFileAction, isLocalHubPathDenied, protectedHubFile } from '../access/hubstate.ts';
 import { pipeAgentChunks } from './body.ts';
@@ -12,7 +12,13 @@ import { AgentError, type AgentStream } from '../machines/transport/session.ts';
 /** Expanded yamux receive window for bulk file/archive streams (4 MiB). */
 export const BULK_STREAM_WINDOW = 4 << 20;
 
-export function checkTransferPaths(ctx: FeatureContext, c: Ctx, machine: Machine, action: HubFileAction, paths: string[]) {
+export function checkTransferPaths(
+  ctx: Pick<Capabilities, 'settings' | 'audit' | 'machines'>,
+  c: Ctx,
+  machine: Machine,
+  action: HubFileAction,
+  paths: string[],
+) {
   if (!isLocalHubPathDenied({ machine, action, paths, settingsPath: ctx.settings.path })) return;
   ctx.audit.log(c.var.who, 'denied.hub_file', {
     machine: machine.id,
@@ -66,7 +72,7 @@ function verifiedDestination(
 /** Authorizes reading `fromPath` on source machine `from` and opens its
  * `Op.FsRead` stream before the hub commits to a 200 streaming response. */
 async function openSourceFile(
-  ctx: FeatureContext,
+  ctx: Pick<Capabilities, 'settings' | 'audit' | 'machines'>,
   c: Ctx,
   from: string,
   fromPath: string,
@@ -148,6 +154,7 @@ function copyStreamResponse(
   if (requestSignal.aborted) stop.abort();
   else requestSignal.addEventListener('abort', onReqAbort, { once: true });
 
+  let copying: Promise<void>;
   const stream = new ReadableStream<Uint8Array>({
     start(ctrl) {
       let closed = false;
@@ -170,7 +177,7 @@ function copyStreamResponse(
       };
       let lastSent = -1;
       let lastAt = 0;
-      void pipeAgentChunks(srcConn, dstConn, remaining, limit, {
+      copying = pipeAgentChunks(srcConn, dstConn, remaining, limit, {
         signal: stop.signal,
         earlyReply: true,
         onProgress(sent) {
@@ -209,6 +216,7 @@ function copyStreamResponse(
     },
     cancel() {
       stop.abort();
+      return copying;
     },
   });
 
@@ -226,7 +234,7 @@ function copyStreamResponse(
  * fail while preparing its audit fields, opening the writer or checking the
  * lease. The stream owns both connections only after that handoff. */
 export async function copyFile(
-  ctx: FeatureContext,
+  ctx: Pick<Capabilities, 'settings' | 'audit' | 'machines'>,
   c: Ctx,
   source: { from: string; fromPath: string; offset: number; maxUpload: number; uploadId?: string; sourceFingerprint?: string },
   destination: (

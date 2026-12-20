@@ -30,17 +30,17 @@ import {
 import { localSpec, sshSpec, testHub, testMachines } from '../../../../backend/kernel/testing.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
-import { vaultFeature } from '../../../vault/hub/index.ts';
-import { machinesFeature } from '../index.ts';
+import { vaultPlugin } from '../../../vault/hub/index.ts';
+import { machinesPlugin } from '../index.ts';
 import type { SecretStatus } from '../../shared/contract.ts';
 
 const PASS = 'correct horse';
 const SECRET = 'hunter2-of-the-gpu-box';
 const GPU: Spec = sshSpec('gpu', 'u@gpu');
 
-const stops: Array<() => void> = [];
-afterEach(() => {
-  for (const s of stops.splice(0)) s();
+const stops: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const s of stops.splice(0)) await s();
 });
 
 interface MockSSH {
@@ -194,13 +194,12 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean; real?: bo
   const reg = Registry.open(join(tempDir('machines-'), 'machines.json'));
   reg.put(GPU);
   const machines = testMachines([localSpec(), GPU], { registry: reg });
-  const vault = vaultFeature({ path: vaultPath, store: { kdf: { time: 1, memory: 8 << 10, threads: 1 } }, accessLog: { db: '' } });
+  const vault = vaultPlugin({ path: vaultPath, store: { kdf: { time: 1, memory: 8 << 10, threads: 1 } }, accessLog: { db: '' } });
   const hub = testHub({
-    features: [
-      machinesFeature({
+    catalog: [
+      machinesPlugin({
         home: () => '',
         controlDir,
-        secrets: () => vault.ssh(),
         askpass,
         loginTiming: { promptTimeoutMs: 5000, loginTimeoutMs: 10_000, autoTimeoutMs: 10_000 },
       }),
@@ -209,6 +208,11 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean; real?: bo
     machines,
     settings: { 'plugins.vault.enabled': true },
   });
+  stops.push(async () => {
+    await hub.hub.plugins.shutdown(AbortSignal.timeout(2000));
+    hub.hub.presence.close();
+  });
+  await hub.hub.ready;
   const f: F = {
     ssh,
     realSSH,
@@ -462,10 +466,15 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     f.ssh.server('password', { password: SECRET });
     expect(await secretStatus(f)).toEqual({ secrets: [], vault: 'setup' });
     expect((await signIn(f, [{ value: SECRET, remember: true }])).done).toEqual({ done: true, ok: true, save_error: 'no_passphrase' });
-    f.hub.setSetting('plugins.vault.enabled', false);
+    await f.hub.setSetting('plugins.vault.enabled', false);
     expect(await secretStatus(f)).toEqual({ secrets: [], vault: 'off' });
     expect((await signIn(f, [{ value: SECRET, remember: true }])).done).toEqual({ done: true, ok: true, save_error: 'plugin_disabled' });
     expect(await f.auto()).toBe(false);
+    await f.hub.setSetting('plugins.vault.enabled', true);
+    expect(await secretStatus(f)).toEqual({ secrets: [], vault: 'setup' });
+    expect((await f.call('POST', '/api/p/vault/passphrase', { passphrase: PASS })).status).toBe(200);
+    expect((await signIn(f, [{ value: SECRET, remember: true }])).done.saved).toBe(true);
+    expect(await f.auto()).toBe(true);
   });
 
   test('a removed machine and a replaced target lose the secret', async () => {

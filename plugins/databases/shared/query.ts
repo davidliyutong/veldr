@@ -12,7 +12,7 @@
 //     control characters, and prototype-pollution keys; every filter value is
 //     wrapped in an explicit operator ($eq, $ne, $gt, ...), and `like` escapes
 //     regex metacharacters so operator injection and ReDoS are impossible.
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/shared/contracts/errors.ts';
 import {
   assertNoTruncatedKeyOrChanges,
   coerceSqlParam,

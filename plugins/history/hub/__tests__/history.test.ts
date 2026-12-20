@@ -7,17 +7,14 @@ import { write } from '../../../../backend/shared/lib/streamio.ts';
 import { HistoryLimits } from '../../shared/contract.ts';
 import { MAX_INLINE, Op, readBody, writeLine, type Header, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { type HistoryCaptureParams } from '../../protocol.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
-import { createHub } from '../../../../backend/kernel/hub.ts';
-import { enableSetting } from '../../../../backend/kernel/feature.ts';
+import { enableSetting } from '../../../../backend/kernel/config/toggles.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
-import { Guard } from '../../../../backend/kernel/http/guard.ts';
 import { closeStream, type AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
 import {
   agentDialer,
   checkGuarded,
-  testPeer,
   memoryAudit,
   running,
   sshSpec,
@@ -25,12 +22,12 @@ import {
   testMachines,
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
-import { historyFeature, type HistoryOptions } from '../index.ts';
+import { historyPlugin, type HistoryOptions } from '../index.ts';
 import { clearWait, Scheduler, TIMING } from '../scheduler.ts';
 import { LIMITS, settings } from '../settings.ts';
 
 const SWITCH = 'plugins.history.enabled';
-const newSettings = () => new Settings('', { modules: hubModules([historyFeature()]) });
+const newSettings = () => new Settings('', { modules: catalogModules([historyPlugin()]) });
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -38,8 +35,8 @@ afterEach(async () => {
 });
 
 test('feature', () => {
-  const f = historyFeature();
-  expect([f.id, enableSetting(f)]).toEqual(['history', SWITCH]);
+  const f = historyPlugin();
+  expect([f.manifest.id, enableSetting(f.declarations())]).toEqual(['history', SWITCH]);
   expect(newSettings().get(SWITCH)).toBe(true);
 });
 
@@ -47,7 +44,7 @@ test('feature', () => {
 // something: guarded (audited).
 test('routes', async () => {
   const hub = testHub({
-    features: [historyFeature()],
+    catalog: [historyPlugin()],
     machines: testMachines([sshSpec('x', 'x', 'x', false)]),
     settings: { [SWITCH]: true },
   });
@@ -128,13 +125,12 @@ function testScheduler(...ready: string[]) {
       };
     },
     settings: st,
-    enabled: () => st.bool(SWITCH),
     audit: audit.audit,
     logger: discard,
     now: () => f.now,
   });
   st.onChange((changes) => {
-    if (changes.some((c) => c.key === SWITCH || c.key === 'history.capture')) s.captureChanged();
+    if (changes.some((c) => c.key === 'history.capture')) s.captureChanged();
   });
   const signal = new AbortController().signal;
   const step = async () => {
@@ -177,14 +173,14 @@ describe('scheduler', () => {
     f.now += 1000;
     await step();
     expect(f.calls.length).toBe(2);
-    // The feature off: no capture, the snapshots gpu kept go, once.
-    st.set(SWITCH, '', false);
+    // Turning capture off explicitly clears saved snapshots once.
+    st.set('history.capture', 'gpu', false);
     for (let i = 0; i < 3; i++) {
       f.now += HOUR;
       await step();
     }
     expect(actions('gpu')).toEqual(['capture', 'capture', 'clear']);
-    st.set(SWITCH, '', true);
+    st.reset('history.capture', 'gpu');
     // On for every machine: each is asked.
     st.set('history.capture', '', true);
     await step();
@@ -199,7 +195,7 @@ describe('scheduler', () => {
   // A machine first seen not keeping snapshots is asked for one clear,
   // audited only when it removed some.
   test('clears at first sight', async () => {
-    let t = testScheduler('gpu', 'far');
+    const t = testScheduler('gpu', 'far');
     t.f.reply = (m) => ({ removed: m === 'gpu' ? 3 : 0 });
     for (let i = 0; i < 5; i++) {
       await t.step();
@@ -213,13 +209,6 @@ describe('scheduler', () => {
     t.f.ready.push('new');
     await t.step();
     expect(t.actions('new')).toEqual(['clear']);
-
-    // The feature off from the start, capturing on: the same.
-    t = testScheduler('gpu');
-    t.st.set('history.capture', '', true);
-    t.st.set(SWITCH, '', false);
-    await t.step();
-    expect(t.actions('gpu')).toEqual(['clear']);
   });
 
   // One capture at a time per machine, however long it takes.
@@ -414,26 +403,27 @@ async function withMachine(
     }
   };
   const machines = testMachines([sshSpec('x'), sshSpec('far', 'far', 'far', false)], { dial: agentDialer({ serve }) });
-  const audit = memoryAudit();
-  // A real settings store: the scheduler reads numbers; capturing stays
-  // off.
-  const hub = createHub({
-    guard: new Guard(),
-    audit: audit.audit,
-    logger: discard,
-    machines,
-    settings: newSettings(),
-    features: [historyFeature(o)],
-  });
-  stops.push(running(hub));
+  const tc = testHub({ catalog: [historyPlugin(o)], machines });
+  stops.push(running(tc.hub));
   await waitFor('x ready', () => machines.get('x')!.ready);
   // The scheduler's clear of a machine first seen.
   await waitFor('the first clear', () => calls.length > 0);
   calls.length = 0;
-  const request = (method: string, path: string) =>
-    hub.fetch(new Request(`http://127.0.0.1:7780${path}`, { method, headers: { Host: '127.0.0.1:7780' } }), testPeer());
-  return { request, calls, audit };
+  return { ...tc, calls };
 }
+
+test('turning history off pauses capture without clearing snapshots', async () => {
+  const { setSetting, calls } = await withMachine(() => ({
+    ok: true,
+    plugin: { captured: 1, skipped: 0, failed: 0, evicted: 0, removed: 0, bytes: 1 },
+  }));
+  await setSetting('history.capture', true);
+  await waitFor('capture', () => calls.length === 1);
+  await setSetting(SWITCH, false);
+  await setSetting(SWITCH, true);
+  await waitFor('resumed', () => calls.length >= 2);
+  expect(calls.map(([action]) => action)).toEqual(['capture', 'capture']);
+});
 
 const errorOf = async (res: Response) => [res.status, ((await res.json()) as { error: string }).error];
 

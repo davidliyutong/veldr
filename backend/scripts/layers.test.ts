@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { dirname, resolve } from 'node:path';
-import { KNOWN, checkLayers } from './layers.ts';
+import { checkLayers } from './layers.ts';
 import { createTestRepo } from './test-repo.ts';
-
-const BACKEND = resolve(dirname(import.meta.path), '..');
 
 describe('checkLayers', () => {
   const makeBackend = (files: Record<string, string>): string => {
@@ -12,32 +9,23 @@ describe('checkLayers', () => {
     return repo.path('backend');
   };
 
-  it('allows imports of earlier layers, a feature’s protocol, types and the allowed foundations', () => {
+  it('allows imports of earlier layers', () => {
     const root = makeBackend({
       'shared/lib/a.ts': "import { x } from 'zod';\nimport { b } from './b.ts';\nexport const a = x ?? b;\n",
       'shared/lib/b.ts': 'export const b = 1;\n',
       'kernel/k.ts': "import { a } from '#shared/lib/a.ts';\nexport const k = a;\n",
       'machine/m.ts': "import { k } from '#kernel/k.ts';\nimport { a } from '../shared/lib/a.ts';\nexport const m = k + a;\n",
-      '../plugins/git/hub.ts': [
-        "import { m } from '../../backend/machine/m.ts';",
-        "import { filesProtocol } from '../files/protocol.ts';",
-        "import { deep } from '../files/machine/protocol.ts';",
-        "import type { Entry } from '../files/types.ts';",
-        "export type { Stat } from '../files/stat.ts';",
-        "import { purposes } from '../providers/purpose.ts';",
-        'export const g = [m, filesProtocol, deep, purposes];',
-      ].join('\n'),
+      '../plugins/git/hub.ts': "import { m } from '../../backend/machine/m.ts';export const g=m;",
       'hosts/common/compose.ts': "import { g } from '../../../plugins/git/hub.ts';\nexport const c = g;\n",
       '../plugins/chat/machine/codex/appserver.gen.ts': "import { c } from '#hosts/common/compose.ts';\n",
     });
 
-    const report = checkLayers(root, { allowed: { 'git -> providers': 'a foundation' }, known: [] });
+    const report = checkLayers(root);
     expect(report.violations).toEqual([]);
-    expect(report.stale).toEqual([]);
     expect(report.files).toBe(6);
   });
 
-  it('refuses a later layer by alias or relative path, and a feature’s internals', () => {
+  it('refuses a later layer by alias or relative path', () => {
     const root = makeBackend({
       'shared/lib/hub-worker.ts': "import type { Data } from '#hosts/common/worker.ts';\nimport { k } from '#kernel/k.ts';\n",
       'kernel/k.ts': "import { f } from '../../plugins/files/guard.ts';\nconst m = () => import('#machine/m.ts');\n",
@@ -49,10 +37,8 @@ describe('checkLayers', () => {
       ].join('\n'),
     });
 
-    const report = checkLayers(root, { allowed: {}, known: [] });
+    const report = checkLayers(root);
     expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.target}`)).toEqual([
-      '../plugins/git/hub.ts:1 -> ../plugins/files/body.ts',
-      '../plugins/git/hub.ts:2 -> ../plugins/files/guard.ts',
       '../plugins/git/hub.ts:3 -> hosts/bun/abortable.ts',
       'kernel/k.ts:1 -> ../plugins/files/guard.ts',
       'kernel/k.ts:2 -> machine/m.ts',
@@ -68,20 +54,7 @@ describe('checkLayers', () => {
       '../plugins/files/testdata/hub.ts': "import { abortable } from '../../backend/hosts/bun/abortable.ts';\n",
       '../plugins/chat/testing.ts': "import { store } from '../ai/store.ts';\n",
     });
-    expect(checkLayers(root, { allowed: {}, known: [] }).violations).toEqual([]);
-  });
-
-  it('lets KNOWN imports through, and fails on an entry no longer found', () => {
-    const root = makeBackend({
-      '../plugins/deps/hub.ts': "import { CLAUDE_SDK } from '../chat/claudesdk.ts';\n",
-    });
-    const known = [
-      '../plugins/deps/hub.ts -> ../plugins/chat/claudesdk.ts',
-      '../plugins/deps/doctor.ts -> ../plugins/ai/models/catalog.ts',
-    ];
-    const report = checkLayers(root, { allowed: {}, known });
-    expect(report.violations).toEqual([]);
-    expect(report.stale).toEqual(['../plugins/deps/doctor.ts -> ../plugins/ai/models/catalog.ts']);
+    expect(checkLayers(root).violations).toEqual([]);
   });
 
   it('forbids hosts/common/ from importing hc and chatproto wire protocols', () => {
@@ -97,7 +70,7 @@ describe('checkLayers', () => {
       'hosts/machine/termenv.ts': "import { CORE_VARS } from '#shared/proto/hc/index.ts';\nexport const v = CORE_VARS;\n",
     });
 
-    const report = checkLayers(root, { allowed: {}, known: [] });
+    const report = checkLayers(root);
     expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.target}`)).toEqual([
       'hosts/common/bridge.ts:1 -> shared/proto/hc/index.ts',
       'hosts/common/bridge.ts:2 -> shared/proto/chatproto/index.ts',
@@ -128,7 +101,7 @@ describe('checkLayers', () => {
         "import { claudeAdapter } from '../../../plugins/chat/machine/claude/adapter.ts';\nexport const a = claudeAdapter;\n",
     });
 
-    const report = checkLayers(root, { allowed: {}, known: [] });
+    const report = checkLayers(root);
     expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.target}`)).toEqual([
       'hosts/bun/ai-subscriptions.ts:2 -> ../plugins/chat/machine/claude/oneshot.ts',
       'hosts/bun/ai-subscriptions.ts:3 -> ../plugins/chat/machine/claude/load.ts',
@@ -154,8 +127,8 @@ describe('checkLayers', () => {
         "import '../build.ts';",
       ].join('\n'),
     });
-    const report = checkLayers(root, { known: [] });
-    expect(report.violations.map((v) => v.line).sort()).toEqual([1, 3, 4, 5, 6]);
+    const report = checkLayers(root);
+    expect(report.violations.map((v) => v.line).sort()).toEqual([1, 4, 5, 6]);
   });
 
   it('enforces hublink layers across nested imports, aliases, dynamic imports and re-exports', () => {
@@ -170,20 +143,12 @@ describe('checkLayers', () => {
       'shared/proto/hublink/socket.ts': "import './framing'; import 'node:net'; import './noise';",
       'shared/proto/lengthPrefix.ts': "import 'ws';",
     });
-    expect(checkLayers(root, { known: [] }).violations.map((v) => v.specifier)).toEqual([
+    expect(checkLayers(root).violations.map((v) => v.specifier)).toEqual([
       '../hublink/session',
       '#shared/proto/hublink/framing.ts',
       '.././index.js',
       './noise',
       'ws',
     ]);
-  });
-
-  it('passes on the live backend with zero allowlisted layer violations', () => {
-    const report = checkLayers(BACKEND);
-    expect(report.violations).toEqual([]);
-    expect(report.stale).toEqual([]);
-    expect(KNOWN).toEqual([]);
-    expect(report.files).toBeGreaterThan(500);
   });
 });

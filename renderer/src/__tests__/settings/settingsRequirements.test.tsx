@@ -15,8 +15,9 @@ import { useStore } from '../../state/store';
 
 const capture = { key: 'history.capture', values: [true] };
 const defs: SettingDef[] = [
-  { key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 10 },
+  { owner: 'backend', key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 10 },
   {
+    owner: 'backend',
     key: 'history.interval',
     type: 'number',
     default: 30,
@@ -28,6 +29,7 @@ const defs: SettingDef[] = [
     requires: [capture],
   },
   {
+    owner: 'backend',
     key: 'history.lines',
     type: 'number',
     default: 2000,
@@ -39,6 +41,7 @@ const defs: SettingDef[] = [
     requires: [capture],
   },
   {
+    owner: 'backend',
     key: 'history.days',
     type: 'number',
     default: 7,
@@ -86,6 +89,7 @@ describe('requirements', () => {
   it('keeps a number at most another, and says the hub’s reason in words', async () => {
     const limits: SettingDef[] = [
       {
+        owner: 'backend',
         key: 'vault.runTimeout',
         type: 'number',
         default: 120,
@@ -96,7 +100,17 @@ describe('requirements', () => {
         order: 1,
         atMost: 'vault.runMaxTimeout',
       },
-      { key: 'vault.runMaxTimeout', type: 'number', default: 600, min: 5, max: 3600, scope: 'app', section: 'vault', order: 2 },
+      {
+        owner: 'backend',
+        key: 'vault.runMaxTimeout',
+        type: 'number',
+        default: 600,
+        min: 5,
+        max: 3600,
+        scope: 'app',
+        section: 'vault',
+        order: 2,
+      },
     ];
     useSettings.setState({
       defs: limits,

@@ -5,11 +5,11 @@
 // machine's host, the last reservedConns only for the watch and the
 // configures, so that pages cannot take the watch's place.
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { write } from '../../../backend/shared/lib/streamio.ts';
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import { closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
+import { write } from '../../../backend/plugin-api/streams.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import { closeStream, type AgentStream } from '../../../backend/plugin-api/machines.ts';
 import { broken, chatError, protocolError } from './errors.ts';
-import { chatState } from './wire.ts';
+import { chatState } from '../shared/wire.ts';
 
 /** Opens a stream to machine m's chat host through its agent: the stream
  * after the machine's reply, the host's Hello first. Without start, only

@@ -18,9 +18,9 @@ import { usageProtocol } from '../../protocol.ts';
 import { fixturePricing } from '../../../../backend/shared/testdata/pricing.ts';
 
 const pricingScope = '00000000-0000-4000-8000-000000000001';
-const active = { pricingScope, pricingRevision: fixturePricing.version };
+const active = { pricingBinding: 1, pricingScope, pricingRevision: fixturePricing.version };
 async function offer(m: ReturnType<typeof machineOf>) {
-  await call(m, usageProtocol, 'pricing', { revision: fixturePricing.version, providers: fixturePricing.providers });
+  await call(m, usageProtocol, 'pricing', { binding: 1, revision: fixturePricing.version, providers: fixturePricing.providers });
 }
 
 let r: Rig | undefined;

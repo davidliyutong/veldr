@@ -56,17 +56,21 @@ function setup(o: { remote?: boolean } = {}) {
   pages.connect({ send: (d) => void pushed.push(JSON.parse(d as string)), buffered: 0, close() {} }, { client: 'remote', who: {} });
   uiPages.connect({ send: (d) => void uiPushed.push(JSON.parse(d as string)), buffered: 0, close() {} }, { client: 'desktop', who: {} });
   const stopSettings = settingsRoutes(http, { settings, pages });
-  const stopUi = uiRoutes(http, { settings, keybindings, version: '1.2.3-test', uiPages, legacyPages: pages });
+  const stopUi = uiRoutes(http, { settings, keybindings, version: '1.2.3-test', uiPages });
   const stop = () => {
     stopSettings();
     stopUi();
   };
-  const call = async (method: string, path: string, body?: unknown, desktop = false, deviceClass?: 'desktop' | 'mobile') => {
+  const call = async (method: string, path: string, body?: unknown, desktop = false, deviceClass?: 'desktop' | 'mobile', defsRev = 0) => {
     const res = await http.app.request(
       path,
       {
         method,
-        headers: { Host: 'localhost:7780', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        headers: {
+          Host: 'localhost:7780',
+          'X-Settings-Defs-Rev': String(defsRev),
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
         body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
       },
       testPeer({ desktop, deviceClass }),
@@ -77,51 +81,50 @@ function setup(o: { remote?: boolean } = {}) {
 }
 
 describe('settings routes', () => {
-  test('GET /api/settings', async () => {
-    const { call, dir } = setup();
-    const { status, body } = await call('GET', '/api/settings');
-    expect(status).toBe(200);
-    expect(Object.keys(body)).toEqual(['sections', 'definitions', 'values', 'problems', 'file', 'client']);
-    expect(body.sections).toEqual([{ id: 's', order: 1 }]);
-    expect(body.definitions[0]).toEqual({
-      key: 's.mode',
-      type: 'enum',
-      default: 'x',
-      enum: ['x', 'y'],
-      owner: 'ui',
-      scope: 'app',
-      section: 's',
-      order: 0,
-    });
-    expect(body.values['s.flagged']).toEqual({ value: true, source: 'flag', locked: true });
-    expect([body.problems, body.file, body.client]).toEqual([[], join(dir, '.veldr-dev', 'settings.json'), 'remote']);
+  test('catalog changes publish only their owner and invalidate stale edits before any writes', async () => {
+    const { settings, http, call, pushed, uiPushed, stop } = setup();
+    const path = '/api/backend/settings';
+    const before = (await call('GET', path)).body;
+    expect(before.values['s.flagged']).toEqual({ value: true, source: 'flag', locked: true });
+    const extra = settings.register([{ settings: { 's.extra': bool({ owner: 'backend', default: true, section: 's' }) } }]);
+    const next = (await call('GET', path)).body;
+    expect(next.defsRev).toBeGreaterThan(before.defsRev);
+    expect(pushed.at(-1)).toMatchObject({ t: 'settings', definitions: next.definitions, defsRev: next.defsRev });
+    const body = { key: 's.remote', value: false };
+    expect((await call('PUT', path, body, false, undefined, before.defsRev)).status).toBe(409);
+    expect(settings.get(body.key)).toBe(true);
+    expect((await call('PUT', path, body, false, undefined, next.defsRev)).status).toBe(200);
+    extra.dispose();
+    expect(pushed.at(-1)).toMatchObject({ t: 'settings', definitions: before.definitions });
+    expect(uiPushed).toHaveLength(0);
+    for (const path of ['/api/%75i/settings', '/api/ui%2Fsettings', '/api/ui/%5c', '/api/%zz'])
+      expect((await http.app.request(path, { headers: { Host: 'localhost:7780' } }, testPeer())).status).toBe(400);
+    stop();
   });
 
   test('clears only existing removed-machine overrides', async () => {
-    for (const endpoint of ['/api/settings', '/api/backend/settings']) {
-      const { call, settings, stop } = setup();
-      try {
-        settings.set('s.remote', 'gone', false);
-        settings.set('s.remote', 'm1', false);
-        const url = endpoint + '?key=s.remote&orphan=1';
-        for (const machine of ['', 'm1', 'unknown']) expect((await call('DELETE', url + '&machine=' + machine)).status).toBe(400);
-        expect((await call('DELETE', endpoint + '?key=s.remote&machine=gone')).status).toBe(404);
-        expect((await call('DELETE', url + '&machine=gone')).status).toBe(200);
-        expect(settings.state().values['s.remote']?.machines).toEqual({ m1: false });
-      } finally {
-        stop();
-      }
+    const endpoint = '/api/backend/settings';
+    const { call, settings, stop } = setup();
+    try {
+      settings.set('s.remote', 'gone', false);
+      settings.set('s.remote', 'm1', false);
+      const url = endpoint + '?key=s.remote&orphan=1';
+      for (const machine of ['', 'm1', 'unknown']) expect((await call('DELETE', url + '&machine=' + machine)).status).toBe(400);
+      expect((await call('DELETE', endpoint + '?key=s.remote&machine=gone')).status).toBe(404);
+      expect((await call('DELETE', url + '&machine=gone')).status).toBe(200);
+      expect(settings.state().values['s.remote']?.machines).toEqual({ m1: false });
+    } finally {
+      stop();
     }
   });
 
-  test('local application comparisons check the source even when the requested value already appears selected', async () => {
+  test('UI comparisons check the source even when the requested value already appears selected', async () => {
     const { call, settings, stop, pushed } = setup();
-    const endpoint = '/api/settings/application';
+    const endpoint = '/api/ui/settings/global';
     const edit = { key: 's.mode', source: 'default', expected: 'x', value: 'x' };
     try {
-      expect((await call('PUT', endpoint, edit)).status).toBe(403);
-      const unchanged = await call('PUT', endpoint, edit, true);
-      expect(unchanged.body.applied).toEqual({ key: edit.key, scope: 'app' });
+      const unchanged = await call('PUT', endpoint, edit);
+      expect(unchanged.body.applied).toEqual({ key: edit.key, scope: 'global' });
       expect(unchanged.body.values[edit.key].source).toBe('default');
       expect(pushed).toHaveLength(0);
       mkdirSync(dirname(settings.path), { recursive: true });
@@ -131,7 +134,7 @@ describe('settings routes', () => {
       expect((await call('PUT', endpoint, { ...edit, source: 'global' }, true)).status).toBe(409);
       expect(settings.state().values[edit.key]?.value).toBe('y');
       const reset = await call('PUT', endpoint, { ...edit, source: 'global', expected: 'y', value: null }, true);
-      expect(reset.body).toEqual({ ...settings.state(), applied: { key: edit.key, scope: 'app' } });
+      expect(reset.body).toEqual({ ...settings.state('ui'), applied: { key: edit.key, scope: 'global' } });
       expect(reset.body.values[edit.key]).toEqual({ source: 'default', value: 'x' });
       const duplicate = '{"s.mode":"x","s.mode":"y"}';
       writeFileSync(settings.path, duplicate);
@@ -150,14 +153,14 @@ describe('settings routes', () => {
     const edit = { key: 's.mode', source: 'default', expected: 'x', value: 'y' };
     const remote = { key: 's.remote', source: 'default', expected: true, value: false };
     try {
-      for (const path of ['/api/settings', '/api/ui/settings', '/api/backend/settings'])
+      for (const path of ['/api/ui/settings', '/api/backend/settings'])
         expect((await call('PUT', path, path === '/api/backend/settings' ? remote : edit)).status).toBe(400);
       expect((await call('PUT', ui, remote)).body.error).toBe('owner');
       expect((await call('PUT', backend, edit)).body.error).toBe('owner');
       expect((await call('PUT', ui, { ...edit, overrides: {} })).status).toBe(400);
       expect((await call('PUT', backend, remote)).status).toBe(400);
-      const combined = await call('PUT', '/api/settings/application', { ...remote, overrides: {} }, true);
-      expect(combined.body).toEqual({ ...settings.state(), applied: { key: remote.key, scope: 'app' } });
+      const appliedBackend = await call('PUT', backend, { ...remote, overrides: {} });
+      expect(appliedBackend.body).toEqual({ ...settings.state('backend'), applied: { key: remote.key, scope: 'global' } });
       expect(settings.get(remote.key)).toBe(false);
       const applied = await call('PUT', ui, edit);
       expect(applied.body).toEqual({ ...settings.state('ui'), applied: { key: edit.key, scope: 'global' } });
@@ -245,52 +248,62 @@ describe('settings routes', () => {
     }
   });
 
-  test('PUT and DELETE /api/settings', async () => {
-    const { call, audited, pushed, settings, stop } = setup();
-    let r = await call('PUT', '/api/settings', { key: 's.mode', value: 'y' });
-    expect(r).toEqual({ status: 200, body: { values: settings.state().values, problems: [] } });
+  test('owner writes, validation and audit', async () => {
+    const { call, audited, pushed, uiPushed, settings, stop } = setup();
+    let r = await call('PUT', '/api/ui/settings', { key: 's.mode', value: 'y' });
+    expect(r).toEqual({ status: 200, body: settings.state('ui') });
     expect(r.body.values['s.mode']).toEqual({ value: 'y', source: 'global' });
     expect(readFileSync(settings.path, 'utf8')).toBe('{\n  "s.mode": "y"\n}\n');
-    expect(audited.at(-1)).toEqual({ event: 'settings.set', fields: { key: 's.mode', value: 'y', machine: '', status: 200 } });
-    expect(pushed.at(-1)).toEqual({ t: 'settings', ...settings.state() } as never);
+    expect(audited.at(-1)).toEqual({ event: 'settings.set', fields: { key: 's.mode', machine: '', status: 200 } });
+    expect(uiPushed.at(-1)).toEqual({ t: 'ui.settings', ...settings.state('ui') } as never);
+    expect(pushed).toHaveLength(0);
+    const sensitive = 'sensitive text supplied by the client';
+    expect((await call('PUT', '/api/ui/settings', { key: 's.mode', value: sensitive })).status).toBe(400);
+    expect(JSON.stringify(audited)).not.toContain(sensitive);
 
-    r = await call('PUT', '/api/settings', { key: 's.remote', value: false, machine: 'm1' });
+    r = await call('PUT', '/api/backend/settings', { key: 's.remote', value: false, machine: 'm1' });
     expect(r.body.values['s.remote']).toEqual({ value: true, source: 'default', machines: { m1: false } });
 
-    r = await call('DELETE', '/api/settings?key=s.remote&machine=m1');
+    r = await call('DELETE', '/api/backend/settings?key=s.remote&machine=m1');
     expect([r.status, r.body.values['s.remote']]).toEqual([200, { value: true, source: 'default' }]);
     expect(audited.at(-1)).toEqual({ event: 'settings.reset', fields: { key: 's.remote', machine: 'm1', status: 200 } });
 
     // The codes the UI translates, with the detail it shows.
     const cases: [string, string, unknown, number, Record<string, unknown>][] = [
-      ['PUT', '/api/settings', { key: 'nope', value: 1 }, 404, { error: 'unknown' }],
+      ['PUT', '/api/backend/settings', { key: 'nope', value: 1 }, 404, { error: 'unknown' }],
       [
         'PUT',
-        '/api/settings',
+        '/api/ui/settings',
         { key: 's.mode', value: 'z' },
         400,
         { error: 'invalid', detail: 'invalid value: s.mode: must be one of x, y' },
       ],
-      ['PUT', '/api/settings', { key: 's.mode' }, 400, { error: 'invalid' }],
-      ['PUT', '/api/settings', '{"key": ', 400, { error: 'invalid' }],
-      ['PUT', '/api/settings', { key: 's.flagged', value: true }, 409, { error: 'locked' }],
+      ['PUT', '/api/ui/settings', { key: 's.mode' }, 400, { error: 'invalid' }],
+      ['PUT', '/api/backend/settings', '{"key": ', 400, { error: 'invalid' }],
+      ['PUT', '/api/backend/settings', { key: 's.flagged', value: true }, 409, { error: 'locked' }],
       [
         'PUT',
-        '/api/settings',
+        '/api/ui/settings',
         { key: 's.mode', value: 'y', machine: 'm1' },
         400,
         { error: 'scope', detail: 'setting has no per-machine values: s.mode' },
       ],
       [
         'PUT',
-        '/api/settings',
+        '/api/backend/settings',
         { key: 's.remote', value: false, machine: 'local' },
         400,
         { error: 'scope', detail: 's.remote applies to remote machines only' },
       ],
-      ['PUT', '/api/settings', { key: 's.remote', value: false, machine: 'gone' }, 404, { error: 'unknown', detail: 'machine gone' }],
-      ['DELETE', '/api/settings?key=nope', undefined, 404, { error: 'unknown' }],
-      ['PUT', '/api/settings', 'x'.repeat(65 << 10), 413, { error: 'too_large' }],
+      [
+        'PUT',
+        '/api/backend/settings',
+        { key: 's.remote', value: false, machine: 'gone' },
+        404,
+        { error: 'unknown', detail: 'machine gone' },
+      ],
+      ['DELETE', '/api/backend/settings?key=nope', undefined, 404, { error: 'unknown' }],
+      ['PUT', '/api/backend/settings', 'x'.repeat(65 << 10), 413, { error: 'too_large' }],
     ];
     for (const [method, path, body, status, want] of cases) {
       const got = await call(method, path, body);
@@ -304,7 +317,7 @@ describe('settings routes', () => {
     writeFileSync(settings.path, '{"s.mode": ');
     const future = new Date(Date.now() + 60_000);
     utimesSync(settings.path, future, future);
-    expect(await call('PUT', '/api/settings', { key: 's.mode', value: 'x' })).toMatchObject({ status: 409, body: { error: 'file' } });
+    expect(await call('PUT', '/api/ui/settings', { key: 's.mode', value: 'x' })).toMatchObject({ status: 409, body: { error: 'file' } });
 
     stop();
     const n = pushed.length;
@@ -312,7 +325,7 @@ describe('settings routes', () => {
     expect(pushed.length).toBe(n);
   });
 
-  test('DELETE /api/settings/unknown', async () => {
+  test('reviewed cleanup preserves invalid values and comments', async () => {
     const { call, audited, settings, stop } = setup();
     mkdirSync(dirname(settings.path), { recursive: true, mode: 0o700 });
     writeFileSync(
@@ -323,16 +336,14 @@ describe('settings routes', () => {
     utimesSync(settings.path, future, future);
     settings.reload();
     expect(settings.state().problems.length).toBe(5);
-    const r = await call('DELETE', '/api/settings/unknown');
+    const entries = settings.state('backend').problems.flatMap((p) => (p.code === 'unknown' ? [p.token] : []));
+    const r = await call('PUT', '/api/backend/settings/unknown', { entries });
     // An invalid value and one a machine may not have stay, shown at their setting.
-    expect([r.status, r.body.problems.map((p: { code: string }) => p.code)]).toEqual([200, ['scope', 'invalid']]);
+    expect([r.status, r.body.problems.map((p: { code: string }) => p.code)]).toEqual([200, ['invalid']]);
     expect(readFileSync(settings.path, 'utf8')).toBe(
       '{\n  // kept\n  "s.mode": "y",\n  "s.remote": "no",\n  "[machine:m1]": {"s.mode": "x"}\n}\n',
     );
     expect(audited.at(-1)).toEqual({ event: 'settings.remove_unknown', fields: { removed: 3, status: 200 } });
-    // Nothing left: nothing written.
-    expect((await call('DELETE', '/api/settings/unknown')).status).toBe(200);
-    expect(audited.at(-1)?.fields?.removed).toBe(0);
     stop();
   });
 
@@ -393,9 +404,9 @@ describe('settings routes', () => {
 });
 
 describe('keybindings routes', () => {
-  test('GET and PUT /api/keybindings', async () => {
+  test('GET and PUT /api/ui/keybindings', async () => {
     const { call, audited, pushed, uiPushed, keybindings, dir } = setup();
-    let r = await call('GET', '/api/keybindings');
+    let r = await call('GET', '/api/ui/keybindings');
     expect(r.status).toBe(200);
     expect(Object.keys(r.body)).toEqual([
       'sections',
@@ -414,7 +425,7 @@ describe('keybindings routes', () => {
     expect(r.body.sections[0]).toEqual({ id: 'app', order: 10 });
     expect(Object.keys(r.body.effective)).toEqual(['linux', 'mac', 'windows']);
 
-    const put = (revision: string, user: unknown[]) => call('PUT', '/api/keybindings?expectedRevision=' + revision, user);
+    const put = (revision: string, user: unknown[]) => call('PUT', '/api/ui/keybindings?expectedRevision=' + revision, user);
     r = await put(initial, [{ key: 'ctrl+k n', command: 'tab.new' }]);
     expect(r.status).toBe(200);
     expect(Object.keys(r.body)).toEqual(['user', 'revision', 'effective', 'conflicts', 'problems']);
@@ -422,18 +433,19 @@ describe('keybindings routes', () => {
     expect(r.body.user).toEqual([{ key: 'ctrl+k n', command: 'tab.new' }]);
     expect(r.body.effective.mac).toContainEqual({ key: 'ctrl+k n', command: 'tab.new', when: 'terminal' });
     expect(audited.at(-1)).toEqual({ event: 'keybindings.set', fields: { rules: 1, status: 200 } });
-    for (const events of [uiPushed, pushed]) expect(events.at(-1)).toEqual({ t: 'keybindings', ...r.body });
+    expect(uiPushed.at(-1)).toEqual({ t: 'keybindings', ...r.body });
+    expect(pushed).toHaveLength(0);
 
-    expect(await call('PUT', '/api/keybindings', [])).toMatchObject({ status: 409, body: { error: 'conflict' } });
+    expect(await call('PUT', '/api/ui/keybindings', [])).toMatchObject({ status: 409, body: { error: 'conflict' } });
     expect(await put(initial, [])).toMatchObject({ status: 409, body: { error: 'conflict' } });
     expect(await put(initial, r.body.user)).toMatchObject({ status: 409, body: { error: 'conflict' } });
     expect(uiPushed).toHaveLength(1);
     expect(keybindings.state().user).toEqual(r.body.user);
     expect((await put(r.body.revision, [])).body.revision).toBe(initial);
 
-    r = await call('PUT', '/api/keybindings', [{ key: 'x', command: 'tab.new' }]);
+    r = await call('PUT', '/api/ui/keybindings', [{ key: 'x', command: 'tab.new' }]);
     expect(r).toMatchObject({ status: 400, body: { error: 'invalid', detail: 'invalid keybindings: rule 1: key: typing: x' } });
-    expect((await call('PUT', '/api/keybindings', { key: 'x' })).body.error).toBe('invalid');
+    expect((await call('PUT', '/api/ui/keybindings', { key: 'x' })).body.error).toBe('invalid');
   });
 });
 

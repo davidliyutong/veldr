@@ -1,7 +1,7 @@
 // @state vault-access-log | Hub host and release class | access attempt or release | reload records and require a durable commit before release | bound releases separately from refusals | Vault access decisions
 // Repeated lists and refusals can coalesce. Never store secret values.
 import { released, Result, type VaultAccess } from '../shared/contract.ts';
-import { hubDBBeside as hubDBOf, openSharedFeature, type DB } from '../../../backend/shared/store/index.ts';
+import { hubDBBeside as hubDBOf, openSharedFeature, type DB } from '../../../backend/plugin-api/store.ts';
 
 export const MAX_RELEASES = 1000;
 export const MAX_OTHERS = 500;

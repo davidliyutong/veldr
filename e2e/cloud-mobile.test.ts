@@ -31,7 +31,7 @@ import { startMockOidcServer, type MockOidcServerHandle } from '../cloud/local/m
 import { decryptWebPushAes128Gcm } from '../cloud/src/core/push.ts';
 import { totpCode } from '../cloud/src/core/totp.ts';
 
-import { composeHub, describedFeatures, type Composed } from '../backend/hosts/common/compose.ts';
+import { composeHub, type Composed } from '../backend/hosts/common/compose.ts';
 import { testHublink } from '../backend/kernel/hublink/testing.ts';
 import { HubPublisher } from '../backend/kernel/hublink/publisher.ts';
 import { auditLog } from '../backend/kernel/audit.ts';
@@ -50,7 +50,10 @@ import type { Machine } from '../backend/kernel/machines/machine.ts';
 import { localPlatform } from '../backend/kernel/machines/transport/local.ts';
 import { bareName, machineKey } from '../backend/kernel/machines/transport/builds.ts';
 import { payloads as payloadsOf, type Payloads } from '../backend/kernel/payloads.ts';
-import type { TerminalsFeature } from '../plugins/terminals/hub/index.ts';
+import { terminalsPlugin } from '../plugins/terminals/hub/index.ts';
+import { DEFS_HEADER } from '../packages/hub-contract/src/settings.ts';
+import { acceptPlugins, type PluginsDocument } from '../packages/client-core/src/plugins.ts';
+import { builtins } from '../backend/hosts/common/builtins.ts';
 import { Op } from '../backend/shared/proto/agentproto/index.ts';
 import { Conn } from '../backend/shared/proto/hc/index.ts';
 import { pairDuplex } from '../backend/shared/proto/yamux.ts';
@@ -213,10 +216,6 @@ class CookieJar {
     return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
   }
 
-  get(name: string): string | undefined {
-    return this.cookies.get(name);
-  }
-
   hasAny(): boolean {
     return this.cookies.size > 0;
   }
@@ -252,7 +251,7 @@ function wsEventDataToString(data: unknown): string {
 }
 
 async function hubDesktopApi<T = Record<string, unknown>>(
-  composed: Pick<Composed, 'hub'>,
+  composed: Pick<Composed, 'hub' | 'settings'>,
   method: string,
   path: string,
   body?: unknown,
@@ -263,6 +262,7 @@ async function hubDesktopApi<T = Record<string, unknown>>(
       headers: {
         Host: HUB_HOST,
         Origin: HUB_ORIGIN,
+        ...(path.startsWith('/api/backend/settings') ? { [DEFS_HEADER]: String(composed.settings.defsRev('backend')) } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -875,11 +875,10 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
         // nothing ran
       }
     });
-    const features = describedFeatures();
-    const terminalsOfHub = features.find((f): f is TerminalsFeature => f.id === 'terminals' && 'observe' in f)!;
+    const terminalsOfHub = terminalsPlugin();
     const composed = composeHub({
       nodeInstance: hubInstance,
-      features,
+      catalog: builtins().map((p) => (p.manifest.id === terminalsOfHub.manifest.id ? terminalsOfHub : p)),
       payloads: { ...payloadsOf({ files: { get: async () => null } }), machine: nodeBuild.machine },
       controlDir: '',
       localMachineOnly: true,
@@ -1429,7 +1428,7 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
     //     other coding agent waits for the user, as the terminals feature
     //     detects it in the machine's terminal core (terminals/agents.ts).
     await Bun.sleep(11_000);
-    expect(terminalsOfHub.existing(LOCAL_ID)?.connection()).not.toBeNull();
+    expect(terminalsOfHub.existing(LOCAL_ID)?.connection()).toBeTruthy();
     expect(hubAgents.some((x) => x.agent === null)).toBe(false);
     writeFileSync(join(pushAgent.dir, 'block'), '');
     const pushTerminal = pushAgent.address;
@@ -1568,7 +1567,12 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       readyTimeoutMs: 5_000,
       answerTimeoutMs: 5_000,
     });
-    const opsClient = new MobileOpsClient();
+    let plugins: PluginsDocument | undefined;
+    const opsClient = new MobileOpsClient({
+      onEvent(event) {
+        if (event.event === 'plugins.update') plugins = acceptPlugins(plugins, event.data.document, pairingRecord.hubId);
+      },
+    });
     opsClient.attachLink(opsLink);
 
     // --- Allowed mobile operations over real WebRTC + Noise IK ---
@@ -1579,6 +1583,20 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
     // 2) Live inbox subscription (`/ws` WebSocket channel over L1 mux).
     const inboxSubReply = await opsClient.invoke('inbox.subscribe').promise;
     expect(inboxSubReply).toMatchObject({ ok: true, result: { subscribed: true } });
+
+    // The same boot owns the phone's initial read and the live switches.
+    const initial = await opsClient.call('hub.plugins', {}).promise;
+    if (!initial.ok) throw Error('hub.plugins failed');
+    const document = acceptPlugins(undefined, initial.result, pairingRecord.hubId);
+    const pricing = (doc?: PluginsDocument) => doc?.plugins.find((p) => p.id === 'pricing')?.state;
+    expect(pricing(document)?.kind).toBe('active');
+    for (const value of [false, true]) {
+      const result = await hubDesktopApi(composed, 'PUT', '/api/backend/settings', { key: 'plugins.pricing.enabled', value });
+      expect(result.status).toBe(200);
+      await waitUntil(() => pricing(plugins)?.kind === (value ? 'active' : 'off'), 10_000, 'the phone to see the effective switch');
+    }
+    expect(plugins?.bootId).toBe(document?.bootId);
+    expect(pricing(plugins)).not.toEqual(pricing(document));
 
     const termListReply = await opsClient.call('terminal.list', { machineId: 'm_offline' }).promise;
     expect(termListReply.ok).toBe(false);

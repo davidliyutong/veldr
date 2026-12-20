@@ -9,7 +9,7 @@ import { plan, retryDelay, wantGPU } from '../plan.ts';
 import { Phase, startArgs, type PhaseName } from '../state.ts';
 import { testSettings } from '../../tests/fixtures/testing.ts';
 import { DEFAULT_TIMING } from '../timing.ts';
-import { marshalCommand, parseCodecs, parseViewerCommand, sharedCodecs } from '../wire.ts';
+import { marshalCommand, parseCodecs, parseViewerCommand, sharedCodecs } from '../../shared/wire.ts';
 
 const machines = () => testMachines([localSpec(), sshSpec('m1'), sshSpec('a'), sshSpec('b')]);
 

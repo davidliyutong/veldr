@@ -2,9 +2,16 @@
   "id": "gui",
   "order": 12,
   "ui": "lazy",
-  "hub": "provided",
+  "hub": {
+    "toggle": false,
+    "requires": [
+      "terminals"
+    ],
+    "uses": [
+      "chat"
+    ]
+  },
   "operation": "gui",
-  "hubOrder": 18,
   "machine": "options",
   "machineOrder": 180
 }

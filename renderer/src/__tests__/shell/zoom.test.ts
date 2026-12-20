@@ -71,7 +71,7 @@ describe('the zoom commands', () => {
     ]);
     runCommand('view.zoomReset');
     await vi.waitFor(() => expect(requests.at(-1)?.method).toBe('DELETE'));
-    expect(requests.at(-1)?.url).toBe('/api/settings?key=window.zoom');
+    expect(requests.at(-1)?.url).toBe('/api/ui/settings?key=window.zoom');
     await vi.waitFor(() => expect(currentZoom()).toBe(100));
   });
 

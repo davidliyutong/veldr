@@ -1,9 +1,11 @@
+import type { manifest } from '../../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // Shared types, constants, errors, utilities and host contract for the vault
 // hub operations (plugins/vault/hub/vault.ts).
-import type { SerialQueue } from '../../../../backend/shared/lib/wait.ts';
-import type { FeatureContext } from '../../../../backend/kernel/feature.ts';
-import type { Ctx } from '../../../../backend/kernel/http/env.ts';
-import { MAX_VAULT_PROCESSES, type VaultProcess, type VaultRun } from '../../../../backend/shared/proto/agentproto/index.ts';
+import type { SerialQueue } from '../../../../backend/plugin-api/async.ts';
+import type { PluginContext } from '../../../../backend/plugin-api/plugin.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
+import { MAX_VAULT_PROCESSES, type VaultProcess, type VaultRun } from '../../../../backend/plugin-api/agentproto.ts';
 import type { Access, AccessLogOptions } from '../accesslog.ts';
 import type { WorkerAccessLog } from '../accesslog-worker.ts';
 import { unb64, unb64url } from '../crypto.ts';
@@ -93,7 +95,7 @@ export const proofError = () => new ProofError('the proof does not hold');
 
 /** Internal host interface passed by Vault to its operation submodules. */
 export interface VaultHost {
-  readonly ctx: FeatureContext;
+  readonly ctx: Context;
   readonly o: VaultOptions;
   readonly desktop: Desktop | undefined;
   readonly gate: Gate;
@@ -116,8 +118,6 @@ export interface VaultHost {
 }
 
 export const clip = (s: string | undefined, n: number) => (s && s.length > n ? s.slice(0, n) : (s ?? ''));
-export const route = (c: Ctx) => `${c.req.method} ${c.req.path}`;
-
 export const assertionOf = (p: ProofBody): Assertion => ({
   credential: unb64url(p.credential),
   clientDataJSON: unb64url(p.clientDataJSON),

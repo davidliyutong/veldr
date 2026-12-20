@@ -5,6 +5,9 @@ import { frameChannels } from '@workspace/desktop-contract/contract/channels';
 import { HOST_ENDPOINTS } from '@workspace/desktop-contract';
 
 export const channels = {
+  pluginProcesses: HOST_ENDPOINTS['extensions.processes'].channel,
+  openExtension: HOST_ENDPOINTS['extensions.open'].channel,
+  extensionPort: HOST_ENDPOINTS['extensions.port'].channel,
   /** shell → page: the command of a menu item chosen. */
   command: HOST_ENDPOINTS['menu.command'].channel,
   /** shell → page: folders opened with the app (OpenedFolders). */
@@ -97,7 +100,7 @@ export const channels = {
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
   /** main page → shell, answered: clear a profile's site data ('' the Default one). */
   profilesClearData: HOST_ENDPOINTS['profiles.clearData'].channel,
-  /** page → shell, answered: refresh profile whitelist from built-in Hub /api/web-apps. */
+  /** page → shell, answered: refresh profile whitelist from built-in Hub /api/ui/web-apps. */
   profilesSync: HOST_ENDPOINTS['profiles.sync'].channel,
   /** page → shell, answered: every Web App's detected icon. */
   profilesAppIcons: HOST_ENDPOINTS['profiles.appIcons'].channel,

@@ -10,11 +10,11 @@
 // the agents outlives their detection: its end tells nobody anything, and
 // an agent is told gone (agent_left) only once the hub found it no more.
 import { setTimeout as delay } from 'node:timers/promises';
-import { validSessionIdFor } from '../../../backend/shared/agents/kinds.ts';
-import { retryDelay } from '../../../backend/shared/lib/wait.ts';
-import { Op, readLine, SessionFrom, SessionStatus, type DetectEvent } from '../../../backend/shared/proto/agentproto/index.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import { closeStream } from '../../../backend/kernel/machines/transport/session.ts';
+import { validSessionIdFor } from '../../../backend/plugin-api/agents.ts';
+import { retryDelay } from '../../../backend/plugin-api/async.ts';
+import { Op, readLine, SessionFrom, SessionStatus, type DetectEvent } from '../../../backend/plugin-api/agentproto.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import { closeStream } from '../../../backend/plugin-api/machines.ts';
 import { otherMachine, isObject, type Rec } from './records.ts';
 
 /** The label that keeps which turn of a terminal's program a client saw

@@ -1,6 +1,17 @@
 {
   "id": "mdpreview",
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "ui": "ui/index.ts"
+  },
   "order": 25,
   "ui": "startup",
-  "requires": ["files"]
+  "uiRequires": [
+    "files"
+  ]
 }

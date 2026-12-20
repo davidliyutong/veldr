@@ -47,7 +47,7 @@ Provider panels declare their order next to the feature that supplies them. The 
 Keys are entered in the UI and kept in `ai-credentials.json` (0600) beside `settings.json`, apart from the entries in `ai-providers.json`, so the entries can be shared or backed up without them; each key is bound to its entry's normalized endpoint (`files.ts`). Rejected:
 
 - **The hub's environment** (`OPENAI_API_KEY`): one endpoint per kind, set outside the app, and impossible to set for a desktop app.
-- **`settings.json`**: it is returned by `GET /api/settings`, broadcast and backed up.
+- **`settings.json`**: it is returned by the settings endpoints, broadcast and backed up.
 - **The variable vault**: it is locked after every start ([30](30-variable-vault.md)), so every model call would wait for an unlock.
 
 ## Invariants

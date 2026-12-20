@@ -2,8 +2,8 @@
 // normalization for the Database Viewer feature (PLAN.md §11.2).
 import { createHash } from 'node:crypto';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
+import { Fail } from '../../../backend/shared/contracts/errors.ts';
+import { defaultRedactor } from '../../../backend/shared/contracts/errors.ts';
 
 import {
   REMOTE_ENGINES,
@@ -21,15 +21,10 @@ import {
   type WriteOp,
 } from './contract.ts';
 export {
-  ALLOW_WRITE,
   buildTableCapabilities,
   ColumnWriteMode,
-  denyWrite,
   effectiveTableCapabilities,
-  REMOTE_ENGINES,
-  ENGINES,
   DEFAULT_PORTS,
-  FILTER_OPS,
   MAX_IDENT_LEN,
   DEFAULT_PAGE_SIZE,
   MAX_PAGE_SIZE,
@@ -42,7 +37,6 @@ export {
   WriteDenyReason,
   WriteWarning,
   type FilterOp,
-  type DbEngine,
   type RemoteEngine,
   type DbColumn,
   type DbObject,
@@ -55,7 +49,6 @@ export {
   type SqliteEdit,
   type SqliteFile,
   type TableWriteCapabilities,
-  type WriteCapability,
   type WriteOp,
 } from './contract.ts';
 
@@ -458,10 +451,6 @@ export function isTruncatedRef(v: unknown): v is TruncatedRef {
     if (k !== 'truncated' && k !== 'byteLength' && k !== 'sha256' && k !== 'preview') return false;
   }
   return true;
-}
-
-export function isTruncatedCell(v: unknown): v is TruncatedCell {
-  return isTruncatedRef(v) && typeof v.preview === 'string';
 }
 
 function sha256Hex(buf: Uint8Array): string {

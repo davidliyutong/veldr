@@ -11,10 +11,10 @@
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { Readable } from 'node:stream';
-import { Reader } from '../../../backend/shared/lib/streamio.ts';
-import { Op } from '../../../backend/shared/proto/agentproto/index.ts';
-import { breakableResponse } from '../../../backend/kernel/http/breakable.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
+import { Pending } from '../../../backend/plugin-api/async.ts';
+import { Reader } from '../../../backend/plugin-api/streams.ts';
+import { Op } from '../../../backend/plugin-api/agentproto.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
 import { CODE_SOCKET } from '../protocol.ts';
 import type { Timing } from './timing.ts';
 
@@ -213,11 +213,37 @@ function bodyOf(res: http.IncomingMessage, req: http.ClientRequest): ReadableStr
 /** A machine's code-server as the proxy reaches it. */
 export class CodeServerProxy {
   private readonly pool: Pool;
+  private readonly life = new AbortController();
+  private readonly work = new Pending();
+  private readonly sockets = new Set<Duplex>();
   private readonly timing: Timing;
 
   constructor(m: Machine, timing: Timing) {
     this.timing = timing;
-    this.dial = async (signal) => asSocket(await dialCodeServer(m, timing.dialMs, signal));
+    this.dial = (signal) =>
+      this.work.track(
+        (async () => {
+          const stop = signal ? AbortSignal.any([signal, this.life.signal]) : this.life.signal;
+          stop.throwIfAborted();
+          const socket = asSocket(await dialCodeServer(m, timing.dialMs, stop));
+          if (!socket.closed) {
+            this.sockets.add(socket);
+            void this.work.track(
+              new Promise<void>((resolve) =>
+                socket.once('close', () => {
+                  this.sockets.delete(socket);
+                  resolve();
+                }),
+              ),
+            );
+          }
+          if (stop.aborted) {
+            socket.destroy();
+            stop.throwIfAborted();
+          }
+          return socket;
+        })(),
+      );
     this.pool = new Pool(() => this.dial(), timing.freeSocketMs);
   }
 
@@ -241,7 +267,7 @@ export class CodeServerProxy {
         if (empty) res.resume();
         return empty
           ? new Response(null, { status, headers: responseHeaders(res.rawHeaders) })
-          : breakableResponse(bodyOf(res, req), { status, headers: responseHeaders(res.rawHeaders) });
+          : new Response(bodyOf(res, req), { status, headers: responseHeaders(res.rawHeaders) });
       } catch (e) {
         if (!signal.aborted && i.body === null && attempt < 3 && staleSocket(e, req)) continue;
         throw e;
@@ -273,7 +299,10 @@ export class CodeServerProxy {
   }
 
   /** Closes the kept streams. */
-  close(): void {
+  async close(): Promise<void> {
+    this.life.abort();
     this.pool.destroy();
+    for (const socket of this.sockets) socket.destroy();
+    await this.work.idle();
   }
 }

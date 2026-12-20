@@ -1,22 +1,16 @@
 // Checks that docs/reference.md documents every flag of the command line
 // (serve's, the settings' flags among them, and fetch-assets') and every
-// HTTP route of the hub, composed as `serve` composes it
-// (hosts/common/compose.ts) with placeholder inputs; run by scripts/check.sh.
+// HTTP route in the hub catalog; run by scripts/check.sh.
 //
 //   bun scripts/reference.ts            fails, listing what is missing
 //   bun scripts/reference.ts --list     prints the flags and routes
-import { withHubDescription } from './describe-hub.ts';
+import { modules, routes as registered } from '#hosts/common/catalog.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
 import { FETCH_ASSETS_OPTIONS } from '../../plugins/vscode/hub/fetchassets.ts';
 import { OPTIONS } from '#hosts/bun/serve.ts';
-
-const { modules, registered } = withHubDescription(({ hub, modules }) => ({
-  modules,
-  registered: hub.http.app.routes.map(({ method, path }) => ({ method, path })),
-}));
 
 const flags = [...new Set([...Object.keys(OPTIONS), ...settingFlags(modules).map((f) => f.name), ...Object.keys(FETCH_ASSETS_OPTIONS)])]
   .filter((f) => f !== 'help')
@@ -27,7 +21,7 @@ const flags = [...new Set([...Object.keys(OPTIONS), ...settingFlags(modules).map
 // every request) as its prefix with a trailing slash and no method.
 const routes = [
   ...new Set(
-    registered.map(({ method, path }) => {
+    registered.map(({ route: { method, path } }) => {
       const doc = path.replace(/:([A-Za-z_]+)/g, '{$1}');
       if (doc.endsWith('/*')) return doc.slice(0, -1);
       return method === 'ALL' ? doc : `${method} ${doc}`;

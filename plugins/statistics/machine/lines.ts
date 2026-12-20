@@ -1,4 +1,4 @@
-import { languageOf, languageRules } from '../../../packages/text/src/fileLanguage.ts';
+import { languageOf, languageRules } from '../../../backend/shared/contracts/languages.ts';
 import type { Summary } from '../protocol.ts';
 
 type Row = Summary['languages'][number];

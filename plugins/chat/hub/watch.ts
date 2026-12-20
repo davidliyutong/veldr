@@ -8,17 +8,19 @@
 // process, no page's subscription, no use for lingerMs), so a machine whose
 // chats nobody uses runs no host. A use of the host (a request, a page's
 // subscription) makes a watch due again.
-import * as agentkinds from '../../../backend/shared/agents/kinds.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { retryDelay } from '../../../backend/shared/lib/wait.ts';
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import type { AgentEvent, Machines } from '../../../backend/kernel/machines/manager.ts';
+import * as agentkinds from '../../../backend/plugin-api/agents.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { retryDelay } from '../../../backend/plugin-api/async.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import { Pending } from '../../../backend/plugin-api/async.ts';
+import type { PluginMachines } from '../../../backend/plugin-api/plugin.ts';
+import type { AgentEvent } from '../../../backend/plugin-api/machines.ts';
 import type { Configurer } from './configure.ts';
 import { asChatError } from './errors.ts';
 import type { HostLink } from './hostconn.ts';
 import { NOT_RUNNING } from '../protocol.ts';
 import type { Timing } from './timing.ts';
-import { chatState, DATA_STATES, stateOf, type StatesData, type StatesSnapshot } from './wire.ts';
+import { chatState, DATA_STATES, stateOf, type StatesData, type StatesSnapshot } from '../shared/wire.ts';
 
 /** How many watches in a row may fail before the hub waits for the next
  * use of the host, or the machine to connect again. */
@@ -99,15 +101,12 @@ export interface Watched {
 export interface WatcherOptions {
   link: HostLink;
   config: Configurer;
-  machines: Machines;
-  enabled: () => boolean;
+  machines: Pick<PluginMachines, 'get' | 'states' | 'subscribe' | 'list'>;
   handedOverTo?: (machine: string, id: string) => string | undefined;
   /** Sends machine m's states to every page. */
   broadcast: (data: StatesData, m: string) => void;
   /** Tells the pages' notifications of a chat (an agent event). */
   publishAgent: (ev: AgentEvent) => void;
-  /** The feature was turned off: the pages' subscriptions end. */
-  turnedOff: () => void;
   /** Called when a machine goes offline or its chat host ends unexpectedly,
    * so hub-side probe caches for that machine can be invalidated. */
   onOffline?: (m: string) => void;
@@ -123,8 +122,6 @@ export class Watcher {
   private readonly records = new Map<string, Watched>();
   /** The pages' subscriptions by machine. */
   private readonly inUseCount = new Map<string, number>();
-  /** The feature was on at the last step. */
-  private on = false;
   private wakeUp: (() => void) | null = null;
   private woken = false;
 
@@ -252,6 +249,7 @@ export class Watcher {
     );
   }
 
+  private readonly watches = new Pending();
   /** Watches until signal ends. */
   async run(signal: AbortSignal): Promise<void> {
     const unsubscribe = this.o.machines.subscribe({ state: () => this.poke() });
@@ -263,13 +261,13 @@ export class Watcher {
     } finally {
       unsubscribe();
       for (const w of this.records.values()) if (w.running) w.abort?.abort();
+      await this.watches.idle();
     }
   }
 
   /** Earliest timestamp (ms) when a pending retry or idle-host linger deadline
    * expires, or null when no timer wakeup is needed. */
   nextDeadline(): number | null {
-    if (!this.on) return null;
     const ready = this.ready();
     const linger = this.o.timing.lingerMs;
     let earliest: number | null = null;
@@ -318,15 +316,11 @@ export class Watcher {
   /** Starts the watches that are due and ends those of machines that left,
    * of a feature turned off, and of hosts that have nothing to watch. */
   step(signal: AbortSignal): void {
-    const on = this.o.enabled();
-    const ready = on ? this.ready() : new Set<string>();
+    const ready = this.ready();
     const now = this.o.now();
-    const turnedOn = on && !this.on;
-    const turnedOff = !on && this.on;
-    this.on = on;
     for (const m of ready) {
       const w = this.record(m);
-      if (!w.ready || turnedOn) Object.assign(w, { ready: true, due: true, noChat: false, failures: 0, retryAt: 0 });
+      if (!w.ready) Object.assign(w, { ready: true, due: true, noChat: false, failures: 0, retryAt: 0 });
     }
     const stale: Array<[string, StatesData]> = [];
     for (const [m, w] of this.records) {
@@ -340,7 +334,7 @@ export class Watcher {
           this.records.delete(m);
           continue;
         }
-        if (on) {
+        {
           const d = this.markStale(w);
           if (d) stale.push([m, d]);
         }
@@ -360,10 +354,9 @@ export class Watcher {
       const stop = () => ac.abort();
       signal.addEventListener('abort', stop, { once: true });
       w.abort = ac;
-      void this.watch(ac.signal, w).finally(() => signal.removeEventListener('abort', stop));
+      void this.watches.track(this.watch(ac.signal, w).finally(() => signal.removeEventListener('abort', stop)));
     }
     for (const [m, d] of stale) this.o.broadcast(d, m);
-    if (turnedOff) this.o.turnedOff();
   }
 
   /** Marks an offline machine's states as stale, so that its chats never

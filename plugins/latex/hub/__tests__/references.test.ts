@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { localSpec, testHub, testMachines } from '../../../../backend/kernel/testing.ts';
-import { latexFeature } from '../index.ts';
+import { latexPlugin } from '../index.ts';
 import { references } from '../references.ts';
 const signal = new AbortController().signal;
 const doi = { purpose: 'doi', id: '10.1234/Test.1' } as const;
@@ -69,8 +69,8 @@ test('no URL inputs, identifier disclosure in audit or offline DNS', async () =>
   let touched = 0;
   const make = (offline = false) =>
     testHub({
-      features: [
-        latexFeature({
+      catalog: [
+        latexPlugin({
           offline,
           lookup: async () => {
             touched++;

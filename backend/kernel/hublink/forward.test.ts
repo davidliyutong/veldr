@@ -5,13 +5,19 @@ import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import { Multiplexer, type MuxStream } from '#shared/proto/hublink/mux.ts';
 import type { Audit } from '../audit.ts';
 import type { PairedDevice } from '../devices/index.ts';
-import { serveForwardStream, type ForwardProvider, type ForwardTargetStream, type ServeForwardDeps } from './forward.ts';
+import {
+  serveForwardStream,
+  type ForwardDialer,
+  type ForwardProvider,
+  type ForwardTargetStream,
+  type ServeForwardDeps,
+} from './forward.ts';
 import type { Machine } from '../machines/machine.ts';
 import type { Machines } from '../machines/manager.ts';
 
 function makeDeps(
   overrides: {
-    dial?: ForwardProvider['dial'];
+    dial?: ForwardDialer;
     enabled?: boolean;
     provider?: ForwardProvider | null;
     hasMachine?: boolean;
@@ -19,25 +25,20 @@ function makeDeps(
   } = {},
 ) {
   const auditLogs: Array<{ op: string; detail: Record<string, unknown> }> = [];
-  let isEnabled = overrides.enabled ?? true;
-  const enabledListeners = new Set<(enabled: boolean) => void>();
+  const active = new AbortController();
+  const dial: ForwardDialer =
+    overrides.dial ??
+    (async () => {
+      const pt = new PassThrough();
+      return { readable: pt, writable: pt, close: () => pt.destroy() };
+    });
   const provider: ForwardProvider | undefined =
     overrides.provider === null
       ? undefined
-      : (overrides.provider ?? {
-          owner: 'browser',
-          enabled: () => isEnabled,
-          onEnabledChange(fn) {
-            enabledListeners.add(fn);
-            return () => enabledListeners.delete(fn);
-          },
-          dial:
-            overrides.dial ??
-            (async () => {
-              const pt = new PassThrough();
-              return { readable: pt, writable: pt, close: () => pt.destroy() };
-            }),
-        });
+      : (overrides.provider ??
+        (overrides.enabled === false
+          ? { owner: 'browser', error: 'plugin_disabled' }
+          : { owner: 'browser', run: (serve) => serve(dial, active.signal) }));
   const sessionAbort = overrides.sessionAbort ?? new AbortController();
   const machine = { id: 'm1' } as unknown as Machine;
   const deps: ServeForwardDeps = {
@@ -57,10 +58,7 @@ function makeDeps(
     deps,
     auditLogs,
     sessionAbort,
-    setEnabled(next: boolean) {
-      isEnabled = next;
-      for (const fn of [...enabledListeners]) fn(next);
-    },
+    active,
   };
 }
 

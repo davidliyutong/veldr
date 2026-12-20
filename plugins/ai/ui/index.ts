@@ -11,9 +11,9 @@ import { bindDiffReviews } from './diffReviews';
 import { bindAiEvents } from './events';
 import { DiffHunkOverlay, DiffToolbarReview } from './DiffReview';
 import { bindService, GitAiHooksService } from '@host/services';
-import { AiHostBridge } from './HostBridge';
+import { AiHostBridge, SpeechHostBridge } from './HostBridge';
 import { DefaultLanguageControl } from './LanguagePicker';
-import { aiManifest, PUSH_TO_TALK } from './manifest';
+import { aiManifest, speechManifest, PUSH_TO_TALK } from './manifest';
 import { RESULT_VIEW } from './pinned';
 import { ResultPane } from './ResultPane';
 import { AiSettingsPage } from './SettingsPage';
@@ -41,13 +41,24 @@ export const aiPlugin: PluginDef = {
         }),
       );
     });
-    ctx.onDeactivate(disposeDictation);
   },
   overlays: [{ ...aiManifest.overlays[0], component: AiHostBridge }],
   // A result of Explain or Translate pinned beside the work (the result
   // card's Pin as Pane).
   paneViews: { [RESULT_VIEW]: { ...aiManifest.paneViews[RESULT_VIEW], component: ResultPane } },
-  headerActions: [{ ...aiManifest.headerActions[0], component: TerminalSpeechButton }],
+  onMessageGap: resyncAi,
+  onMessage(_m, data) {
+    useAi.getState().handleHubMessage(data);
+  },
+};
+
+export const speechPlugin: PluginDef = {
+  ...manifestBase(speechManifest),
+  activate(ctx) {
+    ctx.onDeactivate(disposeDictation);
+  },
+  overlays: [{ ...speechManifest.overlays[0], component: SpeechHostBridge }],
+  headerActions: [{ ...speechManifest.headerActions[0], component: TerminalSpeechButton }],
   commands: {
     // Its keys are held or tapped (pushToTalk.ts); a chord of several
     // strokes (from terminals, editors and fields alike) and a key a browser
@@ -56,7 +67,7 @@ export const aiPlugin: PluginDef = {
     // Held down (gestures), it is no item of the palette, whose own items
     // below do that by name.
     [PUSH_TO_TALK]: {
-      ...aiManifest.commands[PUSH_TO_TALK],
+      ...speechManifest.commands[PUSH_TO_TALK],
       run() {
         if (dictationAvailable()) void useDictation.getState().toggle();
       },
@@ -79,9 +90,5 @@ export const aiPlugin: PluginDef = {
     if (hasDictationSession(phase))
       items.push({ id: 'ai:dictation-end', label: t('ai.speech.commandEnd'), run: () => void useDictation.getState().finish() });
     return items;
-  },
-  onMessageGap: resyncAi,
-  onMessage(_m, data) {
-    useAi.getState().handleHubMessage(data);
   },
 };

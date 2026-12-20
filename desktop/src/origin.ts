@@ -42,11 +42,6 @@ export function isRemoteHubOrigin(origin: string): boolean {
   return parseRemoteHubOrigin(origin) !== undefined;
 }
 
-/** Whether `origin` is either the local app origin or a valid remote hub origin. */
-export function isAppOrRemoteHubOrigin(origin: string): boolean {
-  return origin === APP_ORIGIN || isRemoteHubOrigin(origin);
-}
-
 /** Builds the remote hub window host `<hubId>.hub.<slug>.localhost`. */
 export function remoteHubHost(hubId: string): string {
   if (!DNS_LABEL_RE.test(hubId)) throw new Error('invalid remote hub id');

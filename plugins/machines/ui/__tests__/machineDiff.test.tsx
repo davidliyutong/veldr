@@ -20,9 +20,18 @@ import { useStore } from '../../../../renderer/src/state/store';
 import { readyMachine, seedMachines } from '@test/hub';
 
 const defs: SettingDef[] = [
-  { key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 1 },
-  { key: 'chat.maxLive', type: 'number', default: 4, scope: 'machine', section: 'chat', order: 2 },
-  { key: 'appearance.theme', type: 'enum', enum: ['dark', 'light'], default: 'dark', scope: 'app', section: 'appearance', order: 3 },
+  { owner: 'backend', key: 'history.capture', type: 'bool', default: false, scope: 'machine', section: 'history', order: 1 },
+  { owner: 'backend', key: 'chat.maxLive', type: 'number', default: 4, scope: 'machine', section: 'chat', order: 2 },
+  {
+    owner: 'ui',
+    key: 'appearance.theme',
+    type: 'enum',
+    enum: ['dark', 'light'],
+    default: 'dark',
+    scope: 'app',
+    section: 'appearance',
+    order: 3,
+  },
 ];
 
 const ui = withTestRoot();
@@ -37,7 +46,7 @@ beforeEach(() => {
       requests.push({ method: init?.method ?? 'GET', url: String(url), body });
       const values = structuredClone(useSettings.getState().values);
       if (body?.machine && body.value === null) delete values[body.key].machines![body.machine];
-      return Response.json({ values, problems: [], applied: body });
+      return Response.json({ defsRev: 0, values, problems: [], applied: body });
     }),
   );
   useStore.setState({ connected: true });

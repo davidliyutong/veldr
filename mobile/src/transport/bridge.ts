@@ -7,7 +7,6 @@
 // Zero Node APIs: runs directly in the browser.
 
 import {
-  ABNORMAL,
   BridgeStreamError,
   HublinkStreamPort,
   bridgeRequest,
@@ -23,8 +22,6 @@ import type { MuxStream, Multiplexer } from '../../../backend/shared/proto/hubli
 export const MAX_RESPONSE_BYTES = 8 << 20;
 /** The longest message a channel takes or sends. */
 export const MAX_CHANNEL_MESSAGE = 4 << 20;
-/** The code of a channel that ended without a close (as a WebSocket's). */
-export const ABNORMAL_CLOSE = ABNORMAL;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

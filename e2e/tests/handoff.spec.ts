@@ -1,3 +1,4 @@
+import { switchHot } from '../harness/settings.ts';
 // @covers-plugin basket chat
 // Hand to Agent and the context basket (docs/features/07-agent-native-
 // workflow.md): an object's menu hands it to a chat at work or a new one,
@@ -261,7 +262,7 @@ xtest("the AI assistant's result goes to a chat at work", async ({ app, instance
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
-    await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: true });
+    await switchHot(instance, 'ai', true);
     const port = (server.address() as AddressInfo).port;
     const provider = await instance.api<{ id: string }>('POST', '/api/p/providers', {
       type: 'openai-compatible',
@@ -269,7 +270,7 @@ xtest("the AI assistant's result goes to a chat at work", async ({ app, instance
       baseUrl: `http://127.0.0.1:${port}/v1`,
       apiKey: 'sk-e2e-fake-0123456789',
     });
-    await instance.api('PUT', '/api/settings', { key: 'purpose.ai.explain', value: `${provider.id}/fake-model` });
+    await instance.api('PUT', '/api/backend/settings', { key: 'purpose.ai.explain', value: `${provider.id}/fake-model` });
 
     const chat = await newChat(app);
     await send(chat, 'explained');

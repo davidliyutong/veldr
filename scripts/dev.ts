@@ -24,11 +24,6 @@ export function localMatches(query: string, root = REPO_ROOT) {
   return { status: 'lexical', count: paths.length, paths: paths.slice(0, 12) };
 }
 
-export async function datasetDetails(id: string) {
-  const { describeDataset } = await import('./dev-datasets.ts');
-  return describeDataset(id);
-}
-
 async function run(cmd: string[], cwd: string, report: boolean | ((text: string) => void) = false, env = process.env) {
   const child = Bun.spawn(cmd, {
     cwd,
@@ -148,6 +143,13 @@ if (import.meta.main) {
   const [task = 'guide', ...args] = Bun.argv.slice(2);
   if (task === 'inspect') {
     process.exitCode = await run(['node', '--experimental-strip-types', 'e2e/inspect.ts', ...args], REPO_ROOT);
+  } else if (task === 'plugin' && args[0] === 'sdk') {
+    const { values, positionals } = parseArgs({ args: args.slice(1), allowPositionals: true, options: { id: { type: 'string' } } });
+    if (positionals.length !== 1) throw Error('Expected plugin sdk DIR [--id ID]');
+    const { exportWorkbench } = await import('./dev-sdk.ts');
+    console.log(JSON.stringify(exportWorkbench(REPO_ROOT, positionals[0]!, values.id), null, 2));
+  } else if (task === 'plugin' && args[0] !== 'new' && args[0] !== 'verify') {
+    process.exitCode = await run([process.execPath, join(REPO_ROOT, 'backend/hosts/bun/main.ts'), 'plugin', ...args], process.cwd());
   } else if (task === 'plugin') {
     const { values, positionals } = parseArgs({
       args,
@@ -288,7 +290,8 @@ if (import.meta.main) {
       else for (const row of datasets) console.log(row.id, row.owner, row.version ?? 'private', row.freshness);
     } else {
       if (positionals.length !== 1) throw new Error('Expected a dataset id or --list');
-      const dataset = await datasetDetails(positionals[0]!);
+      const { describeDataset } = await import('./dev-datasets.ts');
+      const dataset = await describeDataset(positionals[0]!);
       const argv = ['bun', 'test', ...dataset.replay.map((path) => '../' + path)];
       const startedAt = new Date().toISOString();
       const exitCode = values.list ? null : await run(argv, join(REPO_ROOT, 'backend'), !!values.json);

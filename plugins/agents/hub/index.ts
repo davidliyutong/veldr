@@ -1,10 +1,13 @@
+import { manifest } from '../manifest.gen.ts';
+import { observation } from './contract.ts';
 // Transcript resolution and the candidate picker share a per-machine search limit.
-import { byId, validSessionIdFor } from '../../../backend/shared/agents/kinds.ts';
-import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
-import { TranscriptLimits, type TranscriptRef } from '../../../backend/shared/proto/agentproto/index.ts';
-import { defineFeature } from '../../../backend/kernel/feature.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { agentsProtocol, ERROR_CODES, terminalAddress } from '../protocol.ts';
+import { declarations } from './declarations.ts';
+import { byId, validSessionIdFor } from '../../../backend/plugin-api/agents.ts';
+import { CoalesceCache } from '../../../backend/plugin-api/async.ts';
+import { TranscriptLimits, type TranscriptRef } from '../../../backend/plugin-api/agentproto.ts';
+import { defineHubPlugin } from '../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { agentsProtocol, terminalAddress } from '../protocol.ts';
 
 /** Resolves a machine serves at once; more are answered 429 busy. */
 export const MAX_RESOLVING = 8;
@@ -69,146 +72,143 @@ export function parseTailRef(raw: string): TranscriptRef | null {
   return dir === 'b' ? { kind, session, from, back: true } : { kind, session, from };
 }
 
-export const agentsFeature = (o: AgentsOptions = {}) =>
-  defineFeature({
-    id: 'agents',
-    operation: 'attention',
-    errorCodes: ERROR_CODES,
-    setup(ctx) {
-      const limit = o.maxResolving ?? MAX_RESOLVING;
-      const tailLimit = o.maxTailing ?? MAX_TAILING;
-      const tailWaitLimit = o.maxTailWaiting ?? MAX_TAIL_WAITING;
-      /** The resolves under way, by machine. */
-      const resolving = new Map<string, number>();
-      /** Concurrent tail calls and long-poll waiters, by machine. */
-      const tailing = new Map<string, number>();
-      const tailWaiting = new Map<string, number>();
-      const resolveCache = new CoalesceCache<unknown>({
-        ttlMs: RESOLVE_CACHE_TTL_MS,
-        maxEntries: RESOLVE_CACHE_MAX,
-        now: o.now,
-      });
-      ctx.onForget((m) => resolveCache.invalidatePrefix(`${m}\0`, { abort: true }));
+export const agentsPlugin = (o: AgentsOptions = {}) =>
+  defineHubPlugin(manifest, declarations, (ctx) => {
+    ctx.provide(observation, true);
+    const limit = o.maxResolving ?? MAX_RESOLVING;
+    const tailLimit = o.maxTailing ?? MAX_TAILING;
+    const tailWaitLimit = o.maxTailWaiting ?? MAX_TAIL_WAITING;
+    /** The resolves under way, by machine. */
+    const resolving = new Map<string, number>();
+    /** Concurrent tail calls and long-poll waiters, by machine. */
+    const tailing = new Map<string, number>();
+    const tailWaiting = new Map<string, number>();
+    const resolveCache = new CoalesceCache<unknown>({
+      ttlMs: RESOLVE_CACHE_TTL_MS,
+      maxEntries: RESOLVE_CACHE_MAX,
+      now: o.now,
+    });
+    ctx.dispose(() => resolveCache.clear({ abort: true }));
+    ctx.machines.onForget((m) => resolveCache.invalidatePrefix(`${m}\0`, { abort: true }));
 
-      ctx.machineApi.get('/resolve', async (c) => {
-        const q = queryOf(c.req.url);
-        const [kind, session, cwd] = ['kind', 'session', 'cwd'].map((name) => q?.get(name) ?? '') as [string, string, string];
-        if (!q || !transcriptKind(kind) || !validSessionIdFor(kind, session) || !validCwd(cwd))
-          throw new Fail('bad_request', 400, 'kind: an agent with transcripts; session: its session id; cwd: an absolute directory');
-        const m = c.var.machine;
-        const key = `${m.id}\0${kind}\0${session}\0${cwd}`;
-        const r = await resolveCache.get(key, { signal: c.req.raw.signal }, async (signal) => {
-          const n = resolving.get(m.id) ?? 0;
-          if (n >= limit) throw new Fail('busy', 429, "too many resolves of the machine's sessions at once");
-          resolving.set(m.id, n + 1);
-          try {
-            // Only the answer's own members reach the page (resolveReply).
-            return await ctx.call(m, agentsProtocol, 'resolve', { kind, session, cwd }, { signal });
-          } finally {
-            const left = (resolving.get(m.id) ?? 1) - 1;
-            if (left > 0) resolving.set(m.id, left);
-            else resolving.delete(m.id);
-          }
-        });
-        // Do not cache transient misses (not_found / other_cwd) for 5 s so newly
-        // created transcripts are found promptly (machine Resolver caches misses
-        // for 1 s); keep coalescing concurrent callers and caching ok / compressed.
-        const rep = r as { ok?: boolean; code?: string } | null;
-        if (!rep || (rep.ok !== true && rep.code !== 'compressed')) {
-          resolveCache.invalidate(key);
-        }
-        c.header('Cache-Control', 'no-store');
-        return c.json(r as object);
-      });
-
-      /** Runs fn as one of the machine's resolves (MAX_RESOLVING). */
-      const asResolve = async <T>(m: string, fn: () => Promise<T>): Promise<T> => {
-        const n = resolving.get(m) ?? 0;
+    ctx.http.machine.get('/resolve', async (c) => {
+      const q = queryOf(c.req.url);
+      const [kind, session, cwd] = ['kind', 'session', 'cwd'].map((name) => q?.get(name) ?? '') as [string, string, string];
+      if (!q || !transcriptKind(kind) || !validSessionIdFor(kind, session) || !validCwd(cwd))
+        throw new Fail('bad_request', 400, 'kind: an agent with transcripts; session: its session id; cwd: an absolute directory');
+      const m = c.var.machine;
+      const key = `${m.id}\0${kind}\0${session}\0${cwd}`;
+      const r = await resolveCache.get(key, { signal: c.req.raw.signal }, async (signal) => {
+        const n = resolving.get(m.id) ?? 0;
         if (n >= limit) throw new Fail('busy', 429, "too many resolves of the machine's sessions at once");
-        resolving.set(m, n + 1);
+        resolving.set(m.id, n + 1);
         try {
-          return await fn();
+          // Only the answer's own members reach the page (resolveReply).
+          return await ctx.call(m, agentsProtocol, 'resolve', { kind, session, cwd }, { signal });
         } finally {
-          const left = (resolving.get(m) ?? 1) - 1;
-          if (left > 0) resolving.set(m, left);
-          else resolving.delete(m);
+          const left = (resolving.get(m.id) ?? 1) - 1;
+          if (left > 0) resolving.set(m.id, left);
+          else resolving.delete(m.id);
         }
-      };
+      });
+      // Do not cache transient misses (not_found / other_cwd) for 5 s so newly
+      // created transcripts are found promptly (machine Resolver caches misses
+      // for 1 s); keep coalescing concurrent callers and caching ok / compressed.
+      const rep = r as { ok?: boolean; code?: string } | null;
+      if (!rep || (rep.ok !== true && rep.code !== 'compressed')) {
+        resolveCache.invalidate(key);
+      }
+      c.header('Cache-Control', 'no-store');
+      return c.json(r as object);
+    });
 
-      ctx.machineApi.get('/candidates', async (c) => {
-        const terminal = queryOf(c.req.url)?.get('terminal') ?? '';
-        if (!terminalAddress.safeParse(terminal).success) throw new Fail('bad_request', 400, "terminal: a terminal's address");
-        const m = c.var.machine;
-        const r = await asResolve(m.id, () => ctx.call(m, agentsProtocol, 'candidates', { terminal }, { signal: c.req.raw.signal }));
+    /** Runs fn as one of the machine's resolves (MAX_RESOLVING). */
+    const asResolve = async <T>(m: string, fn: () => Promise<T>): Promise<T> => {
+      const n = resolving.get(m) ?? 0;
+      if (n >= limit) throw new Fail('busy', 429, "too many resolves of the machine's sessions at once");
+      resolving.set(m, n + 1);
+      try {
+        return await fn();
+      } finally {
+        const left = (resolving.get(m) ?? 1) - 1;
+        if (left > 0) resolving.set(m, left);
+        else resolving.delete(m);
+      }
+    };
+
+    ctx.http.machine.get('/candidates', async (c) => {
+      const terminal = queryOf(c.req.url)?.get('terminal') ?? '';
+      if (!terminalAddress.safeParse(terminal).success) throw new Fail('bad_request', 400, "terminal: a terminal's address");
+      const m = c.var.machine;
+      const r = await asResolve(m.id, () => ctx.call(m, agentsProtocol, 'candidates', { terminal }, { signal: c.req.raw.signal }));
+      c.header('Cache-Control', 'no-store');
+      return c.json(r);
+    });
+
+    ctx.http.machine.post('/choose', async (c) => {
+      let body: unknown;
+      try {
+        body = await c.req.json();
+      } catch {
+        body = null;
+      }
+      const b = (body && typeof body === 'object' ? body : {}) as { terminal?: unknown; session?: unknown };
+      if (!terminalAddress.safeParse(b.terminal).success || !choosable(b.session))
+        throw new Fail('bad_request', 400, "terminal: a terminal's address; session: a session id, or empty for none");
+      const m = c.var.machine;
+      const r = await ctx.call(
+        m,
+        agentsProtocol,
+        'choose',
+        { terminal: b.terminal as string, session: b.session },
+        { signal: c.req.raw.signal },
+      );
+      c.header('Cache-Control', 'no-store');
+      return c.json(r);
+    });
+
+    ctx.http.machine.get('/tail', async (c) => {
+      const q = queryOf(c.req.url);
+      if (!q) throw new Fail('bad_request', 400, 'the query: a bad escape, or one that is not UTF-8');
+      const rawRefs = q.getAll('s');
+      if (rawRefs.length === 0 || rawRefs.length > TranscriptLimits.maxTailRefs) {
+        throw new Fail('bad_request', 400, 's: 1..8 transcript refs as <kind>~<session>~<from>[~b]');
+      }
+      const refs: TranscriptRef[] = [];
+      for (const r of rawRefs) {
+        const parsed = parseTailRef(r);
+        if (!parsed) throw new Fail('bad_request', 400, 's: invalid transcript ref');
+        refs.push(parsed);
+      }
+      let waitMs = 0;
+      const w = q.get('wait');
+      if (w !== null) {
+        if (!/^\d+$/.test(w)) throw new Fail('bad_request', 400, 'wait: non-negative integer ms');
+        waitMs = Math.min(Number(w), TranscriptLimits.maxTailWaitMs);
+      }
+
+      const m = c.var.machine;
+      const active = tailing.get(m.id) ?? 0;
+      if (active >= tailLimit) throw new Fail('busy', 429, 'too many transcript reads at once');
+      const waiting = tailWaiting.get(m.id) ?? 0;
+      const willWait = waitMs > 0 && !refs.some((x) => x.back);
+      if (willWait && waiting >= tailWaitLimit) throw new Fail('busy', 429, 'too many waiting transcript polls at once');
+
+      tailing.set(m.id, active + 1);
+      if (willWait) tailWaiting.set(m.id, waiting + 1);
+      try {
+        const res = await ctx.call(m, agentsProtocol, 'tail', { refs, ...(willWait ? { waitMs } : {}) }, { signal: c.req.raw.signal });
         c.header('Cache-Control', 'no-store');
-        return c.json(r);
-      });
-
-      ctx.machineApi.post('/choose', ctx.mutating('choose'), async (c) => {
-        let body: unknown;
-        try {
-          body = await c.req.json();
-        } catch {
-          body = null;
+        return c.json(res as object);
+      } finally {
+        const left = (tailing.get(m.id) ?? 1) - 1;
+        if (left > 0) tailing.set(m.id, left);
+        else tailing.delete(m.id);
+        if (willWait) {
+          const wLeft = (tailWaiting.get(m.id) ?? 1) - 1;
+          if (wLeft > 0) tailWaiting.set(m.id, wLeft);
+          else tailWaiting.delete(m.id);
         }
-        const b = (body && typeof body === 'object' ? body : {}) as { terminal?: unknown; session?: unknown };
-        if (!terminalAddress.safeParse(b.terminal).success || !choosable(b.session))
-          throw new Fail('bad_request', 400, "terminal: a terminal's address; session: a session id, or empty for none");
-        const m = c.var.machine;
-        const r = await ctx.call(
-          m,
-          agentsProtocol,
-          'choose',
-          { terminal: b.terminal as string, session: b.session },
-          { signal: c.req.raw.signal },
-        );
-        c.header('Cache-Control', 'no-store');
-        return c.json(r);
-      });
-
-      ctx.machineApi.get('/tail', async (c) => {
-        const q = queryOf(c.req.url);
-        if (!q) throw new Fail('bad_request', 400, 'the query: a bad escape, or one that is not UTF-8');
-        const rawRefs = q.getAll('s');
-        if (rawRefs.length === 0 || rawRefs.length > TranscriptLimits.maxTailRefs) {
-          throw new Fail('bad_request', 400, 's: 1..8 transcript refs as <kind>~<session>~<from>[~b]');
-        }
-        const refs: TranscriptRef[] = [];
-        for (const r of rawRefs) {
-          const parsed = parseTailRef(r);
-          if (!parsed) throw new Fail('bad_request', 400, 's: invalid transcript ref');
-          refs.push(parsed);
-        }
-        let waitMs = 0;
-        const w = q.get('wait');
-        if (w !== null) {
-          if (!/^\d+$/.test(w)) throw new Fail('bad_request', 400, 'wait: non-negative integer ms');
-          waitMs = Math.min(Number(w), TranscriptLimits.maxTailWaitMs);
-        }
-
-        const m = c.var.machine;
-        const active = tailing.get(m.id) ?? 0;
-        if (active >= tailLimit) throw new Fail('busy', 429, 'too many transcript reads at once');
-        const waiting = tailWaiting.get(m.id) ?? 0;
-        const willWait = waitMs > 0 && !refs.some((x) => x.back);
-        if (willWait && waiting >= tailWaitLimit) throw new Fail('busy', 429, 'too many waiting transcript polls at once');
-
-        tailing.set(m.id, active + 1);
-        if (willWait) tailWaiting.set(m.id, waiting + 1);
-        try {
-          const res = await ctx.call(m, agentsProtocol, 'tail', { refs, ...(willWait ? { waitMs } : {}) }, { signal: c.req.raw.signal });
-          c.header('Cache-Control', 'no-store');
-          return c.json(res as object);
-        } finally {
-          const left = (tailing.get(m.id) ?? 1) - 1;
-          if (left > 0) tailing.set(m.id, left);
-          else tailing.delete(m.id);
-          if (willWait) {
-            const wLeft = (tailWaiting.get(m.id) ?? 1) - 1;
-            if (wLeft > 0) tailWaiting.set(m.id, wLeft);
-            else tailWaiting.delete(m.id);
-          }
-        }
-      });
-    },
+      }
+    });
   });

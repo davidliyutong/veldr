@@ -11,6 +11,7 @@
 // next undo would also undo another window's strokes.
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawProps } from '@excalidraw/excalidraw/types';
+import { libraries } from '@host/libraries';
 import type { ThemeKind } from '@host/appearance';
 import { locale, t, type Locale } from '@host/i18n';
 import { saveHandlers } from '@host/saveKey';
@@ -26,8 +27,8 @@ let excalidraw: ExcalidrawModule | undefined;
 
 const LazyExcalidraw = lazy(async () => {
   ensureExcalidrawAssetPath();
-  await import('@excalidraw/excalidraw/index.css');
-  const mod = await import('@excalidraw/excalidraw');
+  await libraries['@excalidraw/excalidraw/index.css']();
+  const mod = await libraries['@excalidraw/excalidraw']();
   excalidraw = mod;
   return { default: mod.Excalidraw };
 });
@@ -35,7 +36,7 @@ const LazyExcalidraw = lazy(async () => {
 /** Excalidraw's language for each of the UI's (0.18 has zh-CN, zh-TW,
  * zh-HK and others; en is its default). Its locales are chunks of its own
  * bundle, served with the app's code: nothing is fetched elsewhere. The
- * strings its zh-CN lacks the build fills in (excalidrawPatch.ts). */
+ * strings its zh-CN lacks the host supplies. */
 const EXCALIDRAW_LANG: Record<Locale, string> = { en: 'en', 'zh-CN': 'zh-CN' };
 
 export interface ExcalidrawCanvasProps {

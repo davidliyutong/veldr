@@ -31,7 +31,7 @@ import {
   type SelectionStore,
 } from '@workspace/ui';
 import { undoToast } from '@workspace/ui/toast';
-import { addWithToast } from './commands';
+import { addWithToast, basketUnavailable } from './commands';
 import { handable, HAND_KINDS } from './context';
 import { handMenu } from './hand';
 import { itemLabel } from './labels';
@@ -48,9 +48,9 @@ function otherCommands(refs: readonly ObjectRef[]): MenuEntry[] {
 }
 
 /** Takes items out, with Undo. */
-function remove(refs: readonly ObjectRef[]) {
-  const gone = removeFromBasket(refs);
-  if (gone.length) undoToast(t('basket.removed', { n: gone.length }), () => restoreToBasket(gone));
+async function remove(refs: readonly ObjectRef[]) {
+  const gone = await removeFromBasket(refs).catch(basketUnavailable);
+  if (gone?.length) undoToast(t('basket.removed', { n: gone.length }), () => void restoreToBasket(gone).catch(basketUnavailable));
 }
 
 /** Shows what a row holds, where it can be shown. */

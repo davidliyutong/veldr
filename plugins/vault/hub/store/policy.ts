@@ -2,7 +2,7 @@
 // for the variable vault store.
 import type { GroupInput, PresetInput } from '../../shared/contract.ts';
 import { randomBytes } from 'node:crypto';
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { sealPolicy } from './file.ts';
 import {
   dedupe,

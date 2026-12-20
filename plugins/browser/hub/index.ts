@@ -34,20 +34,21 @@
 //
 // A forwarded service is another site than the UI: it gets a port of its
 // own, hence an origin of its own, which the hub's Origin guard refuses.
+import { manifest } from '../manifest.gen.ts';
+import { declarations } from './declarations.ts';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
-import { PeriodicTask } from '../../../backend/shared/lib/periodic-task.ts';
-import { defineFeature, type FeatureDef } from '../../../backend/kernel/feature.ts';
-import { open } from '../../../backend/kernel/agent.ts';
-import type { ForwardDialer } from '../../../backend/kernel/hublink/forward.ts';
-import { Fail, offline } from '../../../backend/kernel/fail.ts';
-import { readBody } from '../../../backend/kernel/http/app.ts';
-import type { Ctx } from '../../../backend/kernel/http/env.ts';
-import { closeStream } from '../../../backend/kernel/machines/transport/session.ts';
+import { CoalesceCache } from '../../../backend/plugin-api/async.ts';
+import { PeriodicTask } from '../../../backend/plugin-api/async.ts';
+import { defineHubPlugin, type HubPlugin, type Context } from '../../../backend/plugin-api/plugin.ts';
+import type { ForwardDialer } from '../../../backend/plugin-api/channels.ts';
+import { Fail, offline } from '../../../backend/plugin-api/errors.ts';
+import { readBody } from '../../../backend/plugin-api/http.ts';
+import type { Ctx } from '../../../backend/plugin-api/http.ts';
+import { closeStream } from '../../../backend/plugin-api/machines.ts';
 import { Forwards, type ForwardChangeOptions, type ForwardsOptions } from './forwards.ts';
-import { browserProtocol, ERROR_CODES, MAX_PROBE_PORTS, type PortProtocol } from '../protocol.ts';
+import { browserProtocol, MAX_PROBE_PORTS, type PortProtocol } from '../protocol.ts';
 import { forwardsDBFile, SavedForwards } from './saved.ts';
-import { DEFAULT_IDLE, settings } from './settings.ts';
+import { DEFAULT_IDLE } from './settings.ts';
 
 /** Bounds a forward's JSON. */
 const MAX_BODY = 4 << 10;
@@ -70,7 +71,7 @@ export interface BrowserOptions extends Pick<
   own?: number[];
 }
 
-export interface BrowserFeature extends FeatureDef {
+export interface BrowserPlugin extends HubPlugin {
   /** The forwards, once the feature is set up. */
   forwards(): Forwards | undefined;
   /** Whether a single-shot idle-reap timer is currently armed (for tests). */
@@ -140,234 +141,220 @@ interface ListedPort {
   pid?: number;
 }
 
-const dialForward: ForwardDialer = async (mc, port, signal) => {
-  const { conn } = await open(mc, browserProtocol, 'dial', { port }, { signal });
-  const readable = conn.reader.release();
-  return {
-    readable,
-    writable: conn.stream,
-    close: () => {
-      closeStream(conn.stream);
-      if (readable !== conn.stream) readable.destroy();
-    },
+const dial =
+  (open: Context['open']): ForwardDialer =>
+  async (mc, port, signal) => {
+    const { conn } = await open(mc, browserProtocol, 'dial', { port }, { signal });
+    const readable = conn.reader.release();
+    return {
+      readable,
+      writable: conn.stream,
+      close: () => {
+        closeStream(conn.stream);
+        if (readable !== conn.stream) readable.destroy();
+      },
+    };
   };
-};
 
-export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
+export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
   let forwards: Forwards | undefined;
   let hasReapTimerRef = () => false;
-  const def = defineFeature({
-    id: 'browser',
-    operation: 'forward',
-    dialForward,
-    settings,
-    errorCodes: ERROR_CODES,
-    setup(ctx) {
-      const now = o.now ?? Date.now;
-      const idleMsOf = () => {
-        const idle = ctx.settings.number('browser.forwardIdle');
-        return (Number.isFinite(idle) ? idle : DEFAULT_IDLE) * 60_000;
-      };
-      // The manual forwards are kept in the hub's database; a hub without a
-      // settings file keeps none.
-      const store = o.store ?? (ctx.settings.path ? new SavedForwards(forwardsDBFile(ctx.settings.path), ctx.logger) : undefined);
-      const fw = new Forwards({
-        ...o,
-        store,
-        // A kept forward is for the ssh machine of its id with the target
-        // it had: the local machine's ports need no forward.
-        identity: (m) => {
-          const mc = ctx.machines.get(m);
-          return !mc || mc.local ? undefined : (mc.spec().target ?? '');
-        },
-        // The host keys its node tells (Info.host_keys), fingerprints only.
-        hostKeys: (m) => {
-          const keys = ctx.machines.get(m)?.state().info?.host_keys;
-          if (!Array.isArray(keys)) return undefined;
-          const ok = keys.filter((k): k is string => typeof k === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(k)).slice(0, 8);
-          return ok.length ? ok : undefined;
-        },
-        onRestored: (f) => ctx.audit.log(null, 'browser.forward_restore', { m: f.m, port: f.port, local: f.local }),
-        logger: ctx.logger,
-        onChange: (rev, stopped) => {
-          ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
-          reaper.reschedule();
-        },
-        // A connection of a forward: a stream to the machine's agent, which
-        // dials the port on the machine's own loopback.
-        dial: async (m, port, signal) => {
-          const mc = ctx.machines.get(m);
-          if (!mc) throw offline();
-          return dialForward(mc, port, signal);
-        },
-      });
-      forwards = fw;
+  const def = defineHubPlugin(manifest, declarations, (ctx) => {
+    const dialForward = dial(ctx.open);
+    ctx.forward(dialForward);
+    const now = o.now ?? Date.now;
+    const idleMsOf = () => {
+      const idle = ctx.settings.number('browser.forwardIdle');
+      return (Number.isFinite(idle) ? idle : DEFAULT_IDLE) * 60_000;
+    };
+    // The manual forwards are kept in the hub's database; a hub without a
+    // settings file keeps none.
+    const store = o.store ?? (ctx.settings.path ? new SavedForwards(forwardsDBFile(ctx.settings.path), ctx.logger) : undefined);
+    const fw = new Forwards({
+      ...o,
+      store,
+      // A kept forward is for the ssh machine of its id with the target
+      // it had: the local machine's ports need no forward.
+      identity: (m) => {
+        const mc = ctx.machines.get(m);
+        return !mc || mc.local ? undefined : (mc.spec().target ?? '');
+      },
+      // The host keys its node tells (Info.host_keys), fingerprints only.
+      hostKeys: (m) => {
+        const keys = ctx.machines.get(m)?.state().info?.host_keys;
+        if (!Array.isArray(keys)) return undefined;
+        const ok = keys.filter((k): k is string => typeof k === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(k)).slice(0, 8);
+        return ok.length ? ok : undefined;
+      },
+      onRestored: (f) => ctx.audit.log(null, 'browser.forward_restore', { m: f.m, port: f.port, local: f.local }),
+      logger: ctx.logger,
+      onChange: (rev, stopped) => {
+        ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
+        reaper.reschedule();
+      },
+      // A connection of a forward: a stream to the machine's agent, which
+      // dials the port on the machine's own loopback.
+      dial: async (m, port, signal) => {
+        const mc = ctx.machines.get(m);
+        if (!mc) throw offline();
+        return dialForward(mc, port, signal);
+      },
+    });
+    forwards = fw;
 
-      const reaper = new PeriodicTask({
-        nextDelay: () => {
-          const idleMs = idleMsOf();
-          if (idleMs <= 0) return undefined;
-          let earliest = Infinity;
-          for (const f of fw.list()) {
-            if (f.mode !== 'auto') continue;
-            const used = fw.entry(f.m, f.port)?.used;
-            if (used !== undefined && used < earliest) earliest = used;
+    const reaper = new PeriodicTask({
+      nextDelay: () => {
+        const idleMs = idleMsOf();
+        if (idleMs <= 0) return undefined;
+        let earliest = Infinity;
+        for (const f of fw.list()) {
+          if (f.mode !== 'auto') continue;
+          const used = fw.entry(f.m, f.port)?.used;
+          if (used !== undefined && used < earliest) earliest = used;
+        }
+        if (!Number.isFinite(earliest)) return undefined;
+        // Forwards.reap expires when `now - used > idleMs` (strict >).
+        let delay = Math.max(1, earliest + idleMs - now() + 1);
+        if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
+        return delay;
+      },
+      run: () => {
+        fw.reap(idleMsOf());
+      },
+    });
+    hasReapTimerRef = () => reaper.armed;
+
+    ctx.settings.onChange((changes) => {
+      if (changes.some((ch) => ch.key === 'browser.forwardIdle')) reaper.reschedule();
+    });
+    // The kept forwards are made again when the hub starts, and those
+    // that could not be are tried once more when their machine connects.
+    const status = new Map<string, string>();
+    ctx.machines.subscribe({
+      state: (st) => {
+        const was = status.get(st.id);
+        status.set(st.id, st.status);
+        if (st.status === 'ready' && was !== 'ready') fw.retry(st.id);
+      },
+    });
+    ctx.start(async (signal) => {
+      fw.restore();
+      reaper.start();
+      await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+      reaper.dispose();
+      await fw.close();
+    });
+    const listeningCache = new CoalesceCache<ListedPort[]>({
+      ttlMs: LISTENING_CACHE_TTL_MS,
+      maxEntries: LISTENING_CACHE_MAX,
+      now: o.now,
+    });
+    const probeCache = new CoalesceCache<Map<number, PortProtocol>>({
+      ttlMs: PROBE_CACHE_TTL_MS,
+      maxEntries: PROBE_CACHE_MAX,
+      now: o.now,
+    });
+    // A removed machine's forwards, kept ones and cached ports end.
+    ctx.machines.onForget((m) => {
+      fw.forget(m);
+      listeningCache.invalidate(m, { abort: true });
+      probeCache.invalidatePrefix(`${m}\n`, { abort: true });
+    });
+
+    ctx.http.api.get('/forwards', (c) =>
+      json(c, { forwards: fw.list(), unrestored: fw.unrestored(), available: c.var.sameHost, rev: fw.rev }),
+    );
+
+    ctx.http.machine.post('/forwards', async (c) => {
+      const body = await parseJson(c, createForwardSchema);
+      const port = body?.port ?? 0;
+      c.var.audit.port = port;
+      if (!c.var.sameHost)
+        throw new Fail(
+          'forward_local_only',
+          403,
+          "forwards listen on the hub's host: only the desktop app of the hub's own host uses them; a paired device forwards through hublink",
+        );
+      if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
+      if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
+      const opts = changeOptsOf(body);
+      const f = await fw.ensure(c.var.machine.id, port, opts);
+      c.var.audit.local = f.local;
+      return json(c, f);
+    });
+
+    ctx.http.machine.put('/forwards/:port', async (c) => {
+      if (!c.var.sameHost)
+        throw new Fail(
+          'forward_local_only',
+          403,
+          "forwards listen on the hub's host: only the desktop app of the hub's own host uses them; a paired device forwards through hublink",
+        );
+      if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
+      const port = parsePortParam(c.req.param('port'));
+      if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
+      const body = await parseJson(c, setForwardSchema);
+      const opts = changeOptsOf(body);
+      if (opts.local !== undefined) c.var.audit.local = opts.local;
+      if (opts.mode !== undefined) c.var.audit.mode = opts.mode;
+      // Raw label is intentionally omitted from audit records.
+      const f = await fw.set(c.var.machine.id, port, opts);
+      c.var.audit.local = f.local;
+      c.var.audit.mode = f.mode;
+      return json(c, f);
+    });
+
+    ctx.http.machine.delete('/forwards/:port', (c) => {
+      const port = parsePortParam(c.req.param('port'));
+      if (!fw.stop(c.var.machine.id, port)) throw new Fail('not_found', 404, 'no such forward');
+      return json(c, { ok: true });
+    });
+
+    ctx.http.machine.get('/listening', async (c) => {
+      const m = c.var.machine;
+      const ports = await listeningCache.get(m.id, { signal: c.req.raw.signal }, async (signal) => {
+        const r = await ctx.call(m, browserProtocol, 'listening', {}, { signal });
+        return r.ports;
+      });
+      if (c.req.query('probe') !== '1') return json(c, { ports });
+      if (ports.length === 0) return json(c, { ports: [] });
+      const toProbe = ports.slice(0, MAX_PROBE_PORTS).map((p) => p.port);
+      const cacheKey = `${m.id}\n${toProbe.join(',')}`;
+      const protocols = await probeCache.get(cacheKey, { signal: c.req.raw.signal }, async (signal) => {
+        try {
+          const r = await ctx.call(m, browserProtocol, 'probe', { ports: toProbe }, { signal });
+          return new Map<number, PortProtocol>(r.results.map((x) => [x.port, x.protocol]));
+        } catch (e) {
+          // Older nodes without the probe action refuse with bad_params,
+          // unsupported, unknown_action or failed; report 'unknown'.
+          if (e instanceof Fail && e.code !== 'offline' && e.code !== 'transport') {
+            return new Map<number, PortProtocol>();
           }
-          if (!Number.isFinite(earliest)) return undefined;
-          // Forwards.reap expires when `now - used > idleMs` (strict >).
-          let delay = Math.max(1, earliest + idleMs - now() + 1);
-          if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
-          return delay;
-        },
-        run: () => {
-          fw.reap(idleMsOf(), !ctx.enabled());
-        },
+          throw e;
+        }
       });
-      hasReapTimerRef = () => reaper.armed;
+      return json(c, {
+        ports: ports.map((p) => ({ ...p, protocol: protocols.get(p.port) ?? 'unknown' })),
+      });
+    });
 
-      // Idle auto forwards end on a single-shot expiry timer armed only while
-      // at least one auto forward exists; disabling the feature closes all
-      // forwards immediately, and every forward ends when the hub stops.
-      ctx.service('forwards', async (signal) => {
-        const offSwitch = ctx.onEnabledChange((enabled) => {
-          if (enabled) fw.restore();
-          else fw.reap(idleMsOf(), true);
-          reaper.reschedule();
-        });
-        const unsubSettings = ctx.settings.onChange((changes) => {
-          if (changes.some((ch) => ch.key === 'browser.forwardIdle')) reaper.reschedule();
-        });
-        // The kept forwards are made again when the hub starts, and those
-        // that could not be are tried once more when their machine connects.
-        const status = new Map<string, string>();
-        const unsubMachines = ctx.machines.subscribe({
-          state: (st) => {
-            const was = status.get(st.id);
-            status.set(st.id, st.status);
-            if (st.status === 'ready' && was !== 'ready' && ctx.enabled()) fw.retry(st.id);
-          },
-        });
-        if (ctx.enabled()) fw.restore();
-        reaper.start();
-        await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        reaper.dispose();
-        offSwitch();
-        unsubSettings();
-        unsubMachines();
-        fw.close();
-      });
-      const listeningCache = new CoalesceCache<ListedPort[]>({
-        ttlMs: LISTENING_CACHE_TTL_MS,
-        maxEntries: LISTENING_CACHE_MAX,
-        now: o.now,
-      });
-      const probeCache = new CoalesceCache<Map<number, PortProtocol>>({
-        ttlMs: PROBE_CACHE_TTL_MS,
-        maxEntries: PROBE_CACHE_MAX,
-        now: o.now,
-      });
-      // A removed machine's forwards, kept ones and cached ports end.
-      ctx.onForget((m) => {
-        fw.forget(m);
-        listeningCache.invalidate(m, { abort: true });
-        probeCache.invalidatePrefix(`${m}\n`, { abort: true });
-      });
-
-      ctx.api.get('/forwards', (c) =>
-        json(c, { forwards: fw.list(), unrestored: fw.unrestored(), available: c.var.sameHost, rev: fw.rev }),
-      );
-
-      ctx.machineApi.post('/forwards', ctx.mutating('forward'), async (c) => {
-        const body = await parseJson(c, createForwardSchema);
-        const port = body?.port ?? 0;
-        c.var.audit.port = port;
-        if (!c.var.sameHost)
-          throw new Fail(
-            'forward_local_only',
-            403,
-            "forwards listen on the hub's host: only the desktop app of the hub's own host uses them; a paired device forwards through hublink",
-          );
-        if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
-        if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
-        const opts = changeOptsOf(body);
-        const f = await fw.ensure(c.var.machine.id, port, opts);
-        c.var.audit.local = f.local;
-        return json(c, f);
-      });
-
-      ctx.machineApi.put('/forwards/:port', ctx.mutating('forward_set'), async (c) => {
-        if (!c.var.sameHost)
-          throw new Fail(
-            'forward_local_only',
-            403,
-            "forwards listen on the hub's host: only the desktop app of the hub's own host uses them; a paired device forwards through hublink",
-          );
-        if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
-        const port = parsePortParam(c.req.param('port'));
-        if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
-        const body = await parseJson(c, setForwardSchema);
-        const opts = changeOptsOf(body);
-        if (opts.local !== undefined) c.var.audit.local = opts.local;
-        if (opts.mode !== undefined) c.var.audit.mode = opts.mode;
-        // Raw label is intentionally omitted from audit records.
-        const f = await fw.set(c.var.machine.id, port, opts);
-        c.var.audit.local = f.local;
-        c.var.audit.mode = f.mode;
-        return json(c, f);
-      });
-
-      ctx.machineApi.delete('/forwards/:port', ctx.mutating('forward_stop'), (c) => {
-        const port = parsePortParam(c.req.param('port'));
-        if (!fw.stop(c.var.machine.id, port)) throw new Fail('not_found', 404, 'no such forward');
-        return json(c, { ok: true });
-      });
-
-      ctx.machineApi.get('/listening', async (c) => {
-        const m = c.var.machine;
-        const ports = await listeningCache.get(m.id, { signal: c.req.raw.signal }, async (signal) => {
-          const r = await ctx.call(m, browserProtocol, 'listening', {}, { signal });
-          return r.ports;
-        });
-        if (c.req.query('probe') !== '1') return json(c, { ports });
-        if (ports.length === 0) return json(c, { ports: [] });
-        const toProbe = ports.slice(0, MAX_PROBE_PORTS).map((p) => p.port);
-        const cacheKey = `${m.id}\n${toProbe.join(',')}`;
-        const protocols = await probeCache.get(cacheKey, { signal: c.req.raw.signal }, async (signal) => {
-          try {
-            const r = await ctx.call(m, browserProtocol, 'probe', { ports: toProbe }, { signal });
-            return new Map<number, PortProtocol>(r.results.map((x) => [x.port, x.protocol]));
-          } catch (e) {
-            // Older nodes without the probe action refuse with bad_params,
-            // unsupported, unknown_action or failed; report 'unknown'.
-            if (e instanceof Fail && e.code !== 'offline' && e.code !== 'transport') {
-              return new Map<number, PortProtocol>();
-            }
-            throw e;
-          }
-        });
-        return json(c, {
-          ports: ports.map((p) => ({ ...p, protocol: protocols.get(p.port) ?? 'unknown' })),
-        });
-      });
-
-      ctx.machineApi.post('/listening/:port/stop', ctx.mutating('listener_stop'), async (c) => {
-        const port = parsePortParam(c.req.param('port'));
-        c.var.audit.port = port;
-        if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
-        const body = await parseJson(c, stopListenerSchema);
-        c.var.audit.pid = body.pid;
-        if (body.pid < 2) throw new Fail('bad_request', 400, 'pid is 2 or more');
-        const m = c.var.machine;
-        // The hub's own listeners (its forwards, its published address) are
-        // among the local machine's ports: never the hub or what runs it.
-        if (m.local && (o.own ?? [process.pid, process.ppid]).includes(body.pid))
-          throw new Fail('invalid_pid', 400, 'refusing to stop the hub or the program that runs it');
-        const r = await ctx.call(m, browserProtocol, 'stop', { port, pid: body.pid }, { signal: c.req.raw.signal });
-        listeningCache.invalidate(m.id);
-        ctx.broadcast({ t: 'changed', kind: 'listening', port }, m.id);
-        return json(c, { ok: true, pid: r.pid, ...(r.process ? { process: r.process } : {}) });
-      });
-    },
+    ctx.http.machine.post('/listening/:port/stop', async (c) => {
+      const port = parsePortParam(c.req.param('port'));
+      c.var.audit.port = port;
+      if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
+      const body = await parseJson(c, stopListenerSchema);
+      c.var.audit.pid = body.pid;
+      if (body.pid < 2) throw new Fail('bad_request', 400, 'pid is 2 or more');
+      const m = c.var.machine;
+      // The hub's own listeners (its forwards, its published address) are
+      // among the local machine's ports: never the hub or what runs it.
+      if (m.local && (o.own ?? [process.pid, process.ppid]).includes(body.pid))
+        throw new Fail('invalid_pid', 400, 'refusing to stop the hub or the program that runs it');
+      const r = await ctx.call(m, browserProtocol, 'stop', { port, pid: body.pid }, { signal: c.req.raw.signal });
+      listeningCache.invalidate(m.id);
+      ctx.broadcast({ t: 'changed', kind: 'listening', port }, m.id);
+      return json(c, { ok: true, pid: r.pid, ...(r.process ? { process: r.process } : {}) });
+    });
   });
   return Object.assign(def, {
     forwards: () => forwards,

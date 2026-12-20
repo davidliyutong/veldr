@@ -5,36 +5,13 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pluginClientSource, pluginDesktopSource } from '../../scripts/lib/workspace.mts';
-import { loadAllowlist, reconcileAllowlist } from './allowlists.ts';
 import { BACKEND_ALIASES, extractImports, isBackendTest as isTest, type ImportRef } from './import-graph.ts';
-
-export const BACKEND_LAYERS_ALLOWLIST = 'backend-layers';
 
 const DEFAULT_REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
 /** The layers in order: each imports only from those before it. */
-export const LAYERS = ['shared', 'kernel', 'machine', '../plugins', 'hosts'] as const;
+export const LAYERS = ['shared', 'kernel', 'machine', 'plugin-api', '../plugins', 'hosts'] as const;
 type Layer = (typeof LAYERS)[number];
-
-/** Imports of one feature by another that are deliberate: "from -> to": why. */
-export const ALLOWED: Readonly<Record<string, string>> = {
-  'ai -> providers': 'providers, always on, is the foundation every feature reaches models through: AI tasks are its purposes',
-  'chat -> providers': 'providers, always on, is the foundation every feature reaches models through: chats with an agent are its purposes',
-  'deps -> providers':
-    'providers, always on, is the foundation every feature reaches models through: the Dependency Doctor reports its status',
-  'usage -> pricing':
-    'pricing owns the canonical model price table, signed verification, and cost calculation used by usage hub and machine scans',
-  'ai -> pricing': 'pricing owns the canonical model price table and cost calculation used by AI assistant runs',
-};
-
-/** Loads the shrink-only allowlist of known backend layer violations from
- * `spec/allowlists/backend-layers.json`. */
-export function loadKnownLayerImports(repoRoot: string = DEFAULT_REPO_ROOT): readonly string[] {
-  return [...loadAllowlist(repoRoot, BACKEND_LAYERS_ALLOWLIST).keys];
-}
-
-/** Pre-existing cross-boundary imports loaded from `spec/allowlists/backend-layers.json`. */
-export const KNOWN: readonly string[] = loadKnownLayerImports(DEFAULT_REPO_ROOT);
 
 /** Feature-private wire protocol prefixes forbidden from hosts/common/. */
 const HOST_COMMON_FORBIDDEN_PROTOS = ['shared/proto/hc', 'shared/proto/chatproto'] as const;
@@ -56,9 +33,6 @@ export interface LayerViolation {
 export interface LayerReport {
   files: number;
   violations: LayerViolation[];
-  /** Allowlisted entries no longer found. */
-  stale: string[];
-  allowlistedCount: number;
 }
 
 function resolveSpecifier(file: string, spec: string): string | undefined {
@@ -119,17 +93,10 @@ function sourceFiles(dir: string, rel: string): string[] {
   return out;
 }
 
-/** Checks the .ts files of backend's layers (backend: the backend
- * directory) against the order, with ALLOWED and `spec/allowlists/backend-layers.json`
- * unless overridden in `o`. */
-export function checkLayers(
-  backend: string,
-  o: { allowed?: Readonly<Record<string, string>>; known?: readonly string[] } = {},
-): LayerReport {
-  const allowed = o.allowed ?? ALLOWED;
-  const known = o.known ?? loadKnownLayerImports(resolve(backend, '..'));
-  const foundKeys = new Set<string>();
-  const allFindings: Array<LayerViolation & { key: string }> = [];
+// Cross-plugin edges depend on the importing side and the provider's
+// declared exports. hub-boundaries.ts follows those all the way through.
+export function checkLayers(backend: string): LayerReport {
+  const violations: LayerViolation[] = [];
   const files = LAYERS.flatMap((layer) => sourceFiles(join(backend, layer), layer))
     .filter((file) => {
       const repoPath = file.replace(/^\.\.\//, '');
@@ -138,7 +105,6 @@ export function checkLayers(
     .sort();
   for (const file of files) {
     const from = layerOf(file)!;
-    const feature = from === '../plugins' ? file.split('/')[2] : undefined;
     for (const ref of extractImports(readFileSync(join(backend, file), 'utf8'))) {
       const resolved = resolveSpecifier(file, ref.specifier);
       const target = resolved ?? ref.specifier;
@@ -155,10 +121,6 @@ export function checkLayers(
         reason = 'server modules cannot import a client or desktop plugin implementation';
       } else if (to && LAYERS.indexOf(to) > LAYERS.indexOf(from)) {
         reason = `${from}/ imports ${to}/: a layer imports only the layers before it (${LAYERS.join(', ')})`;
-      } else if (feature && to === '../plugins') {
-        const other = target.split('/')[2];
-        if (other !== feature && !ref.typeOnly && posix.basename(target) !== 'protocol.ts' && !allowed[`${feature} -> ${other}`])
-          reason = `feature ${feature} imports feature ${other} outside its protocol.ts (only types, or ALLOWED)`;
       } else if (file.startsWith('hosts/common/') && HOST_COMMON_FORBIDDEN_PROTOS.some((p) => target === p || target.startsWith(`${p}/`))) {
         reason = 'hosts/common/ imports feature-private wire protocol (use the feature’s exported control API instead)';
       } else if (
@@ -169,23 +131,10 @@ export function checkLayers(
       ) {
         reason = 'hosts/bun/ imports chat machine internals (use ../plugins/chat/machine/oneshot-runtime.ts instead)';
       }
-      if (!reason) continue;
-      const key = `${file} -> ${target}`;
-      foundKeys.add(key);
-      allFindings.push({ file, line: ref.line, specifier: ref.specifier, target, reason, key });
+      if (reason) violations.push({ file, line: ref.line, specifier: ref.specifier, target, reason });
     }
   }
-  const reconciled = reconcileAllowlist(known, foundKeys);
-  const unexpectedSet = new Set(reconciled.unexpected);
-  const violations: LayerViolation[] = allFindings
-    .filter((f) => unexpectedSet.has(f.key))
-    .map(({ file, line, specifier, target, reason }) => ({ file, line, specifier, target, reason }));
-  return {
-    files: files.length,
-    violations,
-    stale: reconciled.stale,
-    allowlistedCount: reconciled.matched.length,
-  };
+  return { files: files.length, violations };
 }
 
 if (import.meta.main) {
@@ -201,14 +150,6 @@ if (import.meta.main) {
   const root = values.root ? resolve(values.root) : DEFAULT_REPO_ROOT;
   const report = checkLayers(join(root, 'backend'));
   for (const v of report.violations) console.error(`${posix.join('backend', v.file)}:${v.line} -> ${v.specifier} (${v.reason})`);
-  for (const k of report.stale) {
-    console.error(`spec/allowlists/${BACKEND_LAYERS_ALLOWLIST}.json: "${k}" no longer occurs — remove it`);
-  }
-  if (report.violations.length > 0 || report.stale.length > 0) {
-    console.error(
-      `layers: ${report.violations.length} violation(s), ${report.stale.length} stale allowlist entr(ies) across ${report.files} files`,
-    );
-    process.exit(1);
-  }
-  console.log(`layers: checked ${report.files} files (0 violations, ${report.allowlistedCount} allowlisted)`);
+  console.log('layers: checked ' + report.files + ' files (' + report.violations.length + ' violations)');
+  if (report.violations.length) process.exitCode = 1;
 }

@@ -5,7 +5,7 @@
 // dependency (including air-gapped overrides), inspect audit metadata
 // (`pinnedAt`, `pinnedBy`, `reason`, `previous`), and atomically roll back to
 // either the previous override or the manifest/compiled default.
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import {
   DEPENDENCY_DESCRIPTOR_MAP,
   MANAGED_DEP_IDS,
@@ -13,11 +13,11 @@ import {
   type DepOverrideSnapshot,
   type ManagedDepId,
   type SetOverrideInput,
-} from '../../../backend/shared/artifacts/index.ts';
+} from '../../../backend/plugin-api/artifacts.ts';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { changedOnDisk, missing, read as readUserFile, write as writeUserFile, type Sig } from '../../../backend/shared/host/userfile.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { changedOnDisk, missing, read as readUserFile, write as writeUserFile, type Sig } from '../../../backend/plugin-api/userfile.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
 
 export type { DepOverrideRecord, DepOverrideSnapshot, SetOverrideInput };
 

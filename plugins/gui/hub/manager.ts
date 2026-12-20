@@ -7,19 +7,19 @@
 // disconnected without windows. What overrides a machine's settings for
 // now (pausing, no GPU, GPUs blocked) is kept here in memory: it ends when
 // restored or when the hub restarts.
-import type { GUICommand, GUIErrorDetail, GUIStatus } from '../../../backend/shared/proto/agentproto/index.ts';
-import { GUIMessage } from '../../../backend/shared/proto/agentproto/index.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import type { Audit } from '../../../backend/kernel/audit.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import type { Change, Store as Settings } from '../../../backend/kernel/config/settings/index.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import type { Machines } from '../../../backend/kernel/machines/manager.ts';
-import type { Session } from '../../../backend/kernel/machines/transport/session.ts';
+import type { GUICommand, GUIErrorDetail, GUIStatus } from '../../../backend/plugin-api/agentproto.ts';
+import { GUIMessage } from '../../../backend/plugin-api/agentproto.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import type { Audit } from '../../../backend/plugin-api/log.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import type { Change } from '../../../backend/plugin-api/settings.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import type { PluginMachines, PluginSettings } from '../../../backend/plugin-api/plugin.ts';
+import type { Session } from '../../../backend/plugin-api/machines.ts';
 import { machineAgent, type DisplayAgent } from './agent.ts';
 import { Display, sessionOf } from './display.ts';
 import { enableShells, type EnableResult, type Shells } from './enable.ts';
-import { retryDelay } from '../../../backend/shared/lib/wait.ts';
+import { Pending, retryDelay } from '../../../backend/plugin-api/async.ts';
 import { plan, retryDelay as prepareBackoff } from './plan.ts';
 import { AUTO_GPU, Key } from './settings.ts';
 import { displayEnv, NO_OVERRIDES, Phase, startArgs, stateOf, type Overrides, type PhaseName, type State } from './state.ts';
@@ -28,8 +28,8 @@ import { DEFAULT_LIMITS, DEFAULT_TIMING, type Limits, type Timing } from './timi
 import type { Viewer } from './viewer.ts';
 
 export interface ManagerOptions {
-  machines: Machines;
-  settings: Settings;
+  machines: Pick<PluginMachines, 'get' | 'list' | 'subscribe'>;
+  settings: Pick<PluginSettings, 'string' | 'bool' | 'onChange'>;
   audit: Audit;
   logger: Logger;
   /** Tells the pages a machine's state. */
@@ -68,6 +68,7 @@ export class Manager {
   private readonly overrides = new Map<string, Overrides>();
   /** Ends with the service: every request, stream and timer the manager
    * started ends with it. */
+  private readonly work = new Pending();
   private readonly life = new AbortController();
 
   constructor(o: ManagerOptions) {
@@ -179,18 +180,20 @@ export class Manager {
     const d = this.display(m);
     let sess = sessionOf(m);
     if (!sess || !d.claim(sess, force)) return;
-    void (async () => {
-      for (;;) {
-        try {
-          await this.prepare(d, sess);
-        } catch (e) {
-          this.o.logger(`gui ${d.machine.label}: ${errorText(e)}`);
+    void this.work.track(
+      (async () => {
+        for (;;) {
+          try {
+            await this.prepare(d, sess);
+          } catch (e) {
+            this.o.logger(`gui ${d.machine.label}: ${errorText(e)}`);
+          }
+          const next = d.finish(sess, sessionOf(d.machine));
+          if (!next || this.closed) return;
+          sess = next;
         }
-        const next = d.finish(sess, sessionOf(d.machine));
-        if (!next || this.closed) return;
-        sess = next;
-      }
-    })();
+      })(),
+    );
   }
 
   /** Whether m is still connected through sess. */
@@ -252,7 +255,7 @@ export class Manager {
     // The video encoder (its upload, and the probe of what it makes) is
     // put on the machine while the hub attaches: windows go as pictures
     // until it is there.
-    if (this.video(m.id)) void this.prepareVideo(d);
+    if (this.video(m.id)) void this.work.track(this.prepareVideo(d));
     let attached: Awaited<ReturnType<DisplayAgent['attach']>>;
     try {
       attached = await this.agent.attach(m, this.life.signal);
@@ -279,12 +282,12 @@ export class Manager {
     d.up = false;
     d.router.attached();
     this.setPhase(d, Phase.Ready);
-    void this.read(d, sess, stream);
+    void this.work.track(this.read(d, sess, stream));
     // Once the display is ready: its keeper, and the GPU selection library
     // on a machine with several NVIDIA GPUs; a display of another kind or
     // GPU that waits for programs is looked at again.
-    void this.keep(d);
-    void this.preparePick(d);
+    void this.work.track(this.keep(d));
+    void this.work.track(this.preparePick(d));
     this.watchPending(d);
   }
 
@@ -332,7 +335,9 @@ export class Manager {
     const d = this.displays.get(m.id);
     if (!d?.stream || !d.status) return this.ensure(m, true);
     if (!plan(d.status, this.startArgs(m.id)).actions.includes('start') && !d.status.pending) return this.publish(d);
-    void this.switchDisplay(d, false).catch((e) => this.o.logger(`gui ${m.label}: switching the display: ${errorText(e)}`));
+    void this.work.track(
+      this.switchDisplay(d, false).catch((e) => this.o.logger(`gui ${m.label}: switching the display: ${errorText(e)}`)),
+    );
   }
 
   /** Has the agent start the display asked for now (restart: also while
@@ -425,7 +430,7 @@ export class Manager {
     const d = this.displays.get(m.id);
     if (!d?.stream) return;
     this.publish(d);
-    void this.preparePick(d);
+    void this.work.track(this.preparePick(d));
   }
 
   /** Follows a change of gui.video for m: viewed windows get the streams
@@ -435,7 +440,7 @@ export class Manager {
     const d = this.displays.get(m.id);
     if (!d?.stream) return;
     d.router.videoChanged();
-    if (this.video(m.id)) void this.prepareVideo(d);
+    if (this.video(m.id)) void this.work.track(this.prepareVideo(d));
   }
 
   /** Follows m leaving the connected states (disabled, reconnecting,
@@ -475,7 +480,7 @@ export class Manager {
     if (!d) return;
     const start = ready && !d.up && d.stream !== null && d.phase === Phase.Ready;
     d.up = ready && (d.up || start);
-    if (start) void this.keep(d);
+    if (start) void this.work.track(this.keep(d));
   }
 
   /** Has the machine keep its display while its terminal core runs, also
@@ -624,6 +629,7 @@ export class Manager {
     unsubscribe();
     unwatch();
     this.close();
+    await this.work.idle();
   }
 
   /** Ends everything the manager started. */

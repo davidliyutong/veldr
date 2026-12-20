@@ -265,7 +265,7 @@ function fakeHub(): Hub {
         }
         return Response.json({ rev: 3, code: c });
       }
-      if (url === '/api/settings' && method === 'PUT') {
+      if (url === '/api/backend/settings' && method === 'PUT') {
         if (body.key === 'remote.wss.listen') {
           hub.status.wss = { ...hub.status.wss, listen: body.value, listening: !!body.value };
         } else if (body.key === 'remote.cloud.url') {
@@ -273,7 +273,7 @@ function fakeHub(): Hub {
         } else if (body.key === 'remote.cloud.publish') {
           hub.status.cloud = { ...hub.status.cloud, publish: Boolean(body.value) };
         }
-        return Response.json({ values: { [body.key]: { value: body.value, source: 'global' } }, problems: [] });
+        return Response.json({ defsRev: 0, values: { [body.key]: { value: body.value, source: 'global' } }, problems: [] });
       }
       if (url === '/api/devices/dev-mac' && method === 'DELETE') return Response.json({ rev: 2, revoked: 'dev-mac', disconnected: 1 });
       return Response.json({ error: 'not_found' }, { status: 404 });
@@ -487,7 +487,7 @@ describe('Settings › Remote Access', () => {
     expect(address().value).toBe('0.0.0.0:8443');
     expect(q('[data-testid="remote-wss"]')?.textContent).toContain('0.0.0.0 means every network interface');
     await click(sw());
-    expect(puts()).toEqual([{ method: 'PUT', url: '/api/settings', body: { key: 'remote.wss.listen', value: '0.0.0.0:8443' } }]);
+    expect(puts()).toEqual([{ method: 'PUT', url: '/api/backend/settings', body: { key: 'remote.wss.listen', value: '0.0.0.0:8443' } }]);
     expect(sw().getAttribute('aria-checked')).toBe('true');
     expect(hub.calls.filter((c) => c.url === '/api/remote').length).toBeGreaterThan(1);
     await click(sw());
@@ -580,7 +580,7 @@ describe('Settings › Remote Access', () => {
     expect(dialog('[data-testid="pair-code"]')?.textContent).toBe('ABCDE-FGHJK');
     // The QR code and the copy button carry the offer's text, which devices parse.
     const offer = `${APP_SLUG}-pair:eyJ2IjoyfQ`;
-    expect(dialog('svg.qr-code path')?.getAttribute('d')).toBe(qrPath(encode(offer, { ecc: 'M', border: 0 }).data));
+    expect(dialog('svg.ui-qr path')?.getAttribute('d')).toBe(qrPath(encode(offer, { ecc: 'M', border: 0 }).data));
     expect(await copyPairText('Copy Pairing Text')).toBe(offer);
     expect(dialog('[data-testid="pair-countdown"]')?.textContent).toMatch(/Expires in [45]:\d\d/);
 
@@ -791,7 +791,7 @@ describe('Settings › Remote Access', () => {
     await click(saveBtn());
     expect(hub.calls.filter((c) => c.method === 'PUT').at(-1)).toEqual({
       method: 'PUT',
-      url: '/api/settings',
+      url: '/api/backend/settings',
       body: { key: 'remote.cloud.url', value: 'https://cloud.example.com' },
     });
 
@@ -843,7 +843,7 @@ describe('Settings › Remote Access', () => {
     await click(pubSwitch);
     expect(hub.calls.filter((c) => c.method === 'PUT').at(-1)).toEqual({
       method: 'PUT',
-      url: '/api/settings',
+      url: '/api/backend/settings',
       body: { key: 'remote.cloud.publish', value: true },
     });
     expect(pubSwitch.getAttribute('aria-checked')).toBe('true');
@@ -879,7 +879,7 @@ describe('Settings › Remote Access', () => {
     await click(clearBtn());
     expect(hub.calls.filter((c) => c.method === 'PUT').at(-1)).toEqual({
       method: 'PUT',
-      url: '/api/settings',
+      url: '/api/backend/settings',
       body: { key: 'remote.cloud.url', value: '' },
     });
     expect(urlInput().value).toBe('');
@@ -994,7 +994,7 @@ describe('Settings › Remote Access', () => {
     await click(dialog('[data-action="issue"]'));
     expect(hub.calls.some((c) => c.method === 'POST' && c.url === '/api/remote/cloud/pair')).toBe(true);
     expect(hub.calls.find((c) => c.url === '/api/remote/cloud/pair')?.body).toEqual({ deviceClass: 'mobile' });
-    expect(dialog('[data-testid="cloud-pair-qr"] svg.qr-code')).not.toBeNull();
+    expect(dialog('[data-testid="cloud-pair-qr"] svg.ui-qr')).not.toBeNull();
     expect(dialog('[data-testid="cloud-pair-countdown"]')?.textContent).toMatch(/Expires in [45]:\d\d/);
 
     // Copy pairing payload copies the exact qrText JSON.
@@ -1050,7 +1050,7 @@ describe('Settings › Remote Access', () => {
       expect(dialog('[data-action="issue"]')?.hasAttribute('aria-disabled')).toBe(false);
 
       await click(dialog('[data-action="issue"]'));
-      expect(dialog('[data-testid="cloud-pair-qr"] svg.qr-code')).not.toBeNull();
+      expect(dialog('[data-testid="cloud-pair-qr"] svg.ui-qr')).not.toBeNull();
 
       const session = hub.cloudPairs['ps-cloud-1']!;
       if (outcome === 'cloud only') hub.cloudPairs['ps-cloud-1'] = { ...session, status: 'confirmed' };
@@ -1112,6 +1112,6 @@ describe('the QR code', () => {
     expect(ui.host.querySelector('svg')).toBeNull();
     expect(ui.host.querySelector('[data-qr-too-long]')?.textContent).toBe('The pairing text is too long for a QR code: copy it instead.');
     await ui.renderAsync(createElement(QrCode, { text: 'a short pairing text', label: 'QR' }));
-    expect(ui.host.querySelector('svg.qr-code')).not.toBeNull();
+    expect(ui.host.querySelector('svg.ui-qr')).not.toBeNull();
   });
 });

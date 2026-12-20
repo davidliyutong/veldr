@@ -25,7 +25,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 24 | [Design tokens and design language](24-design-tokens.md) | One file of design tokens, generated into CSS and the settings' defaults. |
 | 25 | [Agent detection in terminals](25-agent-detection.md) | Which coding agent runs in a terminal, its state and its session. |
 | 26 | [Web terminals](26-web-terminals.md) | Ghostty's emulator as WebAssembly, drawn with WebGL2. |
-| 27 | [Plugins](27-plugins.md) | Built-in features with one shape and a switch each. |
+| 27 | [Plugins](27-plugins.md) | Plugin packages, ownership, activation, switches and restart. |
 | 28 | [File explorer](28-file-explorer.md) | A tree of a machine's files and an editor that never overwrites a change made there. |
 | 29 | [AI usage](29-ai-usage.md) | AI subscriptions' limits and costs, merged per account. |
 | 30 | [Variable vault](30-variable-vault.md) | Encrypted environment variables for coding agents and terminals. |

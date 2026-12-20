@@ -3,6 +3,7 @@
 // code-servers.
 import { afterEach, expect, test } from 'bun:test';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
+import { restartRequest } from '../../../../packages/hub-contract/src/plugins.ts';
 import { Reader } from '../../../../backend/shared/lib/streamio.ts';
 import { Op } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { checkGuarded, sleep, waitFor, type TestHub } from '../../../../backend/kernel/testing.ts';
@@ -34,13 +35,12 @@ async function ready(vc: VSCodeHub): Promise<void> {
   throw new Error('not ready');
 }
 
-// VS Code's routes answer plugin_disabled while plugins.vscode.enabled is off;
-// stopping code-server never does.
 test('routes follow the plugins.vscode.enabled switch', async () => {
   const vc = await newHub({ enabled: false });
   const paths: Array<[string, string]> = [
     ['GET', '/api/m/nope/code/status'],
     ['POST', '/api/m/nope/code/start'],
+    ['POST', '/api/m/nope/code/stop'],
     ['POST', '/api/m/nope/bridge'],
     ['GET', '/m/nope/code/'],
     ['GET', '/m/nope/code'],
@@ -52,14 +52,12 @@ test('routes follow the plugins.vscode.enabled switch', async () => {
     }
   };
   await check(false);
-  expect(await errorOf(await vc.request('POST', '/api/m/nope/code/stop'))).toBe('unknown');
-  const stop = await vc.request('POST', '/api/m/local/code/stop');
-  expect(stop.status).toBe(200);
-  expect(vc.agent.headers.map((h) => h.action)).toEqual(['stop']);
-  expect(vc.audit.records().filter((r) => r.event === 'code_server.stop')).toHaveLength(1);
-  vc.settings.set('plugins.vscode.enabled', '', true);
+  expect(await errorOf(await vc.request('POST', '/api/m/local/code/stop'))).toBe('plugin_disabled');
+  expect(vc.agent.headers).toHaveLength(0);
+  expect(vc.audit.records().filter((r) => r.event === 'code_server.stop')).toHaveLength(0);
+  await vc.enable(true);
   await check(true);
-  vc.settings.set('plugins.vscode.enabled', '', false);
+  await vc.enable(false);
   await check(false);
 });
 
@@ -68,6 +66,7 @@ test('guards', async () => {
   const asTestHub = (vc: VSCodeHub) =>
     ({
       hub: vc.hub,
+      subjects: new Set(['vscode']),
       request: (method: string, path: string, o: { origin?: string; body?: string } = {}) =>
         vc.request(method, path, { body: o.body, headers: o.origin ? { Origin: o.origin } : {} }),
     }) as unknown as TestHub;
@@ -92,13 +91,14 @@ test('turning the switch off ends WebSockets and requests', async () => {
   await ready(vc);
   const desktop = await vc.websocket('/m/local/code/stable', { desktop: true });
   await waitFor('open', () => vc.cs.sockets.size === 1);
-  vc.settings.set('plugins.vscode.enabled', '', false);
+  await vc.enable(false);
   await waitFor('closed', () => desktop.closed() !== null);
   expect(desktop.closed()).toEqual({ code: 1001, reason: 'VS Code turned off' });
   await waitFor('code-server closed', () => vc.cs.sockets.size === 0);
   expect(await errorOf(await vc.request('GET', '/m/local/code/x', { desktop: true }))).toBe('plugin_disabled');
-  // Turned on again: works again.
-  vc.settings.set('plugins.vscode.enabled', '', true);
+  expect(vc.agent.headers.at(-1)?.action).toBe('release');
+  await vc.enable(true);
+  await ready(vc);
   expect(await (await vc.request('GET', '/m/local/code/x', { desktop: true })).text()).toBe('ok');
 });
 
@@ -118,10 +118,10 @@ test('turning the switch off ends requests and bridge commands in flight', async
   expect(JSON.parse(await r.line(1 << 20))).toMatchObject({ cmd: 'openFile', type: 'command' }); // never acknowledged
   await waitFor('held', () => vc.cs.requests.filter((q) => q.path === '/hold').length === 1);
   const started = Date.now();
-  vc.settings.set('plugins.vscode.enabled', '', false);
+  await vc.enable(false);
   const [h, c] = await Promise.all([held, command]);
   expect([h.status, await errorOf(h)]).toEqual([502, 'code_server_unavailable']);
-  expect([c.status, await errorOf(c)]).toEqual([503, 'plugin_disabled']);
+  expect([c.status, await errorOf(c)]).toEqual([503, 'plugin_unavailable']);
   expect(Date.now() - started).toBeLessThan(5000);
   w.stream.end();
 });
@@ -133,19 +133,79 @@ test('preparations end when the switch turns off', async () => {
   vc.agent.hold = new Promise<void>((r) => (release = r));
   expect((await vc.request('POST', '/api/m/local/code/start', { desktop: true })).status).toBe(202);
   await waitFor('starting', () => vc.agent.headers.some((h) => h.action === 'start'));
-  vc.settings.set('plugins.vscode.enabled', '', false);
-  vc.settings.set('plugins.vscode.enabled', '', true);
-  let st: { phase: string; error?: string } = { phase: '' };
-  await waitFor('ended', () => {
-    void vc
-      .request('GET', '/api/m/local/code/status', { desktop: true })
-      .then((r) => r.json())
-      .then((j) => (st = j as typeof st));
-    return st.phase === 'error';
-  });
-  expect(st.error).toBe('VS Code turned off');
-  release();
+  try {
+    await vc.enable(false);
+    expect(vc.agent.headers.map((h) => h.action).slice(-2)).toEqual(['start', 'release']);
+    await vc.enable(true);
+    const status = await vc.request('GET', '/api/m/local/code/status');
+    expect(await status.json()).toMatchObject({ ready: false });
+  } finally {
+    release();
+  }
+  await ready(vc);
 });
+
+test('a restart releases the original socket before publishing a cold proxy, as does shutdown before the node disconnects', async () => {
+  const vc = await vscodeHub();
+  const runtime = vc.hub.plugins;
+  const ack = Promise.withResolvers<void>();
+  try {
+    await ready(vc);
+    const peer = vc.machines.get('local')!.live();
+    const channel = await vc.websocket('/m/local/code/stable', { desktop: true });
+    await waitFor('open', () => vc.cs.sockets.size === 1);
+    vc.agent.releaseHold = ack.promise;
+    expect(runtime.restart(restartRequest(runtime.document()))).toHaveProperty('restart');
+    await waitFor('node received release', () => vc.agent.headers.at(-1)?.action === 'release');
+    expect(channel.closed()?.code).toBe(1001);
+    expect(runtime.document().restart?.phase).toBe('retiring');
+    expect(await errorOf(await vc.request('GET', '/api/m/local/code/status'))).toBe('plugin_unavailable');
+    ack.resolve();
+    await runtime.idle();
+    expect(runtime.document().hubRestartRequired).toBe(false);
+    expect(vc.machines.get('local')!.live()).toBe(peer);
+    expect(await (await vc.request('GET', '/api/m/local/code/status')).json()).toEqual({ phase: 'idle', ready: false });
+    await ready(vc);
+  } finally {
+    ack.resolve();
+    await vc.stop();
+  }
+  expect(vc.agent.headers.map((h) => h.action).filter((a) => a === 'release' || a === 'start')).toEqual([
+    'start',
+    'release',
+    'start',
+    'release',
+  ]);
+});
+
+async function releaseFailure(timeout: boolean) {
+  const vc = await newHub({ timing: { stopMs: timeout ? 50 : 5000 } });
+  const runtime = vc.hub.plugins;
+  const notices: unknown[] = [];
+  const page = vc.hub.pages.connect(
+    { send: (d) => void notices.push(JSON.parse(String(d))), buffered: 0, close() {} },
+    { client: 'desktop', who: {} },
+  );
+  const ack = Promise.withResolvers<void>();
+  try {
+    await ready(vc);
+    if (timeout) vc.agent.releaseHold = ack.promise;
+    else vc.agent.stopFails = true;
+    await vc.enable(false);
+    expect(vc.agent.headers.at(-1)?.action).toBe('release');
+    expect(runtime.document().hubRestartRequired).toBe(true);
+    ack.resolve();
+    await vc.enable(true);
+    expect(runtime.document().plugins.find((p) => p.id === 'vscode')!.state).toEqual({ kind: 'blocked', by: 'hubRestart' });
+    expect(await errorOf(await vc.request('POST', '/api/m/local/code/start'))).toBe('plugin_unavailable');
+    expect(notices).not.toContainEqual(expect.objectContaining({ plugin: 'vscode', data: expect.objectContaining({ state: 'stopped' }) }));
+  } finally {
+    ack.resolve();
+    await page.close?.(1000, '');
+  }
+}
+test('a refused release prevents reuse for the rest of this boot', () => releaseFailure(false));
+extended('a release timeout blocks reuse even if the acknowledgement arrives later', () => releaseFailure(true));
 
 test('the install mode is the machine setting', async () => {
   const vc = await newHub();

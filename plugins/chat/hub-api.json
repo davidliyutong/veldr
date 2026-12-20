@@ -1,0 +1,260 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/agents",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/agents",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/archive",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/chat/chat",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/chats",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/close",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/collab",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/events",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/export",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/fork",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/handoff",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/host/restart",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/host/stop",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/new",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/seen",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/sessions",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/sessions/hide",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/switch",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/trust",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/trusted",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/trusted",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/unarchive",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/untrust",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/chat/hosts",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/chat/states",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/chat/ws",
+      "kind": "ws"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "already_superseded",
+    "auth_required",
+    "bad_request",
+    "cancelled",
+    "chat_host_outdated",
+    "chat_unavailable",
+    "collab_mcp_disabled",
+    "handed_over",
+    "isolation_failed",
+    "not_found",
+    "provider_error",
+    "quota_exceeded",
+    "rate_limited",
+    "sdk_missing",
+    "sdk_unavailable",
+    "start_agent_failed",
+    "start_failed",
+    "timeout",
+    "upgrade_required",
+    "upgrading"
+  ],
+  "capabilities": [],
+  "protocols": {
+    "chat": {
+      "path": "/api/p/chat/ws",
+      "inboundOps": [
+        "attach",
+        "command",
+        "detach"
+      ],
+      "commandOps": [
+        "answer",
+        "cancel",
+        "cancel_queued",
+        "compact",
+        "handoff",
+        "permission",
+        "prompt",
+        "rename",
+        "rewind",
+        "set_config",
+        "steer_queued",
+        "stop_task"
+      ],
+      "inboundFields": [
+        "around",
+        "chat",
+        "cmd",
+        "from",
+        "id",
+        "m",
+        "op",
+        "sub",
+        "tail"
+      ],
+      "outboundTypes": [
+        "ack",
+        "attached",
+        "detached",
+        "event"
+      ],
+      "stateFields": [
+        "archived",
+        "cwd",
+        "id",
+        "kind",
+        "managedVersion",
+        "seen",
+        "seq",
+        "sessionId",
+        "sideOf",
+        "stale",
+        "state",
+        "status",
+        "title",
+        "unread",
+        "updated",
+        "workspaceId"
+      ],
+      "errorCodes": [
+        "auth_required",
+        "bad_request",
+        "busy",
+        "chat_host_outdated",
+        "ended",
+        "failed",
+        "handed_off",
+        "handed_over",
+        "in_terminal",
+        "lost",
+        "not_allowed",
+        "not_attached",
+        "not_found",
+        "offline",
+        "plugin_disabled",
+        "probe_busy",
+        "protocol",
+        "sdk_unavailable",
+        "sleeping",
+        "start_failed",
+        "timeout",
+        "too_large",
+        "too_many",
+        "unknown_chat",
+        "unknown_sub",
+        "unsafe_folder",
+        "unsupported"
+      ]
+    }
+  }
+}

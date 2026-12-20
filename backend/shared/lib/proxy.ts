@@ -7,7 +7,6 @@
 // or ALL_PROXY is set without NO_PROXY, and `ws` ignores proxy environment
 // variables altogether; callers route through `resolveProxy` / `outbound.ts`
 // so every outbound transport applies one policy.
-import http from 'node:http';
 import { isIP, connect as netConnect, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { isLoopbackIp, parseIpv4, parseIpv6, unwrapIpLiteral, type Ipv4Octets, type Ipv6Groups } from './ip.ts';
@@ -75,40 +74,10 @@ export function subprocessProxyEnv(env: Record<string, string>): Record<string, 
   };
 }
 
-/** In Node, sets this process's fetch and global agents to the proxy of
- * env (proxyEnv); whether it did. Bun needs nothing (outbound.ts passes an
- * explicit per-request proxy option). */
-export function useEnvProxy(env: NodeJS.ProcessEnv = process.env): boolean {
-  const set = (http as { setGlobalProxyFromEnv?: (env: Record<string, string>) => unknown }).setGlobalProxyFromEnv;
-  if (process.versions.bun || typeof set !== 'function') return false;
-  const p = proxyEnv(env);
-  if (!p.HTTP_PROXY && !p.HTTPS_PROXY && !p.ALL_PROXY) return false;
-  // Node's setGlobalProxyFromEnv inspects HTTP_PROXY and HTTPS_PROXY; map a
-  // valid http(s) ALL_PROXY into any missing protocol slot.
-  const nodeEnv: Record<string, string> = { NO_PROXY: p.NO_PROXY };
-  const allHttp = p.ALL_PROXY && isSupportedHttpProxyUrl(p.ALL_PROXY) ? p.ALL_PROXY : '';
-  const httpProxy = p.HTTP_PROXY || allHttp;
-  const httpsProxy = p.HTTPS_PROXY || allHttp;
-  if (!httpProxy && !httpsProxy) return false;
-  if (httpProxy) nodeEnv.HTTP_PROXY = httpProxy;
-  if (httpsProxy) nodeEnv.HTTPS_PROXY = httpsProxy;
-  set(nodeEnv);
-  return true;
-}
-
 /** Strips proxy credentials, query and fragment so proxy URLs are safe for
  * logs and error messages. */
 export function redactProxyUrl(proxyUrl: string): string {
   return shownURL(proxyUrl);
-}
-
-function isSupportedHttpProxyUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname);
-  } catch {
-    return false;
-  }
 }
 
 function defaultPortForProtocol(protocol: string): string {

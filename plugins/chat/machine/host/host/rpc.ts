@@ -242,6 +242,23 @@ async function serveConnection(h: RpcHost, sock: Socket): Promise<void> {
       case chat.Op.Attach:
         sock.off('close', onClose);
         return attachConnection(h, sock, r, req);
+      case chat.Op.CloseManaged:
+        return update(async () => {
+          const current = h.lookup(req.chat)?.r.chat;
+          if (
+            !current ||
+            !req.managed?.enabled ||
+            !req.managed.version ||
+            current.managedVersion !== req.managed.version ||
+            (current.workspaceId ?? '') !== (req.workspaceId ?? '') ||
+            current.state === chat.State.Closed ||
+            current.state === chat.State.Sleeping ||
+            current.state === chat.State.Failed
+          ) {
+            return refusal(chat.Code.Ended, 'managed session changed');
+          }
+          return h.closeChat(req.chat);
+        });
       case chat.Op.Close:
         return update(() => h.closeChat(req.chat));
       case chat.Op.Delete:

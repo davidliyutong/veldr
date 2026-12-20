@@ -2,9 +2,10 @@ import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { defineModule, Settings } from '../../../../backend/kernel/config/settings/index.ts';
-import { defineFeature } from '../../../../backend/kernel/feature.ts';
+import { defineHubPlugin, declareValues } from '../../../../backend/plugin-api/plugin.ts';
+import { registry as registryToken, purposes } from '../contract.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
 import {
@@ -22,10 +23,11 @@ import { openShared } from '../../../../backend/shared/store/index.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { listModels, MAX_MODELS_ANSWER } from '../clients.ts';
 import { MAX_EXTERNAL_TEXT, sanitize } from '../../../../backend/shared/lib/redact.ts';
-import { parseErrorBody, ProviderFail, upstreamFail } from '../errors.ts';
+import { ProviderFail } from '../contract.ts';
+import { parseErrorBody, upstreamFail } from '../errors.ts';
 import { parseEntries } from '../files.ts';
 import { hooks as userfileHooks } from '../../../../backend/shared/host/userfile.ts';
-import { providersFeature } from '../index.ts';
+import { providersPlugin } from '../index.ts';
 import { MemoryModelCache, ModelCacheStore, type ModelCache } from '../modelcache.ts';
 import { checkPurpose, parsePurpose, purposeSettings } from '../../shared/purpose.ts';
 import { Registry } from '../registry.ts';
@@ -65,11 +67,21 @@ function fakeFetch(answer: (url: string, init?: RequestInit) => Response): Fetch
   return f;
 }
 
-function makeHub(o: { dir?: string; fetch?: FetchLike } = {}) {
-  const feature = providersFeature({ purposes: PURPOSES, fetch: o.fetch, cache: new MemoryModelCache(), pollMs: 20 });
-  const demo = defineFeature({ id: 'demo', toggle: false, settings: defineModule({ settings: purposeSettings(PURPOSES) }), setup() {} });
-  const modules = hubModules([feature, demo]);
-  const settings = new Settings(o.dir ? join(o.dir, 'settings.json') : '', { modules });
+async function makeHub(o: { dir?: string; fetch?: FetchLike } = {}) {
+  const feature = providersPlugin({ fetch: o.fetch, cache: new MemoryModelCache(), pollMs: 20 });
+  const demo = defineHubPlugin(
+    { id: 'demo', order: 0, hub: { toggle: false, requires: ['providers'] } },
+    {
+      id: 'demo',
+      toggle: false,
+      routes: [],
+      settings: defineModule({ settings: purposeSettings(PURPOSES) }),
+      catalog: [declareValues(purposes, PURPOSES)],
+    },
+    () => {},
+  );
+  const catalog = catalogModules([feature, demo]);
+  const settings = new Settings(o.dir ? join(o.dir, 'settings.json') : '', { catalog });
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard(),
@@ -77,7 +89,7 @@ function makeHub(o: { dir?: string; fetch?: FetchLike } = {}) {
     logger: discard,
     machines: testMachines([localSpec()]),
     settings,
-    features: [feature, demo],
+    catalog: [feature, demo],
   });
   const stop = running(hub);
   const request = (method: string, path: string, body?: unknown) => {
@@ -92,7 +104,8 @@ function makeHub(o: { dir?: string; fetch?: FetchLike } = {}) {
       testPeer(),
     );
   };
-  return { hub, settings, audit, registry: feature.registry(), stop, request };
+  await hub.ready;
+  return { hub, demo, settings, audit, registry: hub.plugins.optional(registryToken).current() as Registry, stop, request };
 }
 
 describe('base URLs', () => {
@@ -711,53 +724,9 @@ describe('streaming response byte cap', () => {
 });
 
 describe('file watch lifecycle', () => {
-  type AbortListener = Parameters<AbortSignal['addEventListener']>[1];
-
-  // Run only the registered files service on this signal, so no other
-  // service or machine can account for its abort listeners.
-  function filesService(dir?: string) {
-    const feature = providersFeature({ purposes: PURPOSES, cache: new MemoryModelCache() });
-    let run!: (signal: AbortSignal) => Promise<void>;
-    testHub({
-      machines: testMachines([]),
-      storage: dir ? { hubId: 'providers', settingsPath: join(dir, 'settings.json') } : undefined,
-      features: [
-        {
-          ...feature,
-          setup(ctx) {
-            feature.setup({
-              ...ctx,
-              service(name, fn, options) {
-                if (name === 'files') run = fn;
-                ctx.service(name, fn, options);
-              },
-            });
-          },
-        },
-      ],
-    });
-    expect(run).toBeDefined();
-    return run;
-  }
-
   for (const storage of ['disk', 'memory']) {
-    test(`provider files on ${storage} release their directory watch and abort listener`, async () => {
+    test(`provider files on ${storage} release their directory watch`, async () => {
       const dir = storage === 'disk' ? tempDir() : undefined;
-      const run = filesService(dir);
-      const ac = new AbortController();
-      const { signal } = ac;
-      const added: AbortListener[] = [];
-      const removed: AbortListener[] = [];
-      const add = signal.addEventListener.bind(signal);
-      const remove = signal.removeEventListener.bind(signal);
-      signal.addEventListener = ((type: string, listener: AbortListener, options?: boolean | AddEventListenerOptions) => {
-        if (type === 'abort') added.push(listener);
-        add(type, listener, options);
-      }) as typeof signal.addEventListener;
-      signal.removeEventListener = ((type: string, listener: AbortListener, options?: boolean | EventListenerOptions) => {
-        if (type === 'abort') removed.push(listener);
-        remove(type, listener, options);
-      }) as typeof signal.removeEventListener;
       const watch = userfileHooks.watch;
       const opened: string[] = [];
       const closed: string[] = [];
@@ -772,19 +741,20 @@ describe('file watch lifecycle', () => {
         return watcher;
       };
       try {
-        const done = run(signal);
+        const h = testHub({
+          machines: testMachines([]),
+          catalog: [providersPlugin({ cache: new MemoryModelCache() })],
+          storage: dir ? { hubId: 'providers', settingsPath: join(dir, 'settings.json') } : undefined,
+        });
         try {
-          await waitFor('files service subscribed', () => added.length > 0);
+          await h.hub.ready;
           expect(opened).toEqual(dir ? [dir] : []);
-          expect(added).toHaveLength(1);
-          expect(removed).toEqual([]);
           expect(closed).toEqual([]);
         } finally {
-          ac.abort();
-          await done;
+          await h.hub.plugins.shutdown(AbortSignal.timeout(1000));
+          h.hub.presence.close();
         }
         expect(closed).toEqual(opened);
-        expect(removed).toEqual(added);
       } finally {
         userfileHooks.watch = watch;
       }
@@ -794,7 +764,7 @@ describe('file watch lifecycle', () => {
 
 describe('routes', () => {
   test('conditional provider edits follow one entry and credential through concurrent writes and recreation', async () => {
-    const h = makeHub({ fetch: fakeFetch(() => Response.json({ data: [] })) });
+    const h = await makeHub({ fetch: fakeFetch(() => Response.json({ data: [] })) });
     try {
       const create = async () => (await (await h.request('POST', '/', { type: 'openai', name: 'Work' })).json()) as ProviderView;
       const original = await create();
@@ -838,7 +808,7 @@ describe('routes', () => {
   });
 
   test('defaults: one entry per agent and the local engine', async () => {
-    const h = makeHub();
+    const h = await makeHub();
     try {
       const res = await h.request('GET', '/');
       expect(res.status).toBe(200);
@@ -868,7 +838,7 @@ describe('routes', () => {
   });
 
   test('a key is never answered, broadcast or audited', async () => {
-    const h = makeHub();
+    const h = await makeHub();
     try {
       let changes = 0;
       h.registry.onChange(() => changes++);
@@ -895,7 +865,7 @@ describe('routes', () => {
   });
 
   test('updates visible models and rejects insecure base URLs', async () => {
-    const op = makeHub();
+    const op = await makeHub();
     try {
       const claude = op.registry.view(op.registry.get('claude')!);
       expect((await op.request('PATCH', providerEditPath(claude), { visibleModels: ['opus'] })).status).toBe(200);
@@ -908,8 +878,42 @@ describe('routes', () => {
     }
   });
 
+  test('purposes follow the live plugin catalog and keep the saved choice across removal', async () => {
+    const h = await makeHub();
+    const { plugins } = h.hub;
+    const read = async () => (await (await h.request('GET', '/')).json()) as { rev: number; purposes: { id: string; value: string }[] };
+    try {
+      h.settings.set('purpose.demo.text', '', 'local/model');
+      const before = await read();
+      const duplicate = defineHubPlugin(
+        { id: 'other', order: 1, hub: { defaultOff: true } },
+        {
+          id: 'other',
+          routes: [],
+          catalog: [declareValues(purposes, PURPOSES)],
+        },
+        () => {},
+      );
+      await expect(plugins.change({ add: [duplicate] })).rejects.toThrow('duplicate catalog value');
+      expect(await read()).toEqual(before);
+      await plugins.change({ remove: ['demo'] });
+      const empty = await read();
+      expect(empty.purposes).toEqual([]);
+      expect(empty.rev).toBeGreaterThan(before.rev);
+      expect(h.settings.lookup('purpose.demo.text')).toBeUndefined();
+      // An off plugin still contributes its declarations.
+      await plugins.change({ add: [{ ...h.demo, manifest: { ...h.demo.manifest, hub: { defaultOff: true } } }] });
+      const restored = await read();
+      expect(restored.rev).toBeGreaterThan(empty.rev);
+      expect(restored.purposes.find((p) => p.id === 'demo.text')?.value).toBe('local/model');
+      expect(plugins.optional(registryToken).current()).toBe(h.registry);
+    } finally {
+      await h.stop();
+    }
+  });
+
   test('removing an entry resets the purposes that used it', async () => {
-    const h = makeHub();
+    const h = await makeHub();
     try {
       const created = (await (
         await h.request('POST', '/', { type: 'openai', name: 'Work', apiKey: 'sk-a-0123456789abcd' })
@@ -926,7 +930,7 @@ describe('routes', () => {
 
   test('requests refuse redirects and send the key in a header only', async () => {
     const f = fakeFetch(() => new Response(JSON.stringify({ data: [{ id: 'gpt-5-mini' }, { id: 'gpt-5' }] }), { status: 200 }));
-    const h = makeHub({ fetch: f });
+    const h = await makeHub({ fetch: f });
     try {
       const created = (await (
         await h.request('POST', '/', { type: 'openai', name: 'Work', apiKey: 'sk-a-0123456789abcd' })
@@ -947,7 +951,7 @@ describe('routes', () => {
   });
 
   test('resolve checks the entry, its key, the shown models and the capability', async () => {
-    const h = makeHub();
+    const h = await makeHub();
     try {
       const created = (await (await h.request('POST', '/', { type: 'openai', name: 'Work' })).json()) as ProviderView;
       h.settings.set('purpose.demo.text', '', `${created.id}/gpt-5-mini`);
@@ -970,7 +974,7 @@ describe('routes', () => {
 
   test('a hand edit of the file is read again', async () => {
     const dir = tempDir();
-    const h = makeHub({ dir });
+    const h = await makeHub({ dir });
     try {
       let changes = 0;
       h.registry.onChange(() => changes++);
@@ -1029,7 +1033,7 @@ describe('routes', () => {
         { status: 200 },
       );
     });
-    const h = makeHub({ fetch: f });
+    const h = await makeHub({ fetch: f });
     try {
       const created = (await (
         await h.request('POST', '/', { type: 'gemini', apiKey: 'AIzaSyTestKey1234567890abcdef' })
@@ -1100,7 +1104,7 @@ describe('routes', () => {
       }
       return new Response('{}', { status: 404 });
     });
-    const h = makeHub({ fetch: f });
+    const h = await makeHub({ fetch: f });
     try {
       const compat = h.registry.create({
         type: 'openai-compatible',

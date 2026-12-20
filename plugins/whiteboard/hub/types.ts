@@ -14,7 +14,7 @@ export const WHITEBOARD_MAX_WORKSPACES_PER_BOARD = 64;
 /** Body limit for small metadata requests (e.g. workspace binding updates). */
 export const WHITEBOARD_MAX_META_BODY_BYTES = 64 * 1024;
 
-const BOARD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+import { boardId } from '../protocol.ts';
 /** Excalidraw names an image by its SHA-1 or a random id. */
 const FILE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const WORKSPACE_REF_RE = /^[^\x00-\x1f\x7f]{1,128}$/;
@@ -98,7 +98,7 @@ export interface WhiteboardPersistence {
 }
 
 export function isValidBoardId(id: string): boolean {
-  return BOARD_ID_RE.test(id);
+  return boardId.safeParse(id).success;
 }
 
 export function isValidFileId(id: string): boolean {

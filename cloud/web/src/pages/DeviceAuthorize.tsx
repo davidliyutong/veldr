@@ -7,7 +7,7 @@ import { ErrorState, LoadingState } from '@workspace/ui/States';
 import { ActionButton, Field, TextInput } from '../components/fields.tsx';
 import { FIRST_PLACE } from '../components/nav.ts';
 import { CenteredLayout } from '../components/Shell.tsx';
-import { useI18n, type MessageKey } from '../i18n/index.tsx';
+import { useI18n } from '../i18n/index.tsx';
 import { displayName, formatRelative, isExpired } from '../lib/format.ts';
 import { useUser } from '../lib/session.tsx';
 
@@ -89,8 +89,8 @@ export function DeviceAuthorizePage() {
 
   const deviceClassLabel = (cls: string): string => {
     const normalized = cls.toLowerCase();
-    if (normalized === 'desktop' || normalized === 'mobile' || normalized === 'hub' || normalized === 'cli') {
-      return t(`deviceClass.${normalized}` as MessageKey);
+    if (normalized === 'desktop' || normalized === 'mobile') {
+      return t(`deviceClass.${normalized}`);
     }
     return cls;
   };

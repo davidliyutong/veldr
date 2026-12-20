@@ -1,31 +1,19 @@
+import { manifest } from '../manifest.gen.ts';
+import { mutations } from './contract.ts';
 // Blob and raw must apply the same hub-state exclusions as the file explorer.
+import { declarations } from './declarations.ts';
 import { posix } from 'node:path';
-import { open } from '../../../backend/kernel/agent.ts';
-import { defineFeature } from '../../../backend/kernel/feature.ts';
-import { Fail, forbidden } from '../../../backend/kernel/fail.ts';
-import { HubFileAction, isLocalHubPathDenied } from '../../../backend/kernel/access/hubstate.ts';
-import { readBody } from '../../../backend/kernel/http/app.ts';
-import { agentBody } from '../../../backend/kernel/http/body.ts';
-import { breakableResponse } from '../../../backend/kernel/http/breakable.ts';
-import { FILE_CSP, contentType } from '../../../backend/kernel/http/content.ts';
-import type { Ctx } from '../../../backend/kernel/http/env.ts';
-import { closeStream } from '../../../backend/kernel/machines/transport/session.ts';
-import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
-import {
-  BODY_READS,
-  ERROR_CODES,
-  gitProtocol,
-  params,
-  rawFollows,
-  READS,
-  WRITES,
-  WS_EVENTS,
-  type BodyRead,
-  type Params,
-  type Read,
-} from '../protocol.ts';
-import { settings } from './settings.ts';
-import { watchPaths } from '../../../backend/kernel/pathWatches.ts';
+import { defineHubPlugin } from '../../../backend/plugin-api/plugin.ts';
+import { Fail, forbidden } from '../../../backend/plugin-api/errors.ts';
+import { HubFileAction, isLocalHubPathDenied } from '../../../backend/plugin-api/access.ts';
+import { readBody } from '../../../backend/plugin-api/http.ts';
+import { agentBody } from '../../../backend/plugin-api/transfer.ts';
+import { FILE_CSP, contentType } from '../../../backend/plugin-api/transfer.ts';
+import type { Ctx } from '../../../backend/plugin-api/http.ts';
+import { closeStream } from '../../../backend/plugin-api/machines.ts';
+import { CoalesceCache } from '../../../backend/plugin-api/async.ts';
+import { BODY_READS, gitProtocol, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from '../protocol.ts';
+import { watchPaths } from '../../../backend/plugin-api/watches.ts';
 import { GitWatches } from './watch.ts';
 
 /** Bounds a change's JSON (a patch or a commit message with the rest). */
@@ -183,156 +171,139 @@ export const blobTag = (oid: string): string => `"${oid}"`;
 /** The object id an If-None-Match names (one blobTag). */
 const TAG = /^"([0-9a-f]{40}|[0-9a-f]{64})"$/;
 
-export interface GitFeature extends ReturnType<typeof defineFeature> {
-  /** Invalidates cached working-tree git reads and notifies watchers after Hub file mutations. */
-  notifyFilesMutated(machineId: string, paths: readonly string[]): void;
-}
+export const gitPlugin = (o: GitOptions = {}) =>
+  defineHubPlugin(manifest, declarations, (ctx) => {
+    const cache = new CoalesceCache<unknown>({
+      ttlMs: 0,
+      maxEntries: GIT_CACHE_MAX,
+      maxBytes: o.cacheMaxBytes ?? GIT_CACHE_MAX_BYTES,
+      now: o.now,
+    });
+    watchPaths(ctx, 'repos', GitWatches, (m, signal) => ctx.open(m, gitProtocol, 'watchStream', {}, { signal }));
+    ctx.machines.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
+    ctx.dispose(() => cache.clear({ abort: true }));
+    ctx.provide(mutations, (machineId, paths) => {
+      if (!paths.length) return;
+      cache.invalidatePrefix(`${machineId}\0status\0`);
+      cache.invalidatePrefix(`${machineId}\0diffStat\0`);
+      cache.invalidatePrefix(`${machineId}\0summaries\0`);
+      cache.invalidatePrefix(`${machineId}\0blob\0`);
+      ctx.broadcast({ t: 'files_mutated', paths: paths.slice(0, 32) }, machineId);
+    });
 
-export const gitFeature = (o: GitOptions = {}): GitFeature => {
-  let onFilesMutated: ((machineId: string, paths: readonly string[]) => void) | undefined;
-  const def = defineFeature({
-    id: 'git',
-    operation: 'git',
-    settings,
-    wsEvents: WS_EVENTS,
-    errorCodes: ERROR_CODES,
-    setup(ctx) {
-      const cache = new CoalesceCache<unknown>({
-        ttlMs: 0,
-        maxEntries: GIT_CACHE_MAX,
-        maxBytes: o.cacheMaxBytes ?? GIT_CACHE_MAX_BYTES,
-        now: o.now,
-      });
-      watchPaths(ctx, 'repos', GitWatches, (m, signal) => open(m, gitProtocol, 'watchStream', {}, { signal }));
-      ctx.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
-      onFilesMutated = (machineId, paths) => {
-        if (!paths.length) return;
-        cache.invalidatePrefix(`${machineId}\0status\0`);
-        cache.invalidatePrefix(`${machineId}\0diffStat\0`);
-        cache.invalidatePrefix(`${machineId}\0summaries\0`);
-        cache.invalidatePrefix(`${machineId}\0blob\0`);
-        ctx.broadcast({ t: 'files_mutated', paths: paths.slice(0, 32) }, machineId);
-      };
+    /** Refuses a file of the hub's own state on its host (its path from
+     * the repository's top level), as the file routes do. */
+    const hubState = (c: Ctx, p: Params, action: HubFileAction = HubFileAction.Read) => {
+      if (!p.repo || !p.path) return;
+      const path = posix.join(p.repo, p.path);
+      const paths = p.path.startsWith('/') ? [path, p.path] : [path];
+      const m = c.var.machine;
+      if (
+        isLocalHubPathDenied({
+          machine: m,
 
-      /** Refuses a file of the hub's own state on its host (its path from
-       * the repository's top level), as the file routes do. */
-      const hubState = (c: Ctx, p: Params, action: HubFileAction = HubFileAction.Read) => {
-        if (!p.repo || !p.path) return;
-        const path = posix.join(p.repo, p.path);
-        const paths = p.path.startsWith('/') ? [path, p.path] : [path];
-        const m = c.var.machine;
-        if (
-          isLocalHubPathDenied({
-            machine: m,
+          action,
+          paths,
+          settingsPath: ctx.settings.path,
+        })
+      ) {
+        ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path });
+        throw forbidden();
+      }
+    };
 
-            action,
-            paths,
-            settingsPath: ctx.settings.path,
-          })
-        ) {
-          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path });
-          throw forbidden();
-        }
-      };
-
-      /** A read, shared with the same read within its TTL. */
-      const cached = async (c: Ctx, action: Read | BodyRead, p: Params) => {
-        const m = c.var.machine;
-        const key = `${m.id}\0${action}\0${canonicalParams(p)}`;
-        const res = await cache.get(key, { signal: c.req.raw.signal, ttlMs: readTtl(action, p) }, (signal) =>
-          ctx.call(m, gitProtocol, action, p, { signal }),
-        );
-        return answer(c, res);
-      };
-      for (const action of READS)
-        ctx.machineApi.get(`/${action}`, async (c) => {
-          const query = new URL(c.req.url).searchParams;
-          const p = queryParams(query);
-          if (action === 'blob') {
-            hubState(c, p);
-            if (p.source === 'index' && query.get('verify') === '1') {
-              // Never join a read started before the write. Older hubs return a bare blob.
-              const m = c.var.machine;
-              cache.invalidatePrefix(`${m.id}\0blob\0`);
-              const blob = await ctx.call(m, gitProtocol, action, p, { signal: c.req.raw.signal });
-              return answer(c, { verifiedIndex: true, blob });
-            }
+    /** A read, shared with the same read within its TTL. */
+    const cached = async (c: Ctx, action: Read | BodyRead, p: Params) => {
+      const m = c.var.machine;
+      const key = `${m.id}\0${action}\0${canonicalParams(p)}`;
+      const res = await cache.get(key, { signal: c.req.raw.signal, ttlMs: readTtl(action, p) }, (signal) =>
+        ctx.call(m, gitProtocol, action, p, { signal }),
+      );
+      return answer(c, res);
+    };
+    for (const action of READS)
+      ctx.http.machine.get(`/${action}`, async (c) => {
+        const query = new URL(c.req.url).searchParams;
+        const p = queryParams(query);
+        if (action === 'blob') {
+          hubState(c, p);
+          if (p.source === 'index' && query.get('verify') === '1') {
+            // Never join a read started before the write. Older hubs return a bare blob.
+            const m = c.var.machine;
+            cache.invalidatePrefix(`${m.id}\0blob\0`);
+            const blob = await ctx.call(m, gitProtocol, action, p, { signal: c.req.raw.signal });
+            return answer(c, { verifiedIndex: true, blob });
           }
-          return cached(c, action, p);
-        });
-
-      // A file's bytes of the index, HEAD or a revision, streamed directly
-      // without buffering or a Hub-side size cap: 304 when the client holds
-      // that blob. Older nodes that still enforce a size cap reply with
-      // tooLarge: true and send no body, which surfaces as 413.
-      ctx.machineApi.get('/raw', async (c) => {
-        const p = queryParams(new URL(c.req.url).searchParams);
-        hubState(c, p);
-        const known = TAG.exec(c.req.header('If-None-Match') ?? '')?.[1];
-        const signal = c.req.raw.signal;
-        const { result, conn } = await ctx.open(
-          c.var.machine,
-          gitProtocol,
-          'raw',
-          { repo: p.repo, path: p.path, source: p.source, parent: p.parent, ...(known ? { hash: known } : {}) },
-          { signal },
-        );
-        const follows = rawFollows(result, known);
-        if (!follows) {
-          conn.reader.release();
-          closeStream(conn.stream);
         }
-        if (!result.exists || !result.oid) throw new Fail('not_found', 404, 'the file is not in this version');
-        if (result.tooLarge) throw new Fail('too_large', 413, 'the node refused to stream a file of this size');
-        const type = contentType(p.path ?? '');
-        const headers = new Headers({
-          ETag: blobTag(result.oid),
-          'Cache-Control': 'no-cache',
-          'Content-Type': type,
-          'X-Content-Type-Options': 'nosniff',
-        });
-        // The browser's PDF viewer refuses sandboxed documents.
-        if (type !== 'application/pdf') headers.set('Content-Security-Policy', FILE_CSP);
-        if (known && result.oid === known) return new Response(null, { status: 304, headers });
-        headers.set('Content-Length', String(result.size));
-        return breakableResponse(agentBody(conn, { length: result.size }, { request: signal }), { status: 200, headers });
+        return cached(c, action, p);
       });
-      for (const action of BODY_READS) ctx.machineApi.post(`/${action}`, async (c) => cached(c, action, changeParams(await changeBody(c))));
 
-      for (const action of WRITES)
-        ctx.machineApi.post(`/${action}`, ctx.mutating(action), async (c) => {
-          const body = await changeBody(c, action === 'writeIndex' ? MAX_WRITE_INDEX_BODY : MAX_BODY);
-          const m = c.var.machine;
-          // The route's own record (git.<action>) says how the request
-          // ended; this one also what it changed.
-          const done = (ok: boolean, code?: string) =>
-            ctx.audit.log(c.var.who, `git.${action}.done`, { ...auditFields(body), machine: m.id, ok, ...(code ? { code } : {}) });
-          try {
-            const p = changeParams(body);
-            if (action === 'writeIndex') hubState(c, p, HubFileAction.Write);
-            const op = action === 'writeIndex' && p.expectedMode && !p.force ? 'writeIndexChecked' : action;
-            const r = await ctx.call(m, gitProtocol, op, p, { signal: c.req.raw.signal });
-            cache.invalidatePrefix(`${m.id}\0`);
-            ctx.broadcast({ t: 'mutated', repo: typeof body.repo === 'string' ? body.repo : undefined, action }, m.id);
-            done(true);
-            return answer(c, r);
-          } catch (e) {
-            cache.invalidatePrefix(`${m.id}\0`);
-            if (action === 'writeIndex' && e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
-              done(false, 'outdated');
-              throw new Fail('outdated', 400, "the machine's node cannot verify the index mode");
-            }
-            const remappedStatus = action === 'writeIndex' && e instanceof Fail ? WRITE_INDEX_STATUS_BY_CODE[e.code] : undefined;
-            const err =
-              remappedStatus !== undefined && e instanceof Fail ? new Fail(e.code, remappedStatus, e.message, { detail: e.detail }) : e;
-            done(false, codeOf(err));
-            throw err;
+    // A file's bytes of the index, HEAD or a revision, streamed directly
+    // without buffering or a Hub-side size cap: 304 when the client holds
+    // that blob. Older nodes that still enforce a size cap reply with
+    // tooLarge: true and send no body, which surfaces as 413.
+    ctx.http.machine.get('/raw', async (c) => {
+      const p = queryParams(new URL(c.req.url).searchParams);
+      hubState(c, p);
+      const known = TAG.exec(c.req.header('If-None-Match') ?? '')?.[1];
+      const signal = c.req.raw.signal;
+      const { result, conn } = await ctx.open(
+        c.var.machine,
+        gitProtocol,
+        'raw',
+        { repo: p.repo, path: p.path, source: p.source, parent: p.parent, ...(known ? { hash: known } : {}) },
+        { signal },
+      );
+      const follows = rawFollows(result, known);
+      if (!follows) {
+        conn.reader.release();
+        closeStream(conn.stream);
+      }
+      if (!result.exists || !result.oid) throw new Fail('not_found', 404, 'the file is not in this version');
+      if (result.tooLarge) throw new Fail('too_large', 413, 'the node refused to stream a file of this size');
+      const type = contentType(p.path ?? '');
+      const headers = new Headers({
+        ETag: blobTag(result.oid),
+        'Cache-Control': 'no-cache',
+        'Content-Type': type,
+        'X-Content-Type-Options': 'nosniff',
+      });
+      // The browser's PDF viewer refuses sandboxed documents.
+      if (type !== 'application/pdf') headers.set('Content-Security-Policy', FILE_CSP);
+      if (known && result.oid === known) return new Response(null, { status: 304, headers });
+      headers.set('Content-Length', String(result.size));
+      return new Response(agentBody(conn, { length: result.size }, { request: signal }), { status: 200, headers });
+    });
+    for (const action of BODY_READS) ctx.http.machine.post(`/${action}`, async (c) => cached(c, action, changeParams(await changeBody(c))));
+
+    for (const action of WRITES)
+      ctx.http.machine.post(`/${action}`, async (c) => {
+        const body = await changeBody(c, action === 'writeIndex' ? MAX_WRITE_INDEX_BODY : MAX_BODY);
+        const m = c.var.machine;
+        // The route's own record (git.<action>) says how the request
+        // ended; this one also what it changed.
+        const done = (ok: boolean, code?: string) =>
+          ctx.audit.log(c.var.who, `git.${action}.done`, { ...auditFields(body), machine: m.id, ok, ...(code ? { code } : {}) });
+        try {
+          const p = changeParams(body);
+          if (action === 'writeIndex') hubState(c, p, HubFileAction.Write);
+          const op = action === 'writeIndex' && p.expectedMode && !p.force ? 'writeIndexChecked' : action;
+          const r = await ctx.call(m, gitProtocol, op, p, { signal: c.req.raw.signal });
+          cache.invalidatePrefix(`${m.id}\0`);
+          ctx.broadcast({ t: 'mutated', repo: typeof body.repo === 'string' ? body.repo : undefined, action }, m.id);
+          done(true);
+          return answer(c, r);
+        } catch (e) {
+          cache.invalidatePrefix(`${m.id}\0`);
+          if (action === 'writeIndex' && e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
+            done(false, 'outdated');
+            throw new Fail('outdated', 400, "the machine's node cannot verify the index mode");
           }
-        });
-    },
+          const remappedStatus = action === 'writeIndex' && e instanceof Fail ? WRITE_INDEX_STATUS_BY_CODE[e.code] : undefined;
+          const err =
+            remappedStatus !== undefined && e instanceof Fail ? new Fail(e.code, remappedStatus, e.message, { detail: e.detail }) : e;
+          done(false, codeOf(err));
+          throw err;
+        }
+      });
   });
-  return {
-    ...def,
-    notifyFilesMutated: (machineId, paths) => onFilesMutated?.(machineId, paths),
-  };
-};

@@ -1,7 +1,7 @@
 // Shared catalog/release staleness comparison for in-flight AI model and
 // runtime downloads (models/manager.ts and native/runtime-manager.ts).
-import { aiRuntimeUrlOf, type AiRuntimePlatform, type AiRuntimeRelease } from '../../../backend/shared/ai-runtime/manifest.ts';
-import type { CatalogModel } from '../../../backend/shared/artifacts/model-catalog.ts';
+import { aiRuntimeUrlOf, type AiRuntimePlatform, type AiRuntimeRelease } from '../../../backend/plugin-api/ai-runtime.ts';
+import type { CatalogModel } from '../../../backend/plugin-api/models.ts';
 
 export interface PinnedFileSpec {
   readonly key: string;

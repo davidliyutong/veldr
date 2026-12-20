@@ -15,11 +15,13 @@ import { Guard } from '#kernel/http/guard.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
 import { memoryAudit, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { settingsPath } from '#kernel/config/paths.ts';
-import { hubModules } from '#kernel/config/registry.ts';
-import type { FeatureDef } from '#kernel/feature.ts';
+import { defineHubPlugin } from '#kernel/plugins/plugin.ts';
+import { states } from '../../../plugins/chat/hub/contract.ts';
+import { layouts, type Layouts } from '../../../plugins/terminals/hub/contract.ts';
+import { restartRequest } from '../../../packages/hub-contract/src/plugins.ts';
 import { payloads as payloadsOf } from '#kernel/payloads.ts';
 import { rig } from '../../../plugins/terminals/tests/fixtures/testing.ts';
-import { composeHub, hubFeatures, phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
+import { composeHub, phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
 
 describe('selectSpecs', () => {
   const ssh = (id: string, label = id, target = id): Spec => ({ id, label, kind: 'ssh', target, enabled: true });
@@ -55,7 +57,7 @@ describe('phoneNotifications', () => {
     const phone = devices.register({ pubkey: generateX25519KeyPair().publicKey, name: 'iPhone', deviceClass: 'mobile' });
     devices.setPushKey(phone.id, (await generateHpkeKeyPair()).publicKeyB64Url);
     const sent: string[] = [];
-    const start = (options: Pick<Options, 'machines' | 'chat' | 'terminals' | 'now' | 'online'>) =>
+    const start = (options: Pick<Options, 'machines' | 'plugins' | 'now' | 'online'>) =>
       phoneNotifications({
         hubId: 'hub_1',
         hubName: () => 'studio',
@@ -72,23 +74,41 @@ describe('phoneNotifications', () => {
     return { devices, phone, sent, start };
   }
 
-  async function chatNotes(terminals?: Options['terminals']) {
+  async function chatNotes(terminals?: Omit<Layouts, 'observe'>) {
     const { devices, phone, sent, start } = await phoneRelay();
     devices.setPushRoute(phone.id, 'rt_1');
     const machines = testMachines([sshSpec('m1', 'gpu', 'GPU Box')]);
     let statesListener: ((m: string, states: readonly { id: string; seq: number }[]) => void) | undefined;
-    const stop = start({
-      machines,
-      terminals,
-      now: () => 1_700_000_000_000,
-      chat: {
-        onStates: (fn) => {
+    const chat = defineHubPlugin({ id: 'chat', order: 1, hub: { provides: ['states'] } }, { id: 'chat', routes: [] }, (ctx) => {
+      ctx.provide(states, {
+        onStates(fn) {
           statesListener = fn as typeof statesListener;
-          return () => (statesListener = undefined);
+          return () => {
+            statesListener = undefined;
+          };
         },
-      },
+      });
     });
+    const terms = defineHubPlugin(
+      { id: 'terminals', order: 2, hub: { toggle: false, provides: ['layouts'] } },
+      { id: 'terminals', toggle: false, routes: [] },
+      (ctx) => {
+        ctx.provide(layouts, { ...terminals!, observe: () => () => {} });
+      },
+    );
+    const t = testHub({ machines, catalog: terminals ? [chat, terms] : [chat] });
+    await t.hub.ready;
+    const plugins = t.hub.plugins;
+    const stop = start({ machines, plugins, now: () => 1_700_000_000_000 });
     return {
+      get listener() {
+        return statesListener;
+      },
+      toggle: (on: boolean) => t.setSetting('plugins.chat.enabled', on),
+      async restart() {
+        expect(plugins.restart(restartRequest(plugins.document()))).toHaveProperty('restart');
+        await plugins.idle();
+      },
       note(chat: string, seq: number, status: string) {
         statesListener!('m1', [{ id: chat, seq }]);
         machines.publishAgent({
@@ -101,8 +121,10 @@ describe('phoneNotifications', () => {
         await waitFor(`${n} notifications`, () => sent.length >= n);
         return sent;
       },
-      stop() {
+      async stop() {
         stop();
+        await plugins.shutdown(AbortSignal.timeout(1000));
+        t.hub.presence.close();
         expect(statesListener).toBeUndefined();
       },
     };
@@ -114,7 +136,7 @@ describe('phoneNotifications', () => {
       note('c1', 4, 'blocked');
       expect(await sentUntil(1)).toEqual(['chat.hub_1.m1.c1.blocked.4']);
     } finally {
-      stop();
+      await stop();
     }
   });
 
@@ -159,9 +181,44 @@ describe('phoneNotifications', () => {
       expect((await sentUntil(3)).at(-1)).toBe('chat.hub_1.m1.c2.blocked.9');
       expect(reads).toEqual(['m1/layout', 'm1/layout']);
     } finally {
-      stop();
+      await stop();
     }
     expect(docListener).toBeUndefined();
+  });
+
+  test('chat can leave independently, then both providers rebind on restart', async () => {
+    let layoutsListener: ((m: string, name?: string) => void) | undefined;
+    const t = await chatNotes({
+      readDoc: async () => ({ doc: {}, watched: true }),
+      onDocChange(fn) {
+        layoutsListener = fn;
+        return () => {
+          layoutsListener = undefined;
+        };
+      },
+    });
+    try {
+      const original = layoutsListener;
+      const chat = t.listener;
+      expect(original).toBeFunction();
+      expect(chat).toBeFunction();
+      await t.toggle(false);
+      expect(t.listener).toBeUndefined();
+      expect(layoutsListener).toBe(original);
+      await t.toggle(true);
+      expect(t.listener).not.toBe(chat);
+      const rebound = t.listener;
+      expect(rebound).toBeFunction();
+      await t.restart();
+      expect(t.listener).not.toBe(rebound);
+      expect(layoutsListener).not.toBe(original);
+      expect(layoutsListener).toBeFunction();
+      t.note('rebound', 6, 'done');
+      expect(await t.sentUntil(1)).toEqual(['chat.hub_1.m1.rebound.done.6']);
+    } finally {
+      await t.stop();
+    }
+    expect(layoutsListener).toBeUndefined();
   });
 
   // A phone's lock-screen notifications need a terminal agent detected while
@@ -174,7 +231,7 @@ describe('phoneNotifications', () => {
       options: { timing: { idleMs: 5 } },
       sim: (s) => (s.onDetect = () => [{ terminal: 't1', agent: 'claude', status: 'working' }]),
     });
-    const stop = start({ online: () => [], machines: r.machines, terminals: r.feature });
+    const stop = start({ online: () => [], machines: r.machines, plugins: r.tc.hub.plugins });
     try {
       // No target: the machine is not followed.
       await new Promise((r) => setTimeout(r, 0));
@@ -204,39 +261,6 @@ describe('phoneNotifications', () => {
   });
 });
 
-// A headless hub is the built-in one without windows (docs/architecture.md):
-// whatever a host passes for resources of its own (the desktop app's AI
-// runtime and its proofs' key), the features, their settings and their
-// routes are the same, so no feature reaches one kind of hub alone.
-test('a headless hub has every feature, setting and route of the built-in one', () => {
-  const payloads = payloadsOf({ files: { get: async () => null } });
-  const shape = (features: FeatureDef[]) => ({
-    features: features.map((f) => f.id),
-    settings: hubModules(features).flatMap((m) => Object.keys(m.settings ?? {})),
-    routes: testHub({ features })
-      .hub.http.app.routes.map((r) => `${r.method} ${r.path}`)
-      .sort(),
-  });
-  const codeServer = { seedDirs: [], idle: 0 };
-  const headless = hubFeatures({
-    payloads,
-    controlDir: '/nonexistent',
-    verifyKey: '',
-    codeServer,
-    chatSdk: { seedDirs: [] },
-    ai: { seedDirs: [] },
-  });
-  const builtIn = hubFeatures({
-    payloads,
-    controlDir: '/nonexistent',
-    verifyKey: 'desktop-proof-key',
-    codeServer: { ...codeServer, idle: 20 * 60_000 },
-    chatSdk: { seedDirs: [] },
-    ai: { runtimeDir: '/nonexistent/ai-runtime', seedDirs: [] },
-  });
-  expect(shape(headless)).toEqual(shape(builtIn));
-});
-
 test('composeHub prunes aged unreferenced staged temp files on startup', async () => {
   const home = tempDir('compose-prune-');
   const prevHome = process.env.HOME;
@@ -261,7 +285,7 @@ test('composeHub prunes aged unreferenced staged temp files on startup', async (
     const logs: string[] = [];
     const composed = composeHub({
       nodeInstance: 'dev',
-      features: [],
+      catalog: [],
       payloads: payloadsOf({ files: { get: async () => null } }),
       controlDir: '',
       localMachineOnly: true,

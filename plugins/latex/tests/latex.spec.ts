@@ -1,3 +1,4 @@
+import { switchHot } from '../../../e2e/harness/settings.ts';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, expect } from '../../../e2e/harness/fixtures';
@@ -50,7 +51,7 @@ test('Open with LaTeX Studio uses the live editor and disabling it keeps text ed
     await app.getByRole('button', { name: 'Show LaTeX Studio', exact: true }).click({ timeout: 5000 });
     await expect(panel).toBeVisible();
     await app.getByRole('button', { name: 'Show source', exact: true }).click();
-    await instance.api('PUT', '/api/settings', { key: 'plugins.latex.enabled', value: false });
+    await switchHot(instance, 'latex', false);
     await expect(panel).toHaveCount(0);
     await expect(app.locator('.companion-switch')).toHaveCount(0);
     await expect(editor).toContainText('cite');

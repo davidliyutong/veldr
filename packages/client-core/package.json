@@ -20,6 +20,12 @@
     "./fileUrl": "./src/fileUrl.ts",
     "./textFind": "./src/textFind.ts",
     "./domFind": "./src/domFind.ts",
-    "./agents": "./src/agents.ts"
-  }
+    "./agents": "./src/agents.ts",
+    "./plugins": "./src/plugins.ts"
+  },
+  "dependencies": {
+    "@workspace/hub-contract": "link:../hub-contract",
+    "zod": "4.6.7"
+  },
+  "packageManager": "pnpm@12.8.1"
 }

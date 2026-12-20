@@ -160,6 +160,21 @@
   font-size: var(--fs-lg);
   font-weight: 600;
 }
+.settings-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 24px;
+  margin: 4px 0;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}
+.settings-facts dt {
+  color: var(--fg-dim);
+}
+.settings-facts dd {
+  margin: 0;
+}
+
 .settings-group {
   margin: 22px 0 2px;
   font-size: var(--fs-sm);
@@ -242,26 +257,6 @@
 }
 .setting-title {
   font-weight: 600;
-}
-.setting-scope-badge {
-  font-size: var(--fs-xs);
-  line-height: 1.45;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  color: var(--fg-mute);
-  background: var(--bg-1);
-  white-space: nowrap;
-}
-.setting-scope-badge.setting-scope-ui {
-  border-color: var(--line-2);
-  color: var(--fg-dim);
-  background: var(--bg-2);
-}
-.setting-scope-badge.setting-scope-backend {
-  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
-  color: var(--accent);
-  background: var(--accent-soft);
 }
 /* Expanded unified settings search groups (pages, plugins, shortcuts). */
 .settings-search-group {
@@ -415,13 +410,6 @@
   font-size: var(--fs-md);
   line-height: 1.45;
   max-width: 46rem;
-}
-.setting-control {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 4px;
-  min-width: 0;
 }
 .row-gap {
   gap: 8px;

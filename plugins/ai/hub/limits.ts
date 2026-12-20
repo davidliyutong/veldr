@@ -1,7 +1,7 @@
 // Concurrency lanes, timeouts, output token caps and linked abort signals for
 // Hub AI Assistant tasks. Every limit is injected with safe defaults so tests
 // can override timings without module-level mutable state.
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { AiTaskKind } from '../protocol.ts';
 
 export interface AiLimits {

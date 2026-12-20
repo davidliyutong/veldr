@@ -8,38 +8,9 @@ import {
   DETACHED_MIN_HEIGHT,
   DETACHED_MIN_WIDTH,
   menuDisabledFor,
-  parseOpenTabRequest,
   pointInBounds,
 } from './detached';
 import { menuCommands } from './menu';
-
-test('validates and clamps open-tab requests while rejecting malformed inputs', () => {
-  assert.equal(parseOpenTabRequest(null), undefined);
-  assert.equal(parseOpenTabRequest({ m: '', pane: 't1' }), undefined);
-  assert.equal(parseOpenTabRequest({ m: 'local', pane: 'bad pane' }), undefined);
-  assert.equal(parseOpenTabRequest({ m: 'local?x=1', pane: 't1' }), undefined);
-  assert.deepEqual(parseOpenTabRequest({ m: 'local', pane: 'view:abc-123' }), { m: 'local', pane: 'view:abc-123' });
-  assert.deepEqual(
-    parseOpenTabRequest({
-      m: 'ssh-1',
-      pane: 'code:c1',
-      x: 120.4,
-      y: -50.6,
-      width: 100,
-      height: 9999,
-      title: '  README.md  ',
-    }),
-    {
-      m: 'ssh-1',
-      pane: 'code:c1',
-      x: 120,
-      y: -51,
-      width: DETACHED_MIN_WIDTH,
-      height: 2160,
-      title: 'README.md',
-    },
-  );
-});
 
 test('clamps window bounds to the display workArea including secondary monitors', () => {
   const workArea = { x: -1920, y: 0, width: 1920, height: 1080 };

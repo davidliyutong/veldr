@@ -4,9 +4,10 @@
 // whose version check here is an assertion. The workspace set has its own
 // concurrency check.
 import { randomBytes } from 'node:crypto';
+import { trackMachines, unbindMachine } from './machines.ts';
 import type { SQLInputValue } from 'node:sqlite';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { hubDBBeside, sharedFeature, type DB } from '../../../backend/shared/store/index.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { exists, hubDBBeside, withShared, sharedFeature, type DB } from '../../../backend/plugin-api/store.ts';
 import {
   DEFAULT_WHITEBOARD_DATA,
   normalizeWorkspaces,
@@ -56,9 +57,49 @@ const MIGRATIONS = [
    ALTER TABLE whiteboards ADD COLUMN bindings_version INTEGER NOT NULL DEFAULT 1;`,
 ];
 
-/** The shared hub database beside settingsFile, or "" when settings are in memory. */
-export function whiteboardHubDBFile(settingsFile: string): string {
-  return hubDBBeside(settingsFile, 'settings');
+// The source stays locked until the destination is durable. After an
+// interrupted handoff a row can exist in both databases. Only an exact
+// match may be treated as a completed copy.
+function moveBoards(settingsFile: string, file: string) {
+  const source = hubDBBeside(settingsFile, 'settings');
+  if (!source || !exists(source)) return;
+  withShared(source, (old) => {
+    const hasBoards = () => !!old.get('SELECT 1 FROM store_features WHERE feature=?', FEATURE);
+    if (!hasBoards()) return;
+    old.durable(() => {
+      if (!hasBoards()) return;
+      old.migrate(FEATURE, MIGRATIONS);
+      withShared(file, (db) =>
+        db.durable(() => {
+          db.migrate(FEATURE, MIGRATIONS);
+          for (const [table, columns] of [
+            ['whiteboards', 'id,title,data,bytes,version,created_at,updated_at,revision,bindings_version'],
+            ['whiteboard_workspaces', 'board_id,machine,workspace,bound_at'],
+          ] as const) {
+            const keys = columns.split(',');
+            const insert = db.prepare('INSERT INTO ' + table + ' (' + columns + ') VALUES (' + keys.map(() => '?').join(',') + ')');
+            const copied = db.prepare('SELECT 1 FROM ' + table + ' WHERE ' + keys.map((key) => key + '=?').join(' AND '));
+            for (const row of old.prepare('SELECT ' + columns + ' FROM ' + table).iterate()) {
+              const values = keys.map((key) => row[key]!);
+              if (!copied.get(...values)) insert.run(...values);
+            }
+          }
+        }),
+      );
+      old.exec('DROP TABLE whiteboard_workspaces; DROP TABLE whiteboards;');
+      old.run('DELETE FROM store_features WHERE feature=?', FEATURE);
+    });
+  });
+}
+
+export function prepareBoardStorage(settingsFile: string, file: string) {
+  moveBoards(settingsFile, file);
+  withShared(file, (db) =>
+    db.durable(() => {
+      db.migrate(FEATURE, MIGRATIONS);
+      trackMachines(db);
+    }),
+  );
 }
 
 function serializeData(data: WhiteboardData): { json: string; bytes: number } {
@@ -394,14 +435,8 @@ export class WhiteboardStore {
 
   forgetMachine(machine: string): number {
     return this.#use((db, writable) => {
-      if (!writable) return 0;
-      return db.update(() => {
-        db.run(
-          'UPDATE whiteboards SET revision = revision + 1, bindings_version = bindings_version + 1 WHERE id IN (SELECT board_id FROM whiteboard_workspaces WHERE machine = ?)',
-          machine,
-        );
-        return Number(db.run('DELETE FROM whiteboard_workspaces WHERE machine = ?', machine).changes);
-      });
+      if (!writable) throw new Fail('read_only', 403);
+      return unbindMachine(db, machine);
     });
   }
 }

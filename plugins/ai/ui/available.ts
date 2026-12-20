@@ -1,4 +1,5 @@
-// Shared by lazy commands, editor actions and push-to-talk.
-import { useSettings } from '@host/settings';
+import { uiAvailable, useUiAvailable } from '@host/desktop';
 
-export const dictationAvailable = (): boolean => Boolean(useSettings.getState().values['purpose.ai.speech']?.value);
+// The backend model of a remote window belongs to a different computer.
+export const dictationAvailable = () => uiAvailable('speech');
+export const useDictationAvailable = () => useUiAvailable('speech');

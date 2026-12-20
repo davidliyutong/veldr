@@ -21,13 +21,14 @@ import { existsSync, readdirSync, readFileSync, mkdtempSync, rmSync, writeFileSy
 import { join, posix, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clientPackages } from './client-boundaries.mts';
+import { SUITES } from './test-all.ts';
 import { pluginDesktopTestFiles, pluginTestFiles, pluginUiTestFiles } from '../backend/scripts/hubtests.ts';
 import {
   backendSource,
   hostExports,
   pluginBuild,
   pluginDesktopSource,
-  rendererBuildFiles,
+  rendererBuild,
   rendererSource as webSource,
   workspaceExports,
 } from './lib/workspace.mts';
@@ -391,7 +392,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
     if (changedFiles.some((f) => f.startsWith('spec/allowlists/'))) {
       for (const t of walkTests(resolve(root, 'backend/scripts'), root)) backendExtraTests.add(t);
     }
-    if (changedFiles.some((f) => f.startsWith('spec/hub-api/'))) {
+    if (changedFiles.some((f) => f.startsWith('spec/hub-api/') || /^plugins\/[^/]+\/hub-api\.json$/.test(f))) {
       if (existing('backend/scripts/hub-api.test.ts')) backendExtraTests.add('backend/scripts/hub-api.test.ts');
       for (const t of findTestsReferencing(['backend/scripts'], ['spec/hub-api/'], root)) {
         backendExtraTests.add(t);
@@ -505,7 +506,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
     changedFiles.find(
       (f) =>
         f === 'renderer/package.json' ||
-        rendererBuildFiles.includes(f) ||
+        (rendererBuild(f) && !pluginBuild(f)) ||
         f === 'renderer/pnpm-lock.yaml' ||
         (/^renderer\/tsconfig[^/]*\.json$/.test(f) && f !== 'renderer/tsconfig.packages-tests.json') ||
         /^renderer\/src\/__tests__\/setup(?:\.[^/]+)?\.tsx?$/.test(f) ||
@@ -575,7 +576,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
     if (changedFiles.some((f) => f.startsWith('spec/allowlists/') || f.startsWith('renderer/src/__tests__/testdata/'))) {
       if (existing('renderer/src/__tests__/cssOwnership.test.ts')) extraWebTests.add('renderer/src/__tests__/cssOwnership.test.ts');
     }
-    if (changedFiles.some((f) => f.startsWith('spec/hub-api/'))) {
+    if (changedFiles.some((f) => f.startsWith('spec/hub-api/') || /^plugins\/[^/]+\/hub-api\.json$/.test(f))) {
       if (existing('renderer/src/__tests__/api.test.ts')) extraWebTests.add('renderer/src/__tests__/api.test.ts');
       for (const t of findTestsReferencing(['renderer/src', 'plugins'], ['spec/hub-api/'], root)) {
         if (!webSource(t)) continue;
@@ -855,18 +856,8 @@ async function executeSelection(
 ) {
   const env = buildTestEnv(extended);
 
-  const pkgDirMap: Record<ChangedSuiteId, string> = {
-    backend: resolve(root, 'backend'),
-    packages: resolve(root, 'renderer'),
-    web: resolve(root, 'renderer'),
-    desktop: resolve(root, 'desktop'),
-    site: resolve(root, 'site'),
-    mobile: resolve(root, 'mobile'),
-    cloud: resolve(root, 'cloud'),
-    'cloud-web': resolve(root, 'cloud/web'),
-    scripts: root,
-  };
-  const pkgDir = pkgDirMap[sel.suite];
+  const spec = SUITES[sel.suite];
+  const pkgDir = resolve(root, spec.dir);
 
   let counts: { passed: number; failed: number; skipped: number } | undefined;
   const runCmd = async (cmd: string[]): Promise<number> => {
@@ -874,9 +865,8 @@ async function executeSelection(
     try {
       const report = dir && join(dir, 'results.xml');
       if (report) {
-        if (sel.suite === 'desktop') env.NODE_TEST_JUNIT_OUT = report;
-        else if (sel.suite === 'packages' || sel.suite === 'web' || sel.suite === 'mobile' || sel.suite === 'cloud-web')
-          cmd.push('--reporter=default', '--reporter=junit', '--outputFile.junit=' + report);
+        if (spec.kind === 'desktop') env.NODE_TEST_JUNIT_OUT = report;
+        else if (spec.kind === 'vitest') cmd.push('--reporter=default', '--reporter=junit', '--outputFile.junit=' + report);
         else cmd.splice(2, 0, '--reporter=junit', '--reporter-outfile=' + report);
       }
       const proc = Bun.spawn(cmd, { cwd: pkgDir, stdout: 'inherit', stderr: 'inherit', env });
@@ -901,17 +891,17 @@ async function executeSelection(
   const started = performance.now();
   let exitCode = 0;
 
-  if (sel.suite === 'backend' || sel.suite === 'site' || sel.suite === 'cloud' || sel.suite === 'scripts') {
+  if (spec.kind === 'bun') {
     const useParallel = sel.suite === 'backend' && backendParallel > 1 && (sel.mode === 'full' || sel.tests.length > 1);
     const parallelArgs = useParallel ? [`--parallel=${backendParallel}`] : [];
     if (sel.mode === 'full') {
-      const entry = sel.suite === 'cloud' ? ['test/'] : [];
-      exitCode = await runCmd([process.execPath, 'test', ...parallelArgs, ...entry]);
+      // The backend runner also discovers tests in independent plugin trees.
+      exitCode = await runCmd([process.execPath, ...(spec.bunScript ?? ['test']), ...parallelArgs, ...(spec.bunEntry ?? [])]);
     } else {
       const relFiles = sel.tests.map((t) => toPkgRelPath(t, pkgDir, root));
       exitCode = await runCmd([process.execPath, 'test', ...parallelArgs, '--pass-with-no-tests', ...relFiles]);
     }
-  } else if (sel.suite === 'desktop') {
+  } else if (spec.kind === 'desktop') {
     const nodeExe = resolveNodeExe();
     if (sel.mode === 'full') {
       exitCode = await runCmd([nodeExe, 'test.mjs']);
@@ -922,7 +912,7 @@ async function executeSelection(
   } else {
     // Vitest suites: packages, web, mobile, cloud-web
     const vitestBase = resolveVitestCmd(pkgDir);
-    const configArgs = sel.suite === 'packages' ? ['--config', 'vitest.packages.config.ts'] : [];
+    const configArgs = spec.vitestConfig ? ['--config', spec.vitestConfig] : [];
     if (sel.mode === 'full') {
       exitCode = await runCmd([...vitestBase, 'run', ...configArgs]);
     } else if (sel.mode === 'vitest-related') {

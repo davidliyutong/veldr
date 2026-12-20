@@ -18,9 +18,17 @@ The terminal plugin publishes program menus, pane naming and tab icons together.
 
 The desktop, hub and node assemble their catalogs from the same packages in their own dependency order. State workers use the same declarations but load in a separate thread so the worker does not initialize the hub. Adding a desktop preview must not reorder machine startup. Resolve conflicting claims before publishing anything. Validate the entire catalog before retiring any registration. If cleanup triggers another installation, only the final request can publish its catalog. Startup belongs to the window, so a replacement catalog must start its background plugins even if the window has already opened.
 
-### Compiled in, never loaded at run time
+### Trusted code and live membership
 
-Only code selected at build time may execute in the renderer. Loading arbitrary code there would give it the user’s reach through the desktop bridge.
+The build supplies linked services and a [directory of ZIP packages](../reference.md#plugin-packages). Availability, installation and activation are independent. A new project joins the directory without acquiring permission to install itself. Only the build can select defaults. Their dependency graph must close over other defaults and linked services, so startup never searches a user directory for executable code. Upgrades follow only installations still owned by the application. A removal or manual replacement survives a new build, even if its bytes later coincide with a shipped release. In a development window, source hot updates apply only to a matching shipped package.
+
+The workbench SDK follows the host API version. Its public modules and offline third-party libraries must remain available in a build without any default packages. The host supplies shared service identities and serves worker scripts, fonts and styles locally so installed code can use them under the same content security policy. Each package declares the libraries it needs. Its UI order follows its installed manifest, including when module downloads finish out of order.
+
+A package declares its contributions as data so the core can reject incompatible versions and conflicting claims before withdrawal. Settings and the CLI share one writer per host and namespace. Signing the exact manifest binds all executable digests without making ZIP compression or timestamps part of the publisher’s identity. The first accepted signing key pins subsequent updates, including a queued replacement. A change of publisher requires an explicit removal and new trust decision. An unsigned exception applies only to the reviewed set of ZIP digests. A pending replacement preserves its predecessor for as long as the old handlers need it. Keep saved settings and keyboard rules after removal so an installation can recover the user's choices.
+
+The workspace hub owns the machine selection. [Nodes](39-nodes.md) can already run programs for that hub, so requiring another installation per machine would introduce conflicting sources of truth. A paired desktop keeps its own trust decision for UI and local extension code. Only an exact local digest can provide that side of a workspace package. A captured command waits for its own registration and expires when it leaves.
+
+Keep DOM, editor and command operations in the workbench. A local Extension Host can manage work independently through a direct window port. Workspace extensions share a separate child of the selected hub so machine credentials, sessions and request admission stay with the hub. The process boundary contains a crash but gives trusted code no security sandbox. A host loss invalidates the affected bindings and their required consumers. Limit automatic restarts so a broken extension cannot keep spawning processes.
 
 ### Desktop plugin entry
 
@@ -28,7 +36,31 @@ Compiled-in desktop plugins attach through one generated catalog (`manifest.json
 
 ### Host context
 
-Each host exposes the operations its contributors need. Declaring a route establishes ownership. All compiled contributions run as part of the host.
+Each host exposes the operations its contributors need. An extension receives request identities and typed asynchronous operations. The host retains the live page, machine and cancellation handles. A callback from a previous activation cannot reach a replacement even if both use the same plugin ID.
+
+### Hub plugin lifetimes
+
+A registered plugin owns its declarations even when disabled. A batch removes IDs before adding them, so a same-ID replacement is explicit. Validate both the immediate catalog and any post-restart catalog before withdrawing an owner. Reject duplicates, conflicts and unavailable implementations as a batch. Hot removal drains the old activation before dropping its reservations. Connected pages and consumers of declarative contributions follow the new catalog. Preserve saved values when their definitions leave so reinstallation can recover them.
+
+An active reload plugin keeps its old implementation and reservations until the operator confirms a restart. The document marks pending replacement or removal. The catalog revision also changes when a replacement leaves the IDs and switches unchanged, so an earlier confirmation cannot apply a different update. An inactive route must refuse a request before looking up a machine or auditing a mutation. Preserve the protocol's own correlation fields on rejection so a waiting client can finish its request.
+
+Installation resolves missing required plugins transitively. A compatible built-in source takes precedence so a folder cannot silently override a bundled provider. Other sources compete by compatible version, with directory order breaking ties. Existing releases are fixed until the user reviews a separate update. Validate both sides of a pending restart. A disabled consumer can still be installed and needs its dependencies to remain installed. Only consumers selected to run prevent a provider being switched off. Hand-edited settings can leave a consumer blocked until its provider returns.
+
+Only required dependencies determine activation order. A consumer waits for their services. An optional service can disappear, and asking for it never starts the provider. A wire contract alone implies neither relationship. Providers export exact files per side. Machine code cannot acquire hub services through a shared module. Checked relative imports into `backend/plugin-api/` let sibling plugin sources and standalone backend builds resolve the same modules.
+
+Activation prepares a read-only view and stages registrations. Validate the complete candidate before publishing it in one synchronous exchange. Only then notify subscribers, attach already connected pages and start background work. Bind these operations to the activation, including its generation and sequence. An extension point keeps contributions independently of the consumer's presence. The contribution's lifetime belongs to its author.
+
+Withdraw admission first, cancel work, drain leases and only then dispose in reverse order. A returned stream holds its lease until closure. An optional service call or contribution holds both participants until the work ends, even if cancellation is ignored. Discard a late result after either binding changes. Retire consumers before required providers and finish shutdown before disconnecting machines. A temporary plugin restart must preserve user state that an explicit switch-off revokes.
+
+If preparation or retirement cannot settle within its budget, a second instance could corrupt shared state. Prevent reactivation for the rest of this boot, including outstanding counterparties and their required providers. Preserve resources they might still use. A working provider can continue serving until its own retirement. Late completion cannot clear the block. Recovery requires restarting the hub process.
+
+Hot switches take effect as the hub reconciles the saved selection. Workspace packages with additional entry points default to reload. A plugin whose parts all follow the effective registration may opt into hot replacement. **Turning off a reload plugin leaves it serving until a restart.** Clients follow the [effective state](../reference.md#hub-plugins) independently of the saved switch. A failed activation stays failed until a new attempt is requested.
+
+Restart the plugin generation and its workspace child together so no consumer retains a previous generation. Keep the hub process and machine sessions alive. Validate the affected hub, boot, catalog revision, generation and complete reload selection on admission. Identical in-flight requests share a restart. At its turn, apply the confirmed selection alongside the current hot switches. Later reload edits still need confirmation. Read current state after a lost reply. A remote window cannot use local UI authority to restart a hub.
+
+Machine removal needs positive evidence. A missing machine can result from a temporary filter or a damaged file. Record cleanup with the registry change and prevent ID reuse until all persistent owners acknowledge it, even if their features are off. Retain historical evidence.
+
+For ZIPs with machine-linked data, the hub remembers which plugin stores need a removal even after uninstall. The plugin installs its cleanup as a SQLite trigger in its private database. The maintenance worker records a machine removal without importing any plugin code. If the first open has yet to create the schema, the plugin consumes those records before serving data. This prevents stale bindings from following a reused machine ID.
 
 ### No generic exec on machines
 

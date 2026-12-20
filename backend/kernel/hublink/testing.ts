@@ -1,8 +1,11 @@
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
+import { hostRoutes } from '#hosts/common/compose.ts';
+import { extensions } from '#hosts/common/source-fixtures.ts';
+import { testExtensionHost } from '../plugins/extensions/testing.ts';
+import { builtins } from '#hosts/common/source-fixtures.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Access } from '../access/index.ts';
 import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
+import { catalogModules } from '../config/registry.ts';
 import { Settings } from '../config/settings/index.ts';
 import { ephemeralHubIdentity } from '../devices/index.ts';
 import { createHub } from '../hub.ts';
@@ -31,15 +34,28 @@ export function testHublink(
   const { audit, records } = memoryAudit();
   const access = new Access({ audit, now: opts.now });
   const identity = ephemeralHubIdentity();
-  const features = describedFeatures().map((f) => (f.dialForward && opts.dialForward ? { ...f, dialForward: opts.dialForward } : f));
-  const settings = new Settings('', { modules: hubModules(features), flags: opts.flags });
+  const features = builtins().map((f) =>
+    'load' in f && f.declarations().forward && opts.dialForward
+      ? {
+          ...f,
+          load: async () => ({
+            activate: async (ctx: import('../plugins/runtime.ts').Context) => {
+              const local = await f.load();
+              await local.activate({ ...ctx, forward: () => ctx.forward(opts.dialForward!) });
+            },
+          }),
+        }
+      : f,
+  );
+  const settings = new Settings('', { catalog: catalogModules(features), flags: opts.flags });
   const hub = createHub({
     guard: new Guard({ allowedOrigins: opts.allowedOrigins ?? [], logger: discard }),
     audit,
     logger: discard,
     machines: testMachines(opts.specs ?? [], { localSupported: process.platform !== 'win32' }),
     settings,
-    features,
+    catalog: features,
+    extensionHost: testExtensionHost(extensions),
   });
   const server = new HublinkServer({ ...opts.serverOpts, hub, identity, access, audit, logger: discard });
   function mount(publisher?: HubPublisher) {
@@ -53,8 +69,12 @@ export function testHublink(
       online: () => server.onlineDeviceIds(),
       sshLogin: false,
     });
-    const close = () => server.close().finally(stopRoutes);
+    const close = () =>
+      server
+        .close()
+        .finally(stopRoutes)
+        .finally(() => hub.plugins.shutdown(AbortSignal.timeout(3500)));
     return publisher ? () => publisher.close().finally(close) : close;
   }
-  return { hub, audit, access, identity, devices: access.devices, server, records, settings, mount };
+  return { hub, catalog: features, audit, access, identity, devices: access.devices, server, records, settings, mount };
 }

@@ -1,5 +1,5 @@
 /** WebSocket path for live microphone speech transcription on the hub. */
-export const SPEECH_WS_PATH = '/api/p/ai/speech/ws';
+export const SPEECH_WS_PATH = '/api/ui/p/ai/speech/ws';
 
 /** On-device voice dictation transport: speech always delegates to the local
  * built-in hub (even when a window is attached to a remote backend). */

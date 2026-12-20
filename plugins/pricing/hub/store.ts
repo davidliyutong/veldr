@@ -1,6 +1,6 @@
 // @state price-snapshots | Hub database | successful refresh | load last usable table | replace atomically | Normalized LiteLLM rates
 import { randomUUID } from 'node:crypto';
-import { openShared, type DB } from '../../../backend/shared/store/index.ts';
+import { openShared, type DB } from '../../../backend/plugin-api/store.ts';
 import { createPricing, type PricingSnapshot } from '../shared/index.ts';
 
 export class PricingStore {

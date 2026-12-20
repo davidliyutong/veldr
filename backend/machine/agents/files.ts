@@ -263,18 +263,6 @@ export async function readMax(fh: FileHandle, max: number): Promise<Buffer> {
   return Buffer.concat(parts, got);
 }
 
-/** At most n bytes of fh from its start. */
-export async function readHead(fh: FileHandle, n: number): Promise<Buffer> {
-  const b = Buffer.allocUnsafe(n);
-  let got = 0;
-  while (got < n) {
-    const { bytesRead } = await fh.read(b, got, n - got, got);
-    if (bytesRead === 0) break;
-    got += bytesRead;
-  }
-  return b.subarray(0, got);
-}
-
 /** Reads the first line in growing prefixes until its leading metadata is
  * available. The last prefix is bounded even for a very large first line. */
 export async function readMetadata<T>(fh: FileHandle, max: number, decode: (head: Buffer) => T | null): Promise<T | null> {

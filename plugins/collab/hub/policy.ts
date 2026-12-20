@@ -4,8 +4,8 @@
 // Inter-agent messaging, discovery, and child-agent management run freely
 // within each user's flat trust pool (docs/features/47-agent-collab.md).
 import { randomBytes } from 'node:crypto';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { detectSecretPatterns } from '../../../backend/shared/lib/redact.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { detectSecretPatterns } from '../../../backend/plugin-api/log.ts';
 import type { Decision } from '../shared/contract.ts';
 import {
   MAX_PENDING_APPROVALS,
@@ -55,8 +55,6 @@ export function assertNoTransferableSecretsOrApprovals(input: { text?: string; m
     throw new Fail('non_transferable_data', 400, 'credentials cannot transfer across messages or handoffs');
   }
 }
-
-export const assertNoSecrets = assertNoTransferableSecretsOrApprovals;
 
 export interface PolicyCheckInput {
   session: CollabSession;

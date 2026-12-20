@@ -12,4 +12,4 @@ export {
   sdkDir,
   tarballURL,
   type NpmTarball,
-} from '../../../backend/shared/artifacts/pins/claude-sdk.ts';
+} from '../../../backend/shared/contracts/sdk.ts';

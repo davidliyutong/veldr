@@ -12,7 +12,7 @@
 // adds still reaches the page. A member the agent leaves out when empty is
 // optional.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol, type Action } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol, type Action } from '../../backend/shared/contracts/protocol.ts';
 
 /** How long a read and a change may take: longer than the agent's own
  * timeouts, which end git before them. */

@@ -61,8 +61,6 @@ export interface OverlayOptions {
   /** The element that opened it: a press on it is not outside (it toggles
    * the overlay itself), and an overlay it lies in is this one's parent. */
   trigger?: RefObject<Element | null>;
-  /** More of what counts as inside it (a popover and its anchor wrapped
-   * together, useDismiss's ref). */
   inside?: RefObject<Element | null>;
   /** Whether a press outside closes it: by default popovers do. */
   closeOnOutside?: boolean;

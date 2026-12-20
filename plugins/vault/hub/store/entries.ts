@@ -1,6 +1,6 @@
 // Variable CRUD, forgotten-machine cleanup, and bulk export/import operations
 // on the vault store.
-import { formatRFC3339, parseRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import { formatRFC3339, parseRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { seal, VaultError, type Key } from '../crypto.ts';
 import { sealPolicy } from './file.ts';
 import {

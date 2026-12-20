@@ -124,48 +124,6 @@ export function openContainedRegular(path: string, allowedRoots: readonly string
   }
 }
 
-export interface SafeChunk {
-  bytes: Buffer;
-  nextOffset: number;
-  size: number;
-  more: boolean;
-}
-
-/** Reads up to maxBytes starting from offset of a contained regular file. */
-export function safeReadContainedChunk(
-  path: string,
-  offset: number,
-  allowedRoots: readonly string[],
-  uid: number,
-  maxBytes = DEFAULT_MAX_READ_BYTES,
-): SafeChunk | null {
-  const opened = openContainedRegular(path, allowedRoots, uid);
-  if (!opened) return null;
-  try {
-    if (opened.size <= offset) {
-      return { bytes: Buffer.alloc(0), nextOffset: offset, size: opened.size, more: false };
-    }
-    const toRead = Math.min(opened.size - offset, maxBytes);
-    const buf = Buffer.allocUnsafe(toRead);
-    const n = readSync(opened.fd, buf, 0, toRead, offset);
-    const nextOffset = offset + n;
-    return {
-      bytes: buf.subarray(0, n),
-      nextOffset,
-      size: opened.size,
-      more: n > 0 && nextOffset < opened.size,
-    };
-  } catch {
-    return null;
-  } finally {
-    try {
-      closeSync(opened.fd);
-    } catch {
-      // closed
-    }
-  }
-}
-
 export interface TailerOptions {
   /** Canonical or raw parent directories the tailed file must resolve within. */
   allowedRoots: readonly string[];

@@ -7,7 +7,6 @@ import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   attachPtyHolder,
-  discoverHolders,
   exitRecordPath,
   exitReservationPath,
   PtyHolderStartupError,
@@ -338,50 +337,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
     const st = await lstat(sockPath);
     expect(st.isSocket()).toBe(true);
     expect(st.mode & 0o777).toBe(0o600);
-  });
-
-  test('discoverHolders finds live holders, skips stale sockets, and prunes stale sockets on request', async () => {
-    const ptyDir = posix.join(tmpDir, 'pty');
-    await mkdir(ptyDir, { recursive: true, mode: 0o700 });
-
-    const { client: c1 } = await trackSpawn('disc-a', {
-      sockPath: posix.join(ptyDir, 'term-a.sock'),
-      argv: ['/bin/sh'],
-    });
-    const { client: c2 } = await trackSpawn('disc-b', {
-      sockPath: posix.join(ptyDir, 'term-b.sock'),
-      argv: ['/bin/sh'],
-    });
-
-    // Spawn a third holder and SIGKILL it to create a genuine stale unix socket.
-    const staleSock = posix.join(ptyDir, 'stale.sock');
-    const staleClient = await spawnPtyHolder(binPath, {
-      sockPath: staleSock,
-      argv: ['/bin/sh'],
-    });
-    expect(staleClient.holderPid).toBeDefined();
-    process.kill(staleClient.holderPid!, 'SIGKILL');
-    await waitFor(() => staleClient.closed, 3000, 'stale holder close');
-    expect(existsSync(staleSock)).toBe(true);
-
-    const pid1 = c1.info.pid;
-    const pid2 = c2.info.pid;
-    c1.disconnect();
-    c2.disconnect();
-
-    const found = await discoverHolders(ptyDir);
-    expect(found.map((h) => h.addr)).toEqual(['term-a', 'term-b']);
-    expect(found[0]!.info.pid).toBe(pid1);
-    expect(found[1]!.info.pid).toBe(pid2);
-    expect(existsSync(staleSock)).toBe(true);
-
-    // Live shells remain untouched by discovery.
-    expect(isProcessAlive(pid1)).toBe(true);
-    expect(isProcessAlive(pid2)).toBe(true);
-
-    const foundPruned = await discoverHolders(ptyDir, { pruneStale: true });
-    expect(foundPruned.map((h) => h.addr)).toEqual(['term-a', 'term-b']);
-    expect(existsSync(staleSock)).toBe(false);
   });
 
   test('seamless client takeover supersedes older client and stop() cleans up child + socket', async () => {

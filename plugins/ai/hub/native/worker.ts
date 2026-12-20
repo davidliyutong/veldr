@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { SLUG, env as brandEnv } from '../../../../backend/shared/lib/brand.ts';
-import type { Logger } from '../../../../backend/shared/lib/log.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { SLUG, env as brandEnv } from '../../../../backend/plugin-api/brand.ts';
+import type { Logger } from '../../../../backend/plugin-api/log.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 
 export type AcceleratorBackend = 'metal' | 'cuda' | 'cpu';
 

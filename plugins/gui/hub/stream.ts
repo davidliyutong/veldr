@@ -5,10 +5,10 @@
 // replace a waiting one (the highest counts), and pointer motion replaces
 // motion of the same window at the end of the queue. An agent that does
 // not take maxCommands has its stream reset: the hub attaches again.
-import { EOFError } from '../../../backend/shared/lib/streamio.ts';
-import { GUIMessage, readGUI, writeGUI, type GUICommand } from '../../../backend/shared/proto/agentproto/index.ts';
-import { closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
-import { marshalCommand } from './wire.ts';
+import { EOFError } from '../../../backend/plugin-api/streams.ts';
+import { GUIMessage, readGUI, writeGUI, type GUICommand } from '../../../backend/plugin-api/agentproto.ts';
+import { closeStream, type AgentStream } from '../../../backend/plugin-api/machines.ts';
+import { marshalCommand } from '../shared/wire.ts';
 
 export class AttachStream {
   private readonly conn: AgentStream;

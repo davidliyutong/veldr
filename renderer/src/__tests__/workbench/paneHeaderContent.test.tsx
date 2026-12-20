@@ -210,7 +210,7 @@ describe('a terminal’s plugin buttons', () => {
     const order = [
       priority(app('vscode'), 'vscode.terminal'),
       priority(app('agents'), 'agents.continue'),
-      priority(app('ai'), 'ai.dictation'),
+      priority(app('speech'), 'ai.dictation'),
       priority(app('agents'), 'agents.preview'),
       priority(app('gui'), 'gui.pane'),
     ];

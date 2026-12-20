@@ -175,6 +175,24 @@ test('whiteboard duplicate creates a distinct copy with preserved scene content 
   expect(pageErrors).toEqual([]);
 });
 
+test('a plugin restart preserves a just-drawn stroke and rejoins the open board', async ({ app, instance }) => {
+  await newTerminalTab(app);
+  const board = await instance.api<WhiteboardRecord>('POST', '/api/p/whiteboard/boards', { title: 'Restart sketch' });
+  await openFromPanel(app, board.id);
+  const rectangles = async () => ofType(await shapes(instance, board.id), 'rectangle').map((e) => e.id);
+  await drawRectangle(app, 0.3);
+  // Restart without waiting for the first stroke to reach storage.
+  await instance.restartPlugins();
+  await expect.poll(rectangles, { timeout: 15_000 }).toHaveLength(1);
+  const first = await rectangles();
+  await expect(canvasIn(app, board.id).locator('canvas.interactive')).toBeVisible();
+  await expect(app.locator('.pane-header .whiteboard-status')).toHaveCount(0);
+  await expect.poll(() => ink(app, board.id)).toBeGreaterThan(0);
+  await drawRectangle(app, 0.65);
+  await expect.poll(rectangles, { timeout: 15_000 }).toHaveLength(2);
+  expect(await rectangles()).toContain(first[0]);
+});
+
 test('a board in the main window and a detached window is one board: either draws without a prompt, and closing one asks nothing', async ({
   app,
   instance,

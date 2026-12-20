@@ -7,41 +7,56 @@ import { parseArgs } from 'node:util';
 import {
   buildCatalog,
   hostExports,
+  workspaceExports,
   hostImportAllowed,
   pluginUiTarget,
   rendererCatalogs,
   rendererEntries,
 } from '../../scripts/lib/workspace.mts';
+import { manifestSource } from '../../scripts/lib/workbench-manifests.mts';
+import { packageRuntime } from '../../scripts/client-boundaries.mts';
 import { extractImports, literal, parseSource, propertyName, resolveTsSpecifier, type SourceNode } from './import-graph.ts';
 import { translationDictionary } from './translation-dictionary.ts';
 import { traverseFast } from '@babel/types';
 import { format } from 'prettier';
 import { z } from 'zod';
+import { inUiOrder } from '../../packages/hub-contract/src/plugins.ts';
 import { HOST_ENDPOINT_LIST } from '../../packages/desktop-contract/src/contract/endpoints.ts';
-import {
-  assembleCommands,
-  assembleSections,
-  coreSections,
-  validateCommands,
-  conflicts,
-  platformBindings,
-  PLATFORMS,
-  WHENS,
-  type Shortcut,
-} from '#kernel/config/keybindings/core.ts';
-import { OPERATIONS } from '#kernel/http/operations.ts';
+import { assembleSections, pluginShortcuts, validateShortcuts, type Shortcut } from '#kernel/config/keybindings/core.ts';
+import { activationOrder } from '#kernel/plugins/manifest.ts';
+import { pluginManifest } from '#shared/plugins/manifest.ts';
+import { backendModules } from '#shared/plugins/workbench.ts';
+import { packageHost, uiRequirements, validateDistribution } from '#shared/plugins/dependencies.ts';
+import { projectManifest } from '#shared/plugins/package.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 
-const descriptor = z.strictObject({
-  id: z
-    .string()
-    .max(64)
-    .regex(/^[a-z][a-z0-9]*$/)
-    .refine((id) => !Object.hasOwn(Object.prototype, id) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id)),
-  order: z.int().nonnegative(),
+const sides = (entry: z.ZodString) => {
+  const list = z
+    .array(entry)
+    .refine((ids) => new Set(ids).size === ids.length)
+    .optional();
+  return z.strictObject({ hub: list, machine: list }).optional();
+};
+
+const descriptor = pluginManifest.extend({
+  ...projectManifest
+    .pick({
+      api: true,
+      dependencies: true,
+      defaultInstall: true,
+      title: true,
+      libraries: true,
+      version: true,
+      engines: true,
+      entrypoints: true,
+      contributes: true,
+      panel: true,
+      shortcutSection: true,
+    })
+    .partial().shape,
+  shortcuts: projectManifest.shape.shortcuts.default([]),
   build: z.literal(true).optional(),
   windowEntry: z.literal(true).optional(),
-  stateWorker: z.literal(true).optional(),
   publicContract: z.literal(true).optional(),
   ui: z.enum(['startup', 'lazy', 'core', 'settings', 'resident']).optional(),
   desktop: z.literal(true).optional(),
@@ -54,42 +69,6 @@ const descriptor = z.strictObject({
     )
     .default([]),
   providerOrder: z.int().nonnegative().optional(),
-  shortcutSection: z
-    .strictObject({
-      id: z
-        .string()
-        .max(64)
-        .regex(/^[a-z][a-z0-9]*$/),
-      order: z.int().nonnegative(),
-    })
-    .optional(),
-  shortcuts: z
-    .array(
-      z.strictObject({
-        id: z
-          .string()
-          .max(128)
-          .regex(/^[a-z][a-zA-Z0-9]*(?:[.][a-zA-Z0-9]+)+$/),
-        section: z.string().min(1),
-        order: z.int().nonnegative(),
-        before: z.string().min(1).optional(),
-        when: z.enum(WHENS).default('terminal'),
-        defaults: z
-          .array(
-            z.strictObject({
-              key: z.string().min(1).max(128),
-              platforms: z.array(z.enum(PLATFORMS)).refine((v) => new Set(v).size === v.length),
-            }),
-          )
-          .default([]),
-        gestures: z.boolean().optional(),
-      }),
-    )
-    .default([]),
-  panel: z
-    .string()
-    .regex(/^[A-Z][A-Za-z0-9]*$/)
-    .optional(),
   commands: z
     .array(
       z
@@ -99,24 +78,32 @@ const descriptor = z.strictObject({
     )
     .max(64)
     .default([]),
-  operation: z.enum(OPERATIONS).optional(),
   editorExtensions: z.array(z.string().regex(/^[a-z0-9]+$/)).optional(),
-  hub: z.enum(['factory', 'provided']).optional(),
-  hubOrder: z.int().nonnegative().optional(),
   machine: z.union([z.boolean(), z.literal('options')]).optional(),
   machineOrder: z.int().nonnegative().optional(),
-  requires: z.array(z.string()).default([]),
+  exports: sides(z.string().regex(/^(?:protocol|hub\/contract|shared\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+)\.ts$/)),
+  contracts: sides(z.string()),
+  uiRequires: projectManifest.shape.uiRequires.default([]),
 });
 type Builtin = z.output<typeof descriptor>;
 
 export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] {
-  const rank = (e: Builtin) => (side === 'hub' ? e.hubOrder : side === 'machine' ? e.machineOrder : undefined) ?? e.order;
+  const rank = (e: Builtin) => (side === 'machine' ? (e.machineOrder ?? e.order) : e.order);
   const entries = inputs.map((v) => descriptor.parse(v)).sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1));
   const byId = new Map(entries.map((e) => [e.id, e]));
   if (byId.size !== entries.length) throw new Error('duplicate builtin id');
+  activationOrder(entries.map((m) => (m.api ? { ...m, hub: packageHost(m, !!m.entrypoints?.hub) } : m)));
+  validateDistribution(entries);
   const namespaces = new Set(byId.keys());
   for (const e of entries) {
-    if (e.stateWorker && (!e.operation || e.id === 'maintenance')) throw Error('invalid hub state worker: ' + e.id);
+    if (!!e.api !== !!(e.version && e.engines && e.entrypoints)) throw Error('incomplete package description: ' + e.id);
+    for (const target of ['hub', 'machine'] as const) {
+      for (const id of e.contracts?.[target] ?? []) {
+        if (id === e.id || !byId.get(id)?.exports?.[target]?.length) throw Error('missing ' + target + ' contract: ' + e.id + ' -> ' + id);
+      }
+    }
+    if (e.exports?.machine?.includes('hub/contract.ts')) throw Error('machine cannot export hub contract: ' + e.id);
+    if (e.hub?.stateWorker && (!e.operation || e.id === 'maintenance')) throw Error('invalid hub state worker: ' + e.id);
     if (e.build && !e.ui) throw Error('build contribution requires a desktop plugin: ' + e.id);
     if (e.windowEntry && e.ui !== 'startup') throw Error('window entry requires startup UI: ' + e.id);
     if (e.publicContract && e.ui !== 'core') throw Error('public contract requires core UI: ' + e.id);
@@ -124,20 +111,13 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
       if (!e.ui || namespaces.has(alias)) throw Error('invalid or duplicate message namespace: ' + alias);
       namespaces.add(alias);
     }
-  }
-  const result: Builtin[] = [];
-  const stack = new Set<string>();
-  function visit(id: string) {
-    const e = byId.get(id);
-    if (!e || stack.has(id)) throw new Error('unknown or cyclic dependency: ' + id);
-    if (result.includes(e)) return;
-    if (((e.hub || e.hubOrder !== undefined) && !e.operation) || (e.machineOrder !== undefined && !e.machine))
-      throw Error('missing host declaration: ' + id);
+    const { id } = e;
+    if (!!e.hub !== !!e.operation || (e.machineOrder !== undefined && !e.machine)) throw Error('missing host declaration: ' + id);
     if (e.shortcutSection && !e.shortcuts.some((shortcut) => shortcut.section === e.shortcutSection?.id))
       throw Error('unused keyboard section: ' + id);
     if (e.shortcuts.length && e.ui !== 'core' && e.ui !== 'startup' && e.ui !== 'lazy')
       throw Error('shortcuts require a desktop plugin: ' + id);
-    if (e.ui === 'core' && e.hub !== 'provided') throw Error('core UI requires a host-provided feature: ' + id);
+    if (e.ui === 'core' && !e.hub) throw Error('core UI requires a hub plugin: ' + id);
     if ((e.ui === 'settings' || e.ui === 'resident') && e.operation) throw Error('renderer-only UI cannot declare a Hub operation: ' + id);
     if (e.providerOrder !== undefined && (!e.ui || isResident(e))) throw Error('provider panels require a desktop plugin: ' + id);
     if (e.ui && (e.panel || e.commands.length || e.editorExtensions)) throw Error('mixed UI declarations: ' + id);
@@ -145,19 +125,11 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
       throw new Error('missing contribution or operation: ' + id);
     if (new Set(e.commands).size !== e.commands.length) throw Error('duplicate command contribution: ' + id);
     if (e.editorExtensions?.length && !e.panel) throw Error('editor extensions require a panel: ' + id);
-    stack.add(id);
-    for (const dep of e.requires) visit(dep);
-    stack.delete(id);
-    result.push(e);
   }
-  // A renderer-only dependency must not bring a hub factory forward.
-  // Walk the current host's roots first, then validate the other packages.
-  // Dependencies of participating packages still impose transitive order.
-  for (const e of entries) {
-    if (side === 'hub' ? e.operation : side === 'machine' ? e.machine : e.ui || e.panel || e.commands.length || e.desktop) visit(e.id);
-  }
-  for (const e of entries) visit(e.id);
-  return result;
+  const primary = (e: Builtin) =>
+    side === 'hub' ? e.operation : side === 'machine' ? e.machine : e.ui || e.panel || e.commands.length || e.desktop;
+  const result = [...entries.filter(primary), ...entries.filter((e) => !primary(e))];
+  return side ? result : inUiOrder(result, (e) => (e.api ? { uiRequires: uiRequirements(e) } : e));
 }
 
 const key = z.string().min(1);
@@ -392,35 +364,46 @@ function validateUiImports(
   }
 }
 
-// Apply the same ownership boundary to helpers below a desktop plugin entry.
-function validateDesktopImports(root: string, id: string, dir: string, dependencies: ReadonlySet<string>) {
+// The extension entry and all its helpers also run in a browser worker.
+// Native shell dependencies belong exclusively to the desktop side.
+function validateLocalImports(
+  root: string,
+  id: string,
+  side: 'desktop' | 'extension',
+  dependencies: ReadonlySet<string>,
+  dir = 'plugins/' + id + '/' + side,
+) {
   for (const file of readdirSync(join(root, dir), { withFileTypes: true })) {
     const entry = dir + '/' + file.name;
     if (file.isSymbolicLink()) throw Error('linked input: ' + entry);
     if (file.isDirectory()) {
       if (file.name === '__tests__') continue;
-      validateDesktopImports(root, id, entry, dependencies);
+      validateLocalImports(root, id, side, dependencies, entry);
       continue;
     }
     if (!/\.tsx?$/.test(entry)) continue;
     for (const { specifier } of extractImports(parseSource(read(root, entry), entry))) {
-      if (specifier === 'electron' || specifier.startsWith('node:')) continue;
+      if (side === 'extension' && specifier === '@workspace/services/rpc') continue;
+      if (side === 'desktop' && (specifier === 'electron' || specifier.startsWith('node:'))) continue;
       const pkg = specifier
         .split('/')
         .slice(0, specifier.startsWith('@') ? 2 : 1)
         .join('/');
-      if (dependencies.has(pkg) && !specifier.split('/').includes('..')) continue;
+      if (side === 'desktop' && dependencies.has(pkg) && !specifier.split('/').includes('..')) continue;
       const path = posix.join(dir, specifier);
       if (specifier.startsWith('.') && !specifier.includes('\\')) {
-        if (path.startsWith('plugins/' + id + '/desktop/')) continue;
-        if (path === 'desktop/src/pluginHost' || path === 'desktop/src/pluginHost.ts') continue;
-        if (path.startsWith('backend/shared/')) continue;
+        if (path.startsWith('plugins/' + id + '/' + side + '/')) continue;
+        if (
+          side === 'desktop' &&
+          (path === 'desktop/src/pluginHost' || path === 'desktop/src/pluginHost.ts' || path.startsWith('backend/shared/'))
+        )
+          continue;
         if (path === 'plugins/' + id + '/shared/contract.ts') {
           validateContract(root, path);
           continue;
         }
       }
-      throw Error('invalid desktop plugin import: ' + entry + ' -> ' + specifier);
+      throw Error('invalid ' + side + ' plugin import: ' + entry + ' -> ' + specifier);
     }
   }
 }
@@ -443,9 +426,8 @@ function checkFeatureLocations(root: string) {
   if (lstatSync(join(root, 'backend/features'), { throwIfNoEntry: false })) walk('backend/features', false);
 }
 
-export function discover(root: string) {
-  checkFeatureLocations(root);
-  const entries = ordered(
+export function manifests(root: string) {
+  return ordered(
     readdirSync(join(root, 'plugins'), { withFileTypes: true })
       .filter((e) => e.isDirectory() || e.isSymbolicLink())
       .map(({ name: id }) => {
@@ -454,11 +436,42 @@ export function discover(root: string) {
         return item;
       }),
   );
+}
+
+export function discover(root: string) {
+  return discoverProject(root).entries;
+}
+
+function discoverProject(root: string) {
+  checkFeatureLocations(root);
+  const entries = manifests(root);
   const dependencies = new Set<string>(
     lstatSync(join(root, 'renderer/package.json'), { throwIfNoEntry: false })
       ? Object.keys(JSON.parse(read(root, 'renderer/package.json')).dependencies ?? {})
       : [],
   );
+  const vendorDir = 'renderer/src/lib/vendor';
+  const vendors = lstatSync(join(root, vendorDir), { throwIfNoEntry: false })
+    ? readdirSync(join(root, vendorDir), { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map(({ name }) =>
+          z
+            .string()
+            .regex(/^[a-z][a-z0-9]*$/)
+            .parse(name),
+        )
+        .sort()
+    : [];
+  const libraries = vendors
+    .flatMap((name) => projectManifest.shape.libraries.unwrap().parse(JSON.parse(read(root, vendorDir + '/' + name + '/imports.json'))))
+    .sort();
+  for (const key of libraries) {
+    const parent = key
+      .split('/')
+      .slice(0, key.startsWith('@') ? 2 : 1)
+      .join('/');
+    if (!dependencies.has(parent)) throw Error('unknown workbench dependency: ' + key);
+  }
   const desktopPkg = lstatSync(join(root, 'desktop/package.json'), { throwIfNoEntry: false })
     ? JSON.parse(read(root, 'desktop/package.json'))
     : undefined;
@@ -503,17 +516,22 @@ export function discover(root: string) {
       shortcuts,
       shortcutSection,
     } = contribution;
-    if (
-      legacy.has(id) ||
-      (operation && hub !== 'provided' && hubIds.has(id)) ||
-      (machine && machineIds.has(id)) ||
-      (hasDesktop && desktopIds.has(id))
-    )
+    for (const key of contribution.libraries ?? []) {
+      if (!contribution.api || !ui || !libraries.includes(key)) throw Error('unknown workbench library: ' + key);
+    }
+    if (legacy.has(id) || (operation && hubIds.has(id)) || (machine && machineIds.has(id)) || (hasDesktop && desktopIds.has(id)))
       throw new Error('already registered: ' + id);
+    const local = 'plugins/' + id + '/extension/';
+    if (contribution.extension) {
+      if (!ui && !panel) throw Error('local extension needs a workbench entry: ' + id);
+      validateContract(root, 'plugins/' + id + '/shared/contract.ts');
+      read(root, local + 'index.ts');
+      validateLocalImports(root, id, 'extension', desktopDependencies);
+    } else if (lstatSync(join(root, local), { throwIfNoEntry: false })) throw Error('undeclared local extension: ' + id);
     const desktopDir = 'plugins/' + id + '/desktop/';
     if (hasDesktop) {
       read(root, desktopDir + 'index.ts');
-      validateDesktopImports(root, id, desktopDir.slice(0, -1), desktopDependencies);
+      validateLocalImports(root, id, 'desktop', desktopDependencies);
       const desktopContract = desktopDir + 'contract.ts';
       if (lstatSync(join(root, desktopContract), { throwIfNoEntry: false })) {
         validateDesktopContract(root, id, desktopContract, seenDesktopChannels, seenDesktopNames);
@@ -564,9 +582,15 @@ export function discover(root: string) {
         if (!shellLabels.has(label)) throw Error('missing translation: ' + label);
       }
     }
-    if (operation && hub !== 'provided') read(root, 'plugins/' + id + '/hub/index.ts');
+    if (operation) {
+      read(root, 'plugins/' + id + '/hub/index.ts');
+      read(root, 'plugins/' + id + '/hub/declarations.ts');
+    }
+    const storage = 'plugins/' + id + '/hub/machines.ts';
+    if (hub?.machineState) read(root, storage);
+    else if (lstatSync(join(root, storage), { throwIfNoEntry: false })) throw Error('undeclared persistent machine state: ' + id);
     const worker = 'plugins/' + id + '/hub/state-worker.ts';
-    if (contribution.stateWorker) read(root, worker);
+    if (contribution.hub?.stateWorker) read(root, worker);
     else if (lstatSync(join(root, worker), { throwIfNoEntry: false })) throw Error('undeclared hub state worker: ' + id);
     if (machine) read(root, 'plugins/' + id + '/machine/index.ts');
     if (panel || commands.length) {
@@ -580,32 +604,17 @@ export function discover(root: string) {
       for (const k of labels) if (!k.startsWith(id + '.') && !required.includes(k)) throw new Error('foreign message: ' + k);
     }
   }
-  return entries;
+  return { entries, dependencies, vendors, libraries, host };
 }
 
 // A template command has no default key and joins its peers in catalog
 // order. Existing plugin commands can occupy their historical positions.
 export function commandContributions(entries: readonly Builtin[]): Shortcut[] {
   const sections = assembleSections(entries.flatMap((e) => e.shortcutSection ?? []));
-  const ranked: { order: number; entry: Shortcut }[] = [];
-  for (const { id: owner, shortcuts, panel, commands, shortcutSection } of entries) {
-    for (const { order, before, ...command } of shortcuts) {
-      if (!coreSections.some((s) => s.id === command.section) && shortcutSection?.id !== command.section)
-        throw Error('unknown shortcut section: ' + command.section);
-      ranked.push({ order, entry: { owner, before, command } });
-    }
-    const simple = [...(panel ? ['view.panel.' + owner] : []), ...commands.map((name) => owner + '.' + name)];
-    for (const id of simple)
-      ranked.push({ order: 100, entry: { owner, command: { id, section: 'view', when: 'terminal', defaults: [] } } });
-  }
-  const result = ranked.sort((a, b) => a.order - b.order).map(({ entry }) => entry);
-  const commands = assembleCommands(result, sections);
-  validateCommands(commands);
-  for (const platform of PLATFORMS) {
-    const [conflict] = conflicts(platformBindings(commands, platform));
-    if (conflict)
-      throw Error('conflicting default shortcut on ' + platform + ': ' + conflict.key + ' (' + conflict.commands.join(', ') + ')');
-  }
+  const result = entries.flatMap(({ id, shortcuts, panel, commands, shortcutSection }) =>
+    pluginShortcuts(id, shortcuts, [...(panel ? ['view.panel.' + id] : []), ...commands.map((name) => id + '.' + name)], shortcutSection),
+  );
+  validateShortcuts(result, sections);
   return result;
 }
 
@@ -615,73 +624,204 @@ function isResident(entry: Builtin) {
 
 export async function generate(root: string, check: boolean) {
   root = realpathSync(root);
-  const entries = discover(root);
+  const { entries, dependencies, vendors, libraries, host } = discoverProject(root);
   const desktop = entries.filter((e) => e.ui || e.panel || e.commands.length);
   const ui = desktop.filter((e) => !isResident(e));
+  const local = entries.flatMap(({ id, hub, ui }) =>
+    Object.keys(hub?.uiCapabilities ?? {}).map((key) => {
+      if (ui !== 'lazy' || entries.some((entry) => entry.id === key)) throw Error('invalid UI capability: ' + key);
+      return [key, id] as const;
+    }),
+  );
+  if (new Set(local.map(([key]) => key)).size !== local.length) throw Error('duplicate UI capability');
   const providers = ui
     .filter((e) => e.providerOrder !== undefined)
     .sort((a, b) => a.providerOrder! - b.providerOrder! || (a.id < b.id ? -1 : 1));
   const simple = ui.filter((e) => !e.ui);
   const outputs: Record<string, string> = {};
-  const builds = desktop.filter((e) => e.build);
+  for (const { id } of entries) {
+    const path = 'plugins/' + id + '/manifest';
+    outputs[path + '.gen.ts'] = manifestSource(read(root, path + '.json'));
+  }
+  const builds = [
+    ...desktop.filter((e) => e.build).map(({ id }) => ({ id, path: '../plugins/' + id + '/build.ts' })),
+    ...vendors.map((key) => ({ id: 'vendor_' + key, path: './build/' + key + '.ts' })),
+  ];
   outputs[buildCatalog] = [
     "import type { BuildContribution } from './build';",
-    ...builds.map(({ id }) => 'import build_' + id + " from '../plugins/" + id + "/build.ts';"),
+    ...builds.map(({ id, path }) => 'import build_' + id + " from '" + path + "';"),
     'export const builds: readonly (BuildContribution & { id: string })[] = [' +
       builds.map(({ id }) => '{...build_' + id + ",id:'" + id + "'}").join(',') +
       '];',
   ].join('\n');
   // A pure contract has no UI or activation edge. Namespace each one
   // by its package so independent contributors cannot shadow each other.
+  outputs['renderer/src/core/hubPlugins.gen.ts'] =
+    'export const hubPlugins: ReadonlySet<string> = new Set(' +
+    JSON.stringify(entries.filter((e) => e.hub && e.hub.owner !== 'ui').map((e) => e.id)) +
+    ');\n' +
+    'export const localParts: ReadonlyMap<string,string> = new Map(' +
+    JSON.stringify(local) +
+    ');';
   outputs['renderer/src/core/builtinContracts.ts'] =
     desktop
       .filter((e) => e.publicContract)
       .map(({ id }) => `export * as ${id} from '../../../plugins/${id}/shared/contract';`)
       .join('\n') || 'export {};';
+  const hubs = ordered(entries, 'hub').filter((e) => e.hub);
   for (const side of ['hub', 'machine'] as const) {
-    const hub = side === 'hub';
-    const hosts = ordered(entries, side).filter((e) => (hub ? e.operation : e.machine));
-    const prop = hub ? 'Feature' : 'Machine';
-    const injected = hosts.filter((e) => (hub ? e.hub === 'provided' : e.machine === 'options'));
-    const imports = hosts
-      .filter((e) => !hub || e.hub !== 'provided')
-      .map(({ id }) => `import { ${id}${prop} } from '../../../plugins/${id}/${side}/index.ts';`);
-    const policy = hub && hosts.some((e) => !e.hub);
-    const args = [];
-    if (injected.length) {
-      const fields = injected.map(({ id }) => id + ':' + (hub ? 'FeatureDef' : `NonNullable<Parameters<typeof ${id}Machine>[0]>`));
-      args.push(`provided:{${fields.join(',')}}`);
-    }
-    if (policy) args.push('policy:{offline:boolean}={offline:true}');
-    const rows = hosts.map((e) => {
-      const { id, operation } = e;
-      const mismatched = hub ? `feature.id!=='${id}'||feature.operation!=='${operation}'` : `feature.protocol.id!=='${id}'`;
-      const factory = id + prop;
-      const call = hub
-        ? e.hub === 'provided'
-          ? 'provided.' + id
-          : e.hub === 'factory'
-            ? factory + '()'
-            : 'create(' + factory + ')'
-        : factory + '(' + (e.machine === 'options' ? 'provided.' + id : '') + ')';
-      return `{
-        const feature=${call};
-        if(${mismatched}) throw new Error('invalid builtin ${id}');
-        out.push(feature);
-      }`;
-    });
-    const target = hub ? 'common' : 'machine';
-    outputs[`backend/hosts/${target}/builtins.ts`] = [
-      ...imports,
-      ...(hub && (injected.length || policy) ? ["import type {FeatureDef} from '#kernel/feature.ts';"] : []),
-      `export function builtins(${args.join(',')}){`,
-      policy ? 'const create=(factory:(options:typeof policy)=>FeatureDef)=>factory(policy);' : '',
-      hosts.length ? `const out=[];${rows.join('\n')}return out;` : 'return [];',
-      '}',
+    const modules = backendModules[side];
+    const dir = side === 'hub' ? 'common' : 'machine';
+    outputs['backend/hosts/' + dir + '/workbench-sdk.ts'] = [
+      ...modules.map((name, i) => 'import * as module' + i + " from '../../" + name + ".ts';"),
+      'export const sdk:ReadonlyMap<string,unknown>=new Map<string,unknown>([',
+      ...modules.map((name, i) => '[' + JSON.stringify(name) + ',module' + i + '],'),
+      ']);',
     ].join('\n');
   }
+  const distributed = entries.filter((e) => e.api);
+  const deps = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'zustand', 'zustand/vanilla', 'lucide-react']);
+  outputs['renderer/src/plugin-host/libraries.gen.ts'] = [
+    ...vendors.map((key) => "export * from '../lib/vendor/" + key + "/assets';"),
+    'export const libraries={',
+    ...libraries.map((key) => JSON.stringify(key) + ':()=>import(' + JSON.stringify(key) + '),'),
+    '} as const;',
+  ].join('\n');
+  // The SDK surface is fixed by the host's public entry points. Removing
+  // the last default consumer must not strand an installed ZIP on upgrade.
+  for (const [key, file] of workspaceExports(root)) {
+    if (key.startsWith('@host/')) {
+      if (!key.startsWith('@host/owned/')) deps.add(key);
+    } else if (dependencies.has(key.split('/').slice(0, 2).join('/')) && packageRuntime(file) && /\.tsx?$/.test(file)) deps.add(key);
+  }
+  outputs['backend/hosts/bun/workbench-exports.ts'] =
+    'export const workbenchExports:ReadonlySet<string>=new Set(' +
+    JSON.stringify([...deps].sort()) +
+    ');\n' +
+    'export const workbenchLibraries:ReadonlySet<string>=new Set(' +
+    JSON.stringify(libraries) +
+    ');';
+  outputs['renderer/src/app/workbenchSdk.gen.ts'] = [
+    'export const workbenchModules: ReadonlyMap<string,()=>Promise<unknown>>=new Map<string,()=>Promise<unknown>>([',
+    ...[...deps].sort().map((key) => {
+      const path = host.get(key);
+      const specifier = path ? posix.relative('renderer/src/app', path).replace(/\.tsx?$/, '') : key;
+      return '[' + JSON.stringify(key) + ',()=>import(' + JSON.stringify(specifier) + ')],';
+    }),
+    ']);',
+  ].join('\n');
+  outputs['renderer/src/plugin-host/packageOrder.gen.ts'] = [
+    "import type { UiPlacement } from '@workspace/hub-contract/plugins';",
+    'export const packageOrder: ReadonlyMap<string,UiPlacement>=new Map<string,UiPlacement>(' +
+      JSON.stringify(
+        desktop.filter((e) => !e.api).map(({ id, order, uiRequires }) => [id, { order, ...(uiRequires.length && { uiRequires }) }]),
+      ) +
+      ');',
+  ].join('\n');
+  outputs['backend/hosts/common/distributions.ts'] = [
+    'export const distributedIds: readonly string[] = ' + JSON.stringify(distributed.map((e) => e.id)) + ';',
+    'export const defaultIds: ReadonlySet<string> = new Set<string>(' +
+      JSON.stringify(distributed.filter((e) => e.defaultInstall).map((e) => e.id)) +
+      ');',
+  ].join('\n');
+  const owners = hubs.filter((e) => e.hub!.machineState && !e.api);
+  const nodes = ordered(entries, 'machine').filter((e) => e.machine && !e.api);
+  // Registry readers and the maintenance worker never load plugin implementations.
+  outputs['backend/hosts/common/declarations.ts'] = [
+    "import type { Declarations } from '#kernel/plugins/declarations.ts';",
+    ...hubs.map(({ id }) => `import { declarations as plugin_${id} } from '../../../plugins/${id}/hub/declarations.ts';`),
+    `export const declarations: readonly Declarations[] = [${hubs.map(({ id }) => 'plugin_' + id).join(',')}];`,
+  ].join('\n');
+  const stateNames = owners.map(({ id }) => 'state_' + id).join(',');
+  outputs['backend/hosts/common/machine-state.ts'] = [
+    "import type { MachineEntry } from '#kernel/plugins/machines.ts';",
+    ...owners.map(
+      ({ id }) =>
+        `export const state_${id} = { id: '${id}', machines: () => import('../../../plugins/${id}/hub/machines.ts') } satisfies MachineEntry;`,
+    ),
+    `export const machineEntries: readonly MachineEntry[] = [${stateNames}];`,
+  ].join('\n');
+  // Source fixtures exercise contributions without the compiler. The
+  // application and the node only link non-distributed implementations.
+  const linked = hubs.filter((e) => !e.api);
+  const source = hubs.filter((e) => e.api);
+  function loaders(items: typeof hubs) {
+    return items
+      .filter((e) => e.hub?.host === 'extension')
+      .map(({ id }) => `['${id}',{id:'${id}',load:async()=>(await import('../../../plugins/${id}/hub/index.ts')).${id}Plugin()}],`);
+  }
+  outputs['backend/hosts/common/extensions.ts'] = [
+    "import type { ExtensionModules } from '#kernel/plugins/extensions/api.ts';",
+    'export const extensions:ExtensionModules=new Map([',
+    ...loaders(linked),
+    ']);',
+  ].join('\n');
+  function metadata(items: typeof hubs) {
+    const states = items.filter((e) => e.hub!.machineState && !e.api).map((e) => 'state_' + e.id);
+    return [
+      "import type { CatalogEntry } from '#kernel/plugins/catalog.ts';",
+      ...items.flatMap(({ id }) => [
+        `import { manifest as manifest_${id} } from '../../../plugins/${id}/manifest.gen.ts';`,
+        `import { declarations as info_${id} } from '../../../plugins/${id}/hub/declarations.ts';`,
+      ]),
+      ...(states.length ? [`import { ${states.join(',')} } from './machine-state.ts';`] : []),
+    ];
+  }
+  function entry({ id, hub, api }: (typeof hubs)[number]) {
+    return `{
+      manifest: manifest_${id},
+      declarations: () => info_${id},
+      ${hub?.machineState && !api ? `machines: state_${id}.machines,` : ''}${hub?.host === 'extension' ? "extension: '" + id + "'" : "load: async () => (await import('../../../plugins/" + id + "/hub/index.ts'))." + id + 'Plugin().load()'}
+    }`;
+  }
+  outputs['backend/hosts/common/builtins.ts'] = [
+    ...metadata(linked),
+    'export const builtinIds: ReadonlySet<string> = new Set(' +
+      JSON.stringify([...entries.filter((e) => !e.api).map((e) => e.id), ...local.map(([id]) => id)]) +
+      ');',
+    'export function builtins():CatalogEntry[]{return [' + linked.map(entry).join(',') + '];}',
+  ].join('\n');
+  outputs['backend/hosts/common/source-fixtures.ts'] = [
+    ...metadata(source),
+    "import type { ExtensionModules } from '#kernel/plugins/extensions/api.ts';",
+    "import {extensions as linked} from './extensions.ts';",
+    "import {builtins as core} from './builtins.ts';",
+    'export const extensions: ExtensionModules=new Map([...linked,',
+    ...loaders(source),
+    ']);',
+    'export function builtins(): CatalogEntry[]{',
+    'const linked=core();',
+    'return [' + hubs.map((e) => (e.api ? entry(e) : 'linked[' + linked.indexOf(e) + ']!')).join(',') + '];}',
+  ].join('\n');
+  const args = nodes.filter((e) => e.machine === 'options').map(({ id }) => `${id}: NonNullable<Parameters<typeof ${id}Machine>[0]>`);
+  outputs['backend/hosts/machine/builtins.ts'] = [
+    ...nodes.map(({ id }) => `import { ${id}Machine } from '../../../plugins/${id}/machine/index.ts';`),
+    `export function builtins(${args.length ? `options: { ${args.join(',')} }` : ''}) {`,
+    'const out = [];',
+    ...nodes.map(
+      ({ id, machine }) => `{
+      const feature = ${id}Machine(${machine === 'options' ? 'options.' + id : ''});
+      if (feature.protocol.id !== '${id}') throw new Error('invalid builtin ${id}');
+      out.push(feature);
+    }`,
+    ),
+    'return out; }',
+  ].join('\n');
   // Workers must never import the hub composition root or its injected services.
-  const workers = entries.filter((e) => e.stateWorker).map((e) => e.id);
+  const workers = linked.filter((e) => e.hub?.stateWorker).map((e) => e.id);
+  // Direct source tests can start their worker without a ZIP. A standalone
+  // executable only includes the linked stores and the verified ZIP loader.
+  const sourceWorkers = source.filter((e) => e.hub?.stateWorker);
+  outputs['backend/hosts/common/source-state-worker.ts'] = [
+    "import {workerData} from 'node:worker_threads';",
+    ...(sourceWorkers.length ? ["import {serveStateWorker} from '#shared/lib/state-worker.ts';"] : []),
+    'switch(workerData.kind){',
+    ...sourceWorkers.map(
+      ({ id }) =>
+        `case '${id}':serveStateWorker((await import('../../../plugins/${id}/hub/state-worker.ts')).operations(workerData));break;`,
+    ),
+    "default:await import('./hub-state-worker.ts');}",
+  ].join('\n');
   outputs['backend/hosts/common/state-workers.ts'] = [
     ...workers.map((id) => `import {operations as worker_${id}} from '../../../plugins/${id}/hub/state-worker.ts';`),
     'export type PluginWorkerData = ' + (workers.map((id) => `Parameters<typeof worker_${id}>[0]`).join('|') || 'never') + ';',
@@ -690,11 +830,24 @@ export async function generate(root: string, check: boolean) {
     "throw new Error('unknown plugin state worker');",
     '}',
   ].join('\n');
+  const localExtensions = entries.filter((e) => e.extension && !e.api);
+  const localCatalog = (prefix: string) =>
+    [
+      "import type { BinaryPort } from '@workspace/services/rpc';",
+      ...localExtensions.map(
+        ({ id }) => 'import { connect as connect_' + id + " } from '" + prefix + 'plugins/' + id + "/extension/index';",
+      ),
+      'export const localExtensions = new Map<string, (port: BinaryPort) => void>([' +
+        localExtensions.map(({ id }) => "['" + id + "',connect_" + id + ']').join(',') +
+        ']);',
+    ].join('\n');
+  outputs['renderer/src/plugin-host/extensionCatalog.ts'] = localCatalog('../../../');
   const shellPlugins = entries.filter((e) => e.desktop);
   if (shellPlugins.length || lstatSync(join(root, 'desktop/src'), { throwIfNoEntry: false })?.isDirectory()) {
     const contractPlugins = shellPlugins.filter((e) =>
       lstatSync(join(root, 'plugins', e.id, 'desktop/contract.ts'), { throwIfNoEntry: false })?.isFile(),
     );
+    outputs['desktop/src/extensionCatalog.ts'] = localCatalog('../../');
     outputs['desktop/src/pluginEndpoints.ts'] = [
       "import type { PluginEndpointRegistry } from '@workspace/desktop-contract';",
       ...contractPlugins.map(({ id }) => `import { desktopEndpoints as endpoints_${id} } from '../../plugins/${id}/desktop/contract';`),
@@ -706,6 +859,7 @@ export async function generate(root: string, check: boolean) {
       "import type { DesktopPlugin } from './pluginHost';",
       ...shellPlugins.map(({ id }) => `import { desktopPlugin as desktop_${id} } from '../../plugins/${id}/desktop/index';`),
       "export { builtinDesktopPluginEndpoints } from './pluginEndpoints';",
+      'export const localExtensionIds: readonly string[] = ' + JSON.stringify(localExtensions.map((e) => e.id)) + ';',
       'export const builtinDesktopPlugins: readonly DesktopPlugin[] = [' + shellPlugins.map(({ id }) => 'desktop_' + id).join(',') + '];',
     ].join('\n');
   }
@@ -728,6 +882,12 @@ export async function generate(root: string, check: boolean) {
     '};',
   ].join('\n');
   outputs['backend/kernel/config/keybindings/builtins.ts'] =
+    'export const packagedSections:ReadonlySet<string>=new Set(' +
+    JSON.stringify(distributed.flatMap((e) => e.shortcutSection?.id ?? [])) +
+    ');\n' +
+    'export const packagedOwners:ReadonlySet<string>=new Set(' +
+    JSON.stringify(distributed.map((e) => e.id)) +
+    ');\n' +
     'export const builtinSections=' +
     JSON.stringify(desktop.flatMap((e) => e.shortcutSection ?? [])) +
     ' as const;\n' +
@@ -739,23 +899,38 @@ export async function generate(root: string, check: boolean) {
     'export const builtinCommandOwners: Readonly<Record<string,string>>=' +
       JSON.stringify(Object.fromEntries(shortcuts.map(({ owner, command }) => [command.id, owner]))) +
       ';',
-    ...residents.map(
-      ({ id, windowEntry }) => `import {install as install_${id}} from '../../../plugins/${id}/ui/${windowEntry ? 'window' : 'index'}';`,
-    ),
-    'export const builtinResidents=[' + residents.map(({ id }) => 'install_' + id).join(',') + '];',
+    "import type { ResidentInstaller } from './platform/resident';",
+    ...residents
+      .filter((e) => !e.api)
+      .map(
+        ({ id, windowEntry }) => `import {install as install_${id}} from '../../../plugins/${id}/ui/${windowEntry ? 'window' : 'index'}';`,
+      ),
+    'export const sourceResidents:ReadonlyMap<string,ResidentInstaller>=new Map(import.meta.env.PROD?[]:[' +
+      residents
+        .filter((e) => e.api)
+        .map(({ id }) => `['${id}',(await import('../../../plugins/${id}/ui/index')).install]`)
+        .join(',') +
+      ']);',
+    'export const builtinResidents=[' +
+      residents
+        .filter((e) => !e.api)
+        .map(({ id }) => 'install_' + id)
+        .join(',') +
+      '];',
     ...providers.map(({ id }) => `import {panels as panels_${id}} from '../../../plugins/${id}/ui/providerPanels';`),
     ...(simple.length
       ? ["import {lazyPlugin,manifestBase,type LazyPluginStub} from './lazy';", "import {updateBuiltin} from './registry';"]
       : ui.some((e) => e.ui === 'lazy')
         ? ["import {lazyPlugin} from './lazy';"]
         : []),
-    ...ui.flatMap(({ id, ui }) =>
-      ui
+    ...ui.flatMap(({ id, ui, api }) =>
+      ui && !api
         ? [
             `import {${id}${ui === 'lazy' ? 'Manifest' : 'Plugin'}} from '../../../plugins/${id}/ui/${ui === 'lazy' ? 'manifest' : 'index'}';`,
           ]
         : [],
     ),
+    ...local.map(([key, id]) => 'import {' + key + "Manifest} from '../../../plugins/" + id + "/ui/manifest';"),
     ...simple.map(({ id, panel }) => `import {${panel ?? 'Command'} as icon_${id}} from 'lucide-react';`),
     ...simple.map(({ id, panel, commands, operation, editorExtensions }) => {
       const extra = editorExtensions ? `editorExtensions:${JSON.stringify(editorExtensions)},` : '';
@@ -770,22 +945,33 @@ export async function generate(root: string, check: boolean) {
     'export const builtinProviderPanels=[' +
       providers.map(({ id }) => `...panels_${id}.map(panel=>({...panel,owner:'${id}'}))`).join(',') +
       '];',
+    'export const sourcePackageIds:ReadonlySet<string>=new Set(import.meta.env.PROD?[]:' +
+      JSON.stringify(distributed.map((e) => e.id)) +
+      ');',
     'export const builtins:PluginDef[]=[',
-    ...ui.map(({ id, ui, panel, commands }) => {
-      if (ui === 'startup') return `${id}Plugin,`;
+    ...local.map(
+      ([key, id]) => 'lazyPlugin(' + key + "Manifest,()=>import('../../../plugins/" + id + "/ui').then(m=>m." + key + 'Plugin)),',
+    ),
+    ...ui.map(({ id, ui, panel, commands, api }) => {
+      const shipped = (code: string) => (api ? '...(import.meta.env.PROD?[]:[' + code + ']),' : code + ',');
+      const ref = (file: string, suffix: string) =>
+        api ? "(await import('../../../plugins/" + id + '/ui/' + file + "'))." + id + suffix : id + suffix;
+      if (ui === 'startup') return shipped(ref('index', 'Plugin'));
       if (ui === 'lazy') {
         const entry = lstatSync(join(root, 'plugins', id, 'ui/entry.ts'), { throwIfNoEntry: false }) ? '/entry' : '';
         if (entry) read(root, 'plugins/' + id + '/ui/entry.ts');
-        return `lazyPlugin({...${id}Manifest},()=>import('../../../plugins/${id}/ui${entry}').then((m)=>m.${id}Plugin)),`;
+        return shipped(
+          `lazyPlugin({...${ref('manifest', 'Manifest')}},()=>import('../../../plugins/${id}/ui${entry}').then((m)=>m.${id}Plugin))`,
+        );
       }
       const handlers = commands.map((name) => `'${id}.${name}':{run:commands.${name}}`).join(',');
-      return `lazyPlugin(stub_${id},async()=>{
+      return shipped(`lazyPlugin(stub_${id},async()=>{
         ${panel ? `const {default:component}=await import('../../../plugins/${id}/ui');` : ''}
         ${handlers ? `const {commands}=await import('../../../plugins/${id}/ui/commands');` : ''}
         return {...manifestBase(stub_${id}),
           ${handlers ? `commands:{${handlers}},` : ''}
           ${panel ? `panels:[{...stub_${id}.panels[0],component}]` : ''}};
-      }),`;
+      })`);
     }),
     '];',
     ...(simple.length
@@ -809,7 +995,13 @@ export async function generate(root: string, check: boolean) {
   for (const { locale, name, path } of rendererCatalogs) {
     outputs[path] = [
       ...desktop.map(({ id }) => `import {${name} as messages_${id}} from '../../../plugins/${id}/ui/i18n/${locale}';`),
-      'export const builtinMessages={' + desktop.map(({ id }) => '...messages_' + id).join(',') + '};',
+      'export const builtinMessages={' +
+        desktop
+          .map(({ id, api }) =>
+            api ? '...(import.meta.env.PROD?{} as typeof messages_' + id + ':messages_' + id + ')' : '...messages_' + id,
+          )
+          .join(',') +
+        '};',
     ].join('\n');
   }
   // A generated entry can reach only the specific plugin files it names.

@@ -4,7 +4,7 @@
 // a snapshot of its processes, and a signal from an allowlist to one of
 // them. Linux is read from /proc and /sys (linux.ts), macOS from its own
 // programs (darwin.ts); rates and CPU shares are those of the interval
-// since the agent's previous sample, which the hubs of a node share.
+// since the previous sample for this hub session.
 import { defineMachine } from '../../../backend/machine/feature.ts';
 import { waitForResult } from '../../../backend/shared/lib/wait.ts';
 import { monitorProtocol } from '../protocol.ts';
@@ -18,7 +18,7 @@ import { actOnRemovableVolume, listRemovableVolumes, type VolumeContext } from '
 
 export type { MonitorOptions } from './sample.ts';
 
-/** Keeps one in-flight sample for all hubs and reuses it briefly on success. */
+/** Keeps one in-flight sample per session and reuses it briefly on success. */
 function sampler<T>(ttlMs: number, read: () => T | Promise<T>) {
   let current: Promise<T> | undefined;
   let validUntil = 0;
@@ -93,3 +93,5 @@ export const monitorMachine = (opts: Partial<MonitorOptions> = {}) =>
       },
     };
   });
+
+export { monitorMachine as createPlugin };

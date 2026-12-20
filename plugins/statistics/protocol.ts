@@ -1,7 +1,7 @@
-import { taskResources } from '../../backend/shared/proto/taskResources.ts';
+import { taskResources } from '../../backend/shared/contracts/protocol.ts';
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
-import { languageRules } from '../../packages/text/src/fileLanguage.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
+import { languageRules } from '../../backend/shared/contracts/languages.ts';
 
 const count = z.int().nonnegative();
 export const directory = z

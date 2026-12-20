@@ -1,9 +1,9 @@
 // Hub-side worker proxy for AI usage statistics and review cache persistence,
 // offloading synchronous node:sqlite statements onto a dedicated thread.
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { hubWorker } from '../../../backend/shared/lib/hub-worker.ts';
-import { StateWorker } from '../../../backend/shared/lib/state-worker.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { hubWorker } from '../../../backend/plugin-api/worker.ts';
+import { StateWorker } from '../../../backend/plugin-api/worker.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
 import type { ClearCacheRequest, UsageRange } from '../protocol.ts';
 import type { AiWorkerData, operations } from './state-worker.ts';
 import {
@@ -79,18 +79,18 @@ export class WorkerAiStore implements AiPersistence {
     }
   }
 
-  async resolvePrices(rates: import('./store.ts').PendingRates | undefined, now: number) {
+  async resolvePrices(rates: import('./store.ts').PendingRates | undefined, now: number, cancelled?: Int32Array) {
     if (this.readOnly) return;
-    if (this.fallback) return this.fallback.resolvePrices(rates, now);
-    await this.use((w, signal) => w.request('resolvePrices', signal, rates, now), undefined);
+    if (this.fallback) return this.fallback.resolvePrices(rates, now, cancelled);
+    await this.use((w, signal) => w.write('resolvePrices', signal, rates, now, cancelled), undefined);
   }
-  async recordUsage(delta: UsageDelta): Promise<void> {
+  async recordUsage(delta: UsageDelta, cancelled?: Int32Array): Promise<void> {
     if (this.readOnly) return;
     if (this.fallback) {
-      this.fallback.recordUsage(delta);
+      this.fallback.recordUsage(delta, cancelled);
       return;
     }
-    await this.use((w, signal) => w.request('recordUsage', signal, delta), undefined);
+    await this.use((w, signal) => w.write('recordUsage', signal, delta, cancelled), undefined);
   }
 
   async queryUsage(range: UsageRange, nowMs = Date.now()): Promise<UsageSummary> {
@@ -119,7 +119,7 @@ export class WorkerAiStore implements AiPersistence {
   async addCounters(delta: CounterDelta): Promise<void> {
     if (this.readOnly) return;
     if (this.fallback) return this.fallback.addCounters(delta);
-    await this.use((w, signal) => w.request('addCounters', signal, delta), undefined);
+    await this.use((w, signal) => w.write('addCounters', signal, delta), undefined);
   }
 
   async queryCounters(range: UsageRange, nowMs = Date.now()): Promise<CounterRow[]> {
@@ -139,7 +139,7 @@ export class WorkerAiStore implements AiPersistence {
       this.fallback.putReviewBatch(entries, nowMs);
       return;
     }
-    await this.use((w, signal) => w.request('putReviewBatch', signal, [...entries], nowMs), undefined);
+    await this.use((w, signal) => w.write('putReviewBatch', signal, [...entries], nowMs), undefined);
   }
 
   async cacheSummary(nowMs = Date.now()): Promise<CacheSummary> {
@@ -161,19 +161,13 @@ export class WorkerAiStore implements AiPersistence {
   async clearCache(req: ClearCacheRequest): Promise<number> {
     if (this.readOnly) throw new Fail('read_only', 403, 'AI store is read-only');
     if (this.fallback) return this.fallback.clearCache(req);
-    return this.useStrict((w, signal) => w.request('clearCache', signal, req));
-  }
-
-  async forgetMachine(machine: string): Promise<number> {
-    if (this.readOnly) return 0;
-    if (this.fallback) return this.fallback.forgetMachine(machine);
-    return this.use((w, signal) => w.request('forgetMachine', signal, machine), 0);
+    return this.useStrict((w, signal) => w.write('clearCache', signal, req));
   }
 
   async addHabit(user: string, habit: Omit<DictationHabit, 'at'>, nowMs = Date.now()): Promise<void> {
     if (this.readOnly) throw new Fail('read_only', 403, 'AI store is read-only');
     if (this.fallback) return this.fallback.addHabit(user, habit, nowMs);
-    await this.useStrict((w, signal) => w.request('addHabit', signal, user, habit, nowMs));
+    await this.useStrict((w, signal) => w.write('addHabit', signal, user, habit, nowMs));
   }
 
   async listHabits(user: string, nowMs = Date.now()): Promise<DictationHabit[]> {
@@ -184,13 +178,13 @@ export class WorkerAiStore implements AiPersistence {
   async clearHabits(user: string): Promise<number> {
     if (this.readOnly) throw new Fail('read_only', 403, 'AI store is read-only');
     if (this.fallback) return this.fallback.clearHabits(user);
-    return this.useStrict((w, signal) => w.request('clearHabits', signal, user));
+    return this.useStrict((w, signal) => w.write('clearHabits', signal, user));
   }
 
   async deleteHabit(user: string, id: number): Promise<boolean> {
     if (this.readOnly) throw new Fail('read_only', 403, 'AI store is read-only');
     if (this.fallback) return this.fallback.deleteHabit(user, id);
-    return this.useStrict((w, signal) => w.request('deleteHabit', signal, user, id));
+    return this.useStrict((w, signal) => w.write('deleteHabit', signal, user, id));
   }
 
   async close(): Promise<void> {

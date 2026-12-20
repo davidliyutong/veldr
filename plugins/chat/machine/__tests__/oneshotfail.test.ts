@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chatSpec } from '../../../../backend/shared/agents/kinds.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { acpSaid } from '../acp/oneshot.ts';
 import { RequestError, RpcCode } from '../acp/rpc.ts';
 import { AgentProcesses } from '../agentproc.ts';

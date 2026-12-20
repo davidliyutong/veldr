@@ -4,15 +4,11 @@
 // that shell.
 import type { PluginView } from '@host/layout';
 
-/** The plugin's id, and the kind of its pane. */
-export const BROWSER_PLUGIN = 'browser';
-export const BROWSER_VIEW = 'page';
+import { BROWSER_PLUGIN, BROWSER_VIEW } from '@host/contracts';
+export { BROWSER_PLUGIN, BROWSER_VIEW };
 
 /** The Port Forwards panel of the right sidebar. */
 export const FORWARDS_PANEL = 'browser.forwards';
-/** The left sidebar's section of web apps (the desktop app's). */
-export const WEBAPPS_SIDEBAR = 'web-apps';
-
 /** The plugin's commands (backend/kernel/config/keybindings/commands.ts). */
 export const BrowserCommand = {
   Open: 'browser.open',

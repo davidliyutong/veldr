@@ -251,7 +251,7 @@ test('profile removal receipts cannot clear a replacement partition', async ({ d
   };
   const remove = async () => {
     const saved = await saveWebApps(desktop, { apps: [], profiles: [{ id: profileId, name: 'Replay', color: 'blue' }] });
-    const result = await desktop.api<{ removalId: string }>('PUT', '/api/web-apps', {
+    const result = await desktop.api<{ removalId: string }>('PUT', '/api/ui/web-apps', {
       digest: saved.digest,
       rev: saved.rev,
       version: 1,

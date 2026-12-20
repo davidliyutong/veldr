@@ -3,10 +3,10 @@
 // same code with an HTTP status: the chat host's codes (chatproto's Code),
 // the machine's (offline, transport, not_running, upgrading,
 // no_terminal_core, start_failed), and the hub's own (wire.ts HubCode).
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { ChatProtoError, Code, type ChatError } from '../../../backend/shared/proto/chatproto/index.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { ChatProtoError, Code, type ChatError } from '../../../backend/plugin-api/chatproto.ts';
 import { NOT_RUNNING } from '../protocol.ts';
-import { HubCode } from './wire.ts';
+import { HubCode } from '../shared/wire.ts';
 
 export const chatError = (code: string, message: string): ChatProtoError => new ChatProtoError({ code, message });
 

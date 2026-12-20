@@ -1,8 +1,8 @@
 // Shared types, context interface, and validation helpers for CollabService submodules.
 import type { McpLinks } from './mcplink.ts';
-import { sleep } from '../../../../backend/shared/lib/wait.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import type { Client } from '../../../../backend/kernel/http/env.ts';
+import { sleep } from '../../../../backend/plugin-api/async.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import type { Client } from '../../../../backend/plugin-api/http.ts';
 import type { ManagedConfigRepo } from '../../shared/managedConfig.ts';
 import type { QuestionManager, SensitiveActionGate } from '../policy.ts';
 import type { CollabStore } from '../store.ts';

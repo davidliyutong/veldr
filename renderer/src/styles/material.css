@@ -87,7 +87,6 @@
     .drag-ghost,
     .ui-panel-views-ghost,
     .find-bar,
-    .font-list,
     .git-graph-detail,
     .git-hunk-bar,
     .gui-page,
@@ -95,7 +94,6 @@
     .math-popover,
     .monitor-proc-actions,
     .panel-switcher,
-    .path-input-menu,
     .pdf-view,
     .picker,
     .sidebar-switcher,
@@ -107,8 +105,7 @@
     .transfers-head,
     .ui-drop-hint,
     .ui-hold-hint,
-    .usage-bar-ticks,
-    .whiteboard-popover
+    .usage-bar-ticks
   ) {
   --bg: var(--ds-color-background);
   --bg-1: var(--ds-color-sidebar);

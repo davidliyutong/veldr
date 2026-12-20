@@ -69,15 +69,11 @@ import { TurnController, type TurnHost } from './turns.ts';
 
 export {
   CODEX_TIMING,
-  IMPLEMENT_PLAN,
   MAX_TRACKED,
-  PERMISSION_OPTIONS,
-  PLAN_OPTIONS,
   agentVersion,
   callError,
   initialize,
   listModels,
-  newID,
   refuse,
   startError,
   type CodexTiming,

@@ -728,7 +728,7 @@ test('CDP controller attaches 1.3 on demand, runs all 8 structured actions, enfo
 
     // 1. safeWebUrl enforcement on navigate (refuses Hub origins, javascript:, file:, credentials WITHOUT attaching!)
     for (const badUrl of [
-      `${APP_ORIGIN}/api/settings`,
+      `${APP_ORIGIN}/api/backend/settings`,
       `https://local.code.local.${SLUG}.localhost/`,
       'javascript:alert(1)',
       'file:///etc/passwd',

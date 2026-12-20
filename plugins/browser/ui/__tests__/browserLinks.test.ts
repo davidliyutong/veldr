@@ -17,9 +17,7 @@ import { browserPlugin } from '..';
 import { applyRemoteForwardsEvent, browserApi, browserMessage, forwardRequested, loadForwards, useForwards } from '../api';
 import { BrowserCommand } from '../view';
 import { resetFrames } from '../frames';
-import { dispatchUiEvent } from '@host/uiChannel';
 import { isCommandCapturedInEditor, isDetachedCommandAllowed } from '../../../../renderer/src/plugin-host/registry';
-import { pluginHost } from '../../../../renderer/src/plugin-host/platform';
 import { openLink } from '@host/openLink';
 import { type FakeHub, readyMachine, settle } from '@test/hub';
 import { withPlugins } from '@test/plugins';
@@ -259,17 +257,5 @@ describe('browser plugin boundary hooks', () => {
     await loadForwards();
     expect(list).toHaveBeenCalledTimes(3);
     expect(useForwards.getState()).toMatchObject({ rev: 3, available: false });
-  });
-
-  it('refreshes Web Apps on uiChannel webApps events while activated', async () => {
-    desktop = createFakeDesktopHost();
-    desktop.install();
-    const calls = fakeBrowserApi();
-    pluginHost.deactivate('browser');
-    await pluginHost.activate('browser');
-    const before = calls.filter((c) => c.url.endsWith('/api/web-apps?cleanup=explicit')).length;
-    dispatchUiEvent({ t: 'webApps', rev: 2 });
-    await settle();
-    expect(calls.filter((c) => c.url.endsWith('/api/web-apps?cleanup=explicit')).length).toBeGreaterThan(before);
   });
 });

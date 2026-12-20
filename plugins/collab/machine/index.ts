@@ -8,7 +8,7 @@
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { defineMachine, type MachineEnv } from '../../../backend/machine/feature.ts';
 import { env as brandEnv } from '../../../backend/shared/lib/brand.ts';
 import { computeBundleDigest, detectExecutableMcp, scanCredentials, sha256Hex, validateConfigPath } from '../shared/managedConfig.ts';
@@ -357,7 +357,6 @@ export function collabMachine(opts: CollabMachineOptions = {}) {
     return {
       actions: {
         activateConfig: (params) => receiver.activate(params),
-        configStatus: () => receiver.status(),
         deactivateConfig: () => receiver.deactivate(),
         sessionConfigEnv: (params) => receiver.sessionEnv(params),
       },

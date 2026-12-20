@@ -30,7 +30,6 @@ import {
   nativeViewId,
   nextFrames,
   reportNav,
-  setNativeFocused,
   setViewError,
   showSlot,
   slotElement,
@@ -41,7 +40,8 @@ import {
   type Page,
 } from './frames';
 import { applyRemoteForwardsEvent, attachForward, errorText, meantUrl, openNativePopup } from './api';
-import { markProfileDeleted } from './webApps';
+import { serviceRegistry } from '@host/services';
+import { WebAppsService } from '@host/contracts';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand } from './view';
 import './browser.css';
 
@@ -179,7 +179,7 @@ export function destroyLiveFrames() {
     unbindPopupView(k);
   }
   forgetFrames({});
-  useFrames.setState({ frames: {}, pages: {}, nav: {}, viewErrors: {}, nativeFocused: undefined });
+  useFrames.setState({ frames: {}, pages: {}, nav: {}, viewErrors: {} });
 }
 
 /** Per-frame subscribers for Electron `browser.foundInPage` updates. */
@@ -277,7 +277,6 @@ export function BrowserLayer() {
         const k = frameKeyOfNativeViewId(ev.viewId);
         const shown = useFrames.getState().shown[k];
         if (!shown) return;
-        setNativeFocused(k);
         const fr = useFrames.getState().frames[k] ?? shown;
         setNativeFindTarget(paneFindKey(fr.m, L.viewKey(fr.id)));
         terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
@@ -306,7 +305,6 @@ export function BrowserLayer() {
       offs.push(host(target).forwards.onChanged(applyRemoteForwardsEvent));
     }
     const onHostFocus = () => {
-      setNativeFocused(undefined);
       setNativeFindTarget(undefined);
     };
     target.addEventListener('focus', onHostFocus);
@@ -373,7 +371,7 @@ function NativeBrowserFrame({ k, viewId, page }: { k: string; viewId: string; pa
     if (!result.ok) {
       if (!navigate) setBinding('failed');
       setViewError(k, result.error);
-      if (result.error === 'deleted_profile' && profile) markProfileDeleted(profile);
+      if (result.error === 'deleted_profile' && profile) serviceRegistry.get(WebAppsService)?.deleted(profile);
       return;
     }
     setViewError(k, undefined);

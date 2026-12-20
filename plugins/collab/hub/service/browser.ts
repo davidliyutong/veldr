@@ -1,7 +1,7 @@
 // Browser view lifecycle, user takeover tracking, and browser MCP tools:
 // open_browser, list_browser, read_browser, browser_act, browser_takeover_status.
 import { randomBytes } from 'node:crypto';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import type { BrowserTakeover } from '../../shared/contract.ts';
 import {
   browserCdpFailure,

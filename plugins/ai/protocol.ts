@@ -2,7 +2,7 @@
 // (/api/p/ai/*). Input is validated strictly at the HTTP boundary; the server
 // returns error codes, never user-facing prose.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { Fail } from '../../backend/kernel/fail.ts';
+import { Fail } from '../../backend/plugin-api/errors.ts';
 import {
   AI_EVENT_TYPES,
   AI_SURFACES,

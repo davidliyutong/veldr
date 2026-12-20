@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { create } from '../../../../../backend/shared/testdata/vendor/tar.ts';
 import { CLAUDE_SDK, type NpmTarball } from '../../../shared/claudesdk.ts';
 import { SdkStore } from '../../sdkstore.ts';
-import { installedSdk } from '../../claude/load.ts';
+import { installedSdk } from '../../../../../backend/hosts/machine/sdk.ts';
 import { golden, goldenOf, isolateHome, replay, tempDir } from './testing.ts';
 
 isolateHome();

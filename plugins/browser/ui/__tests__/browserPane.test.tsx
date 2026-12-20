@@ -138,10 +138,10 @@ describe('a forwarded page', () => {
     const entries = browserPaneMenu('a', view);
     expect(entries.map((e) => (e === 'sep' ? '-' : e.label))).toEqual([
       t('browser.reload'),
-      t('browser.copyAddress'),
-      t('browser.openOutside'),
+      t('action.copyAddress'),
+      t('action.openOutside'),
       t('browser.devtools'),
-      t('browser.webApps.clearData'),
+      t('identity.clearSiteData'),
       '-',
       t('browser.manageProfiles'),
     ]);
@@ -374,7 +374,7 @@ describe('the address field', () => {
     expect(open).not.toHaveBeenCalled();
     expect(h.view()).toMatchObject({ url: 'https://example.com/docs' });
     expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'https://example.com/docs', adopt: true, isApp: false }]);
-    await click(h.host.querySelector(`[aria-label="${t('browser.openOutside')}"]`));
+    await click(h.host.querySelector(`[aria-label="${t('action.openOutside')}"]`));
     expect(open).toHaveBeenCalledWith('https://example.com/docs', '_blank', 'noopener,noreferrer');
   });
 
@@ -383,7 +383,7 @@ describe('the address field', () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     h = await mountPane({ url: 'http://localhost:3000/a', m: 'a', port: 3000 }, { asked: true });
     await flush();
-    await click(h.host.querySelector(`[aria-label="${t('browser.openOutside')}"]`));
+    await click(h.host.querySelector(`[aria-label="${t('action.openOutside')}"]`));
     expect(open).toHaveBeenCalledWith('http://localhost:41000/a', '_blank', 'noopener,noreferrer');
   });
 });
@@ -571,7 +571,7 @@ describe('two rows: the pane header with the page’s actions, and the address r
     await flush();
     const header = h.host.querySelector('.pane-header')!;
     const actions = [...header.querySelectorAll<HTMLElement>('.pane-actions [data-action]')].map((b) => b.dataset.action);
-    expect(actions.slice(0, 2)).toEqual(['browser.ports', 'browser.openOutside']);
+    expect(actions.slice(0, 2)).toEqual(['browser.ports', 'action.openOutside']);
     expect(actions.indexOf('pane.splitRight')).toBeGreaterThan(1);
     // The address row: navigation, the origin, the address, the profile.
     const bar = h.host.querySelector('.browser-bar')!;
@@ -587,7 +587,7 @@ describe('two rows: the pane header with the page’s actions, and the address r
   it('folds Open Outside first and Ports after Maximize as the header narrows', () => {
     const items: ActionBarItem[] = [
       { id: 'browser.ports', label: 'Ports', priority: BROWSER_PRIORITY.ports },
-      { id: 'browser.openOutside', label: 'Outside', priority: BROWSER_PRIORITY.outside },
+      { id: 'action.openOutside', label: 'Outside', priority: BROWSER_PRIORITY.outside },
       { id: 'pane.splitRight', label: 'Split Right', priority: 20 },
       { id: 'pane.splitDown', label: 'Split Down', priority: 20 },
       { id: 'pane.zoom', label: 'Maximize', priority: 30 },
@@ -597,7 +597,7 @@ describe('two rows: the pane header with the page’s actions, and the address r
     const order = [168, 144, 120, 96, 72, 48].map((avail) => [...fitActions(items, widths(avail), true).folded]);
     expect(order.map((f) => f.at(-1) ?? '')).toEqual([
       '',
-      'browser.openOutside',
+      'action.openOutside',
       'pane.splitDown',
       'pane.splitRight',
       'pane.zoom',

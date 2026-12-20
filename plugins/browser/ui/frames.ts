@@ -85,8 +85,6 @@ interface FramesState {
   forwardIntent: Partial<Record<string, 'requested' | 'stopped'>>;
   /** Native view error per frameKey (e.g. 'deleted_profile', 'unknown_profile'). */
   viewErrors: Record<string, BrowserViewError>;
-  /** Currently focused native browser frameKey (from browser.onViewFocus). */
-  nativeFocused?: string;
 }
 
 export const useFrames = create<FramesState>(() => ({
@@ -129,13 +127,11 @@ export function nextFrames(
 
 const popupViewIds = new Map<string, string>();
 const popupFrameKeys = new Map<string, string>();
-const popupOpeners = new Map<string, string>();
 
 /** Associates a layout frameKey (`m|id`) with a pre-created popup native viewId. */
-export function bindPopupView(k: string, viewId: string, openerViewId?: string) {
+export function bindPopupView(k: string, viewId: string) {
   popupViewIds.set(k, viewId);
   popupFrameKeys.set(viewId, k);
-  if (openerViewId) popupOpeners.set(k, openerViewId);
 }
 
 /** Removes any popup binding for frameKey `k`. */
@@ -145,7 +141,6 @@ export function unbindPopupView(k: string) {
     popupViewIds.delete(k);
     popupFrameKeys.delete(vid);
   }
-  popupOpeners.delete(k);
 }
 
 /** Returns the main-process native viewId for frameKey `k`. */
@@ -163,21 +158,10 @@ export function isPopupFrame(k: string): boolean {
   return popupViewIds.has(k);
 }
 
-/** Returns the opener's native viewId for a popup frameKey, if known. */
-export function openerOfFrame(k: string): string | undefined {
-  return popupOpeners.get(k);
-}
-
 /** Snapshot of all currently bound popup `[frameKey, viewId]` pairs (including
  * pre-bound popups whose BrowserPane has not yet called showPage). */
 export function boundPopupViews(): Array<[string, string]> {
   return [...popupViewIds.entries()];
-}
-
-/** Updates which native browser frame currently holds keyboard focus. */
-export function setNativeFocused(k: string | undefined) {
-  if (useFrames.getState().nativeFocused === k) return;
-  useFrames.setState({ nativeFocused: k });
 }
 
 // Address bar focus callbacks registered by mounted BrowserPane toolbars.
@@ -221,11 +205,6 @@ export function showSlot(view: ShownView, el: HTMLElement): () => void {
       return { shown };
     });
   };
-}
-
-/** The frame that has the keyboard, reported by `host().browser.onViewFocus`. */
-export function focusedFrame(): string | undefined {
-  return useFrames.getState().nativeFocused;
 }
 
 function setNav(k: string, patch: Partial<Nav>) {
@@ -351,11 +330,6 @@ export function openDevTools(k: string): Promise<boolean> {
   return host().browser.devtools(nativeViewId(k));
 }
 
-/** Moves keyboard focus into a native browser view. */
-export function focusNativePage(k: string) {
-  host().browser.focus(nativeViewId(k));
-}
-
 /** A frame went (its view left the layout): its nav and popup bindings go. */
 export function forgetFrames(keep: Record<string, Frame>) {
   const s = useFrames.getState();
@@ -376,8 +350,7 @@ export function forgetFrames(keep: Record<string, Frame>) {
       delete nav[k];
       delete viewErrors[k];
     }
-    const nativeFocused = st.nativeFocused && gone.has(st.nativeFocused) ? undefined : st.nativeFocused;
-    return { pages, nav, viewErrors, nativeFocused };
+    return { pages, nav, viewErrors };
   });
 }
 
@@ -386,7 +359,6 @@ export function resetFrames() {
   slots.clear();
   popupViewIds.clear();
   popupFrameKeys.clear();
-  popupOpeners.clear();
   addressFocusers.clear();
   useFrames.setState({
     frames: {},
@@ -396,6 +368,5 @@ export function resetFrames() {
     retries: {},
     forwardIntent: {},
     viewErrors: {},
-    nativeFocused: undefined,
   });
 }

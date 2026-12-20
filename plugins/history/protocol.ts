@@ -1,7 +1,7 @@
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { validTerminal } from '../../backend/shared/proto/agentproto/index.ts';
+import { validTerminal } from '../../backend/shared/contracts/agentproto.ts';
 import { HistoryGeneration, type Generation, type HistorySnapshot } from './shared/contract.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** How long each action may take: a clear and an adopt wait on the
  * machine for a capture that runs. */

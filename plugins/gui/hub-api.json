@@ -1,0 +1,131 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/gui",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/gui/enable",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/gui/override",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/gui/restart",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/m/:id/gui/:win/close",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/m/:id/gui/:win/ws",
+      "kind": "ws"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": [
+      "gui"
+    ]
+  },
+  "errorCodes": [
+    "bad_window",
+    "invalid",
+    "no_terminals",
+    "not_ready",
+    "off",
+    "transport",
+    "upgrade_required"
+  ],
+  "capabilities": [],
+  "protocols": {
+    "gui": {
+      "path": "/m/:id/gui/:win/ws",
+      "viewerCommands": [
+        "ack",
+        "button",
+        "clipboard",
+        "clipboard_request",
+        "close",
+        "control",
+        "focus",
+        "key",
+        "keyframe",
+        "pause",
+        "pictures",
+        "pointer",
+        "refresh",
+        "release",
+        "resume",
+        "text",
+        "wheel"
+      ],
+      "viewerCommandFields": [
+        "button",
+        "capsLock",
+        "cmd",
+        "codecs",
+        "down",
+        "dx",
+        "dy",
+        "id",
+        "keycode",
+        "mode",
+        "seq",
+        "text",
+        "x",
+        "y"
+      ],
+      "outboundEvents": [
+        "caps",
+        "child",
+        "clipboard",
+        "cursor",
+        "gone",
+        "layer",
+        "layer_gone",
+        "role",
+        "stats",
+        "video",
+        "window"
+      ],
+      "statusFields": [
+        "display",
+        "display_gpu",
+        "display_minor",
+        "error",
+        "error_detail",
+        "gpu",
+        "gpu_display",
+        "gpus",
+        "installable",
+        "kind",
+        "pending",
+        "pick",
+        "procs",
+        "running",
+        "supported",
+        "vgl",
+        "vgl_preload",
+        "video",
+        "video_encoders",
+        "xauthority",
+        "xvfb"
+      ],
+      "codecs": [
+        "avc1",
+        "vp8"
+      ]
+    }
+  }
+}

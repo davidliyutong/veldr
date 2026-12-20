@@ -2,7 +2,7 @@
 
 ## Context
 
-A board can belong to several workspaces and must stay available while their machines are offline. Its scene is kept in the hub's [database](38-sqlite-state.md), and a [layout](22-terminal-protocol.md#the-layout-document) stores only the board ID. Removing a machine drops its bindings. [Boards remain until deleted](../deployment.md#remote-resources).
+A board can belong to several workspaces and must stay available while their machines are offline. Its scene is kept in the plugin’s [private database](38-sqlite-state.md#plugin-state) on the hub host, and a [layout](22-terminal-protocol.md#the-layout-document) stores only the board ID. Removing a machine drops its bindings. [Boards remain until deleted](../deployment.md#remote-resources).
 
 Which pane shows which board is part of a machine's layout, and every window and device edits that layout. When strokes stayed in the window that drew them until it saved them, another window or device could close or repoint the pane and drop or hide them without asking anyone, and two windows could each run an editor on one board and overwrite each other's saves.
 
@@ -17,7 +17,7 @@ Constraints from outside the code:
 
 ### The hub holds the board, windows draw it
 
-The whiteboard's hub part keeps one live session per open board. The session holds the scene as last drawn, the order of strokes, the windows showing the board, and the one window allowed to draw on it.
+The workspace Extension Host keeps one live session per open board. When moving boards out of the shared hub database, it holds the source lock until the destination commit is durable. An interrupted transfer can resume only if already copied rows match exactly. The session holds the scene as last drawn, the order of strokes, the windows showing the board, and the one window allowed to draw on it.
 
 Every pane showing the board, in any window of any device, is a view of that session. A window holds only strokes still on their way to the hub. Closing, repointing, detaching or docking a pane changes only who sees the board or draws on it, never its contents. So does closing a window, quitting, or switching hubs.
 
@@ -39,7 +39,7 @@ We rejected sending the whole scene after each pause, as autosave did: it resend
 
 ### Stored before acknowledged
 
-The hub writes the live scene into the board's existing row. It writes about a second after the first stroke not yet stored, so a burst of strokes is one write and writes are at least that far apart, and it writes at once when the drawing window lets go, the plugin is turned off or the hub stops. It acknowledges strokes only after a write that includes them, and a window forgets a stroke only once it is acknowledged.
+The hub writes the live scene into the board's existing row. It writes about a second after the first stroke not yet stored, so a burst of strokes is one write and writes are at least that far apart, and it writes at once when the drawing window lets go, the plugin is turned off or restarted, or the hub stops. It acknowledges strokes only after a write that includes them, and a window forgets a stroke only once it is acknowledged.
 
 A window closing with all its strokes acknowledged therefore loses nothing. When the hub stops or crashes, what it applied and had not stored is gone from it, and a window that comes back sends its own strokes again, as [Offline](#offline) says. What can still be lost:
 
@@ -65,7 +65,7 @@ The hub identifies the drawing client by device and page token. The main window 
 - **Stepping back.** Text being typed in the drawing window is committed and sent first. A window that does not answer within a moment loses the lock anyway; what it had not sent then is dropped, and it says so.
 - **Letting go.** The drawing window lets go when the board loses focus in it, that is, when the focus moves to another pane, tab, window or app. It waits while the pointer is held down (a drag, a shape being drawn — not an unfinished click-by-click multi-point line) and while its images are on their way to the hub, then sends what was drawn and lets go. It also lets go when it no longer shows the board, when it closes, and when it is taken over. Focus coming back takes nothing: the next stroke claims the lock again. So another device needs the one action only while the drawing window still has the board in focus.
 - **Losing the connection.** The lock lives as long as the window's `/ws` connection to the hub and lapses when that connection ends.
-- **Restart and revocation.** Locks are kept only in memory, so a hub restart ends them all. Revoking a device ends its connections, and with them its locks.
+- **Restart and revocation.** Locks belong to the live sessions, so restarting the plugin or hub ends them all. Revoking a device ends its connections, and with them its locks.
 - **Not access control.** Any paired device can take over. The lock coordinates drawing; it protects nothing.
 
 Rejected alternatives:
@@ -87,7 +87,7 @@ A board that cannot be read shows its failure in the pane with Retry, which read
 
 ### Offline
 
-A window that cannot reach the hub shows the board view only. When it reconnects, it sends again the strokes the hub had not applied, images first, provided nothing was drawn since: the last stroke of the hub's session is this window's own, or the session is a new one (the hub restarted, or the board was closed meanwhile) and nothing was stored since the stored version the window knows. Otherwise those strokes are dropped, the window shows the board as the hub has it, and it says that strokes drawn here could not be added.
+A window that cannot reach the hub shows the board view only. When it reconnects, it sends again the strokes the hub had not applied, images first, provided nothing was drawn since: the last stroke of the hub's session is this window's own, or the session is a new one (the plugin or hub restarted, or the board was closed meanwhile) and nothing was stored since the stored version the window knows. Otherwise those strokes are dropped, the window shows the board as the hub has it, and it says that strokes drawn here could not be added.
 
 The strokes are not kept in browser storage. A copy of a shared board kept per browser is why scratchpad panes were removed.
 
@@ -133,7 +133,7 @@ Capture the save shortcut before Excalidraw and the browser can save a local fil
 - **Acknowledged means stored.** The hub acknowledges a stroke only after storing it, and a window drops a stroke only after it is acknowledged.
 - **Views follow the hub's order.** Every view applies the hub's strokes in the order the hub sends them and never records them for its undo. A canvas undoes only its own strokes.
 - **Focus decides when to let go, never who may draw.** A pane's focus is part of the machine's layout, which every device showing it shares.
-- **Every lock ends.** It ends when the window lets go (the board loses focus there, or is no longer shown), on takeover, when the window's connection ends, when the device is revoked, or when the hub restarts.
+- **Every lock ends.** It ends when the window lets go (the board loses focus there, or is no longer shown), on takeover, when the window's connection ends, when the device is revoked, or when the plugin or hub restarts.
 - **Layout changes never touch contents.** No layout change, window close or quit removes or hides strokes, but for an image still uploading when its window closes or the app quits.
 
 ## Security

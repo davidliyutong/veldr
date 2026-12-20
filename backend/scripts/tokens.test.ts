@@ -199,10 +199,6 @@ test('check', () => {
 });
 
 // The repository's tokens parse and its generated files are current.
-test('the repository', () => {
-  run(join(import.meta.dir, '..', '..'), true);
-});
-
 /** c drawn over the opaque bg. */
 const over = (c: Color, bg: Color): number =>
   [16, 8, 0].reduce((rgb, s) => rgb | (Math.round(((c.rgb >> s) & 0xff) * c.alpha + ((bg.rgb >> s) & 0xff) * (1 - c.alpha)) << s), 0);

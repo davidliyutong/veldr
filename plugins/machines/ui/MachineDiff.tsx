@@ -257,12 +257,6 @@ export function MachineDiffPage() {
   );
 }
 
-/** How many settings machine m has values of its own for. */
-export function ownValues(m: string): number {
-  const values = useSettings.getState().values;
-  return Object.values(values).filter((v) => v.machines?.[m] !== undefined).length;
-}
-
 export const installDiff: ResidentInstaller = (plan) => {
   registerCorePage(plan, {
     id: MACHINE_DIFF_PAGE,

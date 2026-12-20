@@ -1,9 +1,9 @@
 // The hub's record of one machine's display: its phase, the agent's
 // status, the attach stream and its windows, and the bookkeeping that
 // prepares the display once per connection of the machine.
-import type { GUIErrorDetail, GUIStatus, GUIWindow } from '../../../backend/shared/proto/agentproto/index.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import type { Session } from '../../../backend/kernel/machines/transport/session.ts';
+import type { GUIErrorDetail, GUIStatus, GUIWindow } from '../../../backend/plugin-api/agentproto.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import type { Session } from '../../../backend/plugin-api/machines.ts';
 import { Router, type RouterDeps } from './router.ts';
 import type { PhaseName, StateSource } from './state.ts';
 import type { AttachStream } from './stream.ts';

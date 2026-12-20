@@ -160,7 +160,7 @@ export function dirOf(refs: readonly ObjectRef[], m: string): string | undefined
 
 /** What runs once an agent took every object handed to it (the basket
  * empties), in place of the toast that says so. */
-export type Taken = (target: HandTarget, refs: readonly ObjectRef[]) => void;
+export type Taken = (target: HandTarget, refs: readonly ObjectRef[]) => void | Promise<void>;
 
 /** Hands refs to an agent: reads what they give (on its machine's
  * terms), puts it in its composer and shows it, saying in a toast what
@@ -180,6 +180,9 @@ export async function handTo(
   let read;
   try {
     read = await readContext(sources, target.m, ac.signal);
+  } catch {
+    if (current() && !ac.signal.aborted) showToast(t('error.plugin_unavailable'), 'error');
+    return false;
   } finally {
     clearTimeout(timer);
   }
@@ -204,7 +207,7 @@ export async function handTo(
       t('basket.handedPartly', { n: refs.length - missed, total: refs.length, agent: target.label, why: failed[0]?.why ?? '' }).trim(),
       'warning',
     );
-  else if (taken) taken(target, refs);
+  else if (taken) await taken(target, refs);
   else showToast(t('basket.handed', { agent: target.label }), 'success');
   return true;
 }

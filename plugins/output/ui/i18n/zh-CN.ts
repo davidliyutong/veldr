@@ -43,5 +43,4 @@ export const zhCN: Record<keyof typeof en, string> = {
   'output.remoteLogTruncated': '仅显示最后 64 KiB（已脱敏）。',
   'output.remoteLogError': '加载远程日志失败：{error}',
   'output.details': '详情',
-  'output.errorCount': '{n} 条错误',
 };

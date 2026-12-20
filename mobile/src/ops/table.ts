@@ -17,7 +17,7 @@ export type TerminalDataPayload = { readonly data: string } | { readonly bytes: 
 /** Compile-time parameter contract for every permitted mobile v1 operation. */
 export interface MobileOpParams {
   'hub.info': Record<string, never>;
-  'hub.settings': Record<string, never>;
+  'hub.plugins': Record<string, never>;
   'machines.list': Record<string, never>;
   'inbox.list': { readonly machineId?: string };
   'inbox.subscribe': Record<string, never>;
@@ -310,7 +310,7 @@ function permissionOp(allow: boolean): MobileOpSpec {
 const _MOBILE_OP_TABLE = {
   // ---- Hub & machine discovery ----
   'hub.info': httpOp('GET', () => '/api/backend/config'),
-  'hub.settings': httpOp('GET', () => '/api/backend/settings'),
+  'hub.plugins': httpOp('GET', () => '/api/plugins'),
   'machines.list': httpOp('GET', () => '/api/machines'),
 
   // ---- Attention inbox ----
@@ -584,13 +584,6 @@ export function isMobileOp(op: string): op is MobileOpName {
 export function queueKindOf(op: MobileOpName): MobileQueueKind {
   return MOBILE_OP_TABLE[op].queue ?? 'control';
 }
-export type MobileHubOp = Extract<MobileOpName, `hub.${string}`>;
-export type MobileMachineOp = Extract<MobileOpName, `machines.${string}`>;
-export type MobileInboxOp = Extract<MobileOpName, `inbox.${string}`>;
-export type MobileChatOp = Extract<MobileOpName, `chat.${string}`>;
-export type MobileTerminalOp = Extract<MobileOpName, `terminal.${string}`>;
-export type MobilePushOp = Extract<MobileOpName, `push.${string}`>;
-export type MobileAgentsOp = Extract<MobileOpName, `agents.${string}`>;
 
 /** Operations whose parameter object may be omitted (accepts `{}`). */
 export type EmptyParamOp = {

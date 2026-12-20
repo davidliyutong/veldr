@@ -10,6 +10,7 @@ function dictionary(locale: string, body: string) {
 
 function makeHostRepo(prefix: string, files: RepoFiles = {}, options?: { dirs?: readonly string[]; withBuiltinScaffold?: boolean }) {
   const scaffold: RepoFiles = {
+    'backend/hosts/bun/main.ts': '',
     'backend/hosts/common/compose.ts': '',
     'backend/hosts/machine/features.ts': '',
     'renderer/src/app/plugins.ts': '',
@@ -32,14 +33,14 @@ function makeHostRepo(prefix: string, files: RepoFiles = {}, options?: { dirs?: 
 const panel = { id: 'sample', order: 10, panel: 'ChartBar' };
 
 test('a panel may ship alone, assembly is order independent and fails closed on ambiguity', () => {
-  const b = { ...panel, id: 'second', order: 1, requires: ['sample'] };
+  const b = { ...panel, id: 'second', order: 1, uiRequires: ['sample'] };
   expect(ordered([panel, b])).toEqual(ordered([b, panel]));
   expect(ordered([b, panel]).map((e) => e.id)).toEqual(['sample', 'second']);
   for (const inputs of [
     [panel, panel],
     [{ id: 'widget', order: 1, ui: 'lazy', messageNamespaces: ['sample'] }, panel],
     [b],
-    [{ ...panel, requires: ['second'] }, b],
+    [{ ...panel, uiRequires: ['second'] }, b],
     [{ ...panel, id: '../foo' }],
     [{ ...panel, machine: true }],
     [{ ...panel, stateWorker: true }],
@@ -63,10 +64,30 @@ test('a panel may ship alone, assembly is order independent and fails closed on 
   ).toThrow();
 });
 
-test('dependencies of a package absent from a host cannot reorder that host', () => {
-  const first = { id: 'a', operation: 'files', machine: true, order: 2 };
-  const last = { id: 'b', operation: 'files', machine: true, order: 3 };
-  const view = { ...panel, order: 1, requires: ['b'] };
+test('bundling a ZIP does not opt it into startup and every default must work with the bundled versions alone', () => {
+  const project = {
+    id: 'helper',
+    api: 'workbench',
+    ui: 'startup',
+    version: '1.0.0',
+    engines: { host: '^1' },
+    entrypoints: { ui: 'ui/index.ts' },
+    order: 2,
+  };
+  const client = { ...project, id: 'sample', dependencies: { helper: '^1' }, order: 1 };
+  expect(ordered([client, project]).map((m) => m.id)).toEqual(['helper', 'sample']);
+  const installed = { ...client, defaultInstall: true };
+  expect(() => ordered([installed, project])).toThrow('defaultInstall');
+  expect(() => ordered([installed, { ...project, defaultInstall: true, version: '2.0.0' }])).toThrow('unsatisfied');
+  expect(() => ordered([client, { ...project, dependencies: { sample: '*' } }])).toThrow('cyclic');
+  expect(() => ordered([client, { ...project, uiRequires: ['sample'] }])).toThrow('cyclic UI');
+  expect(ordered([installed, { ...project, defaultInstall: true }]).filter((m) => m.defaultInstall)).toHaveLength(2);
+});
+
+test('UI dependencies cannot reorder backend hosts', () => {
+  const first = { id: 'a', operation: 'files', hub: {}, machine: true, order: 2 };
+  const last = { id: 'b', operation: 'files', hub: {}, machine: true, order: 3 };
+  const view = { ...panel, order: 1, uiRequires: ['b'] };
   const inputs = [last, view, first];
   for (const side of ['hub', 'machine'] as const) {
     expect(
@@ -75,10 +96,10 @@ test('dependencies of a package absent from a host cannot reorder that host', ()
         .map((e) => e.id),
     ).toEqual(['a', 'b']);
     expect(
-      ordered([{ ...first, requires: ['sample'] }, view, last], side)
+      ordered([{ ...first, uiRequires: ['sample'] }, view, last], side)
         .filter((e) => e.operation)
         .map((e) => e.id),
-    ).toEqual(['b', 'a']);
+    ).toEqual(['a', 'b']);
   }
 });
 
@@ -213,7 +234,8 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
   expect(ui).toContain("import.meta.hot.accept('../../../plugins/sample/ui/commands.ts'");
   expect(ui).not.toContain('ui/index.tsx');
   expect(ui).not.toContain('panels:');
-  expect(repo.read('backend/hosts/common/builtins.ts')).not.toContain('sample');
+  // The ID is reserved on every host. A UI command has no hub import.
+  expect(repo.read('backend/hosts/common/builtins.ts')).not.toContain('plugins/sample/');
   expect(repo.read('backend/hosts/machine/builtins.ts')).not.toContain('sample');
   expect(repo.read('renderer/src/plugin-host/coreCommands.ts')).not.toContain('sample');
   repo.writeFiles({
@@ -223,11 +245,12 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
       order: 2,
       ui: 'core',
       publicContract: true,
-      stateWorker: true,
-      hub: 'provided',
+      hub: { stateWorker: true },
       operation: 'machines',
       shortcuts: [{ id: 'app.example', section: 'app', order: 1, before: 'app.undo' }],
     }),
+    'plugins/resident/hub/index.ts': 'export const residentPlugin=()=>({});',
+    'plugins/resident/hub/declarations.ts': 'export const declarations={id:"resident",routes:[]};',
     'plugins/resident/build.ts': "import './ui/assetPath.ts';",
     'plugins/resident/ui/assetPath.ts': "export * from './Inbox';",
   });
@@ -369,6 +392,24 @@ test('custom UI entries are package-owned and can coexist with explicit host wir
   }
 });
 
+test('local extension helpers keep workbench and native dependencies outside the worker', () => {
+  const helper = 'plugins/sample/extension/lib/edit.ts';
+  const repo = makeHostRepo('extension-', {
+    'plugins/sample/manifest.json': JSON.stringify({ id: 'sample', order: 2, ui: 'lazy', extension: true }),
+    'plugins/sample/ui/i18n/en.ts': dictionary('en', "'sample.title':'Sample'"),
+    'plugins/sample/ui/i18n/zh-CN.ts': dictionary('zh-CN', "'sample.title':'Sample'"),
+    'plugins/sample/ui/manifest.ts': '',
+    'plugins/sample/shared/contract.ts': 'export const limit = 1;',
+    'plugins/sample/extension/index.ts': "import '@workspace/services/rpc'; import './lib/edit';",
+    [helper]: "import '../../shared/contract.ts';",
+  });
+  expect(discover(repo.root).map((entry) => entry.id)).toEqual(['sample']);
+  for (const path of ['electron', 'node:fs', '../../ui/manifest', '../../../other/extension/lib/edit']) {
+    repo.write(helper, "export * from '" + path + "';");
+    expect(() => discover(repo.root)).toThrow('invalid extension plugin import');
+  }
+});
+
 test('desktop contributions validate imports, endpoint contracts and generate desktop/src/plugins.ts and pluginEndpoints.ts', async () => {
   const validContract = `import { ALL_MODES, MAIN_ONLY, booleanSchema, voidSchema, type EndpointSpec } from '@workspace/desktop-contract/contract/schema';
 export const desktopEndpoints = {
@@ -443,7 +484,7 @@ export const desktopEndpoints = {
   repo.write('plugins/shellfeat/desktop/index.ts', "import '../../other/desktop/index';");
   expect(() => discover(repo.root)).toThrow('invalid desktop plugin import');
 
-  repo.write('plugins/shellfeat/manifest.json', JSON.stringify({ id: 'shellfeat', order: 1, operation: 'files' }));
+  repo.write('plugins/shellfeat/manifest.json', JSON.stringify({ id: 'shellfeat', order: 1, operation: 'files', hub: {} }));
   repo.write('plugins/shellfeat/hub/index.ts', 'export const shellfeatFeature = () => ({});');
   expect(() => discover(repo.root)).toThrow('undeclared desktop contribution');
 

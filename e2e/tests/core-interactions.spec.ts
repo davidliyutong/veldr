@@ -1,3 +1,4 @@
+import { switchHot } from '../harness/settings.ts';
 // Core desktop UI interactions (docs/features/52-ui-components.md,
 // docs/features/04-layout-and-keyboard.md, docs/features/32-browser-and-ports.md,
 // docs/features/43-ai-assistant.md):
@@ -547,14 +548,14 @@ test('AI result card stays height-bounded and scrollable, and overlays stay clic
   await new Promise<void>((resolve) => aiServer.listen(0, '127.0.0.1', resolve));
   try {
     const aiPort = (aiServer.address() as AddressInfo).port;
-    await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: true });
+    await switchHot(instance, 'ai', true);
     const provider = await instance.api<{ id: string }>('POST', '/api/p/providers', {
       type: 'openai-compatible',
       name: 'Fake Long',
       baseUrl: `http://127.0.0.1:${aiPort}/v1`,
       apiKey: 'sk-e2e-fake-0123456789',
     });
-    await instance.api('PUT', '/api/settings', { key: 'purpose.ai.explain', value: `${provider.id}/fake-long-model` });
+    await instance.api('PUT', '/api/backend/settings', { key: 'purpose.ai.explain', value: `${provider.id}/fake-long-model` });
 
     // Create a tall markdown file so we can select a paragraph in the lower half of the viewport,
     // causing placeFloat() to open the tall .ai-result card ABOVE it, directly overlapping .tabbar.
@@ -600,8 +601,6 @@ test('AI result card stays height-bounded and scrollable, and overlays stay clic
     await app.getByRole('menuitem', { name: 'AI: Explain Selection', exact: true }).click();
 
     const card = app.locator('.ai-result');
-    const overlay = card.locator('.ai-overlay');
-    const body = card.locator('.ai-overlay-body');
     await expect(card).toContainText('Section 1');
     await expect(card).toContainText('Section 60');
 

@@ -18,10 +18,8 @@ import {
   type MachineDeploy,
   type MachineErrorRecovery,
   type MachineHC,
-  type MachineKind,
   type MachineSpec,
   type MachineState,
-  type MachineStatus,
   type MachineTransport,
   type UnusableCode,
 } from '../../../packages/hub-contract/src/machine.ts';
@@ -45,9 +43,7 @@ export {
   type UnusableCode,
 };
 
-export type Kind = MachineKind;
 export type Spec = MachineSpec;
-export type Status = MachineStatus;
 export type HCState = MachineHC;
 export type Deploy = MachineDeploy;
 export type State = MachineState<Info>;

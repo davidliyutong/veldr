@@ -3,6 +3,8 @@
 // agent events the pages follow.
 import type { Logger } from '#shared/lib/log.ts';
 import { raceTimeout } from '#shared/lib/process-lifecycle.ts';
+import { Pending } from '#shared/lib/wait.ts';
+import { Forgetting, type MachineStorage } from './forgetting.ts';
 import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import { Fail, unknownMachine } from '../fail.ts';
 import { Machine, type Dialer, type StreamHandler, type Timing } from './machine.ts';
@@ -20,11 +22,12 @@ export interface AgentEvent {
 export interface MachinesOptions {
   specs: readonly Spec[];
   registry: Registry;
+  storage?: MachineStorage;
   dial: Dialer;
   logger: Logger;
   localSupported?: boolean;
   timing?: Partial<Timing>;
-  /** How long removing a machine waits for its session to end. */
+  /** Bounds how long deletion and reuse wait on a shared cleanup. */
   removeWaitMs?: number;
   /** Optional asynchronous transport upgrade hook (e.g. SSH+Yamux -> QUIC),
    * invoked when an SSH machine transitions to ready with transport 'yamux'.
@@ -36,11 +39,18 @@ export interface MachinesOptions {
 
 export interface MachinesListener {
   state?(st: State): void;
+  restored?(): void;
+  forget?(id: string): void | Promise<void>;
+  /** A tombstone was cleared. Observers may now reread persisted data. */
+  forgotten?(id: string): void;
   agent?(ev: AgentEvent): void;
 }
 
 export class Machines {
   private order: string[] = [];
+  private readonly cleanup: Forgetting;
+  private readonly held = new Map<string, Spec>();
+  private readonly writers = new WeakMap<Machine, { stop: AbortController; pending: Pending }>();
   private readonly byId = new Map<string, Machine>();
   private readonly stops = new Map<string, () => Promise<void>>();
   private readonly listeners = new Set<MachinesListener>();
@@ -58,11 +68,58 @@ export class Machines {
 
   constructor(o: MachinesOptions) {
     this.o = o;
+    this.cleanup = new Forgetting(
+      o,
+      (id) => this.forget(id),
+      (id) => {
+        this.restore(id);
+        for (const l of this.listeners) l.forgotten?.(id);
+      },
+    );
     for (const s of o.specs) {
+      if (o.registry.pendingCleanup(s.id)) {
+        this.held.set(s.id, s);
+        continue;
+      }
       this.order.push(s.id);
       this.byId.set(s.id, this.create(s));
     }
     this.order = sortByOrder(this.order, o.registry.getOrder());
+  }
+
+  private restore(id: string) {
+    const spec = this.held.get(id);
+    if (!spec || this.signal?.aborted) return;
+    this.held.delete(id);
+    const m = this.create(spec);
+    this.byId.set(id, m);
+    this.order = sortByOrder([...this.order, id], this.o.registry.getOrder());
+    this.start(m);
+    for (const l of this.listeners) l.restored?.();
+  }
+
+  /** The caller owns the full write, including any asynchronous worker.
+   * Retiring the identity cancels it and waits for its actual completion. */
+  write<T>(machine: Machine, task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.get(machine.id) !== machine) throw unknownMachine();
+    let writers = this.writers.get(machine);
+    if (!writers) {
+      writers = { stop: new AbortController(), pending: new Pending() };
+      this.writers.set(machine, writers);
+    }
+    const work = Promise.withResolvers<T>();
+    writers.pending.track(work.promise);
+    try {
+      work.resolve(task(writers.stop.signal));
+    } catch (error) {
+      work.reject(error);
+    }
+    return work.promise;
+  }
+
+  async forget(id: string) {
+    const results = await Promise.allSettled([...this.listeners].map(async (l) => l.forget?.(id)));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
   }
 
   private create(s: Spec): Machine {
@@ -94,9 +151,10 @@ export class Machines {
    * sessions ended. */
   async run(signal: AbortSignal): Promise<void> {
     this.signal = signal;
+    if (!signal.aborted) this.cleanup.replay();
     for (const id of this.order) this.start(this.byId.get(id)!);
     await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-    await Promise.all(this.running);
+    await Promise.all([this.cleanup.close(), ...this.running]);
   }
 
   private start(m: Machine): void {
@@ -113,11 +171,9 @@ export class Machines {
       this.running.delete(tracked);
     });
     this.running.add(tracked);
-    const wait = this.o.removeWaitMs ?? 15_000;
-    this.stops.set(m.id, async () => {
+    this.stops.set(m.id, () => {
       ac.abort();
-      const finished = await raceTimeout(tracked, wait, { unref: true });
-      if (!finished) this.o.logger(`machine ${m.label}: session did not end within ${wait / 1000}s`);
+      return tracked;
     });
   }
 
@@ -196,7 +252,8 @@ export class Machines {
 
   /** Another machine, or a stored record, matches. */
   private taken(id: string, match: (s: Spec) => boolean): boolean {
-    return this.list().some((m) => m.id !== id && match(m.spec())) || this.o.registry.specs().some((s) => s.id !== id && match(s));
+    const other = (s: Spec) => s.id !== id && match(s);
+    return this.list().some((m) => other(m.spec())) || this.o.registry.specs().some(other) || [...this.held.values()].some(other);
   }
 
   /** Stores s when the registry keeps it: a machine added from the UI, and
@@ -205,8 +262,17 @@ export class Machines {
     if (this.o.registry.get(s.id) || s.id === LOCAL_ID) this.o.registry.put(s);
   }
 
+  // Timing out a caller never detaches the old worker. The tombstone is
+  // authoritative even if another attempt changed the catalog meanwhile.
+  private async waitForCleanup(id: string, drain?: Promise<void>) {
+    const job = this.cleanup.run(id, drain);
+    const finished = await raceTimeout(job, this.o.removeWaitMs ?? 15_000, { unref: true });
+    return finished && !this.o.registry.pendingCleanup(id);
+  }
+
   /** Adds an ssh machine and starts connecting to it. */
-  add(s: { id: string; label: string; target: string }): Machine {
+  async add(s: { id: string; label: string; target: string }): Promise<Machine> {
+    if (this.o.registry.pendingCleanup(s.id) && !(await this.waitForCleanup(s.id))) throw new Fail('machine_cleanup_pending', 409);
     if (!validTarget(s.target)) throw new Fail('invalid_target', 400, 'invalid ssh target');
     if (!s.id || this.taken('', (o) => o.id === s.id || (o.kind === 'ssh' && o.target === s.target)))
       throw new Fail('machine_exists', 409, 'machine exists');
@@ -231,12 +297,17 @@ export class Machines {
     if (old.local) throw new Fail('local', 400, 'the local machine cannot be changed');
     if (!validTarget(next.target)) throw new Fail('invalid_target', 400, 'invalid ssh target');
     if (old.target === next.target) return { machine: old, replaced: false };
-    if (!next.id || this.taken(id, (o) => o.id === next.id || (o.kind === 'ssh' && o.target === next.target)))
+    if (this.o.registry.pendingCleanup(next.id)) {
+      void this.cleanup.run(next.id);
+      throw new Fail('machine_cleanup_pending', 409);
+    }
+    if (!next.id || next.id === id || this.taken(id, (o) => o.id === next.id || (o.kind === 'ssh' && o.target === next.target)))
       throw new Fail('machine_exists', 409, 'machine exists');
     const label = old.label === old.target ? next.target : old.label;
     const spec: Spec = { id: next.id, label, kind: 'ssh', target: next.target, enabled: true };
     // Persist the replacement before dropping the old machine so a failed save
     // leaves the existing machine intact.
+    this.cleanup.check();
     this.o.registry.replace(id, spec);
     // Publish the same order as the registry before abort callbacks or
     // concurrent list edits can observe a missing slot.
@@ -244,7 +315,7 @@ export class Machines {
     this.order[this.order.indexOf(id)] = spec.id;
     this.byId.delete(id);
     this.byId.set(spec.id, m);
-    const stopped = this.stopSession(id);
+    const stopped = this.retire(old);
     this.start(m);
     return { machine: m, replaced: true, stopped };
   }
@@ -253,16 +324,22 @@ export class Machines {
   async remove(id: string): Promise<void> {
     const m = this.must(id);
     if (m.local) throw new Fail('local', 400, 'the local machine cannot be removed');
+    this.cleanup.check();
     this.o.registry.delete(id);
     this.byId.delete(id);
     this.order = this.order.filter((x) => x !== id);
-    await this.stopSession(id);
+    await this.retire(m);
   }
 
-  private stopSession(id: string): Promise<void> {
-    const stop = this.stops.get(id);
-    this.stops.delete(id);
-    return stop?.() ?? Promise.resolve();
+  private async retire(m: Machine) {
+    const writers = this.writers.get(m);
+    const stop = this.stops.get(m.id);
+    this.stops.delete(m.id);
+    const drain = Promise.withResolvers<void>();
+    const cleared = this.waitForCleanup(m.id, drain.promise);
+    writers?.stop.abort();
+    drain.resolve(Promise.all([stop?.(), writers?.pending.idle()]).then(() => {}));
+    if (!(await cleared)) this.o.logger(`machine ${m.label}: cleanup still pending`);
   }
 
   setLabel(id: string, label: string): void {

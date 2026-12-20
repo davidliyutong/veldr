@@ -6,7 +6,7 @@
 // after the code's text. A failure whose kind the data does not state is
 // provider_error: its text (a usage limit worded as the agent words it,
 // with its reset time) still reaches the user. The text is never matched.
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/shared/lib/fail.ts';
 
 /** The codes a one-shot run fails with when the agent itself failed. */
 export const OneshotCode = {

@@ -1,8 +1,10 @@
-// What both hosts compose (Node's APIs only): the hub's features, its
-// settings and keybindings, the machines file and the machines this run
-// connects, and the host's own routes. The command line (hosts/bun) adds
-// its flags and listens; the desktop app's utility process
-// (hosts/electron) serves its windows over MessagePorts.
+// Both launch modes own the same hub and workspace extension host. The
+// desktop app shares its built-in hub across windows over private stdio.
+import type { CheckModule } from '#shared/plugins/archive.ts';
+import type { BundledSource } from './plugin-sources.ts';
+import { PluginPackages } from './plugin-packages.ts';
+import { servePackages } from './plugin-control.ts';
+import { extensionHost } from './extension-process.ts';
 import { hostname } from 'node:os';
 import { basename, dirname } from 'node:path';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
@@ -33,21 +35,20 @@ import { remoteRoutes } from '#kernel/hublink/routes.ts';
 import { hostFileEntry } from '#shared/store/host.ts';
 import { hubDBBeside, hubDBName } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
-import { WebApps, webAppsRoutes } from '../../../plugins/browser/hub/webapps/index.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
 import type { maintenance } from './hub-state-worker.ts';
 import { lockHub } from '#kernel/config/hublock.ts';
 import { besideSettings, settingsPath } from '#kernel/config/paths.ts';
-import { hubModules } from '#kernel/config/registry.ts';
+import { hubModules } from '#kernel/config/modules.ts';
 import { settingsRoutes } from '#kernel/config/routes.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
-import { routeMeta, type FeatureDef } from '#kernel/feature.ts';
+import { routeMeta } from '#kernel/http/app.ts';
+import type { CatalogEntry } from '#kernel/plugins/catalog.ts';
 import { createHub, type Hub } from '#kernel/hub.ts';
 import type { Guard } from '#kernel/http/guard.ts';
 import { uiRoutes } from '#kernel/ui/index.ts';
-import { payloads as payloadsOf, type Payloads } from '#kernel/payloads.ts';
-import type { SpawnPty } from '#kernel/pty.ts';
+import type { Payloads } from '#kernel/payloads.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, validTarget, type Spec } from '#kernel/machines/spec.ts';
@@ -56,169 +57,19 @@ import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel
 import { dialWithLogin } from '#kernel/machines/transport/askpass.ts';
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { requireSSH, type HubSSH } from '#kernel/machines/transport/hubssh.ts';
-import { DOWNLOAD, TRANSPORT } from '../../../plugins/machines/hub/settings.ts';
-import { machinesFeature } from '../../../plugins/machines/hub/index.ts';
-import { terminalsFeature, type TerminalsFeature } from '../../../plugins/terminals/hub/index.ts';
-import { guiFeature } from '../../../plugins/gui/hub/index.ts';
-import { pricingFeature } from '../../../plugins/pricing/hub/index.ts';
-import { builtins } from './builtins.ts';
-import { gitFeature } from '../../../plugins/git/hub/index.ts';
-import { usageFeature } from '../../../plugins/usage/hub/index.ts';
-import { vaultFeature } from '../../../plugins/vault/hub/index.ts';
-import { filesFeature } from '../../../plugins/files/hub/index.ts';
-import { fileTransfersFeature } from '../../../plugins/transfers/hub/index.ts';
-import { chatFeature, type ChatFeature } from '../../../plugins/chat/hub/index.ts';
-import { aiFeature, type AiOptions } from '../../../plugins/ai/hub/index.ts';
-import { AI_PURPOSES } from '../../../plugins/ai/shared/settings.ts';
-import { CHAT_PURPOSES } from '../../../plugins/chat/hub/settings.ts';
-import { depsFeature } from '../../../plugins/deps/hub/index.ts';
-import { providersFeature } from '../../../plugins/providers/hub/index.ts';
-import { codestopFeature } from '../../../plugins/codestop/hub/index.ts';
-import { vscodeFeature } from '../../../plugins/vscode/hub/index.ts';
-import { collabFeature } from '../../../plugins/collab/hub/index.ts';
-import type { DesktopControlChannel } from '#hosts/desktop/control.ts';
-import { buildCollabChatBridge, buildCollabDesktopBrowserBridge, buildCollabTerminalBridge } from './collab-bridge.ts';
-
-/** What the features take from the host. */
-export interface FeatureInputs {
-  payloads: Payloads;
-  /** The directory of ssh's control sockets; empty on Windows. */
-  controlDir: string;
-  /** The hub's own ssh configuration and known hosts (hubssh.ts). */
-  hubSSH?: HubSSH;
-  /** The desktop app's key for its proofs; empty on the command line. */
-  verifyKey: string;
-  /** A terminal on the hub's host, for an interactive ssh login. */
-  pty?: SpawnPty;
-  codeServer: Omit<NonNullable<Parameters<typeof vscodeFeature>[0]>, 'bridgeVSIX' | 'offline'>;
-  /** Where machines get Anthropic's Agent SDK for Claude Code's chats:
-   * the operator's directories (--seed-dir, as code-server's) and the
-   * npm registry (--npm-registry). */
-  chatSdk?: { seedDirs?: readonly string[]; registry?: string };
-  /** Host capabilities for the Hub AI Assistant (subscriptions, local runtime). */
-  ai?: Omit<AiOptions, 'offline' | 'pricing'>;
-  /** Desktop control channel (local stdio or remote hublink) for P8/P9 browser bridges. */
-  desktopControl?: DesktopControlChannel;
-}
-
-/** The hub's features, as both hosts run them (also what
- * scripts/reference.ts lists the routes of and scripts/registry.ts the
- * settings of), in the order the UIs list their switches and settings
- * (kernel/config/registry.ts hubModules). */
-export function hubFeatures(o: FeatureInputs): FeatureDef[] {
-  const { payloads } = o;
-  // Variable vault provides workspace-linked presets for new terminals and chats.
-  const vault = vaultFeature({ verifyKey: o.verifyKey });
-  // Program windows give new terminals their display and follow the
-  // terminal cores; they type into the terminals' shells.
-  const gui = guiFeature({ encoder: (os, arch, libc) => payloads.encoder(os, arch, libc), shells: (m) => terminals.shells(m) });
-  const terminals = terminalsFeature({
-    embeddedHC: (os, arch) => payloads.embeddedHC(os, arch),
-    paneEnv: gui.paneEnv,
-    workspaceEnv: (m, ws) => vault.workspaceEnv(m.id, ws, 'terminal'),
-    onReady: gui.terminalReady,
-  });
-  // Every way to reach a model, and what each feature uses (first: the
-  // features that serve or use its entries set up after it).
-  const providers = providersFeature({ purposes: [...CHAT_PURPOSES, ...AI_PURPOSES] });
-  // Managed external dependency channels, manual pin overrides & doctor.
-  const { offline } = payloads;
-  const deps = depsFeature({
-    offline,
-    npmRegistry: o.chatSdk?.registry,
-    registry: providers.registry,
-  });
-  const pricing = pricingFeature({ offline });
-  let collab!: ReturnType<typeof collabFeature>;
-  const chat = chatFeature({
-    sdk: { ...o.chatSdk, offline },
-    deps,
-    registry: providers.registry,
-    workspaceEnv: (m, ws) => vault.workspaceEnv(m, ws, 'chat'),
-    managedConfig: (m, ws) => collab.managedConfigState(m, ws),
-    collabChats: {
-      enabled: (m, ws) => collab.chatCollaborates(m, ws),
-      started: (c, made) => collab.registerChat(c, made),
-      deleted: (m, id) => collab.endChat(m, id),
-      checkSupersede: (c, m, id) => collab.checkSupersedeChat(c, m, id),
-      supersede: (m, ws, fromId, toChat) => collab.supersedeChat(m, ws, fromId, toChat),
-      supersededBy: (m, id) => collab.chatSupersededBy(m, id),
-      workspaceOf: (m, id) => collab.chatWorkspace(m, id),
-    },
-  });
-  const desktopBrowser = buildCollabDesktopBrowserBridge(o.desktopControl);
-  collab = collabFeature({
-    terminals: () => buildCollabTerminalBridge(terminals),
-    chats: () => buildCollabChatBridge(chat),
-    browser: desktopBrowser,
-    browserCdp: desktopBrowser,
-    desktopControl: (ch, owner) => desktopBrowser.adoptChannel(ch, owner),
-  });
-  const git = gitFeature();
-  const vscode = vscodeFeature({
-    ...o.codeServer,
-    offline,
-    deps,
-    bridgeVSIX: () => payloads.bridgeVSIX(),
-  });
-  const mutations = { onMutate: (m: string, paths: readonly string[]) => git.notifyFilesMutated(m, paths) };
-  return builtins(
-    {
-      providers,
-      deps,
-      pricing,
-      machines: machinesFeature({
-        home: () => userHomeDir(),
-        controlDir: o.controlDir,
-        hubSSH: o.hubSSH,
-        pty: o.pty,
-        secrets: () => vault.ssh(),
-      }),
-      terminals,
-      gui,
-      vscode,
-      codestop: codestopFeature(vscode.stop),
-      transfers: fileTransfersFeature(mutations),
-      files: filesFeature(mutations),
-      git,
-      usage: usageFeature({ offline, pricing }),
-      vault,
-      chat,
-      ai: aiFeature({
-        ...o.ai,
-        offline,
-        pricing,
-        registry: providers.registry,
-        deps,
-      }),
-      collab,
-    },
-    { offline },
-  );
-}
-
-/** The features with placeholder inputs (no payloads, machines or
- * launcher): what they define, their settings, switches and routes, for
- * what describes the hub without running it (scripts/registry.ts,
- * scripts/reference.ts, the registry's tests). */
-export function describedFeatures(): FeatureDef[] {
-  return hubFeatures({
-    payloads: payloadsOf({ files: { get: async () => null } }),
-    controlDir: '/nonexistent',
-    verifyKey: '',
-    codeServer: { seedDirs: [], idle: 0 },
-  });
-}
+import { DOWNLOAD, TRANSPORT } from '#kernel/machines/settings.ts';
+import type { HostInputs } from '#kernel/plugins/host.ts';
+import { states } from '../../../plugins/chat/hub/contract.ts';
+import { layouts } from '../../../plugins/terminals/hub/contract.ts';
 
 /** The routes of the host beside the features': settings, keybindings,
- * web apps, the configuration. Returns what stops the push
+ * the configuration. Returns what stops the push
  * subscriptions. */
 export function hostRoutes(
   hub: Hub,
   o: {
     settings: Settings;
     keybindings: Keybindings;
-    webApps?: WebApps;
     identity?: HubIdentity;
     sshLogin: boolean;
     /** The hub's remote publishing (kernel/hublink/publisher.ts): its status
@@ -239,17 +90,11 @@ export function hostRoutes(
   const identity = o.identity ?? ephemeralHubIdentity();
   const hubName = () => (o.hubName ? cleanHubName(o.hubName()) : hubNameOf('')) ?? null;
   const stopSettings = settingsRoutes(hub.http, { settings: o.settings, pages: hub.pages });
-  const stopWebApps = webAppsRoutes(hub.http, {
-    webApps: o.webApps ?? new WebApps(''),
-    pages: hub.pages,
-    uiPages: hub.uiPages,
-  });
   const stopUi = uiRoutes(hub.http, {
     settings: o.settings,
     keybindings: o.keybindings,
     version: VERSION,
     uiPages: hub.uiPages,
-    legacyPages: hub.pages,
   });
   const stopAccess = accessRoutes(hub.http, {
     access,
@@ -308,7 +153,6 @@ export function hostRoutes(
   return () => {
     stopAccess();
     stopSettings();
-    stopWebApps();
     stopUi();
   };
 }
@@ -331,12 +175,7 @@ export function phoneNotifications(o: {
    * mobile foreground holding. */
   presence?: PresenceArbitrator;
   machines: Machines;
-  /** The chat feature, whose chat states name the chats' notifications and tell when one is seen. */
-  chat?: Pick<ChatFeature, 'onStates'>;
-  /** The terminals feature, whose terminal cores keep the machines' layouts:
-   * only sessions in their unmuted panes are told of; and which observes
-   * the machines' terminal agents for the phones (observe). */
-  terminals?: Pick<TerminalsFeature, 'readDoc' | 'onDocChange'> & Partial<Pick<TerminalsFeature, 'observe'>>;
+  plugins: Pick<Hub['plugins'], 'optional'>;
   logger: Logger;
   fetchImpl?: FetchLike;
   now?: () => number;
@@ -345,7 +184,24 @@ export function phoneNotifications(o: {
   /** Offline mode (--offline): suppresses outbound Cloud push relay requests. */
   offline?: boolean;
 }): () => void {
-  const terms = o.terminals;
+  const terms = o.plugins.optional(layouts);
+  const chats = o.plugins.optional(states);
+  // Attach each source independently. Replacing one provider must not
+  // disturb the other's live observers or reset notification history.
+  const follow = <T>(
+    source: { subscribe(fn: (value: T | undefined) => void): () => void },
+    attach: (value: T | undefined) => void | (() => void),
+  ) => {
+    let detach: void | (() => void);
+    const stop = source.subscribe((value) => {
+      detach?.();
+      detach = attach(value);
+    });
+    return () => {
+      stop();
+      detach?.();
+    };
+  };
   if (o.presence) {
     for (const id of o.inUse()) o.presence.reportMobileForeground(id, true);
   }
@@ -365,42 +221,46 @@ export function phoneNotifications(o: {
     ...(o.presence ? { presence: o.presence } : {}),
     ...(!o.presence && o.onPresence ? { onPresence: o.onPresence } : {}),
     machineLabel: (id) => o.machines.get(id)?.label,
-    ...(terms
-      ? {
-          layouts: {
-            read: (m, signal) => terms.readDoc(m, LAYOUT_DOCUMENT, signal),
-            onChange: (fn) =>
-              terms.onDocChange((m, name) => {
-                if (name === undefined || name === LAYOUT_DOCUMENT) fn(m);
-              }),
-          },
-        }
-      : {}),
+    layouts: {
+      read: async (m, signal) => {
+        const doc = await terms.call((api, stop) => api.readDoc(m, LAYOUT_DOCUMENT, AbortSignal.any([stop, signal])));
+        if (!doc) throw Error('layout unavailable');
+        return doc;
+      },
+      onChange: (fn) =>
+        follow(terms, (api) => {
+          fn();
+          return api?.onDocChange((m, name) => {
+            if (name === undefined || name === LAYOUT_DOCUMENT) fn(m);
+          });
+        }),
+    },
     logger: o.logger,
     ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
     ...(o.now ? { now: o.now } : {}),
     ...(o.offline ? { offline: o.offline } : {}),
   });
   // The chat feature tells a chat's state before its notification.
-  const stopChats = o.chat?.onStates((m, states) => notifier.chatStates(m, states)) ?? (() => {});
+  const stopChats = follow(chats, (api) => api?.onStates((m, data) => notifier.chatStates(m, data)));
   const stopAgents = o.machines.subscribe({ agent: (ev) => notifier.agent(ev) });
   // The terminal agents are detected while the phones need them, whether a
   // client follows their machines or not.
-  const observe = terms?.observe;
-  const watch = observe
-    ? new AgentWatch({
-        access: o.access,
-        machines: o.machines,
-        online: o.online ?? (() => []),
-        ...(o.onPresence ? { onSessions: (fn: () => void) => o.onPresence!(() => fn()) } : {}),
-        canNotify: () => o.relay() !== null,
-        observe: (m) => observe(m),
-        logger: o.logger,
-      })
-    : null;
+  const stopWatch = follow(terms, (api) => {
+    if (!api) return;
+    const watch = new AgentWatch({
+      access: o.access,
+      machines: o.machines,
+      online: o.online ?? (() => []),
+      ...(o.onPresence ? { onSessions: (fn: () => void) => o.onPresence!(() => fn()) } : {}),
+      canNotify: () => o.relay() !== null,
+      observe: (m) => api.observe(m),
+      logger: o.logger,
+    });
+    return () => watch.close();
+  });
   return () => {
     stopHublinkPresence();
-    watch?.close();
+    stopWatch();
     stopAgents();
     stopChats();
     notifier.close();
@@ -456,7 +316,10 @@ export interface ComposeOptions {
    * hub host holds the hub's files (settingsPath), shared with every hub
    * of the namespace. */
   nodeInstance: string;
-  features: FeatureDef[];
+  catalog: readonly CatalogEntry[];
+  checkModule?: CheckModule;
+  distributions?: BundledSource;
+  inputs?: Omit<HostInputs, 'home' | 'offline' | 'hubSSH' | 'payloads' | 'controlDir'>;
   /** The settings given on the command line (settingFlags). */
   flags?: Record<string, string>;
   payloads: Payloads;
@@ -510,7 +373,6 @@ export function composeHub(o: ComposeOptions): Composed {
   const { nodeInstance, payloads, controlDir } = o;
   const diagnostics = new DiagnosticHub();
   const logger = diagnostics.asLogger('hub', { source: 'hub' }, o.logger);
-  const modules = hubModules(o.features);
   let settingsFile = '';
   try {
     settingsFile = settingsPath(userHomeDir(), nodeInstance);
@@ -530,18 +392,12 @@ export function composeHub(o: ComposeOptions): Composed {
         logger(`staged temp cleanup: ${(e as Error).message}`);
       }
     }
-    const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {}, logger });
-    const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'));
-    const webApps = new WebApps(settingsFile && besideSettings(settingsFile, 'web-apps'));
+    const settings = new Settings(settingsFile, { catalog: hubModules([]), flags: o.flags ?? {}, logger });
+    const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'), { packages: !!o.distributions });
     try {
       keybindings.load();
     } catch (e) {
       logger(`ignoring keybindings: ${(e as Error).message}`);
-    }
-    try {
-      webApps.load();
-    } catch (e) {
-      logger(`ignoring web-apps: ${(e as Error).message}`);
     }
     try {
       settings.load();
@@ -576,6 +432,21 @@ export function composeHub(o: ComposeOptions): Composed {
     const machines: Machines = new Machines({
       specs,
       registry,
+      storage: settingsFile
+        ? {
+            kind: 'persistent',
+            async forget(id, signal) {
+              const worker = new StateWorker<typeof maintenance>(() => hubWorker({ kind: 'maintenance' }), logger);
+              try {
+                // One worker owns this attempt. Wait for its actual exit
+                // even when the request times out before admitting a retry.
+                await worker.request('forget', AbortSignal.any([signal, AbortSignal.timeout(10_000)]), settingsFile, id);
+              } finally {
+                await worker.close();
+              }
+            },
+          }
+        : undefined,
       logger,
       diagnostics,
       dial: async (spec, signal, progress) => {
@@ -627,6 +498,10 @@ export function composeHub(o: ComposeOptions): Composed {
     const identity = identityFile ? loadOrCreateHubIdentity(identityFile) : ephemeralHubIdentity();
     const access = accessOf(settingsFile, logger, o.audit);
     const { devices } = access;
+    const base = settingsFile && dirname(settingsFile);
+    const catalog = o.catalog;
+    const packages = base && o.checkModule ? new PluginPackages(base, catalog, o.checkModule, o.distributions) : undefined;
+    let closePackages: (() => Promise<void>) | undefined;
     const hub = createHub({
       hubId: identity.hubId,
       guard: o.guard,
@@ -635,7 +510,26 @@ export function composeHub(o: ComposeOptions): Composed {
       diagnostics,
       machines,
       settings,
-      features: o.features,
+      keybindings,
+      extensionHost,
+      packages: packages && { manager: packages, headless: !!o.publish?.headless },
+      catalog: !packages
+        ? catalog
+        : async (runtime) => {
+            const report = (error: unknown) => logger('plugin packages: ' + String(error));
+            try {
+              await packages.restore(runtime, report);
+            } catch (error) {
+              report(error);
+              await runtime.change({ add: catalog });
+            }
+            try {
+              closePackages = await servePackages(base, packages);
+            } catch (error) {
+              report(error);
+            }
+          },
+      host: { offline: payloads.offline, controlDir, hubSSH: o.hubSSH, payloads, home: () => userHomeDir(), verifyKey: '', ...o.inputs },
     });
     const hublink = new HublinkServer({ hub, identity, access, audit: o.audit, logger });
     const publisher = new HubPublisher({
@@ -660,7 +554,6 @@ export function composeHub(o: ComposeOptions): Composed {
     stopSettingsPush = hostRoutes(hub, {
       settings,
       keybindings,
-      webApps,
       identity,
       remote: publisher,
       online: () => hublink.onlineDeviceIds(),
@@ -679,8 +572,7 @@ export function composeHub(o: ComposeOptions): Composed {
       onPresence: (fn) => hublink.onPresence(fn),
       presence: hub.presence,
       machines,
-      chat: o.features.find((f): f is ChatFeature => f.id === 'chat' && 'onStates' in f),
-      terminals: o.features.find((f): f is TerminalsFeature => f.id === 'terminals' && 'readDoc' in f),
+      plugins: hub.plugins,
       logger,
       offline: payloads.offline,
     });
@@ -727,9 +619,14 @@ export function composeHub(o: ComposeOptions): Composed {
               })()
             : undefined;
           // Hand edits of the settings, keybindings and web apps apply without a restart.
-          const watching = Promise.all([settings.watch(signal), keybindings.watch(signal), webApps.watch(signal)]).catch(() => {});
+          const watching = Promise.all([settings.watch(signal), keybindings.watch(signal)]).catch(() => {});
           const running = hub.run(signal);
           await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+          // Restore can still be reading packages when a launch is cancelled.
+          if (packages) {
+            await hub.ready.catch(() => {});
+            await closePackages?.();
+          }
           // Nothing new comes in while the machines disconnect.
           const unpublished = publisher.close();
           let timer: ReturnType<typeof setTimeout> | undefined;

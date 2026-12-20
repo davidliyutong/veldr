@@ -7,7 +7,8 @@ import type {
   FileWatchApi,
   FollowedFileState,
 } from '../../../../renderer/src/plugin-host/platform';
-import { buildProject, references, sourceOf, toSource, toPreview, DetachedSource, GraphicsUnavailable, InputLimit } from '../build';
+import { inputs } from '../../shared/contract';
+import { buildProject, sourceOf, toSource, toPreview, DetachedSource, GraphicsUnavailable, InputLimit } from '../build';
 
 const scope = { machine: 'one', root: '/papers' };
 const captureProject = () => scope;
@@ -27,9 +28,9 @@ afterEach(() => {
 
 it('only follows literal, non-commented local TeX references', () => {
   expect([
-    ...references(String.raw`\input{a} % \include{b}
+    ...inputs(String.raw`\input{a} % \include{b}
   \include{dir/文档.tex}\% \input{./part}
-  \input{../blocked}\input{.secret}\input{/x}\input{\macro}\input{refs.bib}\\input{escape}`),
+  \input{../blocked}\input{.secret}\input{/x}\input{\macro}\input{refs.bib}\\input{escape}`).sources,
   ]).toEqual(['a.tex', 'dir/文档.tex', 'part.tex']);
 });
 

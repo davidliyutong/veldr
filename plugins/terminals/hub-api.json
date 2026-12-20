@@ -1,0 +1,119 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/m/:id/hc",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/hc/:action",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/privacy",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/term",
+      "kind": "ws"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "machine_offline",
+    "not_found",
+    "spawn_failed",
+    "terminals_unavailable",
+    "transport",
+    "unknown_action",
+    "unknown_machine",
+    "upgrade_required"
+  ],
+  "capabilities": [],
+  "protocols": {
+    "term": {
+      "path": "/api/v1/term",
+      "inboundTypes": [
+        "ack",
+        "attach",
+        "call",
+        "detach",
+        "facts",
+        "focus",
+        "opens",
+        "ping",
+        "resize",
+        "sub",
+        "unsub"
+      ],
+      "outboundTypes": [
+        "attached",
+        "backend",
+        "closed",
+        "event",
+        "open",
+        "pong",
+        "res",
+        "snapshot"
+      ],
+      "inboundFields": [
+        "cols",
+        "display",
+        "focused",
+        "history",
+        "m",
+        "method",
+        "n",
+        "observe",
+        "params",
+        "passive",
+        "rid",
+        "rows",
+        "s",
+        "t",
+        "terminal"
+      ],
+      "methods": [
+        "doc.get",
+        "doc.set",
+        "templates.list",
+        "terminal.get",
+        "terminal.interrupt",
+        "terminal.keep",
+        "terminal.kill",
+        "terminal.label",
+        "terminal.list",
+        "terminal.read",
+        "terminal.rm",
+        "terminal.run"
+      ],
+      "binaryFrameKinds": {
+        "Automatic": 6,
+        "Data": 0,
+        "Resize": 3
+      },
+      "errorCodes": [
+        "busy",
+        "connect_failed",
+        "disconnected",
+        "install_failed",
+        "machine_offline",
+        "no_core",
+        "not_bundled",
+        "not_found",
+        "refused",
+        "start_failed",
+        "stopped",
+        "unavailable",
+        "usage"
+      ]
+    }
+  }
+}

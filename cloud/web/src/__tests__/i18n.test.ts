@@ -46,6 +46,13 @@ describe('i18n parity and brand hygiene', () => {
     }
   });
 
+  it('localizes the errors returned to the login page when SSO account linking or registration fails', () => {
+    for (const code of ['registration_disabled', 'email_link_disabled', 'oidc_account_conflict']) {
+      expect(translateErrorCode('en', code)).not.toBe(code);
+      expect(translateErrorCode('zh-CN', code)).not.toBe(code);
+    }
+  });
+
   it('formats API errors in both languages', () => {
     expect(translate('en', 'setup.title', { name: 'Demo Cloud' })).toBe('Set up Demo Cloud');
     expect(translate('zh-CN', 'setup.title', { name: 'Demo Cloud' })).toBe('初始化 Demo Cloud');

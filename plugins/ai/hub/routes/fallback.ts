@@ -4,8 +4,8 @@
 // it, when one is set. The own attempt is counted as a failed request of
 // its own; the response, the audit record and the usage then name the
 // backup and what it stood in for.
-import type { Which } from '../../../providers/hub/registry.ts';
-import { failOf, type Fail } from '../../../../backend/kernel/fail.ts';
+import type { Which } from '../../../providers/hub/contract.ts';
+import { failOf, type Fail } from '../../../../backend/plugin-api/errors.ts';
 import type { FallbackFrom } from '../../protocol.ts';
 import { canFallBack } from '../resolver.ts';
 import type { AiTextTask } from '../../shared/settings.ts';

@@ -11,6 +11,7 @@ import {
   type SettingState,
   type SettingValue,
 } from '../core/settings';
+import { hasHubPlugin, pluginRow } from '../core/hubPlugins';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import { captureWrite } from '../state/writeContext';
@@ -67,7 +68,11 @@ function planSwitch(plugin: PluginDef, row: SettingState | undefined, target: Ch
     return;
   const enabled = value ?? (machine === undefined ? def.default : row.value);
   if (typeof enabled !== 'boolean') return;
-  const panes = affectedPanes(plugin, row, enabled, machine);
+  const slot = hasHubPlugin(plugin) ? pluginRow(plugin.id) : undefined;
+  if (hasHubPlugin(plugin) && !slot) return;
+  const reload = slot?.reload && !plugin.enableSetting;
+  const panes = reload ? new Set<string>() : affectedPanes(plugin, row, enabled, machine);
+  const release = !reload && !enabled && row.value && plugin.releaseNotice;
   const host = machine === undefined ? undefined : useStore.getState().machines[machine];
   let commit: () => Promise<string | undefined>;
   if (machine === undefined) {
@@ -79,10 +84,10 @@ function planSwitch(plugin: PluginDef, row: SettingState | undefined, target: Ch
   }
   const write = () => {
     if (!current()) return t('settings.error.conflict');
-    for (const key of affectedPanes(plugin, row, enabled, machine)) if (!panes.has(key)) return t('settings.error.conflict');
+    if (!reload) for (const key of affectedPanes(plugin, row, enabled, machine)) if (!panes.has(key)) return t('settings.error.conflict');
     return commit();
   };
-  return { count: panes.size, enabled, permitted, write };
+  return { count: panes.size, release, enabled, permitted, write };
 }
 
 // A disabled pane can only turn its own feature on. Disabling belongs
@@ -122,7 +127,7 @@ export function preparePluginSwitch(choice: PluginSwitchChoice, machine: string)
     choice.scope === 'machine' ? { kind: 'machine', machine, value: choice.enabled ?? undefined } : { kind: 'user', value: choice.enabled };
   const change = planSwitch(plugin, row, target, 'ready');
   // Delegation has no interactive pane confirmation.
-  if (!change || change.count) return;
+  if (!change || change.count || change.release) return;
   return async () => {
     const error = await change.write();
     const saved = useSettings.getState().values[key];
@@ -148,14 +153,20 @@ export async function editSetting(key: string, seen: SettingState | undefined, e
   if (plugin) {
     const change = planSwitch(plugin, seen, edit);
     if (!change) return { kind: 'failed', error: t('settings.error.conflict') };
-    if (change.count) {
+    if (change.count || change.release) {
       const name = t(plugin.title);
       const ok = await confirmDialog({
         title: t('plugins.page.disableTitle', { plugin: name }),
-        message: t(plugin.liveViews ? 'plugins.page.disableLiveBody' : 'plugins.page.disableBody', {
-          plugin: name,
-          n: change.count,
-        }),
+        message: [
+          change.count &&
+            t(plugin.liveViews ? 'plugins.page.disableLiveBody' : 'plugins.page.disableBody', {
+              plugin: name,
+              n: change.count,
+            }),
+          change.release && t(change.release),
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
         confirm: t('plugins.page.disableConfirm'),
         danger: !!plugin.liveViews,
       });

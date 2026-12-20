@@ -59,6 +59,7 @@ export const vscodeManifest = {
   activationEvents: ['onStartupFinished', 'onService:vscode.editor'],
   legacyLeafKind: 'code',
   liveViews: true,
+  releaseNotice: 'plugins.vscode.release',
   overlays: [{ id: 'vscode.layer' }],
   headerActions: [{ id: 'vscode.terminal', priority: 5 }],
   hasMenus: ['terminal', 'machine', 'workspace', 'tab', 'file', 'dir'],

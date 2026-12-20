@@ -339,7 +339,7 @@ describe('a workspace’s collaboration setup', () => {
     await act(flush);
     expect(useDialog.getState().current).toBeUndefined();
     const toast = useStore.getState().toasts.find((x) => x.action)!;
-    expect(toast.action!.label).toBe(t('collab.undo'));
+    expect(toast.action!.label).toBe(t('ui.undo'));
     await act(async () => toast.action!.run());
     await act(flush);
     expect(calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1' && c.method === 'PUT')).toBe(true);

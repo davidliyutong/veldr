@@ -26,16 +26,7 @@ import { chatApi } from './api';
 import { chatConnection } from './connection';
 import { chatCwd, chatHandedOverTo, setLive, useChats } from './state';
 
-export {
-  ATTACH_WAIT_MS,
-  INITIAL_TAIL_EVENTS,
-  MAX_LIVE,
-  MAX_STORED,
-  PAGE_EVENTS,
-  REPLAY_PROGRESS_MS,
-  type ChatConn,
-  type ChatSourceHost,
-} from '@workspace/conversation/chatSourceCore';
+export { INITIAL_TAIL_EVENTS } from '@workspace/conversation/chatSourceCore';
 export { chatCwd };
 
 /** How long a source no pane shows keeps its live subscription. */

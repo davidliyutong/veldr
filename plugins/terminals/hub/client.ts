@@ -3,8 +3,8 @@
 // credit for as it draws. Calls reach the terminal core only through the
 // allowlist; terminals that are none of the clients' are answered as
 // terminals that do not exist.
-import { isForeignRuntimeVar } from '../../../backend/shared/lib/bunenv.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { isForeignRuntimeVar } from '../../../backend/plugin-api/environment.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
 import {
   GPU_UUID,
   HIDDEN_LABEL,
@@ -15,7 +15,7 @@ import {
   type Header,
   type OpenFile,
   type TermEnvStageParams,
-} from '../../../backend/shared/proto/agentproto/index.ts';
+} from '../../../backend/plugin-api/agentproto.ts';
 import {
   HCError,
   isolatedRun,
@@ -25,23 +25,25 @@ import {
   type Conn,
   type Output,
   type Stream,
-} from '../../../backend/shared/proto/hc/index.ts';
-import type { Audit, AuditFields } from '../../../backend/kernel/audit.ts';
-import { CloseCode, type Channel, type ChannelHandlers, type Message } from '../../../backend/kernel/channel.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import type { Machines } from '../../../backend/kernel/machines/manager.ts';
-import { AgentError } from '../../../backend/kernel/machines/transport/session.ts';
-import type { Vars } from '../../../backend/kernel/http/env.ts';
-import type { PresenceArbitrator } from '../../../backend/kernel/devices/presence.ts';
-import { addEnv, AUDITED_METHODS, envOf, isStringMap, METHODS, ROUTING_PARAM, TARGET_PARAMS, type Params } from './allowlist.ts';
+} from '../../../backend/plugin-api/terminal.ts';
+import type { Audit, AuditFields } from '../../../backend/plugin-api/log.ts';
+import { CloseCode, type Channel, type ChannelHandlers, type Message } from '../../../backend/plugin-api/channels.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import type { PluginMachines } from '../../../backend/plugin-api/plugin.ts';
+import { AgentError } from '../../../backend/plugin-api/machines.ts';
+import type { Vars } from '../../../backend/plugin-api/http.ts';
+import type { PresenceArbitrator } from '../../../backend/plugin-api/channels.ts';
+import { addEnv, AUDITED_METHODS, envOf, isStringMap, ROUTING_PARAM, TARGET_PARAMS, type Params } from './allowlist.ts';
 import { NotClients, type Backend, type ClientStream, type Subscriber } from './backend.ts';
-import { decodeFrame, encodeFrame, FrameKind, resizeFrame } from '../../../packages/hub-contract/src/terminal.ts';
-import { Code, parseInbound, type Inbound } from './messages.ts';
+import { decodeFrame, encodeFrame, FrameKind, resizeFrame } from '../../../backend/plugin-api/terminal.ts';
+import { Code, METHODS, parseInbound, type Inbound } from '../shared/messages.ts';
 import { cleanRecord, hiddenRecord, isObject, otherMachine } from './records.ts';
 import type { Timing } from './timing.ts';
 
+import type { Pending } from '../../../backend/plugin-api/async.ts';
 export interface ClientDeps {
-  machines: Machines;
+  work: Pending;
+  machines: Pick<PluginMachines, 'get' | 'publishAgent'>;
   /** The backend of a machine, created on first use. */
   backend(id: string): Backend;
   audit: Audit;
@@ -290,7 +292,7 @@ export class TermClient implements Subscriber {
         return this.unsubscribe(m.m)?.unsubscribe(this);
       case 'call':
       case 'attach':
-        return void this.request(m);
+        return void this.d.work.track(this.request(m));
       case 'ack': {
         // Credit for output the client was sent and has not returned yet,
         // no more: a client cannot make the terminal core send ahead of
@@ -749,7 +751,7 @@ export class TermClient implements Subscriber {
       observe,
       automatic,
     });
-    void this.pump(id, ts);
+    void this.d.work.track(this.pump(id, ts));
     // Hidden in the instant before the backend knew the stream: it ends now.
     if (b.track(ts)) stream.close();
   }

@@ -7,7 +7,7 @@ import { MemoryHandoverStore } from '../handover.ts';
 import { Sub } from '../page.ts';
 import { errCode, rig, testChat, type Msg, type Rig, type RigOptions } from '../../tests/fixtures/testing.ts';
 import { SDK_AUDIT_EVENT, SDK_FAILURE_MS } from '../sdkprovision.ts';
-import { MAX_PAGE_ID, MAX_SUBS, MAX_SUBS_PER_MACHINE } from '../wire.ts';
+import { MAX_PAGE_ID, MAX_SUBS, MAX_SUBS_PER_MACHINE } from '../../shared/wire.ts';
 
 const rigs: Rig[] = [];
 const start = async (o: RigOptions = {}) => {
@@ -227,8 +227,7 @@ describe('page', () => {
     pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
     await pg.expect('attached');
     r.settings.set('plugins.chat.enabled', '', false);
-    const m = await pg.expect('detached');
-    expect([m.sub, errCode(m)]).toEqual(['s1', 'plugin_disabled']);
+    await r.hub.plugins.idle();
     expect(await pg.closed()).toBe(1001);
     await attachedN(r, 0);
   });

@@ -6,7 +6,7 @@ import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, u
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { RemoteForwardsChangedEvent } from '@workspace/desktop-contract';
-import { FORWARD_STREAM_CAPABILITY, listenLocalLoopback, RemoteForwardsManager, type RemoteForwardsOptions } from './remoteForwards';
+import { FORWARD_CAPABILITY, listenLocalLoopback, RemoteForwardsManager, type RemoteForwardsOptions } from './remoteForwards';
 import { COMMIT_LOCK_NAME } from '../../backend/shared/host/filelock';
 import { hooks } from '../../backend/shared/host/userfile';
 import { preferredLocalPort } from './remoteForwards/loopback';
@@ -117,7 +117,7 @@ function manager({
   };
   const newSession = () => ({
     get caps() {
-      return caps?.() ?? [FORWARD_STREAM_CAPABILITY];
+      return caps?.() ?? [FORWARD_CAPABILITY];
     },
     openStream: () => assert.fail('an idle test listener cannot open a forward stream'),
   });

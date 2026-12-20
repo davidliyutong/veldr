@@ -11,9 +11,10 @@ import { createDesktopHost, setHostForTest } from '../../host';
 import { hasMessage, t } from '../../i18n';
 import {
   applySettings,
+  disconnectSettings,
+  loadOwner,
   builtinDefaults,
   loadSettings,
-  placedSection,
   removeUnknownSettings,
   setSetting,
   resetSetting,
@@ -53,7 +54,7 @@ const values = (over: Record<string, unknown> = {}): Record<string, SettingState
 
 describe('settings store', () => {
   afterEach(() => {
-    applySettings({ values: values(), problems: [] });
+    useSettings.setState(useSettings.getInitialState());
     vi.unstubAllGlobals();
   });
 
@@ -64,6 +65,32 @@ describe('settings store', () => {
     expect(p.termLineHeight).toBe(1.05);
     expect(p.colors.dark.palette).toHaveLength(16);
     expect(p.colors.dark.background).toBe('#0a0a0a');
+  });
+
+  it('scopes versions to an owner connection and drops late results across a reconnect', async () => {
+    const key = 'terminal.fontSize';
+    const row = (value: number, defsRev: number) => ({
+      defsRev,
+      definitions: [{ key, owner: 'ui', scope: 'app', type: 'number', default: 13, section: 'terminal', order: 1 }],
+      values: { [key]: { value, source: 'global' } },
+    });
+    applySettings(row(14, 12), 'ui');
+    let finish!: (response: Response) => void;
+    const send = vi
+      .fn()
+      .mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce(Response.json(row(18, 0)));
+    vi.stubGlobal('fetch', send);
+    const pending = setSetting(key, 15);
+    expect(new Headers(send.mock.calls[0][1].headers).get('X-Settings-Defs-Rev')).toBe('12');
+    disconnectSettings('ui');
+    expect(await setSetting(key, 16)).toBeTruthy();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await loadOwner.ui()).toBe(true);
+    finish(Response.json(row(15, 12)));
+    expect(await pending).toBeTruthy();
+    expect(useSettings.getState().values[key].value).toBe(18);
+    disconnectSettings('ui');
   });
 
   it('never treats an empty machine id as a global change', async () => {
@@ -79,10 +106,10 @@ describe('settings store', () => {
 
   it('reads after a conflicting machine edit or a mismatched receipt without resubmitting', async () => {
     const edit = { key: 'chat.maxLive', machine: 'a', expected: 8, value: null };
-    const current = { values: { 'chat.maxLive': { value: 4, source: 'default', machines: { a: 10 } } } };
+    const current = { defsRev: 0, values: { 'chat.maxLive': { value: 4, source: 'default', machines: { a: 10 } } } };
     for (const response of [
       Response.json({ error: 'conflict' }, { status: 409 }),
-      Response.json({ applied: { key: edit.key, machine: 'b' }, values: { 'chat.maxLive': { value: 4 } } }),
+      Response.json({ defsRev: 0, applied: { key: edit.key, machine: 'b' }, values: { 'chat.maxLive': { value: 4 } } }),
     ]) {
       const send = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(Response.json(current));
       vi.stubGlobal('fetch', send);
@@ -93,29 +120,34 @@ describe('settings store', () => {
   });
 
   it('follows the hub’s pushes', () => {
-    applySettings({
-      values: values({ 'terminal.fontSize': 15, 'terminal.colors.dark.foreground': '#ff0000' }),
-      problems: [{ key: 'x', code: 'unknown' }],
-    });
+    applySettings(
+      {
+        defsRev: 0,
+        values: values({ 'terminal.fontSize': 15, 'terminal.colors.dark.foreground': '#ff0000' }),
+        problems: [],
+      },
+      'ui',
+    );
+    applySettings({ defsRev: 0, values: {}, problems: [{ key: 'x', code: 'unknown' }] }, 'backend');
     expect(getPrefs().termFontSize).toBe(15);
     expect(getPrefs().colors.dark.foreground).toBe('#ff0000');
     expect(useSettings.getState().problems).toHaveLength(1);
     // Not a settings message: nothing changes.
-    applySettings({});
+    applySettings({}, 'ui');
     expect(getPrefs().termFontSize).toBe(15);
   });
 
   it('shows a change at once and keeps the hub’s answer', async () => {
     const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
-      return new Response(JSON.stringify({ values: values({ [body.key]: 16 }), problems: [] }), { status: 200 });
+      return new Response(JSON.stringify({ defsRev: 0, values: values({ [body.key]: 16 }), problems: [] }), { status: 200 });
     });
     vi.stubGlobal('fetch', fetch);
     const done = setSetting('terminal.fontSize', 18);
     expect(getPrefs().termFontSize).toBe(18);
     expect(await done).toBeUndefined();
     expect(getPrefs().termFontSize).toBe(16);
-    expect(fetch).toHaveBeenCalledWith('/api/settings', expect.objectContaining({ method: 'PUT' }));
+    expect(fetch).toHaveBeenCalledWith('/api/ui/settings', expect.objectContaining({ method: 'PUT' }));
     usePrefs.getState().setPref('optionIsMeta', true);
     expect(fetch.mock.calls[1][1]?.body).toBe('{"key":"terminal.optionIsMeta","value":true}');
   });
@@ -126,13 +158,13 @@ describe('settings store', () => {
     vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
       calls.push(init?.method ?? 'GET');
       if (init?.method === 'PUT') return new Promise<Response>((resolve) => writes.push(resolve));
-      return Response.json({ values: values({ 'terminal.fontSize': 20, 'terminal.lineHeight': 1.25 }) });
+      return Response.json({ defsRev: 0, values: values({ 'terminal.fontSize': 20, 'terminal.lineHeight': 1.25 }) });
     });
     const first = setSetting('terminal.fontSize', 20);
     const next = setSetting('terminal.lineHeight', 1.25);
-    writes[1](Response.json({ values: values({ 'terminal.fontSize': 20, 'terminal.lineHeight': 1.25 }) }));
+    writes[1](Response.json({ defsRev: 0, values: values({ 'terminal.fontSize': 20, 'terminal.lineHeight': 1.25 }) }));
     await next;
-    writes[0](Response.json({ values: values({ 'terminal.fontSize': 20 }) }));
+    writes[0](Response.json({ defsRev: 0, values: values({ 'terminal.fontSize': 20 }) }));
     await first;
     expect(calls).toEqual(['PUT', 'PUT', 'GET']);
     expect(useSettings.getState().values['terminal.lineHeight'].value).toBe(1.25);
@@ -142,10 +174,10 @@ describe('settings store', () => {
     const key = 'terminal.fontSize';
     const send = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ values: {} }))
-      .mockResolvedValueOnce(Response.json({ values: values({ [key]: 17 }) }))
-      .mockResolvedValueOnce(Response.json({ values: { [key]: { value: null } } }))
-      .mockResolvedValueOnce(Response.json({ values: { 'terminal.lineHeight': { value: 1, source: 'global' } } }));
+      .mockResolvedValueOnce(Response.json({ defsRev: 0, values: {} }))
+      .mockResolvedValueOnce(Response.json({ defsRev: 0, values: values({ [key]: 17 }) }))
+      .mockResolvedValueOnce(Response.json({ defsRev: 0, values: { [key]: { value: null } } }))
+      .mockResolvedValueOnce(Response.json({ defsRev: 0, values: { 'terminal.lineHeight': { value: 1, source: 'global' } } }));
     vi.stubGlobal('fetch', send);
     expect(await setSetting(key, 20)).toBe(t('settings.error.unconfirmed'));
     expect(getPrefs().termFontSize).toBe(17);
@@ -164,8 +196,8 @@ describe('settings store', () => {
         }),
     );
     const pending = setSetting('terminal.fontSize', 16);
-    applySettings({ values: values({ 'terminal.fontSize': 22 }) });
-    finish(Response.json({ values: values({ 'terminal.fontSize': 16 }) }));
+    applySettings({ defsRev: 0, values: values({ 'terminal.fontSize': 22 }) }, 'ui');
+    finish(Response.json({ defsRev: 0, values: values({ 'terminal.fontSize': 16 }) }));
     await pending;
     expect(getPrefs().termFontSize).toBe(22);
   });
@@ -222,14 +254,14 @@ describe('the settings file', () => {
     useSettings.setState({ file: '/home/u/.app/settings.json', problems: [] });
     const off = followSettingsFile();
     try {
-      applySettings({ values: {}, problems: [{ code: 'parse', detail: 'line 3, column 1' }] });
+      applySettings({ defsRev: 0, values: {}, problems: [{ code: 'parse', detail: 'line 3, column 1' }] }, 'backend');
       const toasts = useStore.getState().toasts;
       expect(toasts).toHaveLength(1);
       expect(toasts[0]).toMatchObject({ kind: 'warning', msg: expect.stringContaining('line 3, column 1') });
       expect(toasts[0]!.action?.label).toBeTruthy();
       // Still unreadable: no second toast; an ignored entry is no warning.
-      applySettings({ values: {}, problems: [{ code: 'parse', detail: 'line 4, column 1' }] });
-      applySettings({ values: {}, problems: [{ code: 'unknown', key: 'old.key' }] });
+      applySettings({ defsRev: 0, values: {}, problems: [{ code: 'parse', detail: 'line 4, column 1' }] }, 'backend');
+      applySettings({ defsRev: 0, values: {}, problems: [{ code: 'unknown', key: 'old.key' }] }, 'backend');
       expect(useStore.getState().toasts).toHaveLength(1);
     } finally {
       off();
@@ -264,11 +296,13 @@ describe('unknown entries of the settings file', () => {
     const external = { value: true, source: 'global', machines: { gpu: false } };
     const send = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ applied: { key: ui, scope: 'global' }, values: { [ui]: { value: true, source: 'default' } } }))
       .mockResolvedValueOnce(
-        Response.json({ applied: { key: hub, scope: 'global' }, values: { [hub]: { value: false, source: 'global' } } }),
+        Response.json({ defsRev: 0, applied: { key: ui, scope: 'global' }, values: { [ui]: { value: true, source: 'default' } } }),
       )
-      .mockResolvedValueOnce(Response.json({ values: { [hub]: external } }))
+      .mockResolvedValueOnce(
+        Response.json({ defsRev: 0, applied: { key: hub, scope: 'global' }, values: { [hub]: { value: false, source: 'global' } } }),
+      )
+      .mockResolvedValueOnce(Response.json({ defsRev: 0, values: { [hub]: external } }))
       .mockResolvedValueOnce(Response.json({ error: 'not_found' }, { status: 404 }));
     vi.stubGlobal('fetch', send);
     try {
@@ -312,6 +346,7 @@ describe('unknown entries of the settings file', () => {
         calls.push(`${method} ${url}`);
         if (url === '/api/ui/settings' && method === 'GET') {
           return Response.json({
+            defsRev: 0,
             sections: [{ id: 'appearance', order: 10 }],
             definitions: [
               { key: 'appearance.theme', type: 'string', default: 'system', owner: 'ui', scope: 'app', section: 'appearance', order: 1 },
@@ -324,6 +359,7 @@ describe('unknown entries of the settings file', () => {
         }
         if (url === '/api/backend/settings' && method === 'GET') {
           return Response.json({
+            defsRev: 0,
             sections: [{ id: 'machines', order: 95, advanced: true }],
             definitions: [
               { key: 'machines.download', type: 'bool', default: true, owner: 'backend', scope: 'app', section: 'machines', order: 1 },
@@ -337,6 +373,7 @@ describe('unknown entries of the settings file', () => {
         if (url === '/api/backend/settings/unknown' && method === 'PUT') {
           expect(JSON.parse(String(init?.body))).toEqual({ entries: ['reviewed'] });
           return Response.json({
+            defsRev: 0,
             values: { 'machines.download': { value: true, source: 'default' } },
             problems: [],
             applied: { removed: 1 },
@@ -365,12 +402,7 @@ describe('settings navigation', () => {
     expect(pages.filter((p) => p.domain === 'plugins').map((p) => p.id)).toEqual(['plugins', 'chat']);
   });
 
-  it('places what a hub of an earlier release does not say as the build says, else by kind', () => {
-    // An old hub's section without a domain: the build's placement, order too.
-    expect(placedSection({ id: 'colors', order: 40 })).toEqual({ id: 'colors', order: 40, domain: 'terminal' });
-    expect(placedSection({ id: 'usage', order: 68, plugin: 'usage' })).toMatchObject({ domain: 'ai', order: 78 });
-    // A section the hub places is left as it is.
-    expect(placedSection({ id: 'usage', order: 1, domain: 'plugins' })).toEqual({ id: 'usage', order: 1, domain: 'plugins' });
+  it('places sections without builtin metadata by kind', () => {
     // Unknown to both: a plugin's page among the plugins, any other in General.
     const sections: Section[] = [
       { id: 'x', order: 1 },
@@ -398,8 +430,24 @@ describe('settings navigation', () => {
       { id: 'codeServer', order: 65, domain: 'plugins' as const, plugin: 'vscode' },
     ];
     const defs = [
-      { key: 'gui.enabled', type: 'bool' as const, default: true, scope: 'remote-machine' as const, section: 'gui', order: 10 },
-      { key: 'codeServer.install', type: 'string' as const, default: 'push', scope: 'machine' as const, section: 'codeServer', order: 10 },
+      {
+        owner: 'backend' as const,
+        key: 'gui.enabled',
+        type: 'bool' as const,
+        default: true,
+        scope: 'remote-machine' as const,
+        section: 'gui',
+        order: 10,
+      },
+      {
+        owner: 'backend' as const,
+        key: 'codeServer.install',
+        type: 'string' as const,
+        default: 'push',
+        scope: 'machine' as const,
+        section: 'codeServer',
+        order: 10,
+      },
     ];
     expect(pluginSettingsPage({ id: 'gui' }, sections, defs)).toBe('gui');
     expect(pluginSettingsPage({ id: 'vscode' }, sections, defs)).toBe('codeServer');
@@ -425,7 +473,7 @@ describe('settings navigation', () => {
     );
     useSettings.setState({
       loaded: true,
-      defs: [{ key: 'general.lang', type: 'string', default: 'en', scope: 'app', section: 'general', order: 1 }],
+      defs: [{ owner: 'ui', key: 'general.lang', type: 'string', default: 'en', scope: 'app', section: 'general', order: 1 }],
       sections: [{ id: 'general', order: 1 }],
       values: {},
       problems: [],

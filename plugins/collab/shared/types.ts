@@ -1,7 +1,7 @@
 // Shared domain types, workspace identity helpers, and external bridge
 // contracts for Agent Collaboration (P8, docs/features/47-agent-collab.md).
-import { Adapter, chatIds, chatSpec } from '../../../backend/shared/agents/kinds.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Adapter, chatIds, chatSpec } from '../../../backend/shared/contracts/agents.ts';
+import { Fail } from '../../../backend/shared/contracts/errors.ts';
 import {
   MESSAGE_PRIORITIES,
   type AgentSession,

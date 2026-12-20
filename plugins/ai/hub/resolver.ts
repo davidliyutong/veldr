@@ -4,13 +4,13 @@
 // A task resolves its purpose's own choice or its backup (which); what a
 // model's call fails with is marked (modelCall), so that only the model's
 // own failures move a task to its backup (canFallBack).
-import { ProviderFail, type ProviderInfo } from '../../providers/hub/errors.ts';
+import { ProviderFail, type ProviderInfo } from '../../providers/hub/contract.ts';
 import { parsePurpose } from '../../providers/shared/purpose.ts';
-import type { Registry, Which } from '../../providers/hub/registry.ts';
+import type { Registry, Which } from '../../providers/hub/contract.ts';
 import { isApiEntry, type Entry } from '../../providers/shared/types.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { ConcurrencyLane } from './limits.ts';
-import { modelById, type CatalogModel } from '../../../backend/shared/artifacts/model-catalog.ts';
+import { modelById, type CatalogModel } from '../../../backend/plugin-api/models.ts';
 import type { ModelManager } from '../shared/models/manager.ts';
 import type { LlamaWorkerManager } from './native/llama.ts';
 import type { SpeechModels, SpeechWorkerManager } from './native/speech.ts';

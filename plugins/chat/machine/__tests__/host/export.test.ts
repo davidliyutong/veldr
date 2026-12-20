@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { Notice, noticeMethod } from '../../../../../backend/shared/proto/agentproto/index.ts';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { emptyChat } from '../adapterFixture.ts';
-import { exportJson, exportMarkdown, wrapSeedPrompt } from '../../host/export.ts';
+import { exportJson, exportMarkdown } from '../../host/export.ts';
 
 describe('exportMarkdown', () => {
   test('formats user turns, assistant replies, tool summaries, Q&A, and latest plan', () => {
@@ -153,13 +153,6 @@ describe('exportMarkdown', () => {
     expect(Buffer.byteLength(md, 'utf8')).toBeLessThanOrEqual(2500);
     expect(md).toContain('Build a plan');
     expect(md).toContain('## Latest Plan');
-  });
-
-  test('wrapSeedPrompt prepends handoff context block before user content', () => {
-    const wrapped = wrapSeedPrompt('# Handoff', [{ type: 'text', text: 'Next question' }]);
-    expect(wrapped).toHaveLength(2);
-    expect((wrapped[0] as { text: string }).text).toContain('<handoff_context>\n# Handoff\n</handoff_context>');
-    expect(wrapped[1]).toEqual({ type: 'text', text: 'Next question' });
   });
 
   test('preserves original user request, modified files, recent issues, and compaction markers on budgets >= 4 KiB', () => {

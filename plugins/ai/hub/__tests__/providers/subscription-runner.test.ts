@@ -1,3 +1,5 @@
+import { running, testHub, testMachines } from '../../../../../backend/kernel/testing.ts';
+import { builtins } from '../../../../../backend/hosts/common/builtins.ts';
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -806,4 +808,67 @@ test('Pi has no ACP fallback, a private version probe and a compiled minimum eve
       await runner.close();
     }
   }
+});
+
+test('one-shot execution survives a chat withdrawal and each AI activation drains its own runtime', async () => {
+  const home = tempDir('ai-once-');
+  const draining = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const runners: FakeRuntimeControls[] = [];
+  const t = testHub({
+    catalog: builtins().filter((p) => p.manifest.id === 'chat' || p.manifest.id === 'ai'),
+    machines: testMachines([]),
+    host: {
+      home: () => home,
+      controlDir: home,
+      offline: true,
+      verifyKey: '',
+      oneShot: {
+        scratchRoot: join(home, 'scratch'),
+        create() {
+          const fake = makeFakeRuntime();
+          runners.push(fake);
+          const drain = fake.runtime.drainProcesses;
+          if (runners.length === 1)
+            fake.runtime.drainProcesses = async (delay) => {
+              draining.resolve();
+              await release.promise;
+              return drain(delay);
+            };
+          return fake.runtime;
+        },
+      },
+    },
+    settings: { 'plugins.ai.enabled': true, 'plugins.chat.enabled': true },
+  });
+  const stop = running(t.hub);
+  const explain = async () => {
+    const res = await t.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'hello' }) });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(text).toContain('claude-ok');
+  };
+  try {
+    await t.hub.ready;
+    t.settings.set('purpose.ai.explain', '', 'claude/sonnet');
+    await explain();
+    await t.setSetting('plugins.chat.enabled', false);
+    await explain();
+    expect(runners[0]!.calls.claudeRun).toHaveLength(2);
+    const off = t.setSetting('plugins.ai.enabled', false);
+    await draining.promise;
+    const on = t.setSetting('plugins.ai.enabled', true);
+    expect(runners).toHaveLength(1);
+    expect(t.hub.plugins.document().plugins.find((p) => p.id === 'ai')!.state.kind).toBe('retiring');
+    release.resolve();
+    await Promise.all([off, on]);
+    expect(runners[0]!.calls.drainProcesses).toHaveLength(1);
+    await explain();
+    expect(runners[1]!.calls.claudeRun).toHaveLength(1);
+  } finally {
+    release.resolve();
+    await stop();
+  }
+  expect(runners).toHaveLength(2);
+  expect(runners[1]!.calls.drainProcesses).toHaveLength(1);
 });

@@ -1,3 +1,4 @@
+import { switchHot } from '../../../e2e/harness/settings.ts';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, test } from '../../../e2e/harness/fixtures';
@@ -195,6 +196,21 @@ test('database grid scrolls vertically and horizontally across a wide SQLite tab
   await expect(pane.locator('.db-page')).toHaveText('1 / 2');
 
   await expect(pane.locator('.ui-error')).toHaveCount(0);
+
+  // A different client switches off the plugin while the grid is open.
+  const plugins = () => instance.api<{ generation: number; bootId: string }>('GET', '/api/plugins');
+  const before = await plugins();
+  await switchHot(instance, 'databases', false);
+  await expect(app.locator('.plugin-pane-off')).toBeVisible();
+  const disabled = await instance.fetch('GET', '/api/p/databases/connections');
+  expect(disabled.status).toBe(404);
+  expect(await disabled.json()).toMatchObject({ error: 'plugin_disabled' });
+  await app
+    .locator('.plugin-pane-off')
+    .getByRole('button', { name: /Turn On/ })
+    .click();
+  await expect(pane.locator('.db-obj-row', { hasText: 'events' })).toBeVisible();
+  expect(await plugins()).toMatchObject({ generation: before.generation, bootId: before.bootId });
   expect(pageErrors).toEqual([]);
 });
 

@@ -13,9 +13,16 @@ import type {
 export type { CacheSummary };
 import { lstatSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { createPricing, estimateAiCost, type PricingSnapshot, type UserPrice, type CostStatus } from '../../pricing/shared/index.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { DEFAULT_BUSY_TIMEOUT, exists, hubDBBeside, NewerError, openSharedFeature, type DB } from '../../../backend/shared/store/index.ts';
+import {
+  priceWithdrawn,
+  createPricing,
+  estimateAiCost,
+  type PricingSnapshot,
+  type UserPrice,
+  type CostStatus,
+} from '../../pricing/shared/index.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { DEFAULT_BUSY_TIMEOUT, exists, hubDBBeside, NewerError, openSharedFeature, type DB } from '../../../backend/plugin-api/store.ts';
 import type { ClearCacheRequest, UsageRange } from '../protocol.ts';
 
 const FEATURE = 'ai';
@@ -204,6 +211,9 @@ export interface UsageDelta {
   priceVersion?: string;
 }
 
+const discardPrice = (delta: UsageDelta): UsageDelta =>
+  delta.priceVersion ? { ...delta, costUsdMicros: 0, priceVersion: '', costStatus: 'missing_price' } : delta;
+
 type UsageTotals = WireTotals<CostStatus>;
 export type UsageSummary = AiUsageResponse<CostStatus>;
 type UsageDayRow = UsageSummary['byDay'][number];
@@ -267,8 +277,8 @@ export interface CounterRow {
 
 export interface AiPersistence {
   readonly file: string;
-  recordUsage(delta: UsageDelta): void | Promise<void>;
-  resolvePrices(rates: PendingRates | undefined, now: number): void | Promise<void>;
+  recordUsage(delta: UsageDelta, cancelled?: Int32Array): void | Promise<void>;
+  resolvePrices(rates: PendingRates | undefined, now: number, cancelled?: Int32Array): void | Promise<void>;
   addCounters(delta: CounterDelta): void | Promise<void>;
   queryCounters(range: UsageRange, nowMs?: number): CounterRow[] | Promise<CounterRow[]>;
   queryUsage(range: UsageRange, nowMs?: number): UsageSummary | Promise<UsageSummary>;
@@ -282,7 +292,6 @@ export interface AiPersistence {
   /** A repository's cached explanations per file (only `paths`, when given). */
   cacheFiles(machine: string, repo: string, paths?: readonly string[], nowMs?: number): CacheFilesListing | Promise<CacheFilesListing>;
   clearCache(req: ClearCacheRequest): number | Promise<number>;
-  forgetMachine(machine: string): number | Promise<number>;
   /** Keeps one of user's dictations ("" for requests that name no user),
    * dropping what is past the bounds. */
   addHabit(user: string, habit: Omit<DictationHabit, 'at'>, nowMs?: number): void | Promise<void>;
@@ -552,24 +561,34 @@ export class AiStore implements AiPersistence {
     }
   }
 
-  recordUsage(delta: UsageDelta): void {
+  recordUsage(delta: UsageDelta, cancelled?: Int32Array): void {
     if (this.readOnly) return;
     this.use((db, writable) => {
       if (!writable) return;
-      db.update(() => {
-        if (delta.pending && delta.costStatus === 'missing_price')
-          db.run('INSERT INTO ai_pending_prices(at,delta) VALUES(?,?)', delta.pending.at, JSON.stringify(delta));
-        this.addUsage(db, delta);
-      });
+      const record = (row: UsageDelta) => {
+        if (row.pending && row.costStatus === 'missing_price')
+          db.run('INSERT INTO ai_pending_prices(at,delta) VALUES(?,?)', row.pending.at, JSON.stringify(row));
+        this.addUsage(db, row);
+      };
+      const retired = new Error('pricing withdrawn');
+      try {
+        db.update(() => {
+          record(delta);
+          if (priceWithdrawn(cancelled)) throw retired;
+        });
+      } catch (error) {
+        if (error !== retired) throw error;
+        db.update(() => record(discardPrice(delta)));
+      }
     });
   }
-  resolvePrices(rates: PendingRates | undefined, now: number) {
+  resolvePrices(rates: PendingRates | undefined, now: number, cancelled?: Int32Array) {
     if (this.readOnly) return;
     this.use((db, writable) => {
       if (!writable) return;
       db.update(() => {
         db.run('DELETE FROM ai_pending_prices WHERE at<=?', now - 90 * 86400_000);
-        if (!rates) return;
+        if (!rates || priceWithdrawn(cancelled)) return;
         const quote = backfill(rates);
         for (const row of db.all<{ id: number; delta: string }>('SELECT id,delta FROM ai_pending_prices')) {
           const changes = quote(JSON.parse(row.delta));
@@ -578,6 +597,7 @@ export class AiStore implements AiPersistence {
           db.run('DELETE FROM ai_pending_prices WHERE id=?', row.id);
         }
         db.run("DELETE FROM ai_usage_daily WHERE requests=0 AND cost_status='missing_price'");
+        if (priceWithdrawn(cancelled)) throw Error('pricing withdrawn');
       });
     });
   }
@@ -908,15 +928,6 @@ export class AiStore implements AiPersistence {
       return removed;
     });
   }
-
-  forgetMachine(machine: string): number {
-    if (this.readOnly) return 0;
-    try {
-      return this.clearCache({ scope: 'machine', machine });
-    } catch {
-      return 0;
-    }
-  }
 }
 
 /** In-memory store for ephemeral hubs (empty settings path) and tests. */
@@ -941,8 +952,8 @@ export class MemoryAiStore implements AiPersistence {
   }
 
   private pending: UsageDelta[] = [];
-  resolvePrices(rates: PendingRates | undefined, now: number) {
-    const quote = rates && backfill(rates);
+  resolvePrices(rates: PendingRates | undefined, now: number, cancelled?: Int32Array) {
+    const quote = (rates && !priceWithdrawn(cancelled) && backfill(rates)) || undefined;
     this.pending = this.pending.filter((d) => {
       if (d.pending!.at <= now - 90 * 86400_000) return false;
       const changes = quote?.(d);
@@ -951,8 +962,9 @@ export class MemoryAiStore implements AiPersistence {
       return false;
     });
   }
-  recordUsage(delta: UsageDelta): void {
+  recordUsage(delta: UsageDelta, cancelled?: Int32Array): void {
     if (this.readOnly) return;
+    if (priceWithdrawn(cancelled)) delta = discardPrice(delta);
     if (delta.pending && delta.costStatus === 'missing_price') this.pending.push(delta);
     const cost_status = delta.costStatus ?? 'legacy',
       price_version = delta.priceVersion ?? '';
@@ -1158,14 +1170,5 @@ export class MemoryAiStore implements AiPersistence {
       }
     }
     return removed;
-  }
-
-  forgetMachine(machine: string): number {
-    if (this.readOnly) return 0;
-    try {
-      return this.clearCache({ scope: 'machine', machine });
-    } catch {
-      return 0;
-    }
   }
 }

@@ -1,6 +1,6 @@
 // @state hidden-sessions | Hub user, machine, agent kind and session | hide, show or machine removal | reapply the user's filter on each listing | remove on show, machine removal or overflow | Explicit session visibility choices
 // Hiding changes only the list. Native session files and chats survive.
-import { sharedFeature } from '../../../backend/shared/store/index.ts';
+import { sharedFeature } from '../../../backend/plugin-api/store.ts';
 
 const FEATURE = 'chat';
 const MIGRATIONS = [
@@ -125,7 +125,8 @@ export class SavedHiddenSessions implements HiddenSessions {
 
   removeMachine(machine: string): void {
     this.#use((db, writable) => {
-      if (writable) db.run('DELETE FROM chat_hidden_sessions WHERE machine = ?', machine);
+      if (!writable) throw Error('chat hidden sessions are read-only');
+      db.run('DELETE FROM chat_hidden_sessions WHERE machine = ?', machine);
     });
   }
 }

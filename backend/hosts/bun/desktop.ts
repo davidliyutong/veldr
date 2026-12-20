@@ -1,3 +1,6 @@
+import { distributions } from './distributions.ts';
+import { checkModule } from './plugin-build.ts';
+import { builtins } from '#hosts/common/builtins.ts';
 // `desktop`: the desktop app's hub, run directly from the Stage 1 compiled
 // Bun executable (`<slug> desktop`) as a child of Electron's main process.
 // It speaks the binary multiplex protocol (hosts/desktop/mux.ts) over
@@ -18,7 +21,7 @@ import { settingsPath } from '#kernel/config/paths.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
 import { hubSSHFor } from '#kernel/machines/transport/hubssh.ts';
-import { composeHub, hubFeatures, type Composed } from '#hosts/common/compose.ts';
+import { composeHub, type Composed } from '#hosts/common/compose.ts';
 import type { Port } from '#shared/proto/hublink/bridge.ts';
 import type { DesktopControlChannel, HubStart } from '#hosts/desktop/control.ts';
 import { startProblem } from '#hosts/desktop/check.ts';
@@ -26,7 +29,7 @@ import { muxChild } from '#hosts/desktop/mux.ts';
 import { serveParent } from '#hosts/desktop/serve.ts';
 import { openPayloads } from './payloads.ts';
 import { auditFile } from './audit-file.ts';
-import { createBunSubscriptionRunner } from './ai-subscriptions.ts';
+import { oneShotHost } from './ai-subscriptions.ts';
 import { bunPty } from './pty.ts';
 
 /** The built-in hub's audit file: rotated at this size, one earlier file kept. */
@@ -58,30 +61,21 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
     offline: false,
     logger,
   });
-  const features = hubFeatures({
-    payloads,
-    controlDir,
-    hubSSH,
-    verifyKey: s.verifyKey,
-    pty: process.platform === 'win32' ? undefined : bunPty,
-    codeServer: { seedDirs: s.seedDirs ?? [], idle: 20 * 60_000 },
-    chatSdk: { seedDirs: s.seedDirs ?? [] },
-    desktopControl,
-    ai: {
-      subscriptions: createBunSubscriptionRunner({
-        nodeInstance: s.nodeInstance,
-        offline: payloads.offline,
-        logger,
-        seedDirs: s.seedDirs ?? [],
-      }),
-      runtimeDir: s.aiRuntimeDir,
-      seedDirs: s.seedDirs ?? [],
-    },
-  });
   const audit = await desktopAudit(s.nodeInstance, logger);
   const composed = composeHub({
+    checkModule,
+    distributions,
     nodeInstance: s.nodeInstance,
-    features,
+    catalog: builtins(),
+    inputs: {
+      verifyKey: s.verifyKey,
+      pty: process.platform === 'win32' ? undefined : bunPty,
+      codeServer: { idle: 20 * 60_000 },
+      seedDirs: s.seedDirs ?? [],
+      aiRuntimeDir: s.aiRuntimeDir,
+      desktopControl,
+      oneShot: oneShotHost({ nodeInstance: s.nodeInstance, offline: payloads.offline, logger, seedDirs: s.seedDirs ?? [] }),
+    },
     payloads,
     controlDir,
     hubSSH,

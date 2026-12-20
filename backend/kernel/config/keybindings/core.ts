@@ -3,18 +3,9 @@
 
 import { gestureOf, normalize } from './keys.ts';
 
-/** Where a binding applies: in the main window outside dialogs (terminal;
- * in a VS Code pane too, for the keys VS Code leaves), there except while a
- * terminal has the keyboard (editor: editors, VS Code panes, pane headers
- * and the application's own controls; the key goes to the terminal's
- * program), only while a VS Code pane has the keyboard (vscode), while a
- * dialog of the application is open (dialog), or everywhere (always). */
-export const WHENS = ['terminal', 'editor', 'vscode', 'dialog', 'always'] as const;
+import { WHENS, PLATFORMS } from '#shared/plugins/manifest.ts';
+export { WHENS, PLATFORMS };
 export type When = (typeof WHENS)[number];
-
-/** Platforms the default bindings differ by: the desktop app on macOS,
- * Windows and Linux. */
-export const PLATFORMS = ['mac', 'windows', 'linux'] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
 /** Groups commands on the keyboard shortcuts page. */
@@ -234,15 +225,43 @@ export function validateCommands(commands: readonly Command[]) {
 
 export interface Shortcut {
   owner: string;
+  order: number;
   before?: string;
   command: Command;
+}
+
+export function pluginShortcuts(
+  owner: string,
+  additions: readonly (Command & { order: number; before?: string })[],
+  simple: readonly string[],
+  section?: Section,
+): Shortcut[] {
+  const result: Shortcut[] = [];
+  for (const { order, before, ...command } of additions) {
+    if (!coreSections.some((s) => s.id === command.section) && section?.id !== command.section)
+      throw Error('unknown shortcut section: ' + command.section);
+    result.push({ order, owner, before, command });
+  }
+  for (const id of simple) result.push({ order: 100, owner, command: { id, section: 'view', when: 'terminal', defaults: [] } });
+  return result;
+}
+
+export function validateShortcuts(shortcuts: readonly Shortcut[], sections: readonly Section[]) {
+  const commands = assembleCommands(shortcuts, sections);
+  const index = validateCommands(commands);
+  for (const platform of PLATFORMS) {
+    const [conflict] = conflicts(platformBindings(commands, platform));
+    if (conflict)
+      throw Error('conflicting default shortcut on ' + platform + ': ' + conflict.key + ' (' + conflict.commands.join(', ') + ')');
+  }
+  return index;
 }
 
 // Preserve established display and default resolution order. An anchor must
 // be a host command so removing another plugin cannot strand a contribution.
 export function assembleCommands(shortcuts: readonly Shortcut[], sections: readonly Section[]): Command[] {
   const pending = new Map<string, Command[]>();
-  for (const { before, command } of shortcuts) {
+  for (const { before, command } of [...shortcuts].sort((a, b) => a.order - b.order)) {
     const section = command.section;
     if (!sections.some((s) => s.id === section)) throw Error('unknown shortcut section: ' + section);
     if (before !== undefined && !core.some((c) => c.id === before && c.section === section))

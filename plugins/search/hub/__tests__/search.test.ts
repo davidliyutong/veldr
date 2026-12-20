@@ -15,12 +15,12 @@ import {
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
-import { MAX_BODY, problem, searchFeature, withExcludes, type SearchOptions } from '../index.ts';
+import { MAX_BODY, problem, searchPlugin, withExcludes, type SearchOptions } from '../index.ts';
 import { MAX_GLOBS, MAX_QUERY, searchProtocol } from '../../protocol.ts';
 
 const ON = { 'plugins.search.enabled': true };
 const offlineHub = () =>
-  testHub({ features: [searchFeature()], machines: testMachines([sshSpec('far', 'far', 'far', false)]), settings: { ...ON } });
+  testHub({ catalog: [searchPlugin()], machines: testMachines([sshSpec('far', 'far', 'far', false)]), settings: { ...ON } });
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -91,7 +91,7 @@ async function withMachine(reply: (params: Record<string, unknown>) => Reply, o:
     }
   };
   const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const tc = testHub({ features: [searchFeature(o)], machines, settings: { ...ON } });
+  const tc = testHub({ catalog: [searchPlugin(o)], machines, settings: { ...ON } });
   stops.push(running(tc.hub));
   await waitFor('x ready', () => machines.get('x')!.ready);
   return { tc, calls, closed };
@@ -148,8 +148,8 @@ test('ranges are a list', () => {
 });
 
 test('settings: search.respectIgnoreFiles is UI-owned and defaults to true', () => {
-  const f = searchFeature();
-  const def = f.settings?.settings?.['search.respectIgnoreFiles'];
+  const f = searchPlugin();
+  const def = f.declarations().settings?.settings?.['search.respectIgnoreFiles'];
   expect(def).toBeDefined();
   expect(def?.owner).toBe('ui');
   expect(def?.scope).toBe('app');
@@ -186,7 +186,7 @@ test.skipIf(process.platform === 'win32')('the hub state directory', async () =>
     }
   };
   const machines = testMachines([localSpec()], { dial: agentDialer({ serve, info: { ...TEST_INFO, home, data_dir: state } }) });
-  const tc = testHub({ features: [searchFeature()], machines, settings: { ...ON } });
+  const tc = testHub({ catalog: [searchPlugin()], machines, settings: { ...ON } });
   stops.push(running(tc.hub));
   await waitFor('local ready', () => machines.get('local')!.ready);
   const search = (dir: string, exclude?: string) =>
@@ -239,7 +239,7 @@ test.skipIf(process.platform === 'win32')('a state directory of any name', async
       }
     };
     const machines = testMachines([localSpec()], { dial: agentDialer({ serve, info: { ...TEST_INFO, home, data_dir: state } }) });
-    const tc = testHub({ features: [searchFeature()], machines, settings: { ...ON } });
+    const tc = testHub({ catalog: [searchPlugin()], machines, settings: { ...ON } });
     stops.push(running(tc.hub));
     await waitFor('local ready', () => machines.get('local')!.ready);
     const res = await tc.request('POST', '/api/m/local/p/search/search', { body: JSON.stringify({ dir: '~', query: 'sk' }) });
@@ -279,9 +279,9 @@ for (const change of ['disable', 'unrelated'] as const) {
     const result = tc.request('POST', '/api/m/x/p/search/search', { body: JSON.stringify({ dir: '/project', query: 'abc' }) });
     await waitFor('search request', () => calls.length === 1);
     if (change === 'disable') {
-      tc.setSetting('plugins.search.enabled', false);
-      tc.setSetting('plugins.search.enabled', true);
-    } else tc.setSetting('plugins.other.enabled', false);
+      await tc.setSetting('plugins.search.enabled', false);
+      await tc.setSetting('plugins.search.enabled', true);
+    } else await tc.setSetting('search.respectIgnoreFiles', false);
     gate.resolve();
     const reply = await result;
     if (change === 'disable') expect(await errorOf(reply)).toEqual([403, 'forbidden']);

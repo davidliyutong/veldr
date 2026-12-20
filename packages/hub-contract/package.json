@@ -3,11 +3,13 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./path": "./src/path.ts",
     "./chat": "./src/chat.ts",
     "./chatPage": "./src/chatPage.ts",
     "./gui": "./src/gui.ts",
     "./machine": "./src/machine.ts",
     "./pairing": "./src/pairing.ts",
+    "./plugins": "./src/plugins.ts",
     "./remote": "./src/remote.ts",
     "./settings": "./src/settings.ts",
     "./terminal": "./src/terminal.ts"

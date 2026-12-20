@@ -11,23 +11,12 @@
 //
 // A hub switch replaces the entire workbench. Only its opener owns drafts.
 
-import { decodeEndpointParams, type CloseAnswer } from '@workspace/desktop-contract';
+import type { CloseAnswer } from '@workspace/desktop-contract';
 
 /** How long the page has to say it shows the question. */
 export const ACK_MS = 3000;
 
 export type { CloseAnswer };
-
-export function isCloseAnswer(v: unknown): v is CloseAnswer {
-  return decodeEndpointParams('closeConfirm.answer', v).ok;
-}
-
-/** The page's count of panes with unsaved changes, when it is one:
- * an integer from 0 to 10000. */
-export function parseUnsaved(v: unknown): number | undefined {
-  const res = decodeEndpointParams('closeConfirm.setUnsaved', v);
-  return res.ok ? res.value : undefined;
-}
 
 /** What the question is for: closing the window (also quitting), or a hub
  * switch replacing it. */

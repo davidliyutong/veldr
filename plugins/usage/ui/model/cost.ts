@@ -43,14 +43,6 @@ export function priceCoverage(rows: CostRow[], n: number, today = new Date()) {
   return { unpriced: [...unpriced].sort(), conflicts: [...conflicts].sort(), user: [...user].sort(), recorded: [...recorded].sort() };
 }
 
-/** Cost per day of the last n days. */
-export function daily(rows: CostRow[], n: number, today = new Date()): { day: string; cost: number }[] {
-  const days = lastDays(n, today);
-  const by = new Map(days.map((d) => [d, 0]));
-  for (const r of rows) if (by.has(r.day)) by.set(r.day, by.get(r.day)! + r.cost);
-  return days.map((day) => ({ day, cost: by.get(day)! }));
-}
-
 export const RANK_BY = ['model', 'project', 'machine'] as const;
 export type RankBy = (typeof RANK_BY)[number];
 

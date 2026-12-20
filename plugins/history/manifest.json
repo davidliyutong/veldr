@@ -2,9 +2,10 @@
   "id": "history",
   "order": 56,
   "ui": "lazy",
-  "hub": "factory",
+  "hub": {
+    "reload": false
+  },
   "operation": "history",
-  "hubOrder": 57,
   "machine": true,
   "machineOrder": 140
 }

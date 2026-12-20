@@ -2,20 +2,22 @@
 // machine a client or the hub followed, kept until the machine is removed or
 // the hub stops; a client per channel. The hub follows a machine itself
 // (observe) to have its terminals' agents detected while no client does.
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import type { CoreChoice } from '../../../backend/shared/proto/agentproto/index.ts';
-import type { Audit } from '../../../backend/kernel/audit.ts';
-import { CloseCode, type Channel, type ChannelHandlers } from '../../../backend/kernel/channel.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import type { Machines } from '../../../backend/kernel/machines/manager.ts';
-import type { PresenceArbitrator } from '../../../backend/kernel/devices/presence.ts';
+import { Pending } from '../../../backend/plugin-api/async.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import type { CoreChoice } from '../../../backend/plugin-api/agentproto.ts';
+import type { Audit } from '../../../backend/plugin-api/log.ts';
+import { CloseCode, type Channel, type ChannelHandlers } from '../../../backend/plugin-api/channels.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import type { PluginMachines } from '../../../backend/plugin-api/plugin.ts';
+import type { PresenceArbitrator } from '../../../backend/plugin-api/channels.ts';
 import { Backend } from './backend.ts';
 import { TermClient, type TermPeer, type ClientDeps } from './client.ts';
 import type { HCSource } from './lifecycle.ts';
 import type { Timing } from './timing.ts';
 
 export interface SwitchboardDeps {
-  machines: Machines;
+  signal: AbortSignal;
+  machines: Pick<PluginMachines, 'get' | 'publishAgent'>;
   logger: Logger;
   audit: Audit;
   presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'> & Partial<Pick<PresenceArbitrator, 'removeDesktopSession'>>;
@@ -39,7 +41,7 @@ export class Switchboard {
   /** How many of the hub's observers follow each machine (observe). */
   private readonly observers = new Map<string, number>();
   /** Ends with the hub: every backend's connection, every client. */
-  private readonly life = new AbortController();
+  private readonly work = new Pending();
   private readonly d: SwitchboardDeps;
 
   constructor(d: SwitchboardDeps) {
@@ -50,7 +52,7 @@ export class Switchboard {
   backend(id: string): Backend {
     let b = this.backends.get(id);
     if (!b) {
-      b = new Backend(id, { ...this.d, signal: this.life.signal });
+      b = new Backend(id, { ...this.d, work: this.work });
       this.backends.set(id, b);
       if (this.observers.has(id)) b.setHeld(true);
     }
@@ -64,7 +66,7 @@ export class Switchboard {
    * removed and added again under the same id is followed again. */
   observe(id: string): () => void {
     this.observers.set(id, (this.observers.get(id) ?? 0) + 1);
-    if (!this.life.signal.aborted) this.backend(id).setHeld(true);
+    if (!this.d.signal.aborted) this.backend(id).setHeld(true);
     let done = false;
     return () => {
       if (done) return;
@@ -89,7 +91,7 @@ export class Switchboard {
     this.backends.delete(id);
     b?.close();
     // Observed still: a machine added again under the id is followed.
-    if (this.observers.has(id) && !this.life.signal.aborted) this.backend(id);
+    if (this.observers.has(id) && !this.d.signal.aborted) this.backend(id);
   }
 
   /** Ends a backend's wait before its next try (its machine connected). */
@@ -105,9 +107,9 @@ export class Switchboard {
 
   /** Adopts a channel of /api/v1/term of caller. */
   connect(ch: Channel, caller: TermPeer): ChannelHandlers {
-    const c = new TermClient(ch, caller, { ...this.d, backend: (id) => this.backend(id) });
+    const c = new TermClient(ch, caller, { ...this.d, work: this.work, backend: (id) => this.backend(id) });
     const h = c.handlers();
-    if (this.life.signal.aborted) {
+    if (this.d.signal.aborted) {
       queueMicrotask(() => c.close());
       return h;
     }
@@ -149,8 +151,8 @@ export class Switchboard {
 
   /** The hub stops: the backends close their connections, the clients
    * their channels. */
-  close(): void {
-    this.life.abort();
+  async close(): Promise<void> {
     for (const c of this.clients) c.close(CloseCode.GoingAway);
+    await this.work.idle();
   }
 }

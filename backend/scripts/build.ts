@@ -24,6 +24,9 @@
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
 // it embeds is staged beside it).
+import { openSigningKey } from '../hosts/bun/plugin-build.ts';
+import { archiveName, shippedArchive } from '../hosts/bun/distributions.ts';
+import { distributedIds } from '../hosts/common/distributions.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -38,9 +41,12 @@ import { sha256Hex } from './script-utils.ts';
 const { values: o } = parseArgs({
   options: {
     out: { type: 'string' },
+    main: { type: 'string' },
     target: { type: 'string', default: '' },
     version: { type: 'string', default: 'dev' },
     'release-url': { type: 'string', default: '' },
+    'plugins-out': { type: 'string' },
+    'plugin-key': { type: 'string' },
     'payload-out': { type: 'string', default: '' },
     hc: { type: 'string', default: '' },
     ext: { type: 'string', default: '' },
@@ -107,6 +113,20 @@ if (o.encoder) {
   }
 }
 
+extra['plugin-rpc.bin'] = readFileSync(join(import.meta.dir, '../../packages/services/src/rpc.ts'));
+const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
+const sums: string[] = [];
+if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
+for (const id of distributedIds) {
+  const bytes = await shippedArchive(id, signingKey);
+  extra[archiveName(id)] = bytes;
+  if (o['plugins-out']) {
+    const name = id + '.zip';
+    writeFileSync(join(o['plugins-out'], name), bytes);
+    sums.push(sha256Hex(bytes) + '  ' + name);
+  }
+}
+if (o['plugins-out']) writeFileSync(join(o['plugins-out'], 'SHA256SUMS'), sums.join('\n') + '\n');
 if (o['payload-out'])
   for (const [path, b] of Object.entries(entries)) {
     const f = join(o['payload-out'], path);
@@ -141,7 +161,7 @@ try {
   if (o.target) args.push(`--target=${o.target}`);
   const hosts = join(import.meta.dir, '..', 'hosts', 'bun');
   args.push(
-    join(hosts, 'main.ts'),
+    o.main ? resolve(o.main) : join(hosts, 'main.ts'),
     join(hosts, 'state-worker.ts'),
     join(hosts, '..', 'common', 'hub-state-worker.ts'),
     ...files,

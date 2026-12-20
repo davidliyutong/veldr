@@ -29,7 +29,7 @@ async function makeHub() {
     async promptAgent() {},
   };
   const nodes = relayNodes();
-  const h = collabHub(cleanups, { hubId: 'hub_p', chats }, nodes.machines);
+  const h = await collabHub(cleanups, { hubId: 'hub_p', chats }, nodes.machines);
   await nodes.start(cleanups);
   h.service.setWorkspace('gpu', 'ws', { mcpEnabled: true });
   const register = (who: Who, sessionId: string, extra: Record<string, unknown> = {}) =>

@@ -2,8 +2,8 @@
 // the routes' values (route.ts) and the pages' commands that change what an
 // agent may do or where its session goes (auditOf). A prompt's text, and
 // what a question was answered, are never written.
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import type { PageCommand } from './wire.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import type { PageCommand } from '../shared/wire.ts';
 
 /** The most bytes of a value an audit record takes from a request. */
 export const MAX_AUDIT = 256;

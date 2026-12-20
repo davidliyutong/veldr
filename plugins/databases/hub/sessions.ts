@@ -1,14 +1,11 @@
 // @state database-sessions | Hub and saved connection ID | connection change, close, timeout or shutdown | share one opening per current connection | retain the slot until the last request releases the pool | Database driver pools
 // @state-input database-connections | A replaced connection must not reuse a pool opened for its previous settings
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { waitForResult } from '../../../backend/shared/lib/wait.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { waitForResult } from '../../../backend/plugin-api/async.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { DbDriver, RemoteEngine } from '../shared/types.ts';
 
-export const DEFAULT_MAX_SESSIONS = 16;
-export const HARD_MAX_SESSIONS = 64;
-export const DEFAULT_IDLE_MINUTES = 10;
-
+import { DEFAULT_IDLE_MINUTES, DEFAULT_MAX_SESSIONS, HARD_MAX_SESSIONS } from './settings.ts';
 export interface SessionInfo {
   connId: string;
   engine: RemoteEngine;

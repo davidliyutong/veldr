@@ -1,5 +1,7 @@
 // Requests arrive over private desktop stdio or a paired hublink session.
 // Both run the same handlers and audit state changes.
+import { classifyPath } from '../../../packages/hub-contract/src/path.ts';
+import { shellPaths } from '../../../packages/desktop-contract/src/shellPaths.ts';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
@@ -7,19 +9,16 @@ import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
 import type { DeviceClass } from '../access/types.ts';
-import type { Operation } from './operations.ts';
+import type { Operation } from '#shared/plugins/operations.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import type { Machine } from '../machines/machine.ts';
-import type { EndpointKind, Owner } from '../ownership.ts';
+import type { DeclaredRoute, EndpointKind, Owner } from './contract.ts';
 import { SECURITY_HEADERS } from '#shared/lib/securityHeaders.ts';
 import type { Guard, RequestFacts } from './guard.ts';
 import type { Ctx, Env } from './env.ts';
 
-/** Declarative metadata attached to a route (in-place via `routeMeta` / `ctx.meta`,
- * on a mount via `ctx.route(prefix, meta)`, or via `defineFeature`). Evaluated
- * directly by `scripts/ownership.ts` and `scripts/hub-api.ts` to generate the
- * zero-import `kernel/ownership.ts` table and `spec/hub-api/snapshot.json`. */
+/** Host route metadata. Plugin handlers take theirs from the catalog. */
 export interface RouteMeta {
   readonly owner?: Owner;
   readonly kind?: EndpointKind;
@@ -29,15 +28,7 @@ export interface RouteMeta {
   readonly machineParam?: string | null;
 }
 
-export interface DeclaredRoute {
-  readonly method: string;
-  readonly path: string;
-  readonly kind: EndpointKind;
-  readonly owner: Owner;
-  readonly operation?: Operation;
-  readonly subOp?: string;
-  readonly machineParam?: string;
-}
+export type { DeclaredRoute } from './contract.ts';
 
 const ROUTE_META_SYM = Symbol('routeMeta');
 
@@ -52,13 +43,9 @@ export function routeMeta(meta: RouteMeta): MiddlewareHandler<Env> {
 }
 
 /** Extracts declarative route metadata attached via `routeMeta`, if any. */
-export function routeMetaOf(handler: unknown): RouteMeta | undefined {
+function routeMetaOf(handler: unknown): RouteMeta | undefined {
   if (typeof handler !== 'function') return undefined;
   return (handler as unknown as Record<symbol, RouteMeta | undefined>)[ROUTE_META_SYM];
-}
-
-function hasMachineIdParam(path: string): boolean {
-  return path === '/api/m/:id' || path.startsWith('/api/m/:id/') || path.startsWith('/m/:id/');
 }
 
 export interface HttpOptions {
@@ -93,18 +80,16 @@ function secure(c: Ctx): void {
 }
 
 type AuditEvent = string | { prefix: string; name?: string } | ((c: Ctx) => string);
-function eventName(event: AuditEvent, c?: Ctx) {
-  if (typeof event === 'function') return c ? event(c) : null;
-  if (typeof event === 'string') return c?.var.event ?? event;
-  return [event.prefix, c?.var.event ?? event.name].filter(Boolean).join('.');
+function eventName(event: AuditEvent, c: Ctx) {
+  if (typeof event === 'function') return event(c);
+  if (typeof event === 'string') return c.var.event ?? event;
+  return [event.prefix, c.var.event ?? event.name].filter(Boolean).join('.');
 }
 
 export class Http {
   readonly app = new Hono<Env>();
   readonly options: HttpOptions;
-  private readonly mutations = new WeakMap<object, string | null>();
-  private readonly routeBases = new Map<string, { meta: RouteMeta; feature: string }>();
-  private readonly routeOverrides = new Map<string, RouteMeta>();
+  readonly routeOwners = new Map<string, string>();
 
   constructor(o: HttpOptions) {
     this.options = o;
@@ -132,6 +117,12 @@ export class Http {
       if (!c.env.desktop && !isHublink) {
         c.header('Cache-Control', 'no-store');
         c.res = c.json(forbidden().body(), 403);
+        secure(c);
+        return;
+      }
+      if (!classifyPath(c.req.method, new URL(c.req.url).pathname, shellPaths, !!c.env.upgrade)) {
+        c.header('Cache-Control', 'no-store');
+        c.res = c.json(new Fail('bad_request', 400).body(), 400);
         secure(c);
         return;
       }
@@ -185,60 +176,24 @@ export class Http {
     });
   }
 
-  /** Records feature/mount default metadata for a mounted route. */
-  recordRouteBase(method: string, path: string, meta: RouteMeta, feature: string): void {
-    const key = `${method} ${path}`;
-    const prev = this.routeBases.get(key);
-    this.routeBases.set(key, { feature, meta: { ...prev?.meta, ...meta } });
+  /** Snapshot the host registrations with a fresh router. The constructor
+   * installs the guard and error boundary before the host handlers. */
+  fork(): Http {
+    const copy = new Http(this.options);
+    for (const r of this.app.routes.slice(copy.app.routes.length)) copy.app.on(r.method, r.path, r.handler as MiddlewareHandler<Env>);
+    return copy;
   }
 
-  mountedFeature(method: string, path: string): string | undefined {
-    return this.routeBases.get(method + ' ' + path)?.feature;
-  }
-
-  /** Records per-route override metadata (extracted from `routeMeta` middleware). */
-  recordRouteMeta(method: string, path: string, meta: RouteMeta): void {
-    const key = `${method} ${path}`;
-    const prev = this.routeOverrides.get(key);
-    this.routeOverrides.set(key, prev ? { ...prev, ...meta } : { ...meta });
-  }
-
-  /** Every registered endpoint on this hub with its resolved declarative metadata,
-   * in registration order (excluding global `ALL /*` guard middleware). */
-  declaredRoutes(): DeclaredRoute[] {
-    const inline = new Map<string, RouteMeta>();
-    const order: Array<{ method: string; path: string; key: string }> = [];
-    const seen = new Set<string>();
-    for (const r of this.app.routes) {
-      if (r.method === 'ALL' && r.path === '/*') continue;
-      const key = `${r.method} ${r.path}`;
-      const meta = routeMetaOf(r.handler);
-      if (meta) {
-        const prev = inline.get(key);
-        inline.set(key, prev ? { ...prev, ...meta } : { ...meta });
-      }
-      if (!seen.has(key)) {
-        seen.add(key);
-        order.push({ method: r.method, path: r.path, key });
-      }
+  /** Reserve host paths even when they have several middleware handlers. */
+  hostRoutes() {
+    const routes = new Map<string, Pick<DeclaredRoute, 'method' | 'path' | 'owner'>>();
+    for (const { method, path, handler } of this.app.routes) {
+      if (method === 'ALL' && path === '/*') continue;
+      const key = method + ' ' + path;
+      const owner = routeMetaOf(handler)?.owner ?? routes.get(key)?.owner ?? 'backend';
+      routes.set(key, { method, path, owner });
     }
-    return order.map(({ method, path, key }) => {
-      const merged: RouteMeta = {
-        ...this.routeBases.get(key)?.meta,
-        ...this.routeOverrides.get(key),
-        ...inline.get(key),
-      };
-      const machineParam = merged.machineParam === null ? undefined : (merged.machineParam ?? (hasMachineIdParam(path) ? 'id' : undefined));
-      return {
-        method,
-        path,
-        kind: merged.kind ?? 'http',
-        owner: merged.owner ?? 'backend',
-        ...(merged.operation ? { operation: merged.operation } : {}),
-        ...(merged.subOp ? { subOp: merged.subOp } : {}),
-        ...(machineParam ? { machineParam } : {}),
-      };
-    });
+    return [...routes.values()];
   }
 
   /** Records an event in the audit log for a request. */
@@ -246,14 +201,9 @@ export class Http {
     this.options.audit.log(c.var.who, event, fields);
   }
 
-  /** Statically known default audit event, if any. */
-  defaultAuditEvent(handler: object) {
-    return this.mutations.get(handler);
-  }
-
   /** Record the event and outcome unless the handler reported no change. */
   mutating(event: AuditEvent, base: AuditFields = {}): MiddlewareHandler<Env> {
-    const middleware = createMiddleware<Env>(async (c, next) => {
+    return createMiddleware<Env>(async (c, next) => {
       await next();
       const status = c.res.status;
       if (c.var.unchanged && status < 400 && !c.error) return;
@@ -265,10 +215,8 @@ export class Http {
       for (const [k, v] of Object.entries(c.var.audit)) if (!(k in fields)) fields[k] = v;
       fields.status = status;
       if (status >= 400) fields.error = c.error ? failOf(c.error).code : await codeOf(c.res);
-      this.audit(c, eventName(event, c)!, fields);
+      this.audit(c, eventName(event, c), fields);
     });
-    this.mutations.set(middleware, eventName(event));
-    return middleware;
   }
 
   /** Resolves the machine of the path's :id (c.var.machine). */
@@ -326,9 +274,18 @@ export async function readBody(req: Request, limit: number, signal?: AbortSignal
 /** Validates a request's JSON body of at most limit bytes (1 MiB) against
  * schema; c.req.valid('json') is then typed. A body that does not parse or
  * match fails with code (bad_request). */
-export function jsonBody<S extends z.ZodType>(schema: S, opts: { limit?: number; code?: string } = {}) {
+export function jsonBody<S extends z.ZodType>(
+  schema: S,
+  opts: {
+    limit?: number;
+    code?: string;
+    /** Capture an owner before reading a body that names it. */
+    capture?: () => (input: z.output<S>, next: () => Promise<void>) => Promise<void>;
+  } = {},
+) {
   const code = opts.code ?? 'bad_request';
-  return createMiddleware<Env, string, { in: { json: z.input<S> }; out: { json: z.output<S> } }>(async (c, next) => {
+  return createMiddleware<{}, string, { in: { json: z.input<S> }; out: { json: z.output<S> } }>(async (c, next) => {
+    const guard = opts.capture?.();
     const bytes = await readBody(c.req.raw, opts.limit ?? 1 << 20);
     let raw: unknown;
     try {
@@ -339,6 +296,7 @@ export function jsonBody<S extends z.ZodType>(schema: S, opts: { limit?: number;
     const r = schema.safeParse(raw);
     if (!r.success) throw new Fail(code, 400, r.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
     c.req.addValidatedData('json', r.data as object);
-    await next();
+    if (guard) await guard(r.data, next);
+    else await next();
   });
 }

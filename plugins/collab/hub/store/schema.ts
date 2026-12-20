@@ -2,9 +2,9 @@
 // @state-input shared-database | A persistent store must open its own namespace in the shared layout
 // SQLite schema migrations, row types, and row mappers for CollabStore.
 import { DatabaseSync } from 'node:sqlite';
-import { OWNER_USER } from '../../../../backend/kernel/access/types.ts';
-import { DB } from '../../../../backend/shared/store/index.ts';
-import { LAYOUT } from '../../../../backend/shared/store/shared.ts';
+import { OWNER_USER } from '../../../../backend/plugin-api/access.ts';
+import { DB } from '../../../../backend/plugin-api/store.ts';
+import { LAYOUT } from '../../../../backend/plugin-api/store.ts';
 import {
   agentCanSteer,
   isMessagePriority,

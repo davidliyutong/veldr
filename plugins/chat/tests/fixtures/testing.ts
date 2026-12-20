@@ -14,7 +14,10 @@ import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import type { DeviceClass } from '../../../../backend/kernel/access/index.ts';
 import { channelPair, type Channel, type ChannelHandlers, type Message } from '../../../../backend/kernel/channel.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
-import { toggles } from '../../../../backend/kernel/config/toggles.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
+import { defineHubPlugin } from '../../../../backend/kernel/plugins/plugin.ts';
+import { withDependencies } from '../../../../backend/kernel/testing.ts';
+import { collaboration, launchEnv, type CollabChats, type LaunchEnvironment, type Collaboration } from '../../hub/contract.ts';
 import { createHub, type Hub } from '../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
 import type { Machines } from '../../../../backend/kernel/machines/manager.ts';
@@ -29,12 +32,11 @@ import {
   testPeer,
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
-import { chatFeature, type ChatFeature } from '../../hub/index.ts';
+import { chatPlugin, type ChatPlugin } from '../../hub/index.ts';
 import { parseRequest } from '../../machine/host/requests.ts';
 import type { ChatSwitchboard } from '../../hub/switchboard.ts';
 import { NOT_RUNNING } from '../../protocol.ts';
 import type { SdkProvisionOptions } from '../../hub/sdkprovision.ts';
-import { settings as chatSettings } from '../../hub/settings.ts';
 import type { Limits, Timing } from '../../hub/timing.ts';
 
 /** Durations short enough for tests. */
@@ -548,7 +550,6 @@ export class TestPage {
 }
 
 export interface RigOptions {
-  registry?: import('../../hub/index.ts').ChatOptions['registry'];
   /** How the hub gets the machines the Agent SDK: offline by default,
    * with a cache of its own. */
   sdk?: Partial<SdkProvisionOptions>;
@@ -559,13 +560,13 @@ export interface RigOptions {
   /** Prepares the host before the machines connect. */
   host?: (h: FakeChatHost) => void;
   /** Optional vault workspace env resolver. */
-  workspaceEnv?: import('../../hub/index.ts').ChatOptions['workspaceEnv'];
+  workspaceEnv?: LaunchEnvironment['workspace'];
   /** Optional session-only managed config env resolver (feature 47). */
-  collabEnv?: import('../../hub/index.ts').ChatOptions['collabEnv'];
+  collabEnv?: LaunchEnvironment['pane'];
   /** Optional Managed Config state resolver (feature 47). */
-  managedConfig?: import('../../hub/index.ts').ChatOptions['managedConfig'];
+  managedConfig?: Collaboration['managedConfig'];
   /** Whether chats collaborate (feature 47). */
-  collabChats?: import('../../hub/index.ts').ChatOptions['collabChats'];
+  collabChats?: CollabChats;
   /** Optional handover read-only store (handover.ts). */
   handovers?: import('../../hub/index.ts').ChatOptions['handovers'];
 }
@@ -573,7 +574,7 @@ export interface RigOptions {
 export interface Rig {
   hub: Hub;
   host: FakeChatHost;
-  feature: ChatFeature;
+  feature: ChatPlugin;
   board: ChatSwitchboard;
   machines: Machines;
   settings: Settings;
@@ -617,8 +618,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const dial = agentDialer({ serve: (h, conn) => host.serve(h, conn) });
   const machines = testMachines([sshSpec('gpu'), sshSpec('box', 'box', 'box', false)], { dial });
   let offset = 0;
-  const feature: ChatFeature = chatFeature({
-    registry: o.registry,
+  const feature: ChatPlugin = chatPlugin({
     // Never the registry: the tests are offline, the cache a temporary one
     // that the end of the test run removes.
     sdk: { offline: true, cacheDir: realpathSync(tempDir('chat-sdk-')), ...o.sdk },
@@ -626,13 +626,49 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     limits: o.limits,
     now: () => Date.now() + offset,
     version: () => o.version ?? 'test',
-    workspaceEnv: o.workspaceEnv,
-    collabEnv: o.collabEnv,
-    managedConfig: o.managedConfig,
-    collabChats: o.collabChats,
     handovers: o.handovers,
   });
-  const store = new Settings('', { modules: [chatSettings, toggles([feature])] });
+  const fixture = defineHubPlugin(
+    { id: 'chatfixture', order: 100, hub: { toggle: false, uses: ['chat'] } },
+    { id: 'chatfixture', toggle: false, routes: [] },
+    (ctx) => {
+      if (o.workspaceEnv || o.collabEnv) ctx.contribute(launchEnv, { workspace: o.workspaceEnv, pane: o.collabEnv });
+      if (o.collabChats || o.managedConfig)
+        ctx.contribute(collaboration, {
+          ...(o.collabChats ?? { enabled: () => false, started: () => {}, deleted: () => {} }),
+          managedConfig: o.managedConfig ?? (() => ({ enabled: false, version: '' })),
+        });
+    },
+  );
+  // Most request tests never start the passive watch. Its real startup
+  // still belongs to the activation, including cancellation during the wait.
+  const start = Promise.withResolvers<void>();
+  const features = withDependencies([
+    {
+      ...feature,
+      load: async () => {
+        const plugin = await feature.load();
+        return {
+          activate: (ctx) =>
+            plugin.activate({
+              ...ctx,
+              start(task) {
+                ctx.start(async (signal) => {
+                  if (!signal.aborted)
+                    await Promise.race([
+                      start.promise,
+                      new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true })),
+                    ]);
+                  if (!signal.aborted) await task(signal);
+                });
+              },
+            }),
+        };
+      },
+    },
+    fixture,
+  ]);
+  const store = new Settings('', { catalog: catalogModules(features) });
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard(),
@@ -640,8 +676,9 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     logger: discard,
     machines,
     settings: store,
-    features: [feature],
+    catalog: features,
   });
+  await hub.ready;
   const broadcasts: Rig['broadcasts'] = [];
   const notes: Rig['notes'] = [];
   machines.subscribe({ agent: (ev) => void notes.push({ ...(ev.data as Record<string, unknown>), m: ev.m }) });
@@ -657,10 +694,9 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     },
     { client: 'remote', who: {} },
   );
-  const stopMachines = running(machines);
+  const stopHub = running(hub);
   await waitFor('machine gpu', () => machines.get('gpu')!.ready);
   const board = feature.switchboard()!;
-  const stops: Array<() => Promise<void>> = [];
   const pages: TestPage[] = [];
   const request: Rig['request'] = (method, path, r = {}) => {
     const headers = new Headers({ Host: TEST_HOST });
@@ -692,7 +728,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       return p;
     },
     start() {
-      stops.push(running(board));
+      start.resolve();
     },
     async setEnabled(m, on) {
       machines.setEnabled(m, on);
@@ -702,9 +738,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     lastAudit: () => audit.records().at(-1),
     async stop() {
       for (const p of pages) if (!p.ended) p.close();
-      for (const s of stops) await s();
-      board.closePages('');
-      await stopMachines();
+      await stopHub();
       for (const c of host.conns) c.stream.destroy();
     },
   };

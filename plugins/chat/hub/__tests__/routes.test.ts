@@ -5,7 +5,7 @@ import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { checkGuarded, type TestHub } from '../../../../backend/kernel/testing.ts';
 import { Registry } from '../../../providers/hub/registry.ts';
-import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
+import { registry as registryToken } from '../../../providers/hub/contract.ts';
 import { SavedHandoverStore } from '../handover.ts';
 import { hostSettings } from '../settings.ts';
 import { chatState, rig, testChat, type Rig, type RigOptions } from '../../tests/fixtures/testing.ts';
@@ -131,11 +131,12 @@ describe('routes', () => {
       'GET /api/m/:id/p/chat/export',
       'GET /api/m/:id/p/chat/events',
     ]);
-    const { problems, checked } = await checkGuarded(r as unknown as TestHub, { machine: 'gpu' });
+    const { problems, checked } = await checkGuarded({ ...r, subjects: new Set(['chat']) } as unknown as TestHub, { machine: 'gpu' });
     expect(problems).toEqual([]);
     expect(checked.length).toBe(19);
     // Off, every route answers plugin_disabled.
     r.settings.set('plugins.chat.enabled', '', false);
+    await r.hub.plugins.idle();
     expect(await r.call('GET', '/api/p/chat/states')).toEqual([404, { error: 'plugin_disabled', message: 'plugin_disabled' }]);
   });
 
@@ -302,6 +303,29 @@ describe('routes', () => {
   // The host's refusals keep their codes, with a status that fits; a host
   // of another protocol and a machine that is not connected are errors of
   // their own.
+
+  test('the dependency doctor loses and reacquires only the current chat SDK probe', async () => {
+    const r = await start();
+    const status = async () => {
+      const [code, report] = await r.call('GET', '/api/p/deps/doctor');
+      expect(code).toBe(200);
+      return (report.machines as { id: string; sdk: { state: string } }[]).find((m) => m.id === 'gpu')!.sdk.state;
+    };
+    const use = async () => {
+      const [code] = await r.call('POST', m('new'), '{"kind":"claude","cwd":"/w"}');
+      expect(code).toBe(200);
+      expect(await status()).toBe('ready');
+    };
+    await use();
+    for (const on of [false, true]) {
+      r.settings.set('plugins.chat.enabled', '', on);
+      await r.hub.plugins.idle();
+      expect(await status()).toBe('unknown');
+    }
+    await use();
+    expect(r.host.sdkAsks).toHaveLength(2);
+  });
+
   test("a Claude Code chat waits for the machine's Agent SDK; one the machine cannot get is sdk_unavailable", async () => {
     const r = await start();
     const m = (p: string) => `/api/m/gpu/p/chat/${p}`;
@@ -572,14 +596,8 @@ describe('routes', () => {
   });
 
   test('models, fork, switch and export routes', async () => {
-    const registry = new Registry({
-      providersFile: '',
-      credentialsFile: '',
-      cache: new MemoryModelCache(),
-      logger: () => {},
-      purposes: [],
-    });
-    const r = await start({ registry: () => registry });
+    const r = await start();
+    const registry = r.hub.plugins.optional(registryToken).current() as Registry;
     const known = (machine = 'gpu') => registry.models(registry.agent('claude')!, { machine });
     const f = r.host;
     f.modelsByKind.set('claude', {

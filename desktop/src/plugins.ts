@@ -2,4 +2,5 @@
 import type { DesktopPlugin } from './pluginHost';
 import { desktopPlugin as desktop_inspection } from '../../plugins/inspection/desktop/index';
 export { builtinDesktopPluginEndpoints } from './pluginEndpoints';
+export const localExtensionIds: readonly string[] = [];
 export const builtinDesktopPlugins: readonly DesktopPlugin[] = [desktop_inspection];

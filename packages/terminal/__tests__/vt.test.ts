@@ -8,7 +8,6 @@ import keyTable from '../../../spec/vectors/vt-keys.json';
 import { describe, expect, it } from 'vitest';
 import { trampolines, vtFromBytes } from '@workspace/terminal/vt/module';
 import { keyInput, type KeyOptions } from '@workspace/terminal/vt/input';
-import { compileFindQuery, findTextMatches } from '@workspace/client-core/textFind';
 import { setFindOptions, useFind } from '@workspace/terminal/vt/find';
 import { CLEAR, createRenderer, drawRow, type Overlay } from '@workspace/terminal/vt/renderer';
 import { compileSlotRow } from '../src/vt/sharedCanvas/rowCompiler';
@@ -635,26 +634,8 @@ describe('Canvas 2D renderer', () => {
   });
 });
 
-describe('vt/find matching helpers', () => {
-  it('supports case sensitivity, whole word, regex, invalid regex handling, and zero-width safety', () => {
-    const sample = 'Foo foo foobar FOO foo.';
-    expect(findTextMatches('文件 其他文件 文件。', '文件', { wholeWord: true })).toEqual([
-      { start: 0, end: 2 },
-      { start: 8, end: 10 },
-    ]);
-    expect(findTextMatches(sample, 'foo')).toHaveLength(5);
-    expect(findTextMatches(sample, 'foo', { caseSensitive: true })).toHaveLength(3);
-    expect(findTextMatches(sample, 'foo', { wholeWord: true })).toHaveLength(4);
-    expect(findTextMatches(sample, 'foo', { caseSensitive: true, wholeWord: true })).toHaveLength(2);
-    expect(findTextMatches(sample, 'foo(?:bar)?', { regex: true })).toHaveLength(5);
-    expect(findTextMatches('😀 a', '(?=😀)|a', { regex: true, wholeWord: true })).toEqual([{ start: 3, end: 4 }]);
-    expect(findTextMatches(sample, '^', { regex: true })).toEqual([]);
-    expect(findTextMatches('ab', 'a*', { regex: true })).toEqual([{ start: 0, end: 1 }]);
-
-    const bad = compileFindQuery('[unterminated', { regex: true });
-    expect(bad.re).toBeUndefined();
-    expect(bad.error).toBeTruthy();
-
+describe('terminal find options', () => {
+  it('updates case sensitivity and regex mode together', () => {
     setFindOptions({ caseSensitive: true, regex: true });
     expect(useFind.getState().caseSensitive).toBe(true);
     expect(useFind.getState().regex).toBe(true);

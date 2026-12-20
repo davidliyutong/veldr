@@ -10,7 +10,6 @@ export const offline = () => new Fail('offline', 409, 'machine not connected');
 export const forbidden = () => new Fail('forbidden', 403, 'not allowed');
 
 /** A feature that is off for the requesting client. */
-export const featureOff = () => new Fail('plugin_disabled', 404);
 
 /** An unknown machine in the path. */
 export const unknownMachine = () => new Fail('unknown', 404, 'unknown machine');

@@ -1,5 +1,5 @@
 import { MAX_PUSHED } from '../shared/contract.ts';
-import { PathWatches, type WatchOptions } from '../../../backend/kernel/pathWatches.ts';
+import { PathWatches, type WatchOptions } from '../../../backend/plugin-api/watches.ts';
 import { MAX_WATCH, MAX_WATCH_PATH, WatchError, watchEvent, type Entry, type WatchEvent } from '../protocol.ts';
 
 type Refusal = (typeof WatchError)[keyof typeof WatchError] | 'denied' | 'offline';

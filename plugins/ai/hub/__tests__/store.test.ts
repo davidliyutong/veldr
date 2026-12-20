@@ -78,7 +78,7 @@ describe('AiStore (SQLite hub DB)', () => {
     }
   });
 
-  test('evicts expired entries first, then LRU to stay within byte cap, and supports all 5 clear scopes + forgetMachine', () => {
+  test('evicts expired entries first, then LRU to stay within byte cap, and supports all 5 clear scopes', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ai-cache-'));
     try {
       const dbPath = join(dir, 'hub-test.db');
@@ -130,7 +130,7 @@ describe('AiStore (SQLite hub DB)', () => {
       expect(big.cacheSummary(t0).totalEntries).toBe(3);
       expect(big.clearCache({ scope: 'repo', machine: 'm1', repo: '/r1' })).toBe(1);
       expect(big.cacheSummary(t0).totalEntries).toBe(2);
-      expect(big.forgetMachine('m1')).toBe(1);
+      expect(big.clearCache({ scope: 'machine', machine: 'm1' })).toBe(1);
       expect(big.cacheSummary(t0).totalEntries).toBe(1);
       expect(big.clearCache({ scope: 'all' })).toBe(1);
       expect(big.cacheSummary(t0).totalEntries).toBe(0);
@@ -330,7 +330,6 @@ describe('AiStore (SQLite hub DB)', () => {
         expect((caught as Fail).status).toBe(403);
         expect((caught as Fail).code).toBe('read_only');
       }
-      expect(ro.forgetMachine('local')).toBe(0);
 
       const inspect = openShared(dbPath);
       try {
@@ -431,7 +430,7 @@ describe('WorkerAiStore', () => {
   test('propagates worker timeouts (504) and DB errors (500/503) on clearHabits and clearCache without swallowing into 0', async () => {
     // 1) Timeout from slow/hanging worker -> Fail('timeout', 504).
     const hangingWorker = {
-      request: (_op: string, signal: AbortSignal) =>
+      write: (_op: string, signal: AbortSignal) =>
         new Promise<never>((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason ?? new DOMException('Timed out', 'TimeoutError')), { once: true });
         }),
@@ -450,7 +449,7 @@ describe('WorkerAiStore', () => {
 
     // 2) Unexpected worker rejection -> Fail('io', 500); Fail errors pass through unchanged.
     const failingWorker = {
-      request: async (op: string) => {
+      write: async (op: string) => {
         if (op === 'clearHabits') throw new Fail('busy', 503, 'AI database is busy');
         throw new Error('disk full');
       },
@@ -499,7 +498,6 @@ describe('MemoryAiStore', () => {
     expect(() => roMem.clearCache({ scope: 'all' })).toThrow(Fail);
     expect(() => roMem.clearHabits('ann')).toThrow(Fail);
     expect(() => roMem.addHabit('ann', { surface: 'chat', raw: 'a', final: 'b' }, 1000)).toThrow(Fail);
-    expect(roMem.forgetMachine('m1')).toBe(0);
   });
 });
 

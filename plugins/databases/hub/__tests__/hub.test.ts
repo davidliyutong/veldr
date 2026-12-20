@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { writeLine } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { enableSetting } from '../../../../backend/kernel/feature.ts';
+import { enableSetting } from '../../../../backend/kernel/config/toggles.ts';
 import {
   agentDialer,
   checkGuarded,
@@ -20,7 +20,7 @@ import {
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { refusal, servePlugin } from '../../../../backend/machine/dispatch.ts';
 import type { MachineSide } from '../../../../backend/machine/feature.ts';
-import { databasesFeature, type DatabasesOptions, type DriverOpener } from '../index.ts';
+import { databasesPlugin, type DatabasesOptions, type DriverOpener } from '../index.ts';
 import { SessionManager } from '../sessions.ts';
 import { databasesMachine } from '../../machine/index.ts';
 import { SqliteDriver } from '../../shared/drivers/sqlite.ts';
@@ -56,8 +56,8 @@ function sqliteOpener(path: string): DriverOpener {
 }
 
 function databaseHub(options: DatabasesOptions = {}, env: Pick<TestHubOptions, 'machines' | 'storage'> = {}) {
-  const feature = databasesFeature(options);
-  const h = testHub({ ...env, features: [feature], settings: { [SWITCH]: true } });
+  const feature = databasesPlugin(options);
+  const h = testHub({ ...env, catalog: [feature], settings: { [SWITCH]: true } });
   const send = (method: string, path: string, payload?: unknown) =>
     h.request(method, path, { origin: TEST_ORIGIN, body: JSON.stringify(payload) });
 
@@ -108,12 +108,12 @@ function sqliteBridge() {
 
 describe('database routes', () => {
   test('defaults off, guards mutations from foreign origins and serves paired phones once enabled', async () => {
-    const feature = databasesFeature();
-    expect(feature.defaultOff).toBe(true);
-    expect(enableSetting(feature)).toBe(SWITCH);
-    const h = testHub({ features: [feature] });
+    const feature = databasesPlugin();
+    expect(feature.manifest.hub.defaultOff).toBe(true);
+    expect(enableSetting(feature.declarations())).toBe(SWITCH);
+    const h = testHub({ catalog: [feature] });
     expect(await body(h.request('GET', connections), 404)).toMatchObject({ error: 'plugin_disabled' });
-    h.setSetting(SWITCH, true);
+    await h.setSetting(SWITCH, true);
     expect((await h.request('GET', connections)).status).toBe(200);
     expect((await h.request('GET', connections, { deviceClass: 'mobile' })).status).toBe(200);
     const { problems, checked } = await checkGuarded(h, { machine: 'local' });
@@ -201,7 +201,7 @@ describe('database routes', () => {
       expect(feature.hasReapTimer()).toBe(false);
       expect((await schema()).status).toBe(200);
       expect(feature.hasReapTimer()).toBe(true);
-      h.setSetting(SWITCH, false);
+      await h.setSetting(SWITCH, false);
       await waitFor('sessions reaped on disable', () => feature.sessions()?.size === 0 && !feature.hasReapTimer());
     } finally {
       await stop();

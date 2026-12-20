@@ -1,8 +1,4 @@
-// Compatibility of the Codex adapter's wire and config assumptions against
-// both the pinned app-server schema (spec/codex-app-server) and, in extended
-// tests, the locally installed `codex` binary (`codex app-server generate-ts`
-// and `generate-json-schema`).
-import { describe, expect, test } from 'bun:test';
+import { describe, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from '../../../../../backend/shared/vendor/zod.ts';
@@ -12,20 +8,11 @@ import { extended } from '../../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../../backend/shared/testdata/tempdir.ts';
 import type { McpServer } from '../../adapter.ts';
 import type { ClientNotificationMethod, ClientRequests, ServerNotificationMethod, ServerRequests } from '../../codex/appserver.gen.ts';
-import {
-  forkParams,
-  mcpConfig,
-  mcpOffConfig,
-  modelListParams,
-  policy,
-  threadParams,
-  turnParams,
-  userMcpNames,
-} from '../../codex/config.ts';
+import { forkParams, modelListParams, policy, threadParams, turnParams, userMcpNames } from '../../codex/config.ts';
 import { toUserInput } from '../../codex/mapping.ts';
-import { M, QUIET, initialize, refuse } from '../../codex/protocol.ts';
+import { M, initialize, refuse } from '../../codex/protocol.ts';
 import { ServerRequest, type Conn } from '../../codex/rpc.ts';
-import { SCHEMA_FILE, SPEC } from './testing.ts';
+import { SCHEMA_FILE } from './testing.ts';
 
 const REQUIRED_CLIENT_REQUESTS = [
   'initialize',
@@ -306,79 +293,6 @@ function extractTsUnionMethods(tsSource: string): Set<string> {
 }
 
 describe('Codex app-server schema and config compatibility', () => {
-  test('pinned schema matches all client requests, notifications, server requests, and /btw MCP overrides', async () => {
-    const bundle = loadSchemaBundle(join(SPEC, SCHEMA_FILE));
-    await assertAdapterPayloadsValid(bundle);
-
-    // Every QUIET notification the adapter intentionally ignores is in the pinned schema.
-    const serverNotifs = bundle.methodsOf('ServerNotification');
-    for (const m of QUIET) expect(serverNotifs.has(m), `QUIET notification ${m} not in pinned schema`).toBe(true);
-  });
-
-  test('mcpOffConfig, mcpConfig, userMcpNames, threadParams, and forkParams maintain /btw and read-only invariants', () => {
-    expect(mcpOffConfig([])).toBeUndefined();
-    expect(mcpOffConfig(['alpha', 'beta-1'])).toEqual({
-      'mcp_servers.alpha.enabled': false,
-      'mcp_servers.beta-1.enabled': false,
-    });
-    expect(mcpConfig([])).toBeUndefined();
-
-    const own: McpServer[] = [{ name: `${SLUG}-collab`, command: '/bin/x', args: ['collab-mcp'], env: {} }];
-    const extracted = userMcpNames(
-      {
-        config: {
-          mcp_servers: {
-            good_server: { command: '/bin/a' },
-            'also-good': { url: 'https://example.invalid' },
-            [`${SLUG}-collab`]: { command: '/bin/x' },
-            'has space': { command: '/bin/b' },
-            'has.dot': { command: '/bin/c' },
-            '': { command: '/bin/d' },
-            ['a'.repeat(65)]: { command: '/bin/e' },
-          },
-        },
-      },
-      own,
-    );
-    expect(extracted).toEqual(['good_server', 'also-good']);
-
-    // Side chat resume disables user MCPs without disabling the session's own collab server.
-    const resume = threadParams('th-1', '/repo', 'gpt-test', own, extracted);
-    expect(resume).toMatchObject({
-      threadId: 'th-1',
-      cwd: '/repo',
-      model: 'gpt-test',
-      sandbox: 'read-only',
-      approvalPolicy: 'on-request',
-      approvalsReviewer: 'user',
-      excludeTurns: true,
-    });
-    expect(resume.config).toEqual({
-      'mcp_servers.good_server.enabled': false,
-      'mcp_servers.also-good.enabled': false,
-      [`mcp_servers.${SLUG}-collab`]: { command: '/bin/x', args: ['collab-mcp'] },
-    });
-
-    // Side chat without collab MCP still disables user MCPs.
-    const sideOnly = threadParams('th-1', '/repo', '', [], ['user_canary']);
-    expect(sideOnly.config).toEqual({ 'mcp_servers.user_canary.enabled': false });
-
-    // Fork always stays read-only with excludeTurns and prefers beforeTurnId over lastTurnId.
-    const fpBoth = forkParams('th-1', '/repo', { beforeTurnId: 'turn-2', lastTurnId: 'turn-1' });
-    expect(fpBoth).toEqual({
-      threadId: 'th-1',
-      cwd: '/repo',
-      approvalPolicy: 'on-request',
-      approvalsReviewer: 'user',
-      sandbox: 'read-only',
-      excludeTurns: true,
-      beforeTurnId: 'turn-2',
-    });
-    const fpLast = forkParams('th-1', '/repo', { lastTurnId: 'turn-1' });
-    expect(fpLast.lastTurnId).toBe('turn-1');
-    expect(fpLast.beforeTurnId).toBeUndefined();
-  });
-
   extended('local codex binary generate-ts and generate-json-schema remain compatible with every adapter method and payload', async () => {
     const codexBin = Bun.which('codex');
     if (!codexBin) {

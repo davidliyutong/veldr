@@ -36,7 +36,7 @@ export interface ProfilesPort {
   /** Clears the cookies, storage and cache of a profile ('' the Default
    * one); sign-ins of its sites are lost. */
   clearData(target: EndpointParams<'profiles.clearData'>): Promise<boolean>;
-  /** Refreshes the main process's profile partition whitelist from the built-in Hub /api/web-apps. */
+  /** Refreshes the main process's profile partition whitelist from the built-in Hub /api/ui/web-apps. */
   syncProfiles(): Promise<ProfileSyncResult>;
   /** Every Web App's icon detected by the main process (apps whose icon is `auto`). */
   appIcons(): Promise<WebAppIconList>;

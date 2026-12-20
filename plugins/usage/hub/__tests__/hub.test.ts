@@ -1,10 +1,11 @@
+import { priceProvider } from '../../../pricing/tests/fixtures/provider.ts';
 // The feature's routes in a hub whose machines' agents answer the usage
 // actions as a node does: what is guarded, the ETags, the refresh, the
 // DeepSeek key, and a session's numbers.
 import { afterEach, expect, test } from 'bun:test';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { Op, readBody, writeLine, type Header, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
@@ -20,9 +21,9 @@ import {
   testMachines,
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
-import type { PricingService } from '../../../pricing/hub/index.ts';
+import type { PricingService } from '../../../pricing/hub/contract.ts';
 import { fakePricing } from '../../tests/fixtures/testing.ts';
-import { MAX_SESSION_READS, sessionProvider, usageFeature } from '../index.ts';
+import { MAX_SESSION_READS, sessionProvider, usagePlugin } from '../index.ts';
 
 const SESSION = 'e6cdc860-1055-488f-9ed2-8b8019061bb9';
 const SWITCH = 'plugins.usage.enabled';
@@ -34,7 +35,7 @@ afterEach(async () => {
 
 test('guards', async () => {
   const hub = testHub({
-    features: [usageFeature({ pricing: fakePricing() })],
+    catalog: [usagePlugin()],
     machines: testMachines([sshSpec('x', 'x', 'x', false)]),
     settings: { [SWITCH]: true },
   });
@@ -75,7 +76,7 @@ async function withHub(
     try {
       if (h.op !== Op.Plugin || h.plugin !== 'usage') return void (await writeLine(conn.stream, { ok: false, error: 'unsupported' }));
       const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
-      const { pricingScope, pricingRevision, ...recorded } = params;
+      const { pricingScope, pricingBinding: _binding, pricingRevision, ...recorded } = params;
       calls.push([h.action ?? '', recorded]);
       const reply =
         h.action === 'pricing' && !opts.pricing ? { ok: true, plugin: { present: true } } : await answer(h.action ?? '', params);
@@ -88,7 +89,8 @@ async function withHub(
   };
   const machines = testMachines([sshSpec('box'), sshSpec('gpu'), sshSpec('far', 'far', 'far', false)], { dial: agentDialer({ serve }) });
   const pricing = opts.pricing ?? fakePricing();
-  const st = new Settings('', { modules: hubModules([usageFeature({ pricing })]) });
+  const prices = priceProvider(pricing);
+  const st = new Settings('', { catalog: catalogModules([usagePlugin(), prices]) });
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard(),
@@ -96,10 +98,10 @@ async function withHub(
     logger: discard,
     machines,
     settings: st,
-    features: [
-      usageFeature({
-        offline: opts.offline,
-        pricing,
+    catalog: [
+      prices,
+      usagePlugin({
+        offline: opts.offline ?? false,
         ...(opts.useEventDriven ? {} : { tickMs: 20 }),
         ...(opts.now ? { now: opts.now } : {}),
         status: () => Promise.reject(new Error('no status pages in tests')),
@@ -107,6 +109,7 @@ async function withHub(
     ],
   });
   stops.push(running(hub));
+  await hub.ready;
   await waitFor('machines ready', () => machines.get('box')!.ready && machines.get('gpu')!.ready);
   const request = (method: string, path: string, o: { body?: string; headers?: Record<string, string> } = {}) =>
     hub.fetch(
@@ -115,6 +118,10 @@ async function withHub(
     );
   return {
     request,
+    async enablePricing(on: boolean) {
+      st.set('plugins.pricing.enabled', '', on);
+      await hub.plugins.idle();
+    },
     calls,
     st,
     audit,
@@ -221,6 +228,52 @@ test('refresh and the DeepSeek key', async () => {
 
 const session = (request: Awaited<ReturnType<typeof withHub>>['request'], kind: string, id: string, m = 'box') =>
   request('GET', `/api/m/${m}/p/usage/session?${new URLSearchParams({ kind, session: id })}`);
+
+test('withdrawal retries a live session unpriced, then the same table is renegotiated under a new binding', async () => {
+  const entered = Promise.withResolvers<void>();
+  const old = Promise.withResolvers<void>();
+  const reads: Record<string, unknown>[] = [];
+  const withdrawn: unknown[] = [];
+  const { request, enablePricing, machines } = await withHub(
+    async (action, params) => {
+      if (action === 'pricing' && params.withdraw) withdrawn.push(params.binding);
+      if (action !== 'session') return answers(action, params);
+      reads.push(params);
+      if (reads.length === 1) {
+        entered.resolve();
+        await old.promise;
+      }
+      const result = usageOf();
+      if (params.pricingDisabled) Object.assign(result.plugin, { priced: false, cost: 0 });
+      return result;
+    },
+    { pricing: fakePricing() },
+  );
+  const peer = machines.get('box')!.live();
+  const fetch = async () => {
+    const res = await session(request, 'claude', SESSION);
+    expect(res.status).toBe(200);
+    return res.json();
+  };
+  try {
+    const inFlight = fetch();
+    await entered.promise;
+    await enablePricing(false);
+    expect(await inFlight).toMatchObject({ priced: false, cost: 0, input: 10, output: 40 });
+    expect(reads[1]).toMatchObject({ pricingDisabled: true });
+    expect(reads[1]!.pricingRevision).toBeUndefined();
+    expect(withdrawn).toContain(reads[0]!.pricingBinding);
+    await enablePricing(true);
+    old.resolve();
+    expect(await fetch()).toMatchObject({ priced: true, cost: 0.5 });
+    expect(reads).toHaveLength(3);
+    expect(reads[2]!.pricingBinding as number).toBeGreaterThan(reads[0]!.pricingBinding as number);
+    expect(reads[2]!.pricingRevision).toBe(reads[0]!.pricingRevision);
+    expect(machines.get('box')!.live()).toBe(peer);
+  } finally {
+    old.resolve();
+  }
+});
 
 test('a session’s numbers', async () => {
   const marker = 'MARKER-a71d';

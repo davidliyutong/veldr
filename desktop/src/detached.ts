@@ -4,7 +4,7 @@
 
 import { DETACHED_COMMANDS } from '@workspace/desktop-contract/detachedMenu';
 export { DETACHED_COMMANDS };
-import { CONTRACT_LIMITS, decodeOpenTabOptions, type OpenTabWindowOptions } from '@workspace/desktop-contract';
+import { CONTRACT_LIMITS, type OpenTabWindowOptions } from '@workspace/desktop-contract';
 
 /** Maximum number of concurrent detached tab windows. */
 export const MAX_DETACHED_WINDOWS = 16;
@@ -19,12 +19,6 @@ export interface Rect {
   y: number;
   width: number;
   height: number;
-}
-
-/** Validates an open-tab-window request from the renderer; rejects malformed
- * ids and clamps dimensions. */
-export function parseOpenTabRequest(v: unknown): OpenTabWindowOptions | undefined {
-  return decodeOpenTabOptions(v, false);
 }
 
 /** Clamps requested window bounds onto a display workArea so the titlebar and

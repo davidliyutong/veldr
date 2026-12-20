@@ -51,9 +51,9 @@ describe('startBootstrap', () => {
         urls.push(url);
         if (url === '/api/config')
           return new Response(JSON.stringify({ client: 'remote', user: 'paired', ssh_login: false }), { status: 200 });
-        if (url === '/api/settings')
-          return new Response(JSON.stringify({ defs: [], sections: [], values: {}, problems: [] }), { status: 200 });
-        if (url === '/api/keybindings')
+        if (url === '/api/ui/settings' || url === '/api/backend/settings')
+          return new Response(JSON.stringify({ defsRev: 0, definitions: [], sections: [], values: {}, problems: [] }), { status: 200 });
+        if (url === '/api/ui/keybindings')
           return new Response(JSON.stringify({ commands: [], user: [], effective: {}, problems: [] }), { status: 200 });
         return new Response('{}', { status: 404 });
       }),
@@ -64,13 +64,13 @@ describe('startBootstrap', () => {
     expect(second).toBe(first);
     await Promise.all([first.settings, first.keybindings, first.config]);
 
-    expect(urls.sort()).toEqual(['/api/config', '/api/keybindings', '/api/settings']);
+    expect(urls.sort()).toEqual(['/api/backend/settings', '/api/config', '/api/ui/keybindings', '/api/ui/settings']);
     expect(useAccess.getState().user).toBe('paired');
     expect(useStore.getState().sshLogin).toBe(false);
 
     // When all bootstrap requests succeeded, retryFailedBootstrap makes zero extra requests.
     urls.length = 0;
-    await retryFailedBootstrap(first);
+    await Promise.all([retryFailedBootstrap(first, 'backend'), retryFailedBootstrap(first, 'ui')]);
     expect(urls).toEqual([]);
   });
 
@@ -83,14 +83,14 @@ describe('startBootstrap', () => {
       vi.fn(async (input: string | URL) => {
         const url = String(input);
         urls.push(url);
-        if (url === '/api/keybindings')
+        if (url === '/api/ui/keybindings')
           return new Response(JSON.stringify({ commands: [], user: [], effective: {}, problems: [] }), { status: 200 });
         attempt++;
-        // First pass: /api/settings and /api/config fail transiently.
-        if (attempt <= 2) return new Response('unavailable', { status: 503 });
+        // Both owners and the config fail on the first pass.
+        if (attempt <= 3) return new Response('unavailable', { status: 503 });
         if (url === '/api/config')
           return new Response(JSON.stringify({ client: 'remote', user: 'paired', ssh_login: false }), { status: 200 });
-        return new Response(JSON.stringify({ definitions: [], sections: [], values: {}, problems: [] }), { status: 200 });
+        return new Response(JSON.stringify({ defsRev: 0, definitions: [], sections: [], values: {}, problems: [] }), { status: 200 });
       }),
     );
 
@@ -99,8 +99,10 @@ describe('startBootstrap', () => {
     expect(useSettings.getState().loaded).toBe(false);
 
     urls.length = 0;
-    await retryFailedBootstrap(boot);
-    expect(urls.sort()).toEqual(['/api/config', '/api/settings']);
+    await retryFailedBootstrap(boot, 'backend');
+    expect(urls.sort()).toEqual(['/api/backend/settings', '/api/config']);
+    await retryFailedBootstrap(boot, 'ui');
+    expect(urls.sort()).toEqual(['/api/backend/settings', '/api/config', '/api/ui/settings']);
     expect(useSettings.getState().loaded).toBe(true);
     expect(useAccess.getState().user).toBe('paired');
   });
@@ -135,11 +137,18 @@ describe('startBootstrap', () => {
     const pushed = [{ command: 'view.zoomReset', key: 'cmd+0', when: 'always' }];
     applyKeybindings({ effective: { [platform()]: pushed } });
     waiting[0](Response.json({ ssh_login: true }));
-    waiting[2](Response.json({ effective: { [platform()]: [] }, file: 'keys' }));
-    waiting[3](Response.json({ values: {}, file: 'settings' }));
+    const commands = [{ id: 'localhello.greet', section: 'view', when: 'terminal', installed: true }];
+    waiting[2](Response.json({ commands, effective: { [platform()]: [] }, file: 'keys' }));
+    waiting[3](Response.json({ defsRev: 0, definitions: [], values: {}, file: 'ui' }));
+    waiting[4](Response.json({ defsRev: 0, definitions: [], values: {}, file: 'settings' }));
     await Promise.all([keys, loading]);
     expect(useStore.getState().sshLogin).toBe(false);
-    expect(useKeys.getState()).toMatchObject({ effective: pushed, file: 'keys' });
+    expect(useKeys.getState()).toMatchObject({ commands, effective: pushed, file: 'keys' });
+    const reconnect = loadKeybindings();
+    applyKeybindings({ commands: [], effective: { [platform()]: [] } });
+    waiting[5](Response.json({ commands, effective: { [platform()]: pushed } }));
+    await reconnect;
+    expect(useKeys.getState()).toMatchObject({ commands: [], effective: [] });
     expect(useSettings.getState()).toMatchObject({ file: 'settings' });
   });
 

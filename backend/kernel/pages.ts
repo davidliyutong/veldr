@@ -9,7 +9,7 @@ import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
 import { normalizeMobilePushPolicy, PresenceArbitrator, type MobilePushPolicy } from './devices/presence.ts';
 import type { Client } from './http/env.ts';
-import type { EventChannel, Owner, WsEventOwnership } from './ownership.ts';
+import type { EventChannel, Owner, WsEventOwnership } from './http/contract.ts';
 
 /** A message from a page: its type and what else it carries. */
 export type Inbound = { t: string } & Record<string, unknown>;
@@ -100,14 +100,41 @@ class PageImpl implements Page {
   }
 }
 
+type Handler = (page: Page, message: Inbound) => void;
+
+export class PageRoutes {
+  readonly inbound = new Map<string, { receive: Handler; owner: Owner }>();
+  readonly outbound = new Map<string, Owner>();
+  readonly #owner: Owner;
+
+  constructor(owner: Owner) {
+    this.#owner = owner;
+  }
+
+  on(type: string, receive: Handler, owner = this.#owner) {
+    if (this.inbound.has(type)) throw Error('pages: ' + type + ' is handled already');
+    this.inbound.set(type, { receive, owner });
+  }
+
+  declareOutbound(type: string, owner = this.#owner) {
+    if (this.outbound.has(type)) throw Error('duplicate outbound event: ' + type);
+    this.outbound.set(type, owner);
+  }
+}
+
+interface PageObserver {
+  open(page: Page): void;
+  close(page: Page): void;
+}
+
 export class Pages {
   readonly options: PagesOptions;
   readonly maxBuffered: number;
   private readonly pages = new Set<PageImpl>();
   private readonly pagesById = new Map<string, PageImpl>();
-  private readonly handlers = new Map<string, (p: Page, m: Inbound) => void>();
-  private readonly inboundOwners = new Map<string, Owner>();
-  private readonly outboundOwners = new Map<string, Owner>();
+  readonly #host: PageRoutes;
+  #plugins: PageRoutes;
+  readonly #observers = new Set<PageObserver>();
   private readonly defaultOwner: Owner;
   private readonly openers: Array<(p: Page) => (() => void) | void> = [];
   private readonly presence?: PresenceArbitrator;
@@ -118,6 +145,8 @@ export class Pages {
     this.options = o;
     this.maxBuffered = o.maxBuffered ?? 8 << 20;
     this.defaultOwner = o.defaultOwner ?? 'backend';
+    this.#host = new PageRoutes(this.defaultOwner);
+    this.#plugins = new PageRoutes(this.defaultOwner);
     if (o.trackActive !== false) {
       this.presence = o.presence ?? new PresenceArbitrator({ ...(o.maxIdleMs !== undefined ? { maxIdleMs: o.maxIdleMs } : {}) });
     }
@@ -140,38 +169,50 @@ export class Pages {
     }
   }
 
-  /** Inbound message types currently registered via on(), sorted. */
+  /** Check both directions against the permanent channel before swapping
+   * the plugin reservations. Existing connections dispatch through this table. */
+  prepareRoutes(install: (routes: PageRoutes) => void) {
+    const next = new PageRoutes(this.defaultOwner);
+    install(next);
+    for (const [type, { owner }] of next.inbound)
+      if (owner !== this.defaultOwner || this.#host.inbound.has(type)) throw Error('conflicting inbound event: ' + type);
+    for (const [type, owner] of next.outbound)
+      if (owner !== this.defaultOwner || this.#host.outbound.has(type)) throw Error('conflicting outbound event: ' + type);
+    return () => {
+      this.#plugins = next;
+    };
+  }
+
   handledTypes(): readonly string[] {
-    return [...this.handlers.keys()].sort();
+    return [...this.#host.inbound.keys(), ...this.#plugins.inbound.keys()].sort();
   }
 
-  /** Declares an outbound event tag emitted on this channel (used to generate
-   * `WS_EVENTS` in `kernel/ownership.ts` and `spec/hub-api/snapshot.json`). */
   declareOutbound(type: string, owner: Owner = this.defaultOwner): void {
-    const existing = this.outboundOwners.get(type);
-    if (existing && existing !== owner) {
-      throw new Error(`pages: outbound event '${type}' declared with conflicting owners (${existing} vs ${owner})`);
-    }
-    this.outboundOwners.set(type, owner);
+    if (this.#plugins.outbound.has(type)) throw Error('conflicting outbound event: ' + type);
+    if (this.#host.outbound.get(type) !== owner) this.#host.declareOutbound(type, owner);
   }
 
-  /** All inbound and outbound events registered on this channel. */
   declaredEvents(channel: EventChannel): WsEventOwnership[] {
     const out: WsEventOwnership[] = [];
-    for (const type of [...this.handlers.keys()].sort()) {
-      out.push({ type, direction: 'in', owner: this.inboundOwners.get(type) ?? this.defaultOwner, channel });
+    for (const type of this.handledTypes()) {
+      const { owner } = this.#host.inbound.get(type) ?? this.#plugins.inbound.get(type)!;
+      out.push({ type, direction: 'in', owner, channel });
     }
-    for (const type of [...this.outboundOwners.keys()].sort()) {
-      out.push({ type, direction: 'out', owner: this.outboundOwners.get(type)!, channel });
-    }
+    for (const [type, owner] of [...this.#host.outbound, ...this.#plugins.outbound].sort(([a], [b]) => (a < b ? -1 : 1)))
+      out.push({ type, direction: 'out', owner, channel });
     return out;
   }
 
-  /** Handles the messages of type t. */
-  on(t: string, fn: (p: Page, m: Inbound) => void, owner: Owner = this.defaultOwner): void {
-    if (this.handlers.has(t)) throw new Error(`pages: ${t} is handled already`);
-    this.handlers.set(t, fn);
-    this.inboundOwners.set(t, owner);
+  on(t: string, fn: Handler, owner: Owner = this.defaultOwner): void {
+    if (this.#plugins.inbound.has(t)) throw Error('conflicting inbound event: ' + t);
+    this.#host.on(t, fn, owner);
+  }
+
+  /** Activations may begin or end while a page stays connected. */
+  observe(observer: PageObserver) {
+    this.#observers.add(observer);
+    this.each((page) => observer.open(page));
+    return () => this.#observers.delete(observer);
   }
 
   /** Runs fn for each page that connects, after it is listed: it sends the
@@ -181,8 +222,19 @@ export class Pages {
     this.openers.push(fn);
   }
 
+  #stopping = false;
+
+  shutdown() {
+    this.#stopping = true;
+    for (const page of [...this.pages]) page.close(CloseCode.GoingAway);
+  }
+
   /** Adopts a /ws channel. */
   connect(ch: Channel, info: PageInfo): ChannelHandlers {
+    if (this.#stopping) {
+      ch.close(CloseCode.GoingAway);
+      return { message() {} };
+    }
     const id = `page-${++this.nextId}`;
     const p = new PageImpl(id, ch, info, this);
     this.options.audit.log(p.who, 'ws.connect');
@@ -202,13 +254,15 @@ export class Pages {
       const c = open(p);
       if (c) cleanups.push(c);
     }
+    for (const observer of this.#observers) observer.open(p);
     return {
       message: (data) => {
         const m = parseJSON(data);
         if (typeof m !== 'object' || m === null || typeof (m as Inbound).t !== 'string') return;
-        const fn = this.handlers.get((m as Inbound).t);
+        const { t } = m as Inbound;
+        const fn = this.#host.inbound.get(t) ?? this.#plugins.inbound.get(t);
         try {
-          fn?.(p, m as Inbound);
+          fn?.receive(p, m as Inbound);
         } catch (e) {
           this.options.logger(`ws: ${(m as Inbound).t}: ${(e as Error).message}`);
         }
@@ -217,6 +271,7 @@ export class Pages {
         this.pages.delete(p);
         this.pagesById.delete(id);
         this.presence?.removeDesktopSession(id);
+        for (const observer of this.#observers) observer.close(p);
         for (const c of cleanups) c();
         this.options.audit.log(p.who, 'ws.disconnect');
       },

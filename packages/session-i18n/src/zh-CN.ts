@@ -8,11 +8,8 @@ import { kitZhCN } from '@workspace/ui/kit.zh-CN';
 export const sharedZhCN: SharedMessages = {
   'aiCost.unknownCost': '{n} 次费用未知',
   'aiCost.partialCost': '{value}，另有 {n} 次未知',
-  'status.working': kitZhCN['ui.agentStatus.working'],
   'status.blocked': kitZhCN['ui.agentStatus.blocked'],
   'status.done': kitZhCN['ui.agentStatus.done'],
-  'status.idle': kitZhCN['ui.agentStatus.idle'],
-  'status.unknown': kitZhCN['ui.agentStatus.unknown'],
   'machine.connecting': '正在连接…',
   'machine.ready': kitZhCN['ui.status.online'],
   'machine.auth_required': '需要登录',

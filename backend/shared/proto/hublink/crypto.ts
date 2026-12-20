@@ -114,7 +114,7 @@ export function x25519DH(privateKey: Uint8Array, publicKey: Uint8Array): Uint8Ar
 
 // ---- BLAKE2s-256 (RFC 7693)
 
-export const HAS_NATIVE_BLAKE2S = (() => {
+const HAS_NATIVE_BLAKE2S = (() => {
   try {
     createHash('blake2s256').update(Buffer.alloc(0)).digest();
     return true;
@@ -122,9 +122,6 @@ export const HAS_NATIVE_BLAKE2S = (() => {
     return false;
   }
 })();
-
-/** Pure TypeScript RFC 7693 BLAKE2s-256 (alias of `blake2s256Pure`). */
-export const blake2s256Fallback = blake2s256Pure;
 
 /** Unkeyed BLAKE2s-256 hash over one or more byte slices. */
 export function blake2s256(...parts: Uint8Array[]): Uint8Array {
@@ -156,7 +153,7 @@ export function noiseHkdf3(chainingKey: Uint8Array, ikm: Uint8Array): [Uint8Arra
 
 // ---- ChaCha20-Poly1305 AEAD (RFC 8439)
 
-export const HAS_NATIVE_CHACHAPOLY = (() => {
+const HAS_NATIVE_CHACHAPOLY = (() => {
   try {
     createCipheriv('chacha20-poly1305', Buffer.alloc(AEAD_KEY_LEN), Buffer.alloc(AEAD_NONCE_LEN), { authTagLength: AEAD_TAG_LEN });
     return true;
@@ -164,12 +161,6 @@ export const HAS_NATIVE_CHACHAPOLY = (() => {
     return false;
   }
 })();
-
-/** Pure TypeScript RFC 8439 ChaCha20-Poly1305 AEAD encryption (alias of `chacha20Poly1305EncryptPure`). */
-export const chacha20Poly1305EncryptFallback = chacha20Poly1305EncryptPure;
-
-/** Pure TypeScript RFC 8439 ChaCha20-Poly1305 AEAD decryption (alias of `chacha20Poly1305DecryptPure`). */
-export const chacha20Poly1305DecryptFallback = chacha20Poly1305DecryptPure;
 
 /** RFC 8439 ChaCha20-Poly1305 AEAD encryption (native `node:crypto` when available, else fallback). */
 export function chacha20Poly1305Encrypt(key: Uint8Array, nonce: Uint8Array, ad: Uint8Array, plaintext: Uint8Array): Uint8Array {

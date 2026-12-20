@@ -11,7 +11,7 @@ import { agentOf, agentStatus } from '@host/machine';
 import { answer, jsonInit, request } from '@host/http';
 
 export interface BridgeCommand {
-  cmd: 'openFile' | 'openDiff' | 'gitGraph' | 'openMedia' | 'reveal';
+  cmd: 'openFile' | 'openDiff' | 'gitGraph';
   path?: string;
   repo?: string;
   line?: number;

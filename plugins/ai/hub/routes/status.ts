@@ -1,7 +1,7 @@
 // GET /api/p/ai/status: task readiness (what each task runs on now, its
 // purpose's own choice or its backup), engine/runtime/model state, and review
 // cache summary. Deduplicates subscription probe() within a single request.
-import { failOf } from '../../../../backend/kernel/fail.ts';
+import { failOf } from '../../../../backend/plugin-api/errors.ts';
 import { failForAbort, linkTaskSignal } from '../limits.ts';
 import type { AiTaskKind, StatusResponse, TaskAvailability } from '../../protocol.ts';
 import type { SubscriptionStatus } from '../../shared/providers/subscription.ts';
@@ -11,7 +11,7 @@ import { noStoreJson, type AiRouteContext } from './context.ts';
 export function registerStatusRoutes(rctx: AiRouteContext): void {
   const { ctx, deps, resolver } = rctx;
 
-  ctx.api.get('/status', async (c) => {
+  ctx.http.api.get('/status', async (c) => {
     const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), 10_000);
     try {
       const cache = await deps.store.cacheSummary(deps.now());

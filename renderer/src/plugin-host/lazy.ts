@@ -166,6 +166,8 @@ export interface LazyPluginStub {
   legacyLeafKind?: LegacyLeafKind;
   /** Whether disabling this plugin with open panes warns that live views close. */
   liveViews?: boolean;
+  /** Consequences outside this window, requiring confirmation even with no local pane. */
+  releaseNotice?: MessageKey;
   /** Standalone secondary window routes served outside <App />. */
   standaloneRoutes?: readonly StandaloneRoute[];
   /** Lightweight synchronous web-link handler evaluated before the full chunk loads. */
@@ -710,6 +712,7 @@ type ManifestBase = Pick<
   | 'activationEvents'
   | 'legacyLeafKind'
   | 'liveViews'
+  | 'releaseNotice'
   | 'standaloneRoutes'
   | 'openWebLink'
   | 'onMessage'
@@ -747,6 +750,7 @@ function metadata(stub: LazyPluginStub, components: SettingsComponents | undefin
     ...(stub.activationEvents?.length ? { activationEvents: stub.activationEvents } : {}),
     ...(stub.legacyLeafKind ? { legacyLeafKind: stub.legacyLeafKind } : {}),
     ...(stub.liveViews ? { liveViews: true } : {}),
+    ...(stub.releaseNotice ? { releaseNotice: stub.releaseNotice } : {}),
     ...(stub.standaloneRoutes?.length ? { standaloneRoutes: stub.standaloneRoutes } : {}),
     ...(stub.openWebLink ? { openWebLink: stub.openWebLink } : {}),
     ...(stub.onMessage ? { onMessage: stub.onMessage } : {}),

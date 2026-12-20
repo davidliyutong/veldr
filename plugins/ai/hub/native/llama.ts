@@ -9,8 +9,8 @@
 // - Reports active hardware accelerator (metal | cuda | cpu) and CPU fallback.
 import { NativeWorker, type WorkerOptions } from './worker.ts';
 import { createInterface } from 'node:readline';
-import { SerialQueue, waitForResult } from '../../../../backend/shared/lib/wait.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { SerialQueue, waitForResult } from '../../../../backend/plugin-api/async.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import type { GenerateRequest, GenerateResult } from '../../shared/providers/types.ts';
 
 export interface FimRequest {

@@ -1,3 +1,4 @@
+export { uiAvailable, useUiAvailable } from '../core/uiCapabilities';
 export {
   CONTRACT_LIMITS,
   SPEECH_WS_PATH,

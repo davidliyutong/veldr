@@ -9,7 +9,7 @@
 // the keys pressed while "record keys" is on. While a recorder or that
 // search has the keyboard, keys are being recorded (keymap.ts recordKeys):
 // push-to-talk leaves them to it.
-// Changes replace the user's rules (PUT /api/keybindings), which the hub
+// Changes replace the user's rules (PUT /api/ui/keybindings), which the hub
 // turns into the bindings of every platform. Only the rows in view of the
 // table are drawn (the Table's windowed rows, a row's height each), the row
 // recording keys among them (it has the keyboard); the page fills the

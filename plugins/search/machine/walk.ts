@@ -294,13 +294,6 @@ export class LineScanner {
   }
 }
 
-/** Adds the matches of each line of data to c; false once c is full. */
-export function searchText(c: Collector, q: Compiled, rel: string, data: Buffer): boolean {
-  const scanner = new LineScanner(c, q, rel);
-  if (!scanner.push(data)) return false;
-  return scanner.end();
-}
-
 /** Searches the files below q.dir. */
 export async function walk(q: Query, stop: Stop, pending = new Pending()): Promise<Result> {
   const re = compile(q);

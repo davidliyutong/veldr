@@ -28,6 +28,7 @@ import { useStore } from '../../state/store';
 
 const defs: SettingDef[] = [
   {
+    owner: 'ui',
     key: 'appearance.theme',
     type: 'enum',
     enum: ['system', 'light', 'dark'],
@@ -37,6 +38,7 @@ const defs: SettingDef[] = [
     order: 1,
   },
   {
+    owner: 'ui',
     key: 'appearance.language',
     type: 'enum',
     enum: ['auto', 'en', 'zh-CN'],
@@ -47,6 +49,7 @@ const defs: SettingDef[] = [
     growing: true,
   },
   {
+    owner: 'ui',
     key: 'appearance.density',
     type: 'enum',
     enum: ['compact', 'comfortable'],
@@ -55,8 +58,9 @@ const defs: SettingDef[] = [
     section: 'appearance',
     order: 3,
   },
-  { key: 'appearance.wheelSteps', type: 'bool', default: true, scope: 'app', section: 'appearance', order: 4 },
+  { owner: 'ui', key: 'appearance.wheelSteps', type: 'bool', default: true, scope: 'app', section: 'appearance', order: 4 },
   {
+    owner: 'ui',
     key: 'appearance.uiFontSize',
     type: 'number',
     default: 13,
@@ -168,7 +172,7 @@ describe('a setting row', () => {
     const requests: { method: string; url: string }[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       requests.push({ method: init?.method ?? 'GET', url: String(url) });
-      return Response.json({ values: { 'appearance.theme': { value: 'system', source: 'default' } }, problems: [] });
+      return Response.json({ defsRev: 0, values: { 'appearance.theme': { value: 'system', source: 'default' } }, problems: [] });
     });
     await render();
     expect(row('appearance.theme').querySelector('[data-modified]')).toBeNull();
@@ -179,7 +183,7 @@ describe('a setting row', () => {
     const reset = row('appearance.theme').querySelector<HTMLButtonElement>('[data-setting-reset]')!;
     expect(reset.getAttribute('aria-label')).toBe(t('settings.resetToDefault'));
     await act(async () => reset.click());
-    expect(requests).toEqual([{ method: 'DELETE', url: '/api/settings?key=appearance.theme' }]);
+    expect(requests).toEqual([{ method: 'DELETE', url: '/api/ui/settings?key=appearance.theme' }]);
     expect(row('appearance.theme').querySelector('[data-modified]')).toBeNull();
   });
 
@@ -224,6 +228,7 @@ describe('a setting row', () => {
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       requests.push({ url, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined });
       return Response.json({
+        defsRev: 0,
         applied: { key: 'gui.enabled', machine: 'gpu' },
         values: { 'gui.enabled': { value: false, source: 'global', machines: { gpu: false } } },
         problems: [],

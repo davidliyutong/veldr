@@ -4,7 +4,7 @@
 // and the machines (machine/env.ts, machine/session.ts) list. A provider's
 // reader is the machine side's (machine/limits.ts READERS, machine/scan.ts,
 // machine/session.ts); one without a reader is listed and reads nothing.
-import { all } from '../../../backend/shared/agents/kinds.ts';
+import { all } from '../../../backend/shared/contracts/agents.ts';
 
 /** Providers that are no coding agent's: DeepSeek's API balance. */
 export const OTHER_PROVIDERS: readonly string[] = Object.freeze(['deepseek']);

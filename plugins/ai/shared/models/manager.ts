@@ -5,6 +5,7 @@
 // Models live in a private 0700 directory under the OS user cache directory
 // (<userCacheDir>/<slug>/models/) so multi-hundred-MB weights stay out of NFS
 // homes and user backups while maintaining strict ownership/symlink hygiene.
+import { Pending } from '../../../../backend/plugin-api/async.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -20,17 +21,13 @@ import {
   type WriteStream,
 } from 'node:fs';
 import { join } from 'node:path';
-import {
-  DEFAULT_PART_RETENTION_MS,
-  downloadArtifactResumable,
-  pruneArtifactCache,
-} from '../../../../backend/shared/artifacts/downloader.ts';
-import { ensurePrivateDirSync, userCacheDir } from '../../../../backend/shared/host/hostdirs.ts';
-import { SLUG } from '../../../../backend/shared/lib/brand.ts';
-import type { Logger } from '../../../../backend/shared/lib/log.ts';
-import { createOutboundFetch } from '../../../../backend/shared/lib/outbound.ts';
-import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { DEFAULT_PART_RETENTION_MS, downloadArtifactResumable, pruneArtifactCache } from '../../../../backend/plugin-api/downloads.ts';
+import { ensurePrivateDirSync, userCacheDir } from '../../../../backend/plugin-api/filesystem.ts';
+import { SLUG } from '../../../../backend/shared/contracts/brand.ts';
+import type { Logger } from '../../../../backend/plugin-api/log.ts';
+import { createOutboundFetch } from '../../../../backend/plugin-api/network.ts';
+import { classifySystemError } from '../../../../backend/plugin-api/errors.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import type { FetchLike } from '../providers/types.ts';
 import {
   MODEL_CATALOG,
@@ -41,7 +38,7 @@ import {
   type ModelCatalogEntry,
   type ModelId,
   type ModelRole,
-} from '../../../../backend/shared/artifacts/model-catalog.ts';
+} from '../../../../backend/plugin-api/models.ts';
 
 export type { CatalogModel, ModelCatalogEntry };
 
@@ -193,6 +190,10 @@ function finishStreamSafe(ws: WriteStream, getErr: () => Error | null): Promise<
 }
 
 export class ModelManager {
+  private readonly installs = new Pending();
+  idle() {
+    return this.installs.idle();
+  }
   readonly dir: string;
   private readonly staticCatalog: readonly CatalogModel[];
   private readonly resolveCatalog?: () => readonly CatalogModel[];
@@ -393,12 +394,14 @@ export class ModelManager {
     for (const x of ids) this.active.set(x, run);
     this.emitRun(run, { state: 'downloading', received: 0, total });
 
-    void pruneArtifactCache(join(this.dir, '.tmp'), {
-      partRetentionMs: DEFAULT_PART_RETENTION_MS,
-      retentionMs: DEFAULT_PART_RETENTION_MS,
-      stagingDirectory: (name) => /^[a-zA-Z0-9_.-]+-[a-f0-9]{12}$/.test(name),
-    });
-    void this.performDownload(run);
+    void this.installs.track(
+      pruneArtifactCache(join(this.dir, '.tmp'), {
+        partRetentionMs: DEFAULT_PART_RETENTION_MS,
+        retentionMs: DEFAULT_PART_RETENTION_MS,
+        stagingDirectory: (name) => /^[a-zA-Z0-9_.-]+-[a-f0-9]{12}$/.test(name),
+      }),
+    );
+    void this.installs.track(this.performDownload(run));
     return this.statusOf(m, catalog);
   }
 
@@ -753,12 +756,16 @@ export class ModelManager {
     return true;
   }
 
-  close(): void {
+  cancelAll(): void {
     for (const run of new Set(this.active.values())) {
       run.ac.abort();
       run.closeStream?.();
       this.cleanupTmp(run.tmpPaths);
     }
     this.active.clear();
+  }
+  async close() {
+    this.cancelAll();
+    await this.idle();
   }
 }

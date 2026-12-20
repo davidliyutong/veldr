@@ -4,8 +4,8 @@
 // runs with --offline --seed-dir DIR (docs/features/09).
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { HUB_BIN } from '../../../backend/shared/lib/brand.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
+import { HUB_BIN } from '../../../backend/plugin-api/brand.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
 import { ALL_ASSETS, Artifacts, DEFAULT_EXTENSION_URL, DEFAULT_TARBALL_URL, DEFAULT_VERSION } from './artifacts.ts';
 
 const USAGE = `usage: ${HUB_BIN} fetch-assets [flags] DIR

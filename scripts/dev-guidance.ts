@@ -115,22 +115,23 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
         'native/build.sh release rtc && bun test e2e/cloud-mobile.test.ts',
         'Pairing, WebRTC and revocation are outside the unit suites.',
       );
+    const snapshot = file === 'spec/hub-api/snapshot.json' || /^plugins\/[^/]+\/hub-api\.json$/.test(file);
     if (
-      ['backend/kernel/ownership.ts', 'backend/scripts/ownership.ts', 'desktop/src/remoteRouter.ts', 'spec/hub-api/snapshot.json'].includes(
-        file,
-      )
+      snapshot ||
+      [
+        'backend/kernel/ownership.ts',
+        'backend/scripts/ownership.ts',
+        'desktop/src/remoteRouter.ts',
+        'packages/hub-contract/src/path.ts',
+      ].includes(file)
     ) {
       add(
         file,
         'make tokens && pnpm -C desktop build',
-        'The paired desktop bundles the generated route table. Rebuild its main process before reusing an isolated build after a route change.',
+        'Rebuild the paired desktop to verify the shared path classifier and isolated workbench grants.',
       );
     }
-    if (
-      ['spec/generated/registry.json', 'spec/generated/session.json', 'backend/kernel/ownership.ts', 'spec/hub-api/snapshot.json'].includes(
-        file,
-      )
-    ) {
+    if (snapshot || ['spec/generated/registry.json', 'spec/generated/session.json', 'backend/kernel/ownership.ts'].includes(file)) {
       add(
         file,
         'make tokens',

@@ -10,6 +10,7 @@ import type { MachineState } from '@host/machine';
 import * as L from '@host/layout';
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { browserPlugin } from '..';
+import { webappsPlugin } from '../../../webapps/ui';
 export { createFakeDesktopHost, type FakeDesktopHost } from '@test/desktop';
 import { PaneHeader } from '../../../../renderer/src/components/PaneHeader';
 import { PluginPane } from '@host/pluginPane';
@@ -17,7 +18,7 @@ import { BrowserLayer } from '../BrowserLayer';
 import { resetFrames } from '../frames';
 import { resetListening } from '../listening';
 import { requestForward, useForwards } from '../api';
-import { resetWebApps, useWebApps, type WebApp, type WebProfile } from '../webApps';
+import { resetWebApps, useWebApps, type WebApp, type WebProfile } from '../../../webapps/ui/webApps';
 import { resetNativeViews } from '@host/nativeViews';
 import { FakeHub, readyMachine, settle } from '@test/hub';
 
@@ -88,10 +89,10 @@ export function fakeBrowserApi(routes: Routes = {}) {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     const u = String(url);
     calls.push({ method, url: u, body });
-    if (u.endsWith('/api/web-apps?cleanup=explicit') && method === 'GET') {
+    if (u.endsWith('/api/ui/web-apps?cleanup=explicit') && method === 'GET') {
       return routes.getWebApps ? routes.getWebApps() : json({ version: 1, apps: [], profiles: [], rev: 0 });
     }
-    if (u.endsWith('/api/web-apps') && method === 'PUT') {
+    if (u.endsWith('/api/ui/web-apps') && method === 'PUT') {
       return routes.putWebApps ? routes.putWebApps(body) : json({ ...body, rev: 1 });
     }
     if (u.endsWith('/p/browser/forwards') && method === 'POST') {
@@ -195,7 +196,7 @@ export async function mountPane(
   resetNativeViews();
   if (opts.asked && typeof fields.m === 'string' && typeof fields.port === 'number') requestForward(fields.m, fields.port);
   useForwards.setState({ forwards: [], available: undefined, rev: 0 });
-  definePlugins([browserPlugin]);
+  definePlugins([webappsPlugin, browserPlugin]);
   const hub = new FakeHub();
   hub.machine('a', [FakeHub.term('s1')], {
     version: 2,

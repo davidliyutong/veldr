@@ -21,7 +21,7 @@ import {
 } from './schema';
 
 /** The `data:` URL form of a Web App's icon: PNG, JPEG, ICO or WebP as plain
- * base64 (never SVG, which may carry script); plugins/browser/shared/contract.ts. */
+ * base64 (never SVG, which may carry script); plugins/webapps/shared/contract.ts. */
 export const WEB_APP_ICON_DATA_URL_RE = /^data:image\/(?:png|jpeg|x-icon|vnd\.microsoft\.icon|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 
 /** Whether `icon` is a Web App icon the page may draw: '' (none) or a bounded raster `data:` URL. */

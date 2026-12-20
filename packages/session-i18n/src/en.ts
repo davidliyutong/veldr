@@ -7,11 +7,8 @@ import { kitEn } from '@workspace/ui/kit.en';
 export const sharedEn = {
   'aiCost.unknownCost': '{n} unknown',
   'aiCost.partialCost': '{value} + {n} unknown',
-  'status.working': kitEn['ui.agentStatus.working'],
   'status.blocked': kitEn['ui.agentStatus.blocked'],
   'status.done': kitEn['ui.agentStatus.done'],
-  'status.idle': kitEn['ui.agentStatus.idle'],
-  'status.unknown': kitEn['ui.agentStatus.unknown'],
   'machine.connecting': 'Connecting…',
   'machine.ready': kitEn['ui.status.online'],
   'machine.auth_required': 'Sign-in required',

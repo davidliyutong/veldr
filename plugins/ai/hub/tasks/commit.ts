@@ -1,13 +1,15 @@
+import type { manifest } from '../../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // Git Commit Description builder: reads ONLY HEAD and staged index contents
 // from the target machine via existing gitProtocol actions (status, diffStat,
 // blob), computes bounded unified diffs on the Hub host, and never inspects
 // unstaged working-tree edits. With ai.commit.historyCommits, the subjects
 // of HEAD's latest commits (log) show the repository's style.
-import { inspectText, splitLines, lineEdits, patchLines, hunkRanges, MAX_DIFF_LINE_LENGTH } from '../../../../packages/text/src/diff.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import type { FeatureContext } from '../../../../backend/kernel/feature.ts';
+import { inspectText, splitLines, lineEdits, patchLines, hunkRanges, MAX_DIFF_LINE_LENGTH } from '../../../../backend/plugin-api/text.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import type { PluginContext } from '../../../../backend/plugin-api/plugin.ts';
 import { gitProtocol } from '../../../git/protocol.ts';
-import type { Machine } from '../../../../backend/kernel/machines/machine.ts';
+import type { Machine } from '../../../../backend/plugin-api/machines.ts';
 import { isKnownBinaryPath } from '../../shared/contract.ts';
 import { COMMIT_DIFF_KIB, MAX_COMMIT_HISTORY } from '../../shared/settings.ts';
 
@@ -50,16 +52,6 @@ export function truncateUtf8(s: string, maxBytes: number): string {
   let end = maxBytes;
   while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
   return buf.subarray(0, end).toString('utf8');
-}
-
-export function buildUnifiedDiff(before: string, after: string, oldLabel: string, newLabel: string): string {
-  if (before === after) return '';
-  const a = inspectText(before, MAX_DIFF_LINES, MAX_BLOB_FOR_DIFF);
-  const b = inspectText(after, MAX_DIFF_LINES, MAX_BLOB_FOR_DIFF);
-  if (a.kind === 'binary' || b.kind === 'binary') return `Binary files ${oldLabel} and ${newLabel} differ`;
-  if (a.kind === 'large' || b.kind === 'large')
-    return `--- ${oldLabel}\n+++ ${newLabel}\n@@ -1,${a.lines} +1,${b.lines} @@\n[diff omitted: large or minified file]`;
-  return unifiedPatch(before, after, oldLabel, newLabel);
 }
 
 function unifiedPatch(before: string, after: string, oldLabel: string, newLabel: string) {
@@ -118,7 +110,7 @@ function entryPriority(e: StagedEntry): number {
 
 /** Collects a bounded staged-only diff from machine m via existing git read actions. */
 export async function collectStagedDiff(
-  ctx: Pick<FeatureContext, 'call'>,
+  ctx: Pick<Context, 'call'>,
   m: Machine,
   repo: string,
   signal: AbortSignal,
@@ -262,7 +254,7 @@ export async function collectStagedDiff(
  * first: examples of the repository's style. A repository without commits,
  * or a log that fails, gives none; only an abort is thrown. */
 export async function collectRecentSubjects(
-  ctx: Pick<FeatureContext, 'call'>,
+  ctx: Pick<Context, 'call'>,
   m: Machine,
   repo: string,
   count: number,

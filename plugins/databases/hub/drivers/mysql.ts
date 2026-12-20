@@ -5,10 +5,10 @@
 // primary key, or a UNIQUE index that cannot hold NULL in a table without one), and
 // is rolled back unless it matched exactly one row (mysql2 sets FOUND_ROWS, so
 // affectedRows counts matched rows).
-import mysql, { type PoolOptions } from '../../../../backend/shared/vendor/mysql.ts';
+import { mysql, type PoolOptions } from '../../../../backend/shared/vendor/mysql.ts';
 import { prepareDeletes, prepareUpdate, readCell, readPage, type SqlTable, type SqlTransaction } from './sql.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { classifySystemError } from '../../../../backend/plugin-api/errors.ts';
 import { assertSqlIdentifier, qualifyTable, buildInsertQuery, buildSelectByKeyQuery } from '../../shared/query.ts';
 import {
   assertWriteCapability,

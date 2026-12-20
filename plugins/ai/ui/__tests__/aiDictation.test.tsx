@@ -95,8 +95,8 @@ import { t } from '@host/i18n';
 import { keyLabel } from '@workspace/input/keys';
 import { setToastSink } from '@workspace/ui/toast';
 import { tooltipText } from '@workspace/ui/testing';
-import { AiHostBridge } from '../HostBridge';
-import { aiPlugin } from '../index';
+import { AiHostBridge, SpeechHostBridge } from '../HostBridge';
+import { speechPlugin } from '../index';
 import {
   changedPart,
   dictationComposerSent,
@@ -507,7 +507,12 @@ describe('editors as dictation targets', () => {
 describe('the host bridge in editors', () => {
   beforeEach(async () => {
     mountRoot();
-    await render(<AiHostBridge />);
+    await render(
+      <>
+        <AiHostBridge />
+        <SpeechHostBridge />
+      </>,
+    );
   });
   afterEach(unmountRoot);
 
@@ -1069,7 +1074,7 @@ describe('a dictation session', () => {
     });
     expect(useDictation.getState().phase).toBe('ending');
     expect(document.querySelector('.ai-dictation-state')?.textContent).toContain(t('ai.speech.flushing'));
-    expect(aiPlugin.paletteItems?.()).toEqual([]);
+    expect(speechPlugin.paletteItems?.()).toEqual([]);
 
     await act(async () => {
       release();
@@ -1271,7 +1276,7 @@ describe('a dictation session', () => {
       btn.textContent?.includes(t('ai.speech.resume')),
     )!;
     expect(resumeBtn.getAttribute('aria-disabled')).toBe('true');
-    expect(aiPlugin.paletteItems?.().map((item) => item.id)).toEqual(['ai:dictation-end']);
+    expect(speechPlugin.paletteItems?.().map((item) => item.id)).toEqual(['ai:dictation-end']);
 
     await act(async () => {
       await useDictation.getState().start();

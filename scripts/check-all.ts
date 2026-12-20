@@ -73,7 +73,7 @@ function defaultSteps(root: string): CheckStep[] {
     },
     // These packages have no npm dependencies. Use the shared compiler
     // without inheriting a renderer's tsconfig or ambient types.
-    ...['client-core', 'input', 'hub-contract', 'redaction', 'text'].map((name) => ({
+    ...['client-core', 'input', 'hub-contract', 'redaction', 'services', 'text'].map((name) => ({
       id: name + ':typecheck',
       label: 'packages/' + name + ' typecheck',
       cmd: [pnpm, '-C', 'packages/ui', 'exec', 'tsc', '--noEmit', '-p', '../' + name],

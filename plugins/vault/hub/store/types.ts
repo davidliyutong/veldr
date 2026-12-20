@@ -98,9 +98,8 @@ export interface Entry {
   updated: string;
 }
 
-/** What ssh asked for when a sign-in secret was saved. */
-export type SSHSecretKind = 'password' | 'passphrase';
-export const SSH_SECRET_KINDS: readonly SSHSecretKind[] = ['password', 'passphrase'];
+export { SECRET_KINDS as SSH_SECRET_KINDS } from '../../../machines/shared/contract.ts';
+export type { SSHSecret, SSHInfo, SSHSecretKind } from '../contract.ts';
 
 /** A machine's saved ssh sign-in secret in the file: the machine, the
  * target it was saved for and its kind in the clear, the secret and the
@@ -112,21 +111,6 @@ export interface SSHEntry {
   kind: string;
   value: Sealed;
   updated?: string | null;
-}
-
-/** A saved ssh sign-in secret as clients see it: never the secret. */
-export interface SSHInfo {
-  machine: string;
-  kind: SSHSecretKind;
-  updated: string;
-}
-
-/** A saved ssh sign-in secret, opened: the secret and ssh's prompt it
- * answers, word for word. */
-export interface SSHSecret {
-  kind: SSHSecretKind;
-  prompt: string;
-  secret: string;
 }
 
 /** Result of resolving a workspace's linked presets for panel env injection. */

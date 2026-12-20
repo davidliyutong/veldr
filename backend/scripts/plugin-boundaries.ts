@@ -45,7 +45,7 @@ const DEFAULT_REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
 /** Extra plugin-owned CSS class prefixes beyond `<pluginId>-`. */
 export const PLUGIN_EXTRA_CSS_PREFIXES: Readonly<Record<string, readonly string[]>> = {
-  browser: ['forwards-', 'webapps-'],
+  browser: ['forwards-'],
   databases: ['db-'],
   files: ['qd-'],
   transfers: ['transfer-'],
@@ -116,9 +116,6 @@ export const CORE_ROOTS: readonly string[] = ['renderer/src', 'packages/ui/src',
 export function loadKnownCoreImports(repoRoot: string = DEFAULT_REPO_ROOT): ReadonlySet<string> {
   return loadAllowlist(repoRoot, CORE_IMPORTS_ALLOWLIST).keys;
 }
-
-/** Pre-existing core->plugin imports loaded from `spec/allowlists/plugin-core-imports.json`. */
-export const KNOWN_CORE_IMPORTS: ReadonlySet<string> = loadKnownCoreImports(DEFAULT_REPO_ROOT);
 
 export interface CoreReport {
   files: number;

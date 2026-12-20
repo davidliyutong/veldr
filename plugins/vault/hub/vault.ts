@@ -1,3 +1,5 @@
+import type { manifest } from '../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // The vault's hub side: the store (store.ts) behind the pages' routes
 // (index.ts) and the requests of the MCP servers on machines (op vault).
 //
@@ -6,17 +8,17 @@
 // locks (manually or after vault.autoLock of inactivity). Every value release
 // commits a durable access log record first (failing closed on log failure).
 // docs/features/30-variable-vault.md has the design.
-import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
+import { SerialQueue } from '../../../backend/plugin-api/async.ts';
 import { VaultCode, type AutoLock } from '../shared/contract.ts';
 import { performance } from 'node:perf_hooks';
 import { dirname, basename, join } from 'node:path';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import type { FeatureContext } from '../../../backend/kernel/feature.ts';
-import type { Ctx } from '../../../backend/kernel/http/env.ts';
-import type { AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
-import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
-import { formatRFC3339 } from '../../../backend/shared/lib/times.ts';
-import type { Header, VaultRun } from '../../../backend/shared/proto/agentproto/index.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import type { PluginContext } from '../../../backend/plugin-api/plugin.ts';
+import type { Ctx } from '../../../backend/plugin-api/http.ts';
+import type { AgentStream } from '../../../backend/plugin-api/machines.ts';
+import { defaultRedactor } from '../../../backend/plugin-api/log.ts';
+import { formatRFC3339 } from '../../../backend/plugin-api/async.ts';
+import type { Header, VaultRun } from '../../../backend/plugin-api/agentproto.ts';
 import { hubDBBeside, Result, type Access } from './accesslog.ts';
 import { WorkerAccessLog } from './accesslog-worker.ts';
 import { isCode, Subject, VaultError } from './crypto.ts';
@@ -40,7 +42,8 @@ import {
   unlockWith,
 } from './ops/proof.ts';
 import { serveAgentRequest } from './ops/requests.ts';
-import { sshSecrets, type SSHSecrets } from './ops/ssh.ts';
+import { sshSecrets } from './ops/ssh.ts';
+import type { SSHSecrets } from './contract.ts';
 import {
   LOCK_CHECK_EVERY,
   ProofError,
@@ -70,7 +73,7 @@ export {
 } from './ops/types.ts';
 
 export class Vault {
-  readonly ctx: FeatureContext;
+  readonly ctx: Context;
   readonly o: VaultOptions;
   readonly desktop: Desktop | undefined;
   readonly gate: Gate;
@@ -95,11 +98,10 @@ export class Vault {
   #disposeVerifyKey?: () => void;
   readonly #secretDisposers = new Set<() => void>();
 
-  constructor(ctx: FeatureContext, o: VaultOptions) {
+  constructor(ctx: Context, o: VaultOptions) {
     this.ctx = ctx;
     this.o = o;
     this.desktop = desktopOf(o.verifyKey ?? '');
-    if (o.verifyKey) this.#disposeVerifyKey = defaultRedactor.register(o.verifyKey, 'vault:verifyKey');
     const start = performance.now();
     const mono = o.mono ?? (() => performance.now() - start);
     this.gate = new Gate(() => ({ wall: this.now().getTime(), mono: mono() }));
@@ -127,6 +129,10 @@ export class Vault {
       },
     };
     this.#access = new AccessRecorder(this.#host);
+  }
+
+  start() {
+    if (this.o.verifyKey) this.#disposeVerifyKey = defaultRedactor.register(this.o.verifyKey, 'vault:verifyKey');
   }
 
   now(): Date {
@@ -161,7 +167,7 @@ export class Vault {
 
   /** The active unlock generation, or null while locked. */
   unlockGeneration(): number | null {
-    return this.#unlock.locked ? null : this.#unlock.generation;
+    return this.ctx.signal.aborted || this.#unlock.locked ? null : this.#unlock.generation;
   }
 
   /** Standard 409 vault_locked failure for routes. */
@@ -226,7 +232,7 @@ export class Vault {
 
   /** Tells the pages to load the vault again. */
   changed(): void {
-    this.ctx.broadcast({ type: 'changed' });
+    if (!this.ctx.signal.aborted) this.ctx.broadcast({ type: 'changed' });
   }
 
   /** Reconciles external disk edits to `vault.json` while locked and notifies
@@ -329,7 +335,7 @@ export class Vault {
     this.#unlock = { locked: false, generation: this.#unlock.generation + 1 };
     this.#lockCap = shorter(this.autoLockSetting(), sealedMs);
     this.gate.dropLockedNonces();
-    if (this.ctx.enabled()) {
+    if (!this.ctx.signal.aborted) {
       for (const e of this.#store?.listSSH() ?? []) {
         const m = this.ctx.machines.get(e.machine);
         if (m?.state().status === 'auth_required') queueMicrotask(() => m.wake());
@@ -365,7 +371,9 @@ export class Vault {
     const every = this.o.lockCheckMs ?? LOCK_CHECK_EVERY;
     if (wait <= 0 || wait > every) wait = every;
     if (this.#lockTimer || this.#stopped) return;
-    this.#lockTimer = setTimeout(() => void this.#autoLock(), wait);
+    this.#lockTimer = setTimeout(() => {
+      if (!this.ctx.signal.aborted) void this.ctx.run(() => this.#autoLock()).catch((e) => this.ctx.logger(e.message));
+    }, wait);
   }
 
   #idle(): number {
@@ -501,6 +509,7 @@ export class Vault {
     this.#clearReleasedSecrets();
     if (this.#lockTimer) clearTimeout(this.#lockTimer);
     this.#lockTimer = null;
+    if (this.#store) await this.lockStore(this.#store);
     this.#access.stop();
     await this.#alog?.close();
   }

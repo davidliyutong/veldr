@@ -2,15 +2,14 @@
 // file system (agent.ts), behind Bun.serve, so that requests end and break
 // off as a browser sees them; and pages on its /ws.
 import type { Channel } from '../../../../../backend/kernel/channel.ts';
-import { isBreakable } from '../../../../../backend/kernel/http/breakable.ts';
-import { abortable } from '../../../../../backend/hosts/bun/abortable.ts';
+import { abortable } from './abortable.ts';
 import type { Hub } from '../../../../../backend/kernel/hub.ts';
 import { agentDialer, localSpec, running, testHub, testMachines, testPeer, waitFor } from '../../../../../backend/kernel/testing.ts';
 import type { Spec } from '../../../../../backend/kernel/machines/spec.ts';
 import type { Machines } from '../../../../../backend/kernel/machines/manager.ts';
 import type { Info } from '../../../../../backend/shared/proto/agentproto/index.ts';
-import { filesFeature } from '../../../hub/index.ts';
-import { fileTransfersFeature } from '../../../../transfers/hub/index.ts';
+import { filesPlugin } from '../../../hub/index.ts';
+import { transfersPlugin } from '../../../../transfers/hub/index.ts';
 import { MAX_UPLOAD } from '../../../protocol.ts';
 import { Downloads, type DownloadEvent } from '../../../../transfers/hub/downloads.ts';
 import { fsAgent, type FsRootMap, type PluginHandler } from './agent.ts';
@@ -44,9 +43,9 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
   const dial = agentDialer({ serve: fsAgent(o.plugin, o.root), ...(o.info ? { info: o.info } : {}) });
   const machines = testMachines(o.specs ?? [localSpec()], { dial });
   const tc = testHub({
-    features: [
-      fileTransfersFeature({ downloads, maxUpload: o.maxUpload }),
-      filesFeature({ platform: o.platform ?? 'linux', maxWrite: o.maxWrite, maxUpload: o.maxUpload }),
+    catalog: [
+      transfersPlugin({ downloads, maxUpload: o.maxUpload }),
+      filesPlugin({ platform: o.platform ?? 'linux', maxWrite: o.maxWrite, maxUpload: o.maxUpload }),
     ],
     machines,
     settings: { 'plugins.files.enabled': o.explorer ?? true },
@@ -58,10 +57,11 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
     idleTimeout: 0,
     // As the host's: past the uploads' limit, which the hub answers itself.
     maxRequestBodySize: MAX_UPLOAD * 2,
-    // As the Bun host passes them on (hosts/bun/serve.ts).
+    // The direct Bun test server must propagate failures of any response
+    // stream, including one cancelled by plugin retirement.
     fetch: async (req, srv) => {
       const res = await tc.hub.fetch(req, testPeer({ remote: srv.requestIP(req)?.address }));
-      return isBreakable(res) ? abortable(res) : res;
+      return abortable(res);
     },
   });
   for (const m of machines.list()) if (m.state().enabled) await waitFor(`${m.id} ready`, () => m.ready);

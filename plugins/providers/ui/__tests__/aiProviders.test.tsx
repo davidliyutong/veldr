@@ -134,7 +134,7 @@ beforeEach(() => {
         list.providers = list.providers.map((p) => (p.id === id ? saved : p));
         return Response.json(saved);
       }
-      if (u === '/api/settings' && method === 'PUT') return Response.json({ values: useSettings.getState().values });
+      if (u === '/api/backend/settings' && method === 'PUT') return Response.json({ defsRev: 0, values: useSettings.getState().values });
       return Response.json({});
     }),
   );

@@ -5,8 +5,8 @@
 // NULL), and is rolled back unless it changed exactly one row.
 import { Pool, type PoolConfig } from '../../../../backend/shared/vendor/pg.ts';
 import { prepareDeletes, prepareUpdate, readCell, readPage, type SqlTable, type SqlTransaction } from './sql.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { classifySystemError } from '../../../../backend/plugin-api/errors.ts';
 import { assertSqlIdentifier, buildInsertQuery } from '../../shared/query.ts';
 import {
   assertWriteCapability,

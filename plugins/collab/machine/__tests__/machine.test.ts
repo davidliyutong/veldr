@@ -109,12 +109,9 @@ describe('node-side managed config receiver (§9.4)', () => {
     expect(homeAfter).toEqual(homeBefore);
   });
 
-  test('serves activateConfig, configStatus, and sessionConfigEnv over the node protocol wire', async () => {
+  test('serves activateConfig and sessionConfigEnv over the node protocol wire', async () => {
     r = await rig({ features: [collabMachine()] });
     const m = machineOf(r.session);
-
-    const before = await call(m, collabProtocol, 'configStatus', {});
-    expect(before).toEqual({ activeVersion: null, activePath: null, retainedVersions: [] });
 
     const bundle = makeBundle('v1-abcdef12', [{ path: 'rules/core.md', content: 'Stay scoped.\n' }]);
     const act = await call(m, collabProtocol, 'activateConfig', bundle);

@@ -3,6 +3,8 @@
 // Evaluated directly by `scripts/hub-api.ts` to build `spec/hub-api/snapshot.json`
 // without brittle source-text regex scanning.
 
+import { PLUGIN_ERROR_CODES, MACHINE_CLEANUP_CODES } from '../../packages/hub-contract/src/plugins.ts';
+
 export const HUBLINK_PROTOCOL_ERROR_CODES = [
   'api_mismatch',
   'bad_hello',
@@ -35,7 +37,6 @@ export const HUBLINK_PROTOCOL_ERROR_CODES = [
 ] as const;
 
 export const ACCESS_ERROR_CODES = [
-  'already_exists',
   'conflict',
   'database_read_only',
   'device_class_mismatch',
@@ -70,7 +71,7 @@ export const KERNEL_CORE_ERROR_CODES = [
   'invalid_result',
   'not_found',
   'offline',
-  'plugin_disabled',
+  ...PLUGIN_ERROR_CODES,
   'too_large',
   'transport',
   'unknown',
@@ -86,6 +87,7 @@ export const KERNEL_MACHINES_ERROR_CODES = [
   'invalid_target',
   'label_taken',
   'local',
+  ...MACHINE_CLEANUP_CODES,
   'machine_exists',
   'machines_changed',
   'timeout',
@@ -118,17 +120,7 @@ export const MACHINE_SIDE_ERROR_CODES = [
   'upload_mismatch',
 ] as const;
 
-export const SHARED_ERROR_CODES = [
-  'bad_request',
-  'bad_url',
-  'busy',
-  'cancelled',
-  'failed',
-  'io',
-  'redirect_refused',
-  'too_large',
-  'url_refused',
-] as const;
+export const SHARED_ERROR_CODES = ['bad_request', 'bad_url', 'busy', 'cancelled', 'failed', 'io', 'redirect_refused', 'too_large'] as const;
 
 export const KERNEL_ERROR_CODES = [
   ...HUBLINK_PROTOCOL_ERROR_CODES,

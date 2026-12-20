@@ -4,8 +4,8 @@
 // parsing shared with the chat harness compiler (layers.ts allows chat to
 // import collab/protocol.ts without any layering exception).
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { SLUG } from '../../backend/shared/lib/brand.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { SLUG } from '../../backend/shared/contracts/brand.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** Subdirectory under a node's instance data directory (<base>) where managed
  * config bundles are staged, versioned, activated (`current`), and rendered
@@ -224,15 +224,6 @@ export const collabProtocol = defineProtocol('collab', {
       retainedVersions: z.array(z.string()),
     }),
     timeoutMs: 30_000,
-  },
-  configStatus: {
-    params: z.object({}),
-    result: z.object({
-      activeVersion: z.string().nullable(),
-      activePath: z.string().nullable(),
-      retainedVersions: z.array(z.string()),
-    }),
-    timeoutMs: 10_000,
   },
   /** Stops injecting the active version (a node of an earlier build has no
    * such action: the hub says the node is outdated). */

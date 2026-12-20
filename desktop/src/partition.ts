@@ -395,8 +395,6 @@ type RetainedPhase = {
   readonly reason: PartitionReclaimReason;
 };
 
-export type PartitionReclaimPhase = CapturedPhase | ConfirmedPhase | ClearingSessionPhase | RecheckingPhase | RemovedPhase | RetainedPhase;
-
 function retain(profileId: string, removalId: string, key: string, reason: PartitionReclaimReason): RetainedPhase {
   return { phase: 'retained', key, profileId, removalId, reason };
 }

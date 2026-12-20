@@ -98,6 +98,7 @@ import {
 import type { WindowController } from './windows';
 
 function disposeRuntimeServices(state: MainState): void {
+  state.extensions?.dispose();
   state.plugins?.dispose();
   state.stopDevWatch();
   state.stopFollowing();

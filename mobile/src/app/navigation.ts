@@ -7,7 +7,7 @@
 import { activeNamespace } from '../state/pairing.ts';
 import { useEffect } from 'react';
 import { useMobileStore } from '../state/mobileStore.ts';
-import { HOME_STACK, NavHistory, popTo, pushEntry, type NavEntry } from './nav.ts';
+import { NavHistory, popTo, pushEntry, type NavEntry } from './nav.ts';
 import { samePairing } from '../storage/index.ts';
 import { stopSelecting, useSelectMode } from './selectMode.ts';
 
@@ -25,12 +25,6 @@ export function navigate(entry: NavEntry): void {
 export function navigateBack(): void {
   if (bound) bound.back();
   else store().setNav(popTo(store().nav, store().nav.length - 2));
-}
-
-/** Leaves every place down to the home list. */
-export function navigateHome(): void {
-  if (bound) bound.backTo(0);
-  else store().setNav(HOME_STACK);
 }
 
 /** The address the app is shown at, a deep link's query read and dropped:

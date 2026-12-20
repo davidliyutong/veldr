@@ -11,7 +11,7 @@
 // whenever dictation is available.
 
 import { fillInput } from '@workspace/ui/testing/input';
-import { aiManifest } from '../manifest';
+import { speechManifest } from '../manifest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { host, mountRoot, render, unmountRoot } from './fixtures';
@@ -28,7 +28,8 @@ import {
 import { GESTURE_DOUBLE_MS, GESTURE_HOLD_MS, GESTURE_TAP_MS, keyLabel } from '@workspace/input/keys';
 import { useSettings } from '@host/settings';
 import { useStore } from '../../../../renderer/src/state/store';
-import { aiPlugin } from '..';
+import { localSpeech } from './fixtures';
+import { speechPlugin, aiPlugin } from '..';
 import { useDictation } from '../dictation';
 import { pushToTalkHint } from '../DictationHud';
 import { installPushToTalk, KEY_HOLD_MS, PUSH_TO_TALK, usePushToTalk } from '../pushToTalk';
@@ -89,7 +90,7 @@ afterEach(() => {
 });
 
 it('reserves the dictation action in the terminal before loading the assistant', () => {
-  expect(unloadedPlugin(aiManifest).headerActions).toContainEqual(expect.objectContaining({ id: 'ai.dictation', priority: 35 }));
+  expect(unloadedPlugin(speechManifest).headerActions).toContainEqual(expect.objectContaining({ id: 'ai.dictation', priority: 35 }));
 });
 
 describe('push-to-talk keys', () => {
@@ -314,7 +315,10 @@ describe('push-to-talk in the AI settings', () => {
     expect(choices().map((b) => b.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false', 'false']);
     await act(async () => choices()[1].click());
     await act(async () => choices()[3].click());
-    expect(put.mock.calls.map(([url]) => url)).toEqual(['/api/keybindings?expectedRevision=r0', '/api/keybindings?expectedRevision=r1']);
+    expect(put.mock.calls.map(([url]) => url)).toEqual([
+      '/api/ui/keybindings?expectedRevision=r0',
+      '/api/ui/keybindings?expectedRevision=r1',
+    ]);
     expect(bodies).toEqual([
       [
         { key: 'alt', command: '-ai.pushToTalk' },
@@ -434,16 +438,8 @@ describe('push-to-talk’s command, wherever the keyboard is', () => {
   let offPage: () => void;
   let area: HTMLDivElement;
 
-  /** Voice dictation with a model (on) or without. */
-  const speech = (on: boolean) =>
-    useSettings.setState({
-      values: {
-        'plugins.ai.enabled': { value: true, source: 'global' },
-        'purpose.ai.speech': { value: on ? 'local/sensevoice-int8' : '', source: 'global' },
-      } as never,
-    });
-
-  withPlugins([aiPlugin]);
+  const speech = localSpeech;
+  withPlugins([aiPlugin, speechPlugin]);
 
   beforeEach(() => {
     speech(true);
@@ -519,6 +515,9 @@ describe('push-to-talk’s command, wherever the keyboard is', () => {
         'purpose.ai.speech': { value: 'local/x', source: 'global' },
       } as never,
     });
+    // The remote backend switch cannot turn off a local microphone.
+    expect(commandEnabled(PUSH_TO_TALK)).toBe(true);
+    speech(false);
     expect(commandEnabled(PUSH_TO_TALK)).toBe(false);
   });
 

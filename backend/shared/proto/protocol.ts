@@ -23,6 +23,8 @@ export type Actions = Record<string, Action>;
 export interface Protocol<A extends Actions = Actions> {
   /** The feature's id: the plugin op's plugin member. */
   readonly id: string;
+  /** The approved distribution this machine action belongs to. */
+  readonly packageDigest?: string;
   readonly actions: A;
 }
 

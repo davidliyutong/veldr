@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildRegistry, hubModules, fillReference, registryInput, translationKeys, updateRegistry } from './registry.ts';
+import { DOWNLOAD, TRANSPORT } from '../machines/settings.ts';
 import { REMOTE } from './remote.ts';
 import { bool, defineModule, enumOf, Settings } from './settings/index.ts';
 import { UI } from './ui/index.ts';
@@ -50,15 +51,23 @@ describe('hub modules', () => {
       extra,
     ]);
     expect(modules[0]).toBe(UI);
-    // The hub's remote publishing comes last.
-    expect(modules.slice(2)).toEqual([files, extra.settings, REMOTE]);
-    const s = new Settings('', { modules });
+    expect(modules.at(-1)).toBe(REMOTE);
+    expect(modules.indexOf(files)).toBeLessThan(modules.indexOf(extra.settings));
+    const s = new Settings('', { catalog: modules, flags: { 'machine-download': 'false' } });
     expect(s.lookup('plugins.machines.enabled')).toBeUndefined();
     expect(s.lookup('plugins.vscode.enabled')).toMatchObject({ default: false, order: 10 });
     expect(s.lookup('plugins.vscode.browser')).toBeUndefined();
     expect(s.lookup('plugins.files.enabled')).toMatchObject({ default: true, order: 20 });
     expect(s.lookup('plugins.extra.enabled')).toMatchObject({ default: true, order: 30 });
     expect(s.lookup('files.showHidden')?.default).toBe(true);
+    expect(s.lookup('extra.on')?.default).toBe(true);
+
+    const publish = s.prepareCatalog(hubModules([]))();
+    publish();
+    expect(s.lookup('files.showHidden')).toBeUndefined();
+    expect(s.lookup('plugins.extra.enabled')).toBeUndefined();
+    expect(s.bool(DOWNLOAD, 'box')).toBe(false);
+    expect(s.string(TRANSPORT, 'box')).toBe('yamux');
   });
 });
 

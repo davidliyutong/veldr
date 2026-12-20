@@ -2,11 +2,11 @@ import { expect, test } from 'bun:test';
 import { readBody, writeLine, type Header } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { closeStream, type AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
 import { agentDialer, sshSpec, running, waitFor, localSpec, testHub, testMachines } from '../../../../backend/kernel/testing.ts';
-import { latexFeature } from '../index.ts';
+import { latexPlugin } from '../index.ts';
 
 test('probing an offline machine', async () => {
   const hub = testHub({
-    features: [latexFeature()],
+    catalog: [latexPlugin()],
     settings: { 'plugins.latex.enabled': true },
     machines: testMachines([localSpec()]),
   });
@@ -16,7 +16,7 @@ test('probing an offline machine', async () => {
 
 test('compilation is an audited machine operation with strict, bounded source inputs', async () => {
   const settings = { 'plugins.latex.enabled': true };
-  const operator = testHub({ features: [latexFeature()], settings, machines: testMachines([localSpec()]) });
+  const operator = testHub({ catalog: [latexPlugin()], settings, machines: testMachines([localSpec()]) });
   const request = (hub: typeof operator, action: string, body: unknown) =>
     hub.request('POST', '/api/m/local/p/latex/' + action, { body: JSON.stringify(body) });
   const valid = { main: 'document.tex', files: [{ name: 'document.tex', text: 'private project data' }] };
@@ -69,7 +69,7 @@ test('compilation timings are response-local and optional on older nodes', async
     }
   };
   const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const hub = testHub({ features: [latexFeature()], machines, settings: { 'plugins.latex.enabled': true } });
+  const hub = testHub({ catalog: [latexPlugin()], machines, settings: { 'plugins.latex.enabled': true } });
   const stop = running(hub.hub);
   try {
     await waitFor('latex test node', () => machines.get('x')!.ready);

@@ -13,7 +13,7 @@
 // that step), before the delivery does: each message reaches its receiver
 // once.
 import { randomBytes } from 'node:crypto';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import type { DeliveryStatus } from '../delivery.ts';
 import { assertNoTransferableSecretsOrApprovals } from '../policy.ts';
 import {

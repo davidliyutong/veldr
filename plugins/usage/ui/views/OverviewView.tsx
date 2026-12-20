@@ -7,7 +7,7 @@ import { useStore } from '@host/windowState';
 import { useSettings } from '@host/settings';
 import { t } from '@host/i18n';
 import { codeText } from '@host/http';
-import { usePluginOn } from '@host/registry';
+import { usePluginActivation, usePluginOn } from '@host/registry';
 import { fetchCost, setView, useUsage } from '../state';
 import {
   accountStaleReason,
@@ -54,6 +54,7 @@ import { openDeepseekKey } from '../DeepseekKey';
 import { DailyBars } from './UsageChart';
 
 export function OverviewView({ accounts, cost, now }: { accounts: UsageAccount[]; cost?: CostReport; now: number }) {
+  const ai = usePluginActivation('ai');
   const snapshot = useUsage((s) => s.snapshot);
   const deepseekOn = useSettings((s) => s.values['usage.providers.deepseek']?.value !== false);
   const noDeepseek = deepseekOn && !accounts.some((a) => a.provider === 'deepseek');
@@ -79,7 +80,7 @@ export function OverviewView({ accounts, cost, now }: { accounts: UsageAccount[]
           </div>
         </section>
       )}
-      <AiUsageSummary />
+      {ai && <AiUsageSummary key={ai} />}
     </>
   );
 }
@@ -347,16 +348,9 @@ function failedLog(f: string): string {
   return `${providerName(provider)} (${code ?? ''})`;
 }
 
-/** Compact 30-day Hub AI Assistant usage summary shown in Overview while
- * plugins.ai.enabled is on (fetches /api/p/ai/usage directly, zero import from plugins/ai). */
 function AiUsageSummary() {
-  const aiOn = usePluginOn('ai');
   const [summary, setSummary] = useState<AiCostTotals & { tokens: number }>();
   useEffect(() => {
-    if (!aiOn) {
-      setSummary(undefined);
-      return;
-    }
     const ac = new AbortController();
     void fetch('/api/p/ai/usage?range=30d', { signal: ac.signal })
       .then((r) => (r.ok ? r.json() : null))
@@ -378,8 +372,8 @@ function AiUsageSummary() {
       )
       .catch(() => undefined);
     return () => ac.abort();
-  }, [aiOn]);
-  if (!aiOn || !summary) return null;
+  }, []);
+  if (!summary) return null;
   return (
     <section className="usage-card" data-ai-usage-summary="">
       <div className="usage-card-line">

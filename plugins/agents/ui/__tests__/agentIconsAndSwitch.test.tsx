@@ -11,7 +11,8 @@ import { confirmDialog } from '@workspace/ui/dialogState';
 import { activeChatTarget, EXIT_COMMAND, switchActiveCliToChat } from '../switchToChat';
 import { chatImportApi } from '../../../chat/ui/imports';
 import { ChatImportService, serviceRegistry } from '../../../../renderer/src/plugin-host/platform';
-import { stubPlugin, withPlugins } from '@test/plugins';
+import { fakeHubPlugins } from '@test/settings';
+import { stubHubPlugin, withPlugins } from '@test/plugins';
 import { ChatHeaderActions } from '../../../chat/ui/ChatHeader';
 import { kindIcon, brandKindIcon } from '../../../chat/ui/ops';
 import { applyStates, useChats } from '../../../chat/ui/state';
@@ -80,9 +81,10 @@ describe('Colored vector SVG agent icons', () => {
 describe('Bidirectional Chat <-> Local CLI switching', () => {
   let host: HTMLDivElement;
   let root: Root;
+  beforeEach(() => fakeHubPlugins());
   withPlugins([
-    stubPlugin('agents'),
-    stubPlugin('chat', {
+    stubHubPlugin('agents'),
+    stubHubPlugin('chat', {
       activate(ctx) {
         ctx.services.provide(ChatImportService, chatImportApi);
       },
@@ -226,7 +228,7 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     expect(toasts()).toEqual([]);
   });
 
-  it.each(['pane', 'session', 'service'])('cancels pending Enter when the %s changes', async (change) => {
+  it.each(['pane', 'session', 'service', 'chat activation'])('cancels pending Enter when the %s changes', async (change) => {
     const chunks = fakeCli();
     const posts = chatRoutes();
     const start = () => switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
@@ -235,6 +237,10 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     await vi.advanceTimersByTimeAsync(FAST.gapMs);
     let replacement: string[] = [];
     if (change === 'pane') replacement = fakeCli();
+    if (change === 'chat activation') {
+      fakeHubPlugins({ 'plugins.chat.enabled': { value: false, source: 'global' } });
+      fakeHubPlugins();
+    }
     if (change === 'service') serviceRegistry.provide(ChatImportService, chatImportApi);
     if (change === 'session') {
       hub.event('m', 'agent', 't1', {

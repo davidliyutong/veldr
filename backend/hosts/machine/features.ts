@@ -5,7 +5,7 @@ import { builtins } from './builtins.ts';
 import type { MachineSide } from '#machine/feature.ts';
 import { acpAdapter } from '../../../plugins/chat/machine/acp/adapter.ts';
 import { claudeAdapter } from '../../../plugins/chat/machine/claude/adapter.ts';
-import { installedSdk } from '../../../plugins/chat/machine/claude/load.ts';
+import { installedSdk } from './sdk.ts';
 import type { Adapters } from '../../../plugins/chat/machine/adapter.ts';
 import { piAdapter } from '../../../plugins/chat/machine/pi/adapter.ts';
 import { codexAdapter } from '../../../plugins/chat/machine/codex/adapter.ts';

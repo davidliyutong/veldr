@@ -17,9 +17,9 @@ import {
   SESSION_VERIFY_KEY_INFO,
   acceptServerSession,
   blake2s256,
-  blake2s256Fallback,
-  chacha20Poly1305DecryptFallback,
-  chacha20Poly1305EncryptFallback,
+  blake2s256Pure,
+  chacha20Poly1305DecryptPure,
+  chacha20Poly1305EncryptPure,
   concatChunks,
   createMemoryTransportPair,
   decodeCancelReason,
@@ -207,12 +207,12 @@ test('spec/vectors/hublink/noise-ik.json matches official cacophony vector, hubl
 test('fallback crypto matches native OpenSSL in Node and full memory Noise IK session round-trips', async () => {
   // Cross-check pure-TS fallbacks (used in Electron BoringSSL & Bun) against Node OpenSSL
   const sample = Buffer.from('hublink-cross-runtime-check-1234567890');
-  assert.equal(toHex(blake2s256Fallback(sample)), toHex(blake2s256(sample)));
+  assert.equal(toHex(blake2s256Pure(sample)), toHex(blake2s256(sample)));
   const k = new Uint8Array(32).fill(0x33);
   const n = new Uint8Array(12).fill(0x11);
   const ad = Buffer.from('ad');
-  const ctFb = chacha20Poly1305EncryptFallback(k, n, ad, sample);
-  assert.equal(toHex(chacha20Poly1305DecryptFallback(k, n, ad, ctFb)), toHex(sample));
+  const ctFb = chacha20Poly1305EncryptPure(k, n, ad, sample);
+  assert.equal(toHex(chacha20Poly1305DecryptPure(k, n, ad, ctFb)), toHex(sample));
 
   // Full L0 memory + L2 Noise IK + L1 Mux round-trip in Node
   const clientKeys = generateX25519KeyPair();

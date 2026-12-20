@@ -19,10 +19,13 @@ import {
   type RequestOptions,
   type TestHub,
 } from '../../../../backend/kernel/testing.ts';
-import { terminalsFeature } from '../../../terminals/hub/index.ts';
-import { guiFeature, type GUIOptions } from '../index.ts';
+import { terminalsPlugin } from '../../../terminals/hub/index.ts';
+import { guiPlugin, type GUIOptions } from '../index.ts';
 import type { Shells } from '../enable.ts';
-import { FakeDisplay, testSettings } from '../../tests/fixtures/testing.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
+import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
+import { withDependencies } from '../../../../backend/kernel/testing.ts';
+import { FakeDisplay } from '../../tests/fixtures/testing.ts';
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -31,11 +34,13 @@ afterEach(async () => {
 
 /** A hub with program windows (and terminals, wired as the host does)
  * over machines (local and m1 by default, not connected). */
-function guiHub(o: { machines?: Machines; gui?: GUIOptions } = {}) {
+async function guiHub(o: { machines?: Machines; gui?: GUIOptions } = {}) {
   const audit = memoryAudit();
-  const settings = testSettings();
-  const gui = guiFeature({ timing: { interruptPauseMs: 1, closeGraceMs: 30 }, ...o.gui });
-  const terminals = terminalsFeature({ paneEnv: gui.paneEnv, onReady: gui.terminalReady });
+  const gui = guiPlugin({ timing: { interruptPauseMs: 1, closeGraceMs: 30 }, ...o.gui });
+  const terminals = terminalsPlugin();
+  const features = withDependencies([terminals, gui]);
+  const settings = new Settings('', { catalog: catalogModules(features) });
+  settings.set('plugins.chat.enabled', '', false);
   const machines = o.machines ?? testMachines([localSpec(), sshSpec('m1')]);
   const hub = createHub({
     guard: new Guard(),
@@ -43,7 +48,12 @@ function guiHub(o: { machines?: Machines; gui?: GUIOptions } = {}) {
     logger: discard,
     machines,
     settings,
-    features: [terminals, gui],
+    catalog: features,
+  });
+  await hub.ready;
+  stops.push(async () => {
+    await hub.plugins.shutdown(AbortSignal.timeout(1000));
+    hub.presence.close();
   });
   const request = (method: string, path: string, r: RequestOptions = {}) => {
     const host = r.host ?? TEST_HOST;
@@ -52,9 +62,10 @@ function guiHub(o: { machines?: Machines; gui?: GUIOptions } = {}) {
     if (r.origin) headers.set('Origin', r.origin);
     return hub.fetch(new Request(`https://${host}${path}`, { method, headers, body: r.body }), testPeer(r));
   };
-  const t: TestHub & { mgr: () => NonNullable<ReturnType<typeof gui.manager>>; settings: Record<string, boolean> } = {
+  const t: TestHub & { mgr: () => NonNullable<ReturnType<typeof gui.manager>> } = {
     hub: hub,
-    settings: {},
+    subjects: new Set(['gui', 'terminals']),
+    settings,
     audit,
     request,
     mgr: () => gui.manager()!,
@@ -63,7 +74,7 @@ function guiHub(o: { machines?: Machines; gui?: GUIOptions } = {}) {
 }
 
 /** Opens a browser window's WebSocket: what it gets, and how it closed. */
-async function openWindow(t: ReturnType<typeof guiHub>, path: string) {
+async function openWindow(t: Awaited<ReturnType<typeof guiHub>>, path: string) {
   const { a, b } = channelPair();
   const got: Message[] = [];
   let closed: [number, string] | undefined;
@@ -86,7 +97,7 @@ describe('routes', () => {
   // (sandboxed frames, data: pages) and other sites are refused. It is
   // audited.
   test('close', async () => {
-    const t = guiHub();
+    const t = await guiHub();
     for (const [origin, status] of [
       ['null', 403],
       ['https://evil.example', 403],
@@ -103,7 +114,7 @@ describe('routes', () => {
   });
 
   test('states', async () => {
-    const t = guiHub();
+    const t = await guiHub();
     const res = await t.request('GET', '/api/gui');
     expect([res.status, await res.text()]).toEqual([200, '[]']);
     t.mgr().display(t.machines.get('m1')!);
@@ -111,25 +122,26 @@ describe('routes', () => {
   });
 
   test('guards', async () => {
-    const { problems, checked } = await checkGuarded(guiHub(), { machine: 'm1' });
+    const { problems, checked } = await checkGuarded(await guiHub(), { machine: 'm1' });
     expect(problems).toEqual([]);
     expect(checked).toEqual(expect.arrayContaining(['POST /m/:id/gui/:win/close', 'POST /api/m/:id/gui/enable']));
   });
 
   // Each page starts from every machine's state.
   test('pages', async () => {
-    const t = guiHub();
+    const t = await guiHub();
     t.mgr().display(t.machines.get('m1')!);
     const { a, b } = channelPair();
     const got: unknown[] = [];
     a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', who: {} }));
     b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
-    await waitFor('the states', () => got.length > 0);
-    expect(got).toEqual([{ t: 'gui', state: { m: 'm1', phase: 'starting', windows: [] } }]);
+    const states = () => got.filter((m) => (m as { t: string }).t === 'gui');
+    await waitFor('the states', () => states().length > 0);
+    expect(states()).toEqual([{ t: 'gui', state: { m: 'm1', phase: 'starting', windows: [] } }]);
   });
 
   test('paired phones receive the same program windows on both channels', async () => {
-    const t = guiHub();
+    const t = await guiHub();
     t.mgr().display(t.machines.get('m1')!);
     t.mgr().display(t.machines.get('local')!);
     const page = async (user: string, deviceClass: 'desktop' | 'mobile' = 'desktop') => {
@@ -159,7 +171,7 @@ describe('browser windows', () => {
   async function withWindow() {
     const disp = new FakeDisplay({});
     const machines = testMachines([sshSpec('m1')], { dial: agentDialer({ serve: disp.serve }) });
-    const t = guiHub({ machines });
+    const t = await guiHub({ machines });
     stops.push(running(t.hub));
     const agent = await disp.attached();
     await agent.event({ ev: 'window', window: { id: 7, title: 'plot', w: 640, h: 480 } });
@@ -168,7 +180,7 @@ describe('browser windows', () => {
   }
 
   test('a window that does not exist', async () => {
-    const t = guiHub();
+    const t = await guiHub();
     const w = await openWindow(t, '/m/m1/gui/7/ws');
     expect(w.res.status).toBe(200);
     expect(w.events()).toEqual([{ ev: 'gone', id: 7 }]);
@@ -233,7 +245,7 @@ describe('overrides and Switch now', () => {
   test('routes', async () => {
     const disp = new FakeDisplay();
     const machines = testMachines([sshSpec('m1')], { dial: agentDialer({ serve: disp.serve }) });
-    const t = guiHub({ machines });
+    const t = await guiHub({ machines });
     stops.push(running(t.hub));
     await waitFor('the display', () => t.mgr().states()[0]?.phase === 'ready');
     const post = async (path: string, body?: string) => {
@@ -267,7 +279,7 @@ describe('enable', () => {
     let shells: Shells | undefined;
     const disp = new FakeDisplay();
     const machines = testMachines([sshSpec('m1')], { dial: agentDialer({ serve: disp.serve }) });
-    const t = guiHub({ machines, gui: { shells: () => shells } });
+    const t = await guiHub({ machines, gui: { shells: () => shells } });
     const post = async (body?: string) => {
       const res = await t.request('POST', '/api/m/m1/gui/enable', { origin: TEST_ORIGIN, body });
       return [res.status, ((await res.json()) as { error: string }).error];
@@ -291,7 +303,7 @@ describe('enable', () => {
     const machines = testMachines([sshSpec('m1')], { dial: agentDialer({ serve: disp.serve }) });
     const sent: string[] = [];
     const shells: Shells = { ...idle(11), send: async (_id, text) => void sent.push(text) };
-    const t = guiHub({ machines, gui: { shells: () => shells } });
+    const t = await guiHub({ machines, gui: { shells: () => shells } });
     stops.push(running(t.hub));
     await disp.attached();
     await waitFor('the display', () => t.mgr().states()[0]?.phase === 'ready');

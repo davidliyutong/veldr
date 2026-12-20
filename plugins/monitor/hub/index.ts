@@ -1,12 +1,13 @@
 // @state monitor-samples | Machine and sample request | TTL or machine removal | sample the machine again | discard samples without replaying commands | Machine observations
+import { manifest } from '../manifest.gen.ts';
+import { declarations } from './declarations.ts';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
-import { defineFeature } from '../../../backend/kernel/feature.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { readBody } from '../../../backend/kernel/http/app.ts';
-import type { Ctx } from '../../../backend/kernel/http/env.ts';
-import { ERROR_CODES, MAX_PID, monitorProtocol } from '../protocol.ts';
-import { settings } from './settings.ts';
+import { CoalesceCache } from '../../../backend/plugin-api/async.ts';
+import { defineExtensionPlugin } from '../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { readBody } from '../../../backend/plugin-api/http.ts';
+import type { ExtensionCtx as Ctx } from '../../../backend/plugin-api/http.ts';
+import { MAX_PID, monitorProtocol } from '../protocol.ts';
 
 /** Bounds a signal's JSON. */
 const MAX_SIGNAL_BODY = 4 << 10;
@@ -59,63 +60,59 @@ const answer = (c: Ctx, result: unknown) => {
   return c.json(result as object);
 };
 
-export const monitorFeature = (o: MonitorOptions = {}) =>
-  defineFeature({
-    id: 'monitor',
-    operation: 'monitor',
-    settings,
-    errorCodes: ERROR_CODES,
-    setup(ctx) {
-      const api = ctx.machineApi;
-      const cache = new CoalesceCache<unknown>({ ttlMs: MONITOR_CACHE_TTL_MS, maxEntries: MONITOR_CACHE_MAX, now: o.now });
-      ctx.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
+export const monitorPlugin = (o: MonitorOptions = {}) =>
+  defineExtensionPlugin(manifest, declarations, (ctx) => {
+    const api = ctx.http.machine;
+    const cache = new CoalesceCache<unknown>({ ttlMs: MONITOR_CACHE_TTL_MS, maxEntries: MONITOR_CACHE_MAX, now: o.now });
+    ctx.dispose(() => cache.clear({ abort: true }));
+    ctx.machines.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
 
-      api.get('/metrics', async (c) => {
+    api.get('/metrics', async (c) => {
+      const m = c.var.machine;
+      const q = c.req.query('summary');
+      const summary = q === '1' || q === 'true';
+      const key = summary ? `${m.id}\0metrics\0summary` : `${m.id}\0metrics`;
+      return answer(
+        c,
+        await cache.get(key, { signal: c.req.raw.signal }, (signal) =>
+          ctx.call(m, monitorProtocol, 'metrics', summary ? { summary: true } : {}, { signal }),
+        ),
+      );
+    });
+    api.get('/processes', async (c) => {
+      const m = c.var.machine;
+      return answer(
+        c,
+        await cache.get(`${m.id}\0processes`, { signal: c.req.raw.signal }, (signal) =>
+          ctx.call(m, monitorProtocol, 'processes', {}, { signal }),
+        ),
+      );
+    });
+    api.post('/signal', async (c) => {
+      const p = await readJSON(c, MAX_SIGNAL_BODY, signalBody);
+      Object.assign(c.var.audit, { pid: p.pid, signal: p.signal });
+      if (p.pid <= 1 || p.pid > MAX_PID) throw new Fail('invalid_pid', 400, 'invalid pid');
+      const m = c.var.machine;
+      const r = await ctx.call(m, monitorProtocol, 'signal', p, { signal: c.req.raw.signal });
+      cache.invalidate(`${m.id}\0processes`);
+      return answer(c, r);
+    });
+    api.get('/volumes', async (c) => {
+      const m = c.var.machine;
+      return answer(c, await ctx.call(m, monitorProtocol, 'volumesList', {}, { signal: c.req.raw.signal }));
+    });
+    const volumeAct = (action: 'mount' | 'unmount' | 'eject') =>
+      api.post(`/volumes/${action}`, async (c) => {
+        const p = await readJSON(c, MAX_VOLUME_BODY, volumeBody);
+        Object.assign(c.var.audit, { volume: p.id, action });
         const m = c.var.machine;
-        const q = c.req.query('summary');
-        const summary = q === '1' || q === 'true';
-        const key = summary ? `${m.id}\0metrics\0summary` : `${m.id}\0metrics`;
-        return answer(
-          c,
-          await cache.get(key, { signal: c.req.raw.signal }, (signal) =>
-            ctx.call(m, monitorProtocol, 'metrics', summary ? { summary: true } : {}, { signal }),
-          ),
-        );
-      });
-      api.get('/processes', async (c) => {
-        const m = c.var.machine;
-        return answer(
-          c,
-          await cache.get(`${m.id}\0processes`, { signal: c.req.raw.signal }, (signal) =>
-            ctx.call(m, monitorProtocol, 'processes', {}, { signal }),
-          ),
-        );
-      });
-      api.post('/signal', ctx.mutating('signal'), async (c) => {
-        const p = await readJSON(c, MAX_SIGNAL_BODY, signalBody);
-        Object.assign(c.var.audit, { pid: p.pid, signal: p.signal });
-        if (p.pid <= 1 || p.pid > MAX_PID) throw new Fail('invalid_pid', 400, 'invalid pid');
-        const m = c.var.machine;
-        const r = await ctx.call(m, monitorProtocol, 'signal', p, { signal: c.req.raw.signal });
-        cache.invalidate(`${m.id}\0processes`);
+        const r = await ctx.call(m, monitorProtocol, 'volumeAct', { id: p.id, action }, { signal: c.req.raw.signal });
+        cache.invalidatePrefix(`${m.id}\0metrics`);
         return answer(c, r);
       });
-      const volumeMeta = ctx.meta({ operation: 'machines', subOp: 'volumes' });
-      api.get('/volumes', volumeMeta, async (c) => {
-        const m = c.var.machine;
-        return answer(c, await ctx.call(m, monitorProtocol, 'volumesList', {}, { signal: c.req.raw.signal }));
-      });
-      const volumeAct = (action: 'mount' | 'unmount' | 'eject') =>
-        api.post(`/volumes/${action}`, volumeMeta, ctx.mutating(`volume.${action}`), async (c) => {
-          const p = await readJSON(c, MAX_VOLUME_BODY, volumeBody);
-          Object.assign(c.var.audit, { volume: p.id, action });
-          const m = c.var.machine;
-          const r = await ctx.call(m, monitorProtocol, 'volumeAct', { id: p.id, action }, { signal: c.req.raw.signal });
-          cache.invalidatePrefix(`${m.id}\0metrics`);
-          return answer(c, r);
-        });
-      volumeAct('mount');
-      volumeAct('unmount');
-      volumeAct('eject');
-    },
+    volumeAct('mount');
+    volumeAct('unmount');
+    volumeAct('eject');
   });
+
+export { monitorPlugin as createPlugin };

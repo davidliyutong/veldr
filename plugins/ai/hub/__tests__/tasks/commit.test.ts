@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { Machine } from '../../../../../backend/kernel/machines/machine.ts';
 import {
-  buildUnifiedDiff,
   collectRecentSubjects,
   collectStagedDiff,
   MAX_BLOB_FOR_DIFF,
@@ -10,50 +9,7 @@ import {
   truncateUtf8,
 } from '../../tasks/commit.ts';
 
-describe('buildUnifiedDiff & truncateUtf8', () => {
-  test('emits unified hunks with context lines', () => {
-    const before = 'line1\nline2\nold3\nline4\nline5\n';
-    const after = 'line1\nline2\nnew3\nline4\nline5\n';
-    const diff = buildUnifiedDiff(before, after, 'a/foo.ts', 'b/foo.ts');
-    expect(diff).toContain('--- a/foo.ts');
-    expect(diff).toContain('+++ b/foo.ts');
-    expect(diff).toContain('-old3');
-    expect(diff).toContain('+new3');
-  });
-
-  test('returns empty string when texts match', () => {
-    expect(buildUnifiedDiff('a\nb\n', 'a\nb\n', 'a/x', 'b/x')).toBe('');
-  });
-
-  test('emits accurate hunk offsets across multiple separated hunks in O(N) time and guards minified/huge/binary text', () => {
-    // Multiple separated hunks verify the linear cursor computes exact line offsets.
-    const base = Array.from({ length: 40 }, (_, i) => `L${i + 1}`);
-    const next = [...base];
-    next[2] = 'L3_mod'; // 1-based line 3
-    next.splice(18, 2); // delete lines 19-20 (shifts later newPos by -2)
-    next.splice(30, 0, 'insA', 'insB', 'insC'); // insert 3 lines near end
-    const diff = buildUnifiedDiff(base.join('\n') + '\n', next.join('\n') + '\n', 'a/f.ts', 'b/f.ts');
-    expect(diff).toContain('@@ -1,6 +1,6 @@');
-    expect(diff).toContain('@@ -16,8 +16,6 @@');
-    expect(diff).toContain('-L19');
-    expect(diff).toContain('-L20');
-    expect(diff).toContain('+insA');
-    expect(diff).toContain('+insC');
-
-    // Huge single-line minified text is guarded without running Myers.
-    const minifiedA = 'a'.repeat(MAX_DIFF_LINE_LENGTH + 10);
-    const minifiedB = 'b'.repeat(MAX_DIFF_LINE_LENGTH + 10);
-    expect(buildUnifiedDiff(minifiedA, minifiedB, 'a/bundle.js', 'b/bundle.js')).toContain('diff omitted');
-
-    // Huge line count is guarded without running Myers.
-    const manyA = 'x\n'.repeat(MAX_DIFF_LINES + 5);
-    const manyB = 'y\n'.repeat(MAX_DIFF_LINES + 5);
-    expect(buildUnifiedDiff(manyA, manyB, 'a/huge.txt', 'b/huge.txt')).toContain('diff omitted');
-
-    // NUL byte is guarded as binary.
-    expect(buildUnifiedDiff('abc\0def', 'abc\0xyz', 'a/bin', 'b/bin')).toContain('Binary files');
-  });
-
+describe('truncateUtf8', () => {
   test('truncateUtf8 never splits multi-byte characters mid-sequence', () => {
     // 'a' (1B) + '中' (3B) + '😀' (4B) = 8 bytes
     const s = 'a中😀';
@@ -68,6 +24,37 @@ describe('buildUnifiedDiff & truncateUtf8', () => {
 });
 
 describe('collectStagedDiff', () => {
+  test('keeps hunk offsets after separated changes and omits unchanged and binary text', async () => {
+    const base = Array.from({ length: 40 }, (_, i) => `L${i + 1}`);
+    const next = [...base];
+    next[2] = 'L3_mod';
+    next.splice(18, 2);
+    next.splice(30, 0, 'insA', 'insB', 'insC');
+    const blobs = new Map([
+      ['f.ts', [base.join('\n') + '\n', next.join('\n') + '\n']],
+      ['same.ts', ['same', 'same']],
+      ['raw.ts', ['abc\0def', 'abc\0xyz']],
+    ]);
+    const ctx = {
+      call: async (_m: Machine, _proto: unknown, action: string, params: Record<string, string>) => {
+        if (action === 'status')
+          return { branch: 'main', files: [...blobs.keys()].map((path) => ({ path, x: 'M', y: '.', kind: 'changed' })) };
+        if (action === 'diffStat') return { staged: {}, worktree: {} };
+        if (action !== 'blob') throw new Error(action);
+        const text = blobs.get(params.path!)![params.source === 'head' ? 0 : 1]!;
+        return { exists: true, text, size: text.length };
+      },
+    } as never;
+    const { diff } = await collectStagedDiff(ctx, {} as Machine, '/repo', new AbortController().signal);
+    expect(diff).toContain('--- a/f.ts\n+++ b/f.ts');
+    expect(diff).toContain('@@ -1,6 +1,6 @@');
+    expect(diff).toContain('@@ -16,8 +16,6 @@');
+    expect(diff).toContain('-L19\n-L20');
+    expect(diff).toContain('+insA\n+insB\n+insC');
+    expect(diff).not.toContain('same.ts');
+    expect(diff).toContain('Binary file changed');
+  });
+
   test('reads only HEAD and index blobs for staged files, including renames and deletions, ignoring unstaged and unmerged', async () => {
     const called: Array<{ action: string; params: Record<string, unknown> }> = [];
     const ctx = {

@@ -8,8 +8,8 @@
 // cross-origin iframes return `unsupported`. Every returned payload is
 // defensively stripped of form values, hidden content markers, Hub origins,
 // and authentication/session data.
-import { SLUG } from '../../../backend/shared/lib/brand.ts';
-import { defaultRedactor, stripSensitiveUrlParts, truncateUtf8 } from '../../../backend/shared/lib/redact.ts';
+import { SLUG } from '../../../backend/plugin-api/brand.ts';
+import { defaultRedactor, stripSensitiveUrlParts, truncateUtf8 } from '../../../backend/plugin-api/log.ts';
 import type {
   BrowserCaller,
   BrowserCdpAction,

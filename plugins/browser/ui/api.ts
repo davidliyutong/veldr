@@ -491,7 +491,7 @@ export async function openNativePopup(popup: BrowserPopupOpen): Promise<string |
     const meant = meantUrl(popup.url, f.port, f.local);
     if (meant) {
       const id = L.newId();
-      bindPopupView(frameKey(f.m, id), popup.viewId, popup.openerViewId);
+      bindPopupView(frameKey(f.m, id), popup.viewId);
       return actions.openView(
         f.m,
         {
@@ -510,7 +510,7 @@ export async function openNativePopup(popup: BrowserPopupOpen): Promise<string |
   const p = parseAddress(popup.url);
   if (p.kind !== 'page') return undefined;
   const id = L.newId();
-  bindPopupView(frameKey(targetM, id), popup.viewId, popup.openerViewId);
+  bindPopupView(frameKey(targetM, id), popup.viewId);
   return actions.openView(
     targetM,
     {

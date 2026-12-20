@@ -1,6 +1,6 @@
 // The explorer's settings (its page in Settings › Plugins), which the web
 // UI reads.
-import { bool, defineModule, enumOf, stringList } from '../../../backend/kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf, stringList } from '../../../backend/plugin-api/settings.ts';
 
 import { DEFAULT_EXCLUDE, excludeProblem } from './contract.ts';
 export { DEFAULT_EXCLUDE, excludeProblem, wellFormed } from './contract.ts';

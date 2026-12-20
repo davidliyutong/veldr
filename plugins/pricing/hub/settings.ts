@@ -1,4 +1,4 @@
-import { defineModule, stringList, type Setting } from '../../../backend/kernel/config/settings/index.ts';
+import { defineModule, stringList, type Setting } from '../../../backend/plugin-api/settings.ts';
 import { parsePrices } from '../shared/index.ts';
 
 export const PricingKey = {

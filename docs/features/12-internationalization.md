@@ -20,6 +20,6 @@ The kit owns the active locale for shared views. The desktop supplies its full d
 
 ## Invariants
 
-- Every error code the hub and the machines can send (`spec/hub-api/snapshot.json`) has an English and a Chinese text (`renderer/src/__tests__/api.test.ts`).
+- Every error code the hub and the machines can send (the core snapshot in `spec/hub-api/snapshot.json` and each plugin’s `hub-api.json`) has an English and a Chinese text (`renderer/src/__tests__/api.test.ts`).
 - `README.md` and `README.zh-CN.md` keep the same sections (`scripts/check.sh`).
 - A new locale goes into `appearance.language` (then `make tokens`), `renderer/src/i18n/index.ts`, the bridge extension's `package.nls*.json` and `l10n/`, and the code-server loading page (`plugins/vscode/hub/loading.ts`).

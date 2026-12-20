@@ -17,6 +17,9 @@ import { inWindow, mainWindow, useWindow } from '@workspace/ui/window';
 // the window, centered, and takes the keyboard.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { History, X } from 'lucide-react';
+import { useKeys } from '../commands/keybindings';
+import { usePluginList } from '../plugin-host/catalog';
+import { useHubPlugins } from '../core/hubPlugins';
 import { useWindowUI } from '../state/store';
 import { t } from '../i18n';
 import { notePaletteRun, paletteItems, paletteTargets, targetedItems, type PaletteEntry, type PaletteMode } from '../commands/paletteItems';
@@ -65,10 +68,14 @@ function PaletteView({ mode }: { mode: PaletteMode }) {
     return () => clearTimeout(id);
   }, []);
 
-  // What it lists, read when it opens (paletteItems.ts).
+  // A package can be replaced while the palette is open. Keep the original
+  // targets, but rebuild command callbacks for their current owners.
+  const plugins = usePluginList((s) => s.list);
+  const generation = useHubPlugins((s) => s.document);
+  const keys = useKeys();
   const items = useMemo<PaletteEntry[]>(
     () => inWindow(window, () => (targets ? targetedItems(targets) : paletteItems(mode))),
-    [mode, targets, window],
+    [mode, targets, window, plugins, generation, keys],
   );
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
   const rows = useMemo(

@@ -3,7 +3,7 @@
 // app is detected again.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_WEB_APP_ICON_BYTES } from '../../plugins/browser/shared/contract';
+import { MAX_WEB_APP_ICON_BYTES } from '../../plugins/webapps/shared/contract';
 import ipHostVectors from '../../spec/vectors/ip-hosts.json';
 import type { WebAppIconUpdate } from '@workspace/desktop-contract';
 import { APP_ORIGIN } from './origin';

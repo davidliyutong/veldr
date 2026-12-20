@@ -1,11 +1,11 @@
 // Private-stdio sherpa-onnx speech worker manager (Silero VAD + SenseVoice INT8)
-// and protected WebSocket handler for GET /api/p/ai/speech/ws.
+// and protected WebSocket handler for GET /api/ui/p/ai/speech/ws.
 // Streams 16 kHz mono Int16LE PCM in memory ONLY (zero disk persistence),
 // emits segmented transcripts while recording, flushes remaining audio on stop,
 // and releases sessions immediately on cancel, disconnect, or Hub shutdown.
 import { NativeWorker, type WorkerOptions } from './worker.ts';
-import type { Channel, ChannelHandlers, Message } from '../../../../backend/kernel/channel.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import type { Channel, ChannelHandlers, Message } from '../../../../backend/plugin-api/channels.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 
 export const SPEECH_SAMPLE_RATE = 16_000;
 export const SPEECH_BYTES_PER_MS = (SPEECH_SAMPLE_RATE * 2) / 1000; // 32 bytes/ms for Int16 mono

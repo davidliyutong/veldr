@@ -1,8 +1,8 @@
 // Access logging, noisy-audit/change throttling, machine cleanup, and
 // workspace-linked preset env injection for the variable vault.
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import type { Ctx } from '../../../../backend/kernel/http/env.ts';
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { noisy, released, Result, type Access } from '../accesslog.ts';
 import { isCode } from '../crypto.ts';
 import type { Store } from '../store.ts';
@@ -145,18 +145,7 @@ export async function commitRelease(
 
 /** Removes a forgotten machine's workspace links and saved ssh secrets. */
 export async function forgetMachine(host: VaultHost, id: string): Promise<void> {
-  let s: Store;
-  try {
-    s = host.open();
-  } catch {
-    return;
-  }
-  try {
-    if (await s.forgetMachine(id)) host.audit(null, 'vault.machine_forgotten', { machine: id });
-  } catch (e) {
-    host.ctx.logger(`vault: forgetting machine ${id}: ${(e as Error).message}`);
-    return;
-  }
+  if (await host.open().forgetMachine(id)) host.audit(null, 'vault.machine_forgotten', { machine: id });
   host.changed();
 }
 
@@ -169,7 +158,7 @@ export async function workspaceEnv(
   source: 'terminal' | 'chat',
 ): Promise<WorkspaceEnvResult> {
   const empty: WorkspaceEnvResult = { presets: [], env: {}, names: [], missing: [], locked: false };
-  if (!machine || !workspace || !host.ctx.enabled()) return empty;
+  if (!machine || !workspace || host.ctx.signal.aborted) return empty;
   let s: Store;
   try {
     s = host.open();

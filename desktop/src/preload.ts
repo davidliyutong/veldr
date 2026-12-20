@@ -262,6 +262,7 @@ function bridgeFor(id?: string) {
       onCrash: (fn: (crash: EndpointParams<'vscode.viewCrash'>) => void) => listenEndpoint('vscode.viewCrash', fn),
     },
     metrics: () => invokeVoid('metrics.sample'),
+    pluginProcesses: () => invokeVoid('extensions.processes'),
     notifications: {
       supported: () => invokeVoid('notifications.supported'),
       async show(opts: EndpointParams<'notifications.show'>) {
@@ -389,6 +390,12 @@ export function desktopShellFor(
 
   return {
     mode,
+    pluginProcesses: shared.pluginProcesses,
+    openExtension: (id: string, digest?: string) => {
+      const ticket = crypto.randomUUID().replaceAll('-', '');
+      sendValidated('extensions.open', { id, ticket, ...(digest !== undefined && { digest }) });
+      return ticket;
+    },
     onCommand: shared.onCommand,
     pathForFile: mode === 'local' ? shared.pathForFile : () => '',
     ...(permits('folderQueue.open') && { onOpenFolders: shared.onOpenFolders }),
@@ -444,5 +451,11 @@ export function desktopShellFor(
 const isLocalApp = self.origin === APP_ORIGIN;
 const isRemoteApp = !isLocalApp && isRemoteHubOrigin(self.origin);
 if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && (isLocalApp || isRemoteApp) && window.top === window) {
+  ipcRenderer.on(HOST_ENDPOINTS['extensions.port'].channel, (event: IpcRendererEvent, ticket: unknown) => {
+    const result = decodeEndpointParams('extensions.port', ticket);
+    if (!result.ok) return;
+    const port = event.ports[0];
+    window.postMessage({ extensionPort: result.value }, self.origin, port ? [port] : []);
+  });
   contextBridge.exposeInMainWorld('desktopShell', desktopShellFor(process.platform, false, undefined, isRemoteApp ? 'remote' : 'local'));
 }

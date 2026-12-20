@@ -1,3 +1,4 @@
+import { bindHubPlugin } from '../core/hubPlugins';
 import { lazyPlugin, type LazyPluginStub } from '../plugin-host/lazy';
 import { beforeEach } from 'vitest';
 import type { MessageKey } from '../i18n';
@@ -33,6 +34,12 @@ export function stubPlugin(id: string, overrides: Partial<PluginDef> = {}): Plug
     icon: noopIcon,
     ...overrides,
   };
+}
+
+export function stubHubPlugin(id: string, overrides?: Partial<PluginDef>): PluginDef {
+  const plugin = stubPlugin(id, overrides);
+  bindHubPlugin(plugin);
+  return plugin;
 }
 
 // Expose the resolved target so a link test can check the menu context

@@ -3,9 +3,6 @@
 // answering the feature's actions) to the page.
 import { afterEach, expect, test } from 'bun:test';
 import { Op, readBody, writeLine, type Header, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
-import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
-import { enableSetting } from '../../../../backend/kernel/feature.ts';
 import { closeStream, type AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
 import {
   agentDialer,
@@ -19,7 +16,7 @@ import {
   waitFor,
   type TestHub,
 } from '../../../../backend/kernel/testing.ts';
-import { agentsFeature, MAX_CWD, MAX_RESOLVING, queryOf } from '../index.ts';
+import { agentsPlugin, MAX_CWD, MAX_RESOLVING, queryOf } from '../index.ts';
 import { agentsProtocol, RESOLVE_MS } from '../../protocol.ts';
 
 const sid1 = 'e6cdc860-1055-488f-9ed2-8b8019061bb9';
@@ -66,7 +63,7 @@ async function setup(a: Agents) {
       return d(spec, new AbortController().signal, () => {});
     },
   });
-  const tc = testHub({ features: [agentsFeature()], machines, settings: { 'plugins.agents.enabled': true } });
+  const tc = testHub({ catalog: [agentsPlugin()], machines, settings: { 'plugins.agents.enabled': true } });
   stops.push(running(tc.hub));
   for (const id of ['box', 'gpu']) await waitFor(`${id} ready`, () => machines.get(id)!.ready);
   return tc;
@@ -83,15 +80,8 @@ const resolve = async (tc: TestHub, m: string, q: string, signal?: AbortSignal) 
 };
 const code = (body: string) => (JSON.parse(body) as { error?: string }).error;
 
-// The feature has no settings of its own: its switch is plugins.agents.enabled, on by default.
-test('switch', () => {
-  const f = agentsFeature();
-  expect([f.id, f.settings, enableSetting(f)]).toEqual(['agents', undefined, 'plugins.agents.enabled']);
-  expect(new Settings('', { modules: hubModules([f]) }).get('plugins.agents.enabled')).toBe(true);
-});
-
 test('routes', async () => {
-  const hub = testHub({ features: [agentsFeature()], settings: { 'plugins.agents.enabled': true } });
+  const hub = testHub({ catalog: [agentsPlugin()], settings: { 'plugins.agents.enabled': true } });
   const { problems, checked } = await checkGuarded(hub, { machine: 'local' });
   expect([problems, checked]).toEqual([[], ['POST /api/m/:id/p/agents/choose']]);
   expect(hub.hub.http.app.routes.filter((r) => r.path.includes('/p/agents')).map((r) => `${r.method} ${r.path}`)).toContain(
@@ -100,7 +90,7 @@ test('routes', async () => {
   let r = await resolve(hub, 'local', resolveQuery);
   expect([r.status, code(r.body)]).toEqual([409, 'offline']);
   expect(hub.audit.records().filter((x) => String(x.event).startsWith('agents'))).toEqual([]);
-  hub.settings['plugins.agents.enabled'] = false;
+  await hub.setSetting('plugins.agents.enabled', false);
   r = await resolve(hub, 'local', resolveQuery);
   expect([r.status, code(r.body)]).toEqual([404, 'plugin_disabled']);
 });

@@ -21,7 +21,7 @@ import { PluginBoundary } from '../../plugin-host/PluginBoundary';
 import { PluginsPage } from '../../components/settings/PluginsPage';
 import { applyFont, followFont } from '../../editor/monaco';
 import { t } from '../../i18n';
-import { fakeSettingsApi } from '../fakeSettings';
+import { fakeHubPlugins, fakeSettingsApi } from '../fakeSettings';
 import { silenceConsole } from '../consoleGuard';
 import type { PluginDef } from '../../plugin-host/api';
 import { appPlugins } from '../../app/plugins';
@@ -131,6 +131,7 @@ describe('the plugin framework', () => {
   });
 
   it('switches program windows for every machine without a value of its own, and says so', async () => {
+    fakeHubPlugins();
     definePlugins(appPlugins.filter((plugin) => plugin.id === 'gui' || plugin.id === 'files'));
     const def = { key: 'gui.enabled', type: 'bool', default: true, scope: 'remote-machine', section: 'gui', order: 10 } as SettingDef;
     useSettings.setState({

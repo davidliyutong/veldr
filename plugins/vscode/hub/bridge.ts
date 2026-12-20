@@ -7,9 +7,9 @@
 // hub sends it commands from the UI (open a file, a diff, Git Graph),
 // which it acknowledges, and the theme the pages chose.
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import { writeLine, type Reply } from '../../../backend/shared/proto/agentproto/index.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import { closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
+import { writeLine, type Reply } from '../../../backend/plugin-api/agentproto.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { closeStream, type AgentStream } from '../../../backend/plugin-api/machines.ts';
 import type { Timing } from './timing.ts';
 
 /** Bounds a line of a window (Send to Agent carries the selection). */

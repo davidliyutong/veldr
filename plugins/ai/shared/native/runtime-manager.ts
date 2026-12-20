@@ -7,6 +7,7 @@
 // download lock, streaming byte-cap + incremental SHA-256 verification before
 // extraction, strict path-traversal and escaping-symlink rejection, atomic
 // directory swap, and worker stop hook before removal.
+import { Pending } from '../../../../backend/plugin-api/async.ts';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -30,8 +31,8 @@ import {
   downloadArtifactResumable,
   pruneArtifactCache,
   writeAllAsync,
-} from '../../../../backend/shared/artifacts/downloader.ts';
-import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
+} from '../../../../backend/plugin-api/downloads.ts';
+import { classifySystemError } from '../../../../backend/plugin-api/errors.ts';
 import {
   AI_RUNTIME,
   MAX_AI_RUNTIME_ARCHIVE,
@@ -40,12 +41,12 @@ import {
   type AiRuntimeArtifact,
   type AiRuntimePlatform,
   type AiRuntimeRelease,
-} from '../../../../backend/shared/ai-runtime/manifest.ts';
-import { ensurePrivateDirSync, userCacheDir } from '../../../../backend/shared/host/hostdirs.ts';
-import { SLUG, env as brandEnv } from '../../../../backend/shared/lib/brand.ts';
-import type { Logger } from '../../../../backend/shared/lib/log.ts';
-import { createOutboundFetch } from '../../../../backend/shared/lib/outbound.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+} from '../../../../backend/plugin-api/ai-runtime.ts';
+import { ensurePrivateDirSync, userCacheDir } from '../../../../backend/plugin-api/filesystem.ts';
+import { SLUG, env as brandEnv } from '../../../../backend/shared/contracts/brand.ts';
+import type { Logger } from '../../../../backend/plugin-api/log.ts';
+import { createOutboundFetch } from '../../../../backend/plugin-api/network.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import type { FetchLike } from '../providers/types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -283,6 +284,10 @@ function walkAndHardenExtractedDir(rootDir: string, archiveName: string): Verifi
 }
 
 export class RuntimeManager {
+  private readonly installs = new Pending();
+  idle() {
+    return this.installs.idle();
+  }
   readonly cacheDir: string;
   private readonly explicitRuntimeDir?: string;
   private readonly platform: AiRuntimePlatform | null;
@@ -552,12 +557,14 @@ export class RuntimeManager {
     this.active = run;
     this.emit({ type: 'runtime_download', state: 'downloading', received: 0, total: run.total });
 
-    void pruneArtifactCache(join(this.cacheDir, '.tmp'), {
-      stagingDirectory: (name) => /^[a-zA-Z0-9_-]+-extract-[a-f0-9]{12}$/.test(name),
-      partRetentionMs: DEFAULT_PART_RETENTION_MS,
-      retentionMs: DEFAULT_PART_RETENTION_MS,
-    });
-    void this.performInstall(rel, this.platform, art, run);
+    void this.installs.track(
+      pruneArtifactCache(join(this.cacheDir, '.tmp'), {
+        stagingDirectory: (name) => /^[a-zA-Z0-9_-]+-extract-[a-f0-9]{12}$/.test(name),
+        partRetentionMs: DEFAULT_PART_RETENTION_MS,
+        retentionMs: DEFAULT_PART_RETENTION_MS,
+      }),
+    );
+    void this.installs.track(this.performInstall(rel, this.platform, art, run));
     return this.status();
   }
 
@@ -852,7 +859,8 @@ export class RuntimeManager {
   }
 
   /** Aborts any in-flight download on Hub shutdown. */
-  close(): void {
+  async close() {
     if (this.active) this.cancelInstall();
+    await this.idle();
   }
 }

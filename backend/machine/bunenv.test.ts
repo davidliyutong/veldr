@@ -1,8 +1,7 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { extended } from '#shared/testdata/extended.ts';
-import { dropForeignRuntimeVars } from './self.ts';
-import { FOREIGN_RUNTIME_VARS, UNSET_FOREIGN_RUNTIME_VARS, withoutForeignRuntimeVars } from '#shared/lib/bunenv.ts';
+import { dropForeignRuntimeVars, FOREIGN_RUNTIME_VARS, UNSET_FOREIGN_RUNTIME_VARS, withoutForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 
 test("what would make a Bun executable run other code is left out of a child's environment and dropped from the node's own", () => {
   const env: NodeJS.ProcessEnv = {

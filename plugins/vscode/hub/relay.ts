@@ -12,8 +12,8 @@
 // bytes ends the relay.
 import type { Duplex } from 'node:stream';
 import WebSocket, { type RawData } from '../../../backend/shared/vendor/ws.ts';
-import { CloseCode, type Channel, type ChannelHandlers, type Message } from '../../../backend/kernel/channel.ts';
-import type { Peer } from '../../../backend/kernel/http/env.ts';
+import { CloseCode, type Channel, type ChannelHandlers, type Message } from '../../../backend/plugin-api/channels.ts';
+import type { Peer } from '../../../backend/plugin-api/http.ts';
 
 /** Bytes the browser's channel may hold before code-server is not read. */
 export const HIGH_WATER = 4 << 20;

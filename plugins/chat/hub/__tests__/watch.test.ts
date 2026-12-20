@@ -3,7 +3,7 @@ import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
 import { backoff, MAX_FAILURES } from '../watch.ts';
 import { chatState, rig, type Rig, type RigOptions } from '../../tests/fixtures/testing.ts';
-import type { StatesData } from '../wire.ts';
+import type { StatesData } from '../../shared/wire.ts';
 
 const flush = async () => {
   for (let i = 0; i < 6; i++) await new Promise<void>((r) => setTimeout(r, 0));

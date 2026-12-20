@@ -3,7 +3,7 @@
 // as the chat host does, and has its query() write initialize to a program
 // that is two pipes (no process runs), printing what it wrote.
 import { PassThrough } from 'node:stream';
-import { installedSdk } from '../../../claude/load.ts';
+import { installedSdk } from '../../../../../../backend/hosts/machine/sdk.ts';
 
 const [base, pin] = process.argv.slice(2);
 const sdk = await installedSdk(base!, JSON.parse(pin!)).load();

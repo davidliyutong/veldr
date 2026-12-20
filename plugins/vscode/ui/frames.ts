@@ -89,13 +89,6 @@ export function nextFrames(
   return same ? frames : next;
 }
 
-/** The address of a VS Code window of a machine and folder ("" for the one
- * code-server opens). */
-export function codeUrl(m: string, folder?: string) {
-  const q = folder ? `?${new URLSearchParams({ folder })}` : '';
-  return `/m/${encodeURIComponent(m)}/code/${q}`;
-}
-
 // The slots (pane bodies) on screen for NativeViewCoordinator placement.
 
 const slots = new Map<string, HTMLElement>();

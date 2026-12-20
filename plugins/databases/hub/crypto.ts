@@ -5,10 +5,10 @@
 // metadata (id, engine, host, port, database, username) so credentials cannot
 // be swapped or redirected to another host.
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
-import { NotRegular } from '../../../backend/shared/host/regular.ts';
-import { read, write as writeUserFile, type Sig } from '../../../backend/shared/host/userfile.ts';
-import { SLUG } from '../../../backend/shared/lib/brand.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { NotRegular } from '../../../backend/plugin-api/filesystem.ts';
+import { read, write as writeUserFile, type Sig } from '../../../backend/plugin-api/userfile.ts';
+import { SLUG } from '../../../backend/plugin-api/brand.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { DbCredentials, RemoteEngine } from '../shared/types.ts';
 
 export const HUB_KEY_BYTES = 32;

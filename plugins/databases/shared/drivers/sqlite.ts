@@ -15,7 +15,7 @@
 // one transaction, exactly one row for each of them).
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { basename } from 'node:path';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { classifySystemError } from '../../../../backend/shared/lib/syserr.ts';
 import {
   buildDeleteQuery,

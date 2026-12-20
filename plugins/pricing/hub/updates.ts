@@ -1,11 +1,11 @@
-import { Fail } from '../../../backend/shared/lib/fail.ts';
-import { publicMetadata, type FetchLike } from '../../../backend/shared/lib/http.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import { publicMetadata, type FetchLike } from '../../../backend/plugin-api/network.ts';
 import { liteLLMPricing } from './litellm.ts';
 import type { PricingStore } from './store.ts';
 
 export class PriceUpdates {
   private pending?: Promise<string>;
-  private controller = new AbortController();
+  private readonly controller = new AbortController();
   private failures = 0;
   private timer?: ReturnType<typeof setTimeout>;
   attemptedAt?: string;
@@ -17,14 +17,12 @@ export class PriceUpdates {
   }
   start() {
     if (this.options.offline) return;
-    if (this.controller.signal.aborted) this.controller = new AbortController();
     this.schedule(0);
   }
-  stop() {
+  async stop() {
     clearTimeout(this.timer);
     this.controller.abort();
-    this.pending = undefined;
-    this.failures = 0;
+    await this.pending?.catch(() => {});
   }
   private schedule(delay: number) {
     clearTimeout(this.timer);
@@ -39,8 +37,8 @@ export class PriceUpdates {
     if (this.pending) return this.pending;
     const { signal } = this.controller;
     this.pending = this.refresh(signal).finally(() => {
-      if (signal.aborted) return;
       this.pending = undefined;
+      if (signal.aborted) return;
       const interval = this.options.interval;
       this.schedule(this.failures ? Math.min(interval, 60000 * 2 ** Math.min(this.failures - 1, 11)) : interval);
     });

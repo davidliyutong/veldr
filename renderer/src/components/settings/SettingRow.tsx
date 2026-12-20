@@ -16,7 +16,6 @@ import { editSetting } from '../../plugin-host/switch';
 import { pluginEnabled, PluginSettingsBoundary, usePluginList } from '../../plugin-host/registry';
 import {
   machineScoped,
-  builtinSettingOwners,
   useSettings,
   type Requirement,
   type SettingDef,
@@ -215,7 +214,7 @@ export function SettingRow({
     const other = useSettings.getState().defs.find((x) => x.key === key);
     useStore.getState().openSettings({ page: other?.section ?? d.section, row: key, ...(machine ? { machine: machine.id } : {}) });
   };
-  const owner = d.owner ?? builtinSettingOwners[d.key];
+  const owner = d.owner;
   const resetLabel = machine ? t('settings.followUser') : t('settings.resetToDefault');
   const menu = (): MenuEntry[] => {
     const s = useStore.getState();
@@ -226,7 +225,7 @@ export function SettingRow({
     const scoped = machine ? [] : s.order.map((id) => s.machines[id]!).filter((m) => m && machineScoped(d, m));
     const file = settingsFileOf(owner);
     const fileName = file.split(/[\\/]/).pop() || 'settings.json';
-    const canOpen = !!file && canOpenSettingsFile(owner ?? 'all');
+    const canOpen = !!file && canOpenSettingsFile(owner);
     // A disabled item says why (52: every disabled menu item does).
     const off = (reason: DisabledReason | undefined) => ({ disabled: reason !== undefined, disabledReason: reason });
     return [
@@ -288,7 +287,7 @@ export function SettingRow({
     const m = hubMachine();
     const head = m ? await readFileHead(m, file, FILE_HEAD) : undefined;
     const line = head ? lineOfSetting(new TextDecoder().decode(head), d.key, machine?.id) : undefined;
-    openSettingsFile(file, owner ?? 'all', line);
+    openSettingsFile(file, owner, line);
   };
   const menuTrigger = useContextMenuTrigger<HTMLDivElement>((at) => openMenu(at, menu()));
   const description = desc(d.key);
@@ -340,7 +339,7 @@ export function SettingRow({
               <IconButton icon={RotateCcw} label={resetLabel} data-setting-reset="" onPress={() => void resetWithUndo()} />
             </span>
           )}
-          {owner && pageOwner && owner !== pageOwner && (
+          {pageOwner && owner !== pageOwner && (
             <Tooltip content={t(owner === 'ui' ? 'settings.owner.uiHint' : 'settings.owner.backendHint')}>
               <span data-owner={owner}>
                 <Badge>{t(owner === 'ui' ? 'settings.owner.ui' : 'settings.owner.backend')}</Badge>
@@ -417,7 +416,7 @@ export function SettingRow({
 
 /** The settings file a setting of owner is kept in: the UI's own file for
  * a UI setting (it differs from the hub's on a remote hub), else the hub's. */
-function settingsFileOf(owner: 'ui' | 'backend' | undefined): string {
+function settingsFileOf(owner: SettingDef['owner']): string {
   const st = useSettings.getState();
   return owner === 'ui' ? st.uiFile || st.file : st.file || st.uiFile;
 }

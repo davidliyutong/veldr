@@ -163,13 +163,17 @@ export function usageMachine(o: UsageMachineOptions = {}) {
         },
 
         pricing(p, ctx) {
-          return { present: pricing.offer(ctx.session, p.revision, p.providers) };
+          if ('withdraw' in p) {
+            pricing.withdraw(ctx.session, p.binding);
+            return { present: false };
+          }
+          return { present: pricing.offer(ctx.session, p.binding, p.revision, p.providers) };
         },
         async cost(p, ctx) {
-          const snapshot = p.pricingDisabled ? undefined : pricing.select(ctx.session, p.pricingRevision);
-          const signal = within(ctx.signal, t.costMs);
+          const selection = p.pricingDisabled ? undefined : pricing.select(ctx.session, p.pricingBinding, p.pricingRevision);
+          const signal = within(selection ? AbortSignal.any([selection.signal, ctx.signal]) : ctx.signal, t.costMs);
           try {
-            return await scanner.scan(usageEnv(signal), { ...p, pricing: snapshot });
+            return await scanner.scan(usageEnv(signal), { ...p, pricing: selection?.snapshot });
           } catch (err) {
             // What the scan read so far is kept for the next.
             if (signal.aborted) throw new Fail('timeout', 504, 'usage: the scan did not end in time');
@@ -203,13 +207,14 @@ export function usageMachine(o: UsageMachineOptions = {}) {
             ((hasSession && validUsageSessionId(p.kind, p.session) && (!hasCwd || validSessionCwd(p.cwd!))) ||
               (!hasSession && hasCwd && validSessionCwd(p.cwd!)));
           if (!valid) throw new Fail('bad_params', 400, 'usage: not a session of an agent whose sessions are priced');
-          const signal = within(ctx.signal, t.sessionMs);
+          const selection = p.pricingDisabled ? undefined : pricing.select(ctx.session, p.pricingBinding, p.pricingRevision);
+          const signal = within(selection ? AbortSignal.any([selection.signal, ctx.signal]) : ctx.signal, t.sessionMs);
           const e = usageEnv(signal);
           e.pricingScope = p.pricingScope;
           if (p.pricingDisabled) {
             e.pricingDisabled = true;
           } else {
-            e.pricing = pricing.select(ctx.session, p.pricingRevision);
+            e.pricing = selection?.snapshot;
           }
           const own = p.pricingDisabled ? undefined : p.prices;
           try {

@@ -26,7 +26,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'transfers.clearFinished': '清除已完成',
   'transfers.preview': '预览',
   'transfers.copyPath': '复制路径',
-  'transfers.copied': '已复制 {path}',
   'transfers.forget': '从列表中移除',
   'transfers.someFailed': '{total} 个文件中有 {n} 个失败，第一个是 {name}：{error}',
   'transfers.cleared': '已清除已完成的传输',

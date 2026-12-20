@@ -1,8 +1,8 @@
 // The settings of program windows (section "gui"): each can be set per
 // remote machine, and a flag fixes it for every machine. gui.enabled is
 // also the feature's switch, which the feature applies per machine itself.
-import { GPU_UUID, GUIDisplay } from '../../../backend/shared/proto/agentproto/index.ts';
-import { bool, defineModule, enumOf, text } from '../../../backend/kernel/config/settings/index.ts';
+import { GPU_UUID, GUIDisplay } from '../../../backend/plugin-api/agentproto.ts';
+import { bool, defineModule, enumOf, text } from '../../../backend/plugin-api/settings.ts';
 
 export const Key = {
   GUI: 'gui.enabled',

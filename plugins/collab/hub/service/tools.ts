@@ -2,9 +2,9 @@
 // whoami, guide, list_node, read_node, list_agent, open_file, open_preview, notify_user, ask_user.
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
-import { OWNER_USER } from '../../../../backend/kernel/access/types.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { NAME, SLUG } from '../../../../backend/shared/lib/brand.ts';
+import { OWNER_USER } from '../../../../backend/plugin-api/access.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { NAME, SLUG } from '../../../../backend/plugin-api/brand.ts';
 import type { CollabNotification } from '../../shared/contract.ts';
 import {
   DEFAULT_REPLY_WAIT_SECONDS,

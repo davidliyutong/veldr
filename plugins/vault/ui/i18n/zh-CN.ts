@@ -267,7 +267,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'vault.preset.addFirst': '添加预设',
   'vault.preset.linkTitle': '将“{name}”关联到工作区',
   'vault.preset.linkEmpty': '尚未加载任何工作区。请在侧栏打开机器以加载工作区。',
-  'vault.preset.linkedCount': '{n} 个工作区',
   'vault.preset.notLinked': '尚未关联到工作区',
   'vault.preset.showWorkspace': '显示这个工作区',
   'vault.preset.varCount': '{n} 个变量',

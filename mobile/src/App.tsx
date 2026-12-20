@@ -128,7 +128,6 @@ export function App({
   const chatStates = useMobileStore((s) => s.chatStates);
   const pendingApprovals = useMobileStore((s) => s.pendingApprovals);
   const locallySeenIds = useMobileStore((s) => s.locallySeenIds);
-  const inbox = useMobileStore((s) => s.inbox);
 
   const hub = useMobileHub({
     injectedCloud,
@@ -179,17 +178,16 @@ export function App({
     [machines, layouts, terminalRecords, chatStates, locale],
   );
 
-  const derivedInbox = useMemo(() => {
-    const live = buildAttentionInbox({
-      hubId: activeHubId ?? '',
-      workspaces,
-      pendingApprovals,
-      locallySeenKeys: new Set(locallySeenIds),
-    });
-    if (inbox.length === 0) return live;
-    const liveIds = new Set(live.map((i) => i.id));
-    return [...live, ...inbox.filter((i) => !liveIds.has(i.id))];
-  }, [activeHubId, workspaces, pendingApprovals, locallySeenIds, inbox]);
+  const derivedInbox = useMemo(
+    () =>
+      buildAttentionInbox({
+        hubId: activeHubId ?? '',
+        workspaces,
+        pendingApprovals,
+        locallySeenKeys: new Set(locallySeenIds),
+      }),
+    [activeHubId, workspaces, pendingApprovals, locallySeenIds],
+  );
 
   const attention = useMemo(() => derivedInbox.filter((i) => i.kind === 'approval' || i.kind === 'blocked'), [derivedInbox]);
   const unreadAttention = useMemo(

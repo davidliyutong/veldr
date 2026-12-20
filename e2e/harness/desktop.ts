@@ -34,6 +34,7 @@ import { createRequire } from 'node:module';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { Readable } from 'node:stream';
+import { settingHeaders } from './settings.ts';
 import { TestHome } from './home.ts';
 import type { Instance } from './instance';
 import { paths, repoRoot } from './paths.ts';
@@ -606,18 +607,19 @@ export class Desktop {
     await this.setKeybindings([]);
     await this.win.evaluate(async (isShot) => {
       const r = await fetch('/api/ui/settings');
-      if (r.ok) {
-        const data = (await r.json()) as { values?: Record<string, { source?: string }> };
-        for (const [key, entry] of Object.entries(data.values ?? {})) {
-          if (entry?.source === 'global') {
-            await fetch(`/api/ui/settings?key=${encodeURIComponent(key)}`, { method: 'DELETE' });
-          }
+      if (!r.ok) throw Error('UI settings unavailable');
+      const data = (await r.json()) as { defsRev: number; values?: Record<string, { source?: string }> };
+      const headers = { 'X-Settings-Defs-Rev': String(data.defsRev) };
+      for (const [key, entry] of Object.entries(data.values ?? {})) {
+        if (entry?.source === 'global') {
+          const response = await fetch(`/api/ui/settings?key=${encodeURIComponent(key)}`, { method: 'DELETE', headers });
+          if (!response.ok) throw Error('failed to reset ' + key);
         }
       }
       const setUi = async (key: string, value: unknown) => {
         const res = await fetch('/api/ui/settings', {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify({ key, value, machine: '' }),
         });
         if (!res.ok) throw new Error(`PUT /api/ui/settings ${key}: ${res.status} ${await res.text()}`);
@@ -628,11 +630,11 @@ export class Desktop {
         await setUi('window.material', 'opaque');
       }
 
-      const catalog = await fetch('/api/web-apps?cleanup=explicit', { cache: 'no-store' });
-      if (!catalog.ok) throw new Error(`GET /api/web-apps: ${catalog.status}`);
+      const catalog = await fetch('/api/ui/web-apps?cleanup=explicit', { cache: 'no-store' });
+      if (!catalog.ok) throw new Error(`GET /api/ui/web-apps: ${catalog.status}`);
       let state = (await catalog.json()) as { digest: string; rev: number; profiles: { id: string }[] };
       do {
-        const waRes = await fetch('/api/web-apps', {
+        const waRes = await fetch('/api/ui/web-apps', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -644,7 +646,7 @@ export class Desktop {
             rev: state.rev,
           }),
         });
-        if (!waRes.ok) throw new Error(`PUT /api/web-apps: ${waRes.status} ${await waRes.text()}`);
+        if (!waRes.ok) throw new Error(`PUT /api/ui/web-apps: ${waRes.status} ${await waRes.text()}`);
         const next = (await waRes.json()) as typeof state;
         if (next.profiles.length && next.profiles.length >= state.profiles.length) throw new Error('Web App profile reset failed');
         state = next;
@@ -664,8 +666,8 @@ export class Desktop {
 
   /** Replaces keybindings on the desktop's built-in local Hub via the active window. */
   async setKeybindings(rules: unknown[]): Promise<void> {
-    const { revision } = await this.api<{ revision: string }>('GET', '/api/keybindings');
-    await this.api('PUT', '/api/keybindings?expectedRevision=' + encodeURIComponent(revision), rules);
+    const { revision } = await this.api<{ revision: string }>('GET', '/api/ui/keybindings');
+    await this.api('PUT', '/api/ui/keybindings?expectedRevision=' + encodeURIComponent(revision), rules);
   }
 
   /** Opens a program window (`/m/<m>/gui/<id>`) from the active window through
@@ -855,19 +857,20 @@ export class Desktop {
   /** A request of the app's active window to its hub (routed by ownership in
    * remote mode: `ui` -> local built-in Hub, `backend` -> remote Hub), its JSON
    * answer; throws on an error status. */
-  api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+  async api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+    const headers = await settingHeaders(this, method, path);
     return this.win.evaluate(
-      async ([m, p, b]) => {
+      async ([m, p, b, headers]) => {
         const r = await fetch(p, {
           method: m,
-          headers: b === undefined ? {} : { 'Content-Type': 'application/json' },
+          headers: b === undefined ? headers : { ...headers, 'Content-Type': 'application/json' },
           body: b === undefined ? undefined : JSON.stringify(b),
         });
         const text = await r.text();
         if (!r.ok) throw new Error(`${m} ${p}: ${r.status} ${text}`);
         return (text ? JSON.parse(text) : undefined) as T;
       },
-      [method, path, body] as const,
+      [method, path, body, headers] as const,
     );
   }
 

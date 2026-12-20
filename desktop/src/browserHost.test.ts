@@ -245,7 +245,10 @@ test('view registry lazily creates WebContentsView on first show, scales bounds,
   main.scaleFactor = 1.25;
 
   // Rejects unsafe URLs and unknown profiles.
-  assert.deepEqual(f.host.create('main', { viewId: 'bad1', url: `${APP_ORIGIN}/api/settings` }), { ok: false, error: 'invalid_url' });
+  assert.deepEqual(f.host.create('main', { viewId: 'bad1', url: `${APP_ORIGIN}/api/backend/settings` }), {
+    ok: false,
+    error: 'invalid_url',
+  });
   assert.deepEqual(f.host.create('main', { viewId: 'bad2', url: `https://local.code.local.${APP_HOST}/` }), {
     ok: false,
     error: 'invalid_url',
@@ -607,7 +610,7 @@ test('popups inherit opener profile via createWindow + outlivesOpener, window.cl
   const openHandler = openerView.webContents.windowOpenHandler!;
 
   // Unsafe URLs are denied.
-  assert.equal(openHandler({ url: `${APP_ORIGIN}/api/settings`, frameName: '', disposition: 'new-window' }).action, 'deny');
+  assert.equal(openHandler({ url: `${APP_ORIGIN}/api/backend/settings`, frameName: '', disposition: 'new-window' }).action, 'deny');
   assert.equal(openHandler({ url: 'javascript:alert(1)', frameName: '', disposition: 'new-window' }).action, 'deny');
   assert.equal(openHandler({ url: 'file:///etc/passwd', frameName: '', disposition: 'new-window' }).action, 'deny');
   assert.equal(openHandler({ url: 'https://user:pw@example.com/', frameName: '', disposition: 'new-window' }).action, 'deny');

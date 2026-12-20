@@ -1,5 +1,5 @@
 // The settings of the user interface: the web UI (also inside the desktop
-// app) reads them from the hub (/api/settings), so every client of a hub
+// app) reads them from the hub (/api/ui/settings), so every client of a hub
 // looks and behaves the same and the values survive browsers, profiles and
 // reinstalls. See docs/features/13-settings-and-appearance.md.
 import * as agentkinds from '#shared/agents/kinds.ts';

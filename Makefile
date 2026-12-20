@@ -74,7 +74,7 @@ check:
 # from spec/tokens.json; then what the clients take from the registered
 # settings and commands (spec/generated), the tables of settings and commands
 # in docs/reference.md, the zero-import ownership table (backend/kernel/ownership.ts)
-# and the backend API contract snapshot (spec/hub-api/snapshot.json).
+# and the core and per-plugin snapshots of the backend API.
 tokens:
 	bun backend/scripts/contributions.ts
 	bun backend/scripts/tokens.ts

@@ -57,52 +57,6 @@ const PLAN_WEIGHT: Record<string, [RegExp, number][]> = {
   ],
 };
 
-/** Monthly subscription retail prices (USD) by provider and plan tier; used
- * only to parse/compare explicit `$N` tiers and as a last-resort scale when
- * blending hybrid subscription + extra USD credits before local logs exist. */
-const PLAN_USD: Record<string, [RegExp, number][]> = {
-  claude: [
-    [/\bmax\b.*\b20x\b|\b20x\b/i, 200],
-    [/\bteam\b.*\bpremium\b/i, 150],
-    [/\bmax\b.*\b5x\b|\b5x\b|\bmax\b/i, 100],
-    [/\benterprise\b/i, 60],
-    [/\bteam\b/i, 30],
-    [/\bpro\b/i, 20],
-    [/\bfree\b/i, 4],
-  ],
-  codex: [
-    [/\bpro\b/i, 200],
-    [/\benterprise\b/i, 60],
-    [/\b(team|business)\b/i, 30],
-    [/\bedu\b/i, 25],
-    [/\bplus\b/i, 20],
-    [/\bgo\b/i, 8],
-    [/\bfree\b/i, 4],
-  ],
-  grok: [
-    [/\bheavy\b/i, 300],
-    [/premium\s*\+|premium\s+plus/i, 40],
-    [/\bsuper\s*grok\b|\bpro\b/i, 30],
-    [/\bpremium\b/i, 8],
-    [/\b(free|basic)\b/i, 4],
-  ],
-  antigravity: [
-    [/\bultra\b/i, 250],
-    [/\benterprise\b/i, 60],
-    [/\b(team|business)\b/i, 30],
-    [/\bpro\b/i, 20],
-    [/\b(free|standard|individual)\b/i, 4],
-  ],
-  kimi: [
-    [/\bvivace\b/i, 199],
-    [/\ballegro\b/i, 99],
-    [/\ballegretto\b/i, 39],
-    [/\b(moderato|pro|plus)\b/i, 19],
-    [/\b(andante|basic)\b/i, 10],
-    [/\bfree\b/i, 4],
-  ],
-};
-
 /** Baseline paid plan monthly price (USD) per provider. */
 export const PROVIDER_BASELINE_USD: Record<string, number> = {
   claude: 20,
@@ -148,24 +102,6 @@ export function estimatePlanWeight(provider: string, plan?: string): number | un
     const n = Number(explicit[1]);
     const base = PROVIDER_BASELINE_USD[provider.toLowerCase()] ?? 20;
     if (Number.isFinite(n) && n > 0) return Math.max(0.01, round2(n / base));
-  }
-  return undefined;
-}
-
-/** Estimates the monthly retail USD price of a subscription plan tier, or
- * undefined when the plan is absent or unrecognized. */
-export function estimatePlanUsd(provider: string, plan?: string): number | undefined {
-  if (!plan) return undefined;
-  const norm = plan.trim().toLowerCase().replace(/[_-]+/g, ' ');
-  if (!norm) return undefined;
-  const rules = PLAN_USD[provider.toLowerCase()];
-  if (rules) {
-    for (const [re, usd] of rules) if (re.test(norm)) return usd;
-  }
-  const explicit = /\$\s*(\d+(?:\.\d+)?)/.exec(norm);
-  if (explicit) {
-    const n = Number(explicit[1]);
-    if (Number.isFinite(n) && n > 0) return n;
   }
   return undefined;
 }

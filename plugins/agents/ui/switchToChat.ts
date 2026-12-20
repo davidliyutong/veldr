@@ -27,6 +27,7 @@ import { commandWindow } from '@workspace/ui/window';
 // agent gone; each step that fails says which and why.
 import { captureWrite, writeClaims } from '@host/writeContext';
 import { findLeaf, isTerminalLeaf } from '@host/layout';
+import { onHubActivation } from '@host/registry';
 import { captureServiceTarget } from '@host/actionContext';
 import { actions } from '@host/workspace';
 import { screenShowsMenu } from '@workspace/session-views/terminalPreview/screenMenu';
@@ -255,6 +256,8 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
   };
   const stopTerms = useTerms.subscribe(observe);
   const stopStore = useStore.subscribe(checkRetired);
+  const stopChat = onHubActivation(ChatImportService.pluginId, checkRetired);
+  const stopAgents = onHubActivation('agents', checkRetired);
   try {
     if (!matches() || !sameProgram()) return;
     const chatImport = receiver.peek() ?? (await receiver.resolve(retire.signal));
@@ -323,6 +326,8 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
   } finally {
     stopTerms();
     stopStore();
+    stopChat();
+    stopAgents();
     claim.release();
   }
 }

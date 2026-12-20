@@ -1,3 +1,4 @@
+import { pricingWrite } from '../../pricing/shared/index.ts';
 import { machineWorker } from '../../../backend/machine/state-worker.ts';
 import { StateWorker } from '../../../backend/shared/lib/state-worker.ts';
 import type { CacheWorkerData, cacheOperations } from './cache.ts';
@@ -14,8 +15,9 @@ export class CacheWorker {
     this.life = life;
   }
 
-  charges(batch: import('./charges.ts').ChargeBatch, signal: AbortSignal) {
-    return this.worker.request('charges', signal, batch);
+  async charges(batch: import('./charges.ts').ChargeBatch, signal: AbortSignal) {
+    if (!batch.save) return this.worker.request('charges', signal, batch);
+    return pricingWrite(signal, (cancelled) => this.worker.write('charges', signal, { ...batch, cancelled }));
   }
   state(signal: AbortSignal) {
     return this.worker.request('state', signal);

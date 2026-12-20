@@ -8,9 +8,27 @@ import { t } from '@host/i18n';
 import * as L from '@host/layout';
 import type { LazyPluginStub } from '@host/manifest';
 import { browserMessage, hostPort, openBrowserWebLink } from './api';
-import { appIconComponent } from './appIcons';
-import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './view';
-import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './webApps';
+import { WebAppsService } from '@host/contracts';
+import { serviceRegistry, useService, useServiceValue } from '@host/services';
+import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView } from './view';
+function onWebAppsChange(fn: () => void) {
+  let unsubscribe = serviceRegistry.get(WebAppsService)?.subscribe(fn);
+  const off = serviceRegistry.subscribe(WebAppsService, (next) => {
+    unsubscribe?.();
+    unsubscribe = next?.subscribe(fn);
+    fn();
+  });
+  return () => {
+    off();
+    unsubscribe?.();
+  };
+}
+
+export function useBrowserTabIndicator(_m: string, view: L.PluginView) {
+  const catalog = useService(WebAppsService);
+  const profile = useServiceValue(catalog?.store, () => catalog?.profile(catalog.profileId(view)));
+  return profile && hostCaps().webApps ? { color: profile.color, title: profile.name } : undefined;
+}
 
 /** The focused pane of the tab shown, when it is a browser pane. */
 export function focusedBrowser(): { m: string; id: string } | undefined {
@@ -22,7 +40,7 @@ export function focusedBrowser(): { m: string; id: string } | undefined {
 /** Title shown for a browser pane view (web app name, page title, URL host, or default). */
 export function pageTitle(view: L.PluginView): string {
   if (typeof view.app === 'string' && view.app) {
-    return resolveApp(view.app)?.name ?? t('browser.webApps.unknownAppTitle');
+    return serviceRegistry.get(WebAppsService)?.app(view.app)?.name ?? t('browser.unknownAppTitle');
   }
   if (typeof view.title === 'string' && view.title) return view.title;
   return typeof view.url === 'string' && view.url ? hostPort(view.url) : t('browser.title');
@@ -36,19 +54,12 @@ export const browserManifest = {
   activationEvents: ['onStartupFinished'],
   liveViews: true,
   overlays: [{ id: 'browser.layer' }],
-  settings: {
-    section: 'browser',
-    hasLayout: true,
-    hasPage: () => hostCaps().webApps,
-    aliases: ['webapps', 'webApps'],
-    items: [{ label: 'browser.webApps.settingsTitle', row: 'webApps', keywords: ['webapps', 'pwa'], visible: () => hostCaps().webApps }],
-  },
+  settings: { section: 'browser' },
   panels: [{ id: FORWARDS_PANEL, title: 'browser.forwardsPanel.title', icon: Network, command: BrowserCommand.Forwards }],
-  sidebar: [{ id: WEBAPPS_SIDEBAR, visible: () => hostCaps().webApps }],
   paneViews: {
     [BROWSER_VIEW]: {
       icon: Globe,
-      iconFor: (_m, v) => (typeof v.app === 'string' && v.app ? appIconComponent(resolveApp(v.app)) : undefined),
+      iconFor: (_m, v) => (typeof v.app === 'string' && v.app ? serviceRegistry.get(WebAppsService)?.icon(v.app) : undefined),
       title: (_m, v) => pageTitle(v),
       subscribe: onWebAppsChange,
       useTabIndicator: useBrowserTabIndicator,

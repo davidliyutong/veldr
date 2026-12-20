@@ -4,7 +4,7 @@
 // (what waits for it, by priority) and outbox (what it sent, and what became
 // of it), bounded per receiver and kept 7 days.
 import { randomBytes } from 'node:crypto';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import {
   MAX_MESSAGE_BYTES,
   MAX_MESSAGES_PER_AGENT,

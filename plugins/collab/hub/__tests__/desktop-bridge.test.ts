@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { OWNER_USER } from '../../../../backend/kernel/access/index.ts';
 import { channelPair } from '../../../../backend/kernel/channel.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
-import { buildCollabDesktopBrowserBridge } from '../../../../backend/hosts/common/collab-bridge.ts';
+import { buildCollabDesktopBrowserBridge } from '../bridges.ts';
 import type { DesktopControlMessage, DesktopRpcRequest } from '../../../../backend/hosts/desktop/control.ts';
 import { devicePrincipal, type BrowserTakeoverEvent } from '../../shared/types.ts';
 import { cleanAfterEach, collabHub, pairedPeer, type Who } from './collabFixture.ts';
@@ -13,9 +13,9 @@ const alice = pairedPeer('alice', 'dev_a');
 const bob = pairedPeer('bob', 'dev_b');
 const phone = pairedPeer('alice', 'dev_m', 'mobile');
 
-function testHub() {
+async function testHub() {
   const bridge = buildCollabDesktopBrowserBridge(undefined, { rpcTimeoutMs: 2000 });
-  const h = collabHub(cleanups, {
+  const h = await collabHub(cleanups, {
     hubId: 'hub_desktop',
     browser: bridge,
     browserCdp: bridge,
@@ -72,7 +72,7 @@ function testHub() {
 
 describe('a paired desktop browser control channel', () => {
   test('only a paired desktop device attaches one', async () => {
-    const { attach, bridge } = testHub();
+    const { attach, bridge } = await testHub();
     for (const peer of [phone, { desktop: false, remote: '127.0.0.1' }, { desktop: true }]) {
       expect((await attach(peer)).status).toBe(403);
     }
@@ -84,7 +84,7 @@ describe('a paired desktop browser control channel', () => {
     [{ desktop: false, remote: '127.0.0.1', deviceId: 'dev_legacy', deviceClass: 'desktop' }, OWNER_USER, 'owner-legacy'],
   ] as const) {
     test(`routes calls and takeover events for ${name} to ${owner} until disconnect`, async () => {
-      const { attach, bridge, read } = testHub();
+      const { attach, bridge, read } = await testHub();
       const events: { event: BrowserTakeoverEvent; owner?: string }[] = [];
       bridge.onTakeoverEvent?.((event, owner) => events.push({ event, owner }));
       expect(bridge.isConnected()).toBe(false);
@@ -111,7 +111,7 @@ describe('a paired desktop browser control channel', () => {
   }
 
   test("an agent's approved browser action reaches the paired desktop over its channel", async () => {
-    const { attach, service, json, call } = testHub();
+    const { attach, service, json, call } = await testHub();
     const app = await attach(alice, 'alice-laptop');
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     const registered = await json('POST', '/api/p/collab/sessions', alice, {
@@ -136,7 +136,7 @@ describe('a paired desktop browser control channel', () => {
   });
 
   test('device replacement, exact device routing and fallback to the latest desktop of one user', async () => {
-    const { attach, bridge, read } = testHub();
+    const { attach, bridge, read } = await testHub();
     const first = await attach(alice, 'first');
     await attach(alice, 'again');
     await first.closed;
@@ -151,7 +151,7 @@ describe('a paired desktop browser control channel', () => {
   });
 
   test('an unattributed call reaches no desktop while multiple owners are attached', async () => {
-    const { attach, bridge, read } = testHub();
+    const { attach, bridge, read } = await testHub();
     const a = await attach(alice, 'alice');
     const b = await attach(bob, 'bob');
     expect(bridge.isConnected()).toBe(false);
@@ -163,7 +163,7 @@ describe('a paired desktop browser control channel', () => {
   });
 
   test('an answer settles only a call of the channel it came on', async () => {
-    const { attach, read } = testHub();
+    const { attach, read } = await testHub();
     const forger = await attach(alice);
     const real = await attach(pairedPeer('alice', 'dev_real'));
     const waiting = read();

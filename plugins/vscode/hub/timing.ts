@@ -62,4 +62,4 @@ export const DEFAULT_TIMING: Timing = {
   bridgeWriteMs: 10_000,
 };
 
-export { parseDuration } from '../../../backend/shared/lib/times.ts';
+export { parseDuration } from '../../../backend/plugin-api/async.ts';

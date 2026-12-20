@@ -33,7 +33,7 @@ import { useStore } from '../../../../renderer/src/state/store';
 import { FakeHub, settle } from '@test/hub';
 import { storage } from '@workspace/client-core/brand';
 import { followPinned, keepPinned, MAX_PINNED, pinnedResult, RESULT_VIEW } from '../pinned';
-import { resultPaneView } from '../ResultPane';
+import { ResultPane } from '../ResultPane';
 import { resultTitle } from '../resultView';
 
 const view = { width: 1000, height: 800 };
@@ -547,7 +547,7 @@ describe('result overlay and dictation HUD', () => {
       // The pane shows it, with Copy; one this browser does not keep says so.
       await act(async () => {
         root.render(
-          createElement(resultPaneView.component, {
+          createElement(ResultPane, {
             m: 'm1',
             pane: `view:${opts.id}`,
             view: { id: opts.id, plugin: 'ai', kind: RESULT_VIEW, task: 'explain' },
@@ -561,7 +561,7 @@ describe('result overlay and dictation HUD', () => {
       );
       await act(async () => {
         root.render(
-          createElement(resultPaneView.component, {
+          createElement(ResultPane, {
             m: 'm1',
             pane: 'view:elsewhere',
             view: { id: 'elsewhere', plugin: 'ai', kind: RESULT_VIEW, task: 'explain' },
@@ -653,7 +653,7 @@ describe('language picker', () => {
     const saved = useSettings.getState();
     const put = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
       const { key, value } = JSON.parse(String(init?.body));
-      return Response.json({ values: { ...useSettings.getState().values, [key]: { value, source: 'global' } }, problems: [] });
+      return Response.json({ defsRev: 0, values: { ...useSettings.getState().values, [key]: { value, source: 'global' } }, problems: [] });
     });
     try {
       useSettings.setState({
@@ -684,7 +684,7 @@ describe('language picker', () => {
         [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.includes('Japanese'))!.click();
       });
       expect(put).toHaveBeenCalledWith(
-        '/api/settings',
+        '/api/ui/settings',
         expect.objectContaining({ method: 'PUT', body: JSON.stringify({ key: 'ai.translate.defaultLanguage', value: 'ja' }) }),
       );
       expect(host.querySelector('.ai-translate-status')!.textContent).toBe('Japanese');
@@ -698,7 +698,7 @@ describe('language picker', () => {
         field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       });
       expect(put).toHaveBeenLastCalledWith(
-        '/api/settings',
+        '/api/ui/settings',
         expect.objectContaining({ method: 'PUT', body: JSON.stringify({ key: 'ai.translate.defaultLanguage', value: 'gsw' }) }),
       );
       // A different window changes the language while the menu is open.

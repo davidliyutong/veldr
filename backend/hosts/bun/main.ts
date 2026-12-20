@@ -16,10 +16,10 @@
 import 'reflect-metadata';
 import { posix } from 'node:path';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
-import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
+import { dropForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 
-const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices|cloud [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop|migrate-terminal-core] [flags] | mcp [flags] | version`;
+const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices|cloud [flags] | plugin [command] [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop|migrate-terminal-core] [flags] | mcp [flags] | version`;
 const MCP_LINK_NAME = `${SLUG}-mcp`;
 
 function isMcpLink(argv0: string): boolean {
@@ -27,12 +27,7 @@ function isMcpLink(argv0: string): boolean {
   return b === MCP_LINK_NAME || b.startsWith(`${MCP_LINK_NAME}-`);
 }
 
-function dropForeignRuntimeVars(env: NodeJS.ProcessEnv = process.env): void {
-  for (const k of Object.keys(env)) if (isForeignRuntimeVar(k)) delete env[k];
-}
-
 async function main(argv: string[]): Promise<void> {
-  // Nothing this process starts gets them (machine/self.ts).
   dropForeignRuntimeVars();
   // Started by the stable link <data dir>/bin/<slug>-mcp (or a platform's
   // link beside it): the vault's MCP server. process.argv0 is the name the
@@ -56,6 +51,14 @@ async function main(argv: string[]): Promise<void> {
     case 'serve': {
       const { serve } = await import('./serve.ts');
       return serve(argv);
+    }
+    case 'plugin': {
+      const { pluginCommand } = await import('./plugin-cli.ts');
+      process.exit(await pluginCommand(argv));
+    }
+    case 'extension-host': {
+      await import('../common/extension-main.ts');
+      return;
     }
     case 'desktop': {
       const { desktopServe } = await import('./desktop.ts');

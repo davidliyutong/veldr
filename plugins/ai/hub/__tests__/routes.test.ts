@@ -1,3 +1,6 @@
+import { priceProvider } from '../../../pricing/tests/fixtures/provider.ts';
+import { registry as registryToken } from '../../../providers/hub/contract.ts';
+import { withDependencies } from '../../../../backend/kernel/testing.ts';
 import { fixturePricing } from '../../../../backend/shared/testdata/pricing.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -9,7 +12,7 @@ import { Fail } from '../../../../backend/kernel/fail.ts';
 import { closeStream } from '../../../../backend/kernel/machines/transport/session.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import {
   agentDialer,
@@ -26,7 +29,7 @@ import {
 } from '../../../../backend/kernel/testing.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import type { Channel, ChannelHandlers } from '../../../../backend/kernel/channel.ts';
-import { aiFeature, type AiOptions } from '../index.ts';
+import { aiPlugin, type AiOptions } from '../index.ts';
 import { RUNTIME_ABI_VERSION, type CatalogModel } from '../../../../backend/shared/artifacts/model-catalog.ts';
 import { detectHostAiRuntimePlatform, type AiRuntimeRelease } from '../../../../backend/shared/ai-runtime/manifest.ts';
 import { SLUG } from '../../../../backend/shared/lib/brand.ts';
@@ -36,12 +39,12 @@ import type { SubscriptionRunner } from '../../shared/providers/subscription.ts'
 import { fimSessionKey } from '../routes.ts';
 import { AiStore, MemoryAiStore } from '../store.ts';
 import { WorkerAiStore } from '../store-worker.ts';
-import { AI_PURPOSES, AI_TEXT_TASKS } from '../../shared/settings.ts';
-import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
+import { AI_TEXT_TASKS } from '../../shared/settings.ts';
+import { type ActivePricing, type PricingService } from '../../../pricing/hub/contract.ts';
 import { pricingKey } from '../../../pricing/shared/index.ts';
 
 import { providerEditPath } from '../../../providers/shared/contract.ts';
-import { providersFeature } from '../../../providers/hub/index.ts';
+import { providersPlugin } from '../../../providers/hub/index.ts';
 import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
 import type { Registry } from '../../../providers/hub/registry.ts';
 
@@ -119,45 +122,45 @@ function makeStubRuntime(initial: RuntimeInstallStatus['state'] = 'not_installed
   };
 }
 
-function refreshModels(h: ReturnType<typeof makeAiHub>, kind: string) {
+function refreshModels(h: Awaited<ReturnType<typeof makeAiHub>>, kind: string) {
   const entry = h.registry.view(h.registry.get(kind)!);
   return h.request('POST', '/api/p/providers' + providerEditPath(entry, '/models'), { body: '{}' });
 }
 
 const makePricingService = (getActive: () => ActivePricing): PricingService => ({
   scope: () => '00000000-0000-4000-8000-000000000001',
-  enabled: () => getActive().enabled,
   active: getActive,
-  aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(getActive(), provider, model, inputTokens, outputTokens),
   onChanged: () => () => {},
 });
 
 const defaultActive: ActivePricing = {
   enabled: true,
+  binding: 1,
+  signal: new AbortController().signal,
   snapshot: fixturePricing,
   ...pricingKey(fixturePricing),
   version: fixturePricing.version,
 };
 
-function makeAiHub(o: {
+async function makeAiHub(o: {
   enabled?: boolean;
   settings?: Record<string, string | boolean>;
   /** API providers' keys, by type (openai, anthropic). */
   keys?: Record<string, string>;
-  ai?: Partial<AiOptions>;
+  ai?: Partial<AiOptions> & { pricing?: PricingService };
   dial?: ReturnType<typeof agentDialer>;
-}): TestHub & { settingsStore: Settings; registry: Registry; close: () => Promise<void> } {
-  const providers = providersFeature({ purposes: AI_PURPOSES, fetch: o.ai?.fetch, cache: new MemoryModelCache() });
+}): Promise<TestHub & { settingsStore: Settings; registry: Registry; close: () => Promise<void> }> {
+  const providers = providersPlugin({ fetch: o.ai?.fetch, cache: new MemoryModelCache() });
   const useStubRuntime = !o.ai?.runtime && !o.ai?.runtimeCacheDir && o.ai?.runtimeDir === undefined;
-  const feature = aiFeature({
+  const feature = aiPlugin({
     store: new MemoryAiStore(),
-    pricing: makePricingService(() => defaultActive),
+    offline: false,
     ...(useStubRuntime ? { runtime: makeStubRuntime() } : {}),
     ...o.ai,
-    registry: providers.registry,
   });
-  const modules = hubModules([providers, feature]);
-  const settingsStore = new Settings('', { modules });
+  const features = withDependencies([providers, feature, priceProvider(o.ai?.pricing ?? makePricingService(() => defaultActive))]);
+  const catalog = catalogModules(features);
+  const settingsStore = new Settings('', { catalog });
   settingsStore.set('plugins.ai.enabled', '', o.enabled ?? true);
   const audit = memoryAudit();
   const machines = testMachines([localSpec()], { dial: o.dial });
@@ -167,9 +170,10 @@ function makeAiHub(o: {
     logger: discard,
     machines,
     settings: settingsStore,
-    features: [providers, feature],
+    catalog: features,
   });
-  const registry = providers.registry();
+  await hub.ready;
+  const registry = hub.plugins.optional(registryToken).current() as Registry;
   for (const type of ['openai', 'anthropic'] as const) {
     const apiKey = o.keys?.[type];
     if (apiKey) expect(registry.create({ type, name: type, apiKey }).id).toBe(type);
@@ -178,7 +182,8 @@ function makeAiHub(o: {
   const stop = running(hub);
   return {
     hub,
-    settings: {},
+    settings: settingsStore,
+    subjects: new Set(['ai']),
     settingsStore,
     registry,
     audit,
@@ -278,7 +283,7 @@ function providerReview(label: string) {
 
 describe('AI feature routes & security guardrails', () => {
   test('is default-off and answers 404 plugin_disabled on every route while off', async () => {
-    const h = makeAiHub({ enabled: false });
+    const h = await makeAiHub({ enabled: false });
     try {
       for (const [method, path, body] of [
         ['GET', '/api/p/ai/status'],
@@ -291,7 +296,7 @@ describe('AI feature routes & security guardrails', () => {
         ['POST', '/api/p/ai/runtime/install'],
         ['DELETE', '/api/p/ai/runtime/install'],
         ['DELETE', '/api/p/ai/runtime'],
-        ['GET', '/api/p/ai/speech/ws'],
+        ['GET', '/api/ui/p/ai/speech/ws'],
       ] as const) {
         const res = await h.request(method, path, body ? { body } : undefined);
         expect(res.status).toBe(404);
@@ -303,9 +308,9 @@ describe('AI feature routes & security guardrails', () => {
   });
 
   test('checks origins for mutating routes and speech', async () => {
-    const h = makeAiHub({});
+    const h = await makeAiHub({});
     try {
-      const { problems } = await checkGuarded(h, { machine: 'local', writableGET: ['GET /api/p/ai/speech/ws'] });
+      const { problems } = await checkGuarded(h, { machine: 'local', writableGET: ['GET /api/ui/p/ai/speech/ws'] });
       expect(problems).toEqual([]);
     } finally {
       await h.close();
@@ -314,7 +319,7 @@ describe('AI feature routes & security guardrails', () => {
 
   test("dictation habits: each user's own, and carried into that user's polish", async () => {
     const sent: string[] = [];
-    const h = makeAiHub({
+    const h = await makeAiHub({
       keys: { openai: 'sk-test' },
       ai: {
         fetch: async (_url, init) => {
@@ -385,7 +390,7 @@ describe('AI feature routes & security guardrails', () => {
   });
 
   test('enforces 413 too_large for body and per-field caps, and 400 bad_request for invalid inputs', async () => {
-    const h = makeAiHub({
+    const h = await makeAiHub({
       keys: { openai: 'sk-test' },
       ai: { fetch: async () => new Response(JSON.stringify({ output_text: 'ok' }), { status: 200 }) },
       settings: {
@@ -462,12 +467,14 @@ describe('AI feature routes & security guardrails', () => {
     const first = price();
     const second = price(12);
     let active = first;
-    const h = makeAiHub({
+    const h = await makeAiHub({
       keys: { openai: 'fixture' },
       settings: { 'purpose.ai.explain': 'openai/gpt-5.99' },
       ai: {
         pricing: makePricingService(() => ({
           enabled: true,
+          binding: 1,
+          signal: new AbortController().signal,
           snapshot: active,
           key: active.version,
           version: active.version,
@@ -499,6 +506,61 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
+  test('withdrawal discards a quote while a provider runs and preserves prior charges', async () => {
+    const entered = Promise.withResolvers<void>();
+    const old = Promise.withResolvers<void>();
+    let calls = 0;
+    const h = await makeAiHub({
+      keys: { openai: 'fixture' },
+      settings: { 'purpose.ai.explain': 'openai/custom-test-model' },
+      ai: {
+        pricing: makePricingService(() => ({
+          ...defaultActive,
+          own: { 'custom-test-model': { inputMax: null, input: 20, cached: 0, output: 40 } },
+        })),
+        fetch: async () => {
+          if (++calls === 2) {
+            entered.resolve();
+            await old.promise;
+          }
+          return Response.json({ model: 'custom-test-model', output_text: 'ok', usage: { input_tokens: 100, output_tokens: 50 } });
+        },
+      },
+    });
+    const enable = async (on: boolean) => {
+      h.settings.set('plugins.pricing.enabled', '', on);
+      await h.hub.plugins.idle();
+    };
+    const run = async () => {
+      const res = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'test' }) });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ text: 'ok' });
+    };
+    const usage = async () => (await h.request('GET', '/api/p/ai/usage?range=all')).json();
+    try {
+      await run();
+      expect(await usage()).toMatchObject({ totals: { requests: 1, costUsdMicros: 4000 } });
+      const during = run();
+      await entered.promise;
+      await enable(false);
+      old.resolve();
+      await during;
+      expect(await usage()).toMatchObject({
+        totals: {
+          requests: 2,
+          costUsdMicros: 4000,
+          costs: expect.arrayContaining([expect.objectContaining({ status: 'missing_price', requests: 1, costUsdMicros: 0 })]),
+        },
+      });
+      await enable(true);
+      await run();
+      expect(await usage()).toMatchObject({ totals: { requests: 3, costUsdMicros: 12000 } });
+    } finally {
+      old.resolve();
+      await h.close();
+    }
+  });
+
   test('records tokens with missing_price when pricing is disabled and applies custom user prices when enabled', async () => {
     let pricingState: ActivePricing = { enabled: false, key: 'disabled', version: '', revision: '' };
     let changed = () => {};
@@ -509,7 +571,7 @@ describe('AI feature routes & security guardrails', () => {
         changed = () => {};
       };
     };
-    const h = makeAiHub({
+    const h = await makeAiHub({
       keys: { openai: 'fixture' },
       settings: { 'purpose.ai.explain': 'openai/custom-test-model' },
       ai: {
@@ -544,6 +606,8 @@ describe('AI feature routes & security guardrails', () => {
       // With pricing enabled and custom user prices: run uses active.own rates (100 * 20 + 50 * 40 = 4000 micros).
       pricingState = {
         enabled: true,
+        binding: 1,
+        signal: new AbortController().signal,
         snapshot: fixturePricing,
         own: { 'custom-test-model': { inputMax: null, input: 20, cached: 0, output: 40 } },
         key: `${fixturePricing.version}"own-test"`,
@@ -572,6 +636,8 @@ describe('AI feature routes & security guardrails', () => {
       // Updating custom rates records a separate row under the new revision instead of merging into rev-own-test.
       pricingState = {
         enabled: true,
+        binding: 1,
+        signal: new AbortController().signal,
         snapshot: fixturePricing,
         own: { 'custom-test-model': { inputMax: null, input: 30, cached: 0, output: 60 } },
         key: `${fixturePricing.version}"own-test-2"`,
@@ -609,7 +675,7 @@ describe('AI feature routes & security guardrails', () => {
   test('executes explain/review/cache routes, records non-zero cost, skips usage/audit for cacheOnly, and logs metadata-only audit', async () => {
     const secretPrompt = 'UNIQUE_SENSITIVE_CODE_SNIPPET_99123';
     const secretOutput = 'UNIQUE_RESPONSE_TEXT_88412';
-    const h = makeAiHub({
+    const h = await makeAiHub({
       keys: { openai: 'sk-super-secret-key-value' },
       ai: {
         fetch: async (_url, init) => {
@@ -725,7 +791,7 @@ describe('AI feature routes & security guardrails', () => {
   test('a task runs on its backup when its own model cannot be used or fails, and only then', async () => {
     let openaiDown = true;
     const calls: string[] = [];
-    const h = makeAiHub({
+    const h = await makeAiHub({
       keys: { openai: 'sk-oa-0123456789abcd', anthropic: 'sk-ant-0123456789abcd' },
       ai: {
         fetch: async (url, init) => {
@@ -885,11 +951,11 @@ describe('AI feature routes & security guardrails', () => {
       },
       close: async () => {},
     };
-    const h = makeAiHub({
+    const h = await makeAiHub({
       dial,
       keys: { anthropic: 'sk-ant-test' },
       ai: {
-        subscriptions: fakeSubs,
+        createRunner: () => fakeSubs,
         limits: { maxCloudConcurrent: 1, maxSubscriptionConcurrent: 1 },
         fetch: async () => {
           calls++;
@@ -946,7 +1012,7 @@ describe('AI feature routes & security guardrails', () => {
     const gitCalls: GitCall[] = [];
     const dial = stagedGit('feat/ABC-12', gitCalls);
     const sent: Array<{ instructions: string; input: Array<{ content: Array<{ text: string }> }> }> = [];
-    const h = makeAiHub({
+    const h = await makeAiHub({
       dial,
       keys: { openai: 'sk-test' },
       ai: {
@@ -1023,7 +1089,7 @@ describe('AI feature routes & security guardrails', () => {
       },
       close: async () => {},
     };
-    const h = makeAiHub({ ai: { subscriptions: subs }, settings: { 'purpose.ai.explain': 'claude/sonnet' } });
+    const h = await makeAiHub({ ai: { createRunner: () => subs }, settings: { 'purpose.ai.explain': 'claude/sonnet' } });
     try {
       const res = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'x' }) });
       expect(res.status).toBe(429);
@@ -1060,9 +1126,9 @@ describe('AI feature routes & security guardrails', () => {
       close: async () => {},
     };
     const fetched: string[] = [];
-    const h = makeAiHub({
+    const h = await makeAiHub({
       ai: {
-        subscriptions: subs,
+        createRunner: () => subs,
         fetch: async (url) => {
           fetched.push(String(url));
           return new Response('{}', { status: 500 });
@@ -1132,8 +1198,8 @@ describe('AI feature routes & security guardrails', () => {
       run: async () => ({ text: 'ok', model: 'haiku' }),
       close: async () => {},
     };
-    const h = makeAiHub({
-      ai: { subscriptions: subs },
+    const h = await makeAiHub({
+      ai: { createRunner: () => subs },
       settings: {
         'purpose.ai.commit': 'claude/haiku',
         'purpose.ai.review': 'claude/haiku',
@@ -1176,7 +1242,7 @@ describe('AI feature routes & security guardrails', () => {
       run: async () => ({ text: '', model: '' }),
       close: async () => {},
     };
-    const h = makeAiHub({ ai: { subscriptions: subs } });
+    const h = await makeAiHub({ ai: { createRunner: () => subs } });
     try {
       type List = { models: { id: string }[]; fetchedAt?: string };
       const before = await h.request('GET', '/api/p/providers/claude/models');
@@ -1209,7 +1275,7 @@ describe('AI feature routes & security guardrails', () => {
         await new Promise<void>(() => {});
       },
     });
-    const h = makeAiHub({
+    const h = await makeAiHub({
       dial: slowGitDial,
       keys: { openai: 'sk-test' },
       ai: {
@@ -1263,7 +1329,7 @@ describe('AI feature routes & security guardrails', () => {
 
   test('a translation asks the provider for the target language by name, with the task beside the text and its syntax', async () => {
     const bodies: { instructions?: string; input?: unknown }[] = [];
-    const h = makeAiHub({
+    const h = await makeAiHub({
       keys: { openai: 'sk-test' },
       ai: {
         fetch: async (_url, init) => {
@@ -1334,7 +1400,7 @@ describe('AI feature routes & security guardrails', () => {
        process.stdin.on('end',()=>process.exit(0));`,
     );
 
-    const h = makeAiHub({
+    const h = await makeAiHub({
       ai: {
         modelsDir: join(dir, 'models'),
         modelCatalog: catalog,
@@ -1405,7 +1471,7 @@ describe('AI feature routes & security guardrails', () => {
 
       const wsMessages: Array<Record<string, unknown>> = [];
       let wsHandlers: ChannelHandlers | undefined;
-      const wsRes = await h.request('GET', '/api/p/ai/speech/ws', {
+      const wsRes = await h.request('GET', '/api/ui/p/ai/speech/ws', {
         upgrade: (open) => {
           const ch: Channel = {
             send: (d) => wsMessages.push(JSON.parse(String(d)) as Record<string, unknown>),
@@ -1440,11 +1506,11 @@ describe('AI feature routes & security guardrails', () => {
   });
 
   test('serves Hub-managed AI runtime install, cancel, remove and status routes with audit', async () => {
-    const h = makeAiHub({ ai: { runtime: makeStubRuntime('not_installed') } });
-    const installedHub = makeAiHub({ ai: { runtime: makeStubRuntime('installed') } });
-    const bundledHub = makeAiHub({ ai: { runtime: makeStubRuntime('bundled') } });
+    const h = await makeAiHub({ ai: { runtime: makeStubRuntime('not_installed') } });
+    const installedHub = await makeAiHub({ ai: { runtime: makeStubRuntime('installed') } });
+    const bundledHub = await makeAiHub({ ai: { runtime: makeStubRuntime('bundled') } });
     const dir = tempDir('ai-rt-offline-');
-    const realOfflineHub = makeAiHub({
+    const realOfflineHub = await makeAiHub({
       ai: { runtimeDir: '', runtimeCacheDir: join(dir, 'rt-cache'), offline: true },
     });
     try {
@@ -1482,7 +1548,7 @@ describe('AI feature routes & security guardrails', () => {
       expect((await bundledHub.request('POST', '/api/p/ai/runtime/install')).status).toBe(409);
       expect((await bundledHub.request('DELETE', '/api/p/ai/runtime')).status).toBe(409);
 
-      // Real RuntimeManager wired into aiFeature exposes status and refuses offline install without seeds.
+      // Real RuntimeManager wired into aiPlugin exposes status and refuses offline install without seeds.
       const realStatus = (await (await realOfflineHub.request('GET', '/api/p/ai/status')).json()) as {
         runtime: RuntimeInstallStatus;
       };
@@ -1541,7 +1607,7 @@ describe('AI feature routes & security guardrails', () => {
        const timers = new Map<number, ReturnType<typeof setInterval>>();`,
     );
 
-    const h = makeAiHub({
+    const h = await makeAiHub({
       ai: {
         modelsDir: join(dir, 'models'),
         modelCatalog: catalog,
@@ -1591,7 +1657,7 @@ describe('AI feature routes & security guardrails', () => {
   test('propagates non-2xx errors when clearing dictation habits or review cache fails or times out', async () => {
     // 1) Worker timeout -> 504 timeout on both DELETE /dictation/habits and DELETE /cache (never 200 removed: 0).
     const hangingWorker = {
-      request: (_op: string, signal: AbortSignal) =>
+      write: (_op: string, signal: AbortSignal) =>
         new Promise<never>((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason ?? new DOMException('Timed out', 'TimeoutError')), { once: true });
         }),
@@ -1601,7 +1667,7 @@ describe('AI feature routes & security guardrails', () => {
       timeoutMs: 25,
       worker: hangingWorker as unknown as NonNullable<ConstructorParameters<typeof WorkerAiStore>[3]>['worker'],
     });
-    const hTimeout = makeAiHub({ ai: { store: timedStore } });
+    const hTimeout = await makeAiHub({ ai: { store: timedStore } });
 
     // 2) DB write failure -> 500 io, existing habits stay intact and audit records error.
     const backing = new MemoryAiStore();
@@ -1611,13 +1677,13 @@ describe('AI feature routes & security guardrails', () => {
     };
     backing.clearHabits = failWrite;
     backing.clearCache = failWrite;
-    const hFail = makeAiHub({ ai: { store: backing, now: () => 2000 } });
+    const hFail = await makeAiHub({ ai: { store: backing, now: () => 2000 } });
 
     // 3) Real SQLite AiStore pointing at an unusable path -> 500 io.
     const dir = tempDir('ai-clear-fail-');
     const dirAsDb = join(dir, 'not-a-db');
     mkdirSync(dirAsDb);
-    const hSqlite = makeAiHub({ ai: { store: new AiStore(dirAsDb, () => {}) } });
+    const hSqlite = await makeAiHub({ ai: { store: new AiStore(dirAsDb, () => {}) } });
 
     try {
       for (const [hub, status, error] of [
@@ -1759,14 +1825,14 @@ describe('AI feature routes & security guardrails', () => {
       close: async () => {},
     };
 
-    const h = makeAiHub({
+    const h = await makeAiHub({
       ai: {
         modelsDir: join(dir, 'models'),
         modelCatalog: catalog,
         llamaBin: process.execPath,
         llamaArgs: ['run', llamaScript],
         fetch: providerFetch,
-        subscriptions: subs,
+        createRunner: () => subs,
       },
       keys: { openai: 'sk-oa-0123456789abcd', anthropic: 'sk-ant-0123456789abcd' },
     });
@@ -1889,7 +1955,7 @@ describe('AI feature routes & security guardrails', () => {
       close: async () => {},
     };
 
-    const h = makeAiHub({ dial, ai: { subscriptions: subs } });
+    const h = await makeAiHub({ dial, ai: { createRunner: () => subs } });
     try {
       await waitFor('local machine ready', () => h.hub.machines.get('local')?.state().status === 'ready');
 
@@ -2057,7 +2123,7 @@ test('onDepsChange syncs installed runtimeDir to stop stale workers, cancels sta
   let holdV2Gate = Promise.withResolvers<void>();
   let v2FetchAborted = false;
 
-  const h = makeAiHub({
+  const h = await makeAiHub({
     settings: { 'purpose.ai.complete': localFim },
     ai: {
       runtimeDir: '',
@@ -2066,7 +2132,7 @@ test('onDepsChange syncs installed runtimeDir to stop stale workers, cancels sta
       modelCatalog: catalog,
       llamaBin: process.execPath,
       llamaArgs: ['run', llamaScript],
-      subscriptions: subs,
+      createRunner: () => subs,
       resolveAiRuntime: () => currentRel,
       resolveSubscriptionGates: () => gates,
       onDepsChange: (fn) => {
@@ -2206,7 +2272,7 @@ test('onDepsChange cancels stale in-flight model downloads when the model catalo
       { status: 200 },
     );
 
-  const h = makeAiHub({
+  const h = await makeAiHub({
     ai: {
       modelsDir: join(dir, 'models'),
       resolveModelCatalog: () => currentCatalog,

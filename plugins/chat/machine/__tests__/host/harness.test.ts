@@ -119,7 +119,12 @@ describe('chat host harness compilation across sleep/wake and managed disable', 
     await att.until((e) => e.t === chat.EventType.Turn && e.state === chat.TurnState.End);
 
     // 3. Disable Managed Config (stop running managed chat, then wake with managed: { enabled: false, version: '' }).
-    const closeRes = await h.request({ op: chat.Op.Close, chat: id });
+    const closeManaged = (workspaceId: string, expected: string) =>
+      h.request({ op: chat.Op.CloseManaged, chat: id, workspaceId, managed: { enabled: true, version: expected } });
+    expect((await closeManaged('ws-other', version)).error?.code).toBe(chat.Code.Ended);
+    expect((await closeManaged('ws-alpha', 'v2-1234abcd')).error?.code).toBe(chat.Code.Ended);
+    expect((await chatSnapshot(h, id))?.managedVersion).toBe(version);
+    const closeRes = await closeManaged('ws-alpha', version);
     expect(closeRes.ok).toBe(true);
     expect(
       await att.command({

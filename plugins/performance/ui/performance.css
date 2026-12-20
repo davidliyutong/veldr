@@ -5,20 +5,6 @@
   max-width: 36rem;
   font-variant-numeric: tabular-nums;
 }
-.perf-facts {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 4px 24px;
-  margin: 4px 0;
-  font-size: var(--fs-md);
-  font-variant-numeric: tabular-nums;
-}
-.perf-facts dt {
-  color: var(--fg-dim);
-}
-.perf-facts dd {
-  margin: 0;
-}
 .perf-heading {
   display: flex;
   align-items: center;

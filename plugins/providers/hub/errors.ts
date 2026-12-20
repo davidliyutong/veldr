@@ -5,27 +5,10 @@
 // looks like a key. The code is translated by the web UI (codes, not
 // prose); the endpoint's message is the endpoint's text, shown as it is
 // after the translation.
-import { readBoundedText } from '../../../backend/shared/lib/response-body.ts';
-import { Fail, type FailBody } from '../../../backend/kernel/fail.ts';
-import { sanitize } from '../../../backend/shared/lib/redact.ts';
+import { readBoundedText } from '../../../backend/plugin-api/network.ts';
+import { sanitize } from '../../../backend/plugin-api/log.ts';
 
-import type { ProviderInfo } from '../shared/contract.ts';
-export type { ProviderInfo } from '../shared/contract.ts';
-
-export class ProviderFail extends Fail {
-  readonly provider: ProviderInfo;
-
-  /** A failure with code and status of the entry and model provider names;
-   * detail is what the endpoint (or the network) said. */
-  constructor(code: string, status: number, provider: ProviderInfo = {}, o: { message?: string; detail?: string } = {}) {
-    super(code, status, o.message ?? code, { detail: o.detail });
-    this.provider = provider;
-  }
-
-  override body(): FailBody & { provider: ProviderInfo } {
-    return { ...super.body(), provider: this.provider };
-  }
-}
+import { ProviderFail, type ProviderInfo } from './contract.ts';
 
 /** The most of an error body read. */
 const MAX_ERROR_BODY = 16 << 10;

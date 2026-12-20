@@ -1,3 +1,4 @@
+import type { PluginView } from '../../core/layout';
 // Canonical cross-plugin ServiceToken contracts.
 // Strictly type-only imports plus token declarations: ZERO imports from
 // any plugin directory (../git, ../files, ../ai, ../databases, ../chat, etc.).
@@ -23,6 +24,33 @@ export interface ReadonlyServiceStore<T> {
   getState(): T;
   subscribe(listener: (state: T, prevState: T) => void): () => void;
 }
+
+// A shared layout names browser panes by ID. Only the local Web Apps
+// provider can resolve a named app to its address or profile.
+export const BROWSER_PLUGIN = 'browser';
+export const BROWSER_VIEW = 'page';
+export interface WebProfile {
+  id: string;
+  name: string;
+  color: string;
+}
+export const BrowserFramesService = pluginService<{ title(machine: string, id: string): string | undefined }>(BROWSER_PLUGIN, 'frames');
+export const WebAppsService = pluginService<{
+  store: ReadonlyServiceStore<{
+    profiles: readonly WebProfile[];
+    loaded: boolean;
+    deletedProfiles: Readonly<Record<string, true>>;
+  }>;
+  app(id: string): { id: string; name: string; url: string } | undefined;
+  icon(id: string): ComponentType<{ className?: string }>;
+  subscribe(fn: () => void): () => void;
+  profile(id?: string): WebProfile | undefined;
+  profileId(view: PluginView): string | undefined;
+  profileField(view: PluginView, next: string | undefined): string | undefined;
+  deleted(id: string): void;
+  clear(id: string, name: string): Promise<boolean>;
+  manage(app?: string): void;
+}>('webapps', 'catalog');
 
 // ---- TransfersService ----
 

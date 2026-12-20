@@ -75,27 +75,17 @@ interface Batch {
 
 export {
   Client,
-  Layer,
-  PNG_AREA,
   QUEUE,
-  SETTLE,
-  STATS_EVERY,
   TICK,
   VIDEO_IDLE,
-  VIDEO_MAX_SIDE,
-  VIDEO_MIN_SIDE,
-  VIDEO_MOTION_SHARE,
   VIDEO_MOTION_TICKS,
   VIDEO_RETRY,
-  VIDEO_RETRY_MAX,
   VIDEO_WARM,
   Win,
   type Capture,
-  type ClientConn,
   type FrameCost,
   type Msg,
   type Vid,
-  type WMOptions,
 } from './wm/model.ts';
 
 export class WindowManager {

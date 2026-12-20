@@ -302,7 +302,7 @@ import { refresh, repoKey, useGit } from '../state';
 import type { StatusFile } from '../api';
 import type { DiffView } from '../ops';
 import { savedSettingResponse } from '@test/settings';
-import { applySettings, useSettings } from '../../../../renderer/src/core/settings';
+import { useSettings } from '../../../../renderer/src/core/settings';
 import { MIXED_LINE_ENDINGS } from '@host/eol';
 import { addDiffGutterActions, createDiffEditor, type DiffGutterAction } from '../../../../renderer/src/editor/monaco';
 import { DIFF_FOLD, DIFF_INLINE, DIFF_WORD_WRAP, resetDiffPrefs, setDiffPref, currentDiffPrefs } from '../diffPrefs';
@@ -407,7 +407,7 @@ describe('DiffPane', () => {
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       const action = url.pathname.split('/').pop()!;
-      if (url.pathname === '/api/settings' && init?.method === 'PUT') {
+      if (url.pathname === '/api/ui/settings' && init?.method === 'PUT') {
         puts.push(JSON.parse(String(init.body)));
         return refuse ? new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }) : savedSettingResponse(init.body);
       }
@@ -761,7 +761,8 @@ describe('DiffPane', () => {
     const early = new Promise<Response>((resolve) => {
       finish = resolve;
     });
-    const saved = (value: boolean) => Response.json({ values: { [DIFF_WORD_WRAP]: { source: 'global', value } }, problems: [] });
+    const saved = (value: boolean) =>
+      Response.json({ defsRev: 0, values: { [DIFF_WORD_WRAP]: { source: 'global', value } }, problems: [] });
     let writes = 0;
     vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
       if (init?.method !== 'PUT') return saved(false);
@@ -808,7 +809,9 @@ describe('DiffPane', () => {
     expect(button(t('git.diff.sideBySide'))).toBeDefined();
 
     // A change made in another window reaches the open diff as the hub pushes it.
-    await act(async () => applySettings({ values: { ...useSettings.getState().values, [DIFF_FOLD]: { value: true, source: 'global' } } }));
+    await act(async () =>
+      useSettings.setState({ values: { ...useSettings.getState().values, [DIFF_FOLD]: { value: true, source: 'global' } } }),
+    );
     expect(editor.opts).toMatchObject({ hideUnchangedRegions: { enabled: true } });
     expect(pressed()).toBe('true');
 
@@ -863,7 +866,7 @@ describe('DiffPane', () => {
 
     // Pushed setting update from another window updates the open diff.
     await act(async () =>
-      applySettings({ values: { ...useSettings.getState().values, [DIFF_WORD_WRAP]: { value: false, source: 'global' } } }),
+      useSettings.setState({ values: { ...useSettings.getState().values, [DIFF_WORD_WRAP]: { value: false, source: 'global' } } }),
     );
     expect(editor.opts).toMatchObject({ diffWordWrap: 'off' });
     expect(wrapBtn().getAttribute('aria-pressed')).toBe('false');

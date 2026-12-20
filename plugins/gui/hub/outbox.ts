@@ -5,7 +5,7 @@
 // skips frames); an event (text: a window, a stream's start, a role) is
 // never refused, only bounded: a window that leaves maxEvents waiting, or
 // whose channel takes nothing for writeMs, is closed.
-import { CloseCode, type Channel, type Message } from '../../../backend/kernel/channel.ts';
+import { CloseCode, type Channel, type Message } from '../../../backend/plugin-api/channels.ts';
 
 export interface OutboxOptions {
   /** Frames kept beyond what the channel holds, and events beyond them. */

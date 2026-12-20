@@ -7,12 +7,12 @@ interface WebApps {
 }
 
 export function webApps(desktop: Desktop) {
-  return desktop.api<WebApps & { digest: string; rev: number }>('GET', '/api/web-apps?cleanup=explicit');
+  return desktop.api<WebApps & { digest: string; rev: number }>('GET', '/api/ui/web-apps?cleanup=explicit');
 }
 
 export async function saveWebApps(desktop: Desktop, catalog: WebApps & { deleteProfile?: string }) {
   const { digest, rev } = await webApps(desktop);
-  return desktop.api<{ digest: string; rev: number }>('PUT', '/api/web-apps', { ...catalog, version: 1, digest, rev });
+  return desktop.api<{ digest: string; rev: number }>('PUT', '/api/ui/web-apps', { ...catalog, version: 1, digest, rev });
 }
 
 export async function openWebAppSettings(app: Page) {
@@ -21,8 +21,8 @@ export async function openWebAppSettings(app: Page) {
   await expect(settings).toBeVisible();
   await settings
     .locator('.settings-nav button')
-    .filter({ hasText: /^Browser$/ })
+    .filter({ hasText: /^Web Apps & Profiles$/ })
     .click();
-  await settings.getByRole('tab', { name: 'Web Apps & Profiles' }).click();
+  await expect(settings.getByTestId('webapps-settings')).toBeVisible();
   return settings;
 }

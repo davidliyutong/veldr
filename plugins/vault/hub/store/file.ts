@@ -1,8 +1,8 @@
 // Vault file parsing, atomic persistence (0600 via userfile.write), and
 // sealed envelope codecs (guard, policy, passphrase window).
 import { z } from '../../../../backend/shared/vendor/zod.ts';
-import * as userfile from '../../../../backend/shared/host/userfile.ts';
-import { formatRFC3339, parseRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import * as userfile from '../../../../backend/plugin-api/userfile.ts';
+import { formatRFC3339, parseRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { open, seal, VaultError, type Key, type Sealed } from '../crypto.ts';
 import { keptEntries } from '../unlock.ts';
 import {

@@ -42,6 +42,7 @@ type Listener = {
   onAgent(machine: string, data: AgentStatusEvent, sound: boolean): void;
   onConnection(connected: boolean): void;
   /** The settings or keybindings changed: their new state. */
+  onPlugins?(snapshot: unknown): void;
   onSettings?(m: Record<string, unknown>): void;
   onKeybindings?(m: Record<string, unknown>): void;
   /** Pairing requests, paired devices or publication settings changed. */
@@ -200,6 +201,9 @@ class Conn {
         break;
       case 'access':
         this.listener?.onAccess?.(m);
+        break;
+      case 'plugins':
+        this.listener?.onPlugins?.(m.document);
         break;
       case 'plugin':
         if (text(m.plugin)) this.listener?.onPlugin?.(m.plugin as string, typeof m.m === 'string' ? m.m : '', m.data);

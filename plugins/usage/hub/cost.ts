@@ -8,11 +8,10 @@
 // an unchanged machine answers notModified without its rows, and a
 // disabled or offline machine's last report stays in the total until the
 // machine is removed.
-import type { ActivePricing } from '../../pricing/hub/index.ts';
-import type { PricingSnapshot } from '../../pricing/shared/index.ts';
+import { unpriced, type ActivePricing, type PriceSelection } from '../../pricing/hub/contract.ts';
 import { createHash } from 'node:crypto';
-import { waitForResult } from '../../../backend/shared/lib/wait.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Pending, waitForResult } from '../../../backend/plugin-api/async.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import { costReport, COST_MS, type CostParams, type CostReport, type CostRow, type CostSlot } from '../protocol.ts';
 import type { UsageStore } from './store.ts';
 
@@ -75,7 +74,7 @@ interface Entry {
 
 /** What the spend uses of the feature. */
 export interface SpendDeps {
-  cost(m: string, p: CostParams, signal: AbortSignal, selected?: PricingSnapshot): Promise<CostReport>;
+  cost(m: string, p: CostParams, signal: AbortSignal, selected?: PriceSelection): Promise<CostReport>;
   /** The machines connected now. */
   ready(): string[];
   /** Whether a machine is still configured (a removed one's report goes). */
@@ -86,7 +85,7 @@ export interface SpendDeps {
   options(): { providers: string[]; codexHomes: string[] };
   /** Effective pricing state and the cache key that tells versions/overrides apart. */
   prices(): ActivePricing;
-  pricingScope(): string;
+  pricingScope(): string | undefined;
   store: UsageStore;
   now(): number;
   /** Ends the scans when the hub stops. */
@@ -153,6 +152,11 @@ export class Spend {
   /** Bumped on invalidate()/forget() so an in-flight report() cannot write
    * stale pre-invalidation state back into this.cache after finishing. */
   private epoch = 0;
+  private readonly scans = new Pending();
+
+  idle() {
+    return this.scans.idle();
+  }
   /** The scans under way, by machine. */
   readonly flights = new Map<string, { key: string; done: Promise<CostReport> }>();
 
@@ -163,10 +167,10 @@ export class Spend {
   /** The report of the last days (the user's: tz minutes east of UTC) and
    * its ETag. A request that gives up (signal) gets what arrived by then,
    * which is not served to others. */
-  async report(days: number, tz: number, signal: AbortSignal): Promise<{ rep: Report; etag: string }> {
+  async report(days: number, tz: number, signal: AbortSignal, prices = this.d.prices()): Promise<{ rep: Report; etag: string }> {
     await this.load();
     const ep = this.epoch;
-    const prices = this.d.prices();
+    this.d.life.throwIfAborted();
     const o = this.d.options();
     const key = [days, tz, [...o.providers].sort().join(','), [...o.codexHomes].sort().join('\0'), prices.key].join('|');
     const now = this.d.now();
@@ -222,10 +226,14 @@ export class Spend {
     };
     // A machine can be forgotten after its own scan completed while
     // another machine is still running. Assemble only after all settle.
-    const selected = prices.enabled ? prices.snapshot : undefined;
+    const selected = prices.enabled ? prices : undefined;
     const scans = await Promise.allSettled(
       targets.map(({ m, lifetime }) => this.machine(m, key, params, prices.key, signal, lifetime, selected)),
     );
+    this.d.life.throwIfAborted();
+    // A withdrawal invalidates even a successful old reply. Repeat once
+    // with pricing disabled, preserving token counts and recorded charges.
+    if (selected?.signal.aborted && !signal.aborted) return this.report(days, tz, signal, unpriced());
     for (const [i, result] of scans.entries()) {
       const { m, lifetime } = targets[i]!;
       if (lifetime.aborted) continue;
@@ -278,9 +286,10 @@ export class Spend {
     priceKey: string,
     signal: AbortSignal,
     lifetime: AbortSignal,
-    selected?: PricingSnapshot,
+    selected?: PriceSelection,
   ): Promise<CostReport> {
-    const waiting = AbortSignal.any([signal, lifetime, this.d.life]);
+    const waiting = AbortSignal.any([signal, lifetime, this.d.life, ...(selected ? [selected.signal] : [])]);
+    const flightKey = (selected?.binding ?? 0) + '|' + key;
     for (;;) {
       waiting.throwIfAborted();
       let flight = this.flights.get(m);
@@ -292,12 +301,12 @@ export class Spend {
           .finally(() => {
             if (this.flights.get(m)?.done === done) this.flights.delete(m);
           });
-        flight = { key, done };
+        flight = { key: flightKey, done: this.scans.track(done) };
         this.flights.set(m, flight);
       }
       // The first reader can leave just like a later reader. The scan
       // has its own deadline and can still populate another reader's report.
-      if (flight.key === key) return waitForResult(flight.done, waiting);
+      if (flight.key === flightKey) return waitForResult(flight.done, waiting);
       await waitForResult(
         flight.done.catch(() => undefined),
         waiting,
@@ -311,9 +320,9 @@ export class Spend {
     params: CostParams,
     priceKey: string,
     lifetime: AbortSignal,
-    selected?: PricingSnapshot,
+    selected?: PriceSelection,
   ): Promise<CostReport> {
-    const signal = AbortSignal.any([AbortSignal.timeout(COST_MS), this.d.life, lifetime]);
+    const signal = AbortSignal.any([AbortSignal.timeout(COST_MS), this.d.life, lifetime, ...(selected ? [selected.signal] : [])]);
     signal.throwIfAborted();
     const mcKey = `${m}|${key}`;
     const prev = this.entries.get(mcKey);
@@ -412,15 +421,15 @@ export class Spend {
   }
 
   /** Drops what is kept of a removed machine. */
-  forget(m: string): void {
+  async forget(m: string): Promise<void> {
     for (const [k, e] of this.entries) if (e.machine === m) this.entries.delete(k);
     this.invalidate();
     if (this.loading) this.forgottenDuringLoad.add(m);
     const owner = this.owners.get(m);
     this.owners.delete(m);
     this.flights.delete(m);
-    if (!this.readOnly) void this.d.store.deleteMachineCosts(m);
     owner?.abort();
+    if (!this.readOnly) await this.d.store.deleteMachineCosts(m);
   }
 }
 

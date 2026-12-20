@@ -275,7 +275,6 @@ export const en = {
   'vault.preset.addFirst': 'Add a Preset',
   'vault.preset.linkTitle': 'Link “{name}” to workspaces',
   'vault.preset.linkEmpty': 'No workspaces loaded yet. Open a machine in the sidebar to load its workspaces.',
-  'vault.preset.linkedCount': '{n} workspaces',
   'vault.preset.notLinked': 'Not linked to any workspace',
   'vault.preset.showWorkspace': 'Show the workspace',
   'vault.preset.varCount': '{n} vars',

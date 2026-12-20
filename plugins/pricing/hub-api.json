@@ -1,0 +1,31 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/p/pricing",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/pricing/check",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "bad_request",
+    "cancelled",
+    "manifest_fetch_failed",
+    "manifest_redirect_refused",
+    "manifest_too_large",
+    "manifest_url_refused",
+    "offline",
+    "pricing_invalid"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

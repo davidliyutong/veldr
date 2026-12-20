@@ -27,11 +27,20 @@ export const aiManifest = {
     },
   },
   statusWidgets: [{ id: 'ai.translate', title: 'ai.translate.statusWidget', priority: 15 }],
+  receivesMessages: true,
+} as const satisfies LazyPluginStub;
+
+export const speechManifest = {
+  id: 'speech',
+  title: 'ai.title',
+  icon: Sparkles,
+  enableSetting: null,
+  activationEvents: ['onStartupFinished'],
+  overlays: [{ id: 'ai.speech' }],
   // Dictation, which the user turned on to speak to the terminal often,
   // stays after Continue in Chat and VS Code's (plugins/api.ts).
   headerActions: [{ id: 'ai.dictation', priority: 35 }],
   // Push-to-talk's command (plugins/ai/index.ts): a chord or a key a
   // browser pane forwards runs it, before the plugin loads too.
   commands: { [PUSH_TO_TALK]: { enabled: dictationAvailable } },
-  receivesMessages: true,
 } as const satisfies LazyPluginStub;

@@ -143,21 +143,26 @@ describe('records', () => {
     // This process stands for a program: nothing here signals it.
     const p = { pid: process.pid, gone: false };
     ledger.add(p);
-    await eventually('the record is written', () => existsSync(dir) && readdirSync(dir).length === 1, 5000);
-    expect(statSync(dir).mode & 0o777).toBe(0o700);
-    const [name] = readdirSync(dir);
-    expect(name).toMatch(/^[0-9a-f]{16}\.json$/);
-    expect(statSync(join(dir, name!)).mode & 0o777).toBe(0o600);
-    expect(parseRecord(readFileSync(join(dir, name!), 'utf8'))).toEqual({
-      v: 1,
-      pgid: process.pid,
-      start: startToken(process.pid)!,
-      host: process.pid,
-      hostStart: startToken(process.pid)!,
-      members: [],
-    });
-    ledger.remove(p);
-    await ledger.close(0);
+    try {
+      await eventually('the record is published', () => existsSync(dir) && readdirSync(dir).some((file) => file.endsWith('.json')), 5000);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      const files = readdirSync(dir);
+      expect(files).toHaveLength(1);
+      const [name] = files;
+      expect(name).toMatch(/^[0-9a-f]{16}\.json$/);
+      expect(statSync(join(dir, name!)).mode & 0o777).toBe(0o600);
+      expect(parseRecord(readFileSync(join(dir, name!), 'utf8'))).toEqual({
+        v: 1,
+        pgid: process.pid,
+        start: startToken(process.pid)!,
+        host: process.pid,
+        hostStart: startToken(process.pid)!,
+        members: [],
+      });
+    } finally {
+      ledger.remove(p);
+      await ledger.close(0);
+    }
     expect(readdirSync(dir)).toEqual([]);
   });
 

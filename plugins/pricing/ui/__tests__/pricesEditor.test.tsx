@@ -15,14 +15,7 @@ import { t } from '@host/i18n';
 import { UnpricedModelsService, type UnpricedModelsState } from '@host/services';
 import { serviceRegistry } from '../../../../renderer/src/plugin-host/platform/services';
 import { SettingsPage } from '../../../../renderer/src/components/SettingsPage';
-import {
-  applySettings,
-  builtinDefaults,
-  setSetting,
-  useSettings,
-  type SettingDef,
-  type SettingState,
-} from '../../../../renderer/src/core/settings';
+import { builtinDefaults, setSetting, useSettings, type SettingDef, type SettingState } from '../../../../renderer/src/core/settings';
 import { useStore } from '../../../../renderer/src/state/store';
 import { MAX_PRICES } from '../../shared/contract.ts';
 import { pricingPlugin } from '..';
@@ -30,6 +23,7 @@ import { parsePrices, rowProblem, serializePrices } from '../PricesEditor';
 
 const pricingDefs: SettingDef[] = [
   {
+    owner: 'backend',
     key: 'pricing.prices',
     type: 'list',
     item: 'string',
@@ -39,7 +33,7 @@ const pricingDefs: SettingDef[] = [
     group: 'pricingCustom',
     order: 10,
   },
-  { key: 'plugins.pricing.enabled', type: 'bool', default: true, scope: 'app', section: 'plugins', order: 39 },
+  { owner: 'backend', key: 'plugins.pricing.enabled', type: 'bool', default: true, scope: 'app', section: 'plugins', order: 39 },
 ];
 
 const state = (): Record<string, SettingState> => {
@@ -102,7 +96,7 @@ describe('PricesEditor', () => {
     await act(async () => useStore.setState({ toasts: [] }));
     await act(async () => useStore.getState().openSettings(false));
     await ui.unmount();
-    applySettings({ values: state(), problems: [] });
+    useSettings.setState({ values: state(), problems: [] });
     vi.unstubAllGlobals();
   });
 

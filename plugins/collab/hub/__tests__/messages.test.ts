@@ -13,7 +13,7 @@ import type { PeriodicTaskTimers } from '../../../../backend/shared/lib/periodic
 import { ChatProtoError } from '../../../../backend/shared/proto/chatproto/index.ts';
 import { openShared } from '../../../../backend/shared/store/index.ts';
 import { DeliveryQueue, messagePrompt, type DeliveryEvent } from '../delivery.ts';
-import { collabFeature } from '../index.ts';
+import { collabPlugin } from '../index.ts';
 import { CollabStore } from '../store.ts';
 import {
   DESKTOP_PRINCIPAL,
@@ -476,13 +476,14 @@ function fakePruneTimers() {
 }
 
 describe('the retention timer', () => {
-  test('collabFeature arms its prune timer only once a message exists', async () => {
-    const feature = collabFeature({ hubId: 'hub_ret' });
+  test('collabPlugin arms its prune timer only once a message exists', async () => {
+    const feature = collabPlugin({ hubId: 'hub_ret' });
     const h = testHub({
-      features: [feature],
-      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
     });
     const stop = running(h.hub);
+    await h.hub.ready;
     try {
       expect(feature.hasPruneTimer()).toBe(false);
       const svc = feature.service()!;
@@ -520,12 +521,13 @@ describe('the retention timer', () => {
   test('endSession with zero messages arms the retention timer and prunes on expiry', async () => {
     let now = 1_700_000_000_000;
     const ft = fakePruneTimers();
-    const feature = collabFeature({ hubId: 'hub_ret_end', now: () => now, pruneTimers: ft.timers });
+    const feature = collabPlugin({ hubId: 'hub_ret_end', now: () => now, pruneTimers: ft.timers });
     const h = testHub({
-      features: [feature],
-      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
     });
     const stop = running(h.hub);
+    await h.hub.ready;
     try {
       expect(feature.hasPruneTimer()).toBe(false);
       const svc = feature.service()!;
@@ -558,12 +560,13 @@ describe('the retention timer', () => {
   test('supersedeSession with zero messages arms the retention timer and prunes on expiry', async () => {
     let now = 1_700_000_000_000;
     const ft = fakePruneTimers();
-    const feature = collabFeature({ hubId: 'hub_ret_sup', now: () => now, pruneTimers: ft.timers });
+    const feature = collabPlugin({ hubId: 'hub_ret_sup', now: () => now, pruneTimers: ft.timers });
     const h = testHub({
-      features: [feature],
-      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
     });
     const stop = running(h.hub);
+    await h.hub.ready;
     try {
       const svc = feature.service()!;
       svc.registerSession({
@@ -602,12 +605,13 @@ describe('the retention timer', () => {
   test('when a message is older than a closed session, expiry prunes the message and reschedules for the closed session', async () => {
     let now = 1_700_000_000_000;
     const ft = fakePruneTimers();
-    const feature = collabFeature({ hubId: 'hub_ret_both', now: () => now, pruneTimers: ft.timers });
+    const feature = collabPlugin({ hubId: 'hub_ret_both', now: () => now, pruneTimers: ft.timers });
     const h = testHub({
-      features: [feature],
-      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
     });
     const stop = running(h.hub);
+    await h.hub.ready;
     try {
       const svc = feature.service()!;
       svc.setWorkspace('local', 'ws1', { mcpEnabled: true });
@@ -663,12 +667,13 @@ describe('the retention timer', () => {
   test('transient prune failure reschedules with exponential backoff, resets on recovery, and still cancels on dispose', async () => {
     let now = 1_700_000_000_000;
     const ft = fakePruneTimers();
-    const feature = collabFeature({ hubId: 'hub_ret_retry', now: () => now, pruneTimers: ft.timers });
+    const feature = collabPlugin({ hubId: 'hub_ret_retry', now: () => now, pruneTimers: ft.timers });
     const h = testHub({
-      features: [feature],
-      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
     });
     const stop = running(h.hub);
+    await h.hub.ready;
     try {
       const svc = feature.service()!;
       svc.registerSession({
@@ -756,12 +761,13 @@ describe('the retention timer', () => {
     db.exec("UPDATE store_features SET version = 999 WHERE feature = 'collab'");
 
     const ft = fakePruneTimers();
-    const feature = collabFeature({ dbPath, hubId: 'hub_ret_boot', now: () => now, pruneTimers: ft.timers });
+    const feature = collabPlugin({ dbPath, hubId: 'hub_ret_boot', now: () => now, pruneTimers: ft.timers });
     const h = testHub({
-      features: [feature],
-      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
     });
     const stop = running(h.hub);
+    await h.hub.ready;
     try {
       expect(feature.hasPruneTimer()).toBe(true);
       expect(ft.delay()).toBe(60_000);
@@ -781,12 +787,13 @@ describe('the retention timer', () => {
   test('supersedeSession arms retention even when announcing the takeover throws before emitting session_superseded', async () => {
     let now = 1_700_000_000_000;
     const ft = fakePruneTimers();
-    const feature = collabFeature({ hubId: 'hub_ret_sup_err', now: () => now, pruneTimers: ft.timers });
+    const feature = collabPlugin({ hubId: 'hub_ret_sup_err', now: () => now, pruneTimers: ft.timers });
     const h = testHub({
-      features: [feature],
-      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
     });
     const stop = running(h.hub);
+    await h.hub.ready;
     try {
       const svc = feature.service()!;
       svc.registerSession({

@@ -1,3 +1,5 @@
+import type { manifest } from '../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // The routes of program windows. A browser window showing a program window
 // is the app shell on /m/{id}/gui/{win} (the web UI's files serve it, with
 // the app's policy) and has its own WebSocket on /m/{id}/gui/{win}/ws:
@@ -12,16 +14,16 @@
 // lists every machine's state as /ws sends it.
 import { z } from '../../../backend/shared/vendor/zod.ts';
 
-import { CloseCode } from '../../../backend/kernel/channel.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
-import type { FeatureContext } from '../../../backend/kernel/feature.ts';
-import { readBody } from '../../../backend/kernel/http/app.ts';
-import { GPU_UUID } from '../../../backend/shared/proto/agentproto/index.ts';
+import { CloseCode } from '../../../backend/plugin-api/channels.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
+import type { PluginContext } from '../../../backend/plugin-api/plugin.ts';
+import { readBody } from '../../../backend/plugin-api/http.ts';
+import { GPU_UUID } from '../../../backend/plugin-api/agentproto.ts';
 import { EnableError, type EnableResult, type Shells } from './enable.ts';
 import type { Manager } from './manager.ts';
 import { Outbox } from './outbox.ts';
 import { Viewer } from './viewer.ts';
-import { goneEvent, parseCodecs, parseViewerCommand } from './wire.ts';
+import { goneEvent, parseCodecs, parseViewerCommand } from '../shared/wire.ts';
 
 export interface RoutesOptions {
   /** The shells of a machine's terminals, while its terminal core is
@@ -59,11 +61,11 @@ async function jsonOf(req: Request, limit: number): Promise<unknown> {
   }
 }
 
-export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): void {
+export function routes(ctx: Context, mgr: Manager, o: RoutesOptions): void {
   const { timing, limits } = mgr;
-  const windows = ctx.route('/m/:id/gui');
+  const windows = ctx.http.group('/m/:id/gui');
 
-  windows.get('/:win/ws', ctx.meta({ kind: 'ws' }), (c) => {
+  windows.get('/:win/ws', (c) => {
     const m = c.var.machine;
     const id = windowId(c.req.param('win'));
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
@@ -126,11 +128,11 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
     return c.body(null, 204);
   });
 
-  const api = ctx.route('/api/m/:id/gui');
+  const api = ctx.http.group('/api/m/:id/gui');
 
   // Overrides for now, kept by the hub in memory: never written to the
   // settings, gone when restored or when the hub restarts.
-  api.post('/override', ctx.mutating('override'), async (c) => {
+  api.post('/override', async (c) => {
     const m = c.var.machine;
     const body = overrideBody.safeParse(await jsonOf(c.req.raw, limits.enableBodyBytes));
     if (!body.success) throw new Fail('invalid', 400, 'invalid body');
@@ -140,7 +142,7 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
 
   // Switch now: the display asked for replaces the running one though
   // programs use it; their windows go.
-  api.post('/restart', ctx.mutating('restart'), async (c) => c.json(await mgr.restartDisplay(c.var.machine)));
+  api.post('/restart', async (c) => c.json(await mgr.restartDisplay(c.var.machine)));
 
   api.post('/enable', async (c) => {
     const m = c.var.machine;
@@ -168,5 +170,5 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
     return c.json(res);
   });
 
-  ctx.route('/api/gui').get('/', (c) => c.json(mgr.states()));
+  ctx.http.group('/api/gui').get('/', (c) => c.json(mgr.states()));
 }

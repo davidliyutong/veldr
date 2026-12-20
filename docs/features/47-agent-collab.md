@@ -36,9 +36,11 @@ Serialize deliveries and bound automatic activity to limit runaway exchanges. A 
 
 [Pages own the layout](22-terminal-protocol.md#the-layout-document). Only the page still responsible for an opening may confirm placement. A terminal's tab establishes its workspace once placed. Remote loopback forwarding needs consent. Background reads skip hidden terminals and request no history because [herdr-core](21-terminal-core.md) can scroll the alternate screen for every viewer.
 
-Disabling collaboration rejects calls and cancels pending deliveries, waits and approvals. Preserve user chats and retain setup for any managed resources that could not stop. Forgetting a machine must clear its setup so a reused ID inherits nothing.
+Disabling collaboration rejects calls, cancels waits and approvals and stops managed chats. Preserve user chats and retain setup for any managed resources that could not stop. A [plugin restart](27-plugins.md#hub-plugin-lifetimes) or hub shutdown ends active waits but leaves managed chats, saved workspaces and unacknowledged deliveries in place. Forgetting a machine must clear its setup so a reused ID inherits nothing.
 
 ## Managed configuration
+
+The last model used can differ between clients. The hub can preview model-specific limits only when the shared configuration names a model explicitly.
 
 Keep the commit and tag in a private Git repository to record the version that ran. Validate files and credentials before publication. Executable server changes need explicit approval of the bundle digest independently of saving the version. Coalesce concurrent saves within a window. A later edit must discard the previous confirmation even if the earlier publication is still running.
 

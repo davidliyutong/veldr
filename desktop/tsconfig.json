@@ -17,7 +17,8 @@
       "@workspace/desktop-contract": ["../packages/desktop-contract/src/contract.ts"],
       "@workspace/desktop-contract/*": ["../packages/desktop-contract/src/*"],
       "@workspace/hub-contract/*": ["../packages/hub-contract/src/*"],
-      "@workspace/input/*": ["../packages/input/src/*"],
+      "@workspace/services/*": ["../packages/services/src/*"],
+    "@workspace/input/*": ["../packages/input/src/*"],
       "@workspace/redaction": ["../packages/redaction/src/index.ts"],
       "electron": ["./node_modules/electron"]
     }

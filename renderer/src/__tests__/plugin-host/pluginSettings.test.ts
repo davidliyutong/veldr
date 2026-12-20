@@ -13,7 +13,7 @@ import { withTestRoot } from '@test/teardown';
 import { Box } from 'lucide-react';
 
 import { SettingsPage } from '../../components/SettingsPage';
-import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../../core/settings';
+import { builtinDefaults, useSettings, type SettingDef, type SettingState } from '../../core/settings';
 import { useStore } from '../../state/store';
 import { allPlugins, definePlugins, pluginSection, sectionPlugin } from '../../plugin-host/registry';
 import { lazyPlugin } from '../../plugin-host/lazy';
@@ -21,16 +21,25 @@ import { FAULT_THRESHOLD, isPluginSuspended, resetPluginHost } from '../../plugi
 import type { PluginDef } from '../../plugin-host/api';
 import type { MachineState } from '../../lib/machine';
 import { t } from '../../i18n';
-import { fakeSettingsApi } from '../fakeSettings';
+import { fakeHubPlugins, fakeSettingsApi } from '../fakeSettings';
 import { appPlugins } from '../../app/plugins';
 
 const defs: SettingDef[] = [
-  { key: 'terminal.cursorBlink', type: 'bool', default: true, scope: 'app', section: 'terminal', order: 60 },
-  { key: 'plugins.usage.enabled', type: 'bool', default: true, scope: 'app', section: 'plugins', order: 40 },
-  { key: 'usage.refresh', type: 'enum', enum: ['manual', 'adaptive'], default: 'adaptive', scope: 'app', section: 'usage', order: 10 },
-  { key: 'usage.claudeKeychain', type: 'bool', default: true, scope: 'app', section: 'usage', order: 60 },
+  { owner: 'ui', key: 'terminal.cursorBlink', type: 'bool', default: true, scope: 'app', section: 'terminal', order: 60 },
+  { owner: 'backend', key: 'plugins.usage.enabled', type: 'bool', default: true, scope: 'app', section: 'plugins', order: 40 },
+  {
+    owner: 'backend',
+    key: 'usage.refresh',
+    type: 'enum',
+    enum: ['manual', 'adaptive'],
+    default: 'adaptive',
+    scope: 'app',
+    section: 'usage',
+    order: 10,
+  },
+  { owner: 'backend', key: 'usage.claudeKeychain', type: 'bool', default: true, scope: 'app', section: 'usage', order: 60 },
   // A machine's own setting of a plugin's section.
-  { key: 'files.thing', type: 'bool', default: true, scope: 'machine', section: 'filesx', order: 10 },
+  { owner: 'backend', key: 'files.thing', type: 'bool', default: true, scope: 'machine', section: 'filesx', order: 10 },
 ];
 
 /** A plugin whose page has no settings, only its extra. */
@@ -60,6 +69,7 @@ describe("plugins' settings pages", () => {
   const navButton = (label: string) => nav().find((b) => b.textContent === label)!;
 
   beforeEach(async () => {
+    fakeHubPlugins();
     fakeSettingsApi();
     definePlugins([...saved, demo]);
     useSettings.setState({
@@ -85,7 +95,7 @@ describe("plugins' settings pages", () => {
     await ui.unmount();
     resetPluginHost();
     definePlugins(saved);
-    applySettings({ values: state(), problems: [] });
+    useSettings.setState({ values: state(), problems: [] });
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -221,10 +231,10 @@ describe("plugins' settings pages", () => {
     useSettings.setState((s) => ({
       defs: [
         ...s.defs,
-        { key: 'badlayout.flag', type: 'bool', default: true, scope: 'app', section: 'badlayout', order: 10 },
-        { key: 'badextra.flag', type: 'bool', default: true, scope: 'app', section: 'badextra', order: 10 },
-        { key: 'badctrl.custom', type: 'string', default: 'x', scope: 'app', section: 'badctrl', order: 10 },
-        { key: 'badctrl.normal', type: 'bool', default: false, scope: 'app', section: 'badctrl', order: 20 },
+        { owner: 'backend', key: 'badlayout.flag', type: 'bool', default: true, scope: 'app', section: 'badlayout', order: 10 },
+        { owner: 'backend', key: 'badextra.flag', type: 'bool', default: true, scope: 'app', section: 'badextra', order: 10 },
+        { owner: 'backend', key: 'badctrl.custom', type: 'string', default: 'x', scope: 'app', section: 'badctrl', order: 10 },
+        { owner: 'backend', key: 'badctrl.normal', type: 'bool', default: false, scope: 'app', section: 'badctrl', order: 20 },
       ],
       sections: [
         ...s.sections,
@@ -297,9 +307,9 @@ describe("plugins' settings pages", () => {
       useSettings.setState((s) => ({
         defs: [
           ...s.defs,
-          { key: 'plugins.dislazy.enabled', type: 'bool', default: false, scope: 'app', section: 'plugins', order: 41 },
-          { key: 'plainlazy.opt', type: 'bool', default: true, scope: 'app', section: 'plainlazy', order: 10 },
-          { key: 'dislazy.opt', type: 'bool', default: true, scope: 'app', section: 'dislazy', order: 10 },
+          { owner: 'backend', key: 'plugins.dislazy.enabled', type: 'bool', default: false, scope: 'app', section: 'plugins', order: 41 },
+          { owner: 'backend', key: 'plainlazy.opt', type: 'bool', default: true, scope: 'app', section: 'plainlazy', order: 10 },
+          { owner: 'backend', key: 'dislazy.opt', type: 'bool', default: true, scope: 'app', section: 'dislazy', order: 10 },
         ],
         sections: [...s.sections, { id: 'plainlazy', order: 83, plugin: 'plainlazy' }, { id: 'dislazy', order: 84, plugin: 'dislazy' }],
         values: { ...s.values, 'plugins.dislazy.enabled': { value: false, source: 'default' } },

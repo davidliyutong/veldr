@@ -2,6 +2,7 @@
 // @state-input mobile-sync | Current connection and machine reads supply visible terminal layouts
 // @state-input mobile-actions | The active link owns pending confirmations and response delivery
 // @state-input mobile-sessions | Changing pairing replaces the active account and hub scope
+import { acceptPlugins, type PluginsDocument } from '@workspace/client-core/plugins';
 import { create } from 'zustand';
 import { setClientScope } from '@workspace/client-core/clientScope';
 import { HOME_STACK, type NavStack } from '../app/nav.ts';
@@ -65,24 +66,6 @@ export interface LiveNotificationBanner {
 
 export const sessionKey = (machineId: string, id: string): string => `${machineId}:${id}`;
 
-const PLUGIN_SWITCH_RE = /^plugins\.([a-z][a-z0-9]*)\.enabled$/;
-
-/** Extracts plugin enabled switches (`plugins.<id>.enabled`) from a `/api/backend/settings` reply or `/ws` `settings` payload. */
-export function pluginSwitchesOfSettings(raw: unknown): Record<string, boolean> | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const obj = raw as Record<string, unknown>;
-  const values = obj.values && typeof obj.values === 'object' ? (obj.values as Record<string, unknown>) : obj;
-  let found: Record<string, boolean> | undefined;
-  for (const [key, entry] of Object.entries(values)) {
-    const match = PLUGIN_SWITCH_RE.exec(key);
-    if (!match) continue;
-    if (entry && typeof entry === 'object' && 'value' in entry && typeof (entry as { value?: unknown }).value === 'boolean') {
-      (found ??= {})[match[1]!] = (entry as { value: boolean }).value;
-    }
-  }
-  return found;
-}
-
 export interface MobileAppState {
   locale: Locale;
   /** Where the user is: the places entered, the home list at the bottom
@@ -102,8 +85,7 @@ export interface MobileAppState {
   syncError: string | null;
 
   // Live Hub data (strictly cleared on Hub / Account switch)
-  /** Hub plugin switches (`plugins.<id>.enabled`) keyed by plugin id. */
-  pluginSwitches: Readonly<Record<string, boolean>>;
+  plugins: PluginsDocument | undefined;
   machines: readonly HubMachineState[];
   layouts: Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>;
   /** The ready machines on which no terminal core runs, as the layout's
@@ -115,8 +97,6 @@ export interface MobileAppState {
   pendingApprovals: Readonly<Record<string, PendingApprovalHint>>;
   locallySeenIds: readonly string[];
 
-  // Legacy/override inbox list (merged with derived live inbox)
-  inbox: readonly AttentionInboxItem[];
   liveBanner: LiveNotificationBanner | null;
   /** What was just done that the app can put back, with its Undo
    * (ui/Notices.tsx `UndoNotice`); the active Hub's only. */
@@ -144,7 +124,7 @@ export interface MobileAppState {
   }) => void;
   setSyncing: (syncing: boolean) => void;
   setSyncError: (err: string | null) => void;
-  applyHubSettings: (raw: unknown) => void;
+  applyPlugins: (raw: unknown) => void;
 
   setMachines: (machines: readonly HubMachineState[], retired: ReadonlySet<string>) => void;
   setMachineLayout: (machineId: string, workspaces: readonly ParsedLayoutWorkspace[]) => void;
@@ -167,7 +147,6 @@ export interface MobileAppState {
   applyMachineChatStates: (machineId: string, states: readonly HubChatState[], full: boolean) => void;
   setPendingApproval: (machineId: string, chatId: string, hint: PendingApprovalHint | null) => void;
 
-  setInbox: (items: readonly AttentionInboxItem[]) => void;
   markInboxSeenLocal: (id: string) => void;
   setLiveBanner: (banner: LiveNotificationBanner | null) => void;
   /** Says what was done, with its Undo; null takes it away. */
@@ -187,7 +166,7 @@ function disconnectedHub() {
 
 function emptyHubData() {
   return {
-    pluginSwitches: {} as Readonly<Record<string, boolean>>,
+    plugins: undefined as PluginsDocument | undefined,
     syncing: false,
     inboxPending: false,
     syncError: null as string | null,
@@ -198,7 +177,6 @@ function emptyHubData() {
     chatStates: {} as Readonly<Record<string, Readonly<Record<string, HubChatState>>>>,
     pendingApprovals: {} as Readonly<Record<string, PendingApprovalHint>>,
     locallySeenIds: [] as readonly string[],
-    inbox: [] as readonly AttentionInboxItem[],
     liveBanner: null as LiveNotificationBanner | null,
     undoNotice: null as UndoNotice | null,
     uncertainActions: [] as readonly UncertainActionRecord[],
@@ -276,9 +254,11 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   setSyncError(syncError) {
     set({ syncError });
   },
-  applyHubSettings(raw) {
-    const switches = pluginSwitchesOfSettings(raw);
-    if (switches) set((s) => ({ pluginSwitches: { ...s.pluginSwitches, ...switches } }));
+  applyPlugins(raw) {
+    set((s) => {
+      const plugins = acceptPlugins(s.plugins, raw, s.activeHubId ?? undefined);
+      return plugins === s.plugins ? s : { plugins };
+    });
   },
 
   setMachines(machines, retired) {
@@ -415,12 +395,8 @@ export const useMobileStore = create<MobileAppState>((set) => ({
     });
   },
 
-  setInbox(items) {
-    set({ inbox: items });
-  },
   markInboxSeenLocal(id) {
     set((s) => ({
-      inbox: s.inbox.map((item) => (item.id === id ? { ...item, seen: true } : item)),
       locallySeenIds: s.locallySeenIds.includes(id) ? s.locallySeenIds : [...s.locallySeenIds, id],
     }));
   },

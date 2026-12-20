@@ -282,6 +282,11 @@ test('two devices with unsaved edits share no text and the second save detects a
   // The initiating window hides it optimistically. The other device
   // sees the removal only once the hub has accepted it.
   await expect(lines(app)).toHaveCount(0);
+  // The editor can disappear before the reviewed draft has been released.
+  // Both devices must now be free to leave without a second prompt.
+  for (const page of [other, app]) {
+    await expect.poll(() => page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true);
+  }
 });
 
 test('two devices keep different edits at the same id after every workspace disappears without restoring the shared layout', async ({

@@ -13,10 +13,15 @@ import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#sh
 import type { MuxStream, StreamMux } from '#shared/proto/mux.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
+import { extensionHost } from '#hosts/common/testdata/sources.ts';
+import type { ExtensionPlugin } from './plugins/extensions/api.ts';
+import { testExtensionHost } from './plugins/extensions/testing.ts';
+import { builtins } from '#hosts/common/source-fixtures.ts';
 import type { DeviceClass } from './access/types.ts';
-import type { Change, Store as Settings } from './config/settings/index.ts';
-import { createHub, type Hub } from './hub.ts';
-import type { FeatureDef } from './feature.ts';
+import { catalogModules } from './config/registry.ts';
+import { Settings } from './config/settings/index.ts';
+import { createHub, type Hub, type HubOptions } from './hub.ts';
+import type { CatalogEntry } from './plugins/catalog.ts';
 import type { Peer } from './http/env.ts';
 import { Guard, type GuardOptions } from './http/guard.ts';
 import type { Dialer } from './machines/machine.ts';
@@ -43,26 +48,6 @@ export async function waitFor(what: string, ok: () => boolean | Promise<boolean>
 }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-/** Settings whose booleans are the members of values (false when absent);
- * a test changes values to switch features. Only bool is served. */
-export function fakeSettings(values: Record<string, boolean> = {}, moved: [from: string, to: string][] = []): Settings {
-  const subs = new Set<(changes: Change[]) => void>();
-  return {
-    // A machine's own values given to the machine that replaces it: recorded.
-    moveMachine: (from: string, to: string) => void moved.push([from, to]),
-    bool: (key: string) => values[key] ?? false,
-    onChange: (fn: (changes: Change[]) => void) => {
-      subs.add(fn);
-      return () => subs.delete(fn);
-    },
-    set: (key: string, machine: string, value: boolean) => {
-      if (values[key] === value) return;
-      values[key] = value;
-      for (const fn of subs) fn([{ key, machine }]);
-    },
-  } as unknown as Settings;
-}
 
 // Local file guards resolve these paths on disk. A temporary home avoids
 // macOS's automounted /home. Windows hubs use POSIX paths for remote nodes.
@@ -180,13 +165,15 @@ export function running(r: { run(signal: AbortSignal): Promise<void> }): () => P
 }
 
 export interface TestHubOptions {
-  features: readonly FeatureDef[];
+  host?: HubOptions['host'];
+  catalog: readonly (CatalogEntry | ExtensionPlugin)[];
+  extensionHost?: HubOptions['extensionHost'];
+  packages?: HubOptions['packages'];
   machines?: Machines;
   guard?: GuardOptions;
   /** Opt in to real feature stores beside an isolated settings file. */
   storage?: { hubId: string; settingsPath: string };
-  /** The booleans of the settings (fakeSettings). */
-  settings?: Record<string, boolean>;
+  settings?: Record<string, unknown>;
 }
 
 /** The Host and Origin of a remote desktop window's requests over hublink
@@ -231,23 +218,50 @@ export function testPeer(r: RequestOptions = {}): Peer {
 }
 
 export interface TestHub {
+  readonly subjects?: ReadonlySet<string>;
   readonly hub: Hub;
-  readonly settings: Record<string, boolean>;
+  readonly settings: Settings;
   readonly audit: ReturnType<typeof memoryAudit>;
   /** Sends a request to the hub. */
   request(method: string, path: string, o?: RequestOptions): Promise<Response>;
 }
 
+export function withDependencies(subjects: readonly CatalogEntry[]): CatalogEntry[] {
+  const selected = new Map<string, CatalogEntry>();
+  for (const subject of subjects) {
+    const { id } = subject.manifest;
+    if (selected.has(id)) throw Error('duplicate hub plugin: ' + id);
+    selected.set(id, subject);
+  }
+  let catalog: CatalogEntry[] | undefined;
+  for (const f of selected.values()) {
+    const { requires = [], uses = [] } = f.manifest.hub;
+    for (const id of [...requires, ...uses]) {
+      if (selected.has(id)) continue;
+      const provider = (catalog ??= builtins()).find((p) => p.manifest.id === id);
+      if (!provider) throw Error('missing plugin: ' + id);
+      selected.set(id, provider);
+    }
+  }
+  return [...selected.values()];
+}
+
 export function testHub(o: TestHubOptions): TestHub & {
-  setSetting(key: string, value: boolean): void;
-  /** The machines whose own settings moved to another id, as [from, to]. */
-  moved: [from: string, to: string][];
+  setSetting(key: string, value: unknown): Promise<void>;
 } {
   const audit = memoryAudit();
-  const settings = o.settings ?? {};
-  const moved: [string, string][] = [];
-  const store = fakeSettings(settings, moved);
-  if (o.storage) Object.assign(store, { path: o.storage.settingsPath });
+  const modules = new Map<string, { id: string; load(): Promise<ExtensionPlugin> }>();
+  const features = withDependencies(
+    o.catalog.map((subject) => {
+      if (!('activate' in subject)) return subject;
+      const { id } = subject.manifest;
+      modules.set(id, { id, load: async () => subject });
+      return { manifest: subject.manifest, declarations: () => subject.declarations(), extension: id };
+    }),
+  );
+  const store = new Settings(o.storage?.settingsPath, { catalog: catalogModules(features) });
+  store.load();
+  for (const [key, value] of Object.entries(o.settings ?? {})) store.set(key, '', value);
   const hub = createHub({
     guard: new Guard(o.guard),
     audit: audit.audit,
@@ -255,14 +269,20 @@ export function testHub(o: TestHubOptions): TestHub & {
     machines: o.machines ?? testMachines([localSpec()]),
     settings: store,
     hubId: o.storage?.hubId,
-    features: o.features,
+    host: o.host,
+    catalog: features,
+    packages: o.packages,
+    extensionHost: o.extensionHost ?? (modules.size ? testExtensionHost(modules) : extensionHost),
   });
   return {
     hub,
-    settings,
+    subjects: new Set(o.catalog.map((f) => f.manifest.id)),
+    settings: store,
     audit,
-    moved,
-    setSetting: (key, value) => store.set(key, '', value),
+    setSetting: (key, value) => {
+      store.set(key, '', value);
+      return hub.plugins.idle();
+    },
     request(method, path, r = {}) {
       const host = r.host ?? TEST_HOST;
       const headers = new Headers(r.headers);
@@ -299,9 +319,14 @@ export async function checkGuarded(
       .replace(/:id\b/g, o.machine)
       .replace(/:[A-Za-z_]+/g, 'x')
       .replace(/\*/g, 'x');
-  const checked = mutatingRoutes(rw.hub, o.writableGET);
-  for (const route of checked) {
+  await rw.hub.ready;
+  const checked: string[] = [];
+  const routes = mutatingRoutes(rw.hub, o.writableGET);
+  for (const route of routes) {
     const [m, pattern] = route.split(' ');
+    // Exercise every guard. A plugin's inventory includes only its own mounts.
+    const owner = rw.hub.http.routeOwners.get(route);
+    if (rw.subjects?.size === 0 || (owner && (!rw.subjects || rw.subjects.has(owner)))) checked.push(route);
     const method = m === 'ALL' ? 'POST' : m;
     const path = fill(pattern);
     const body = method === 'GET' || method === 'HEAD' ? undefined : '{}';

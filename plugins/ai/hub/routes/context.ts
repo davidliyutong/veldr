@@ -1,10 +1,12 @@
+import type { manifest } from '../../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // Shared route context, dependency interfaces, and HTTP helpers for Hub AI
 // Assistant route modules (/api/p/ai/*).
-import type { PricingService } from '../../../pricing/hub/index.ts';
-import type { Registry } from '../../../providers/hub/registry.ts';
-import type { Who } from '../../../../backend/kernel/audit.ts';
-import type { FeatureContext } from '../../../../backend/kernel/feature.ts';
-import type { Ctx } from '../../../../backend/kernel/http/env.ts';
+import type { PricingReader } from '../../../pricing/hub/contract.ts';
+import type { Registry } from '../../../providers/hub/contract.ts';
+import type { Who } from '../../../../backend/plugin-api/log.ts';
+import type { PluginContext } from '../../../../backend/plugin-api/plugin.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
 import type { AiLimits } from '../limits.ts';
 import type { ModelManager } from '../../shared/models/manager.ts';
 import type { LlamaWorkerManager } from '../native/llama.ts';
@@ -24,8 +26,10 @@ export interface RuntimeController {
   remove(): Promise<{ removed: boolean }>;
 }
 
+import type { Pending } from '../../../../backend/plugin-api/async.ts';
 export interface AiRoutesDeps {
-  pricing: PricingService;
+  telemetry: Pending;
+  pricing: PricingReader;
   store: AiPersistence;
   registry: Registry;
   subscriptions?: SubscriptionRunner;
@@ -43,7 +47,7 @@ export interface AiRoutesDeps {
 }
 
 export interface AiRouteContext {
-  readonly ctx: FeatureContext;
+  readonly ctx: Context;
   readonly deps: AiRoutesDeps;
   readonly lanes: AiLanes;
   readonly completions: CompletionLog;

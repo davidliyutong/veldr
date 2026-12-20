@@ -62,7 +62,7 @@ export interface MachineTerms {
   layout?: L.Layout;
 }
 
-interface TermsState {
+export interface TermsState {
   connected: boolean;
   machines: Record<string, MachineTerms>;
 }

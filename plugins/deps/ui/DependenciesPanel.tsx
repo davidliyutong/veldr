@@ -736,7 +736,7 @@ export function DependenciesPanel() {
 
         {doctor && (
           <>
-            <dl className="perf-facts">
+            <dl className="settings-facts">
               <dt>{dt('deps.channel.current')}</dt>
               <dd data-deps-channel-value>
                 <span className="tag">{channelName(doctor.channel)}</span>{' '}

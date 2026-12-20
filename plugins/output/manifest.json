@@ -1,5 +1,14 @@
 {
   "id": "output",
+  "version": "1.0.1",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "ui": "ui/index.ts"
+  },
   "order": 1019,
   "ui": "startup",
   "shortcuts": [

@@ -4,9 +4,6 @@
 // told by it; no ssh-keygen is needed.
 import { createHash } from 'node:crypto';
 
-/** A fingerprint as OpenSSH writes it. */
-export const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
-
 /** A key blob's fingerprint (its base64 as a key line has it); undefined
  * for what is no key. */
 export function blobFingerprint(base64: string): string | undefined {

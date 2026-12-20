@@ -16,7 +16,7 @@ import { affectedPanes, preparePluginSwitch } from '../plugin-host/switch';
 import { evidence } from '../platform/diagnosticEvidence';
 import { moveRailId, orderRailItems, useStore } from '../state/store';
 import { useTerms } from '../state/terms';
-import { useSettings } from '../core/settings';
+import { applySettings, disconnectSettings, useSettings } from '../core/settings';
 import {
   activePanels,
   activePlugins,
@@ -70,7 +70,7 @@ import { shownInRows } from '../components/settings/helpers';
 import { searchPages } from '../components/settings/SettingsSearch';
 import '../commands/commands';
 import { commandEnabled, runCommand } from '../commands/keymap';
-import { fakeSettingsApi } from './fakeSettings';
+import { fakeHubPlugins, fakeSettingsApi } from './fakeSettings';
 import { type PluginDef } from '../plugin-host/api';
 import { WHITEBOARD_PLUGIN } from '../../../plugins/whiteboard/ui/view';
 import { appPlugins } from '../app/plugins';
@@ -123,6 +123,7 @@ describe('plugins', () => {
   withPlugins([files, git]);
 
   beforeEach(() => {
+    fakeHubPlugins();
     fakeSettingsApi();
     useSettings.setState({ values: {} });
     useStore.getState().setPanel(undefined);
@@ -175,15 +176,18 @@ describe('plugins', () => {
       updated_at: 0,
     };
     useStore.setState({ connected: true, machines: { gpu } });
-    useSettings.setState({
-      loaded: true,
-
-      defs: [{ key, scope: 'remote-machine', owner: 'backend', type: 'bool', default: true, section: 'plugins', order: 1 }],
-      values: { [key]: { value: true, source: 'global' } },
-    });
+    applySettings(
+      {
+        defsRev: 0,
+        definitions: [{ key, scope: 'remote-machine', owner: 'backend', type: 'bool', default: true, section: 'plugins', order: 1 }],
+        values: { [key]: { value: true, source: 'global' } },
+      },
+      'backend',
+    );
     const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const body = JSON.parse(String(init?.body));
       return Response.json({
+        defsRev: 0,
         applied: { key, machine: 'gpu' },
         values: { [key]: { value: true, source: 'global', machines: body.value === null ? {} : { gpu: body.value } } },
       });
@@ -230,6 +234,7 @@ describe('plugins', () => {
       );
     } finally {
       send.mockRestore();
+      disconnectSettings('backend');
       useSettings.setState(settings, true);
       useStore.setState(previous, true);
     }
@@ -789,9 +794,17 @@ describe('plugins', () => {
     expect(resolvePluginSettingsAlias('dynLegacy')).toBe('dynSection');
     expect(resolveSettingsPage('dynLegacy')).toBe('dynSection');
     expect(isSettingHiddenByPlugin('dynSection.secret')).toBe(true);
-    expect(shownInRows({ key: 'dynSection.secret', section: 'dynSection', type: 'string', default: '', scope: 'app', order: 0 })).toBe(
-      false,
-    );
+    expect(
+      shownInRows({
+        owner: 'backend',
+        key: 'dynSection.secret',
+        section: 'dynSection',
+        type: 'string',
+        default: '',
+        scope: 'app',
+        order: 0,
+      }),
+    ).toBe(false);
     expect(pluginSettingsKeywords('dynSection')).toEqual(['magicword']);
 
     expect(pluginHasSettingsPage(dynPlugin)).toBe(false);
@@ -836,7 +849,7 @@ describe('plugins', () => {
     });
     useSettings.setState({
       sections: [{ id: 'mscope', domain: 'plugins', order: 1, plugin: 'mscope' }],
-      defs: [{ key: 'mscope.opt', section: 'mscope', type: 'bool', default: true, scope: 'machine', order: 0 }],
+      defs: [{ owner: 'backend', key: 'mscope.opt', section: 'mscope', type: 'bool', default: true, scope: 'machine', order: 0 }],
       values: {},
       problems: [],
     });

@@ -9,7 +9,7 @@
 // is opened by unwrapKey straight into such a key.
 import { VaultCode, VaultSubject as Subject } from '../shared/contract.ts';
 import { argon2, createPublicKey, hkdfSync, webcrypto } from 'node:crypto';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 
 export type Key = webcrypto.CryptoKey;
 const subtle = webcrypto.subtle;

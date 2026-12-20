@@ -5,10 +5,10 @@ import { join, posix } from 'node:path';
 import { backendSource, hostExports, sourceProjects, workspaceExports } from './lib/workspace.mts';
 import { REPO_BACKEND_ALIASES, extractImports, resolveTsSpecifier, parseSource, type SourceNode } from '../backend/scripts/import-graph.ts';
 import { inventorySources, inventoryTest } from './dev-sources.ts';
-import { discover } from '../backend/scripts/contributions.ts';
-import { enableSetting } from '../backend/kernel/feature.ts';
+import { manifests } from '../backend/scripts/contributions.ts';
+import { enableSetting } from '../backend/kernel/config/toggles.ts';
 import { pluginImpact } from './dev-guidance.ts';
-import { withHubDescription } from '../backend/scripts/describe-hub.ts';
+import { routes as catalogRoutes } from '../backend/hosts/common/catalog.ts';
 import { COLLAB_TOOLS } from '../plugins/collab/hub/mcp.ts';
 import { COLLAB_TOOL_NAMES } from '../plugins/collab/protocol.ts';
 import { ROUTE_OWNERSHIP, WS_EVENTS } from '../backend/kernel/ownership.ts';
@@ -19,7 +19,7 @@ import { playgroundOperations } from '../e2e/harness/playgroundProtocol.ts';
 import { BROWSER_RPC_METHODS } from '../desktop/src/browserRpcMethods.ts';
 import { endpointInventory } from '../packages/desktop-contract/src/contract/inventory.ts';
 import { HOST_ENDPOINT_LIST, type PluginEndpointRegistry } from '../packages/desktop-contract/src/contract/endpoints.ts';
-import snapshot from '../spec/hub-api/snapshot.json';
+import { readHubApiSnapshot } from '../backend/scripts/hub-api.ts';
 import { COMMANDS } from '../backend/kernel/config/keybindings/commands.ts';
 import { REPO_ROOT } from './lib/runner-utils.ts';
 
@@ -684,8 +684,6 @@ export async function readerInventory(root: string) {
   };
 }
 
-export const stateOwners = (root: string) => stateInventory(root).owners;
-
 export function stateImpact(files: readonly string[], analysis: ReturnType<typeof stateInventory>) {
   const changed = new Set(files.map((f) => f.replaceAll('\\', '/').replace(/^\.\//, '')));
   const immediate = analysis.owners.filter(
@@ -718,43 +716,52 @@ export function stateImpact(files: readonly string[], analysis: ReturnType<typeo
 }
 
 function registrations() {
-  return withHubDescription(({ hub: { http }, features }) => {
-    const rows = new Map<string, string[]>();
-    for (const route of http.app.routes) {
-      const key = route.method + ' ' + route.path;
-      const events = rows.get(key) ?? [];
-      const event = http.defaultAuditEvent(route.handler);
-      if (event) events.push(event);
-      rows.set(key, events);
-    }
-    const switches = new Map(features.map((feature) => [feature.id, enableSetting(feature) ?? null]));
-    return ROUTE_OWNERSHIP.map((route) => {
-      const feature = http.mountedFeature(route.method, route.path);
-      return {
-        ...route,
-        mountedBy: feature ?? null,
-        enabledBy: feature ? (switches.get(feature) ?? null) : null,
-        defaultAuditEvents: rows.get(route.method + ' ' + route.path) ?? null,
-        handlerChecks: 'not evaluated',
-      };
-    });
+  const metadata = new Map(catalogRoutes.map((entry) => [entry.route.method + ' ' + entry.route.path, entry]));
+  return ROUTE_OWNERSHIP.map((route) => {
+    const entry = metadata.get(route.method + ' ' + route.path)!;
+    return {
+      ...route,
+      mountedBy: entry.plugin?.id ?? null,
+      enabledBy: entry.plugin ? (enableSetting(entry.plugin) ?? null) : null,
+      defaultAuditEvents: [...(entry.route.events ?? [])],
+      handlerChecks: 'not evaluated',
+    };
   });
 }
 
 export function operationsInventory(root = REPO_ROOT, desktopPluginEndpoints: PluginEndpointRegistry = builtinDesktopPluginEndpoints) {
   const mounted = registrations();
   const owners = new Map<string, string>(builtinCommands.map(({ owner, command }) => [command.id, owner]));
-  const routes = new Set(snapshot.routes.map((r) => [r.method, r.path, r.kind].join(' ')));
+  const routes = new Set(readHubApiSnapshot().routes.map((r) => [r.method, r.path, r.kind].join(' ')));
   const inspectionOwner = Object.entries(desktopPluginEndpoints).find(([, table]) =>
     Object.values(table).some((ep) => ep.name.startsWith('inspection.')),
   )?.[0];
-  const inspectionPlugin = inspectionOwner ? discover(root).find((entry) => entry.id === inspectionOwner) : undefined;
+  const catalog = manifests(root);
+  const inspectionPlugin = inspectionOwner ? catalog.find((entry) => entry.id === inspectionOwner) : undefined;
   const inspectionUi = inspectionPlugin ? 'plugins/' + inspectionPlugin.id + '/ui/' : null;
   const inspectionDesktop = inspectionPlugin ? 'plugins/' + inspectionPlugin.id + '/desktop/' : null;
   return {
     scope:
       'Static declarations and candidate references. Inputs are static imports. Sites identify syntax, not runtime ownership. Runtime subscriptions, computed imports and handler-level checks require review.',
     externalDebug: 'No delegation granted by this inventory.',
+    plugins: Object.fromEntries(
+      catalog.map(
+        (entry) =>
+          [
+            entry.id,
+            {
+              ui: entry.ui ?? null,
+              panel: entry.panel ?? null,
+              windowEntry: !!entry.windowEntry,
+              publicContract: !!entry.publicContract,
+              extension: !!entry.extension,
+              desktop: !!entry.desktop,
+              hub: entry.hub ?? null,
+              machine: entry.machine ?? false,
+            },
+          ] as const,
+      ),
+    ),
     layoutInspection: {
       executor: inspectionUi,
       scope: 'One workspace in the built-in or paired main window on the launch pipes',
@@ -849,23 +856,15 @@ export function inventory() {
   };
 }
 
-// Resolve the actual built-in registration, including provided features
-// that share an operation category.
+// A route's plugin may differ from its operation category.
 export function pluginInventory(result: ReturnType<typeof operationsInventory>, id: string) {
-  const entry = discover(REPO_ROOT).find((item) => item.id === id);
-  if (!entry) throw Error('Unknown built-in plugin');
+  if (!Object.hasOwn(result.plugins, id)) throw Error('Unknown built-in plugin');
   const manifest = 'plugins/' + id + '/manifest.json';
   const [impact] = pluginImpact([manifest]);
   return {
     id,
     manifest,
-    contributions: {
-      ui: entry.ui ?? null,
-      windowEntry: !!entry.windowEntry,
-      publicContract: !!entry.publicContract,
-      hub: entry.hub ?? (entry.operation ? 'factory' : null),
-      machine: entry.machine ?? false,
-    },
+    contributions: result.plugins[id]!,
     commands: result.commands.filter((command) => command.owner === id),
     routes: result.hubRoutes.filter((route) => route.mountedBy === id),
     collaborationInputs: result.collaborationInputs.filter((tool) => tool.executor.startsWith('plugins/' + id + '/')),

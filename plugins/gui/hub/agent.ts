@@ -9,10 +9,10 @@ import {
   type GUIStatus,
   type Header,
   type Reply,
-} from '../../../backend/shared/proto/agentproto/index.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import { closeStream, type AgentStream } from '../../../backend/kernel/machines/transport/session.ts';
-import { guiStatus } from './wire.ts';
+} from '../../../backend/plugin-api/agentproto.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import { closeStream, type AgentStream } from '../../../backend/plugin-api/machines.ts';
+import { guiStatus } from '../shared/wire.ts';
 
 export interface DisplayAgent {
   /** Runs an action (status, install, start, keep, pick) and returns the

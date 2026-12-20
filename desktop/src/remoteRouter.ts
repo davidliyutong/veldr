@@ -9,7 +9,7 @@ import {
   type ChannelHead,
   type Port,
 } from '../../backend/shared/proto/hublink/bridge';
-import { routeOwner, wsEndpointOwner } from '../../backend/kernel/ownership';
+import { badPath, requestPath, windowPath } from './paths';
 import { HUBLINK_API_VERSION, SAVE_PRECONDITIONS_CAPABILITY, type HublinkSession } from '../../backend/shared/proto/hublink/index';
 import type { HubConnectionState } from '@workspace/desktop-contract';
 import { APP_HOST, APP_ORIGIN, remoteHubOrigin } from './origin';
@@ -110,10 +110,8 @@ function rewriteChannelHeadToAppOrigin(head: ChannelHead): ChannelHead {
 
 type BackendConnection = { session: HublinkSession } | { status: number; error: string; message: string; stderr?: string };
 
-/** Dispatches every HTTP request and WebSocket channel of a remote window
- * (`https://<hubId>.hub.<slug>.localhost`) but the UI's static files
- * according to `ownership.ts`: `ui` -> local built-in Hub (`client:
- * 'desktop'`), `backend` -> remote hublink, a path no route takes -> 404. */
+/** Only the reserved UI namespace belongs to the local hub. The selected
+ * backend owns everything else, including routes new to this desktop. */
 export class RemoteWindowRouter {
   readonly hubId: string;
   readonly expectedOrigin: string;
@@ -136,10 +134,9 @@ export class RemoteWindowRouter {
     } catch {
       return Response.json({ error: 'bad_request', message: 'invalid request URL' }, { status: 400 });
     }
-    const owner = routeOwner(req.method, u.pathname);
-    if (!owner) {
-      return Response.json({ error: 'not_found', message: 'route not found' }, { status: 404 });
-    }
+    const owner = requestPath(req);
+    if (!owner || u.origin !== this.expectedOrigin) return badPath();
+    if (owner === 'file' || owner === 'navigation') return Response.json({ error: 'not_found' }, { status: 404 });
     if (owner === 'ui') {
       const { url, ...init } = appRequest(req, u);
       const localReq = new Request(url, { ...init, ...(init.body ? { duplex: 'half' } : {}) });
@@ -153,14 +150,16 @@ export class RemoteWindowRouter {
   async connectChannel(head: ChannelHead, end: unknown): Promise<void> {
     let pathname: string;
     try {
-      pathname = new URL(head.url).pathname;
+      const url = new URL(head.url);
+      if (url.origin !== this.expectedOrigin) throw new Error('origin');
+      pathname = url.pathname;
     } catch {
       refuseChannel(this.opts.portOf(end), 'bad_request');
       return;
     }
-    const owner = wsEndpointOwner(pathname);
+    const owner = windowPath('GET', pathname, true);
     if (!owner) {
-      refuseChannel(this.opts.portOf(end), 'not_found');
+      refuseChannel(this.opts.portOf(end), 'bad_request');
       return;
     }
     if (owner === 'ui') {

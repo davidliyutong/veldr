@@ -13,7 +13,7 @@ test('pairing codes require a published endpoint, follow the claimed key and not
   let endpoints: OfferEndpoints = {};
   const identity = ephemeralHubIdentity();
   const access = new Access();
-  const h = testHub({ features: [] });
+  const h = testHub({ catalog: [] });
   const { hub, audit } = h;
   const stop = accessRoutes(hub.http, { identity, access, pages: hub.pages, offerEndpoints: () => endpoints });
   const req = h.request;

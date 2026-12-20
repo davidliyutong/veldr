@@ -3,9 +3,9 @@
 // on the purpose's own choice or its backup (fallback.ts). A local model still
 // loading is not a failure that moves a completion to the backup.
 import { randomUUID } from 'node:crypto';
-import { ProviderFail } from '../../../providers/hub/errors.ts';
-import type { Who } from '../../../../backend/kernel/audit.ts';
-import type { Ctx } from '../../../../backend/kernel/http/env.ts';
+import { ProviderFail } from '../../../providers/hub/contract.ts';
+import type { Who } from '../../../../backend/plugin-api/log.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
 import type { CompleteRunRequest, TextRunResponse } from '../../protocol.ts';
 import { pricingOf, modelCall, type CompleteResolution } from '../resolver.ts';
 import { latencyBucket } from '../stats.ts';
@@ -29,7 +29,7 @@ export function registerCompleteRoutes(rctx: AiRouteContext): void {
 
   // An editor gained focus: load the local completion model now, so that
   // the first completion does not wait for it.
-  ctx.api.post('/complete/warm', async (c) => {
+  ctx.http.api.post('/complete/warm', async (c) => {
     // The model completions run on now: the backup's while the own cannot be used.
     let fim = await resolver.resolveComplete();
     if (!fim.ok && resolver.hasFallback('complete')) {
@@ -39,8 +39,10 @@ export function registerCompleteRoutes(rctx: AiRouteContext): void {
     if (!fim.ok) return noStoreJson(c, { state: 'unavailable', reason: fim.fail.code });
     if (!fim.local) return noStoreJson(c, { state: 'ready' });
     if (deps.llama.isFimLoaded(fim.local.path)) return noStoreJson(c, { state: 'ready' });
-    const signal = deps.hubSignal() ?? AbortSignal.timeout(120_000);
-    void deps.llama.warmFim(fim.local.path, signal).catch((e) => ctx.logger(`ai: loading the completion model: ${(e as Error).message}`));
+    const path = fim.local.path;
+    void ctx
+      .run((signal) => deps.llama.warmFim(path, signal))
+      .catch((e) => ctx.logger(`ai: loading the completion model: ${(e as Error).message}`));
     return noStoreJson(c, { state: 'loading' }, 202);
   });
 }
@@ -71,8 +73,9 @@ async function runFim(
     // that the request's few seconds are not spent on the load.
     if (!deps.llama.isFimLoaded(fim.local.path)) {
       if (!deps.llama.isFimLoading(fim.local.path)) {
-        void deps.llama
-          .warmFim(fim.local.path, deps.hubSignal() ?? AbortSignal.timeout(120_000))
+        const path = fim.local.path;
+        void ctx
+          .run((signal) => deps.llama.warmFim(path, signal))
           .catch((e) => ctx.logger(`ai: loading the completion model: ${(e as Error).message}`));
       }
       throw new ProviderFail('warming', 503, { id: fim.entry.id, model: fim.model }, { message: 'loading the completion model' });
@@ -153,24 +156,26 @@ export async function executeCompleteTask(
   const durationMs = Math.max(0, deps.now() - started);
   const completionId = randomUUID();
   completions.add(completionId, { provider: metrics.provider, model: out.model }, deps.now());
-  void Promise.resolve(
-    deps.store.addCounters({
-      day: utcDay(deps.now()),
-      kind: 'complete',
-      provider: metrics.provider,
-      model: out.model,
-      counters: {
-        ok: 1,
-        ...(text.trim() ? {} : { empty: 1 }),
-        output_chars: text.length,
-        prompt_bytes: Buffer.byteLength(body.prefix) + Buffer.byteLength(body.suffix),
-        input_tokens: metrics.inputTokens,
-        output_tokens: metrics.outputTokens,
-        duration_ms: durationMs,
-        [`lat_${latencyBucket(durationMs)}`]: 1,
-      },
-    }),
-  ).catch(() => {});
+  void deps.telemetry.track(
+    Promise.resolve(
+      deps.store.addCounters({
+        day: utcDay(deps.now()),
+        kind: 'complete',
+        provider: metrics.provider,
+        model: out.model,
+        counters: {
+          ok: 1,
+          ...(text.trim() ? {} : { empty: 1 }),
+          output_chars: text.length,
+          prompt_bytes: Buffer.byteLength(body.prefix) + Buffer.byteLength(body.suffix),
+          input_tokens: metrics.inputTokens,
+          output_tokens: metrics.outputTokens,
+          duration_ms: durationMs,
+          [`lat_${latencyBucket(durationMs)}`]: 1,
+        },
+      }),
+    ).catch(() => {}),
+  );
 
   return {
     task: 'complete',
@@ -190,13 +195,15 @@ export async function executeCompleteTask(
 /** Records a failed or cancelled completion in ai_stats_daily. */
 export function recordCompleteFailure(rctx: AiRouteContext, metrics: RunMetrics): void {
   const { deps } = rctx;
-  void Promise.resolve(
-    deps.store.addCounters({
-      day: utcDay(deps.now()),
-      kind: 'complete',
-      provider: metrics.provider,
-      model: metrics.model.replace(/@.*$/, ''),
-      counters: metrics.outcome === 'cancel' ? { cancel: 1 } : { error: 1, ...(metrics.errorCode === 'timeout' ? { timeout: 1 } : {}) },
-    }),
-  ).catch(() => {});
+  void deps.telemetry.track(
+    Promise.resolve(
+      deps.store.addCounters({
+        day: utcDay(deps.now()),
+        kind: 'complete',
+        provider: metrics.provider,
+        model: metrics.model.replace(/@.*$/, ''),
+        counters: metrics.outcome === 'cancel' ? { cancel: 1 } : { error: 1, ...(metrics.errorCode === 'timeout' ? { timeout: 1 } : {}) },
+      }),
+    ).catch(() => {}),
+  );
 }

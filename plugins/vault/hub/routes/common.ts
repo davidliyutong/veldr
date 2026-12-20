@@ -2,9 +2,9 @@
 // middleware types for the vault feature's routes.
 import type { MiddlewareHandler } from '../../../../backend/shared/vendor/hono.ts';
 import { z } from '../../../../backend/shared/vendor/zod.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
-import { readBody } from '../../../../backend/kernel/http/app.ts';
-import type { Ctx, Env } from '../../../../backend/kernel/http/env.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import { readBody } from '../../../../backend/plugin-api/http.ts';
+import type { Ctx, Env } from '../../../../backend/plugin-api/http.ts';
 import { type Subject, VaultError } from '../crypto.ts';
 
 export const str = z.string().nullish();

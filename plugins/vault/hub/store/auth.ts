@@ -1,7 +1,7 @@
 // Guard, passphrase, rekey and unlock-entry operations on the variable vault
 // store.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import {
   b64,
   derive,

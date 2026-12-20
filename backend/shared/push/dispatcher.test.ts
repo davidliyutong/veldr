@@ -16,6 +16,12 @@ import {
 const BASE_TIME = 1_700_000_000_000;
 const RELAY_URL = 'https://api.example.test/v1/push/relay';
 
+function dispatch(dispatcher: HubPushDispatcher, event: HubAgentStatusEvent, targets: readonly MobilePushTarget[]) {
+  const decision = dispatcher.decide(event);
+  if (!decision.notify) throw new Error(decision.reason);
+  return dispatcher.deliver(decision, targets);
+}
+
 function chatEvent(overrides: Partial<HubAgentStatusEvent> = {}): HubAgentStatusEvent {
   return {
     hubId: 'hub_1',
@@ -195,7 +201,7 @@ describe('HubPushDispatcher', () => {
       detail: sensitiveDetail,
       timestamp: BASE_TIME + 1_000,
     });
-    const res = await dispatcher.dispatchAgentEvent(event, targets);
+    const res = await dispatch(dispatcher, event, targets);
 
     expect(res.dispatched).toBe(true);
     expect(res.eventId?.endsWith('_')).toBe(true);
@@ -231,20 +237,7 @@ describe('HubPushDispatcher', () => {
     // Phone A CANNOT decrypt Phone B's ciphertext.
     await expect(phoneA.open(deliveryB.eventId, deliveryB.relayPayload.ciphertext)).rejects.toThrow();
 
-    // Re-dispatching the exact same event is deduplicated locally (0 new HTTP requests).
-    const dupRes = await dispatcher.dispatchAgentEvent(
-      chatEvent({
-        hubId: 'hub_alpha',
-        machineId: 'prod-bastion',
-        chatId: 'chat_99',
-        status: 'blocked',
-        seq: 17,
-        title: sensitiveTitle,
-        detail: sensitiveDetail,
-      }),
-      targets,
-    );
-    expect(dupRes.dispatched).toBe(false);
+    expect(dispatcher.decide(event).notify).toBe(false);
     expect(sent.length).toBe(2);
   });
 
@@ -259,7 +252,7 @@ describe('HubPushDispatcher', () => {
       relay: () => ({ url: RELAY_URL, token: 'example' }),
       respond: () => response(),
     });
-    const delivered = await dispatcher.dispatchAgentEvent(chatEvent({ hubId: 'h', machineId: 'm', seq: 2 }), [phone.target]);
+    const delivered = await dispatch(dispatcher, chatEvent({ hubId: 'h', machineId: 'm', seq: 2 }), [phone.target]);
     expect(sent).toHaveLength(1);
     expect(sent[0]!.redirect).toBe('error');
     expect(delivered.deliveries[0]).toMatchObject({ status: 'failed', shouldDisableTarget: false });
@@ -277,7 +270,7 @@ describe('HubPushDispatcher', () => {
           : new Response(JSON.stringify({ error: 'push_subscription_disabled' }), { status: 410 }),
     });
 
-    const res = await dispatcher.dispatchAgentEvent(chatEvent({ seq: 2 }), [revPhone.target, expPhone.target]);
+    const res = await dispatch(dispatcher, chatEvent({ seq: 2 }), [revPhone.target, expPhone.target]);
 
     expect(res.dispatched).toBe(false);
     const rev = res.deliveries.find((d) => d.deviceId === 'dev_rev')!;
@@ -296,12 +289,12 @@ describe('HubPushDispatcher', () => {
       respond: () => new Response('{}', { status: 202 }),
     });
 
-    const res = await dispatcher.dispatchAgentEvent(chatEvent({ status: 'blocked', seq: 3 }), [phone.target]);
+    const res = await dispatch(dispatcher, chatEvent({ status: 'blocked', seq: 3 }), [phone.target]);
     expect(res.suppressedReason).toBe('no_relay');
     expect(sent).toHaveLength(0);
 
     relay = { url: 'https://cloud.example.test/v1/push/relay', token: 't' };
-    const later = await dispatcher.dispatchAgentEvent(chatEvent({ status: 'done', seq: 4 }), [phone.target]);
+    const later = await dispatch(dispatcher, chatEvent({ status: 'done', seq: 4 }), [phone.target]);
     expect(later.dispatched).toBe(true);
     expect(sent).toHaveLength(1);
   });
@@ -374,7 +367,7 @@ describe('HubPushDispatcher', () => {
       },
       now: () => BASE_TIME,
     });
-    const res = await dispatcher.dispatchAgentEvent(chatEvent({ status: 'blocked', seq: 11 }), [phone.target]);
+    const res = await dispatch(dispatcher, chatEvent({ status: 'blocked', seq: 11 }), [phone.target]);
     expect(res.dispatched).toBe(false);
     expect(res.suppressedReason).toBe('offline');
     expect(res.deliveries).toEqual([]);

@@ -8,8 +8,8 @@ import { posix } from 'node:path';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { Dirs } from '#shared/host/hostdirs.ts';
-import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { raceTimeout } from '#shared/lib/process-lifecycle.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { waitForResource } from '#shared/lib/wait.ts';
 import {
@@ -26,6 +26,8 @@ import {
 import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
+import { NodePackages, reapPackages } from './package-sync.ts';
+import { expandPath } from './paths.ts';
 import { cleanEnv } from './env.ts';
 import type { ActionContext, MachineEnv, MachineSession, MachineSide, OpHandler } from './feature.ts';
 import { FS_CALLS, serveArchive, serveFS, type FsCalls } from './fsops.ts';
@@ -74,6 +76,7 @@ export const unknownPlugin = (id: string): Reply => ({
 
 /** One hub's session of the agent. */
 export class AgentSession implements MachineSession {
+  readonly packages = new NodePackages();
   readonly id: number;
   /** Names the hub (its process), the same for its sessions after
    * reconnects. */
@@ -90,11 +93,6 @@ export class AgentSession implements MachineSession {
     this.mux = mux;
     this.client = client;
     this.sshConn = sshConn;
-  }
-
-  /** Alias for mux kept for callers inspecting the session multiplexer. */
-  get ys(): StreamMux {
-    return this.mux;
   }
 
   get live(): boolean {
@@ -206,6 +204,8 @@ export class Agent {
   private readonly stop = new AbortController();
   private readonly running = new Set<Promise<unknown>>();
   private readonly sessions = new Set<AgentSession>();
+  // Draining sessions still hold their package files until worker shutdown.
+  private readonly packageSessions = () => [...this.sessions];
   private seq = 0;
   private privacyOp: Promise<unknown> = Promise.resolve();
   private readonly fs: FsCalls;
@@ -253,7 +253,13 @@ export class Agent {
         signal,
         everyMs: o.housekeepMs,
         isUploadActive: this.uploads.isActive,
-        extra: [...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
+        extra: [
+          async (now) => {
+            await Promise.all(this.liveSessions().map((session) => session.packages.housekeep(now)));
+          },
+          (now) => reapPackages(this.dirs.host, this.packageSessions, now),
+          ...[...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
+        ],
       }),
     );
     // The node's log (dial.ts startNode) and the logs of what features
@@ -291,7 +297,7 @@ export class Agent {
     this.stop.abort();
     this.termEnvs.clear();
     for (const s of this.sessions) s.mux.close();
-    await Promise.race([Promise.allSettled([...this.running]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
+    await raceTimeout(Promise.allSettled(this.running), DRAIN_MS);
     const open = new Set<string>();
     const ends = [...this.features].map(async ([id, f]) => {
       open.add(id);
@@ -303,10 +309,10 @@ export class Agent {
         open.delete(id);
       }
     });
-    if (!(await within(Promise.all(ends), this.closeMs)))
+    if (!(await raceTimeout(Promise.all(ends), this.closeMs)))
       this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
     const core = this.hc.close().catch((e) => this.logger(`termcore: close: ${(e as Error).message}`));
-    if (!(await within(core, this.closeMs))) this.logger(`termcore: close: did not end within ${this.closeMs / 1000} s`);
+    if (!(await raceTimeout(core, this.closeMs))) this.logger(`termcore: close: did not end within ${this.closeMs / 1000} s`);
   }
 
   /** How many sessions it serves, those that came another way than its
@@ -319,14 +325,8 @@ export class Agent {
     return this.stop.signal;
   }
 
-  /** p with "~" resolved and made absolute relative to the home directory. */
-  expand(p: string): string {
-    if (!p || p.includes('\0')) throw new Fail('bad_params', 400, 'empty path');
-    const home = this.dirs.home;
-    if (p === '~') return home;
-    if (p.startsWith('~/')) return posix.join(home, p.slice(2));
-    if (!p.startsWith('/')) return posix.join(home, p);
-    return posix.normalize(p).replace(/(.)\/+$/, '$1');
+  expand(p: string) {
+    return expandPath(this.dirs.home, p);
   }
 
   /** What the machine sides of features get. */
@@ -366,6 +366,7 @@ export class Agent {
       // as the environment says
     }
     return {
+      pid: process.pid,
       version: VERSION,
       os: process.platform,
       arch: process.arch === 'x64' ? 'amd64' : process.arch,
@@ -420,7 +421,7 @@ export class Agent {
       ended.abort();
       mux.close();
       this.stop.signal.removeEventListener('abort', onStop);
-      await Promise.race([Promise.allSettled([...requests]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
+      await raceTimeout(Promise.allSettled([...requests, s.packages.close(this.packageSessions)]), DRAIN_MS);
       this.sessions.delete(s);
       this.onSessionEnd?.();
     }
@@ -530,9 +531,12 @@ export class Agent {
             serve: (mux, client, sshConn) => this.serve(mux, client, sshConn),
           });
           break;
+        case Op.PluginSync:
+          await s.packages.sync(this.dirs.host, conn, h, new Set(this.features.keys()), this.packageSessions, signal).catch(fail);
+          break;
         case Op.Plugin:
           close = false;
-          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig, h.task_trace), signal, this.logger);
+          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig, h.task_trace), signal, this.logger, s.packages);
           break;
         case Op.Logs:
           await serveLogs(conn, h, this.logPaths);
@@ -576,17 +580,6 @@ export class Agent {
     } finally {
       pipe.closed();
     }
-  }
-}
-
-/** Whether p settled within ms. */
-async function within(p: Promise<unknown>, ms: number): Promise<boolean> {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<false>((r) => (t = setTimeout(() => r(false), ms)));
-  try {
-    return await Promise.race([p.then(() => true), late]);
-  } finally {
-    clearTimeout(t);
   }
 }
 

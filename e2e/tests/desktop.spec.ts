@@ -1,3 +1,4 @@
+import { workbench } from '../harness/workbench';
 // The desktop app with its hub in its utility process (harness/desktop.ts):
 // the UI loads from the app's origin with nothing of the hub listening on
 // TCP until a paired device turns its WSS endpoint on, the local machine
@@ -155,28 +156,7 @@ test('the desktop app runs its hub in process, without a listener', async ({ des
   await win.getByRole('menuitem', { name: 'VS Code' }).click();
   expect(await win.locator('iframe.code-frame').count()).toBe(0);
 
-  const isolatedCodeId = await waitFor(
-    async () =>
-      desktop.app.evaluate(({ webContents }) => {
-        for (const wc of webContents.getAllWebContents()) {
-          const u = wc.getURL();
-          if (u.includes('.code.') && u.includes('/m/local/code/')) return wc.id;
-        }
-        return undefined;
-      }),
-    { what: 'isolated VS Code WebContentsView to load', timeout: 120_000 },
-  );
-
-  await waitFor(
-    async () =>
-      desktop.app.evaluate(async ({ webContents }, id) => {
-        const wc = webContents.fromId(id);
-        if (!wc) return false;
-        return (await wc.executeJavaScript(`Boolean(document.querySelector('.monaco-workbench'))`).catch(() => false)) as boolean;
-      }, isolatedCodeId),
-    { what: 'isolated VS Code workbench to mount', timeout: 120_000 },
-  );
-
+  const isolatedCodeId = await workbench(desktop);
   const codeCheck = await desktop.app.evaluate(
     async ({ webContents }, [id, mainOrigin, secretPath]) => {
       const wc = webContents.fromId(id);
@@ -224,7 +204,7 @@ test('the built-in hub listens only once its WSS endpoint is turned on, and only
     wss: { listen: '', listening: false },
   });
 
-  await desktop.api('PUT', '/api/settings', { key: 'remote.wss.listen', value: '127.0.0.1:0' });
+  await desktop.api('PUT', '/api/backend/settings', { key: 'remote.wss.listen', value: '127.0.0.1:0' });
   const on = await waitFor(
     async () => {
       const s = await desktop.api<Status>('GET', '/api/remote');
@@ -240,7 +220,7 @@ test('the built-in hub listens only once its WSS endpoint is turned on, and only
   expect(lines[0]).toMatch(new RegExp(`127\\.0\\.0\\.1:${port} \\(LISTEN\\)`));
   expect(on.ssh.listening).toBe(false);
 
-  await desktop.api('PUT', '/api/settings', { key: 'remote.wss.listen', value: '' });
+  await desktop.api('PUT', '/api/backend/settings', { key: 'remote.wss.listen', value: '' });
   await waitFor(async () => !(await desktop.api<Status>('GET', '/api/remote')).wss.listening, { what: 'the WSS endpoint to stop' });
   await waitFor(() => tcpListeners(hub).length === 0, { what: 'the listener to close' });
 });

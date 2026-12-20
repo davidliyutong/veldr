@@ -38,6 +38,10 @@ export function StatusBadge({
   );
 }
 
+export function ColorDot({ color, className }: { color?: string; className?: string }) {
+  return <span className={className ? 'ui-dot ' + className : 'ui-dot'} style={{ backgroundColor: color }} aria-hidden />;
+}
+
 /** A state as a dot, for rows where a badge is too much. */
 export function StatusDot({ status, title }: { status: Status; title?: string }) {
   return (

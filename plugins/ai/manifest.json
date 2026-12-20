@@ -3,10 +3,23 @@
   "order": 60,
   "ui": "lazy",
   "providerOrder": 20,
-  "stateWorker": true,
-  "hub": "provided",
+  "hub": {
+    "machineState": true,
+    "uiCapabilities": {
+      "speech": "purpose.ai.speech"
+    },
+    "reload": false,
+    "defaultOff": true,
+    "stateWorker": true,
+    "requires": [
+      "providers",
+      "deps"
+    ],
+    "uses": [
+      "pricing"
+    ]
+  },
   "operation": "ai",
-  "hubOrder": 60,
   "shortcuts": [
     {
       "id": "ai.pushToTalk",
@@ -22,5 +35,10 @@
       ],
       "gestures": true
     }
-  ]
+  ],
+  "contracts": {
+    "hub": [
+      "git"
+    ]
+  }
 }

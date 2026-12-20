@@ -657,14 +657,3 @@ function showUploads() {
 }
 
 export const restoreUploadHistory = list.restore;
-
-/** Sent and total bytes of the active uploads. */
-export function activeProgress(active: Transfer[]): { sent: number; size: number } {
-  let sent = 0;
-  let size = 0;
-  for (const x of active) {
-    sent += x.sent;
-    size += x.size;
-  }
-  return { sent, size };
-}

@@ -1,6 +1,7 @@
 // Multiplexed sessions to machines' agents, which machines' nodes serve:
 // Yamux over the node's socket (local.ts) or ssh stdio (ssh.ts), or QUIC
 // via QuicMux after a hitless transport upgrade.
+import { SessionPackages } from '../package-sync.ts';
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { MAX_BODY, Op, readBody, readLine, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
@@ -49,6 +50,7 @@ export class Session {
   /** Operations tied to the current peer must stop on replacement, even
    * while ordinary streams on this session are allowed to drain. */
   readonly retired = this.retirement.signal;
+  readonly packages = new SessionPackages(this);
   private lostSuppressed = false;
   private reason: Error | null = null;
   private waiters: Array<() => void> = [];

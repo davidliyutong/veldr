@@ -4,20 +4,11 @@
 // leading space keeps it out of history); a terminal running a program (an
 // agent, an editor) is not typed into and is reported with the command to
 // copy.
-import { waitMs } from '../../../backend/shared/lib/wait.ts';
-import type { GUIProc } from '../../../backend/shared/proto/agentproto/index.ts';
+import { waitMs } from '../../../backend/plugin-api/async.ts';
+import type { GUIProc } from '../../../backend/plugin-api/agentproto.ts';
 
-/** The terminals of a machine's terminal core that Enable types into (the
- * terminals feature's). */
-export interface Shells {
-  /** Every terminal, for an Enable without a list. */
-  all(): string[] | Promise<string[]>;
-  /** The pid of the terminal's shell (0 when it has none) and whether it
-   * waits at its prompt. */
-  shell(id: string, signal?: AbortSignal): Promise<{ pid: number; idle: boolean }>;
-  /** Types text into the terminal. */
-  send(id: string, text: string, signal?: AbortSignal): Promise<void>;
-}
+import type { Shells } from '../../terminals/hub/contract.ts';
+export type { Shells } from '../../terminals/hub/contract.ts';
 
 /** What Enable did. */
 export interface EnableResult {

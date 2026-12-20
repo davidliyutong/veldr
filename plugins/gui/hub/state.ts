@@ -9,7 +9,7 @@ import {
   type GUIPending,
   type GUIStatus,
   type GUIWindow,
-} from '../../../backend/shared/proto/agentproto/index.ts';
+} from '../../../backend/plugin-api/agentproto.ts';
 import { AUTO_GPU, GPUMode } from './settings.ts';
 
 /** Phases of a machine's display; the UI translates them. */

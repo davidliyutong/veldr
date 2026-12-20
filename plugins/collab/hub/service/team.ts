@@ -4,7 +4,7 @@
 // other, given to the agent as its first prompt once its session is
 // registered, so that its first calls act as it and it can reply to it.
 import { randomBytes } from 'node:crypto';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import { failureOf, messagePrompt } from '../delivery.ts';
 import { assertNoTransferableSecretsOrApprovals } from '../policy.ts';
 import {

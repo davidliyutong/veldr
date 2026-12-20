@@ -57,7 +57,6 @@ type ActionStatus =
   | { state: 'uncertain'; category: MobileMutatingCategory; sentAt: number; settledAt: number; error?: never }
   | { state: 'failed'; sentAt?: number; settledAt: number; error: string };
 
-export type ActionOutcomeState = ActionStatus['state'];
 export type TrackedAction = Readonly<ActionStatus> & {
   readonly id: string;
   readonly op: MobileOpName;

@@ -39,6 +39,7 @@ export function testMachines(
   return new Machines({
     specs,
     registry: o.registry ?? Registry.memory(),
+    storage: { kind: 'memory' },
     dial: o.dial ?? noDial,
     logger: o.logger ?? discard,
     localSupported: o.localSupported ?? true,

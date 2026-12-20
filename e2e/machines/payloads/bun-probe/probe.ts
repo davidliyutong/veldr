@@ -1,6 +1,6 @@
 // S1: what the machine agent needs from the OS, through bun:ffi and Node
 // APIs, on Linux (glibc, musl) and macOS.
-import { dlopen, FFIType, ptr, CString, read } from 'bun:ffi';
+import { dlopen, FFIType, ptr, read } from 'bun:ffi';
 import { createServer, connect } from 'node:net';
 import * as fs from 'node:fs';
 import { spawn, execFileSync } from 'node:child_process';
@@ -147,15 +147,6 @@ await tryit('fcntl', async () => {
   }
   const r = c.fcntl(fd, F_SETLK, ptr(fl));
   const fe = errno();
-  // the lock is visible to another process only if it really took
-  const child = Bun.spawnSync([
-    process.execPath,
-    '-e',
-    `
-    const { DatabaseSync } = require('node:sqlite');
-    process.exit(0);
-  `,
-  ]);
   check(r === 0, `fcntl F_SETLK returned ${r}${r ? ' errno ' + fe : ''}`);
   // Verify with python-free approach: a second process tries the same lock.
   const probe = Bun.spawnSync([
@@ -170,7 +161,6 @@ await tryit('fcntl', async () => {
   `,
   ]);
   check(probe.exitCode === 3, `fcntl lock seen by another process (child exit ${probe.exitCode}; 0 means the lock did not take)`);
-  void child;
   fs.closeSync(fd);
 });
 

@@ -7,7 +7,7 @@
 // result on to the page as the agent wrote it: a loose object, typed, whose
 // members a later agent adds still reach the page.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** Bounds a query and the include or exclude patterns, in bytes (the
  * agent's limits); the matches a search may ask for. */

@@ -11,8 +11,6 @@ export type RemoteEngine = Exclude<DbEngine, typeof Engine.SQLite>;
 
 /** The servers' engines, in the order the connection form offers them. */
 export const REMOTE_ENGINES = [Engine.Postgres, Engine.MySQL, Engine.MongoDB] as const;
-export const ENGINES = [...REMOTE_ENGINES, Engine.SQLite] as const;
-
 export const DEFAULT_PORTS: Readonly<Record<RemoteEngine, number>> = {
   [Engine.Postgres]: 5432,
   [Engine.MySQL]: 3306,

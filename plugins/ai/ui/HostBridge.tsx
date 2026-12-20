@@ -1,18 +1,10 @@
-// Background host bridge mounted while plugins.ai.enabled is on:
-// attaches cycle-free hooks into Monaco editors (Explain, Translate and
-// Dictate actions of the command palette, Dictate in the editor's menu,
-// editors as dictation targets, FIM inline completion), the menus of
-// selected text in terminals, chat transcripts, Markdown previews and
-// editors (Explain, Translate: selectionActions.ts, monacoMenu.tsx),
-// Conversation, push-to-talk
-// (the keys of ai.pushToTalk), tab-switch/unmount speech teardown, and renders the shared
-// Explain/Translate and Dictation HUD floats (portals to the body: this is
-// a status bar item, whose styles must not reach them).
+// Dictation belongs to the built-in hub even if backend AI is off.
 import { selectedWorkspace, selectedTab, panesOf } from '@host/layout';
 import { useEffect } from 'react';
 import { Languages, Mic, Sparkles } from 'lucide-react';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { t } from '@host/i18n';
+import { onHubActivation } from '@host/registry';
 import { useSettings } from '@host/settings';
 import { useStore } from '@host/windowState';
 import { useTerms } from '@host/terminals';
@@ -89,13 +81,79 @@ export function AiHostBridge() {
   const aiConfigSig = useSettings((s) =>
     JSON.stringify(
       Object.entries(s.values)
-        .filter(([k]) => k.startsWith('ai.') || k.startsWith('purpose.ai.') || k === 'plugins.ai.enabled')
+        .filter(([k]) => k.startsWith('ai.') || k.startsWith('purpose.ai.'))
         .map(([k, v]) => [k, v?.value]),
     ),
   );
   // The providers changing (one turned off, a key set) changes what tasks can run.
   const registryRev = useProviders((s) => s.rev);
 
+  useEffect(() => {
+    const t = setTimeout(() => void refreshStatus(), 150);
+    return () => clearTimeout(t);
+  }, [aiConfigSig, registryRev, refreshStatus]);
+
+  useEffect(() => {
+    const inlineMgr = createInlineCompleteManager();
+    const offMonaco = registerMonacoEditorHook((mount, owned) => {
+      const { editor } = mount;
+      // Explain and Translate for the command palette; the editor's menu
+      // lists them as actions on its selection (monacoMenu.tsx).
+      for (const a of [EXPLAIN, TRANSLATE])
+        owned.add(
+          editor.addAction({
+            id: a.id,
+            label: t(a.label),
+            precondition: 'editorHasSelection',
+            run(ed) {
+              if (owned.isDisposed) return;
+              const s = editorSelection(ed);
+              if (s) a.run(s.text, s.at);
+            },
+          }),
+        );
+      return inlineMgr.attach(mount);
+    });
+
+    // Explain and Translate in the menus of selected text (a terminal's, a
+    // chat transcript's, a Markdown preview's, an editor's): for any
+    // selection that is not only white space.
+    const offSelection = [registerSelectionAction(EXPLAIN), registerSelectionAction(TRANSLATE)];
+
+    const offConv = registerConversationAiHooks({
+      messageActions: [
+        {
+          id: 'ai.translate',
+          label: () => t('ai.menu.translate'),
+          onSelect: (target, anchorEl) => {
+            if (!target.text.trim()) return;
+            useAi.getState().openTranslate({
+              text: target.text,
+              sourceHint: 'chat_message',
+              anchor: anchorEl ? { rect: () => shownRect(anchorEl), align: 'end' } : undefined,
+            });
+          },
+        },
+      ],
+    });
+
+    // Results pinned as panes go with their panes (pinned.ts).
+    const offPinned = followPinned();
+
+    return () => {
+      offPinned();
+      offMonaco();
+      for (const off of offSelection) off();
+      inlineMgr.dispose();
+      offConv();
+      useAi.getState().closeOverlay();
+    };
+  }, []);
+
+  return <ResultOverlay />;
+}
+
+export function SpeechHostBridge() {
   // A tab has no stable id. Its panes survive reordering and splits.
   // Observe each transition even if React batches a switch away and back.
   useEffect(() => {
@@ -123,29 +181,8 @@ export function AiHostBridge() {
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(() => void refreshStatus(), 150);
-    return () => clearTimeout(t);
-  }, [aiConfigSig, registryRev, refreshStatus]);
-
-  useEffect(() => {
-    const inlineMgr = createInlineCompleteManager();
     const offMonaco = registerMonacoEditorHook((mount, owned) => {
       const { editor } = mount;
-      // Explain and Translate for the command palette; the editor's menu
-      // lists them as actions on its selection (monacoMenu.tsx).
-      for (const a of [EXPLAIN, TRANSLATE])
-        owned.add(
-          editor.addAction({
-            id: a.id,
-            label: t(a.label),
-            precondition: 'editorHasSelection',
-            run(ed) {
-              if (owned.isDisposed) return;
-              const s = editorSelection(ed);
-              if (s) a.run(s.text, s.at);
-            },
-          }),
-        );
       // Dictation into the editor (file, working tree diff):
       // a target, and "Dictate" in the palette and in the editor's menu
       // after Explain and Translate while voice dictation is on and the
@@ -159,7 +196,7 @@ export function AiHostBridge() {
           const now = dictationAvailable();
           if (now !== last) key?.set((last = now));
         };
-        owned.addFn(useSettings.subscribe(sync));
+        owned.addFn(onHubActivation('speech', sync));
         owned.addFn(useStore.subscribe(sync));
         const dictate = () => {
           if (owned.isDisposed || !dictationAvailable() || dictation.target.readOnly()) return;
@@ -179,41 +216,16 @@ export function AiHostBridge() {
           ),
         );
       }
-      return inlineMgr.attach(mount);
     });
-
-    // Explain and Translate in the menus of selected text (a terminal's, a
-    // chat transcript's, a Markdown preview's, an editor's): for any
-    // selection that is not only white space.
-    const offSelection = [registerSelectionAction(EXPLAIN), registerSelectionAction(TRANSLATE)];
-
     const offConv = registerConversationAiHooks({
-      messageActions: [
-        {
-          id: 'ai.translate',
-          label: () => t('ai.menu.translate'),
-          onSelect: (target, anchorEl) => {
-            if (!target.text.trim()) return;
-            useAi.getState().openTranslate({
-              text: target.text,
-              sourceHint: 'chat_message',
-              anchor: anchorEl ? { rect: () => shownRect(anchorEl), align: 'end' } : undefined,
-            });
-          },
-        },
-      ],
       composerSpeech: SpeechButton,
       prepareSend: prepareDictationSend,
     });
-
     // Typing clears terminal undo. A sent message records what the user kept.
     const offTermWatch = useTerminalAiHooks.subscribe((state, prev) => {
       const d = useDictation.getState();
       if (state.lastUserInput && state.lastUserInput !== prev.lastUserInput) d.clearTerminalUndo(state.lastUserInput.id);
     });
-    // Results pinned as panes go with their panes (pinned.ts).
-    const offPinned = followPinned();
-
     const offPtt = installPushToTalk({
       isEnabled: dictationAvailable,
       isListening: () => isDictationLive(useDictation.getState().phase),
@@ -225,22 +237,12 @@ export function AiHostBridge() {
     });
 
     return () => {
-      offPinned();
       offPtt();
       offTermWatch();
       offMonaco();
-      for (const off of offSelection) off();
-      inlineMgr.dispose();
       offConv();
-      useAi.getState().closeOverlay();
       useDictation.getState().cancel();
     };
   }, []);
-
-  return (
-    <>
-      <ResultOverlay />
-      <DictationHud />
-    </>
-  );
+  return <DictationHud />;
 }

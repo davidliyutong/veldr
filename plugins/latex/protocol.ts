@@ -1,6 +1,6 @@
-import { taskResources } from '../../backend/shared/proto/taskResources.ts';
+import { taskResources } from '../../backend/shared/contracts/protocol.ts';
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 import { MAX_SOURCE, MAX_TEXT, MAX_FILES, MAX_GRAPHICS, tools, type ToolReport, texName, graphicName, inputs } from './shared/contract.ts';
 export { MAX_SOURCE, MAX_TEXT, MAX_FILES, tools };

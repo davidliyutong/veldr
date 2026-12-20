@@ -20,9 +20,9 @@ import {
   type ManagedDepId,
   type ManifestCacheState,
   type PinSource,
-} from '../../../backend/shared/artifacts/index.ts';
-import { shownURL } from '../../../backend/shared/lib/urls.ts';
-import type { State as MachineState } from '../../../backend/kernel/machines/spec.ts';
+} from '../../../backend/plugin-api/artifacts.ts';
+import { shownURL } from '../../../backend/plugin-api/network.ts';
+import type { State as MachineState } from '../../../backend/plugin-api/machines.ts';
 import type { DepsChannel } from './settings.ts';
 
 export {

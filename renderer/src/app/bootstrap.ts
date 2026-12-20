@@ -9,7 +9,7 @@ import { storage } from '@workspace/client-core/brand';
 import { loadLocale } from '../i18n';
 import { loadKeybindings } from '../commands/keybindings';
 import { getPrefs } from '../core/prefs';
-import { loadSettings } from '../core/settings';
+import { loadOwner } from '../core/settings';
 import { useStore } from '../state/store';
 import { loadTermFont, type TermFontWeight } from '@workspace/terminal/fonts';
 
@@ -50,6 +50,8 @@ export const loadConfig = latestLoad(async (signal) => {
 
 export interface BootstrapLoads {
   readonly settings: Promise<boolean>;
+  readonly ui: Promise<boolean>;
+  readonly backend: Promise<boolean>;
   readonly keybindings: Promise<boolean>;
   readonly config: Promise<boolean>;
 }
@@ -63,10 +65,11 @@ export function startBootstrap(opts: { preloadFont?: boolean } = {}): BootstrapL
   if (loads) return loads;
   const guessedWeight = cachedFontWeight();
   if (opts.preloadFont) void loadTermFont(guessedWeight);
-  // Preload the browser-detected locale in parallel with /api/settings so only
+  // Preload the browser-detected locale in parallel with the settings requests so only
   // the active language bundle is fetched on startup.
   const initialLocale = loadLocale('auto');
-  const settings = loadSettings().then(async (ok) => {
+  const backend = loadOwner.backend();
+  const ui = loadOwner.ui().then(async (ok) => {
     if (ok) {
       await loadLocale(getPrefs().locale);
       const actualWeight = currentAppearance().fontWeight;
@@ -79,29 +82,29 @@ export function startBootstrap(opts: { preloadFont?: boolean } = {}): BootstrapL
   });
   const keybindings = loadKeybindings();
   const config = loadConfig();
-  loads = { settings, keybindings, config };
+  const settings = Promise.all([ui, backend]).then((results) => results.every(Boolean));
+  loads = { ui, backend, settings, keybindings, config };
   return loads;
 }
 
 /** Retries only those initial bootstrap requests that failed transiently before
  * the event WebSocket connected, avoiding duplicate requests on normal startup. */
-export async function retryFailedBootstrap(boot: BootstrapLoads, current = () => true): Promise<void> {
-  const [settingsOk, keybindingsOk, configOk] = await Promise.all([boot.settings, boot.keybindings, boot.config]);
+export async function retryFailedBootstrap(boot: BootstrapLoads, owner: 'ui' | 'backend', current = () => true): Promise<void> {
+  const companion = owner === 'ui' ? boot.keybindings : boot.config;
+  const [settingsOk, companionOk] = await Promise.all([boot[owner], companion]);
   if (!current()) return;
   const retries: Promise<unknown>[] = [];
-  if (!settingsOk) {
+  if (!settingsOk)
     retries.push(
-      loadSettings().then(async (ok) => {
-        if (ok) {
+      loadOwner[owner]().then(async (ok) => {
+        if (ok && current() && owner === 'ui') {
           await loadLocale(getPrefs().locale);
           rememberFontWeight(currentAppearance().fontWeight);
         }
       }),
     );
-  }
-  if (!keybindingsOk) retries.push(loadKeybindings());
-  if (!configOk) retries.push(loadConfig());
-  if (retries.length) await Promise.all(retries);
+  if (!companionOk) retries.push(owner === 'ui' ? loadKeybindings() : loadConfig());
+  await Promise.all(retries);
 }
 
 /** Clears cached bootstrap state (tests only). */

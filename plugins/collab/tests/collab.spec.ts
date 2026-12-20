@@ -1,3 +1,4 @@
+import { switchHot } from '../../../e2e/harness/settings.ts';
 // End-to-end Agent Collaboration tests: real hub, real desktop Electron UI,
 // real stdio `<slug> collab-mcp` processes spawned by the fake Codex and ACP
 // (`kimi`) agents:
@@ -19,7 +20,7 @@ type AgentKind = 'kimi' | 'codex';
 const LABEL: Record<AgentKind, string> = { kimi: 'Kimi Code', codex: 'Codex' };
 
 async function enableCollab(instance: Instance, wsId: string) {
-  await instance.api('PUT', '/api/settings', { key: 'plugins.collab.enabled', value: true });
+  await switchHot(instance, 'collab', true);
   await instance.api('PUT', `/api/p/collab/workspaces/local/${encodeURIComponent(wsId)}`, { mcpEnabled: true });
 }
 

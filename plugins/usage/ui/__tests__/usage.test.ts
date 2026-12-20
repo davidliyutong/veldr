@@ -24,7 +24,8 @@ import { useStore } from '../../../../renderer/src/state/store';
 import { useSettings, type SettingValue } from '@host/settings';
 import { usagePlugin } from '..';
 import { machineState, readyMachine, seedMachines } from '@test/hub';
-import { withPlugins, flushMicrotasks, stubPlugin } from '@test/plugins';
+import { fakeHubPlugins } from '@test/settings';
+import { withPlugins, flushMicrotasks, stubHubPlugin, stubPlugin } from '@test/plugins';
 import { inPanel } from '@test/panel';
 import { pointer, tooltipText } from '@workspace/ui/testing';
 import { groupWindows, UsagePanel } from '../UsagePanel';
@@ -44,16 +45,13 @@ import {
 } from '../state';
 import {
   PROVIDERS,
-  STATUS_BAR_PROVIDERS,
   accountStaleReason,
   accountUsedPct,
   costOf,
-  daily,
   dailyDetails,
   dayOf,
   equivalents,
   estimateAccountValue,
-  estimatePlanUsd,
   estimatePlanWeight,
   isAccountStale,
   isMergedAccount,
@@ -70,7 +68,6 @@ import {
   statusBarSelection,
   modelBreakdown,
   shortModel,
-  tightest,
   tightestFor,
   tightestWindow,
   tokenKinds,
@@ -175,25 +172,23 @@ describe('usage alerts', () => {
 });
 
 describe('usage model', () => {
-  it('includes each agent’s usage provider and offers limit providers in the status bar', () => {
-    expect(PROVIDERS).toEqual(['claude', 'codex', 'antigravity', 'kimi', 'grok', 'deepseek', 'opencode', 'pi']);
-    expect(STATUS_BAR_PROVIDERS).toEqual(['auto', 'claude', 'codex', 'antigravity', 'kimi', 'grok']);
+  it('includes each agent’s usage provider', () => {
     for (const k of AGENT_KINDS) if (k.usageProvider) expect(PROVIDERS, k.id).toContain(k.usageProvider);
   });
 
   it('sorts accounts tightest first and finds the tightest window', () => {
     const list = [account('codex:a', [10, 30]), account('claude:b', [85, 20]), account('grok:c', []), account('kimi:d', [50])];
     expect(sortAccounts(list).map((a) => a.key)).toEqual(['claude:b', 'kimi:d', 'codex:a', 'grok:c']);
-    const top = tightest(snapshot(list))!;
+    const top = statusBarSelection(snapshot(list), { now })!;
     expect(top.account.key).toBe('claude:b');
-    expect(top.window.usedPct).toBe(85);
-    expect(tightest(snapshot([account('grok:c', [])]))).toBeUndefined();
+    expect(top.primary.usedPct).toBe(85);
+    expect(statusBarSelection(snapshot([account('grok:c', [])]), { now })).toBeUndefined();
   });
 
   it('leaves windows past their reset out of the tightest', () => {
     const past = account('codex:q', [95, 30]);
     past.windows[0].resetsAt = now - 60;
-    expect(tightest(snapshot([past]))!.window.usedPct).toBe(30);
+    expect(statusBarSelection(snapshot([past]), { now })!.primary.usedPct).toBe(30);
   });
 
   it('keeps a newer snapshot over an older answer', () => {
@@ -216,11 +211,6 @@ describe('usage model', () => {
     expect(costOf(rows, 1, today)).toBe(1);
     expect(costOf(rows, 7, today)).toBe(3);
     expect(costOf(rows, 30, today)).toBe(7);
-    expect(daily(rows, 3, today)).toEqual([
-      { day: '2026-11-14', cost: 0 },
-      { day: '2026-11-15', cost: 2 },
-      { day: '2026-11-16', cost: 1 },
-    ]);
     expect(rank(rows, 'model', 30, today).map((r) => [r.name, r.cost])).toEqual([
       ['opus', 5],
       ['sonnet', 2],
@@ -245,7 +235,7 @@ describe('usage windows of an agent', () => {
     });
     const codex = account('codex:b', [95], { machines: ['box'] });
     const s = snapshot([claude, codex]);
-    expect(tightest(s)!.account.key).toBe('codex:b');
+    expect(statusBarSelection(s, { now })!.account.key).toBe('codex:b');
     expect(windowApplies(claude.windows[2], 'claude-opus-4-6-20260101')).toBe(true);
     expect(windowApplies(claude.windows[2], 'claude-sonnet-4-6')).toBe(false);
     expect(windowApplies(claude.windows[2])).toBe(false);
@@ -381,7 +371,6 @@ describe('multi-account usage', () => {
     expect(estimatePlanWeight('grok', 'SuperGrok')).toBe(1);
     expect(estimatePlanWeight('grok', 'SuperGrok Heavy')).toBe(10);
     expect(estimatePlanWeight('claude', 'UnknownTier')).toBeUndefined();
-    expect(estimatePlanUsd('claude', 'Max 20x')).toBe(200);
   });
 
   it('uses comparable cycles for the preview, status bar and focused agent', () => {
@@ -689,8 +678,8 @@ describe('usage panel and status item', () => {
         );
       }
       if (url.endsWith('/agy-read')) return Response.json({ queued: true, at: now }, { status: 202 });
-      if (url === '/api/settings' && init?.method === 'PUT')
-        return Response.json({ values: { 'usage.antigravityCli': { value: true, source: 'global' } } });
+      if (url === '/api/backend/settings' && init?.method === 'PUT')
+        return Response.json({ defsRev: 0, values: { 'usage.antigravityCli': { value: true, source: 'global' } } });
       if (String(url).startsWith('/api/p/usage/refresh')) return new Response('{"queued":true}', { status: 202 });
       if (String(url).startsWith('/api/p/usage')) return new Response(JSON.stringify(useUsage.getState().snapshot ?? snapshot([])));
       return new Response('{}', { status: 404 });
@@ -969,21 +958,27 @@ describe('usage panel and status item', () => {
     }
   });
 
-  it('reads the cost again when pricing.prices, plugins.pricing.enabled, or a provider changes', async () => {
-    const setValue = (key: string, value: SettingValue) =>
-      useSettings.setState((s) => ({ values: { ...s.values, [key]: { value, source: 'global' } } }));
-    await renderPanel();
-    expect(costReads()).toBe(1);
+  describe('pricing activation', () => {
+    withPlugins([usagePlugin, stubHubPlugin('pricing')]);
+    it('reads the cost again when pricing.prices, the active pricing plugin, or a provider changes', async () => {
+      const setValue = (key: string, value: SettingValue) =>
+        useSettings.setState((s) => ({ values: { ...s.values, [key]: { value, source: 'global' } } }));
+      fakeHubPlugins();
+      await renderPanel();
+      expect(costReads()).toBe(1);
 
-    await act(async () => setValue('usage.statusBar', false));
-    expect(costReads()).toBe(1);
+      await act(async () => setValue('usage.statusBar', false));
+      expect(costReads()).toBe(1);
 
-    await act(async () => setValue('pricing.prices', ['claude-opus-5-5 1 0.5 10']));
-    expect(costReads()).toBe(2);
-    await act(async () => setValue('plugins.pricing.enabled', false));
-    expect(costReads()).toBe(3);
-    await act(async () => setValue('usage.providers.codex', false));
-    expect(costReads()).toBe(4);
+      await act(async () => setValue('pricing.prices', ['claude-opus-5-5 1 0.5 10']));
+      expect(costReads()).toBe(2);
+      await act(async () => setValue('plugins.pricing.enabled', false));
+      expect(costReads()).toBe(2);
+      await act(async () => fakeHubPlugins(useSettings.getState().values));
+      expect(costReads()).toBe(3);
+      await act(async () => setValue('usage.providers.codex', false));
+      expect(costReads()).toBe(4);
+    });
   });
 
   it('reads the spend again while the panel stays open, once older than usage.costRefresh', async () => {
@@ -1097,7 +1092,7 @@ describe('usage panel and status item', () => {
       await flushMicrotasks();
     });
     expect(calls).not.toContain('POST /api/m/local/p/usage/agy-read');
-    expect(calls).not.toContain('PUT /api/settings');
+    expect(calls).not.toContain('PUT /api/backend/settings');
     await act(async () => host.querySelector<HTMLButtonElement>('.usage-unavailable-actions button.sm')!.click());
     const req = useDialog.getState().current;
     expect(req?.kind === 'confirm' && req.message).toBe(t('usage.agy.message'));
@@ -1107,7 +1102,7 @@ describe('usage panel and status item', () => {
       await flushMicrotasks();
     });
     expect(calls).toContain('POST /api/m/local/p/usage/agy-read');
-    expect(calls).toContain('PUT /api/settings');
+    expect(calls).toContain('PUT /api/backend/settings');
   });
 
   it('opens DeepSeek’s page of Settings for its key without a DeepSeek account', async () => {

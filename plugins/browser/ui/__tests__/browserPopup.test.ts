@@ -206,7 +206,7 @@ describe('the pane of a popup’s view', () => {
     await pluginHost.activate('browser');
     useFrames.setState({ frames: { 'a|f1': { m: 'a', id: 'f1', load: 0 } } });
     // Pre-bound popup whose BrowserPane has not called showPage yet.
-    bindPopupView('a|pop-early', 'popup-view-99', 'a|f1');
+    bindPopupView('a|pop-early', 'popup-view-99');
     expect(boundPopupViews()).toEqual([['a|pop-early', 'popup-view-99']]);
 
     pluginHost.deactivate('browser');

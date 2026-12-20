@@ -4,15 +4,14 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Op, readBody, writeLine, type Header, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
-import { defineFeature } from '../../../../backend/kernel/feature.ts';
 import { closeStream, type AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
 import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor } from '../../../../backend/kernel/testing.ts';
-import { MONITOR_CACHE_TTL_MS, monitorFeature } from '../index.ts';
-import { settings } from '../settings.ts';
+import { MONITOR_CACHE_TTL_MS, monitorPlugin } from '../index.ts';
+import { declarations } from '../declarations.ts';
 
 const ON = { 'plugins.monitor.enabled': true };
 const offlineHub = () =>
-  testHub({ features: [monitorFeature()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), settings: { ...ON } });
+  testHub({ catalog: [monitorPlugin()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), settings: { ...ON } });
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -20,7 +19,8 @@ afterEach(async () => {
 });
 
 test('routes', async () => {
-  const { problems, checked } = await checkGuarded(offlineHub(), { machine: 'x' });
+  const tc = offlineHub();
+  const { problems, checked } = await checkGuarded(tc, { machine: 'x' });
   expect([problems, checked.sort()]).toEqual([
     [],
     [
@@ -30,7 +30,7 @@ test('routes', async () => {
       'POST /api/m/:id/p/monitor/volumes/unmount',
     ],
   ]);
-  const gets = offlineHub().hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.includes('/p/monitor/'));
+  const gets = tc.hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.includes('/p/monitor/'));
   expect([...new Set(gets.map((r) => r.path))].sort()).toEqual([
     '/api/m/:id/p/monitor/metrics',
     '/api/m/:id/p/monitor/processes',
@@ -115,7 +115,7 @@ test('through the machine', async () => {
     }
   };
   const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const tc = testHub({ features: [monitorFeature()], machines, settings: { ...ON } });
+  const tc = testHub({ catalog: [monitorPlugin()], machines, settings: { ...ON } });
   stops.push(running(tc.hub));
   await waitFor('x ready', () => machines.get('x')!.ready);
 
@@ -143,7 +143,7 @@ test('through the machine', async () => {
 });
 
 test('settings', () => {
-  const st = new Settings('', { modules: [settings] });
+  const st = new Settings('', { modules: [declarations.settings!] });
   expect([st.get('monitor.refreshSeconds'), st.get('monitor.statusBar'), st.get('monitor.confirmKill')]).toEqual([2, true, true]);
   expect(() => st.set('monitor.refreshSeconds', '', 31)).toThrow();
 });
@@ -210,16 +210,8 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
     }
   };
 
-  let forgetMachine!: (id: string) => void;
-  const forgetProbe = defineFeature({
-    id: 'forget-probe',
-    toggle: false,
-    setup(ctx) {
-      forgetMachine = ctx.forget;
-    },
-  });
   const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const tc = testHub({ features: [monitorFeature({ now: () => now }), forgetProbe], machines, settings: { ...ON } });
+  const tc = testHub({ catalog: [monitorPlugin({ now: () => now })], machines, settings: { ...ON } });
   stops.push(running(tc.hub));
   await waitFor('x ready', () => machines.get('x')!.ready);
 
@@ -264,7 +256,7 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   holdMetrics = true;
   const inflight = tc.request('GET', '/api/m/x/p/monitor/metrics');
   await waitFor('metrics call in flight', () => metricsCalls === 3);
-  forgetMachine('x');
+  await tc.hub.forget('x');
   const aborted = await inflight;
   expect(aborted.status).toBeGreaterThanOrEqual(400);
   await waitFor('in-flight stream aborted on forget', () => metricsStreamClosed);
@@ -329,7 +321,7 @@ test('removable volumes routes audit mutations and invalidate the metrics cache'
     }
   };
   const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const tc = testHub({ features: [monitorFeature()], machines, settings: { ...ON } });
+  const tc = testHub({ catalog: [monitorPlugin()], machines, settings: { ...ON } });
   stops.push(running(tc.hub));
   await waitFor('x ready', () => machines.get('x')!.ready);
 

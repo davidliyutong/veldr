@@ -1,4 +1,4 @@
-import { fixturePricing } from '../../../../backend/shared/testdata/pricing.ts';
+import * as transport from '../../../../backend/kernel/agent.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -23,10 +23,12 @@ import {
 import { sha256Hex, sha512Sri } from '../../../../backend/shared/artifacts/store.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
-import type { FeatureDef } from '../../../../backend/kernel/feature.ts';
+import { withDependencies } from '../../../../backend/kernel/testing.ts';
+import { resolver } from '../contract.ts';
+import type { Dependencies } from '../index.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
 import type { Machine } from '../../../../backend/kernel/machines/machine.ts';
@@ -43,27 +45,25 @@ import {
   type TestHub,
 } from '../../../../backend/kernel/testing.ts';
 import { machineOf, rig } from '../../../../backend/machine/testing.ts';
-import { aiFeature } from '../../../ai/hub/index.ts';
+import { aiPlugin } from '../../../ai/hub/index.ts';
 import { ModelManager } from '../../../ai/shared/models/manager.ts';
 import { RuntimeManager } from '../../../ai/shared/native/runtime-manager.ts';
 import { createSubscriptionRunner } from '../../../ai/hub/providers/subscription-runner.ts';
 import type { SubscriptionRunner } from '../../../ai/shared/providers/subscription.ts';
-import { AI_PURPOSES } from '../../../ai/shared/settings.ts';
 import { MemoryAiStore } from '../../../ai/hub/store.ts';
 import { CLAUDE_SDK, sdkDir, type NpmTarball } from '../../../chat/shared/claudesdk.ts';
 import { chatMachine } from '../../../chat/machine/index.ts';
-import { installedSdk } from '../../../chat/machine/claude/load.ts';
+import { installedSdk } from '../../../../backend/hosts/machine/sdk.ts';
 import { createChatOneshotRuntime } from '../../../chat/machine/oneshot-runtime.ts';
 import { fakeRegistry, fakeSdk } from '../../../chat/machine/__tests__/testdata/sdk.ts';
 import { SdkProvision } from '../../../chat/hub/sdkprovision.ts';
-import { quoteAiCost, type ActivePricing, type PricingService } from '../../../pricing/hub/index.ts';
-import { pricingKey } from '../../../pricing/shared/index.ts';
-import { providersFeature } from '../../../providers/hub/index.ts';
+import { providersPlugin } from '../../../providers/hub/index.ts';
 import { MemoryModelCache } from '../../../providers/hub/modelcache.ts';
 import { Artifacts, DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION, PINNED as CODE_SERVER_PINNED } from '../../../vscode/hub/artifacts.ts';
 import { COMPILED_SUBSCRIPTION_GATES, buildDependencyDoctor, summarizeSubscriptionGates } from '../doctor.ts';
-import { fetchSignedManifestPair, manifestUrlRefusal, resolveClaudeSdkFromRegistry } from '../fetch.ts';
-import { depsFeature, type DepsOptions } from '../index.ts';
+import { manifestUrlRefusal } from '../settings.ts';
+import { fetchSignedManifestPair, resolveClaudeSdkFromRegistry } from '../fetch.ts';
+import { depsPlugin, type DepsOptions } from '../index.ts';
 import { DepsKey } from '../settings.ts';
 
 const cleanups: Array<() => unknown> = [];
@@ -113,7 +113,7 @@ function makeTarGz(files: Record<string, string>): Buffer {
   return gzipSync(Buffer.concat(blocks));
 }
 
-function makeDepsHub(
+async function makeDepsHub(
   o: {
     persistSettings?: boolean;
     deps?: DepsOptions;
@@ -128,34 +128,19 @@ function makeDepsHub(
   } = {},
 ) {
   const root = tempDir();
-  const providers = providersFeature({ purposes: AI_PURPOSES, cache: new MemoryModelCache() });
-  const deps = depsFeature({
+  const providers = providersPlugin({ cache: new MemoryModelCache() });
+  const plugin = depsPlugin({
+    offline: false,
     cacheDir: join(root, 'artifacts'),
     overridesFile: join(root, 'deps-overrides.json'),
-    registry: providers.registry,
     ...o.deps,
   });
-  const features: FeatureDef[] = [providers, deps];
+  const subjects = [providers, plugin];
   if (o.withAi) {
-    const active: ActivePricing = {
-      enabled: true,
-      snapshot: fixturePricing,
-      ...pricingKey(fixturePricing),
-      version: fixturePricing.version,
-    };
-    const pricingStub: PricingService = {
-      scope: () => '00000000-0000-4000-8000-000000000001',
-      enabled: () => true,
-      active: () => active,
-      aiCost: (provider, model, inputTokens, outputTokens) => quoteAiCost(active, provider, model, inputTokens, outputTokens),
-      onChanged: () => () => {},
-    };
-    features.push(
-      aiFeature({
+    subjects.push(
+      aiPlugin({
         store: new MemoryAiStore(),
-        pricing: pricingStub,
-        registry: providers.registry,
-        subscriptions: o.withAi.subscriptions,
+        createRunner: o.withAi.subscriptions ? () => o.withAi!.subscriptions! : undefined,
         llamaBin: o.withAi.llamaBin,
         llamaArgs: o.withAi.llamaArgs,
         modelsDir: o.withAi.modelsDir,
@@ -181,8 +166,9 @@ function makeDepsHub(
       }),
     );
   }
-  const modules = hubModules(features);
-  const settingsStore = new Settings(o.persistSettings ? join(root, 'settings.json') : '', { modules });
+  const features = withDependencies(subjects);
+  const catalog = catalogModules(features);
+  const settingsStore = new Settings(o.persistSettings ? join(root, 'settings.json') : '', { catalog });
   if (o.withAi) settingsStore.set('plugins.ai.enabled', '', true);
   for (const [k, v] of Object.entries(o.settings ?? {})) {
     settingsStore.set(k, '', v);
@@ -195,8 +181,10 @@ function makeDepsHub(
     logger: discard,
     machines,
     settings: settingsStore,
-    features,
+    catalog: features,
   });
+  await hub.ready;
+  const deps = hub.plugins.optional(resolver).current() as Dependencies;
   const stop = running(hub);
   cleanups.push(stop);
 
@@ -204,8 +192,9 @@ function makeDepsHub(
     hub.fetch(new Request(`${TEST_ORIGIN}${path}`, { ...init, headers: { Origin: TEST_ORIGIN, ...init.headers } }), testPeer());
 
   const testHub: TestHub = {
+    subjects: new Set(['deps']),
     hub,
-    settings: {},
+    settings: settingsStore,
     audit,
     request: (method, path, r = {}) => {
       const host = r.host ?? TEST_HOST;
@@ -219,10 +208,10 @@ function makeDepsHub(
   return { root, hub, deps, settingsStore, providers, audit, machines, req, testHub };
 }
 
-describe('depsFeature: channels, signed manifests, overrides, rollback & doctor', () => {
+describe('depsPlugin: channels, signed manifests, overrides, rollback & doctor', () => {
   test('air-gap default: pinned channel makes zero outbound network requests and refuses /check', async () => {
     const fetchCalls: string[] = [];
-    const { req } = makeDepsHub({
+    const { req } = await makeDepsHub({
       deps: {
         fetch: async (url) => {
           fetchCalls.push(String(url));
@@ -283,7 +272,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     let returnRedirect = false;
 
     const nowMs = Date.parse('2026-12-05T00:00:00Z');
-    const { root, deps, settingsStore, req } = makeDepsHub({
+    const { root, deps, settingsStore, req } = await makeDepsHub({
       settings: { [DepsKey.Channel]: 'stable' },
       deps: {
         pubkeys: [kp.pubkey],
@@ -382,7 +371,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
   test('an abandoned registry lookup cannot change the effective SDK pin', async () => {
     const started = Promise.withResolvers<void>();
     const reply = Promise.withResolvers<Response>();
-    const { deps, req } = makeDepsHub({
+    const { deps, req } = await makeDepsHub({
       deps: {
         fetch: async () => {
           started.resolve();
@@ -418,7 +407,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
   test('a delayed registry pin, a stale rollback and an incomplete file cannot overwrite a newer choice', async () => {
     const opened = Promise.withResolvers<void>();
     const response = Promise.withResolvers<Response>();
-    const { root, deps, req } = makeDepsHub({
+    const { root, deps, req } = await makeDepsHub({
       deps: {
         fetch: () => {
           opened.resolve();
@@ -472,7 +461,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     const expectedIntegrity = sha512Sri(tgz);
 
     let registryStatus = 206;
-    const { root, deps, req } = makeDepsHub({
+    const { root, deps, req } = await makeDepsHub({
       deps: {
         fetch: async () => new Response(tgz, { status: registryStatus }),
       },
@@ -546,7 +535,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
   });
 
   test('guards changes from foreign origins', async () => {
-    const guarded = await checkGuarded(makeDepsHub().testHub, { machine: 'local' });
+    const guarded = await checkGuarded((await makeDepsHub()).testHub, { machine: 'local' });
     expect(guarded.problems).toEqual([]);
     expect(guarded.checked).toContain('POST /api/p/deps/check');
     expect(guarded.checked).toContain('PUT /api/p/deps/override');
@@ -569,7 +558,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
 
     jest.useFakeTimers();
     try {
-      const { deps, settingsStore } = makeDepsHub({
+      const { deps, settingsStore } = await makeDepsHub({
         settings: { [DepsKey.Channel]: 'pinned', [DepsKey.AutoCheck]: true },
         deps: {
           pubkeys: [kp.pubkey],
@@ -627,7 +616,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       close: async () => {},
     };
 
-    const { req } = makeDepsHub({
+    const { req } = await makeDepsHub({
       withAi: { subscriptions: stubSubs },
       deps: {
         machineSdkStatus: () => ({ state: 'ready', version: CLAUDE_SDK.version, checkedAt: '2026-12-05T00:00:00Z' }),
@@ -664,7 +653,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
   });
 
   test('offline mode refuses /check and resolveFromRegistry', async () => {
-    const { req } = makeDepsHub({
+    const { req } = await makeDepsHub({
       settings: { [DepsKey.Channel]: 'stable' },
       deps: { offline: true },
     });
@@ -701,7 +690,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       },
       close: async () => {},
     };
-    const { req } = makeDepsHub({ withAi: { subscriptions: stubSubs }, settings: { 'purpose.ai.explain': 'claude/' } });
+    const { req } = await makeDepsHub({ withAi: { subscriptions: stubSubs }, settings: { 'purpose.ai.explain': 'claude/' } });
     const res = await req('/api/p/ai/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -727,6 +716,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
 
       let activePin: NpmTarball = v1.pin;
       const provision = new SdkProvision({
+        transport,
         resolvePin: () => activePin,
         registry: reg.url,
         cacheDir: join(dir, 'cache'),
@@ -764,7 +754,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
 
   test('code-server, ai-runtime, model-catalog, and subscription-gates overrides take effect dynamically', async () => {
     const dir = tempDir('deps-effective-');
-    const { deps, req } = makeDepsHub({
+    const { deps, req } = await makeDepsHub({
       deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
     });
 
@@ -871,6 +861,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
 
     // 4. subscription-gates override drives SubscriptionRunner dynamically (verified toggle + minVersion)
     const runtime = createChatOneshotRuntime({
+      installedSdk,
       baseDir: join(dir, 'oneshot-base'),
       home: dir,
       logger: discard,
@@ -911,7 +902,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     async () => {
       const dir = tempDir('deps-oneshot-sdk-');
       const vOver = await fakeSdk(join(dir, 'sdk'), { version: '0.3.505', entry: 'export const query = () => "override-505";\n' });
-      const { deps, req } = makeDepsHub({
+      const { deps, req } = await makeDepsHub({
         deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
       });
 
@@ -921,6 +912,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       writeFileSync(join(artDir, vOver.pin.file), vOver.bytes);
 
       const runtime = createChatOneshotRuntime({
+        installedSdk,
         baseDir: join(dir, 'oneshot-base'),
         home: dir,
         logger: discard,
@@ -986,7 +978,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       publishedAt: '2026-12-01T00:00:00Z',
       artifacts: { 'model-catalog': pin },
     };
-    const { deps, req, root } = makeDepsHub({
+    const { deps, req, root } = await makeDepsHub({
       settings: { [DepsKey.Channel]: 'stable' },
       deps: {
         pubkeys: [kp.pubkey],
@@ -1033,7 +1025,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     const dir = tempDir('deps-catalog-sec-');
     const diskCatalogDir = join(dir, 'artifacts', 'model-catalog');
     mkdirSync(diskCatalogDir, { recursive: true });
-    const { deps, req } = makeDepsHub({
+    const { deps, req } = await makeDepsHub({
       deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
     });
 
@@ -1150,7 +1142,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     const fifoPath = join(diskCatalogDir, 'fifo-v1.json');
     const mk = spawnSync('mkfifo', ['-m', '600', fifoPath]);
     if (mk.status !== 0) return;
-    const { deps, req } = makeDepsHub({
+    const { deps, req } = await makeDepsHub({
       deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
     });
     expect(
@@ -1219,7 +1211,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
 
   test('code-server single-archive sha256 override applies to DEFAULT_VERSION without dropping VSIX digests', async () => {
     const dir = tempDir('deps-cs-default-');
-    const { deps, req } = makeDepsHub({
+    const { deps, req } = await makeDepsHub({
       deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
     });
     const artifacts = new Artifacts({
@@ -1280,7 +1272,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     const raw = canonicalManifestBytes(manifest);
     const sig = signManifestBytes(raw, kp.privatePem);
 
-    const { deps, req } = makeDepsHub({
+    const { deps, req } = await makeDepsHub({
       settings: { [DepsKey.Channel]: 'stable' },
       deps: {
         pubkeys: [kp.pubkey],

@@ -5,8 +5,12 @@
 // defaults to `false`, so zero outbound network requests occur until an
 // administrator explicitly opts into `'stable'`, `'beta'`, or a custom HTTPS
 // manifest mirror.
-import { bool, defineModule, enumOf, text, type Setting } from '../../../backend/kernel/config/settings/index.ts';
-import { manifestUrlRefusal } from './fetch.ts';
+import { bool, defineModule, enumOf, text, type Setting } from '../../../backend/plugin-api/settings.ts';
+import { strictUrlRefusal } from '../../../backend/plugin-api/schema.ts';
+/** Settings validate the mirror before it is saved. */
+export function manifestUrlRefusal(raw: string): string | undefined {
+  return strictUrlRefusal(raw, { label: 'manifest URL' });
+}
 
 export const DEPS_CHANNELS = ['pinned', 'stable', 'beta'] as const;
 export type DepsChannel = (typeof DEPS_CHANNELS)[number];

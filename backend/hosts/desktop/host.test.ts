@@ -7,9 +7,7 @@ import { PassThrough } from 'node:stream';
 import { MessageChannel } from 'node:worker_threads';
 import { SLUG } from '#shared/lib/brand.ts';
 import { extended } from '#shared/testdata/extended.ts';
-import { defineFeature } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
-import { breakableResponse } from '#kernel/http/breakable.ts';
 import { testHub, waitFor } from '#kernel/testing.ts';
 import type { Composed } from '#hosts/common/compose.ts';
 import {
@@ -28,34 +26,43 @@ import {
 import type { FromHub, HubStart, ToHub } from './control.ts';
 import { startProblem } from './check.ts';
 import { muxChild, muxParent } from './mux.ts';
+import { defineHubPlugin } from '#kernel/plugins/plugin.ts';
 import { serveParent } from './serve.ts';
 
 const ORIGIN = `https://${SLUG}.localhost`;
 
-/** A feature with what the tests ask of the hub. */
-const probe = defineFeature({
-  id: 'probe',
-  toggle: false,
-  setup(ctx) {
-    ctx.api.get('/who', (c) => c.json({ client: c.var.client, sameHost: c.var.sameHost, trustedOrigin: c.var.trustedOrigin }));
-    ctx.api.get('/empty', () => new Response(null, { status: 200 }));
-    ctx.api.post('/echo', async (c) => c.body(await c.req.arrayBuffer()));
-    ctx.api.get('/broken', () => {
+const probe = defineHubPlugin(
+  { id: 'probe', order: 1, hub: { toggle: false } },
+  {
+    id: 'probe',
+    toggle: false,
+    routes: ['who', 'empty', 'echo', 'broken', 'hold', 'ch'].map((name) => ({
+      method: name === 'echo' ? 'POST' : 'GET',
+      path: '/api/p/probe/' + name,
+      kind: name === 'ch' ? 'ws' : 'http',
+      owner: 'backend',
+    })),
+  },
+  ({ http }) => {
+    http.api.get('/who', (c) => c.json({ client: c.var.client, sameHost: c.var.sameHost, trustedOrigin: c.var.trustedOrigin }));
+    http.api.get('/empty', () => new Response(null, { status: 200 }));
+    http.api.post('/echo', async (c) => c.body(await c.req.arrayBuffer()));
+    http.api.get('/broken', () => {
       const body = new ReadableStream<Uint8Array>({
         start(ctl) {
           ctl.enqueue(new Uint8Array(1000));
           ctl.error(new Error('the machine is gone'));
         },
       });
-      return breakableResponse(body);
+      return new Response(body);
     });
-    ctx.api.get('/hold', async (c) => {
+    http.api.get('/hold', async (c) => {
       held.entered = true;
       await new Promise<void>((r) => c.req.raw.signal.addEventListener('abort', () => r(), { once: true }));
       held.aborted = true;
       throw new Fail('gone', 499);
     });
-    ctx.api.get('/ch', (c) => {
+    http.api.get('/ch', (c) => {
       if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
       return c.env.upgrade((ch) => {
         lastChannel = ch;
@@ -71,15 +78,18 @@ const probe = defineFeature({
       });
     });
   },
-});
+);
 const held = { entered: false, aborted: false };
 let lastChannel: { readonly buffered: number } | undefined;
 const closed: Array<[number, string]> = [];
 
 /** Runs serveParent over the real binary stdio mux (PassThrough pipes),
  * matching `<slug> desktop` and Electron's main process. */
-function stdioHost(opts: { maxMessage?: number; maxFrame?: number; onParentDisconnect?: () => void } = {}) {
-  const tc = testHub({ features: [probe], guard: { allowedOrigins: [ORIGIN] } });
+function stdioHost(opts: { prepare?: () => Promise<void>; maxMessage?: number; maxFrame?: number; onParentDisconnect?: () => void } = {}) {
+  const waiting = opts.prepare
+    ? [defineHubPlugin({ id: 'waiting', order: 1, hub: { toggle: false } }, { id: 'waiting', routes: [] }, opts.prepare)]
+    : [];
+  const tc = testHub({ catalog: [probe, ...waiting], guard: { allowedOrigins: [ORIGIN] } });
   const toChild = new PassThrough();
   const fromChild = new PassThrough();
   const replies: FromHub[] = [];
@@ -184,6 +194,25 @@ function stdioHost(opts: { maxMessage?: number; maxFrame?: number; onParentDisco
 const fromPage = { origin: ORIGIN };
 
 describe('requests of the app over stdio mux', () => {
+  test('a desktop boot refuses requests until the first plugin generation is ready', async () => {
+    const gate = Promise.withResolvers<void>(),
+      entered = Promise.withResolvers<void>();
+    const u = stdioHost({
+      prepare: () => {
+        entered.resolve();
+        return gate.promise;
+      },
+    });
+    const start = u.start();
+    await entered.promise;
+    expect(u.replies).toEqual([]);
+    expect((await u.fetch('/api/ui/capabilities')).status).toBe(503);
+    gate.resolve();
+    await start;
+    expect(u.replies).toEqual([{ t: 'ready' }]);
+    expect((await u.fetch('/api/ui/capabilities')).status).toBe(200);
+    u.stop();
+  });
   test('are the desktop client, on the hub host, of a trusted origin', async () => {
     const u = stdioHost();
     await u.start();

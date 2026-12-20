@@ -1,27 +1,20 @@
 // Manifests use the public metadata policy. A confirmed manual SDK override
 // uses the operator's registry, which may be on a private network.
 import { gunzipSync } from 'node:zlib';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import {
   isLoopbackHost,
   publicMetadata,
   readBoundedResponse,
-  strictUrlRefusal,
   type FetchLike,
   type MetadataOptions,
-} from '../../../backend/shared/lib/http.ts';
-import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
-import { receiveResponse } from '../../../backend/shared/lib/response-body.ts';
-import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '../../../backend/shared/artifacts/manifest.ts';
-import { sha256Hex, sha512Sri } from '../../../backend/shared/artifacts/store.ts';
-import { downloadURLRefusal, shownURL } from '../../../backend/shared/lib/urls.ts';
-import {
-  CLAUDE_SDK,
-  MAX_SDK_TARBALL,
-  MAX_SDK_UNPACKED,
-  NPM_REGISTRY,
-  tarballURL,
-} from '../../../backend/shared/artifacts/pins/claude-sdk.ts';
+} from '../../../backend/plugin-api/network.ts';
+import { createOutboundFetch } from '../../../backend/plugin-api/network.ts';
+import { receiveResponse } from '../../../backend/plugin-api/network.ts';
+import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '../../../backend/plugin-api/artifacts.ts';
+import { sha256Hex, sha512Sri } from '../../../backend/plugin-api/downloads.ts';
+import { downloadURLRefusal, shownURL } from '../../../backend/plugin-api/network.ts';
+import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL } from '../../../backend/plugin-api/sdk.ts';
 
 // Fixed upstream release host prefix (kept decoupled from downstream brand slug).
 const UPSTREAM = ['vel', 'dr'].join('');
@@ -33,11 +26,6 @@ export type { FetchLike };
 /** Default signed manifest URL for an update channel ('stable' or 'beta'). */
 export function defaultChannelManifestUrl(channel: ManifestChannel): string {
   return `https://releases.${UPSTREAM}.app/deps/${channel}/deps-manifest.v1.json`;
-}
-
-/** Settings validate the mirror before it is saved. */
-export function manifestUrlRefusal(raw: string): string | undefined {
-  return strictUrlRefusal(raw, { label: 'manifest URL' });
 }
 
 export async function fetchSignedManifestPair(manifestUrl: string, opts: MetadataOptions & { allowLoopback?: boolean } = {}) {

@@ -2,6 +2,10 @@
 // One window owns the catalog. An installation can be superseded from a
 // synchronous teardown hook, but only the latest requested catalog may start.
 import { create } from 'zustand';
+import { inUiOrder } from '@workspace/hub-contract/plugins';
+import { packageOrder } from './packageOrder.gen';
+import { localParts } from '../core/hubPlugins.gen';
+import { activation, bindHubPlugin, hasHubPlugin, pluginRow, useHubPlugins } from '../core/hubPlugins';
 import { builtinDefaults, useSettings } from '../core/settings';
 import { setPanelDefaultPlace, useStore } from '../state/store';
 import { captureMachine } from '../state/writeContext';
@@ -49,6 +53,7 @@ export async function ensurePluginLoaded(id: string): Promise<PluginDef | undefi
 
 type PanelCommand = (panel: PanelDef) => CommandDef;
 interface Catalog {
+  readonly mount: symbol;
   list: PluginDef[];
   readonly positions: ReadonlyMap<string, number>;
   readonly panelCommand: PanelCommand;
@@ -59,7 +64,7 @@ type WindowCatalog = { kind: 'ready'; catalog: Catalog } | Installing;
 const emptyPanelCommand: PanelCommand = () => ({ run() {} });
 let state: WindowCatalog = {
   kind: 'ready',
-  catalog: { list: [], positions: new Map(), panelCommand: emptyPanelCommand, routes: new DisposableStore() },
+  catalog: { mount: Symbol(), list: [], positions: new Map(), panelCommand: emptyPanelCommand, routes: new DisposableStore() },
 };
 
 // The rendering snapshot changes only after synchronous registration finishes.
@@ -79,6 +84,7 @@ export function publishDefinition(owner: PluginDef, next: PluginDef, notify?: (o
   const { catalog } = state;
   const position = catalog.positions.get(owner.id);
   if (position === undefined || catalog.list[position] !== owner || owner.id !== next.id) return owner;
+  if (hasHubPlugin(owner)) bindHubPlugin(next);
   catalog.list = catalog.list.with(position, next);
   notify?.(next);
   if (state.kind === 'ready' && state.catalog === catalog) usePluginList.setState({ list: catalog.list });
@@ -144,13 +150,29 @@ export function prepareCatalog(definitions: readonly PluginDef[], register: (p: 
   const list = [...definitions];
   const positions = validateCatalog(list);
   return () => {
-    const catalog: Catalog = { list, positions, panelCommand: command, routes: new DisposableStore() };
+    const catalog: Catalog = { mount: Symbol(), list, positions, panelCommand: command, routes: new DisposableStore() };
     requestCatalog(catalog, register);
     return () => {
       const owner = state.kind === 'installing' ? (state.next ?? state.catalog) : state.catalog;
-      if (owner === catalog) prepareCatalog([], register)();
+      if (owner.mount === catalog.mount) prepareCatalog([], register)();
     };
   };
+}
+
+// Incremental installations retain the current window mount. A change to
+// one plugin must not deactivate unrelated lazy editors or their services.
+export function changeCatalog(remove: ReadonlySet<PluginDef>, add: readonly PluginDef[], register: (p: PluginDef) => void) {
+  const previous = state.kind === 'installing' ? (state.next ?? state.catalog) : state.catalog;
+  const entries = previous.list.filter((owner) => !remove.has(owner)).concat(add);
+  const placement = new Map(packageOrder);
+  for (const { id, workbench } of useHubPlugins.getState().local?.packages ?? []) {
+    if (workbench) placement.set(id, workbench);
+  }
+  const rank = (p: PluginDef) => placement.get(p.id)?.order ?? 1000;
+  entries.sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1));
+  const list = inUiOrder(entries, (e) => placement.get(e.id), true);
+  const positions = validateCatalog(list);
+  requestCatalog({ ...previous, list, positions, routes: new DisposableStore() }, register);
 }
 
 function requestCatalog(request: Catalog, register: (p: PluginDef) => void) {
@@ -175,12 +197,15 @@ function requestCatalog(request: Catalog, register: (p: PluginDef) => void) {
 function install(pending: Installing, previous: Catalog, register: (p: PluginDef) => void) {
   const { list, routes, positions } = pending.catalog;
   previous.routes.dispose();
-  actionScopes.clear();
+  const incremental = previous.mount === pending.catalog.mount;
+  if (!incremental) actionScopes.clear();
   const bottom = new Set<string>();
   for (const plugin of list) for (const panel of plugin.panels ?? []) if (panel.defaultPlace === 'bottom') bottom.add(panel.id);
   setPanelDefaultPlace((id) => (bottom.has(id) ? 'bottom' : 'right'));
   for (const old of previous.list) {
-    if (!positions.has(old.id)) pluginHost.unregister(old.id);
+    const index = positions.get(old.id);
+    if (index === undefined || list[index] !== old) actionScopes.delete(old.id);
+    if (index === undefined) pluginHost.unregister(old.id);
   }
   for (const plugin of list) {
     if (pending.next) return;
@@ -189,7 +214,8 @@ function install(pending: Installing, previous: Catalog, register: (p: PluginDef
   // Every service must be discoverable before an eager plugin asks for it.
   for (const plugin of list) {
     if (pending.next) return;
-    register(plugin);
+    const index = previous.positions.get(plugin.id);
+    if (!incremental || index === undefined || previous.list[index] !== plugin) register(plugin);
   }
   if (!isStandalonePage()) {
     for (const plugin of list) {
@@ -201,7 +227,7 @@ function install(pending: Installing, previous: Catalog, register: (p: PluginDef
 }
 
 /** The setting that turns p on; undefined when it is always on. */
-export function enableSetting(p: PluginDef): string | undefined {
+export function enableSetting(p: Pick<PluginDef, 'id' | 'enableSetting'>): string | undefined {
   if (p.enableSetting === null) return undefined;
   return p.enableSetting ?? `plugins.${p.id}.enabled`;
 }
@@ -211,6 +237,8 @@ export function enableSetting(p: PluginDef): string | undefined {
 export function pluginSwitch(p: PluginDef, values = useSettings.getState().values): boolean {
   const key = enableSetting(p);
   if (!key) return true;
+  const slot = hasHubPlugin(p) && pluginRow(p.id);
+  if (slot && key === 'plugins.' + p.id + '.enabled') return slot.desired;
   const v = values[key]?.value ?? builtinDefaults[key];
   return v !== false;
 }
@@ -218,6 +246,10 @@ export function pluginSwitch(p: PluginDef, values = useSettings.getState().value
 /** Whether p's setting switch is enabled globally or for any machine
  * (independent of circuit-breaker suspension). */
 export function pluginSwitchOn(p: PluginDef, values = useSettings.getState().values): boolean {
+  if (hasHubPlugin(p)) {
+    if (!activation(p.id)) return false;
+    if (!p.enableSetting) return true;
+  }
   if (pluginSwitch(p, values)) return true;
   const own = values[enableSetting(p)!]?.machines ?? {};
   return Object.values(own).some((v) => v !== false);
@@ -278,6 +310,17 @@ useSettings.subscribe((st, prev) => {
   followSwitches();
 });
 
+useHubPlugins.subscribe((next, prev) => {
+  for (const p of allPlugins()) {
+    if (!hasHubPlugin(p)) continue;
+    const before = activation(p.id, prev);
+    if (!before || before === activation(p.id, next)) continue;
+    actionScopes.delete(p.id);
+    if (activation(p.id, next)) pluginHost.deactivate(p.id);
+  }
+  followSwitches();
+});
+
 // A confirmation belongs to the rendered switch, including when a new
 // registration reuses the same definition object and setting key.
 export function capturePluginSwitch(p: PluginDef, values = useSettings.getState().values) {
@@ -303,22 +346,34 @@ export function isPluginOn(id: string) {
 export function useActivePlugins(machine?: string): PluginDef[] {
   const values = useSettings((s) => s.values);
   const list = usePluginList((s) => s.list);
+  useHubPlugins();
   useSuspendedPlugins();
   return list.filter((p) => pluginOn(p, values, machine));
 }
 
-/** Whether the plugin of this id is on, for components. */
-export function usePluginOn(id: string, machine?: string): boolean {
+/** A replacement can arrive between renders without an intermediate
+ * disabled frame. Use this key for reads scoped to one hub activation. */
+export function usePluginActivation(id: string, machine?: string) {
   const p = usePluginList((s) => s.list.find((owner) => owner.id === id));
-  const enabled = useSettings((s) => !!p && pluginEnabled(p, s.values, machine));
+  const instance = useHubPlugins((s) => activation(id, s));
+  const values = useSettings((s) => s.values);
   const suspended = useSuspendedPlugins();
-  return enabled && !suspended.includes(id);
+  if (!p || !pluginEnabled(p, values, machine) || suspended.includes(id)) return;
+  return hasHubPlugin(p) ? instance : id;
+}
+
+export function usePluginOn(id: string, machine?: string): boolean {
+  return usePluginActivation(id, machine) !== undefined;
 }
 
 // A globally enabled contribution can be disabled just on the target
 // machine. The editor and Open With must resolve the same override.
 export function enabledOn(p: PluginDef, machine: string, values = useSettings.getState().values) {
   const key = enableSetting(p);
+  if (hasHubPlugin(p)) {
+    if (!activation(p.id)) return false;
+    if (!p.enableSetting) return !key || values[key]?.machines?.[machine] !== false;
+  }
   return key ? (values[key]?.machines?.[machine] ?? pluginSwitch(p, values)) !== false : true;
 }
 
@@ -327,7 +382,7 @@ export function pluginSwitchesOn(machine: string, only?: string) {
   const { loaded, values, defs } = useSettings.getState();
   if (!loaded) return;
   return allPlugins().flatMap((p) => {
-    if (only !== undefined && only !== p.id) return [];
+    if (localParts.has(p.id) || (only !== undefined && only !== p.id)) return [];
     const key = enableSetting(p);
     const row = key ? values[key] : undefined;
     const def = key ? defs.find((d) => d.key === key) : undefined;

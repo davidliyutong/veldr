@@ -101,7 +101,6 @@ function scanNonTsSnapshotRefs(root: string, snapshots: ReadonlyMap<string, stri
 export function scanDatasets(base = REPO_ROOT) {
   const root = realpathSync(base);
   const entries = datasetDeclarations(root);
-  const owners = new Map(entries.map((row) => [row.owner, row]));
   const snapshots = new Map<string, string>();
   for (const { snapshot, owner } of entries) {
     if (!snapshot) continue;
@@ -117,11 +116,16 @@ export function scanDatasets(base = REPO_ROOT) {
     }
   }
   const unread = new Set(snapshots.keys());
-  const known = new Set([...owners.keys(), ...unread]);
-  for (const file of inventorySources(root, ['backend/scripts', 'scripts', 'e2e', 'extensions', 'cloud/test'])) {
+  const files = inventorySources(root, ['backend/scripts', 'scripts', 'e2e', 'extensions', 'cloud/test']);
+  const known = new Set([...files, ...unread]);
+  const imports = new Map<string, Set<string>>();
+  const reexports = new Set<string>();
+  for (const file of files) {
     const source = readFileSync(join(root, file), 'utf8');
     const parsed = parseSource(source, file);
     const checkBypass = !inventoryTest(file) && !file.startsWith('e2e/');
+    if (parsed.program.body.every((n) => n.type === 'ExportAllDeclaration' || (n.type === 'ExportNamedDeclaration' && n.source)))
+      reexports.add(file);
     let bypass: { line: number; target: string } | undefined;
     for (const ref of extractImports(
       parsed,
@@ -131,9 +135,11 @@ export function scanDatasets(base = REPO_ROOT) {
       const target =
         resolveTsSpecifier(file, spec, known, backendSource(file) ? REPO_BACKEND_ALIASES : undefined) ??
         posix.normalize(spec.split(/[?#]/)[0]!).replace(/^\/+/, '');
-      const consumer = owners.get(target);
-      if (consumer && !ref.typeOnly && !inventoryTest(file) && !file.startsWith('e2e/') && !consumer.consumers.includes(file))
-        consumer.consumers.push(file);
+      if (checkBypass && !ref.typeOnly && known.has(target)) {
+        let callers = imports.get(target);
+        if (!callers) imports.set(target, (callers = new Set()));
+        callers.add(file);
+      }
       const owner = snapshots.get(target);
       if (!owner) continue;
       if (file !== owner) throw Error(file + ':' + ref.line + ' must import ' + owner + ' instead of ' + target);
@@ -146,7 +152,19 @@ export function scanDatasets(base = REPO_ROOT) {
   }
   scanNonTsSnapshotRefs(root, snapshots);
   if (unread.size) throw Error('Missing owner import for ' + [...unread].join(', '));
-  for (const row of entries) row.consumers.sort();
+  // Follow re-export-only modules, including the plugin API, without
+  // attributing all of a consumer's own callers to the dataset.
+  for (const row of entries) {
+    const targets = new Set([row.owner]);
+    const consumers = new Set<string>();
+    for (const target of targets)
+      for (const file of imports.get(target) ?? []) {
+        if (file === row.owner) continue;
+        consumers.add(file);
+        if (reexports.has(file)) targets.add(file);
+      }
+    row.consumers.push(...[...consumers].sort());
+  }
   return entries;
 }
 

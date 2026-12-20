@@ -6,6 +6,10 @@ Several hubs can reach the same machine. They share [terminals](21-terminal-core
 
 ## Decisions
 
+### Plugin code follows the hub session
+
+Two hubs sharing a node may select different versions of the same plugin. Each transport admits its own inventory before accepting calls. A reconnect negotiates again, including a switch from SSH to QUIC. The node can reuse matching verified bytes across reconnects. Only the owning hub can withdraw a release, and another session using that release keeps its files. A pending plugin restart leaves the applied inventory unchanged. See [retention](../deployment.md#remote-resources).
+
 ### The node is a service of its own
 
 A detached node listens on a private Unix socket. The hub can reach it [locally or over SSH](02-multi-machine-transport.md). The dial command can start a missing node even when SSH socket forwarding is disabled. A node owned by one client would leave other hubs stranded when that client exited.

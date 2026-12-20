@@ -44,6 +44,8 @@ export interface MachineEnv {
   readonly host: string;
   /** This host's private run directory of the instance, 0700. */
   readonly run: string;
+  /** Private per Hub, plugin and version for distributed machine code. */
+  readonly cachePath?: string;
   /** This build's compiled executable when running compiled; undefined when
    * running from sources. Features that install stable commands in
    * `<base>/bin` link them to this path. */

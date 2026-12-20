@@ -1,5 +1,13 @@
+import type { LocalizedLabel } from '@workspace/hub-contract/plugins';
 import { commandWindow } from '@workspace/ui/window';
-import { detectLocale, localeName as displayName, messageCatalog, type MessagesByLocale } from '@workspace/ui/locale';
+import {
+  detectLocale,
+  formatMessage,
+  localeName as displayName,
+  messageCatalog,
+  type Locale,
+  type MessagesByLocale,
+} from '@workspace/ui/locale';
 import { installMessages } from '@workspace/session-i18n';
 import { locale, isLocaleReady, loadLocale as loadKit, setLocale as setKit } from '@workspace/ui/kit';
 import type { MessageKey } from './en';
@@ -8,6 +16,20 @@ export { detectLocale, systemLocale, locales, type Locale } from '@workspace/ui/
 export { locale, onLocaleChange } from '@workspace/ui/kit';
 export type { MessageKey };
 export const localeName = (id: string) => displayName(id, locale);
+
+// The only keys outside the build-time dictionaries belong to the
+// installed package registration that supplied their translations.
+const packageLabels = new Map<MessageKey, LocalizedLabel>();
+export function packageLabel(key: string, label: LocalizedLabel, exact = false) {
+  const id = (exact ? key : 'installed.' + key) as MessageKey;
+  packageLabels.set(id, label);
+  return {
+    id,
+    dispose() {
+      if (packageLabels.get(id) === label) packageLabels.delete(id);
+    },
+  };
+}
 
 function documentLanguage() {
   if (typeof commandWindow()?.document !== 'undefined') commandWindow().document.documentElement.lang = locale;
@@ -20,6 +42,10 @@ export function desktopMessages(sources: MessagesByLocale<MessageKey>) {
     await loadKit(setting, catalog.load);
     return documentLanguage();
   }
+  const translate = (language: Locale, key: MessageKey, vars?: Record<string, string | number>) => {
+    const label = packageLabels.get(key);
+    return label ? formatMessage(label[language] ?? label.en, vars) : catalog.translate(language, key, vars);
+  };
   return {
     loadLocale,
     setLocale(setting: string) {
@@ -28,10 +54,10 @@ export function desktopMessages(sources: MessagesByLocale<MessageKey>) {
       setKit(target);
       documentLanguage();
     },
-    translate: catalog.translate,
-    t: (key: MessageKey, vars?: Record<string, string | number>) => catalog.translate(locale, key, vars),
+    translate,
+    t: (key: MessageKey, vars?: Record<string, string | number>) => translate(locale, key, vars),
     hasMessage(key: string): key is MessageKey {
-      return Object.hasOwn(catalog.get(locale) ?? catalog.get('en') ?? {}, key);
+      return packageLabels.has(key as MessageKey) || Object.hasOwn(catalog.get(locale) ?? catalog.get('en') ?? {}, key);
     },
     loaded: catalog.loaded,
     reset() {

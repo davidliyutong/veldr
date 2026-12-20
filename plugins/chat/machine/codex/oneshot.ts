@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { FileTooLarge, NotRegular, readRegularSync } from '../../../../backend/shared/host/regular.ts';
 import type { Logger } from '../../../../backend/shared/lib/log.ts';
 import type { ChatSpec } from '../../../../backend/shared/agents/kinds.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
 import { compileCodexCliFlags, compileHarnessPlan } from '../../shared/harness/index.ts';
 import { agentEnv, type Env } from '../host/env.ts';

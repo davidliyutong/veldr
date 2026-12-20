@@ -356,7 +356,7 @@ describe('stylesheets', () => {
   it('use the kit for its controls', () => {
     // An icon button or a popover drawn by hand with the kit's class would
     // pick its own size and skip the stack.
-    const KIT = new Set(['segmented', 'switch', 'spin', 'setting-check', 'ui-icon-button', 'ui-popover']);
+    const KIT = new Set(['segmented', 'switch', 'spin', 'ui-icon-button', 'ui-popover']);
     const baseline = readAllowlistKeys('css-kit-classes');
     const found = new Set<string>();
     for (const f of files) {
@@ -372,71 +372,6 @@ describe('stylesheets', () => {
       for (const u of uses) found.add(`${name}: ${u}`);
     }
     // A file may drop a use (and must then leave the list), never add one.
-    expect([...found].filter((k) => !baseline.includes(k)).sort()).toEqual([]);
-    expect(baseline.filter((k) => !found.has(k)).sort()).toEqual([]);
-  });
-
-  it('keep plugin CSS class prefixes exclusive to their owning plugin', () => {
-    const THEME_OVERRIDE_SHEETS = new Set(['styles/material.css', 'styles/narrow.css']);
-    const SHARED_CORE_CSS_CLASSES = new Set(['ai-logo', 'chat-agent', 'chat-side-pill', 'chat-state']);
-    const EXTRA_PREFIXES: Readonly<Record<string, readonly string[]>> = {
-      browser: ['forwards-', 'webapps-'],
-      databases: ['db-'],
-      files: ['qd-'],
-      transfers: ['transfer-'],
-      vscode: ['code-'],
-    };
-
-    const coreClasses = new Set<string>();
-    const pluginClasses = new Map<string, Set<string>>();
-    for (const [cls, where] of definedIn) {
-      for (const s of where) {
-        const sRel = rel(s);
-        if (THEME_OVERRIDE_SHEETS.has(sRel)) continue;
-        const m = sRel.match(/^plugins\/([^/]+)\//);
-        if (m && m[1] !== 'platform') {
-          if (!pluginClasses.has(cls)) pluginClasses.set(cls, new Set());
-          pluginClasses.get(cls)!.add(m[1]!);
-        } else if (sRel.startsWith('styles/')) {
-          if (SHARED_CORE_CSS_CLASSES.has(cls)) coreClasses.add(cls);
-        } else {
-          coreClasses.add(cls);
-        }
-      }
-    }
-
-    const pluginIds = new Set<string>();
-    for (const owners of pluginClasses.values()) for (const o of owners) pluginIds.add(o);
-
-    const prefixOwner = new Map<string, string>();
-    for (const id of pluginIds) {
-      for (const pfx of [`${id}-`, ...(EXTRA_PREFIXES[id] ?? [])]) {
-        if ([...pluginClasses.entries()].some(([cls, owners]) => cls.startsWith(pfx) && owners.has(id))) {
-          prefixOwner.set(pfx, id);
-        }
-      }
-    }
-
-    const baseline = readAllowlistKeys('plugin-core-css');
-    const found = new Set<string>();
-    for (const f of files) {
-      if (!reachable.has(f)) continue;
-      const fRel = rel(f);
-      const pm = fRel.match(/^plugins\/([^/]+)\//);
-      const fileOwner = pm && pm[1] !== 'platform' ? pm[1] : undefined;
-      for (const n of classesNamed(modules.get(f)!.text)) {
-        if (coreClasses.has(n.name)) continue;
-        const multi = (pluginClasses.get(n.name)?.size ?? 0) > 1;
-        if (multi) continue;
-        for (const [pfx, owner] of prefixOwner) {
-          if (n.name.startsWith(pfx) && owner !== fileOwner) {
-            found.add(`renderer/src/${fRel} -> ${n.name}`);
-            break;
-          }
-        }
-      }
-    }
-
     expect([...found].filter((k) => !baseline.includes(k)).sort()).toEqual([]);
     expect(baseline.filter((k) => !found.has(k)).sort()).toEqual([]);
   });

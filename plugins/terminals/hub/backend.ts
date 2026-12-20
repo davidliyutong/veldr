@@ -14,10 +14,10 @@
 // passive subscribers that none runs (no_core, with a snapshot of no
 // terminals) and nobody else why it has no connection.
 import type { Duplex } from 'node:stream';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { defaultRedactor } from '../../../backend/shared/lib/redact.ts';
-import { SerialQueue, retryDelay, Wake } from '../../../backend/shared/lib/wait.ts';
-import { isChatHostName, Op, type CoreChoice, type CoreKind } from '../../../backend/shared/proto/agentproto/index.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { defaultRedactor } from '../../../backend/plugin-api/log.ts';
+import { type Pending, SerialQueue, retryDelay, Wake } from '../../../backend/plugin-api/async.ts';
+import { isChatHostName, Op, type CoreChoice, type CoreKind } from '../../../backend/plugin-api/agentproto.ts';
 import {
   Conn,
   coreKindOf,
@@ -27,14 +27,14 @@ import {
   type Notification,
   type Stream,
   type Subscribed,
-} from '../../../backend/shared/proto/hc/index.ts';
-import { pairDuplex } from '../../../backend/shared/proto/yamux.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import type { Machines } from '../../../backend/kernel/machines/manager.ts';
-import type { HCState } from '../../../backend/kernel/machines/spec.ts';
+} from '../../../backend/plugin-api/terminal.ts';
+import { pairDuplex } from '../../../backend/plugin-api/streams.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import type { PluginMachines } from '../../../backend/plugin-api/plugin.ts';
+import type { HCState } from '../../../backend/plugin-api/machines.ts';
 import { Agents, followAgents, type AgentHost } from './agents.ts';
 import { ensure, hcAction, hcStatus, online, type EnsureResult, type LifecycleDeps } from './lifecycle.ts';
-import { Code, type BackendState } from './messages.ts';
+import { Code, type BackendState } from '../shared/messages.ts';
 import {
   cleanForeground,
   cleanRecord,
@@ -70,7 +70,8 @@ export interface Subscriber {
 }
 
 export interface BackendDeps extends LifecycleDeps {
-  machines: Machines;
+  work: Pending;
+  machines: Pick<PluginMachines, 'get' | 'publishAgent'>;
   logger: Logger;
   /** Whether the machines resolve the sessions of the agents in their
    * terminals. */
@@ -223,7 +224,7 @@ export class Backend implements AgentHost {
   }
 
   notify(data: object): void {
-    this.d.machines.publishAgent({ m: this.id, data });
+    if (!this.d.signal.aborted && !this.gone) this.d.machines.publishAgent({ m: this.id, data });
   }
 
   // Subscribers
@@ -323,7 +324,7 @@ export class Backend implements AgentHost {
   /** Closes the connection idleMs from now unless a subscriber or the hub
    * follows the machine by then. */
   private idleLater(): void {
-    if (this.subs.size > 0 || this.held || !this.run || this.idle) return;
+    if (this.d.signal.aborted || this.subs.size > 0 || this.held || !this.run || this.idle) return;
     this.idle = setTimeout(() => {
       this.idle = undefined;
       if (this.subs.size > 0 || this.held || !this.run) return;
@@ -340,7 +341,7 @@ export class Backend implements AgentHost {
     this.ensured = true;
     const run = this.run;
     if (!run) return;
-    void this.ensure(false, AbortSignal.any([run.signal, this.d.signal])).then((res) => {
+    void this.d.work.track(this.ensure(false, AbortSignal.any([run.signal, this.d.signal]))).then((res) => {
       if (res.code) this.d.logger(`term ${this.id}: ${res.code}${res.detail ? `: ${res.detail}` : ''}`);
     });
   }
@@ -403,7 +404,7 @@ export class Backend implements AgentHost {
    * is not passive follows the machine, or the backend is ready; one that
    * only the hub or passive clients follow shows nothing of why it is not. */
   private publish(): void {
-    if (this.gone) return;
+    if (this.gone || this.d.signal.aborted) return;
     const st: HCState | undefined =
       this.run && (this.active() > 0 || this.state === 'ready')
         ? {
@@ -455,7 +456,7 @@ export class Backend implements AgentHost {
     const ac = new AbortController();
     this.run = ac;
     if (bySubscriber) this.stopped = false;
-    void this.loop(ac, AbortSignal.any([ac.signal, this.d.signal]));
+    void this.d.work.track(this.loop(ac, AbortSignal.any([ac.signal, this.d.signal])));
   }
 
   private async loop(ac: AbortController, signal: AbortSignal): Promise<void> {
@@ -507,6 +508,8 @@ export class Backend implements AgentHost {
     // A run that another took the place of leaves the state to it.
     if (this.run !== ac && this.run !== null) return;
     this.run = null;
+    clearTimeout(this.idle);
+    this.idle = undefined;
     // Nothing observes the machine's agents any more: what is known of
     // them waits for the next connection.
     this.agents.suspend(false);
@@ -592,13 +595,15 @@ export class Backend implements AgentHost {
       // Which coding agents run in the terminals, while this connection
       // lasts.
       const gen = ++this.generation;
-      void followAgents(m, this.agents, {
-        sessions: this.d.sessions,
-        onSessionsChange: this.d.onSessionsChange,
-        signal: AbortSignal.any([signal, detect.signal]),
-        current: () => this.generation === gen && !this.gone,
-        timing: t,
-      });
+      void this.d.work.track(
+        followAgents(m, this.agents, {
+          sessions: this.d.sessions,
+          onSessionsChange: this.d.onSessionsChange,
+          signal: AbortSignal.any([signal, detect.signal]),
+          current: () => this.generation === gen && !this.gone,
+          timing: t,
+        }),
+      );
       const recv = AbortSignal.any([signal, quiet.signal]);
       watchdog = setTimeout(() => quiet.abort(), t.silenceMs);
       for (;;) {

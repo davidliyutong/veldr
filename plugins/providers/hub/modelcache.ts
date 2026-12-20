@@ -5,10 +5,10 @@
 // hub's database (hub-<host>.db, feature "providers") so that the model
 // pickers work after a restart and without the network. One row per entry,
 // replaced by each refresh and deleted with its entry (docs/deployment.md).
-import { hubWorker } from '../../../backend/shared/lib/hub-worker.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { StateWorker } from '../../../backend/shared/lib/state-worker.ts';
-import { NewerError, openShared, type DB } from '../../../backend/shared/store/index.ts';
+import { hubWorker } from '../../../backend/plugin-api/worker.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { StateWorker } from '../../../backend/plugin-api/worker.ts';
+import { NewerError, openShared, type DB } from '../../../backend/plugin-api/store.ts';
 import type { ModelInfo, ModelList } from '../shared/types.ts';
 import type { ProvidersWorkerData, operations } from './state-worker.ts';
 

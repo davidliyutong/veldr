@@ -13,7 +13,7 @@ import {
   testModule,
   upwardRendererEdge,
 } from '../../scripts/client-boundaries.mts';
-import { hostImportAllowed, rendererBuildFiles, workspaceExports } from '../../scripts/lib/workspace.mts';
+import { hostImportAllowed, rendererBuild, workspaceExports } from '../../scripts/lib/workspace.mts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { collectTsFiles, extractImports } from './import-graph.ts';
 
@@ -132,7 +132,7 @@ for (const dir of ['renderer', 'mobile', 'desktop', 'cloud/web', 'plugins', 'plu
           continue;
         }
       }
-      if (dir === 'renderer' && rendererBuildFiles.includes(targetPath.endsWith('.ts') ? targetPath : targetPath + '.ts')) {
+      if (dir === 'renderer' && rendererBuild(targetPath.endsWith('.ts') ? targetPath : targetPath + '.ts')) {
         console.error(source, line, 'build modules cannot run in the window', specifier);
         process.exitCode = 1;
       }

@@ -3,6 +3,7 @@
 // hub reads it (inline, or after the reply line when larger than
 // MAX_INLINE). A handler that throws fails its action with the Fail's code,
 // or failed, instead of ending the agent.
+import type { NodePackages } from './package-sync.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { write } from '#shared/lib/streamio.ts';
@@ -72,6 +73,7 @@ export async function servePlugin(
   ctx: (signal: AbortSignal) => ActionContext,
   signal: AbortSignal,
   logger: Logger,
+  packages?: NodePackages,
 ): Promise<void> {
   const id = h.plugin ?? '';
   let answered = false;
@@ -89,6 +91,18 @@ export async function servePlugin(
       }
     }
     const f = features.get(id);
+    if (h.digest !== undefined) {
+      if (!packages || f || !h.action || !/^[a-f0-9]{64}$/.test(h.digest)) throw new Fail('bad_params', 400);
+      const ac = untilClosed(conn, signal);
+      try {
+        const result = await packages.get(id).call(ctx(ac.signal), h.digest, h.action, raw ?? {});
+        answered = true;
+        await writeResult(conn, result);
+      } finally {
+        ac.abort();
+      }
+      return;
+    }
     if (!f) throw new Fail('unknown_plugin', 400, `unknown plugin ${JSON.stringify(id)}`);
     if (!h.action) throw new Fail('bad_params', 400, `${id}: no action`);
     const handler = Object.hasOwn(f.served.actions, h.action) ? (f.served.actions as Record<string, unknown>)[h.action] : undefined;

@@ -9,7 +9,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Op, readBody, writeLine, type Header, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { Guard } from '../../../../backend/kernel/http/guard.ts';
@@ -27,7 +27,7 @@ import {
   testPeer,
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
-import { browserFeature, LISTENING_CACHE_TTL_MS, PROBE_CACHE_TTL_MS, type BrowserOptions } from '../index.ts';
+import { browserPlugin, LISTENING_CACHE_TTL_MS, PROBE_CACHE_TTL_MS, type BrowserOptions } from '../index.ts';
 import {
   Forwards,
   listenLoopback,
@@ -109,6 +109,7 @@ interface Setup {
   forwards: Forwards;
   hasReapTimer(): boolean;
   settings: Settings;
+  toggle(enabled: boolean): Promise<void>;
   audit: ReturnType<typeof memoryAudit>;
   events: Array<Record<string, unknown>>;
   logs: string[];
@@ -119,7 +120,6 @@ interface Setup {
  * reaches the test's loopback, and the local one (not connected). */
 async function setup(
   o: BrowserOptions & {
-    run?: boolean;
     listening?: () => Reply;
     probe?: (params: { ports?: number[] }) => Reply;
     stop?: (params: { port?: number; pid?: number }) => Reply;
@@ -129,8 +129,8 @@ async function setup(
   const machines = testMachines([sshSpec('x'), localSpec('here', false)], {
     dial: agentDialer({ serve: browserAgent(listening, o.probe, o.stop) }),
   });
-  const feature = browserFeature(o);
-  const st = new Settings('', { modules: hubModules([feature]) });
+  const feature = browserPlugin(o);
+  const st = new Settings('', { catalog: catalogModules([feature]) });
   const audit = memoryAudit();
   const logs: string[] = [];
   const hub = createHub({
@@ -139,7 +139,7 @@ async function setup(
     logger: (l) => logs.push(l),
     machines,
     settings: st,
-    features: [feature],
+    catalog: [feature],
   });
   const events: Array<Record<string, unknown>> = [];
   hub.pages.connect(
@@ -147,9 +147,8 @@ async function setup(
     { client: 'remote', who: {} },
   );
   audit.lines.length = 0;
-  // The hub's services run only where a test asks; the machines always.
-  cleanups.push(o.run ? running(hub) : running(machines));
-  cleanups.push(() => feature.forwards()!.close());
+  cleanups.push(running(hub));
+  await hub.ready;
   await waitFor('x ready', () => machines.get('x')!.ready);
   return {
     async request(method, path, r = {}) {
@@ -162,7 +161,13 @@ async function setup(
       const text = await res.text();
       return { status: res.status, body: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
     },
-    forwards: feature.forwards()!,
+    get forwards() {
+      return feature.forwards()!;
+    },
+    toggle: async (enabled) => {
+      st.set('plugins.browser.enabled', '', enabled);
+      await hub.plugins.idle();
+    },
     hasReapTimer: () => feature.hasReapTimer(),
     settings: st,
     audit,
@@ -492,7 +497,7 @@ test('idle is about use', async () => {
 // stopped, with the feature off none does, and none outlives the hub.
 test('reaper', async () => {
   const c = clock();
-  const t = await setup({ now: c.now, run: true, reapEveryMs: 1 });
+  const t = await setup({ now: c.now, reapEveryMs: 1 });
   let reapTicks = 0;
   const origReap = t.forwards.reap.bind(t.forwards);
   t.forwards.reap = (...args) => {
@@ -514,16 +519,16 @@ test('reaper', async () => {
   expect(t.hasReapTimer()).toBe(false);
   expect(t.forwards.reap(0)).toBe(0);
   expect(t.forwards.list().length).toBe(1);
-  t.settings.set('plugins.browser.enabled', '', false);
+  await t.toggle(false);
   await waitFor('ended with the feature off', () => t.forwards.list().length === 0);
-  t.settings.set('plugins.browser.enabled', '', true);
+  await t.toggle(true);
   const local = await forward(t, port);
   await cleanups.shift()!(); // the hub stops
   expect(t.forwards.list()).toEqual([]);
   expect(await refusedAt('127.0.0.1', local)).toBe(true);
-  // A stopped hub makes none.
+  // No new listener may start after shutdown.
   const r = await t.request('POST', '/api/m/x/p/browser/forwards', { body: JSON.stringify({ port }) });
-  expect([r.status, r.body.error]).toEqual([400, 'listen']);
+  expect([r.status, r.body.error]).toEqual([503, 'unavailable']);
 });
 
 // A forward carries at most maxConns connections at a time: one more is
@@ -696,7 +701,7 @@ test('stopping a listening program', async () => {
 // The guards: the forwards' changes are refused to other sites.
 test('guards', async () => {
   const hub = testHub({
-    features: [browserFeature()],
+    catalog: [browserPlugin()],
     machines: testMachines([sshSpec('x', 'x', 'x', false)]),
     settings: { 'plugins.browser.enabled': true },
   });
@@ -740,7 +745,7 @@ test('manual forwards, label sanitization, and lifecycle', async () => {
   expect(sanitizeLabel('a'.repeat(80))).toBe('a'.repeat(MAX_LABEL_LEN));
 
   const c = clock();
-  const t = await setup({ now: c.now, run: true, reapEveryMs: 1 });
+  const t = await setup({ now: c.now, reapEveryMs: 1 });
   t.settings.set('browser.forwardIdle', '', 5);
 
   const autoPort = await echo();
@@ -779,9 +784,9 @@ test('manual forwards, label sanitization, and lifecycle', async () => {
   expect('label' in r.body).toBe(false);
 
   // Manual forward ends when the plugin is turned off.
-  t.settings.set('plugins.browser.enabled', '', false);
+  await t.toggle(false);
   await waitFor('manual forward ended with plugin off', () => t.forwards.list().length === 0);
-  t.settings.set('plugins.browser.enabled', '', true);
+  await t.toggle(true);
 
   // Manual forward ends on machine removal.
   r = await t.request('PUT', `/api/m/x/p/browser/forwards/${manualPort}`, { body: JSON.stringify({ mode: 'manual', label: 'temp' }) });
@@ -982,7 +987,7 @@ test('kept forwards across a restart', async () => {
     },
     values: () => store.list(),
   };
-  const a = await setup({ run: true, store });
+  const a = await setup({ store });
   const kept = await echo();
   const lost = await echo();
   const once = await echo();
@@ -1001,7 +1006,7 @@ test('kept forwards across a restart', async () => {
   await new Promise<void>((res) => squatter.listen(lostLocal, '127.0.0.1', () => res()));
   cleanups.push(() => void squatter.close());
 
-  const b = await setup({ run: true, store, retryDelaysMs: [] });
+  const b = await setup({ store, retryDelaysMs: [] });
   await waitFor('the kept forward', () => b.forwards.list().length === 1 && b.forwards.unrestored()[0]?.error === 'port_in_use');
   r = await b.request('GET', '/api/p/browser/forwards');
   expect((r.body.forwards as Array<Record<string, unknown>>).map((f) => [f.port, f.local, f.mode, f.label])).toEqual([
@@ -1015,11 +1020,11 @@ test('kept forwards across a restart', async () => {
 
   // Turning the browser plugin off stops the kept forward without forgetting it;
   // turning it back on restores it on the same local port with its label and mode.
-  b.settings.set('plugins.browser.enabled', '', false);
+  await b.toggle(false);
   await waitFor('forwards stopped when plugin off', () => b.forwards.list().length === 0);
   expect(await refusedAt('127.0.0.1', keptLocal)).toBe(true);
   expect(recs.size).toBe(2);
-  b.settings.set('plugins.browser.enabled', '', true);
+  await b.toggle(true);
   await waitFor('kept forward restored when plugin back on', () => b.forwards.list().length === 1);
   expect(await (await dial('127.0.0.1', keptLocal)).line('re-enabled')).toBe('echo: re-enabled');
   expect(b.forwards.list()).toMatchObject([{ port: kept, local: keptLocal, mode: 'manual', label: 'API' }]);
@@ -1140,7 +1145,7 @@ test('settings', () => {
 });
 
 test('reap timer is armed only while auto forwards exist and disarmed when empty or idle=0', async () => {
-  const t = await setup({ run: true });
+  const t = await setup({});
   const portA = await echo();
   const portM = await echo();
 

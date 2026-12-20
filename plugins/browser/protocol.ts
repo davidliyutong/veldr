@@ -3,7 +3,7 @@
 // (features/browser/machine). Nothing listens on the machine: the hub
 // opens a stream per connection of a forward.
 import { z } from '../../backend/shared/vendor/zod.ts';
-import { defineProtocol } from '../../backend/shared/proto/protocol.ts';
+import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** Maximum number of listening ports probed in a single probe call. */
 export const MAX_PROBE_PORTS = 64;

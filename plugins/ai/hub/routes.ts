@@ -1,3 +1,5 @@
+import type { manifest } from '../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
 // Hub AI Assistant HTTP routes (/api/p/ai/*). Which provider and model a
 // task uses is its purpose in the AI provider registry (purpose.ai.<task>,
 // plugins/providers): API entries are called through the
@@ -18,14 +20,14 @@
 //   POST   /api/p/ai/runtime/install     — start SHA-256 verified AI runtime download
 //   DELETE /api/p/ai/runtime/install     — cancel active AI runtime download
 //   DELETE /api/p/ai/runtime             — stop workers and remove Hub-installed AI runtime
-//   GET    /api/p/ai/speech/ws           — realtime 16 kHz PCM speech dictation WebSocket
+//   GET    /api/ui/p/ai/speech/ws           — realtime 16 kHz PCM speech dictation WebSocket
 //
 // Security invariants:
 //   - All routes inherit the Host/Origin and plugin_disabled guards.
 //   - Audit and runtime logs record ONLY metadata (task, provider, model,
 //     duration, cached count and outcome/error code) — never prompts, source
 //     code, responses or API keys.
-import type { FeatureContext } from '../../../backend/kernel/feature.ts';
+import type { PluginContext } from '../../../backend/plugin-api/plugin.ts';
 import { ConcurrencyLane } from './limits.ts';
 import { createAiResolver, type AiLanes } from './resolver.ts';
 import { registerAssetRoutes } from './routes/assets.ts';
@@ -40,7 +42,7 @@ import type { ReviewExecContext } from './tasks/review.ts';
 
 export { fimSessionKey, type AiRoutesDeps, type ReviewExecContext, type RuntimeController };
 
-export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void {
+export function registerAiRoutes(ctx: Context, deps: AiRoutesDeps): void {
   const lanes: AiLanes = {
     cloud: new ConcurrencyLane(deps.limits.maxCloudConcurrent),
     subscription: new ConcurrencyLane(deps.limits.maxSubscriptionConcurrent),

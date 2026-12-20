@@ -4,6 +4,8 @@ import {
   CONTRACT_LIMITS,
   decodeEndpointParams,
   decodeEndpointResult,
+  decodeNotificationTarget,
+  decodeOpenTabOptions,
   endpointPermits,
   HOST_ENDPOINT_LIST,
   HOST_ENDPOINTS,
@@ -11,6 +13,51 @@ import {
 } from '@workspace/desktop-contract';
 
 describe('@workspace/desktop-contract', () => {
+  it('accepts only valid close answers and integer unsaved counts', () => {
+    for (const answer of ['asking', 'close', 'stay']) expect(decodeEndpointParams('closeConfirm.answer', answer).ok).toBe(true);
+    for (const bad of ['', 'quit', 1, null, undefined, {}]) expect(decodeEndpointParams('closeConfirm.answer', bad).ok).toBe(false);
+    for (const bad of [-1, 1.5, '3', NaN, null]) expect(decodeEndpointParams('closeConfirm.setUnsaved', bad).ok).toBe(false);
+    expect(decodeEndpointParams('closeConfirm.setUnsaved', 0)).toEqual({ ok: true, value: 0 });
+  });
+
+  it('clamps detached window requests in non-strict mode without accepting malformed identifiers', () => {
+    for (const bad of [null, { m: '', pane: 't1' }, { m: 'local', pane: 'bad pane' }, { m: 'local?x=1', pane: 't1' }]) {
+      expect(decodeOpenTabOptions(bad, false)).toBeUndefined();
+    }
+    const view = { m: 'local', pane: 'view:abc-123' };
+    expect(decodeOpenTabOptions(view, false)).toEqual(view);
+    expect(
+      decodeOpenTabOptions({ m: 'ssh-1', pane: 'code:c1', x: 120.4, y: -50.6, width: 100, height: 9999, title: '  README.md  ' }, false),
+    ).toEqual({ m: 'ssh-1', pane: 'code:c1', x: 120, y: -51, width: CONTRACT_LIMITS.minTabWidth, height: 2160, title: 'README.md' });
+  });
+
+  it('copies valid notification targets and rejects unexpected keys for each kind', () => {
+    for (const target of [
+      { kind: 'pane', machine: 'm1', pane: 't1' },
+      { kind: 'chat', machine: 'm1', chat: 'c123', agent: 'claude' },
+      { kind: 'chat', machine: 'm1', chat: 'c123' },
+      { kind: 'panel', panel: 'usage' },
+    ]) {
+      const decoded = decodeNotificationTarget(target);
+      expect(decoded).toEqual(target);
+      expect(decoded).not.toBe(target);
+    }
+    for (const bad of [
+      null,
+      'pane',
+      { kind: 'pane', machine: '', pane: 't1' },
+      { kind: 'pane', machine: 'm1', pane: 't1', extra: 1 },
+      { kind: 'pane', machine: 'm\n1', pane: 't1' },
+      { kind: 'chat', machine: 'm1', chat: '' },
+      { kind: 'chat', machine: 'm1', chat: 'c1', extra: 1 },
+      { kind: 'chat', machine: 'm1', chat: 'c1', agent: '   ' },
+      { kind: 'panel', panel: '' },
+      { kind: 'panel', panel: 'usage', extra: 1 },
+    ]) {
+      expect(decodeNotificationTarget(bad)).toBeUndefined();
+    }
+  });
+
   it('validates endpoint permissions, limits and result schemas', () => {
     expect(HOST_ENDPOINT_LIST.length).toBeGreaterThanOrEqual(30);
     expect(endpointPermits(HOST_ENDPOINTS['folderQueue.wanted'], 'main', 'local', 'darwin')).toBe(true);

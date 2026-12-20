@@ -286,12 +286,3 @@ export function exportJson(events: readonly chat.Event[], opts: ExportJsonOption
     events: kept,
   };
 }
-
-/** Prepends a conversation handoff digest to a user's first prompt blocks. */
-export function wrapSeedPrompt(seedContext: string, content: readonly unknown[]): unknown[] {
-  const prefix = {
-    type: 'text',
-    text: `<handoff_context>\n${seedContext}\n</handoff_context>\n\nContinue from the handoff context above to answer the user's message below:`,
-  };
-  return [prefix, ...content];
-}

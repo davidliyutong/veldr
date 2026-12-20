@@ -1,8 +1,8 @@
 // GET /api/p/chat/hosts: every machine with its chat host, whether one runs
 // and its agents' sessions, for the panel that shows them. It starts no
 // host.
-import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import type { ChatHostOverview } from '../../../packages/hub-contract/src/chatPage.ts';
+import * as chat from '../../../backend/plugin-api/chatproto.ts';
+import type { ChatHostOverview } from '../../../backend/plugin-api/chat.ts';
 import { asChatError } from './errors.ts';
 import type { HostConn, Response } from './hostconn.ts';
 import type { ChatSwitchboard } from './switchboard.ts';

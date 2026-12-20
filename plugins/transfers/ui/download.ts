@@ -333,18 +333,6 @@ export const clearDownloadHistory = list.clear;
 
 export const restoreDownloadHistory = list.restore;
 
-/** Received and total bytes of the active downloads; total is undefined
- * while one of them has no size. */
-export function downloadsProgress(active: Download[]): { sent: number; size?: number } {
-  let sent = 0;
-  let size: number | undefined = 0;
-  for (const x of active) {
-    sent += x.sent;
-    size = size === undefined || x.size === undefined ? undefined : size + x.size;
-  }
-  return { sent, size };
-}
-
 /** Downloads a path found in a pane's text, which may name nothing on the
  * machine: it is checked first, so a typo becomes a note instead of a failed
  * download. */

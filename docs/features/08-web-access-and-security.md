@@ -6,7 +6,7 @@
 
 Only private desktop stdio or an authenticated [hublink session](46-remote-mode.md#pairing-and-identity) establishes identity. Ignore headers, addresses and display names as evidence of identity. Restrict unknown keys to pairing. Revocation closes the device's sessions.
 
-[Upgrading to Hub API 3](../deployment.md#upgrading) preserves pairings and their identities for personal data and audit history. Earlier restrictions no longer apply. Revoke unwanted pairings before upgrading. [Agent permissions](37-agent-chats.md#what-an-agent-may-do) and [collaboration approvals](47-agent-collab.md#identity-and-trust) remain independent.
+[Upgrading](../deployment.md#upgrading) preserves pairings and their identities for personal data and audit history. Full access also applies to devices paired under earlier restrictions. Revoke unwanted pairings before upgrading. [Agent permissions](37-agent-chats.md#what-an-agent-may-do) and [collaboration approvals](47-agent-collab.md#identity-and-trust) remain independent.
 
 ## Local layout delegation
 

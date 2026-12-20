@@ -8,7 +8,7 @@
 // followed too.
 import * as fs from 'node:fs';
 import { join } from 'node:path';
-import { WatchScope } from '../../../backend/shared/lib/watch-scheduler.ts';
+import { WatchScope } from '../../../backend/plugin-api/async.ts';
 import { ALLOWED_CONFIG_CATEGORIES } from '../shared/managedConfig.ts';
 
 /** How long the folders must be still after a change before it counts: an

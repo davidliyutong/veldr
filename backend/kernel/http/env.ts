@@ -41,7 +41,9 @@ export interface Peer {
   upgrade?: (open: ChannelOpen, opts?: { compress?: boolean }) => Response;
 }
 
-export interface Vars {
+export type MachineView = Pick<Machine, 'id' | 'local' | 'state'>;
+
+export interface Vars<M extends MachineView = Machine> {
   client: Client;
   /** Caller device class ('desktop' for built-in desktop windows). */
   deviceClass: DeviceClass;
@@ -55,7 +57,7 @@ export interface Vars {
    * name; never secrets or contents). */
   audit: AuditFields;
   /** The machine of a route below /api/m/:id. */
-  machine: Machine;
+  machine: M;
   /** The audit event a mutating route's handler chose instead of the
    * route's. */
   event?: string;
@@ -65,6 +67,6 @@ export interface Vars {
   unchanged?: boolean;
 }
 
-export type Env = { Bindings: Peer; Variables: Vars };
+export type Env<M extends MachineView = Machine> = { Bindings: Peer; Variables: Vars<M> };
 
-export type Ctx = Context<Env>;
+export type Ctx<M extends MachineView = Machine> = Context<Env<M>>;

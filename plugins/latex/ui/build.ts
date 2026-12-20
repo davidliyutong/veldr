@@ -37,12 +37,6 @@ export function sourceOf(project: Project, snapshot: EditorSnapshot) {
   for (const file of project.files.keys()) if (pathOf(project, file) === snapshot.path) return file;
 }
 
-/** Only literal TeX input commands are collected. A macro or absolute
- * path gets no access to additional files in the compiler workspace. */
-export function references(text: string) {
-  return inputs(text).sources;
-}
-
 export function projectFrom(s: EditorSnapshot, editor: FileEditorApi): BuildTarget | undefined {
   const scope = editor.captureProject(s);
   return scope && { scope, main: s.path.slice(s.path.lastIndexOf('/') + 1) };

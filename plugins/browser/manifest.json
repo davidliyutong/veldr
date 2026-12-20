@@ -2,9 +2,8 @@
   "id": "browser",
   "order": 20,
   "ui": "lazy",
-  "hub": "factory",
+  "hub": { "machineState": true, "reload": false },
   "operation": "forward",
-  "hubOrder": 27,
   "machine": true,
   "machineOrder": 130,
   "shortcuts": [

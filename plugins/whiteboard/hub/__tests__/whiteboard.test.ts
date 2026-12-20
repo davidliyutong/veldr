@@ -8,12 +8,20 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '../../../../backend/shared/lib/log.ts';
-import { openShared } from '../../../../backend/shared/store/index.ts';
-import { enableSetting } from '../../../../backend/kernel/feature.ts';
-import { routeOwner } from '../../../../backend/kernel/ownership.ts';
-import { checkGuarded, testHub } from '../../../../backend/kernel/testing.ts';
-import { whiteboardFeature } from '../index.ts';
-import { MemoryWhiteboardStore, WhiteboardStore } from '../store.ts';
+import { hubDBBeside, openShared, withShared } from '../../../../backend/shared/store/index.ts';
+import {
+  checkGuarded,
+  localSpec,
+  sshSpec,
+  testHub,
+  testMachines,
+  testPeer,
+  TEST_HOST,
+  TEST_ORIGIN,
+} from '../../../../backend/kernel/testing.ts';
+import { whiteboardPlugin } from '../index.ts';
+import { pluginPaths, forgetPluginMachine } from '../../../../backend/shared/plugins/storage.ts';
+import { MemoryWhiteboardStore, WhiteboardStore, prepareBoardStorage } from '../store.ts';
 import { WorkerWhiteboardStore } from '../store-worker.ts';
 import { WHITEBOARD_MAX_PAYLOAD_BYTES, WHITEBOARD_MAX_TITLE_CHARS, type WhiteboardRecord, type WhiteboardSummary } from '../types.ts';
 
@@ -29,7 +37,8 @@ function makeHub(
 ) {
   const store = o.store ?? new MemoryWhiteboardStore();
   const h = testHub({
-    features: [whiteboardFeature({ store, maxPayloadBytes: o.maxPayloadBytes, now: o.now })],
+    machines: testMachines([localSpec(), sshSpec('gpu-box')]),
+    catalog: [whiteboardPlugin({ store, maxPayloadBytes: o.maxPayloadBytes, now: o.now })],
     settings: { [SWITCH]: o.enabled ?? true },
   });
   return { ...h, store };
@@ -50,27 +59,56 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-describe('whiteboard feature wiring and ownership', () => {
-  test('uses plugins.whiteboard.enabled and tags all routes as backend', () => {
-    const f = whiteboardFeature();
-    expect([f.id, enableSetting(f)]).toEqual(['whiteboard', SWITCH]);
-    expect(routeOwner('GET', '/api/p/whiteboard/boards')).toBe('backend');
-    expect(routeOwner('POST', '/api/p/whiteboard/boards')).toBe('backend');
-    expect(routeOwner('GET', '/api/p/whiteboard/boards/abc123')).toBe('backend');
-    expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/files/f1')).toBe('backend');
-    expect(routeOwner('GET', '/api/p/whiteboard/boards/abc123/files/f1')).toBe('backend');
-    expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/title')).toBe('backend');
-    expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/workspaces')).toBe('backend');
-    expect(routeOwner('DELETE', '/api/p/whiteboard/boards/abc123')).toBe('backend');
-  });
+test('a slow request cannot bind a workspace to a replacement machine with the same id', async () => {
+  const { hub, store } = makeHub();
+  await hub.ready;
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        started.resolve();
+        await resume.promise;
+        controller.enqueue(
+          new TextEncoder().encode(
+            JSON.stringify({
+              title: 'late',
+              workspaces: [{ machine: 'gpu-box', workspace: 'data' }],
+            }),
+          ),
+        );
+        controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const result = hub.fetch(
+    new Request(TEST_ORIGIN + '/api/p/whiteboard/boards', {
+      method: 'POST',
+      headers: { Host: TEST_HOST },
+      body,
+    }),
+    testPeer(),
+  );
+  await started.promise;
+  try {
+    await hub.machines.remove('gpu-box');
+    await hub.machines.add({ id: 'gpu-box', label: 'gpu-box', target: 'new' });
+  } finally {
+    resume.resolve();
+  }
+  expect((await result).status).toBe(404);
+  expect(await store.list()).toEqual([]);
+});
 
+describe('whiteboard feature wiring and ownership', () => {
   test('returns 404 plugin_disabled while switched off', async () => {
     const h = makeHub({ enabled: false });
     const res = await h.request('GET', '/api/p/whiteboard/boards');
     expect(res.status).toBe(404);
     expect(await jsonOf(res)).toMatchObject({ error: 'plugin_disabled' });
 
-    h.setSetting(SWITCH, true);
+    await h.setSetting(SWITCH, true);
     const ok = await h.request('GET', '/api/p/whiteboard/boards');
     expect(ok.status).toBe(200);
     expect(await jsonOf(ok)).toEqual({ boards: [] });
@@ -149,8 +187,7 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
     expect(badFilter.status).toBe(400);
 
     // Forgetting a machine removes its bindings without deleting the board.
-    h.hub.forget('gpu-box');
-    await new Promise((r) => setTimeout(r, 0));
+    await h.hub.machines.remove('gpu-box');
     const afterForget = await jsonOf<WhiteboardRecord>(await h.request('GET', `/api/p/whiteboard/boards/${created.id}`));
     expect(afterForget.workspaces).toEqual([
       { machine: 'local', workspace: 'ws-a' },
@@ -304,6 +341,44 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
 });
 
 describe('whiteboard SQLite persistence across restarts', () => {
+  test('moves existing scenes and bindings once, refuses a newer destination and forgets offline machines', async () => {
+    const base = tempDir();
+    const settingsFile = join(base, 'settings.json');
+    const old = hubDBBeside(settingsFile, 'settings');
+    const { database } = pluginPaths(base, 'whiteboard')!;
+    const source = new WhiteboardStore(old, discard);
+    const entry = source.create({
+      title: 'Plan',
+      workspaces: [
+        { machine: 'before-first-open', workspace: 'prior' },
+        { machine: 'gone', workspace: 'main' },
+      ],
+      nowMs: 1000,
+      data: { elements: [{ id: 'one', type: 'rectangle' }] },
+    });
+    if (!entry.ok) throw Error('expected a board');
+    const board = entry.board;
+    forgetPluginMachine(base, 'whiteboard', 'before-first-open');
+    withShared(database, (db) => db.run("INSERT INTO store_features VALUES ('whiteboard', 999)"));
+    expect(() => prepareBoardStorage(settingsFile, database)).toThrow();
+    expect(source.get(board.id)).toEqual(board);
+    withShared(database, (db) => db.run("DELETE FROM store_features WHERE feature='whiteboard'"));
+    prepareBoardStorage(settingsFile, database);
+    const target = new WhiteboardStore(database, discard);
+    expect(target.get(board.id)).toEqual({
+      ...board,
+      workspaces: [{ machine: 'gone', workspace: 'main' }],
+      revision: board.revision + 1,
+      bindingsVersion: board.bindingsVersion + 1,
+    });
+    withShared(old, (db) => expect(db.get("SELECT name FROM sqlite_master WHERE name='whiteboards'")).toBeUndefined());
+    forgetPluginMachine(base, 'whiteboard', 'gone');
+    expect(target.get(board.id)?.workspaces).toEqual([]);
+    forgetPluginMachine(base, 'whiteboard', 'gone');
+    prepareBoardStorage(settingsFile, database);
+    expect(target.get(board.id)).toMatchObject({ title: board.title, data: board.data, workspaces: [], revision: board.revision + 2 });
+  });
+
   test('persists boards, versions, and multi-workspace bindings in hub SQLite DB across restarts', () => {
     const dbPath = join(tempDir(), 'hub-test.db');
 

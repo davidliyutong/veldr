@@ -1,15 +1,26 @@
 {
   "id": "vscode",
   "order": 16,
-  "messageNamespaces": ["code", "codeServer"],
+  "messageNamespaces": [
+    "code",
+    "codeServer"
+  ],
   "build": true,
   "ui": "lazy",
-  "hub": "provided",
+  "hub": {
+    "reload": false,
+    "defaultOff": true,
+    "requires": [
+      "deps"
+    ]
+  },
   "operation": "vscode",
-  "hubOrder": 21,
   "machine": true,
   "machineOrder": 155,
-  "shortcutSection": { "id": "code", "order": 70 },
+  "shortcutSection": {
+    "id": "code",
+    "order": 70
+  },
   "shortcuts": [
     {
       "id": "code.open",

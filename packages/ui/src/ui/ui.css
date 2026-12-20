@@ -453,23 +453,6 @@ button.danger:not(.primary):not(:disabled),
 }
 
 /* ---- controls moved here from settings.css and controls.css ---- */
-.setting-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  color: var(--fg-dim);
-  font-size: var(--fs-md);
-  line-height: 1.45;
-  max-width: 46rem;
-  cursor: pointer;
-}
-.setting-check input {
-  margin: 0.18rem 0 0;
-  width: 1rem;
-  height: 1rem;
-  accent-color: var(--accent);
-  flex: none;
-}
 button.link {
   display: inline-flex;
   align-items: center;
@@ -546,15 +529,6 @@ button.disclosure {
 .stepper .icon {
   border: 1px solid var(--line-2);
   min-width: 1.85rem;
-}
-/* Over .settings-input's width (settings.css, which loads after the kit). */
-.stepper > .stepper-value {
-  width: 6.5em;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-.stepper-range {
-  margin-left: 6px;
 }
 /* A list of strings: a searchable list of the offered values (or a field
    adding one), the values as chips. */

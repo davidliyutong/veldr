@@ -2,10 +2,19 @@
   "id": "vault",
   "order": 44,
   "ui": "lazy",
-  "stateWorker": true,
-  "hub": "provided",
+  "hub": {
+    "machineState": true,
+    "reload": false,
+    "stateWorker": true,
+    "uses": [
+      "terminals",
+      "chat"
+    ],
+    "provides": [
+      "sshSecrets"
+    ]
+  },
   "operation": "vault",
-  "hubOrder": 48,
   "machine": true,
   "machineOrder": 175,
   "shortcuts": [
@@ -14,5 +23,15 @@
       "section": "view",
       "order": 10
     }
-  ]
+  ],
+  "exports": {
+    "hub": [
+      "hub/contract.ts"
+    ]
+  },
+  "contracts": {
+    "hub": [
+      "machines"
+    ]
+  }
 }

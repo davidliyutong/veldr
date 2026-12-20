@@ -29,7 +29,7 @@ import {
   ArtifactHttpError,
   ArtifactNetworkError,
   downloadArtifactResumable,
-} from '../../../backend/shared/artifacts/downloader.ts';
+} from '../../../backend/plugin-api/downloads.ts';
 import {
   ALL_ASSETS,
   DEFAULT_EXTENSIONS,
@@ -42,16 +42,16 @@ import {
   tarballFile,
   type CodeServerPinResolution,
   type Extension,
-} from '../../../backend/shared/artifacts/pins/code-server.ts';
-import { sha256File } from '../../../backend/shared/host/checksum.ts';
-import { userCacheDir } from '../../../backend/shared/host/hostdirs.ts';
-import { NotRegular, openRegular as openRegularStat, readRegularStream } from '../../../backend/shared/host/regular.ts';
-import { SLUG } from '../../../backend/shared/lib/brand.ts';
-import type { FetchLike } from '../../../backend/shared/lib/http.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { createOutboundFetch } from '../../../backend/shared/lib/outbound.ts';
-import { shownURL } from '../../../backend/shared/lib/urls.ts';
-import { retryDelay, waitForResult } from '../../../backend/shared/lib/wait.ts';
+} from '../../../backend/plugin-api/code-server.ts';
+import { sha256File } from '../../../backend/plugin-api/filesystem.ts';
+import { userCacheDir } from '../../../backend/plugin-api/filesystem.ts';
+import { NotRegular, openRegular as openRegularStat, readRegularStream } from '../../../backend/plugin-api/filesystem.ts';
+import { SLUG } from '../../../backend/plugin-api/brand.ts';
+import type { FetchLike } from '../../../backend/plugin-api/network.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { createOutboundFetch } from '../../../backend/plugin-api/network.ts';
+import { shownURL } from '../../../backend/plugin-api/network.ts';
+import { retryDelay, waitForResult } from '../../../backend/plugin-api/async.ts';
 import { DEFAULT_TIMING } from './timing.ts';
 
 export {

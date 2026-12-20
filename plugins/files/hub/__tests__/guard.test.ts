@@ -2,11 +2,12 @@
 // own state (kernel/access/hubstate.ts, tested itself beside it)
 // across generic file read, download, list, find, usage, upload, write and
 // mutation routes.
+import { gitPlugin } from '../../../git/hub/index.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { hubModules } from '../../../../backend/kernel/config/registry.ts';
+import { catalogModules } from '../../../../backend/kernel/config/registry.ts';
 import { Settings } from '../../../../backend/kernel/config/settings/index.ts';
 import { createHub } from '../../../../backend/kernel/hub.ts';
 import { Guard as HttpGuard } from '../../../../backend/kernel/http/guard.ts';
@@ -25,8 +26,8 @@ import {
 } from '../../../../backend/kernel/testing.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { ChunkReader, writeLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { filesFeature } from '../index.ts';
-import { fileTransfersFeature } from '../../../transfers/hub/index.ts';
+import { filesPlugin } from '../index.ts';
+import { transfersPlugin } from '../../../transfers/hub/index.ts';
 import { fsAgent, type PluginHandler } from '../../tests/fixtures/testdata/agent.ts';
 
 const dirs: string[] = [];
@@ -124,8 +125,8 @@ async function startFixtureHub(o: { home: string; dataDir: string; uploads: stri
   });
   const specs = o.remoteMachine ? [localSpec(), sshSpec('far', 'far', 'far', true)] : [localSpec()];
   const machines = testMachines(specs, { dial });
-  const features = [fileTransfersFeature(), filesFeature({ platform: 'linux' })];
-  const settings = new Settings(o.settingsPath, { modules: hubModules(features) });
+  const features = [gitPlugin(), transfersPlugin(), filesPlugin({ platform: 'linux' })];
+  const settings = new Settings(o.settingsPath, { catalog: catalogModules(features) });
   settings.set('plugins.files.enabled', '', true);
   const audit = memoryAudit();
   const hub = createHub({
@@ -134,7 +135,7 @@ async function startFixtureHub(o: { home: string; dataDir: string; uploads: stri
     logger: discard,
     machines,
     settings,
-    features,
+    catalog: features,
   });
   const stop = running(hub);
   stops.push(stop);

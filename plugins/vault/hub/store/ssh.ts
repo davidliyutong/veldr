@@ -2,7 +2,7 @@
 // @state-input vault-records | Locking the vault ends access to its SSH values
 // A hub of an earlier release reads the first entry per machine and
 // keeps only that one when saving.
-import { formatRFC3339 } from '../../../../backend/shared/lib/times.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
 import { open, seal, VaultError } from '../crypto.ts';
 import {
   err,

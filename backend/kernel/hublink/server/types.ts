@@ -1,34 +1,17 @@
 // Public constants, options and internal session types for HublinkServer.
-import { SAVE_PRECONDITIONS_CAPABILITY } from '#shared/proto/hublink/hello.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
   DEFAULT_MAX_SESSION_REASSEMBLY_BYTES as MUX_DEFAULT_MAX_SESSION_REASSEMBLY_BYTES,
   DEFAULT_MAX_SESSION_RECV_BYTES as MUX_DEFAULT_MAX_SESSION_RECV_BYTES,
   DEFAULT_MAX_STREAM_RECV_BYTES as MUX_DEFAULT_MAX_STREAM_RECV_BYTES,
 } from '#shared/proto/hublink/mux.ts';
-import { PAIRING_CODE_CAPABILITY, type PairReplyError } from '#shared/proto/pairing/request.ts';
+import type { PairReplyError } from '#shared/proto/pairing/request.ts';
 import type { HublinkSession } from '#shared/proto/hublink/session.ts';
 import type { Transport, TransportKind } from '#shared/proto/hublink/transport.ts';
 import type { Access, PairCodeTransport } from '../../access/index.ts';
 import type { Audit } from '../../audit.ts';
 import type { HubIdentity, PairedDevice } from '../../devices/index.ts';
 import type { Hub } from '../../hub.ts';
-import { FORWARD_CAPABILITY } from '../forward.ts';
-
-export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
-export const VAULT_PROOF_CAPABILITY = 'vault.proof';
-/** A paired desktop app may attach its browser views at `GET /api/p/collab/desktop` (docs/features/48). */
-export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
-
-/** Capabilities advertised by the backend Hub in Noise IK hello. */
-export const HUBLINK_SERVER_CAPS: readonly string[] = [
-  FORWARD_CAPABILITY,
-  PAIRING_REQUEST_CAPABILITY,
-  PAIRING_CODE_CAPABILITY,
-  VAULT_PROOF_CAPABILITY,
-  BROWSER_CONTROL_CAPABILITY,
-  SAVE_PRECONDITIONS_CAPABILITY,
-];
 
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_MAX_CONCURRENT_REQUESTS = 64;

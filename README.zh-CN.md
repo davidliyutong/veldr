@@ -50,7 +50,10 @@
   也可以先从各个面板把这些东西收进上下文篮，再一起交出去（[07](docs/features/07-agent-native-workflow.md#handing-work-to-agents)）。
 - **@ 提及**：在对话或提交信息里输入 `@`，即可提及文件、机器或终端，终端会把屏幕上的文字带进来（[52](docs/features/52-ui-components.md#lists-dropdowns-and-fields)）。
 - **终端历史**：为某台机器开启后，终端服务重启后，每个终端会在新 shell 上方显示之前的输出（[36](docs/features/36-terminal-history.md)）。
-- **VS Code**：可选插件：每台机器一个 code-server，作为窗格显示在终端旁边，由 Hub 所在主机安装，机器无需外网（[05](docs/features/05-vscode-panes.md)）。
+- **VS Code**：启用这个可选插件后，可以在终端旁打开 [VS Code](docs/features/05-vscode-panes.md)。
+  Hub 可以在每台机器上安装 code-server，机器无需连接外网。
+  关闭 VS Code 或重启插件会释放 code-server。
+  如果同一节点上没有其他 Hub 保持 VS Code 连接，code-server 会停止，VS Code 内置终端里的进程也会结束。
 - **程序窗口**：远端 Linux 机器上程序的窗口（matplotlib、MuJoCo、Isaac Sim）在应用窗口中打开；机器有 GPU 时用 GPU 绘制，只在你看着时传输（[14](docs/features/14-gui-windows.md)）。
 - **快速预览**：在终端里 ⌘/Ctrl+点击路径，即可在旁边预览图片、视频、音频、PDF、代码或 Markdown；构建重新写出文件后，预览随之更新（[06](docs/features/06-quick-look-and-files.md)）。
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传；把一台机器的文件拖到另一台机器的终端或文件资源管理器（或剪切后到那里粘贴），就会复制过去；任何路径都可以下载，文件夹打包成 zip；所有传输都可以在状态栏里查看（[06](docs/features/06-quick-look-and-files.md)、[52](docs/features/52-ui-components.md#drops-and-cut-and-paste)）。
@@ -115,7 +118,19 @@
   若其他窗口已修改同一提供方，请核对刷新后的设置再保存。
 - **AI 助手**：可选插件：提交说明、差异审查、解释和翻译选中的文字、行内补全和语音听写；除听写外，每项都可以另选一个备用模型，在所选模型用不了或请求失败时使用（[43](docs/features/43-ai-assistant.md)）。
 - **智能体协作**：按工作区开启：在该工作区开始的对话会获得一个 MCP 服务器，可以互相发消息，并在你确认后使用该工作区的终端和桌面应用的浏览器标签页；还有用 Git 管理版本、不修改 `$HOME` 的共享智能体配置（[47](docs/features/47-agent-collab.md)、[48](docs/features/48-agent-browser-cdp.md)）。
-- **插件**：在「设置 › 插件」管理插件，启用后会出现相应的设置页。
+- **插件**：在「设置 › 插件」中，大多数开关立即生效。
+  可以[从 ZIP 安装插件](docs/deployment.md#installing-plugins)，也可以在「本地源」中浏览随应用分发的插件和自己添加的多个目录。
+  安装前可核对并一并安装缺少的依赖。
+  如果停用或卸载会影响其他插件，Hub 会阻止操作并列出原因。
+  打开「详情」可更新或卸载插件，查看版本、签名密钥、所在进程和各 Node 的同步状态。
+  安装未签名包需要二次确认。
+  随应用分发的 12 个 ZIP 插件都能导出，也可以[独立开发替换版本](CONTRIBUTING.md#developing-a-shipped-plugin)。
+  在 Hub 安装一次即可，已连接和后来重连的 Node 都会自动接收已启用插件所需的机器端代码。
+  需要重启的插件会保持当前状态，直到你确认「重启插件」。
+  待处理的移除和更新也会在这时生效。
+  确认框会说明重启的是本地还是远端 Hub 上的插件。
+  如果要关闭或移除插件，还会显示当前窗口有多少个窗格会因此无法使用。
+  连接这台 Hub 的所有设备都会短暂断开并重新连接插件，普通终端里的程序继续运行。
 - **设置**：一个可搜索的设置标签页（界面语言、主题、密度、对比度与动态效果、终端字体和配色、通知、所有快捷键），每台机器可以有自己的值；保存在 Hub 所在主机上的 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
   保存机器设置前会检查其他窗口的修改。
   输入期间如果文本设置发生变化，可以保存自己的修改或采用最新值。
@@ -316,7 +331,8 @@ tar -xzf "$name.tar.gz"
 - 要安装指定版本，把 `latest/download` 换成 `download/<tag>`。
 - 在 macOS 上，用浏览器下载的压缩包里的程序会被 Gatekeeper 拒绝运行：请像上面一样用 `curl` 下载，或在解压前运行 `xattr -d com.apple.quarantine "$name.tar.gz"`。
 - musl 版本需要 `libstdc++` 和 `libgcc`（Alpine：`apk add libstdc++ libgcc`）。
-- 升级时把新版本安装到旧版本上即可；Hub 下次连接各台机器时会把它们换成相同的版本，不会关闭任何终端。
+- 请[同时升级 Hub 和客户端](docs/deployment.md#upgrading)。
+  下次连接时，Hub 会更新各台机器上的程序，普通终端会话会保留。
 
 ## 桌面应用
 

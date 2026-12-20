@@ -22,7 +22,7 @@ import { SettingsPage, formatNumber, machineScoped } from '../../components/Sett
 import { activeFindTarget, SETTINGS_FIND_KEY } from '../../workbench/findTarget';
 import { registerCorePage } from '../../plugin-host/settingsCatalog';
 import { Workspace } from '../../components/Workspace';
-import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../../core/settings';
+import { builtinDefaults, useSettings, type SettingDef, type SettingState } from '../../core/settings';
 import { useKeys } from '../../commands/keybindings';
 import { install as installMachines } from '../../../../plugins/machines/ui';
 import { lazyPlugin } from '../../plugin-host/lazy';
@@ -48,6 +48,7 @@ beforeAll(() => mountResidents(installMachines));
 /** Definitions as the hub serves them, for the settings the tests use. */
 const defs: SettingDef[] = [
   {
+    owner: 'ui',
     key: 'terminal.fontSize',
     type: 'number',
     default: 13,
@@ -59,8 +60,9 @@ const defs: SettingDef[] = [
     group: 'text',
     order: 20,
   },
-  { key: 'terminal.cursorBlink', type: 'bool', default: true, scope: 'app', section: 'terminal', group: 'cursor', order: 60 },
+  { owner: 'ui', key: 'terminal.cursorBlink', type: 'bool', default: true, scope: 'app', section: 'terminal', group: 'cursor', order: 60 },
   {
+    owner: 'ui',
     key: 'terminal.scrollback',
     type: 'number',
     default: 10000,
@@ -74,6 +76,7 @@ const defs: SettingDef[] = [
     order: 70,
   },
   {
+    owner: 'ui',
     key: 'notifications.mutedAgents',
     type: 'list',
     item: 'string',
@@ -84,6 +87,7 @@ const defs: SettingDef[] = [
     order: 20,
   },
   {
+    owner: 'backend',
     key: 'codeServer.install',
     type: 'enum',
     enum: ['push', 'download', 'existing'],
@@ -92,7 +96,7 @@ const defs: SettingDef[] = [
     section: 'codeServer',
     order: 10,
   },
-  { key: 'gui.enabled', type: 'bool', default: true, scope: 'remote-machine', section: 'gui', order: 10 },
+  { owner: 'backend', key: 'gui.enabled', type: 'bool', default: true, scope: 'remote-machine', section: 'gui', order: 10 },
 ];
 
 const state = (over: Record<string, Partial<SettingState>> = {}): Record<string, SettingState> => {
@@ -124,11 +128,11 @@ beforeEach(async () => {
         if (body.value === null) delete overrides[body.machine];
         else overrides[body.machine] = body.value;
         values[body.key] = { ...cur, machines: overrides };
-        return Response.json({ values, problems: [], applied: { key: body.key, machine: body.machine } });
+        return Response.json({ defsRev: 0, values, problems: [], applied: { key: body.key, machine: body.machine } });
       }
       values[body.key] = { ...cur, value: body.value, source: 'global' };
     }
-    return new Response(JSON.stringify({ values, problems: [] }), { status: 200 });
+    return new Response(JSON.stringify({ defsRev: 0, values, problems: [] }), { status: 200 });
   });
   useSettings.setState({
     loaded: true,
@@ -151,7 +155,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => useStore.getState().openSettings(false));
   await ui.unmount();
-  applySettings({ values: state(), problems: [] });
+  useSettings.setState({ values: state(), problems: [] });
   vi.unstubAllGlobals();
 });
 
@@ -385,6 +389,7 @@ describe('settings page', () => {
         defs: [
           ...defs,
           {
+            owner: 'ui',
             key: 'notifications.template',
             type: 'string',
             multiline: true,
@@ -431,7 +436,7 @@ describe('settings page', () => {
     const key = 'codeServer.customPath';
     await act(async () => {
       useSettings.setState({
-        defs: [...defs, { key, type: 'string', scope: 'machine', section: 'codeServer', order: 30, default: 'initial' }],
+        defs: [...defs, { owner: 'backend', key, type: 'string', scope: 'machine', section: 'codeServer', order: 30, default: 'initial' }],
         values: state({ [key]: { value: 'initial', source: 'default' } }),
       });
       useStore.getState().openSettings({ machine: 'gpu', page: 'codeServer' });
@@ -442,7 +447,10 @@ describe('settings page', () => {
       dispatchInput(field, 'mine');
     });
     await act(async () =>
-      applySettings({ values: state({ [key]: { value: 'initial', source: 'default', machines: { gpu: 'theirs' } } }), problems: [] }),
+      useSettings.setState({
+        values: state({ [key]: { value: 'initial', source: 'default', machines: { gpu: 'theirs' } } }),
+        problems: [],
+      }),
     );
     await act(async () => field.blur());
     expect(field.value).toBe('mine');
@@ -523,7 +531,7 @@ describe('settings page', () => {
         state.setMachines([state.machines.local, transitionMachineConnection(created, { status: 'ready' })]);
         return new Response(JSON.stringify(created), { status: 200 });
       }
-      return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }), { status: 200 });
+      return new Response(JSON.stringify({ defsRev: 0, values: useSettings.getState().values, problems: [] }), { status: 200 });
     });
 
     await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
@@ -708,6 +716,7 @@ describe('settings page', () => {
 
 describe('long lists of options', () => {
   const many: SettingDef = {
+    owner: 'ui',
     key: 'terminal.colorScheme.dark',
     type: 'enum',
     enum: ['default', ...Object.keys(schemes)],
@@ -717,6 +726,7 @@ describe('long lists of options', () => {
     order: 10,
   };
   const modes: SettingDef = {
+    owner: 'backend',
     key: 'codeServer.mode',
     type: 'enum',
     enum: ['a', 'b', 'c', 'd', 'e'],
@@ -786,12 +796,12 @@ describe('long lists of options', () => {
 });
 
 describe('terminal colors', () => {
-  afterEach(() => applySettings({ values: state(), problems: [] }));
+  afterEach(() => useSettings.setState({ values: state(), problems: [] }));
   it('come from the scheme, each replaced by the user’s own', () => {
     expect(colors('dark').background).toBe(builtinDefaults['terminal.colors.dark.background']);
-    applySettings({ values: state({ 'terminal.colorScheme.dark': { value: 'dracula', source: 'global' } }), problems: [] });
+    useSettings.setState({ values: state({ 'terminal.colorScheme.dark': { value: 'dracula', source: 'global' } }), problems: [] });
     expect(colors('dark')).toMatchObject({ background: '#282a36', foreground: '#f8f8f2' });
-    applySettings({
+    useSettings.setState({
       values: state({
         'terminal.colorScheme.dark': { value: 'dracula', source: 'global' },
         'terminal.colors.dark.foreground': { value: '#ff0000', source: 'global' },

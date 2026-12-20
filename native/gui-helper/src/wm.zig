@@ -71,7 +71,6 @@ const Atoms = struct {
     _NET_ACTIVE_WINDOW: x11.Atom = 0,
     _NET_FRAME_EXTENTS: x11.Atom = 0,
     _NET_CLIENT_LIST: x11.Atom = 0,
-    _NET_WM_STATE: x11.Atom = 0,
 };
 
 pub const Error = x11.Error || error{ NoExtension, OtherWM };

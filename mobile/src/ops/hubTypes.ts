@@ -3,7 +3,7 @@ import type { MOBILE_OP_SET_VERSION, MobileOpName } from './table.ts';
 
 export type MobileOpEventName =
   | 'machines.update'
-  | 'settings.update'
+  | 'plugins.update'
   | 'inbox.update'
   | 'agent.update'
   | 'chat.attached'

@@ -1,9 +1,9 @@
 // Agent Collaboration orchestrator: workspace toggles & cancellation,
 // session/object registry, the MCP tools (§9.3), the agents' messages and their delivery,
 // browser extractor bridge, and Git-backed managed config distribution (§9.4).
-import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
+import { SerialQueue } from '../../../backend/plugin-api/async.ts';
 import { randomBytes } from 'node:crypto';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import { defaultBrowserCdpBridge, defaultBrowserExtractorBridge } from './browser.ts';
 import { ManagedConfigRepo, type PublishInput, type PublishResult, type SaveResult, type WorkingTree } from '../shared/managedConfig.ts';
 import type {
@@ -525,7 +525,6 @@ export class CollabService {
     return { cancelledApprovals, cancelledDeliveries, cancelledQuestions };
   }
 
-  /** Cancels every active workspace runtime (on plugin disable or hub shutdown). */
   /** Stops following the chats' states (the hub stops). */
   dispose(): void {
     this.stopStates();
@@ -592,7 +591,9 @@ export class CollabService {
     return this.store.listSessions(filter).map((s) => agentView(this.ctx, s));
   }
 
-  disableAll(): void {
+  /** Cancel only this activation's waits. Unacknowledged deliveries stay
+   * queued, and no user process or saved workspace is changed. */
+  suspend(): void {
     this.browserRuntime.disableAll();
     this.delivery.cancelAll();
     this.approvals.cancelAll();
@@ -601,9 +602,18 @@ export class CollabService {
       for (const ac of [...set]) ac.abort(new Fail('collab_mcp_disabled', 403, 'collaboration MCP was disabled'));
       this.activeCalls.delete(wsKey);
     }
+  }
+
+  async drain(): Promise<void> {
+    await Promise.all([this.delivery.idle(), this.flushManagedStops(), this.configQueue.idle()]);
+  }
+
+  async disableAll(release?: (node: string) => Promise<void>): Promise<void> {
+    this.suspend();
     const nodes = new Set<string>(this.store.listNodeActivations().map((a) => a.nodeId));
     for (const n of this.listNodesFn()) nodes.add(n.id);
-    for (const nodeId of nodes) void this.stopManagedWorkspaceChats(nodeId);
+    await Promise.all([...nodes].map((node) => (release ? release(node) : this.stopManagedWorkspaceChats(node))));
+    await this.drain();
   }
 
   /** Cancels workspaces that were inheriting defaultMcpEnabled when the default flips OFF. */
@@ -886,6 +896,7 @@ export class CollabService {
     for (const nodeId of input.nodeIds) {
       if (!validCollabId(nodeId)) throw new Fail('invalid_node', 400, `invalid nodeId: ${nodeId}`);
       if (!this.pushConfigToNode) throw new Fail('node_push_unavailable', 503, 'node activation transport unavailable');
+      signal?.throwIfAborted();
       const res = await this.pushConfigToNode(nodeId, bundle, signal);
       const act: NodeConfigActivation = {
         nodeId,
@@ -909,6 +920,7 @@ export class CollabService {
     for (const nodeId of input.nodeIds) {
       if (!validCollabId(nodeId)) throw new Fail('invalid_node', 400, `invalid nodeId: ${nodeId}`);
       if (!this.deactivateOnNode) throw new Fail('node_push_unavailable', 503, 'node activation transport unavailable');
+      signal?.throwIfAborted();
       const res = await this.deactivateOnNode(nodeId, signal);
       const act: NodeConfigActivation = {
         nodeId,
@@ -921,7 +933,7 @@ export class CollabService {
       out.push(act);
       this.emit({ kind: 'config_activated', activation: act }, nodeId);
       // Stop running managed chats on this node immediately so stale managed MCP/rules end.
-      await this.stopManagedWorkspaceChats(nodeId, { signal });
+      if (!signal?.aborted) await this.stopManagedWorkspaceChats(nodeId, { signal });
     }
     return out;
   }

@@ -1,6 +1,6 @@
 // Session identity, workspace ownership and confirmation of sensitive actions.
-import { OWNER_USER } from '../../../../backend/kernel/access/types.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { OWNER_USER } from '../../../../backend/plugin-api/access.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import { evaluateActionPolicy } from '../policy.ts';
 import { type CollabSession, type ObjectKind, type TrackedObject, validCollabId } from '../../shared/types.ts';
 import type { EnforcePolicyInput, ServiceContext } from './types.ts';

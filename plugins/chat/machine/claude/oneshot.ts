@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Options, Query, SDKAssistantMessageError, SDKRateLimitInfo } from '../../../../backend/machine/claudeTypes.ts';
 import type { ChatSpec } from '../../../../backend/shared/agents/kinds.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { AgentProcesses, type StopTiming } from '../agentproc.ts';
 import { compileHarnessPlan } from '../../shared/harness/index.ts';
 import { agentEnv, type Env } from '../host/env.ts';

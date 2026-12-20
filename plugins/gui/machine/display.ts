@@ -49,21 +49,9 @@ import {
 } from './display/xauth.ts';
 import { canInstallXvfb, findXvfb as locateXvfb, installXvfb, pruneXvfb, unpackedXvfb } from './display/xvfb.ts';
 
-export {
-  FIRST_DISPLAY,
-  HEIGHT,
-  IDLE_SECONDS,
-  STAGING_RETENTION_MS,
-  VERSION_RETENTION_MS,
-  WIDTH,
-  X11DirError,
-  linux,
-  type DisplayOptions,
-  type GPUDisplay,
-  type State,
-} from './display/types.ts';
+export { FIRST_DISPLAY, STAGING_RETENTION_MS, VERSION_RETENTION_MS, linux } from './display/types.ts';
 export { rootOnly } from './display/gpu-env.ts';
-export { keeperFree, ownClient, peerOf, pidExists, xauthEntry } from './display/xauth.ts';
+export { keeperFree } from './display/xauth.ts';
 
 export class Display {
   private readonly xTmp: string;

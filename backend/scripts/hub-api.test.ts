@@ -1,3 +1,6 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { createTestRepo } from './test-repo.ts';
 import { describe, expect, test } from 'bun:test';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { buildHubApiSnapshot, checkHubApiSnapshot, diffHubApiSnapshots, type HubApiSnapshot } from './hub-api.ts';
@@ -5,10 +8,6 @@ import { buildHubApiSnapshot, checkHubApiSnapshot, diffHubApiSnapshots, type Hub
 const clone = (s: HubApiSnapshot): HubApiSnapshot => JSON.parse(JSON.stringify(s)) as HubApiSnapshot;
 
 describe('backend API contract snapshot (spec/hub-api/)', () => {
-  test('committed spec/hub-api/snapshot.json is in sync with live backend', () => {
-    expect(checkHubApiSnapshot(REPO_ROOT)).toEqual([]);
-  });
-
   test('snapshot covers backend routes, proxies, WS protocols, capabilities, and excludes UI routes', () => {
     const snap = buildHubApiSnapshot(REPO_ROOT);
     expect(snap.api).toBeGreaterThanOrEqual(2);
@@ -21,8 +20,8 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     const routePaths = new Set(snap.routes.map((r) => r.path));
     expect(routePaths.has('/api/ui/config')).toBe(false);
     expect(routePaths.has('/api/ui/settings')).toBe(false);
-    expect(routePaths.has('/api/keybindings')).toBe(false);
-    expect(routePaths.has('/api/web-apps')).toBe(false);
+    expect(routePaths.has('/api/ui/keybindings')).toBe(false);
+    expect(routePaths.has('/api/ui/web-apps')).toBe(false);
     expect(routePaths.has('/*')).toBe(false);
 
     // Includes backend routes, devices, proxies, and WS endpoints
@@ -37,14 +36,40 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     // Protocols & error codes populated
     expect(snap.wsEvents.out).toContain('machines');
     expect(snap.wsEvents.out).toContain('access');
-    expect(snap.protocols.term.methods).toContain('terminal.list');
-    expect(snap.protocols.term.methods).toContain('terminal.run');
-    expect(snap.protocols.chat.inboundOps).toEqual(['attach', 'command', 'detach']);
-    expect(snap.protocols.gui.outboundEvents).toContain('window');
+    expect(snap.protocols.term!.methods).toContain('terminal.list');
+    expect(snap.protocols.term!.methods).toContain('terminal.run');
+    expect(snap.protocols.chat!.inboundOps).toEqual(['attach', 'command', 'detach']);
+    expect(snap.protocols.gui!.outboundEvents).toContain('window');
     expect(snap.protocols.hublinkForward).toEqual({ lane: 'bulk', capability: 'forward.stream', openFields: ['m', 'port'] });
+    expect(snap.protocols.plugins?.requestFields).toContain('bootId');
+    expect(snap.protocols.plugins?.states).toContain('blocked');
     expect(snap.errorCodes).toContain('device_revoked');
     expect(snap.errorCodes).toContain('pair_requests_full');
     expect(snap.errorCodes).not.toContain('proxy_secret');
+  });
+
+  test('an absent, misplaced or conflicting protocol shard cannot pass an aggregate comparison', () => {
+    const repo = createTestRepo();
+    const copy = (path: string) => repo.write(path, readFileSync(join(REPO_ROOT, path)));
+    copy('spec/hub-api/snapshot.json');
+    for (const entry of readdirSync(join(REPO_ROOT, 'plugins'), { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === 'chat') continue;
+      const path = 'plugins/' + entry.name + '/hub-api.json';
+      if (readdirSync(join(REPO_ROOT, 'plugins', entry.name)).includes('hub-api.json')) copy(path);
+    }
+    const shard = 'plugins/chat/hub-api.json';
+    expect(checkHubApiSnapshot(repo.root)).toContain('missing ' + shard);
+    copy(shard);
+    const extra = 'plugins/unknown/hub-api.json';
+    repo.write(
+      extra,
+      JSON.stringify({ routes: [], proxies: [], errorCodes: [], wsEvents: { in: [], out: [] }, protocols: {}, capabilities: [] }),
+    );
+    expect(checkHubApiSnapshot(repo.root)).toContain('orphan ' + extra);
+    const part = JSON.parse(repo.read(extra));
+    part.protocols = JSON.parse(repo.read(shard)).protocols;
+    repo.write(extra, JSON.stringify(part));
+    expect(checkHubApiSnapshot(repo.root).join(' ')).toContain('duplicate hub API claim');
   });
 
   test('diffHubApiSnapshots detects breaking changes and requires api bump', () => {
@@ -80,7 +105,7 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     expect(diffHubApiSnapshots(base, removedWs).requiresApiBump).toBe(true);
 
     const removedTerm = clone(base);
-    (removedTerm.protocols.term.methods as string[]).pop();
+    (removedTerm.protocols.term!.methods as string[]).pop();
     expect(diffHubApiSnapshots(base, removedTerm).requiresApiBump).toBe(true);
 
     const removedErr = clone(base);

@@ -5,11 +5,11 @@
 import { randomBytes } from 'node:crypto';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { BundleRollbackError, commitBundle, recoverBundle, type BundleEntry } from '../../../backend/shared/host/bundle.ts';
-import { missing, readPrivateJson, sameSig, stat, write, type Sig } from '../../../backend/shared/host/userfile.ts';
+import { BundleRollbackError, commitBundle, recoverBundle, type BundleEntry } from '../../../backend/plugin-api/filesystem.ts';
+import { missing, readPrivateJson, sameSig, stat, write, type Sig } from '../../../backend/plugin-api/userfile.ts';
 import { z } from '../../../backend/shared/vendor/zod.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import { loadOrCreateHubKey, openCredentials, sealCredentials, type CredentialAad, type SealedCredential } from './crypto.ts';
 import {
   CONN_ID_RE,

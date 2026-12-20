@@ -1,8 +1,8 @@
 // @state collaboration-workspaces | Hub, node and workspace | setup change or machine removal | read the setup under its original owner | remove setup when the workspace or node is forgotten | Hub collaboration registrations
 // @state-input collaboration-schema | Workspace registration requires the current database layout
 import { randomBytes } from 'node:crypto';
-import { DB, openShared } from '../../../backend/shared/store/index.ts';
-import { Fail } from '../../../backend/kernel/fail.ts';
+import { DB, openShared } from '../../../backend/plugin-api/store.ts';
+import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { WorkspacePatch } from '../shared/contract.ts';
 import {
   MESSAGE_RETENTION_MS,

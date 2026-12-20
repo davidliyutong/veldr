@@ -1,3 +1,4 @@
+import { terminalEnv } from '../../../plugins/terminals/tests/fixtures/testing.ts';
 // From a client of /api/v1/term to programs in a real terminal core, through
 // the local machine's node of the machine build (AGENT_TEST_BIN, else built
 // here with backend/scripts/build.ts): herdr-core (HC_TEST_BIN), which the
@@ -26,7 +27,7 @@ import type { Machines } from '#kernel/machines/manager.ts';
 import { historyProtocol } from '../../../plugins/history/protocol.ts';
 import { loadCache } from '../../../plugins/usage/machine/cache.ts';
 import { usageProtocol } from '../../../plugins/usage/protocol.ts';
-import { terminalsFeature, type TerminalsFeature } from '../../../plugins/terminals/hub/index.ts';
+import { terminalsPlugin, type TerminalsPlugin } from '../../../plugins/terminals/hub/index.ts';
 import { ensure, hcStatus } from '../../../plugins/terminals/hub/lifecycle.ts';
 import { FrameKind } from '../../../packages/hub-contract/src/terminal.ts';
 import { errKind, TestClient } from '../../../plugins/terminals/tests/fixtures/testing.ts';
@@ -50,7 +51,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
   let agentBin = '';
   const saved: Record<string, string | undefined> = {};
   let tc: TestHub;
-  let feature: TerminalsFeature;
+  let feature: TerminalsPlugin;
   let machines: Machines;
   let stop: () => Promise<void>;
   let workspaceEnvHook:
@@ -115,11 +116,14 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
         platform: `${os}/${arch}`,
       }),
     });
-    feature = terminalsFeature({
+    feature = terminalsPlugin({
       ...(hc ? { hc: async () => hc } : {}),
-      workspaceEnv: async (_m, ws) => workspaceEnvHook?.(ws),
     });
-    tc = testHub({ features: [feature], machines, settings: { 'terminal.sshEnv': true, 'plugins.agents.enabled': true } });
+    tc = testHub({
+      catalog: [feature, terminalEnv({ workspace: async (_m, ws) => workspaceEnvHook?.(ws) })],
+      machines,
+      settings: { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
+    });
     stop = running(tc.hub);
     await waitFor('the local machine', () => machines.get(M)!.ready, 30_000);
   }, 180_000);
@@ -493,7 +497,7 @@ while :; do sleep 1; done
       inUse: () => [],
       online: () => [],
       machines,
-      terminals: feature,
+      plugins: tc.hub.plugins,
       logger: discard,
       fetchImpl: async (_url, init) => {
         relayed.push((JSON.parse(String(init?.body)) as { eventId: string }).eventId);

@@ -3,7 +3,7 @@ import { PassThrough } from 'node:stream';
 import { channelPair } from '../../../../backend/kernel/channel.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
 import { SLUG } from '../../../../backend/shared/lib/brand.ts';
-import { buildCollabDesktopBrowserBridge } from '../../../../backend/hosts/common/collab-bridge.ts';
+import { buildCollabDesktopBrowserBridge } from '../bridges.ts';
 import type { Port } from '../../../../backend/shared/proto/hublink/bridge.ts';
 import type { DesktopControlMessage, DesktopRpcRequest, HubStart } from '../../../../backend/hosts/desktop/control.ts';
 import { muxChild, muxParent } from '../../../../backend/hosts/desktop/mux.ts';
@@ -23,8 +23,8 @@ const desktop = { desktop: true };
 const paired = pairedPeer('owner', 'dev_desktop');
 const hubId = 'hub_cdp';
 
-function testHub(options: Parameters<typeof collabHub>[1] = {}, machines?: Parameters<typeof collabHub>[2]) {
-  const h = collabHub(cleanups, { hubId, pollIntervalMs: 10, ...options }, machines);
+async function testHub(options: Parameters<typeof collabHub>[1] = {}, machines?: Parameters<typeof collabHub>[2]) {
+  const h = await collabHub(cleanups, { hubId, pollIntervalMs: 10, ...options }, machines);
   const pending = () => h.service.approvals.list({ pendingOnly: true });
   async function approval() {
     await waitFor('one browser approval', () => pending().length === 1);
@@ -42,9 +42,9 @@ function testHub(options: Parameters<typeof collabHub>[1] = {}, machines?: Param
   return { ...h, pending, approval, decide, control };
 }
 
-function localHub() {
+async function localHub() {
   const calls: BrowserCdpActionRequest[] = [];
-  const h = testHub({
+  const h = await testHub({
     browserCdp: {
       ...defaultBrowserCdpBridge(),
       async act(req) {
@@ -56,7 +56,7 @@ function localHub() {
   return { ...h, calls };
 }
 
-function approvedId(service: ReturnType<typeof testHub>['service'], agentSessionId: string, objectId: string, action: string) {
+function approvedId(service: Awaited<ReturnType<typeof testHub>>['service'], agentSessionId: string, objectId: string, action: string) {
   const { record } = service.approvals.request({
     workspace: { hubId, nodeId: 'local', workspaceId: 'ws1' },
     agentSessionId,
@@ -72,14 +72,30 @@ function approvedId(service: ReturnType<typeof testHub>['service'], agentSession
 
 async function nodeHub(bridge: ReturnType<typeof buildCollabDesktopBrowserBridge>) {
   const nodes = relayNodes();
-  const h = testHub({ browser: bridge, browserCdp: bridge }, nodes.machines);
+  let nextId = 0;
+  const h = await testHub(
+    {
+      browser: bridge,
+      browserCdp: bridge,
+      chats: {
+        async startAgent() {
+          return { sessionId: 'spawned_' + ++nextId };
+        },
+        async stopAgent() {},
+        async deleteAgent() {},
+        async promptAgent() {},
+        agentState: () => undefined,
+      },
+    },
+    nodes.machines,
+  );
   await nodes.start(cleanups);
   return { ...h, relayed: nodes.relayed };
 }
 
 describe('browser automation approvals', () => {
   test('binds approval to one use by the same agent on the same view and action', async () => {
-    const h = localHub();
+    const h = await localHub();
     h.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(h.service, 'sess_a');
     registerLocal(h.service, 'sess_b', 'codex');
@@ -123,7 +139,7 @@ describe('browser automation approvals', () => {
   });
 
   test('checks workspace, URL and object before prompting and cancels pending actions on disable', async () => {
-    const h = localHub();
+    const h = await localHub();
     registerLocal(h.service, 's1');
     const snapshot = { viewId: 'bv_1', action: 'snapshot' };
     for (const name of ['browser_act', 'browser_takeover_status']) {
@@ -132,7 +148,7 @@ describe('browser automation approvals', () => {
 
     h.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     for (const badUrl of [
-      `https://${SLUG}.localhost/api/settings`,
+      `https://${SLUG}.localhost/api/backend/settings`,
       `https://local.code.local.${SLUG}.localhost/`,
       'javascript:alert(1)',
       'file:///etc/passwd',
@@ -159,7 +175,7 @@ describe('browser automation approvals', () => {
   });
 
   test('the default bridge distinguishes an offline desktop from an unsupported phone', async () => {
-    const h = testHub();
+    const h = await testHub();
     h.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(h.service, 's1');
     registerLocal(h.service, 's_phone', 'claude', devicePrincipal(phone.deviceId));
@@ -259,7 +275,7 @@ describe('paired desktop browser control', () => {
   test('takeover cancels approval and only a connected desktop can give the view back', async () => {
     const app = pairedDesktop();
     const { viewId } = app;
-    const h = testHub({ browserCdp: app.bridge });
+    const h = await testHub({ browserCdp: app.bridge });
     h.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(h.service, 's1');
     const snapshot = () => h.mcp('s1', 'browser_act', { viewId, action: 'snapshot' });

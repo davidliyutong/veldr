@@ -26,8 +26,7 @@ import { onAgentActivity, shortPath } from '@host/machine';
 import { useMinuteClock } from '@workspace/ui/scheduler';
 import { useSettings } from '@host/settings';
 import { useStore } from '@host/windowState';
-import { resolveMachineTarget, useMachineDirectory } from '@host/panelScope';
-import { useTerms } from '@host/terminals';
+import { useMachineDirectory } from '@host/panelScope';
 import { copyWithFeedback, ErrorState, IconButton, List, ListRow, LoadingState, Tooltip, undoToast } from '@workspace/ui';
 import * as L from '@host/layout';
 import { CHAT_PROVIDERS, ChatFailure, chatApi, isChatProviderEnabled, reasonText } from './api';
@@ -54,13 +53,6 @@ export interface PastSessionsProps {
   cwd?: string;
   /** Only the sessions whose title holds it (lower case). */
   filter?: string;
-}
-
-/** The directory of machine m's focused pane (or recent pane / selected
- * workspace), via the shared platform target resolver. */
-export function focusedDirectory(m: string): string | undefined {
-  const r = resolveMachineTarget(useTerms.getState().machines[m], m, undefined, 'any');
-  return r.focusedDir ?? r.recentDir;
 }
 
 /** The absolute directory whose sessions are listed: dir with "~" as the

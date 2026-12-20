@@ -6,13 +6,13 @@
 // a unix socket of the agent's (cs.sock), which the proxy reaches through
 // the agent (proxy.ts). Preparing reports its phase, which the loading page
 // and the UI show.
-import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
+import { SerialQueue } from '../../../backend/plugin-api/async.ts';
 import { stat } from 'node:fs/promises';
-import { BRIDGE_EXT, SLUG } from '../../../backend/shared/lib/brand.ts';
-import type { Logger } from '../../../backend/shared/lib/log.ts';
-import { ChunkWriter, Op, readLine, type Header, type Reply } from '../../../backend/shared/proto/agentproto/index.ts';
-import type { Machine } from '../../../backend/kernel/machines/machine.ts';
-import { AgentError, closeStream, type Session } from '../../../backend/kernel/machines/transport/session.ts';
+import { BRIDGE_EXT, SLUG } from '../../../backend/plugin-api/brand.ts';
+import type { Logger } from '../../../backend/plugin-api/log.ts';
+import { ChunkWriter, Op, readLine, type Header, type Reply } from '../../../backend/plugin-api/agentproto.ts';
+import type { Machine } from '../../../backend/plugin-api/machines.ts';
+import { AgentError, closeStream, type Session } from '../../../backend/plugin-api/machines.ts';
 import {
   extensionFile,
   platformAsset,
@@ -56,18 +56,14 @@ export interface Status {
 interface MachineState {
   readonly lifetime: AbortController;
   status: Status;
-  /** The agent session code-server was made ready on: after a reconnect
-   * its process may be gone. */
-  session: Session | null;
+  /** The node can receive start even when we never receive its reply.
+   * The cleanup grant names only release, on precisely that connection. */
+  remote?: { peer: Session; release: (deadline: AbortSignal) => Promise<void> };
   /** Header.bin of the requests: "" for the release in the agent's
    * directory, else the machine's own code-server in use. */
   bin: string;
   /** The managed release version that was prepared ("" when using an existing machine binary). */
   version: string;
-  /** True while this hub started a code-server that has not yet been stopped
-   * or released (preserved across version invalidation so idle cleanup still
-   * releases it and a managed version switch explicitly stops older nodes). */
-  remoteActive: boolean;
   /** Serializes preparing, stopping and releasing. */
   readonly lock: SerialQueue;
 }
@@ -91,6 +87,8 @@ const errorText = (e: unknown) => (e instanceof AgentError && e.reply?.error ? e
 /** code-server on each machine, as this hub prepared it. */
 export class CodeServers {
   private readonly o: ProvisionOptions;
+  // Never send an old release to a replacement machine or session.
+  private unconfirmed = false;
   private readonly states = new Map<string, MachineState>();
 
   constructor(o: ProvisionOptions) {
@@ -102,10 +100,8 @@ export class CodeServers {
     if (!s) {
       s = {
         status: { phase: Phase.Idle, ready: false },
-        session: null,
         bin: '',
         version: '',
-        remoteActive: false,
         lifetime: new AbortController(),
         lock: new SerialQueue(),
       };
@@ -144,7 +140,7 @@ export class CodeServers {
 
   private readyFor(m: Machine, wantVersion: string): boolean {
     const s = this.states.get(m.id);
-    if (!s || !s.status.ready || s.session === null || s.session !== session(m)) return false;
+    if (!s || !s.status.ready || !s.remote || s.remote.peer !== session(m)) return false;
     return s.bin !== '' || s.version === wantVersion;
   }
 
@@ -155,7 +151,7 @@ export class CodeServers {
   }
 
   /** Invalidates ready machines whose managed code-server version no longer
-   * matches the active dependency pin. Keeps remoteActive intact so idle
+   * matches the active dependency pin. Keeps the release grant intact so idle
    * release still cleans up the old process and the next prepare stops it
    * explicitly before starting the new version. Returns invalidated ids. */
   invalidateOnVersionChange(): string[] {
@@ -175,7 +171,7 @@ export class CodeServers {
    * it instead of orphaning it). */
   tracks(id: string): boolean {
     const state = this.states.get(id);
-    return !!state && (state.remoteActive || state.status.ready);
+    return !!state?.remote;
   }
 
   running(): string[] {
@@ -194,6 +190,7 @@ export class CodeServers {
   forget(id: string): void {
     const previous = this.states.get(id);
     this.states.delete(id);
+    if (previous?.remote) this.unconfirmed = true;
     previous?.lifetime.abort();
   }
 
@@ -205,19 +202,20 @@ export class CodeServers {
       const pin = this.o.artifacts.snapshotPin();
       if (this.readyFor(m, pin.version)) return;
       const sess = session(m);
-      const prevManagedVersion = s.remoteActive && s.bin === '' && s.version !== '' ? s.version : '';
+      const prevManagedVersion = s.remote && s.remote.peer === sess && s.bin === '' && s.version !== '' ? s.version : '';
       let targetBin = '';
       try {
-        targetBin = await this.prepare(m, s, pin, prevManagedVersion, signal);
+        if (!sess) throw Error('machine not connected');
+        const live = AbortSignal.any([signal, sess.retired]);
+        targetBin = await this.prepare(m, s, pin, prevManagedVersion, live, sess);
+        live.throwIfAborted();
       } catch (e) {
         this.set(s, (st) => ({ ...st, phase: Phase.Error, error: errorText(e), ready: false }));
         this.o.logger(`code-server on ${m.label}: ${errorText(e)}`);
         throw e;
       }
-      s.session = sess;
       s.bin = targetBin;
       s.version = targetBin ? '' : pin.version;
-      s.remoteActive = true;
       const stillCurrent = targetBin !== '' || pin.version === this.o.artifacts.version;
       this.set(s, () => (stillCurrent ? { phase: Phase.Ready, ready: true } : { phase: Phase.Idle, ready: false }));
     });
@@ -239,17 +237,38 @@ export class CodeServers {
   private end(m: Machine, action: 'stop' | 'release', signal: AbortSignal): Promise<void> {
     return this.locked(m.id, signal, async (s, signal) => {
       this.set(s, () => ({ phase: Phase.Idle, ready: false }));
-      s.session = null;
       try {
         if (!m.connected) throw new Error('machine not connected');
-        await this.request(m, { op: Op.CodeServer, action }, signal, this.o.timing.stopMs);
+        if (action === 'release') {
+          if (!s.remote) return;
+          await s.remote.release(signal);
+        } else {
+          const peer = m.live();
+          await this.request(m, { op: Op.CodeServer, action }, signal, this.o.timing.stopMs);
+          if (s.remote && s.remote.peer !== peer) this.unconfirmed = true;
+        }
       } catch (error) {
         this.set(s, () => ({ phase: Phase.Error, ready: false, error: errorText(error) }));
         throw error;
       }
-      s.remoteActive = false;
+      s.remote = undefined;
       s.version = '';
     });
+  }
+
+  /** Invoked only after all preparations, proxy sessions and idle releases
+   * have drained. The node serializes release with any unfinished start. */
+  async releaseAll(deadline: AbortSignal): Promise<void> {
+    const results = await Promise.allSettled(
+      [...this.states.values()].map(async (s) => {
+        if (!s.remote) return;
+        await s.remote.release(deadline);
+        s.remote = undefined;
+      }),
+    );
+    const errors = results.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []));
+    if (this.unconfirmed) errors.push(Error('code-server connection was lost'));
+    if (errors.length) throw new AggregateError(errors, 'code-server release unconfirmed');
   }
 
   /** The header of a code-server request for m. */
@@ -315,6 +334,7 @@ export class CodeServers {
     pin: CodeServerPinResolution,
     prevManagedVersion: string,
     signal: AbortSignal,
+    peer: Session,
   ): Promise<string> {
     const info = m.state().info;
     if (!m.connected || !info) throw new Error('machine not connected');
@@ -341,11 +361,22 @@ export class CodeServers {
       // restart onto the new version.
       this.o.logger(`code-server on ${m.label}: switching managed version ${prevManagedVersion} -> ${version}; stopping previous process`);
       await this.request(m, { op: Op.CodeServer, action: 'stop', version, bin: '' }, signal, this.o.timing.stopMs);
-      s.remoteActive = false;
+      s.remote = undefined;
       s.version = '';
     }
     signal.throwIfAborted();
+    if (session(m) !== peer) throw Error('code-server connection was lost');
     this.phase(s, Phase.Start, version);
+    if (s.remote && s.remote.peer !== peer) this.unconfirmed = true;
+    const timeoutMs = this.o.timing.stopMs;
+    s.remote = {
+      peer,
+      release: async (deadline) => {
+        const signal = AbortSignal.any([deadline, peer.retired]);
+        signal.throwIfAborted();
+        await peer.request({ op: Op.CodeServer, action: 'release', version, bin: targetBin }, { signal, timeoutMs });
+      },
+    };
     await this.request(m, { op: Op.CodeServer, action: 'start', version, bin: targetBin }, signal, this.o.timing.startMs);
     return targetBin;
   }

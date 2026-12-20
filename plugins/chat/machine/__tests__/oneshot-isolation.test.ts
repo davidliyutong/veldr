@@ -1,3 +1,4 @@
+import { installedSdk } from '../../../../backend/hosts/machine/sdk.ts';
 // Opt-in acceptance harness for locally installed subscription CLIs.
 // Exercise a dedicated test login against six invariants.
 //   1. Existing login works & tools disabled / refused
@@ -222,6 +223,7 @@ extendedDescribe('Real-CLI subscription isolation acceptance harness', () => {
         // Do not invoke a login shell or let a failed lookup fall back
         // to the environment of the developer running the test suite.
         const runtime = createChatOneshotRuntime({
+          installedSdk,
           baseDir,
           home,
           logger: discard,

@@ -12,6 +12,8 @@ The pricing plugin downloads public metadata at startup and daily, backing off a
 
 Without a successful download or in offline mode, all cost views show unknown, including saved charges, custom prices and agent-reported amounts. Disabling pricing on an online hub preserves charges but prevents new estimates. Neither state supplies context capacity from the price table. The CLI’s own reported context remains valid.
 
+Bind estimates in progress to the current pricing service as well as the price revision. Restarting the plugin can publish identical rates while an earlier estimate is still in flight. Discard that result and refresh the machine’s offer even on an existing machine connection. Keep charges already recorded.
+
 ### Translating the upstream file
 
 Only standard chat and responses token rates for the supported families enter the table. The provider comes from LiteLLM’s provider field and the model from the final path component.

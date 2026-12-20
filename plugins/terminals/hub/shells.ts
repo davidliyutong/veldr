@@ -4,20 +4,11 @@
 // typing as a viewer of the terminal's own size, so typing changes no
 // viewer's size. Hidden terminals and other machines' are none: nothing is
 // asked about them and nothing typed into them.
-import { HCError, type Conn } from '../../../backend/shared/proto/hc/index.ts';
+import { HCError, type Conn } from '../../../backend/plugin-api/terminal.ts';
 import type { Backend } from './backend.ts';
 import { hiddenRecord, isObject, otherMachine, type Rec } from './records.ts';
 
-export interface Shells {
-  /** Every live terminal, sorted. */
-  all(): string[];
-  /** The pid of the terminal's shell (0 when it has none) and whether it
-   * waits at its prompt: an interactive shell is its own process group, in
-   * the foreground while it reads a command line. */
-  shell(addr: string, signal?: AbortSignal): Promise<{ pid: number; idle: boolean }>;
-  /** Types text into the terminal. */
-  send(addr: string, text: string, signal?: AbortSignal): Promise<void>;
-}
+import type { Shells } from './contract.ts';
 
 const notFound = (addr: string) => new HCError(-32000, `no terminal ${JSON.stringify(addr)}`, 'not_found', '');
 

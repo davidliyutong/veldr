@@ -1,40 +1,25 @@
-// The browser plugin (docs/features/32-browser-and-ports.md,
-// docs/features/45-web-apps.md): embedded native WebContentsView browser panes,
-// Port Forwards right panel, and desktop Web Apps & Identity Pools.
 import { actions } from '@host/workspace';
-import { hostCaps } from '@host/desktop';
-import { onReconnect } from '@host/reconnect';
-import { onUiEvent } from '@host/uiChannel';
+import { BrowserFramesService } from '@host/contracts';
 import type { PluginDef } from '@host/contributions';
 import { manifestBase } from '@host/manifest';
 import { bindForwardReads, openBrowserTab } from './api';
-import { appIconComponent } from './appIcons';
 import { BrowserLayer, destroyLiveFrames } from './BrowserLayer';
 import { BrowserPane } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
-import { focusBrowserAddress, frameKey, reloadPage } from './frames';
+import { focusBrowserAddress, frameKey, reloadPage, useFrames } from './frames';
 import { browserManifest, focusedBrowser } from './manifest';
 import { browserPaneMenu } from './paneMenu';
-import { BrowserSettingsPage } from './SettingsPage';
-import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand } from './view';
-import { bindCatalogReads, loadWebApps, openWebApp, useWebApps } from './webApps';
-import { WebAppsSidebar } from './WebAppsSidebar';
+import { BROWSER_VIEW, BrowserCommand } from './view';
 
 export const browserPlugin: PluginDef = {
-  ...manifestBase(browserManifest, { layout: BrowserSettingsPage }),
+  ...manifestBase(browserManifest),
   overlays: [{ ...browserManifest.overlays[0], component: BrowserLayer }],
   activate(ctx) {
     ctx.onDeactivate(bindForwardReads(ctx.signal));
-    bindCatalogReads(ctx.signal);
-    if (hostCaps().webApps) {
-      if (!useWebApps.getState().loaded) void loadWebApps();
-      ctx.onDeactivate(onReconnect(() => void loadWebApps({ fresh: true })));
-      ctx.onDeactivate(onUiEvent('webApps', () => void loadWebApps({ fresh: true })));
-    }
+    ctx.services.provide(BrowserFramesService, { title: (m, id) => useFrames.getState().nav[frameKey(m, id)]?.title });
     ctx.onDeactivate(destroyLiveFrames);
   },
   panels: [{ ...browserManifest.panels[0], component: ForwardsPanel }],
-  sidebar: [{ id: browserManifest.sidebar[0].id, component: WebAppsSidebar }],
   paneViews: {
     [BROWSER_VIEW]: {
       ...browserManifest.paneViews[BROWSER_VIEW],
@@ -65,23 +50,7 @@ export const browserPlugin: PluginDef = {
       },
     },
   },
-  newTabItems: () => [
-    { ...browserManifest.newTabItems[0], run: (m) => void openBrowserTab(m) },
-    // The desktop app's Web Apps, each with its icon and its name: those
-    // the user keeps in the menu (the sidebar's Web Apps lists them all).
-    ...(hostCaps().webApps
-      ? useWebApps
-          .getState()
-          .apps.filter((app) => app.newTabMenu !== false)
-          .map((app) => ({
-            id: `${BROWSER_PLUGIN}.app.${app.id}`,
-            title: 'browser.webApps.title' as const,
-            label: app.name,
-            icon: appIconComponent(app),
-            run: (m: string) => void openWebApp(app, undefined, m),
-          }))
-      : []),
-  ],
+  newTabItems: () => [{ ...browserManifest.newTabItems[0], run: (m) => void openBrowserTab(m) }],
   // Opening an agent's page still asks before creating a listener.
   openPage: (m, url, o) => openBrowserTab(m, url, { ask: true, ...o }),
 };

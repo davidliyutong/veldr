@@ -26,11 +26,12 @@ export async function availableTools(path: string, signal: AbortSignal) {
 
 export function latexMachine() {
   return defineMachine(latexProtocol, (env) => {
+    const jobs = env.cachePath ?? env.run;
     let active = 0;
     const builds = new TaskSlots(1);
     let reads = 0;
     return {
-      housekeep: (now) => reapJobs(env.run, now.getTime(), env.signal),
+      housekeep: (now) => reapJobs(jobs, now.getTime(), env.signal),
       actions: {
         async source(p, ctx) {
           if (reads >= 4) throw new Fail('busy', 503);
@@ -49,7 +50,7 @@ export function latexMachine() {
               const chain = await toolchain(ctx.signal);
               if (!chain) throw new Fail('unavailable', 503);
               const ready = performance.now();
-              const build = await compile(p, ctx.run, chain, ctx.signal);
+              const build = await compile(p, jobs, chain, ctx.signal);
               return { ...build, nodeTiming: { prepareMs: Math.round(ready - started), compileMs: Math.round(performance.now() - ready) } };
             },
             (build) => (build.pdf ? 'completed' : 'failed'),
@@ -71,3 +72,5 @@ export function latexMachine() {
     };
   });
 }
+
+export { latexMachine as createPlugin };

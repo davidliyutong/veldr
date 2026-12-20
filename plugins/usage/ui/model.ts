@@ -5,30 +5,20 @@
 export {
   PROVIDERS,
   STATUS_BAR_PROVIDERS,
-  SLOT_SEC,
   SUMMARY_WINDOW_ID,
   isMergedAccount,
-  type AccountValueEstimate,
   type CostReport,
   type CostRow,
   type CostSlot,
   type MachineProbeDiagnostic,
-  type MergedQuotaSummary,
   type MergedUsageAccount,
-  type ProviderProbe,
   type StaleReason,
   type StatusBarProvider,
   type StatusBarWindowMode,
-  type StatusPage,
   type UsageAccount,
   type UsageAlert,
-  type UsageBalance,
-  type UsageCredits,
-  type UsageMachineStatus,
-  type UsagePace,
   type UsageSnapshot,
   type UsageWindow,
-  type WindowKind,
 } from './model/types';
 
 export {
@@ -43,11 +33,11 @@ export {
   windowApplies,
 } from './model/windows';
 
-export { accountUsedPct, estimateAccountValue, estimatePlanUsd, estimatePlanWeight, sortAccounts } from './model/valuation';
+export { accountUsedPct, estimateAccountValue, estimatePlanWeight, sortAccounts } from './model/valuation';
 
 export { mergeProviderAccounts, previewAccounts } from './model/merge';
 
-export { pickAccountWindows, statusBarSelection, tightest, tightestFor } from './model/selection';
+export { pickAccountWindows, statusBarSelection, tightestFor } from './model/selection';
 
 export {
   alertText,
@@ -68,19 +58,14 @@ export {
   costOf,
   missingPrice,
   priceCoverage,
-  daily,
   dailyDetails,
   dayOf,
   equivalents,
-  lastDays,
   modelBreakdown,
   rank,
   rankTokens,
-  rowTokens,
   tokenKinds,
   windowSpend,
-  type DailyDetail,
-  type DailyProviderBreakdown,
   type ModelUsage,
   RANK_BY,
   type RankBy,

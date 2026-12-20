@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { testHub, testMachines, sshSpec, waitFor } from '../../../../backend/kernel/testing.ts';
 import { Agents, type AgentHost } from '../agents.ts';
-import { terminalsFeature } from '../index.ts';
+import { terminalsPlugin } from '../index.ts';
 import { FrameKind } from '../../../../packages/hub-contract/src/terminal.ts';
 import type { Rec } from '../records.ts';
 import { shells } from '../shells.ts';
@@ -305,7 +305,7 @@ test('inventory requests uncached status', async () => {
 });
 
 test('offline machine and missing WebSocket upgrade', async () => {
-  const rw = testHub({ features: [terminalsFeature()], machines: testMachines([sshSpec('x')]) });
+  const rw = testHub({ catalog: [terminalsPlugin()], machines: testMachines([sshSpec('x')]) });
   // An offline machine.
   expect(await (await rw.request('GET', '/api/m/x/hc')).json()).toMatchObject({ error: 'machine_offline' });
   expect((await rw.request('GET', '/api/m/x/privacy')).status).toBe(409);
@@ -388,7 +388,7 @@ test('terminal.run gets the ssh session', async () => {
   // Clients see the machine, not its ssh session.
   expect(JSON.stringify(r.machines.get('x')!.state())).not.toContain('51000');
   // Off for this machine: nothing is added.
-  r.tc.settings['terminal.sshEnv'] = false;
+  r.tc.settings.set('terminal.sshEnv', 'x', false);
   await c.call(3, 'terminal.run', { argv: ['sh'] });
   expect('env' in last()).toBe(false);
 });

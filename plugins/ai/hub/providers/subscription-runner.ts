@@ -6,12 +6,12 @@
 // adapter runners) is injected through SubscriptionExecutionRuntime.
 import { chmodSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { SLUG } from '../../../../backend/shared/lib/brand.ts';
-import { awaitProcessExit, raceTimeout } from '../../../../backend/shared/lib/process-lifecycle.ts';
-import { VERSION } from '../../../../backend/shared/proto/agentproto/index.ts';
-import { Adapter, chatSpec, oneShots } from '../../../../backend/shared/agents/kinds.ts';
-import type { SubscriptionGatePin } from '../../../../backend/shared/artifacts/manifest.ts';
-import { Fail } from '../../../../backend/kernel/fail.ts';
+import { SLUG } from '../../../../backend/plugin-api/brand.ts';
+import { awaitProcessExit, raceTimeout } from '../../../../backend/plugin-api/async.ts';
+import { VERSION } from '../../../../backend/plugin-api/agentproto.ts';
+import { Adapter, chatSpec, oneShots } from '../../../../backend/plugin-api/agents.ts';
+import type { SubscriptionGatePin } from '../../../../backend/plugin-api/artifacts.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
 import type { ModelInfo } from '../../../providers/shared/types.ts';
 import {
   DEFAULT_SUBSCRIPTION_ISOLATION,

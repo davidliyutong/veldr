@@ -4,13 +4,12 @@ import { commandWindow } from '@workspace/ui/window';
 // their own. Its worker and the data it fetches while it reads a file
 // (CMaps for CJK fonts, the standard fonts, the WebAssembly image
 // decoders, an ICC profile) are assets of the UI's own origin
-// (plugins/pdf/build.ts), which the UI's CSP allows as it is
+// through the host library, which the UI's CSP allows as it is
 // (worker-src 'self', connect-src 'self', 'wasm-unsafe-eval' for the
 // decoders). pdf.js never runs a PDF's scripts here (no scripting
 // manager) and is told not to compile code (isEvalSupported: false).
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { libraries, pdfData } from '@host/libraries';
 import { t } from '@host/i18n';
-import { pdfData } from './assets';
 
 export type PdfLib = typeof import('pdfjs-dist');
 export type PdfViewerLib = typeof import('pdfjs-dist/web/pdf_viewer.mjs');
@@ -25,11 +24,14 @@ let loading: Promise<PdfJs> | undefined;
 /** pdf.js, loaded once. */
 export function loadPdfJs(): Promise<PdfJs> {
   loading ??= (async () => {
-    const lib = await import('pdfjs-dist');
+    const [lib, { default: workerUrl }] = await Promise.all([
+      libraries['pdfjs-dist'](),
+      libraries['pdfjs-dist/build/pdf.worker.min.mjs?url'](),
+    ]);
     lib.GlobalWorkerOptions.workerSrc = workerUrl;
     // The viewer components take the library from here.
     (globalThis as { pdfjsLib?: unknown }).pdfjsLib = lib;
-    const [viewer] = await Promise.all([import('pdfjs-dist/web/pdf_viewer.mjs'), import('pdfjs-dist/web/pdf_viewer.css')]);
+    const [viewer] = await Promise.all([libraries['pdfjs-dist/web/pdf_viewer.mjs'](), libraries['pdfjs-dist/web/pdf_viewer.css']()]);
     return { lib, viewer };
   })().catch((e: unknown) => {
     loading = undefined;

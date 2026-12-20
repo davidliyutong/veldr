@@ -6,7 +6,6 @@ import { timelineZhCN } from './timeline.zh-CN';
 export const zhCN: Record<keyof typeof en, string> = {
   ...timelineZhCN,
   ...composerZhCN,
-  'conversation.copy': '复制',
   'conversation.copyMessage': '复制消息',
   'conversation.copyPlan': '复制计划',
   'conversation.copyTool': '复制工具内容',

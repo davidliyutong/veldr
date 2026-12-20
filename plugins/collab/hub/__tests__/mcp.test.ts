@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { waitFor } from '../../../../backend/kernel/testing.ts';
+import { cores } from '../../../terminals/hub/contract.ts';
+import { defineHubPlugin } from '../../../../backend/kernel/plugins/plugin.ts';
+import { testHub, waitFor } from '../../../../backend/kernel/testing.ts';
 import { handleMcpJsonRpc } from '../mcp.ts';
-import { buildCollabTerminalBridge } from '../../../../backend/hosts/common/collab-bridge.ts';
+import { buildCollabTerminalBridge } from '../bridges.ts';
 import { createTerminalControl } from '../../../terminals/hub/control.ts';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '../../../../backend/shared/proto/agentproto/index.ts';
 import {
@@ -18,7 +20,7 @@ import { cleanAfterEach, collabHub, phone, registerLocal } from './collabFixture
 
 const cleanups = cleanAfterEach();
 
-function makeTestHub(
+async function makeTestHub(
   opts: {
     terminals?: TerminalBridge;
     chats?: ChatBridge;
@@ -28,7 +30,7 @@ function makeTestHub(
   } = {},
 ) {
   const activations: Array<{ nodeId: string; version: string }> = [];
-  const h = collabHub(cleanups, {
+  const h = await collabHub(cleanups, {
     ...opts,
     hubId: 'hub_test',
     pollIntervalMs: opts.pollIntervalMs ?? 15,
@@ -51,7 +53,7 @@ function makeTestHub(
 
 describe('Agent collaboration MCP and hub routes', () => {
   test('exposes all 30 MCP tools and enforces default OFF per workspace', async () => {
-    const { req, mcp } = makeTestHub();
+    const { req, mcp } = await makeTestHub();
 
     const listResp = await req('/api/p/collab/mcp', {
       method: 'POST',
@@ -180,7 +182,7 @@ describe('Agent collaboration MCP and hub routes', () => {
       },
     };
 
-    const { service, req, mcp } = makeTestHub({ terminals, pollIntervalMs: 1 });
+    const { service, req, mcp } = await makeTestHub({ terminals, pollIntervalMs: 1 });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(service, 's1');
     service.store.bindObject({
@@ -308,7 +310,7 @@ describe('Agent collaboration MCP and hub routes', () => {
       async close() {},
     };
 
-    const { service, req, mcp } = makeTestHub({ terminals, chats });
+    const { service, req, mcp } = await makeTestHub({ terminals, chats });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(service, 's1');
     // s2 is a chat's (its node registered it): its messages go into its work.
@@ -368,7 +370,7 @@ describe('Agent collaboration MCP and hub routes', () => {
   });
 
   test('messages: zero inter-agent approval popups, receive queue, replies awaited or found later, outbox, withdrawal, and zero secret transfer', async () => {
-    const { service, mcp } = makeTestHub();
+    const { service, mcp } = await makeTestHub();
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     for (const id of ['agent_a', 'agent_b', 'agent_c']) registerLocal(service, id);
     const waitersFor = (sessionId: string) =>
@@ -476,25 +478,24 @@ describe('Agent collaboration MCP and hub routes', () => {
     expect(goodHandoff.body.superseded).toBe(true);
     expect(goodHandoff.body.delivery).toBe('no_chat');
 
-    // start_agent supports first-wave kinds and refuses unsupported ones (called from takeover session agent_c)
+    // The takeover session can still collaborate when chat is off, but
+    // cannot spawn a phantom agent.
     const started = await mcp('agent_c', 'start_agent', { agentKind: 'agy', cwd: '/repo' });
-    expect(started.isError).toBe(false);
-    expect(started.body.agentKind).toBe('agy');
-    expect(started.body.canSteer).toBe(false);
-    expect(started.body.workspaceKey).toBe('hub_test/local/ws1');
+    expect(started.isError).toBe(true);
+    expect(started.body.error).toBe('chat_unavailable');
 
     const badKind = await mcp('agent_c', 'start_agent', { agentKind: 'unsupported-cli', cwd: '/repo' });
     expect(badKind.isError).toBe(true);
     expect(badKind.body.error).toBe('unsupported_agent_kind');
 
     // list_agent includes every session whose agent did not end; agent_a ended
-    // when it handed off to agent_c, leaving agent_b, agent_c, and the spawned agy.
+    // when it handed off to agent_c, leaving agent_b and agent_c.
     const agents = await mcp('agent_c', 'list_agent');
-    expect(agents.body.agents.length).toBe(3);
+    expect(agents.body.agents.length).toBe(2);
   });
 
   test('files, preview, browser extractor bridge (offline/mobile/sanitized), notify_user & ask_user', async () => {
-    const h1 = makeTestHub();
+    const h1 = await makeTestHub();
     h1.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(h1.service, 's1', 'kimi');
 
@@ -537,7 +538,7 @@ describe('Agent collaboration MCP and hub routes', () => {
         };
       },
     };
-    const h2 = makeTestHub({ browser: bridge });
+    const h2 = await makeTestHub({ browser: bridge });
     h2.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(h2.service, 's1');
 
@@ -593,7 +594,7 @@ describe('Agent collaboration MCP and hub routes', () => {
   });
 
   test('managed config HTTP publish confirmation, credential rejection, and activate flow', async () => {
-    const { req, activations } = makeTestHub();
+    const { req, activations } = await makeTestHub();
 
     // Credentials rejected with 400 credentials_forbidden
     const bad = await req('/api/p/collab/config/publish', {
@@ -647,14 +648,14 @@ describe('Agent collaboration MCP and hub routes', () => {
     expect(activations).toEqual([{ nodeId: 'local', version: step2Json.release.version }]);
 
     // JSON-RPC error cases
-    const h = makeTestHub();
+    const h = await makeTestHub();
     const asDesktop = { client: 'desktop' as const, principal: DESKTOP_PRINCIPAL };
     expect((await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', id: 1, method: 'unknown/method' }, asDesktop))?.error?.code).toBe(-32601);
     expect(await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', method: 'notifications/initialized' }, asDesktop)).toBeNull();
   });
 
   test('locates the managed config repository on the hub machine', async () => {
-    const h = makeTestHub();
+    const h = await makeTestHub();
     const res = await h.req('/api/p/collab/config');
     expect(await res.json()).toMatchObject({ repository: { node: 'local', path: h.configRepoDir } });
   });
@@ -702,9 +703,23 @@ describe('Agent collaboration MCP and hub routes', () => {
       connection: () => fakeConn,
       localTarget: (addr: string) => addr,
     };
-    const bridge = buildCollabTerminalBridge({
-      control: createTerminalControl((m) => (m === 'local' ? (fakeBackend as never) : undefined)),
-    } as never);
+    const terminal = defineHubPlugin(
+      { id: 'terminals', order: 1, hub: { toggle: false, provides: ['cores'] } },
+      { id: 'terminals', toggle: false, routes: [] },
+      (ctx) => {
+        ctx.provide(cores, {
+          shells: () => undefined,
+          control: createTerminalControl((m) => (m === 'local' ? (fakeBackend as never) : undefined)),
+        });
+      },
+    );
+    const { hub } = testHub({ catalog: [terminal] });
+    cleanups.push(async () => {
+      await hub.plugins.shutdown(AbortSignal.timeout(1000));
+      hub.presence.close();
+    });
+    await hub.ready;
+    const bridge = buildCollabTerminalBridge(hub.plugins.optional(cores));
 
     // Each terminal is in the workspace whose tab holds it (the layout), whatever
     // its label says; one no page placed yet (run_in_pane's) by its label; one in
@@ -755,7 +770,7 @@ describe('Agent collaboration MCP and hub routes', () => {
       async close() {},
     };
 
-    const { service, req, mcp } = makeTestHub({ terminals, pollIntervalMs: 1 });
+    const { service, req, mcp } = await makeTestHub({ terminals, pollIntervalMs: 1 });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(service, 's1');
 
@@ -836,7 +851,7 @@ describe('Agent collaboration MCP and hub routes', () => {
         handoffCalls++;
       },
     };
-    const { service, mcp } = makeTestHub({ chats });
+    const { service, mcp } = await makeTestHub({ chats });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(service, 'h_from');
     registerLocal(service, 'h_to', 'codex', nodePrincipal('local'));
@@ -875,7 +890,7 @@ describe('first tasks and wakes through the chats', () => {
   type PromptCall = Parameters<ChatBridge['promptAgent']>[0];
   /** A chat bridge that records the prompts, with whether the session was
    * registered when each came; settle decides each prompt. */
-  const recording = (settle: (p: PromptCall) => Promise<void> = async () => {}) => {
+  const recording = async (settle: (p: PromptCall) => Promise<void> = async () => {}) => {
     const calls: Array<PromptCall & { registered: boolean }> = [];
     let n = 0;
 
@@ -891,18 +906,18 @@ describe('first tasks and wakes through the chats', () => {
         await settle(p);
       },
     };
-    const h = makeTestHub({ chats });
+    const h = await makeTestHub({ chats });
     h.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     return { ...h, chats, calls };
   };
   test('start_agent gives the agent it started its first task once its session is registered', async () => {
-    const rec = recording();
+    const rec = await recording();
     const { service, mcp } = rec;
     registerLocal(service, 'lead');
 
     const started = await mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', prompt: 'Write the tests of module X' });
     expect(started.isError).toBe(false);
-    expect(started.body.sessionId).toBe('chat_1');
+    expect(started.body).toMatchObject({ sessionId: 'chat_1', agentKind: 'codex', workspaceKey: 'hub_test/local/ws1' });
     expect(started.body.firstTask).toEqual({ delivered: true });
     expect(rec.calls).toHaveLength(1);
     const call = rec.calls[0]!;
@@ -926,7 +941,7 @@ describe('first tasks and wakes through the chats', () => {
   });
 
   test('a first task the chat refused is told, and the agent stays started', async () => {
-    const rec = recording(async () => {
+    const rec = await recording(async () => {
       throw Object.assign(new Error('the agent wants the user to sign in first'), {
         error: { code: 'auth_required', message: 'the agent wants the user to sign in first' },
       });
@@ -946,7 +961,7 @@ describe('first tasks and wakes through the chats', () => {
   });
 
   test('a handoff that starts its target gives it the handoff as its first task', async () => {
-    const rec = recording();
+    const rec = await recording();
     const { service, mcp } = rec;
     registerLocal(service, 'lead');
     const res = await mcp('lead', 'handoff', { targetAgentKind: 'codex', summary: 'Finish the migration', subject: 'Migration' });
@@ -966,7 +981,7 @@ describe('first tasks and wakes through the chats', () => {
   });
 
   test('a handoff that starts its target in another enabled workspace needs no approval unless focus: true (asked once)', async () => {
-    const rec = recording();
+    const rec = await recording();
     const { service, mcp, req } = rec;
     service.setWorkspace('local', 'ws2', { mcpEnabled: true });
     registerLocal(service, 'lead');
@@ -994,7 +1009,7 @@ describe('first tasks and wakes through the chats', () => {
 
   test('messages go into an idle agent as a turn that runs until it ended; those sent meanwhile go after it, together', async () => {
     const turns: Array<{ p: PromptCall; end: (e?: unknown) => void }> = [];
-    const rec = recording(
+    const rec = await recording(
       (p) =>
         new Promise<void>((resolve, reject) => {
           turns.push({ p, end: (e) => (e ? reject(e) : resolve()) });
@@ -1050,7 +1065,7 @@ describe('first tasks and wakes through the chats', () => {
 // chat's session ends with its chat; and what agents do is recorded
 // without what they said.
 describe('agents made, shown, ended and watched', () => {
-  function rig() {
+  async function rig() {
     const chats = new Map<string, { state: string; title?: string }>();
     const calls: string[] = [];
     let n = 0;
@@ -1094,14 +1109,14 @@ describe('agents made, shown, ended and watched', () => {
       },
       close: async () => {},
     };
-    const h = makeTestHub({ chats: bridge, terminals, now: () => t });
+    const h = await makeTestHub({ chats: bridge, terminals, now: () => t });
     h.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     registerLocal(h.service, 'lead');
     return { ...h, chats, calls, follow: () => follow!, advance: (ms: number) => (t += ms) };
   }
 
   test('every agent and terminal made opens in a tab; focus only selects it', async () => {
-    const r = rig();
+    const r = await rig();
     const told: Record<string, unknown>[] = [];
     (r.service as unknown as { broadcastFn: (d: Record<string, unknown>) => void }).broadcastFn = (d) => told.push(d);
     const started = await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'Reviewer' });
@@ -1139,7 +1154,7 @@ describe('agents made, shown, ended and watched', () => {
   });
 
   test('an agent another agent started is stopped or deleted at once; any other after the user agreed; never itself', async () => {
-    const r = rig();
+    const r = await rig();
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'A' });
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'B' });
     expect((await r.mcp('lead', 'stop_agent', { sessionId: 'chat_1' })).body).toMatchObject({ stopped: true, state: 'closed' });
@@ -1166,7 +1181,7 @@ describe('agents made, shown, ended and watched', () => {
   });
 
   test("list_agent tells each chat's live state and nickname, and leaves ended agents out unless asked", async () => {
-    const r = rig();
+    const r = await rig();
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'Builder' });
     await r.mcp('lead', 'start_agent', { agentKind: 'claude', cwd: '/repo' });
     r.chats.get('chat_1')!.state = 'working';
@@ -1200,7 +1215,7 @@ describe('agents made, shown, ended and watched', () => {
   });
 
   test("a chat's session ends with its chat: deleted, or missing from all of its node's chats once settled", async () => {
-    const r = rig();
+    const r = await rig();
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
@@ -1223,7 +1238,7 @@ describe('agents made, shown, ended and watched', () => {
   });
 
   test("any agent's messages go into an agent's work once it is idle; with its wake off they wait for it to check them", async () => {
-    const r = rig();
+    const r = await rig();
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
     // The agent still starts: messages wait.
     expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'next task' })).body.delivery).toBe('queued');
@@ -1268,7 +1283,7 @@ describe('agents made, shown, ended and watched', () => {
   });
 
   test('an agent the user stopped stays stopped: messages wait for the user to resume it; one an agent stopped resumes with the next', async () => {
-    const r = rig();
+    const r = await rig();
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
     const tell = (state: string) => {
       r.chats.get('chat_1')!.state = state;
@@ -1310,7 +1325,7 @@ describe('agents made, shown, ended and watched', () => {
   });
 
   test('what agents do is recorded: tool, subject and outcome, not what they said', async () => {
-    const r = rig();
+    const r = await rig();
     await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', prompt: 'secret plan' });
     await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'hello there' });
     await r.mcp('lead', 'stop_agent', { sessionId: 'nope' });

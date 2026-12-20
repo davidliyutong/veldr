@@ -34,7 +34,7 @@ import { Dropdown, NumberField, PaneHeaderActions, type ActionBarItem, type Drop
 import { usePaneZoom } from '@host/zoom';
 import type { PdfViewerProps } from '@host/services';
 import { documentOptions, loadPdfJs, pdfL10n, type PdfJs } from './pdfjs';
-import { PDF_VIEW_CLASS } from './scope';
+import { PDF_VIEW_CLASS } from '@host/libraries';
 import { isValidPdfScaleValue, pdfDocView, type PdfDocViewState } from './viewState';
 import './pdf.css';
 

@@ -8,12 +8,16 @@ const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 
 export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
-export const HUBLINK_API_VERSION = 5;
+export const HUBLINK_API_VERSION = 6;
+
+export const FORWARD_CAPABILITY = 'forward.stream';
+export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
+export const VAULT_PROOF_CAPABILITY = 'vault.proof';
+export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
 /** The hub preserves file digests and staged modes through node dispatch. */
 export const SAVE_PRECONDITIONS_CAPABILITY = 'save.preconditions';
 
 export const MAX_CAPS = 128;
-export const MAX_CAP_LEN = 64;
 export const MAX_BUILD_LEN = 128;
 export const MAX_HELLO_BYTES = 16 * 1024;
 
@@ -95,21 +99,17 @@ export function isValidVersionRange(v: unknown): v is VersionRange {
   );
 }
 
+export function validCapabilities(caps: unknown): caps is string[] {
+  return Array.isArray(caps) && caps.length <= MAX_CAPS && caps.every((name) => typeof name === 'string' && CAP_PATTERN.test(name));
+}
+
 /** Validates and normalizes a Hello object (returns null if invalid). */
 export function validateHello(raw: unknown): Hello | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const o = raw as Record<string, unknown>;
   if (!isValidVersionRange(o.proto) || !isValidVersionRange(o.api)) return null;
-  if (!Array.isArray(o.caps) || o.caps.length > MAX_CAPS) return null;
-  const caps: string[] = [];
-  const seen = new Set<string>();
-  for (const c of o.caps) {
-    if (typeof c !== 'string' || c.length === 0 || c.length > MAX_CAP_LEN || !CAP_PATTERN.test(c)) return null;
-    if (!seen.has(c)) {
-      seen.add(c);
-      caps.push(c);
-    }
-  }
+  if (!validCapabilities(o.caps)) return null;
+  const caps = [...new Set(o.caps)];
   if (typeof o.build !== 'string' || o.build.length > MAX_BUILD_LEN) return null;
   return {
     proto: { min: o.proto.min, max: o.proto.max },

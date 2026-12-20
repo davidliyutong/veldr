@@ -95,26 +95,31 @@ export function serveParent<P>(parent: Parent<P>, o: ServeOptions<P>): void {
       case 'start': {
         if (hub || starting || stop.signal.aborted) return;
         starting = true;
-        void Promise.resolve()
-          .then(() => o.start(m.start, desktopControl))
-          .then(
-            (composed) => {
-              hub = composed.hub;
-              parent.postMessage({ t: 'ready' });
-              return composed.run(stop.signal).then(
-                () => o.exit(0),
-                (err) => {
-                  o.logger(`hub: ${(err as Error).message}`);
-                  o.exit(1);
-                },
-              );
-            },
-            (err) => {
-              notifyDisconnect();
-              parent.postMessage({ t: 'failed', message: (err as Error).message });
-              o.exit(1);
-            },
-          );
+        const launch = async () => {
+          let running: Promise<void> | undefined;
+          try {
+            const composed = await o.start(m.start, desktopControl);
+            // Start shutdown handling immediately, but leave the bridge
+            // closed until the initial plugin generation is settled.
+            running = composed.run(stop.signal);
+            await Promise.all([
+              running,
+              composed.hub.ready.then(() => {
+                if (stop.signal.aborted) return;
+                hub = composed.hub;
+                parent.postMessage({ t: 'ready' });
+              }),
+            ]);
+            o.exit(0);
+          } catch (error) {
+            stop.abort();
+            if (!hub) parent.postMessage({ t: 'failed', message: (error as Error).message });
+            else o.logger('hub: ' + String(error));
+            await running?.catch(() => {});
+            o.exit(1);
+          }
+        };
+        void launch();
         return;
       }
       case 'request':
