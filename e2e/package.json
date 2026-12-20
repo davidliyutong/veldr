@@ -12,10 +12,10 @@
     "format:check": "prettier --config .prettierrc.json --check \"**/*.ts\" \"../plugins/*/tests/*.spec.ts\" \"../plugins/*/tests/harness/**/*.ts\""
   },
   "devDependencies": {
-    "@playwright/test": "1.63.0",
-    "@types/node": "26.6.6",
+    "@playwright/test": "1.66.0",
+    "@types/node": "26.6.12",
     "@types/yauzl": "3.4.0",
-    "prettier": "3.9.10",
+    "prettier": "3.10.3",
     "typescript": "7.0.2",
     "yauzl": "3.4.0"
   },
