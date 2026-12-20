@@ -14,16 +14,16 @@
     "format:check": "prettier --config .prettierrc.json --check src build.mjs test.mjs junit-reporter.mjs electron-builder.cjs helper/build.mjs \"../packages/{desktop-contract,input}/src/**/*.ts\" \"../plugins/*/{desktop,extension}/**/*.ts\""
   },
   "devDependencies": {
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.12",
     "@workspace/desktop-contract": "link:../packages/desktop-contract",
     "@workspace/hub-contract": "link:../packages/hub-contract",
     "@workspace/input": "link:../packages/input",
     "@workspace/redaction": "link:../packages/redaction",
     "@workspace/services": "link:../packages/services",
-    "electron": "45.4.1",
+    "electron": "45.8.1",
     "electron-builder": "26.18.0",
     "esbuild": "0.28.2",
-    "prettier": "3.10.1",
+    "prettier": "3.10.3",
     "typescript": "7.0.2"
   },
   "packageManager": "pnpm@12.8.1"
