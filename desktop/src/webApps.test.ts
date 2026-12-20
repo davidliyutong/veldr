@@ -1,5 +1,5 @@
-// Desktop Web Apps partition whitelist, cleanup, and favicon cache tests (PLAN.md §13 Step 2):
-// - Strict profile whitelist synced from built-in Hub `/api/ui/web-apps`.
+// Desktop Web Apps partition whitelist, cleanup, and favicon cache tests:
+// - Strict profile whitelist synced from this computer's catalog (webAppsCatalog.ts).
 // - Refuses unknown and deleted profiles; allows default `persist:browser`.
 // - Deleting a profile clears its partition (callback + `<userData>/Partitions/profile-<id>`).
 // - Startup preserves unlisted partitions. Explicit deletion checks identity before and after clearing.
@@ -9,17 +9,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, sy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import type { WebAppsCatalogSnapshot } from '@workspace/desktop-contract';
 import { APP_ORIGIN } from './origin';
 import { BROWSER_PARTITION } from './policy';
-import {
-  FaviconCache,
-  MAX_FAVICON_BYTES,
-  MAX_FAVICON_ICONS,
-  parseWebAppsApps,
-  parseWebAppsProfileIds,
-  profileUserAgentModes,
-  ProfileWhitelist,
-} from './webApps';
+import { FaviconCache, MAX_FAVICON_BYTES, MAX_FAVICON_ICONS, profileUserAgentModes, ProfileWhitelist, syncedApps } from './webApps';
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
   return async () => {
@@ -32,26 +25,29 @@ function withTempDir(fn: (dir: string) => Promise<void> | void) {
   };
 }
 
-test('parseWebAppsProfileIds validates IDs and enforces 64-profile cap', () => {
-  assert.deepEqual(
-    parseWebAppsProfileIds({
-      version: 1,
-      profiles: [
-        { id: 'work', name: 'Work', color: 'blue' },
-        { id: 'personal_1', name: 'Personal', color: '#09f' },
-      ],
-    }),
-    ['work', 'personal_1'],
-  );
-  assert.equal(parseWebAppsProfileIds({ profiles: [{ id: '../evil', name: 'Bad', color: 'red' }] }), undefined);
-  assert.equal(parseWebAppsProfileIds({ profiles: [{ id: '', name: 'Bad', color: 'red' }] }), undefined);
-  assert.equal(parseWebAppsProfileIds({ profiles: [{ id: 'a' }, { id: 'a' }] }), undefined);
-  const tooMany = Array.from({ length: 65 }, (_, i) => ({ id: `p${i}`, name: `P${i}`, color: 'blue' }));
-  assert.equal(parseWebAppsProfileIds({ profiles: tooMany }), undefined);
-});
+interface Listing {
+  profiles?: Array<{ id: string }>;
+  apps?: WebAppsCatalogSnapshot['apps'];
+  digest?: string;
+  rev?: number;
+  removedProfile?: string;
+  removalId?: string;
+}
+
+/** A catalog whose snapshot is what read() lists; undefined: the file does not read. */
+function catalogOf(read: () => Listing | undefined) {
+  return {
+    snapshot(): WebAppsCatalogSnapshot {
+      const l = read();
+      if (!l) throw new Error('web_apps_unavailable');
+      const { profiles = [], apps = [], digest = 'f'.repeat(64), rev = 0, ...removal } = l;
+      return { version: 1, apps, profiles: profiles.map(({ id }) => ({ id, name: id, color: 'blue' })), digest, rev, ...removal };
+    },
+  };
+}
 
 test(
-  'ProfileWhitelist syncs from /api/ui/web-apps, refuses unknown/deleted profiles, retains unlisted partitions on startup, and clears deleted partitions',
+  'ProfileWhitelist syncs from the catalog, refuses unknown/deleted profiles, retains unlisted partitions on startup, and clears deleted partitions',
   withTempDir(async (userData) => {
     const partDir = join(userData, 'Partitions');
     mkdirSync(join(partDir, 'profile-work'), { recursive: true });
@@ -65,27 +61,16 @@ test(
     symlinkSync(outside, join(partDir, 'profile-symlink'), process.platform === 'win32' ? 'junction' : 'dir');
 
     let removedProfile: string | undefined;
-    let hubOk = false;
-    let hubProfiles = ['work', 'personal'];
+    let readable = false;
+    let listed = ['work', 'personal'];
     const removedCallbacks: string[] = [];
 
     const wl = new ProfileWhitelist({
-      hub: {
-        fetch: async (path) => {
-          assert.equal(path, '/api/ui/web-apps?cleanup=explicit');
-          if (!hubOk) return { ok: false, json: async () => ({}) };
-          return {
-            ok: true,
-            json: async () => ({
-              version: 1,
-              removedProfile,
-              removalId: 'a'.repeat(64),
-              apps: [],
-              profiles: hubProfiles.map((id) => ({ id, name: id, color: 'blue' })),
-            }),
-          };
-        },
-      },
+      catalog: catalogOf(() =>
+        readable
+          ? { profiles: listed.map((id) => ({ id })), ...(removedProfile && { removedProfile, removalId: 'a'.repeat(64) }) }
+          : undefined,
+      ),
       userDataDir: userData,
       platform: 'linux',
       onProfileRemoved: (id) => {
@@ -99,12 +84,12 @@ test(
     assert.deepEqual(wl.resolve('work'), { ok: false, error: 'unknown_profile' });
 
     // Failed startup sync must NOT delete any directories!
-    assert.deepEqual(await wl.sync(), { ok: false, profiles: [] });
+    assert.deepEqual(wl.sync(), { ok: false, profiles: [] });
     assert.equal(existsSync(join(partDir, 'profile-orphan')), true);
 
     // Successful startup sync populates whitelist without deleting partitions.
-    hubOk = true;
-    assert.deepEqual(await wl.sync(), { ok: true, profiles: ['personal', 'work'] });
+    readable = true;
+    assert.deepEqual(wl.sync(), { ok: true, profiles: ['personal', 'work'] });
     assert.deepEqual(wl.resolve('work'), { ok: true, partition: 'persist:profile-work', profile: 'work' });
     assert.deepEqual(wl.resolve('personal'), { ok: true, partition: 'persist:profile-personal', profile: 'personal' });
     assert.deepEqual(wl.resolve('unknown'), { ok: false, error: 'unknown_profile' });
@@ -117,13 +102,13 @@ test(
     assert.equal(existsSync(join(partDir, 'code-local_local')), true, 'code partition preserved');
     assert.equal(existsSync(outside), true, 'symlink target untouched');
 
-    // deletePartition refuses while profile is still active in /api/ui/web-apps.
+    // deletePartition refuses while profile is still listed.
     assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
     assert.equal(existsSync(join(partDir, 'profile-work')), true);
 
-    // After removing `work` from /api/ui/web-apps, deletePartition clears its partition and marks it deleted.
-    hubProfiles = ['personal'];
-    await wl.sync();
+    // After removing `work` from the catalog, deletePartition clears its partition with the receipt and marks it deleted.
+    listed = ['personal'];
+    wl.sync();
     assert.deepEqual(removedCallbacks, []);
     assert.equal(existsSync(join(partDir, 'profile-work')), true);
     assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
@@ -147,9 +132,7 @@ test(
     let removalId = 'a'.repeat(64);
     const wl = new ProfileWhitelist({
       userDataDir: userData,
-      hub: {
-        fetch: async () => ({ ok: true, json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: 'work', removalId }) }),
-      },
+      catalog: catalogOf(() => ({ removedProfile: 'work', removalId })),
     });
     assert.equal(await wl.deletePartition('work', removalId), true);
     mkdirSync(dir);
@@ -174,12 +157,7 @@ test(
     const wl = new ProfileWhitelist({
       userDataDir: userData,
       platform: 'darwin',
-      hub: {
-        fetch: async () => ({
-          ok: true,
-          json: async () => ({ version: 1, apps: [], profiles, removedProfile: 'work', removalId: 'a'.repeat(64) }),
-        }),
-      },
+      catalog: catalogOf(() => ({ profiles, removedProfile: 'work', removalId: 'a'.repeat(64) })),
       onProfileRemoved: () => {
         profiles = [{ id: 'work' }];
       },
@@ -206,15 +184,10 @@ test(
         cleared = 0;
       const wl = new ProfileWhitelist({
         userDataDir: userData,
-        hub: {
-          fetch: async () => {
-            if (++reads === 1 && phase === 'read') replace();
-            return {
-              ok: true,
-              json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: phase, removalId: 'a'.repeat(64) }),
-            };
-          },
-        },
+        catalog: catalogOf(() => {
+          if (++reads === 1 && phase === 'read') replace();
+          return { removedProfile: phase, removalId: 'a'.repeat(64) };
+        }),
         onProfileRemoved: () => {
           cleared++;
           if (phase === 'clear') replace();
@@ -294,57 +267,34 @@ test(
   }),
 );
 
-test('parseWebAppsApps keeps id, address, profile, user agent and whether the icon is detected; fails closed on what does not read', () => {
-  const apps = parseWebAppsApps({
-    apps: [
-      { id: 'chat', name: 'Chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded' },
-      { id: 'mail', name: 'Mail', url: 'https://mail.example.com/', icon: { kind: 'lucide', name: 'mail' } },
-      { id: 'docs', name: 'Docs', url: 'https://docs.example.com/', icon: { kind: 'auto' } },
-    ],
-  });
+test('the main process keeps of an app its address, profile, user agent and whether its icon is detected', () => {
+  const apps = syncedApps([
+    { id: 'chat', name: 'Chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded' },
+    { id: 'mail', name: 'Mail', url: 'https://mail.example.com/', icon: { kind: 'lucide', name: 'mail' } },
+    { id: 'docs', name: 'Docs', url: 'https://docs.example.com/' },
+  ]);
   assert.deepEqual(apps, [
     { id: 'chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded', autoIcon: true },
     { id: 'mail', url: 'https://mail.example.com/', userAgent: 'standard', autoIcon: false },
     { id: 'docs', url: 'https://docs.example.com/', userAgent: 'standard', autoIcon: true },
   ]);
-  assert.deepEqual(parseWebAppsApps({ profiles: [] }), []);
-  for (const bad of [
-    { apps: [{ id: '../x', url: 'https://x.example.com/' }] },
-    { apps: [{ id: 'a', url: 'https://x.example.com/', userAgent: 'chrome' }] },
-    { apps: [{ id: 'a', url: 'https://x.example.com/', profile: 'a/b' }] },
-    { apps: [{ id: 'a', url: 42 }] },
-    {
-      apps: [
-        { id: 'a', url: 'https://a.example.com/' },
-        { id: 'a', url: 'https://b.example.com/' },
-      ],
-    },
-    { apps: Array.from({ length: 65 }, (_, i) => ({ id: `a${i}`, url: 'https://x.example.com/' })) },
-    { apps: 'x' },
-  ]) {
-    assert.equal(parseWebAppsApps(bad), undefined, JSON.stringify(bad).slice(0, 80));
-  }
   // A profile's mode is its apps'; the Default partition is never in the map.
-  assert.deepEqual([...profileUserAgentModes(apps!)], [['work', 'embedded']]);
+  assert.deepEqual([...profileUserAgentModes(apps)], [['work', 'embedded']]);
 });
 
-test("ProfileWhitelist reports each partition's user agent mode (Default always standard) and the synced apps", async () => {
-  let reply: unknown = {
-    version: 1,
-    profiles: [
-      { id: 'work', name: 'Work', color: 'blue' },
-      { id: 'home', name: 'Home', color: 'red' },
-    ],
-    apps: [{ id: 'chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded' }],
+test("ProfileWhitelist reports each partition's user agent mode (Default always standard) and the synced apps", () => {
+  let listing: Listing | undefined = {
+    profiles: [{ id: 'work' }, { id: 'home' }],
+    apps: [{ id: 'chat', name: 'Chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded' }],
   };
   const synced: string[][] = [];
   const wl = new ProfileWhitelist({
-    hub: { fetch: async () => ({ ok: true, json: async () => reply }) },
+    catalog: catalogOf(() => listing),
     userDataDir: '',
     onAppsSynced: (apps) => synced.push(apps.map((a) => a.id)),
   });
   assert.equal(wl.userAgentMode('work'), 'standard', 'nothing known before the first sync');
-  await wl.sync();
+  wl.sync();
   assert.equal(wl.userAgentMode(), 'standard');
   assert.equal(wl.userAgentMode('work'), 'embedded');
   assert.equal(wl.userAgentMode('home'), 'standard');
@@ -354,9 +304,9 @@ test("ProfileWhitelist reports each partition's user agent mode (Default always 
   );
   assert.deepEqual(synced, [['chat']]);
 
-  // A sync whose apps do not read fails closed and keeps the previous state.
-  reply = { profiles: [{ id: 'work', name: 'Work', color: 'blue' }], apps: [{ id: 'chat', url: 'https://chatgpt.com/', userAgent: 'x' }] };
-  assert.equal((await wl.sync()).ok, false);
+  // A catalog that does not read fails closed and keeps the apps it last read.
+  listing = undefined;
+  assert.equal(wl.sync().ok, false);
   assert.equal(wl.resolve('work').ok, false);
   assert.equal(wl.userAgentMode('work'), 'embedded');
   assert.deepEqual(synced, [['chat']]);
@@ -388,16 +338,11 @@ test(
   }),
 );
 
-test("clears the site data of the Default profile or a profile the hub's list names, nothing else", async () => {
+test('clears the site data of the Default profile or a profile the catalog names, nothing else', async () => {
   const catalog = { digest: 'a'.repeat(64), rev: 1 };
   const target = { profileId: 'work', ...catalog };
   const wl = new ProfileWhitelist({
-    hub: {
-      fetch: async () => ({
-        ok: true,
-        json: async () => ({ version: 1, apps: [], profiles: [{ id: 'work', name: 'Work', color: 'blue' }], ...catalog }),
-      }),
-    },
+    catalog: catalogOf(() => ({ profiles: [{ id: 'work' }], ...catalog })),
     userDataDir: '',
   });
   const cleared: string[] = [];
@@ -408,70 +353,13 @@ test("clears the site data of the Default profile or a profile the hub's list na
   assert.equal(await wl.clearData('', clear), true);
   assert.equal(await wl.clearData(target, clear), true);
   assert.equal(await wl.clearData(target, async () => false), false, 'session cleanup failed');
-  assert.equal(await wl.clearData({ ...target, profileId: 'home' }, clear), false, 'a profile the hub does not list');
+  assert.equal(await wl.clearData({ ...target, profileId: 'home' }, clear), false, 'a profile the catalog does not list');
   assert.equal(await wl.clearData({ ...target, profileId: '../work' }, clear), false, 'not a profile id');
   assert.equal(await wl.clearData({ ...target, digest: 'b'.repeat(64) }, clear), false, 'catalog changed');
   catalog.rev += 2;
   assert.equal(await wl.clearData(target, clear), false, 'an identical profile was recreated');
   assert.deepEqual(cleared, ['persist:browser', 'persist:profile-work']);
 });
-
-test('a second sync during a pending profile read rechecks the whitelist', async () => {
-  const { promise: pending, resolve: release } = Promise.withResolvers<void>();
-  let calls = 0;
-  const published: string[][] = [];
-  const wl = new ProfileWhitelist({
-    userDataDir: '',
-    onAppsSynced: () => {
-      published.push(wl.list());
-    },
-    hub: {
-      fetch: async () => {
-        const first = ++calls === 1;
-        if (first) await pending;
-        return {
-          ok: true,
-          json: async () => ({ version: 1, apps: [], profiles: first ? [{ id: 'work', name: 'Work', color: 'blue' }] : [] }),
-        };
-      },
-    },
-  });
-  const first = wl.sync();
-  const latest = wl.sync();
-  release();
-  await Promise.all([first, latest]);
-  assert.equal(calls, 2);
-  assert.deepEqual(published, [[]]);
-  assert.equal(wl.resolve('work').ok, false);
-});
-
-test(
-  'plugin retirement preserves the last verified catalog until publication',
-  withTempDir(async (userDataDir) => {
-    let current: string | undefined = 'work';
-    const disabled: string[] = [];
-    const wl = new ProfileWhitelist({
-      userDataDir,
-      onProfileDisabled: (id) => disabled.push(id),
-      hub: {
-        fetch: async () =>
-          current
-            ? Response.json({ version: 1, profiles: [{ id: current }], apps: [] })
-            : Response.json({ error: 'plugin_unavailable' }, { status: 503 }),
-      },
-    });
-    await wl.sync();
-    current = undefined;
-
-    assert.deepEqual(await wl.sync(), { ok: false, profiles: ['work'] });
-    assert.equal(wl.resolve('work').ok, true);
-    assert.deepEqual(disabled, []);
-    current = 'home';
-    await wl.sync();
-    assert.deepEqual(wl.list(), ['home']);
-    assert.equal(wl.resolve('work').ok, false);
-  }),
-);
 
 test(
   'a failed refresh disables live profiles without clearing their storage and recovery permits new views',
@@ -481,22 +369,26 @@ test(
     const cleared: string[] = [];
     const wl = new ProfileWhitelist({
       userDataDir: dir,
-      hub: { fetch: async () => ({ ok: true, json: async () => ({ version: valid ? 1 : 2, profiles: [{ id: 'work' }], apps: [] }) }) },
+      catalog: catalogOf(() => (valid ? { profiles: [{ id: 'work' }] } : undefined)),
       onProfileDisabled: (id) => disabled.push(id),
       onProfileRemoved: (id) => {
         cleared.push(id);
       },
     });
-    await wl.sync();
+    wl.sync();
     assert.equal(wl.resolve('work').ok, true);
     valid = false;
-    await wl.sync();
-    await wl.sync();
+    wl.sync();
+    wl.sync();
     assert.equal(wl.resolve('work').ok, false);
     assert.deepEqual(disabled, ['work']);
     assert.deepEqual(cleared, []);
+    // Neither a deletion nor a named clear goes ahead while the catalog does not read.
+    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
+    assert.equal(await wl.clearData({ profileId: 'work', digest: 'f'.repeat(64), rev: 0 }, async () => true), false);
+    assert.equal(await wl.clearData('', async (part) => part === BROWSER_PARTITION), true);
     valid = true;
-    await wl.sync();
+    wl.sync();
     assert.equal(wl.resolve('work').ok, true);
   }),
 );
@@ -519,12 +411,7 @@ test(
 
     const wl = new ProfileWhitelist({
       userDataDir: userData,
-      hub: {
-        fetch: async () => ({
-          ok: true,
-          json: async () => ({ version: 1, apps: [], profiles: [], ...removal }),
-        }),
-      },
+      catalog: catalogOf(() => removal),
       onProfileRemoved: async () => {
         if (failClear) return false;
       },
@@ -581,18 +468,13 @@ test(
 
     const wl = new ProfileWhitelist({
       userDataDir: userData,
-      hub: {
-        fetch: async () => ({
-          ok: true,
-          json: async () => ({ version: 1, apps: [], profiles, digest, rev: 1, ...removal }),
-        }),
-      },
+      catalog: catalogOf(() => ({ profiles, digest, rev: 1, ...removal })),
       onProfileRemoved: async () => {
         markEnteredRemove();
         await holdRemove;
       },
     });
-    await wl.sync();
+    wl.sync();
 
     // 1. While clearData('work') is awaiting clear, deletePartition('work') fails closed.
     const { promise: holdClear, resolve: releaseClear } = Promise.withResolvers<void>();
@@ -627,65 +509,7 @@ test(
 );
 
 test(
-  'historical version payloads (old hub without digest/rev/removal, malformed metadata, 503/409) fail closed and retain partitions',
-  withTempDir(async (userData) => {
-    const partDir = join(userData, 'Partitions');
-    const workDir = join(partDir, 'profile-work');
-    const orphanDir = join(partDir, 'profile-orphan');
-    mkdirSync(workDir, { recursive: true });
-    mkdirSync(orphanDir, { recursive: true });
-    writeFileSync(join(workDir, 'sentinel'), 'work');
-    writeFileSync(join(orphanDir, 'sentinel'), 'orphan');
-
-    let statusOk = true;
-    let reply: unknown = {
-      // Old hub: valid v1 list without digest, rev, removedProfile, or removalId.
-      version: 1,
-      apps: [],
-      profiles: [{ id: 'work', name: 'Work', color: 'blue' }],
-    };
-
-    const wl = new ProfileWhitelist({
-      userDataDir: userData,
-      hub: {
-        fetch: async () => ({ ok: statusOk, json: async () => reply }),
-      },
-    });
-
-    // Old hub: sync succeeds and views resolve, but unlisted partitions are retained
-    // and both deletePartition and named clearData fail closed.
-    assert.deepEqual(await wl.sync(), { ok: true, profiles: ['work'] });
-    assert.equal(wl.resolve('work').ok, true);
-    assert.equal(existsSync(join(orphanDir, 'sentinel')), true);
-    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
-    assert.equal(await wl.clearData({ profileId: 'work', digest: 'a'.repeat(64), rev: 0 }, async () => true), false);
-    // Default browser partition clear still works without catalog metadata.
-    assert.equal(await wl.clearData('', async (part) => part === BROWSER_PARTITION), true);
-
-    // Malformed digest, negative/non-integer rev, invalid removedProfile all fail closed.
-    reply = {
-      version: 1,
-      apps: [],
-      profiles: [],
-      digest: 'not-a-hex64',
-      rev: -1,
-      removedProfile: '../escape',
-      removalId: 'a'.repeat(64),
-    };
-    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
-    assert.equal(existsSync(join(workDir, 'sentinel')), true);
-
-    // Hub 503 / 409 fails closed, disables active profiles, and retains partitions.
-    statusOk = false;
-    assert.deepEqual(await wl.sync(), { ok: false, profiles: [] });
-    assert.equal(await wl.deletePartition('work', 'a'.repeat(64)), false);
-    assert.equal(existsSync(join(workDir, 'sentinel')), true);
-    assert.equal(existsSync(join(orphanDir, 'sentinel')), true);
-  }),
-);
-
-test(
-  'mixed-case profile deletion targets Electron lowercased partition and fails closed on concurrent catalog invalidation',
+  'mixed-case profile deletion targets Electron lowercased partition and fails closed when the profile is recreated meanwhile',
   withTempDir(async (userData) => {
     const partDir = join(userData, 'Partitions');
     const lowerDir = join(partDir, 'profile-mixed');
@@ -695,39 +519,17 @@ test(
     const r1 = 'd'.repeat(64);
     const r2 = 'e'.repeat(64);
     let removalId = r1;
-    let fetches = 0;
-    const { promise: holdExtraSync, resolve: releaseExtraSync } = Promise.withResolvers<void>();
-
+    let reads = 0;
     const wl = new ProfileWhitelist({
       userDataDir: userData,
-      hub: {
-        fetch: async () => {
-          fetches++;
-          if (fetches === 2) {
-            // Queue a new invalidation right as the second confirm is reading ->
-            // refreshPending drains and returns a fresh snapshot where Mixed was recreated.
-            void wl.sync();
-            await holdExtraSync;
-          }
-          return {
-            ok: true,
-            json: async () => ({
-              version: 1,
-              apps: [],
-              profiles: fetches >= 3 && removalId === r1 ? [{ id: 'Mixed' }] : [],
-              removedProfile: 'Mixed',
-              removalId,
-            }),
-          };
-        },
-      },
+      // The confirmation after the session was cleared reads Mixed recreated.
+      catalog: catalogOf(() => ({
+        profiles: ++reads >= 2 && removalId === r1 ? [{ id: 'Mixed' }] : [],
+        removedProfile: 'Mixed',
+        removalId,
+      })),
     });
-
-    const p = wl.deletePartition('Mixed', r1);
-    // Let first confirm + second confirm reach fetch #2.
-    await new Promise((r) => setImmediate(r));
-    releaseExtraSync();
-    assert.equal(await p, false, 'recreated profile seen by drained invalidation retains partition');
+    assert.equal(await wl.deletePartition('Mixed', r1), false, 'recreated profile retains partition');
     assert.equal(existsSync(join(lowerDir, 'sentinel')), true);
 
     // With a fresh receipt and no recreation, Mixed removes Electron's lowercased profile-mixed.
@@ -738,108 +540,41 @@ test(
 );
 
 test(
-  'unreadable catalog or superseded receipt during session clear and stale in-flight sync retain profile partition',
+  'an unreadable catalog or a superseded receipt during session clear retains the profile partition',
   withTempDir(async (userData) => {
     const partDir = join(userData, 'Partitions');
 
-    // 1. Unreadable catalog on second confirm (after first confirm + clearSession) retains partition.
-    for (const mode of ['http_503', 'fetch_throw', 'bad_json'] as const) {
-      const profileId = `work_${mode}`;
-      const dir = join(partDir, `profile-${profileId}`);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'sentinel'), 'keep');
-      const receipt = (mode === 'http_503' ? '1' : mode === 'fetch_throw' ? '2' : '3').repeat(64);
-      let calls = 0;
-      const decisions: string[] = [];
-      const wl = new ProfileWhitelist({
-        userDataDir: userData,
-        onReclaimDecision: (d) => decisions.push(d.outcome),
-        hub: {
-          fetch: async () => {
-            calls++;
-            if (calls === 1) {
-              return {
-                ok: true,
-                json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: profileId, removalId: receipt }),
-              };
-            }
-            if (mode === 'http_503') return { ok: false, json: async () => ({}) };
-            if (mode === 'fetch_throw') throw new Error('hub connection lost');
-            return {
-              ok: true,
-              json: async () => {
-                throw new SyntaxError('Unexpected end of JSON input');
-              },
-            };
-          },
-        },
-      });
-      assert.equal(await wl.deletePartition(profileId, receipt), false, mode);
-      assert.deepEqual(decisions, ['catalog_unavailable'], mode);
-      assert.equal(existsSync(join(dir, 'sentinel')), true, mode);
-    }
-
-    // 2. A stale in-flight sync returning a deleted snapshot cannot authorize cleanup when fresh state lists the profile.
+    // 1. Unreadable catalog on the second confirm (after the first confirm and clearSession) retains partition.
     {
-      const dir = join(partDir, 'profile-stale');
+      const dir = join(partDir, 'profile-unreadable');
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'sentinel'), 'keep');
-      const receipt = '4'.repeat(64);
-      const { promise: holdStale, resolve: releaseStale } = Promise.withResolvers<void>();
-      let calls = 0;
-      let clearCalls = 0;
+      const receipt = '1'.repeat(64);
+      let reads = 0;
       const decisions: string[] = [];
       const wl = new ProfileWhitelist({
         userDataDir: userData,
         onReclaimDecision: (d) => decisions.push(d.outcome),
-        onProfileRemoved: () => {
-          clearCalls++;
-        },
-        hub: {
-          fetch: async () => {
-            const n = ++calls;
-            if (n === 1) {
-              await holdStale;
-              return {
-                ok: true,
-                json: async () => ({ version: 1, apps: [], profiles: [], removedProfile: 'stale', removalId: receipt }),
-              };
-            }
-            return {
-              ok: true,
-              json: async () => ({ version: 1, apps: [], profiles: [{ id: 'stale', name: 'Stale', color: 'blue' }] }),
-            };
-          },
-        },
+        catalog: catalogOf(() => (++reads === 1 ? { removedProfile: 'unreadable', removalId: receipt } : undefined)),
       });
-      const staleSync = wl.sync();
-      const reclaim = wl.deletePartition('stale', receipt);
-      releaseStale();
-      await staleSync;
-      assert.equal(await reclaim, false);
-      assert.equal(clearCalls, 0);
-      assert.deepEqual(decisions, ['profile_active']);
+      assert.equal(await wl.deletePartition('unreadable', receipt), false);
+      assert.deepEqual(decisions, ['catalog_unavailable']);
       assert.equal(existsSync(join(dir, 'sentinel')), true);
     }
 
-    // 3. Receipt superseded/cleared during session clear (even while profile remains absent) retains partition.
+    // 2. Receipt superseded/cleared during session clear (even while profile remains absent) retains partition.
     {
       const dir = join(partDir, 'profile-superseded');
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'sentinel'), 'keep');
       const r1 = '5'.repeat(64);
       const r2 = '6'.repeat(64);
-      let removal: { removedProfile?: string; removalId?: string } = { removedProfile: 'superseded', removalId: r1 };
+      let removal: Listing = { removedProfile: 'superseded', removalId: r1 };
       const decisions: string[] = [];
       const wl = new ProfileWhitelist({
         userDataDir: userData,
         onReclaimDecision: (d) => decisions.push(d.outcome),
-        hub: {
-          fetch: async () => ({
-            ok: true,
-            json: async () => ({ version: 1, apps: [], profiles: [], ...removal }),
-          }),
-        },
+        catalog: catalogOf(() => removal),
         onProfileRemoved: () => {
           // Another profile removal or external edit supersedes r1 while profile stays unlisted.
           removal = { removedProfile: 'other', removalId: r2 };

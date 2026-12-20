@@ -37,7 +37,6 @@
   ],
   "changed": true,
   "expected": {
-    "version": 2,
     "workspaces": [
       { "id": "w", "name": "", "cwd": "/p", "tabs": [{ "root": { "terminal": "t5" }, "focused": "t5" }], "selected": 0 },
       { "id": "w2", "name": "other", "cwd": "", "tabs": [], "selected": 0 }

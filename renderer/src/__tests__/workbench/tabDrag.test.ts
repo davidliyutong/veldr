@@ -33,7 +33,7 @@ describe('dragging a tab onto a pane', () => {
   it('keeps the pressed tabs and hover target bound to the original visible order', async () => {
     const hub = new FakeHub();
     const ids = ['p1', 'p2', 'p3'];
-    const tabs = ids.map((focused) => ({ focused, root: { terminal: focused } }));
+    const tabs = ids.map((focused) => ({ id: focused, focused, root: { terminal: focused } }));
     hub.machine(
       'm',
       ids.map((id) => FakeHub.term(id)),
@@ -50,7 +50,7 @@ describe('dragging a tab onto a pane', () => {
     const initial = layout();
     const strip = document.createElement('div');
     strip.className = 'tabs';
-    strip.innerHTML = ids.map((id, i) => `<div class="tab" data-m="m" data-ws="w" data-tab="${i}" data-tab-pane="${id}"></div>`).join('');
+    strip.innerHTML = ids.map((id, i) => `<div class="tab" data-m="m" data-ws="w" data-tab="${i}" data-nav="${id}"></div>`).join('');
     document.body.append(strip);
     const previous = document.elementFromPoint;
     document.elementFromPoint = () => strip.lastElementChild;

@@ -6,7 +6,6 @@ import { refuseStrayFileDrops } from '../workbench/drop';
 import { followViewsSeen } from '../attention/seen';
 import { useDialog, cancelWindowDialog } from '@workspace/ui/dialogState';
 import { actions, paneTitle, tabName } from '../actions';
-import { closeCount, closeWithUndo, guardClose } from '../actions/context';
 import { TabView } from '../components/Workspace';
 import { Notifications } from '../components/Notifications';
 import { ChordHints } from '../components/ChordHints';
@@ -17,7 +16,6 @@ import * as L from '../core/layout';
 import { isDetachedCommandAllowed, PluginOverlays, useViewsOf } from '../plugin-host/registry';
 import { terms, useTerms } from '../state/terms';
 import { useWindowUI, useStore } from '../state/store';
-import { getUnsaved, unsavedPanes } from '../state/panes';
 import { portalTabs, syncPortal, useDetachedTabs, type PortalTab } from '../workbench/detachedWindow';
 
 const Palette = lazy(() => import('../components/Palette').then((m) => ({ default: m.Palette })));
@@ -45,54 +43,33 @@ function locate(layout: L.Layout | undefined, panes: string[]) {
   }
 }
 
+// A detached window only shows its tab: closing it returns the whole tab to
+// the main window, whatever runs there, and ends nothing. Closing the tab is
+// Close Tab's (commands.ts), as in the main window.
 function followWindow(portal: PortalTab) {
   const { target, ports, m } = portal;
   let moving = false;
-  async function exit(close: boolean) {
+  async function exit() {
     if (moving) return false;
     moving = true;
     try {
-      const before = locate(
-        terms.presented(m),
-        portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
-      );
-      const panes = before ? L.tabPanes(before.tab) : [];
-      const valid = guardClose(m, panes);
       if (ports.window.detached && !(await ports.window.dock())) {
         useStore.getState().toast(t('window.dockFailed'), undefined, undefined, 'warning');
         return false;
       }
-      const layout = terms.presented(m);
-      const live = locate(
-        layout,
+      const focus = locate(
+        terms.presented(m),
         portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
-      );
-      const now = live ? L.tabPanes(live.tab) : [];
-      let focus = live?.tab.focused;
-      if (close && layout && live && terms.layoutSynced(m) && valid(now)) {
-        const last = unsavedPanes(m, now);
-        const remove = now.filter((p) => {
-          const guard = getUnsaved(m, p);
-          return (
-            !L.isHeld(p) &&
-            !(guard && last.some((g) => g === guard || (g.resource && g.resource === guard.resource))) &&
-            !closeCount(m, [p]).working
-          );
-        });
-        if (remove.length) {
-          if (!(await closeWithUndo([{ m, panes: remove }], t('closed.tab'), (g) => actions.undoClose(g)))) return false;
-          focus = locate(terms.presented(m), portal.panes)?.tab.focused;
-        }
-      }
+      )?.tab.focused;
       portal.dispose();
-      if (focus) inWindow(mainWindow(), () => actions.focusPane(m, focus!));
+      if (focus) inWindow(mainWindow(), () => actions.focusPane(m, focus));
       return true;
     } finally {
       moving = false;
     }
   }
-  portal.dock = async (close) => {
-    const ok = await exit(close);
+  portal.dock = async () => {
+    const ok = await exit();
     if (ok) {
       if (ports.closeConfirm.available) ports.closeConfirm.answerClose('close');
       else if (!target.closed) target.close();
@@ -107,7 +84,7 @@ function followWindow(portal: PortalTab) {
     if (isDetachedCommandAllowed(cmd)) inWindow(target, () => runMenuCommand(cmd));
   });
   const stopClose = ports.closeConfirm.onCloseRequest(() => {
-    void exit(true).then(
+    void exit().then(
       (ok) => ports.closeConfirm.answerClose(ok ? 'close' : 'stay'),
       () => ports.closeConfirm.answerClose('stay'),
     );
@@ -148,7 +125,7 @@ function DetachedTab({ portal }: { portal: PortalTab }) {
           portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
         )
       )
-        void portal.dock?.(false);
+        void portal.dock?.();
     };
     check();
     const off = terms.onLayoutSettled(check);

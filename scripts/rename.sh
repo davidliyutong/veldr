@@ -5,7 +5,6 @@
 #
 # - replaces the slug (lowercase), the env prefix (UPPER_) and, with --name,
 #   the display name in all tracked text files;
-# - moves extensions/<slug>-bridge;
 # - sets the display name in backend/shared/lib/brand.ts and its copy in
 #   packages/client-core/src/brand.ts.
 #
@@ -69,12 +68,7 @@ if [[ "$name" != "$new" ]]; then
   perl -pi -e "s/^(export const NAME = )'[^']*'/\$1'\$ENV{NEW_NAME}'/" backend/shared/lib/brand.ts
 fi
 
-mv_path() {
-  [[ -e "$1" ]] || return 0
-  if git ls-files --error-unmatch "$1" >/dev/null 2>&1; then git mv "$1" "$2"; else mv "$1" "$2"; fi
-}
-mv_path "extensions/$old-bridge" "extensions/$new-bridge"
-rm -rf dist "extensions/$new-bridge/"*.vsix "extensions/$new-bridge/dist"
+rm -rf dist plugins/vscode/bridge/*.vsix plugins/vscode/bridge/dist
 
 (cd backend && bun test shared/lib/brand.test.ts)
 echo "done. Run: make check && scripts/build.sh, then review the diff."

@@ -515,7 +515,7 @@ describe('FilesPanel', () => {
       hub.event('m', 'created', id, rec);
       hub.model.mutate('m', (l) => {
         const ws = l.workspaces[0];
-        return { ...l, workspaces: [{ ...ws, tabs: [...ws.tabs, { root: { terminal: id }, focused: id }], selected: ws.tabs.length }] };
+        return { ...l, workspaces: [{ ...ws, tabs: [...ws.tabs, { id, root: { terminal: id }, focused: id }], selected: ws.tabs.length }] };
       });
     });
     if (vi.isFakeTimers()) await advance(0);
@@ -1243,6 +1243,7 @@ describe('FilesPanel', () => {
         .flatMap((r) => (r.view?.path ? [[r.view.id, r.view.path]] : r.preview ? [[r.preview.id, r.preview.path]] : [])),
     );
   const editorTab = (id: string, path: string) => ({
+    id,
     root: { view: { id, plugin: 'files', kind: 'editor', path } },
     focused: `view:${id}`,
   });
@@ -1259,12 +1260,14 @@ describe('FilesPanel', () => {
     showTabs([
       editorTab('ed1', '/home/u/src/main.go'),
       editorTab('ed2', '/home/u/src/lib/a.go'),
-      { root: { preview: { id: 'pv1', path: '/home/u/src/lib/b.go' } }, focused: 'preview:pv1' },
+      { id: 'pv1', root: { preview: { id: 'pv1', path: '/home/u/src/lib/b.go' } }, focused: 'preview:pv1' },
       {
+        id: 'db1',
         root: { view: { id: 'db1', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/home/u/src/lib/c.db' } },
         focused: 'view:db1',
       },
       {
+        id: 'cmp1',
         root: {
           view: { id: 'cmp1', plugin: 'files', kind: 'compare', left: '/home/u/src/main.go', right: '/home/u/src/lib/a.go' },
         },

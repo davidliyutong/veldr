@@ -21,21 +21,11 @@ import {
   uniq,
   type Candidate,
   type Found,
-  type FileSession,
   type Info,
   type Proc,
   type ResolutionResult,
 } from './common.ts';
-import {
-  firstArgvOption,
-  firstArgvSession,
-  hasArgvFlag,
-  heldSession,
-  newestHeld,
-  sessionDirs,
-  sessionLock,
-  stampHeldFiles,
-} from './evidence.ts';
+import { firstArgvOption, firstArgvSession, hasArgvFlag, HeldSessions, sessionDirs, sessionLock, stampHeldFiles } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 import { safeDbTarget, tableColumns } from './sqlworker.ts';
 
@@ -234,23 +224,20 @@ async function agyHeldFiles(r: Resolver, dirs: readonly string[], pid: number): 
   return ((await r.procs.fds(pid)) ?? []).filter((t) => !!openConv(t, convDirs) || !!sessionLock(t, presence));
 }
 
-/** The conversation of the program pid or of a descendant (the first that
- * holds any): Antigravity's CLI holds <agy dir>/presence/<id>.lock open
+/** The conversation of the program pid or its descendants: Antigravity's CLI holds <agy dir>/presence/<id>.lock open
  * for the conversation it shows (from its creation at startup, moving with
  * /new and a switch), and older ones held conversations/<id>.db; a
  * subagent's conversation stands for its root. One root conversation is
  * the session (fd), several the one locked or written last (recent). */
-async function agyHeld(r: Resolver, dirs: readonly string[], pid: number, signal: AbortSignal): Promise<FileSession | null> {
+async function agyHeld(r: Resolver, dirs: readonly string[], pid: number, signal: AbortSignal): Promise<ResolutionResult | null> {
   const convDirs = await sessionDirs(r, dirs, 'conversations');
   const presence = await sessionDirs(r, dirs, 'presence');
-  let parent = '';
-  let parentPID = 0;
+  const held = new HeldSessions();
   // Each id once across .db/-wal/-shm, locks and processes: parentOf opens
   // conversation_summaries.db.
   const checked = new Map<string, string>();
   for (const c of await r.candidates(pid)) {
     if (signal.aborted) return null;
-    const convs = new Map<string, number>();
     for (const target of (await r.procs.fds(c)) ?? []) {
       const id = sessionLock(target, presence) || openConv(target, convDirs);
       if (!id) continue;
@@ -259,20 +246,11 @@ async function agyHeld(r: Resolver, dirs: readonly string[], pid: number, signal
         par = await parentOf(r, dirs, id, signal);
         checked.set(id, par);
       }
-      if (par) {
-        if (!parent) {
-          parent = par;
-          parentPID = c;
-        }
-        continue;
-      }
       const st = await r.files.lstat(target);
-      convs.set(id, Math.max(convs.get(id) ?? 0, st ? mtimeOf(st) : 0));
+      held.add(id, c, st ? mtimeOf(st) : 0, par);
     }
-    const held = newestHeld(convs, c);
-    if (held) return held;
   }
-  return parent !== '' ? heldSession(parent, parentPID) : null;
+  return held.result();
 }
 
 /** A root conversation of a directory, as conversation_summaries.db and
@@ -333,8 +311,7 @@ async function agyMatches(
   return matches.sort((a, b) => b.mod - a.mod);
 }
 
-/** Resolves the session of a running Antigravity CLI process: argv first,
- * then the conversation the process holds open (agyHeld), then the root
+/** Check the open conversations before the launch argument, then the root
  * conversations of conversation_summaries.db for p.cwd active or modified
  * since the process started (seen): the only one (start), else ambiguous,
  * as it is while another terminal runs Antigravity in the directory; a
@@ -343,14 +320,15 @@ async function agyMatches(
 export async function resolveAgyStatus(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult> {
   const none: ResolutionResult = { status: 'none', found: null };
   const argv = agyArgv(p.argv);
-  if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
+  if (p.pid <= 0 && argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
   if (p.pid <= 0) return none;
   const dirs = await agyDirsOf(r, p.argv, p.cwd);
   if (r.procs.readsFiles) {
     const held = await agyHeld(r, dirs, p.pid, signal);
-    if (held) return { status: 'resolved', found: held };
+    if (held) return held;
     if (signal.aborted) return none;
   }
+  if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
   if (p.cwd === '') return none;
   const start = await r.startOf(p.pid);
   if (start === null) return none;
@@ -401,7 +379,6 @@ export async function agyCandidates(r: Resolver, p: Proc, signal: AbortSignal): 
  * them is the answer, conversation_summaries.db (+ WAL) and the
  * conversations directory in each Antigravity dir. */
 export async function agyStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
-  if (last.source === SessionFrom.Argv) return;
   const dirs = await agyDirsOf(r, p.argv, p.cwd);
   if (await stampHeldFiles(r, last, p.pid, (owner) => agyHeldFiles(r, dirs, owner), out)) return;
   for (const d of dirs) {

@@ -66,10 +66,16 @@ export {
   type BrowserPlaceArgs,
   type BrowserViewError,
   type BrowserViewResult,
-  type ProfileSyncResult,
   type SwipeKey,
   type WebAppIconList,
   type WebAppIconUpdate,
+  webAppsDocSchema,
+  type WebAppsCatalogError,
+  type WebAppsCatalogSnapshot,
+  type WebAppsDocInput,
+  type WebAppsReadResult,
+  type WebAppsSaveRequest,
+  type WebAppsSaveResult,
 } from './contract/browser';
 
 export type {

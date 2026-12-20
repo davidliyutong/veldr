@@ -166,6 +166,7 @@ describe('whiteboard plugin', () => {
           selected: 0,
           tabs: [
             {
+              id: 'v1',
               root: {
                 view: {
                   id: 'v1',
@@ -420,7 +421,7 @@ describe('whiteboard plugin', () => {
       workspaces: [
         {
           ...empty.workspaces[0],
-          tabs: [{ root: { view: { id: 'v1', plugin: 'other', kind: 'board', boardId: '' } }, focused: 'view:v1' }],
+          tabs: [{ id: 'v1', root: { view: { id: 'v1', plugin: 'other', kind: 'board', boardId: '' } }, focused: 'view:v1' }],
         },
       ],
     };
@@ -431,7 +432,7 @@ describe('whiteboard plugin', () => {
       workspaces: [
         {
           ...empty.workspaces[0],
-          tabs: [{ root: { view: { id: 'v1', plugin: 'whiteboard', kind: 'panel', boardId: '' } }, focused: 'view:v1' }],
+          tabs: [{ id: 'v1', root: { view: { id: 'v1', plugin: 'whiteboard', kind: 'panel', boardId: '' } }, focused: 'view:v1' }],
         },
       ],
     };
@@ -442,7 +443,7 @@ describe('whiteboard plugin', () => {
       workspaces: [
         {
           ...empty.workspaces[0],
-          tabs: [{ root: { terminal: 't1' }, focused: 't1' }],
+          tabs: [{ id: 't1', root: { terminal: 't1' }, focused: 't1' }],
         },
       ],
     };

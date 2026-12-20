@@ -14,7 +14,7 @@ herdr's manifests are embedded exactly as herdr ships them ([licenses/herdr-dete
 
 ### A program's own report first
 
-A program's own OSC 7501 status applies at once and suspends screen reads for that agent.
+A program's OSC 7501 report takes precedence over screen-derived status. Identifying a conversation can still require the visible screen.
 
 ### Detection runs next to the terminal core
 
@@ -30,7 +30,7 @@ A client's focus on the terminal turns `done` into `idle`, as herdr does. Markin
 
 ### The end of detection is not news
 
-When detection ends (its stream or connection lost, the sessions switched, the hub no longer following the machine), nobody is told anything: what the hub knows of each agent stands, unconfirmed, and the next detection settles it, telling only what changed. An agent is gone, and clients told so with `agent_left`, only once the next detection does not report it within a short grace, or the hub could not observe the machine for a minute. Observation ends whenever nobody follows the machine, so clients must not take its end for agents gone.
+When detection ends, the hub clears the session binding immediately. It keeps the last activity status until detection resumes or the grace period expires. An agent is gone, and clients told so with `agent_left`, only once the next detection does not report it within a short grace, or the hub could not observe the machine for a minute. Observation ends whenever nobody follows the machine, so clients must not take its end for agents gone.
 
 ### When a status began is the hub's clock
 

@@ -642,13 +642,14 @@ describe('new chats', () => {
       new Response(JSON.stringify({ chat: { ...st(id, { kind, state: 'starting' }), capabilities: {} } }), { status: 200 });
 
   it('are offered for the agents the machine can start', async () => {
-    const items = () => chatPlugin.newTabItems!('m').map((i) => [i.id, t(i.title)]);
+    // Each by the agent's name alone: the group is the chats'.
+    const items = () => chatPlugin.newTabItems!('m').map((i) => [i.id, i.label]);
     expect(items()).toEqual([
-      ['chat.claude', 'Claude Code Chat'],
-      ['chat.codex', 'Codex Chat'],
-      ['chat.agy', 'Antigravity Chat'],
-      ['chat.kimi', 'Kimi Code Chat'],
-      ['chat.grok', 'Grok Chat'],
+      ['chat.claude', 'Claude Code'],
+      ['chat.codex', 'Codex'],
+      ['chat.agy', 'Antigravity'],
+      ['chat.kimi', 'Kimi Code'],
+      ['chat.grok', 'Grok'],
     ]);
     answers['GET /api/m/n/p/chat/agents'] = agents([
       { kind: 'codex', available: true, version: '0.171.0' },
@@ -1245,7 +1246,7 @@ describe('a side chat (/btw)', () => {
     expect(ws.tabs).toHaveLength(1);
     expect(L.pluginViews(ws, 'chat').map((v) => v.view.chat)).toEqual([B, F]);
     const side = L.pluginViews(ws, 'chat').find((v) => v.view.chat === F)!;
-    expect(L.focusedPane(hub.layout('m')!)).toBe(side.key);
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe(side.key);
     // The question is the side chat's first message, never the origin's.
     const prompts = chats.ops('command').filter((m) => (m.cmd as { op: string }).op === 'prompt');
     expect(prompts.map((m) => [m.chat, (m.cmd as { content: unknown }).content])).toEqual([[F, [{ type: 'text', text: 'why is\n X?' }]]]);
@@ -1257,7 +1258,7 @@ describe('a side chat (/btw)', () => {
     answerFork(F, () => terms.mutate('m', (l) => L.focusPane(l, 'p1')));
     await openSideChat('m', B, { from });
     await settle();
-    expect(L.focusedPane(hub.layout('m')!)).toBe('p1');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('p1');
     expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F]);
     expect(toast).toHaveBeenCalledWith(t('chat.sideOpened'), expect.objectContaining({ label: t('chat.sideShow') }), undefined, 'info');
     // Opened empty: nothing was sent.

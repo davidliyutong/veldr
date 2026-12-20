@@ -51,8 +51,10 @@ function previewRoutes(current: MobileOpsClient, visit: AbortSignal): PreviewRou
       result<CandidatesAnswer>((ops) =>
         ops.call('agents.candidates', { machineId: m, terminal }, { signal: signal ? AbortSignal.any([visit, signal]) : visit }),
       ),
-    choose: (m, terminal, session) =>
-      result<{ ok: boolean; code?: string }>((ops) => ops.call('agents.choose', { machineId: m, terminal, session }, { signal: visit })),
+    choose: (m, terminal, session, generation) =>
+      result<{ ok: boolean; code?: string }>((ops) =>
+        ops.call('agents.choose', { machineId: m, terminal, session, generation }, { signal: visit }),
+      ),
   };
 }
 

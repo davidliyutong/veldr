@@ -92,6 +92,7 @@ const LAYOUT: Layout = {
       selected: 0,
       tabs: [
         {
+          id: 'chat',
           root: {
             split: 'horizontal',
             ratio: 0.5,
@@ -99,10 +100,10 @@ const LAYOUT: Layout = {
           },
           focused: 'view:c1',
         },
-        { root: { terminal: 't2' }, focused: 't2' },
+        { id: 't2', root: { terminal: 't2' }, focused: 't2' },
       ],
     },
-    { id: 'ws2', name: 'Other', cwd: '/b', selected: 0, tabs: [{ root: { terminal: 't9' }, focused: 't9' }] },
+    { id: 'ws2', name: 'Other', cwd: '/b', selected: 0, tabs: [{ id: 't9', root: { terminal: 't9' }, focused: 't9' }] },
   ],
 };
 

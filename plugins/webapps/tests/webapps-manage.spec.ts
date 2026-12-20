@@ -31,7 +31,7 @@ test.beforeEach(async ({ remoteClient }) => {
 });
 
 test('Web Apps sidebar multi-select and batch remove with single Undo', async ({ app, remoteClient }) => {
-  const section = app.getByTestId('webapps-sidebar');
+  const section = app.locator('[data-panel-section="webapps"]');
   const rows = section.locator('[role="row"][data-sel-id]');
   await expect(rows).toHaveCount(3);
 
@@ -84,7 +84,7 @@ test('Web Apps sidebar multi-select and batch remove with single Undo', async ({
 });
 
 test('Web App rename in place (double-click, Escape cancel, F2) and via Settings row context menu', async ({ app, remoteClient }) => {
-  const section = app.getByTestId('webapps-sidebar');
+  const section = app.locator('[data-panel-section="webapps"]');
   const consoleItem = section.getByTestId('webapp-launch-console');
   const mailRow = section.locator('[role="row"][data-sel-id="mail"]');
   await expect(consoleItem).toBeVisible();

@@ -208,7 +208,7 @@ test('VS Code partition protocol handler forwards strictly to the bound machine 
     req(`${info.origin}/m/other/code/`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/m/other/code/status`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/backend/settings`, { initiatorOrigin: info.origin }),
-    req(`${info.origin}/api/ui/web-apps`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/api/ui/settings`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/p/vault/variables`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/m/gpu-1/files`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/api/m/gpu-1/bridge`, { method: 'POST', initiatorOrigin: info.origin }),

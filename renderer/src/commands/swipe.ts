@@ -45,7 +45,6 @@ import { isMac } from '@workspace/input/keys';
 import { getPrefs, type SwipeDirection } from '../core/prefs';
 import { host, hostCaps } from '../host';
 import { dockPanel, railPool, sidebarPanel, swipePlace } from '../workbench/railPool';
-import { tabId } from '../workbench/multiSelect';
 import { panelPlace, useStore } from '../state/store';
 import { STREAM_GAP_MS, STROKE_GAP_MS, SwipeSteps, type Step } from '@workspace/input/swipeSteps';
 
@@ -61,7 +60,7 @@ export interface SwipePick {
   /** What it picks; undefined while no swipe is under way. */
   target?: SwipeTarget;
   /** The items in order, by id: tools, the left sidebar's agents
-   * (agentKey) and workspaces (workspaceKey), or tabs by their first pane. */
+   * (agentKey) and workspaces (workspaceKey), or tabs by id. */
   ids: string[];
   /** The item picked. */
   index: number;
@@ -131,8 +130,8 @@ const targets: Record<SwipeTarget, Target> = {
     show(id) {
       const s = useStore.getState();
       const place = panelPlace(id, s.panelPlaces);
-      // Shown where it is placed (setPanel): the sidebar or the dock.
-      if (id !== (place === 'bottom' ? s.dock : s.panel) && railPool(place).some((p) => p.id === id)) s.setPanel(id);
+      // Shown where it is placed (setPanel): the sidebar or the dock; a swipe steps through the rail's groups only.
+      if (place !== 'left' && id !== (place === 'bottom' ? s.dock : s.panel) && railPool(place).some((p) => p.id === id)) s.setPanel(id);
     },
   },
   workspace: {
@@ -163,7 +162,7 @@ const targets: Record<SwipeTarget, Target> = {
       const c = current();
       const tabs = c?.ws ? shownTabs(c.m, c.ws) : [];
       const settings = isDetachedWindow() ? undefined : useStore.getState().settingsTab;
-      const ids = tabs.map(({ tb }) => tabId(tb));
+      const ids = tabs.map(({ tb }) => tb.id);
       if (settings) ids.push(SETTINGS_TAB_ID);
       if (ids.length < 2) return undefined;
       const shown = settings?.active ? ids.length - 1 : tabs.findIndex(({ i }) => i === c?.tabIndex);
@@ -172,7 +171,7 @@ const targets: Record<SwipeTarget, Target> = {
     show(id) {
       if (id === SETTINGS_TAB_ID) return useStore.getState().showSettingsTab(true);
       const c = current();
-      const at = c?.ws ? shownTabs(c.m, c.ws).find(({ tb }) => tabId(tb) === id) : undefined;
+      const at = c?.ws ? shownTabs(c.m, c.ws).find(({ tb }) => tb.id === id) : undefined;
       // The layout's tab selected under the settings tab is shown again too.
       if (c?.ws && at && (at.i !== c.tabIndex || useStore.getState().settingsTab?.active)) actions.selectTab(c.m, c.ws.id, at.i);
     },

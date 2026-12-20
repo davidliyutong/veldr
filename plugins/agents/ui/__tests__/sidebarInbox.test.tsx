@@ -48,7 +48,7 @@ describe("the sidebar's agents", () => {
   const find = (selector: string) => ui.host.querySelector<HTMLElement>(selector)!;
   const rows = () => [...ui.host.querySelectorAll<HTMLElement>('.inbox-item')];
   const item = (id: string) => find(`.inbox-item[data-pane="${id}"]`);
-  const focused = () => L.selectedTab(hub.layout('m')!)?.focused;
+  const focused = () => L.selectedTab(hub.model.layout('m')!)?.focused;
   const menuAt = async (el: Element) => {
     await act(
       async () => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),

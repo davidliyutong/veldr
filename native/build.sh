@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out=${NATIVE_OUT:-$root/dist/native}
 
-HELPERS=(pty-holder quic rtc gui-helper gpupick)
+HELPERS=(pty-holder vt quic rtc gui-helper gpupick)
 
 # platform:zig target (pty-holder)
 PTY_TARGETS=(
@@ -36,6 +36,7 @@ LINUX_TARGETS=(linux-amd64 linux-arm64)
 file_of() { # helper platform
   case "$1" in
     pty-holder) echo "pty-holder-$2" ;;
+    vt) echo "ghostty-vt.wasm" ;;
     quic | rtc) [[ "$2" == windows-* ]] && echo "$1-$2.exe" || echo "$1-$2" ;;
     gui-helper) echo "gui-helper-$2" ;;
     gpupick) echo "gpupick-$2.so" ;;
@@ -45,6 +46,7 @@ file_of() { # helper platform
 platforms_of() {
   case "$1" in
     pty-holder) for t in "${PTY_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
+    vt) echo "wasm32-freestanding" ;;
     quic | rtc) printf '%s\n' "${GO_TARGETS[@]}" ;;
     gui-helper | gpupick) printf '%s\n' "${LINUX_TARGETS[@]}" ;;
     *) echo "native/build.sh: unknown helper $1" >&2; exit 2 ;;
@@ -92,7 +94,9 @@ build_pty_holder() { # platform zig-target dest
     linux-*) extra=(-s -lutil) ;;
     darwin-*) extra=(-s) ;;
   esac
-  zig cc -target "$2" "${CFLAGS[@]}" "${extra[@]}" -o "$3" "$here/pty-holder/pty-holder.c"
+  local vt
+  vt=$("$here/scripts/vt.sh" "$2")
+  zig cc -target "$2" "${CFLAGS[@]}" "${extra[@]}" -I"$vt/include" -o "$3" "$here/pty-holder/pty-holder.c" "$vt/lib/libghostty-vt.a"
 }
 
 build_go() { # helper platform dest
@@ -164,6 +168,11 @@ release() {
           chmod 0755 "$out/$(file_of pty-holder "${t%%:*}")"
         done
         ;;
+      vt)
+        local vt
+        vt=$("$here/scripts/vt.sh" wasm32-freestanding)
+        cp "$vt/bin/ghostty-vt.wasm" "$out/ghostty-vt.wasm"
+        ;;
       quic | rtc)
         for p in "${GO_TARGETS[@]}"; do build_go "$h" "$p" "$out/$(file_of "$h" "$p")"; done
         ;;
@@ -180,9 +189,15 @@ host() { # helper out
   mkdir -p "$(dirname "$dest")"
   case "$h" in
     pty-holder)
-      local ld=()
-      [[ "$(uname -s)" == Linux ]] && ld=(-lutil)
-      "${CC:-cc}" "${CFLAGS[@]}" -o "$dest" "$here/pty-holder/pty-holder.c" ${ld[@]+"${ld[@]}"}
+      local ld=() arch=x86_64 os=macos vt
+      case "$(uname -m)" in arm64 | aarch64) arch=aarch64 ;; esac
+      if [[ "$(uname -s)" == Linux ]]; then
+        os=linux-gnu.2.17
+        if ldd --version 2>&1 | grep -qi musl; then os=linux-musl; fi
+        ld=(-lutil -lm -lpthread)
+      fi
+      vt=$("$here/scripts/vt.sh" "$arch-$os")
+      "${CC:-cc}" "${CFLAGS[@]}" -I"$vt/include" -o "$dest" "$here/pty-holder/pty-holder.c" "$vt/lib/libghostty-vt.a" ${ld[@]+"${ld[@]}"}
       chmod 0755 "$dest"
       ;;
     quic | rtc)
@@ -208,7 +223,7 @@ run_tests() {
   echo "==> go test -race" >&2
   (cd "$here" && CGO_ENABLED=1 go test -race ./...)
   echo "==> zig fmt --check" >&2
-  (cd "$here/gui-helper" && zig fmt --check build.zig src)
+  (cd "$here/gui-helper" && zig fmt --check build.zig src ../vt)
   if [[ "$(uname -s)" == Linux ]]; then
     echo "==> zig build test (gui-helper)" >&2
     (cd "$here/gui-helper" && zig build test --cache-dir "$ZIG_LOCAL_CACHE_DIR/gui-helper")

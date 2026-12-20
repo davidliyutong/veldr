@@ -10,6 +10,8 @@ import {
   oneShotIsolation,
   PLACEHOLDER,
   resumeCommand,
+  continueLatestArgv,
+  resumeArgv,
   startArgv,
   usageProvider,
 } from '@workspace/client-core/agents';
@@ -25,12 +27,12 @@ describe('agent kinds', () => {
     expect(agentKind('nobody')).toBeUndefined();
     expect(agentKind(undefined)).toBeUndefined();
     // The commands that continue the directory's latest conversation.
-    expect(resumeCommand('claude')).toBe('claude --continue');
-    expect(resumeCommand('codex')).toBe('codex resume --last');
-    expect(resumeCommand('agy')).toBe('agy --continue');
-    expect(resumeCommand('opencode')).toBe('opencode --continue');
-    expect(resumeCommand('kimi')).toBe('kimi --continue');
-    expect(resumeCommand('grok')).toBe('grok --continue');
+    expect(continueLatestArgv('claude')?.join(' ')).toBe('claude --continue');
+    expect(continueLatestArgv('codex')?.join(' ')).toBe('codex resume --last');
+    expect(continueLatestArgv('agy')?.join(' ')).toBe('agy --continue');
+    expect(continueLatestArgv('opencode')?.join(' ')).toBe('opencode --continue');
+    expect(continueLatestArgv('kimi')?.join(' ')).toBe('kimi --continue');
+    expect(continueLatestArgv('grok')?.join(' ')).toBe('grok --continue');
     expect(AGENT_KINDS.filter((k) => k.continueLatest).map((k) => k.id)).toEqual([
       'claude',
       'codex',
@@ -40,7 +42,7 @@ describe('agent kinds', () => {
       'grok',
       'pi',
     ]);
-    expect(resumeCommand('pi')).toBe('pi --continue');
+    expect(continueLatestArgv('pi')?.join(' ')).toBe('pi --continue');
     // The agents the palette starts.
     expect(AGENT_KINDS.filter((k) => k.start).map((k) => k.id)).toEqual([
       'claude',
@@ -71,6 +73,8 @@ describe('agent kinds', () => {
 
   it('put only a session id that is a UUID into a command', () => {
     expect(isSessionId(S1)).toBe(true);
+    expect(resumeArgv('opencode', 'ses_abcd')).toEqual(['opencode', '--session', 'ses_abcd']);
+    expect(resumeArgv('codex', 'ses_abcd')).toBeUndefined();
     expect(resumeCommand('claude', S1)).toBe(`claude --resume ${S1}`);
     expect(resumeCommand('pi', S1)).toBe(`pi --session ${S1}`);
     expect(resumeCommand('codex', S1)).toBe(`codex resume ${S1}`);
@@ -87,8 +91,8 @@ describe('agent kinds', () => {
       undefined,
     ]) {
       expect(isSessionId(bad)).toBe(false);
-      expect(resumeCommand('claude', bad)).toBe('claude --continue');
-      expect(resumeCommand('codex', bad)).toBe('codex resume --last');
+      expect(resumeCommand('claude', bad)).toBeUndefined();
+      expect(resumeCommand('codex', bad)).toBeUndefined();
       expect(startArgv('claude', bad)).toEqual(['claude']);
     }
     // An agent without either command, and an unknown one.

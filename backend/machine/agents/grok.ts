@@ -5,7 +5,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { parseRFC3339 } from '#shared/lib/times.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
 import {
   LIMITS,
@@ -14,6 +14,7 @@ import {
   clean,
   mtimeOf,
   uniq,
+  type Candidate,
   type Found,
   type Info,
   type Location,
@@ -67,48 +68,63 @@ async function grokEncodedDirs(r: Resolver, cwd: string): Promise<string[]> {
 /** Resolves Grok's session with strict ambiguity reporting. */
 export async function resolveGrokStatus(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult> {
   const argv = grokArgv(p.argv);
-  if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
+  if (p.pid <= 0 && argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
   if (p.pid <= 0) return { status: 'none', found: null };
   const homes = await sessionHomes(r, p, 'GROK_HOME', r.grokHomes());
   const held = await heldLog(r, homes, p.pid, signal, openGrokUpdates);
   if (signal.aborted) return { status: 'none', found: null };
-  if (held) return { status: 'resolved', found: held };
+  if (held) return held;
+  if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
   if (p.cwd === '') return { status: 'none', found: null };
   const start = await r.startOf(p.pid);
   if (start === null) return { status: 'none', found: null };
   if (r.peers(kind, p.cwd) > 0) return { status: 'ambiguous', found: null, reason: 'peers' };
 
-  const since = start - TIMING.startSlackMs;
+  const resumed = grokResumedArgv(p.argv);
+  const rows = await grokCandidates(r, p, signal, start);
+  return byStartTime(rows, resumed);
+}
+
+export async function grokCandidates(r: Resolver, p: Proc, signal: AbortSignal, started?: number): Promise<Candidate[]> {
+  if (!p.cwd) return [];
+  const start = started ?? (await r.startOf(p.pid));
+  const since = start === null ? Infinity : start - TIMING.startSlackMs;
+  const homes = await sessionHomes(r, p, 'GROK_HOME', r.grokHomes());
   const encodedDirs = await grokEncodedDirs(r, p.cwd);
   const seen = new Set<string>();
-  const fresh: string[] = [];
-  const resumed = grokResumedArgv(p.argv);
+  const out: Candidate[] = [];
+
   for (const h of homes) {
-    if (signal.aborted) return { status: 'none', found: null };
+    if (signal.aborted) return [];
     const root = await resolvedRoot(r, posix.join(h, 'sessions'));
     if (!root) continue;
     for (const enc of encodedDirs) {
       const projDir = posix.join(root, enc);
       for (const e of await r.files.readDir(projDir, LIMITS.entries)) {
-        if (signal.aborted) return { status: 'none', found: null };
+        if (signal.aborted) return [];
         if (!e.isDirectory() || !validSessionId(e.name) || seen.has(e.name)) continue;
         const st = await r.files.lstatOwn(posix.join(projDir, e.name, 'updates.jsonl'));
         if (!st) continue;
         const mod = mtimeOf(st);
         seen.add(e.name);
-        if (mod >= since) fresh.push(e.name);
+        out.push({
+          id: e.name,
+          reason: mod >= since ? CandidateReason.Active : CandidateReason.Recent,
+          cwd: p.cwd,
+          started: null,
+          modified: mod,
+        });
       }
     }
   }
 
-  return byStartTime(fresh, resumed ? seen.size : 0);
+  return out;
 }
 
 /** Cheap fingerprint of the session files. */
 export async function grokStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
-  if (last.source === SessionFrom.Argv) return;
   const homes = await sessionHomes(r, p, 'GROK_HOME', r.grokHomes());
-  if (await stampHeldLog(r, homes, last, openGrokUpdates, out)) return;
+  if (await stampHeldLog(r, homes, p.pid, last, openGrokUpdates, out)) return;
   const encodedDirs = p.cwd ? await grokEncodedDirs(r, p.cwd) : [];
   for (const h of homes) {
     const sessionsDir = posix.join(h, 'sessions');

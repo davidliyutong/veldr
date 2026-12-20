@@ -86,7 +86,6 @@ export {
   type PairSshResult,
   type PairedHubSummary,
   type ProcessUsage,
-  type ProfileSyncResult,
   type RemoteForward,
   type RemoteForwardError,
   type RemoteForwardListResult,
@@ -111,6 +110,10 @@ export {
   type VscodeViewFocus,
   type WebAppIconList,
   type WebAppIconUpdate,
+  type WebAppsCatalogSnapshot,
+  type WebAppsReadResult,
+  type WebAppsSaveRequest,
+  type WebAppsSaveResult,
 } from '@workspace/desktop-contract';
 
 let overrideHost: HostPorts | undefined;

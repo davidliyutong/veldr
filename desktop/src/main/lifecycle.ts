@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { electronPort, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
-import { NAME, SLUG } from '../../../backend/shared/lib/brand';
+import { dataDir, NAME, SLUG } from '../../../backend/shared/lib/brand';
 import type { OpenedFolders } from '@workspace/desktop-contract';
 import { BrowserCdpController } from '../browserCdp';
 import { BrowserExtractor } from '../browserExtractor';
@@ -69,6 +69,7 @@ import { verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, VscodeHost } from '../vscodeHost';
 import { electronIconFetcher, WebAppIcons } from '../webAppIcons';
 import { FaviconCache, ProfileWhitelist } from '../webApps';
+import { WebAppsCatalog } from '../webAppsCatalog';
 import { helloFor, helloKeysFor } from '../windowsHello';
 import { buildAppMenu } from './menu';
 import {
@@ -85,6 +86,7 @@ import {
 import { ensureRemoteHubRouter, installWindowPermissions, openExternal } from './protocol';
 import {
   broadcastAppIcon,
+  broadcastWebAppsCatalog,
   broadcastDiagnostic,
   broadcastForwardsChanged,
   broadcastHubStatus,
@@ -489,8 +491,18 @@ export async function bootApp(
   forwardsManager.startReaper();
   state.remoteForwards = forwardsManager;
 
+  // This computer's Web Apps & Profiles, beside the built-in hub's settings
+  // (backend/kernel/config/paths.ts): every window's, whichever hub it shows.
+  const webApps = new WebAppsCatalog(join(home, dataDir(nodeInstance(instance)), 'web-apps.json'));
+  try {
+    webApps.load();
+  } catch (error) {
+    // Unavailable until the file is repaired, which the watch notices.
+    state.diagnostics.record({ channel: 'shell:browser', level: 'warn', code: 'web_apps_unavailable', message: String(error) });
+  }
+  state.webAppsCatalog = webApps;
   const profiles = new ProfileWhitelist({
-    hub: host,
+    catalog: webApps,
     userDataDir,
     platform,
     onProfileDisabled: (id) => state.browserHost?.disableProfile(id),
@@ -508,6 +520,13 @@ export async function bootApp(
       }),
   });
   state.profileWhitelist = profiles;
+  webApps.onChange((rev) => {
+    profiles.sync();
+    broadcastWebAppsCatalog(state, rev);
+  });
+  const watching = new AbortController();
+  void webApps.watch(watching.signal);
+  app.once('will-quit', () => watching.abort());
 
   const favicons = new FaviconCache({ dir: join(userDataDir, 'browser-favicons') });
   state.webAppIcons = new WebAppIcons({
@@ -636,13 +655,9 @@ export async function bootApp(
     if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
   });
   state.bootGate = gate;
-  const syncWebApps = () => {
-    void profiles.sync();
-  };
   const followCallbacks = {
     bindings: (b: Parameters<typeof applyBindings>[1]) => applyBindings(state, b, rebuildMenu),
     settings: (s: Parameters<typeof applySettings>[1]) => applySettings(state, s, rebuildMenu),
-    webApps: syncWebApps,
   };
   state.stopFollowing = followHub(host, state.keys, followCallbacks);
   windows.createWindow();
@@ -650,7 +665,7 @@ export async function bootApp(
   state.serving = true;
   if (state.quitting || state.reportingError) return;
   // Startup discovers registrations. Only explicit removals authorize cleanup.
-  void profiles.sync();
+  profiles.sync();
   void hubsManager.start();
   if (debugPort.kind === 'enabled') {
     const endpoint = readDevToolsEndpoint(userDataDir);

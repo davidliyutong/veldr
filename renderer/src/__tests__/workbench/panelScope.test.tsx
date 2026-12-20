@@ -86,7 +86,7 @@ describe('usePanelScope', () => {
   it('follows the machine shown and its workspace in the sidebar, until pinned', async () => {
     const s = probe('monitor');
     expect(s.current).toMatchObject({ following: true, m: 'm', ws: 'mw2mw2mw', followed: { m: 'm', ws: 'mw2mw2mw' }, pinned: undefined });
-    await act(async () => useStore.getState().setWorkspace('mw1mw1mw'));
+    await act(async () => hub.model.navigate('m', { workspace: 'mw1mw1mw' }));
     expect(s.current).toMatchObject({ m: 'm', ws: 'mw1mw1mw' });
     await act(async () => s.current!.pin({ m: 'n' }));
     expect(s.current).toMatchObject({ following: false, m: 'n', ws: undefined, followed: { m: 'm' } });

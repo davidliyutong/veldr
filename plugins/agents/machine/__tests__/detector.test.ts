@@ -13,7 +13,16 @@ import type { AttachParams, Notification, Output, Terminal } from '../../../../b
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import type { ResolvedSession, Proc, ResolutionResult } from '../../../../backend/machine/agents/sessions.ts';
 import { SessionChoices } from '../choices.ts';
-import { DETECT_TIMING, Detector, hasSessions, type Clock, type DetectCore, type SessionResolver } from '../detector.ts';
+import { VtTracker } from '../../../../backend/machine/termcore/vt.ts';
+import {
+  DETECT_TIMING,
+  Detector,
+  hasSessions,
+  type Clock,
+  type DetectCore,
+  type DetectorOptions,
+  type SessionResolver,
+} from '../detector.ts';
 
 const SESS1 = '11111111-1111-4111-8111-111111111111';
 const SESS2 = '22222222-2222-4222-8222-222222222222';
@@ -145,7 +154,15 @@ afterEach(() => {
 });
 
 function detector(
-  o: { resolver?: SessionResolver; clock?: Clock; core?: DetectCore; timing?: Partial<typeof T>; choices?: SessionChoices } = {},
+  o: {
+    resolver?: SessionResolver;
+    clock?: Clock;
+    core?: DetectCore;
+    timing?: Partial<typeof T>;
+    choices?: SessionChoices;
+    roots?: DetectorOptions['roots'];
+    recommend?: DetectorOptions['recommend'];
+  } = {},
 ) {
   const stop = new AbortController();
   stops.push(stop);
@@ -158,6 +175,8 @@ function detector(
     clock: o.clock,
     timing: o.timing,
     choices: o.choices,
+    roots: o.roots,
+    recommend: o.recommend,
   });
   return { d, evs, stop };
 }
@@ -268,6 +287,20 @@ describe('sessions', () => {
     clk.advance(T.codexStampMs);
     want(await evs.next(), 'codex', 'working', SESS1, SessionFrom.Start);
     expect([await clk.wait(), r.resolves]).toEqual([T.codexStampMs, 8]);
+  });
+
+  test('an unchanged foreground loses a session when the lock disappears', async () => {
+    const clk = new FakeClock();
+    const r = new FakeResolver();
+    r.set(300, { id: SESS1, source: SessionFrom.FD, ownerPid: 300 }, 'held');
+    const { d, evs } = detector({ resolver: r, clock: clk });
+    d.resync([agentTerm('t1', 'codex', 300, '/w')]);
+    await evs.next();
+    clk.advance(await clk.wait());
+    want(await evs.next(), 'codex', 'idle', SESS1, SessionFrom.FD);
+    r.set(300, null, 'gone');
+    clk.advance(await clk.wait());
+    want(await evs.next(), 'codex', 'idle');
   });
 
   // Another process in the terminal (same kind, same command line) is
@@ -565,6 +598,92 @@ test('the screen', async () => {
   expect(core.reads.length).toBe(reads);
 });
 
+test('OSC status survives matching reads, which require new output and stop after a choice', async () => {
+  const clk = new FakeClock();
+  const core = new ScreenCore();
+  const choices = new SessionChoices();
+  const resolver = new FakeResolver();
+  const { d, evs } = detector({
+    clock: clk,
+    core,
+    choices,
+    resolver,
+    timing: { startupGraceMs: 20, pollMs: 10, claudeStampMs: 50, sessionRetryMs: 50 },
+    recommend: async () => SESS1,
+  });
+  d.resync([agentTerm('t1', 'claude', 42, '/w')]);
+  want(await evs.next(), 'claude', 'idle');
+  clk.advance(await clk.wait());
+  await flushTurns();
+  expect(core.reads).toHaveLength(0);
+  const draw = async (text: string) => {
+    core.draw(text);
+    await flushTurns();
+    clk.advance(10);
+    await flushTurns();
+  };
+  await draw('initial baseline');
+  d.event(ev('size', 't1', { cols: 44, rows: 24 }));
+  await draw('✻ Thinking… (3s · esc to interrupt)');
+  clk.advance(50);
+  await evs.none();
+  await draw(' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n');
+  clk.advance(110);
+  want(await evs.next(), 'claude', 'idle', SESS1, SessionFrom.Text);
+  expect(core.reads).toEqual(Array(3).fill({ terminal: 't1' }));
+  choices.choose('t1', { kind: 'claude', pid: 42, start: 1, session: '', at: clk.t });
+  expect(await evs.next()).toMatchObject({ session_status: 'declined' });
+  await draw('another response after declining');
+  expect(core.reads).toHaveLength(3);
+});
+
+// New Codex CLI emits colon-separated OSC 7501 status reports (including
+// startup dialog sub-records with :id=startup/...). VtTracker must parse them
+// into root status / sub-records so Detector transitions through real states
+// rather than locking on unknown.
+test('codex OSC 7501 reports flow from VtTracker through Detector', async () => {
+  const vt = new VtTracker(80, 24);
+  try {
+    const { d, evs } = detector();
+    d.resync([
+      {
+        ...agentTerm('t1', 'codex', 42, '/w'),
+        foreground: { pid: 42, name: 'codex', argv: ['codex', '--remote', 'ws://127.0.0.1:9000'], cwd: '/w' },
+        status: null,
+        reported: false,
+      },
+    ]);
+    want(await evs.next(), 'codex', 'unknown');
+
+    const emit = (seq: string) => {
+      const delta = vt.feed(Buffer.from(seq));
+      if (delta.statusChanged) d.event(ev('status', 't1', delta.statusChanged));
+    };
+
+    // Startup dialog sub-record does not corrupt root status.
+    emit('\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x1b\\');
+    emit('\x1b]7501;state=clear:id=startup/trust\x1b\\');
+    await evs.none();
+
+    emit('\x1b]7501;state=idle:app=codex\x1b\\');
+    want(await evs.next(), 'codex', 'idle');
+
+    emit('\x1b]7501;state=working:app=codex\x1b\\');
+    want(await evs.next(), 'codex', 'working');
+
+    emit('\x1b]7501;state=blocked:app=codex:kind=permission\x1b\\');
+    want(await evs.next(), 'codex', 'blocked');
+
+    emit('\x1b]7501;state=working:app=codex\x1b\\');
+    want(await evs.next(), 'codex', 'working');
+
+    emit('\x1b]7501;state=done:app=codex\x1b\\');
+    want(await evs.next(), 'codex', 'done');
+  } finally {
+    vt.dispose();
+  }
+});
+
 test('strict ambiguity reports session_status ambiguous and recovers once resolved', async () => {
   const clk = new FakeClock();
   let mode: 'ambiguous' | 'resolved' = 'ambiguous';
@@ -608,6 +727,37 @@ class StatusResolver implements SessionResolver {
 const ambiguous = (seen: string[]): ResolutionResult => ({ status: 'ambiguous', found: null, reason: 'multiple_sessions', seen });
 
 describe('choices', () => {
+  test('an argv hint yields to a choice until another root appears or the same PID restarts', async () => {
+    const clk = new FakeClock(),
+      r = new StatusResolver(),
+      choices = new SessionChoices();
+    const roots = [SESS1, SESS2];
+    r.starts.set(42, 1);
+    r.res = { status: 'resolved', found: { id: SESS1, source: SessionFrom.Argv } };
+    const { d, evs } = detector({ clock: clk, resolver: r, choices, roots: async () => roots });
+    d.resync([agentTerm('t1', 'codex', 42, '/w')]);
+    await evs.next();
+    clk.advance(await clk.wait());
+    want(await evs.next(), 'codex', 'idle', SESS1, SessionFrom.Argv);
+    await clk.wait();
+    const choose = async () => {
+      choices.choose('t1', { kind: 'codex', pid: 42, start: 1, session: SESS2, at: clk.t });
+      want(await evs.next(), 'codex', 'idle', SESS2, SessionFrom.User);
+      await clk.wait();
+    };
+    await choose();
+    roots.push(SESS3);
+    r.stampVal = 'new';
+    clk.advance(T.codexStampMs);
+    want(await evs.next(), 'codex', 'idle', SESS1, SessionFrom.Argv);
+    await flushTurns();
+    await choose();
+    r.starts.set(42, 2);
+    clk.advance(T.codexStampMs);
+    want(await evs.next(), 'codex', 'idle');
+    expect(choices.choice('t1')).toBeUndefined();
+    want(await evs.next(), 'codex', 'idle', SESS1, SessionFrom.Argv);
+  });
   // The user's choice comes at once and holds over the heuristics until a
   // session of the directory starts that was not there when it was made.
   test('taken over the heuristics until a session starts', async () => {
@@ -682,6 +832,7 @@ describe('choices', () => {
     d.event(foregroundEvent('t1', 701, 'agy', '/w'));
     expect(choices.choice('t1')).toBeUndefined();
     expect(choices.following('t1')?.proc.pid).toBe(701);
+    want(await evs.next(), 'agy', 'idle');
     expect(await evs.next()).toEqual({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'ambiguous' });
     // The agent leaves: nothing is followed there.
     d.event(foregroundEvent('t1', 50, 'zsh', '/w'));

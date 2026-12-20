@@ -250,17 +250,10 @@ test('profile removal receipts cannot clear a replacement partition', async ({ d
     writeFileSync(sentinel, 'keep', { flag: 'wx' });
   };
   const remove = async () => {
-    const saved = await saveWebApps(desktop, { apps: [], profiles: [{ id: profileId, name: 'Replay', color: 'blue' }] });
-    const result = await desktop.api<{ removalId: string }>('PUT', '/api/ui/web-apps', {
-      digest: saved.digest,
-      rev: saved.rev,
-      version: 1,
-      apps: [],
-      profiles: [],
-      deleteProfile: profileId,
-    });
+    await saveWebApps(desktop, { apps: [], profiles: [{ id: profileId, name: 'Replay', color: 'blue' }] });
+    const result = await saveWebApps(desktop, { apps: [], profiles: [], deleteProfile: profileId });
     expect(result.removalId).toMatch(/^[a-f0-9]{64}$/);
-    return result.removalId;
+    return result.removalId!;
   };
   const clear = (removalId: string) =>
     desktop.win.evaluate(
@@ -306,7 +299,7 @@ test.describe('the new-tab menu', () => {
       await expect(menu).toHaveCount(0);
       return names;
     };
-    await expect.poll(menuItems).toEqual(expect.arrayContaining(['Wiki', 'Mail', 'Kimi Code Chat']));
+    await expect.poll(menuItems).toEqual(expect.arrayContaining(['Wiki', 'Mail', 'Kimi Code']));
 
     // Settings › Browser › Web Apps & Profiles: Wiki's switch.
     const settings = await openWebAppSettings(app);
@@ -341,7 +334,7 @@ test.describe('the new-tab menu', () => {
     await expect.poll(menuItems).not.toEqual(expect.arrayContaining(['Wiki']));
     const names = await menuItems();
     expect(names).toContain('Mail');
-    expect(names).not.toContain('Kimi Code Chat');
+    expect(names).not.toContain('Kimi Code');
     expect(names).toContain('Browser');
   });
 });

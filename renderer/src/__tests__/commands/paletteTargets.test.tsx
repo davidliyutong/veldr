@@ -43,9 +43,9 @@ beforeEach(async () => {
         name: 'one',
         cwd: '',
         tabs: [
-          { root: { terminal: 'p1' }, focused: 'p1' },
-          { root: { terminal: 'p2' }, focused: 'p2' },
-          { root: { terminal: 'p3' }, focused: 'p3' },
+          { id: 'p1', root: { terminal: 'p1' }, focused: 'p1' },
+          { id: 'p2', root: { terminal: 'p2' }, focused: 'p2' },
+          { id: 'p3', root: { terminal: 'p3' }, focused: 'p3' },
         ],
         selected: 0,
       },

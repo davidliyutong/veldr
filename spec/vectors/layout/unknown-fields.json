@@ -1,7 +1,7 @@
 {
   "description": "Fields and node kinds of a newer client survive changes at every level: the document, workspaces, tabs, splits and leaves; a node of an unknown kind stays where it is and holds no terminals.",
   "input": {
-    "version": 3,
+    "version": 4,
     "future": [1, 2],
     "workspaces": [
       {
@@ -40,7 +40,6 @@
   ],
   "changed": true,
   "expected": {
-    "version": 2,
     "future": [1, 2],
     "workspaces": [
       {

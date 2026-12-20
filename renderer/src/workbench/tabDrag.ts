@@ -33,7 +33,7 @@ export interface TabSource {
   label: string;
   /** The tab shown before the press. */
   shown: number;
-  /** The tabs selected with it, by their first panes (workbench/multiSelect.ts). */
+  /** The ids of the tabs selected with it. */
   block?: string[];
 }
 
@@ -68,7 +68,7 @@ function workspace(src: TabSource) {
 function tabAt(el: HTMLElement | null, src: TabSource, ws: L.Workspace) {
   if (!el || el.dataset.m !== src.m || el.dataset.ws !== src.ws) return;
   const index = Number(el.dataset.tab);
-  if (el.dataset.tabPane && el.dataset.tabPane === ws.tabs[index]?.focused) return index;
+  if (el.dataset.nav && el.dataset.nav === ws.tabs[index]?.id) return index;
 }
 
 // Slot numbers are meaningful only for the original tab order and visible
@@ -83,7 +83,7 @@ function captureTabs(src: TabSource, element: EventTarget | null | undefined) {
   const matches = ws.tabs.map(L.captureTabInstance);
   const visible = shownTabs(src.m, ws).map(({ i }) => i);
   const picked = new Set(src.block);
-  const indexes = src.block ? visible.filter((i) => picked.has(panes[i][0])) : [src.index];
+  const indexes = src.block ? visible.filter((i) => picked.has(ws.tabs[i].id)) : [src.index];
   if (!visible.includes(src.index) || !indexes.includes(src.index) || (src.block && indexes.length !== src.block.length)) return;
 
   const checked = { tabs: ws.tabs, records: useDetachedTabs.getState().records };
@@ -157,9 +157,9 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
     if (!w) return;
     if (!many) rest(x, y, w);
     if (isOutsideWindow(x, y)) return many ? undefined : { kind: 'detach', screenX: screen?.screenX ?? x, screenY: screen?.screenY ?? y };
-    const list = near(strip, '.tab[data-tab]', 'data-tab-pane', x, y, 'x');
+    const list = near(strip, '.tab[data-tab]', 'data-nav', x, y, 'x');
     if (list) {
-      if (list.ids.length !== visible.length || !visible.every((i, n) => w.tabs[i].focused === list.ids[n])) return;
+      if (list.ids.length !== visible.length || !visible.every((i, n) => w.tabs[i].id === list.ids[n])) return;
       const slot = many ? blockSlot(list.boxes, slots, block, x, y, 'x') : insertSlot(list.boxes, visible.indexOf(src.index), x, y, 'x');
       return slot && { kind: 'slot', ...slot, index: visibleSlotToLayoutSlot(slots, slot.index) };
     }
@@ -170,7 +170,7 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
   }
 
   const restore = () => {
-    if (!many && current()) terms.mutate(src.m, (l) => L.focusPane(l, key));
+    if (!many && current()) terms.navigate(src.m, { pane: key });
   };
   trackDrag<TabTarget>(ev, {
     label,

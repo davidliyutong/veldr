@@ -10,12 +10,12 @@ import { startPaneRename, unplacedProgramEntries } from '../../../../renderer/sr
 import { paneMenu } from '../../../../renderer/src/commands/menus';
 import { useStore } from '../../../../renderer/src/state/store';
 import * as L from '../../../../renderer/src/core/layout';
-import { restartArgv, restartTerminal } from '../restart';
+import { restartTerminal } from '../restart';
 
 beforeEach(() => mountResidents(installProgramMenu));
 const session = '0d6e5c3e-6f51-4f6a-9a1d-2b8a4d7f0c11';
 const other = '7a1c0f7e-3b9b-4d7e-8f30-5c9e2d4b6a10';
-const split = { split: 'vertical', ratio: 0.3, children: [{ terminal: 'p1' }, { terminal: 'p2' }] };
+const split = { id: 'pair', split: 'vertical', ratio: 0.3, children: [{ terminal: 'p1' }, { terminal: 'p2' }] };
 let hub: FakeHub;
 const restart = (pane: string) =>
   paneMenu('m', pane)
@@ -33,7 +33,13 @@ beforeEach(async () => {
       FakeHub.term('b'),
       FakeHub.term('p1', { cwd: '/src', argv: ['make', 'watch'], labels: { name: 'build' } }),
       FakeHub.term('p2', { foreground: { pid: 3, name: 'vim' } }),
-      FakeHub.term('p3', { argv: ['claude', '--resume', other], agent: 'claude', agent_session: session, agent_status: 'working' }),
+      FakeHub.term('p3', {
+        argv: ['claude', '--resume', other],
+        agent: 'claude',
+        agent_session: session,
+        agent_session_source: 'pid',
+        agent_status: 'working',
+      }),
     ],
     {
       version: 2,
@@ -69,7 +75,7 @@ it('replaces only the named program in its split before ending the old terminal'
     { method: 'terminal.label', params: { terminal: 't1', labels: { name: 'build' } } },
     { method: 'terminal.kill', params: { terminal: 'p1' } },
   ]);
-  expect(hub.layout('m')!.workspaces[0].tabs[0].root).toEqual({ ...split, children: [{ terminal: 't1' }, { terminal: 'p2' }] });
+  expect(hub.model.layout('m')!.workspaces[0].tabs[0].root).toEqual({ ...split, children: [{ terminal: 't1' }, { terminal: 'p2' }] });
 });
 
 it('asks before stopping active work and resumes only the session the agent actually ran', async () => {
@@ -84,10 +90,11 @@ it('asks before stopping active work and resumes only the session the agent actu
   const pending = restartTerminal('m', 'p3');
   await answerConfirm();
   await pending;
-  expect(calls()).toMatchObject([{ params: { argv: ['claude', '--resume', session] } }, { params: { terminal: 'p3' } }]);
+  expect(calls().map((c) => c.method)).toEqual(['terminal.run', 'terminal.kill']);
+  expect(calls()[0].params.argv).toBeUndefined();
+  await settle();
   expect(hub.layout('m')!.workspaces[0].tabs[1]).toMatchObject({ root: { terminal: 't1' }, name: 'agent' });
-  expect(restartArgv(FakeHub.term('p3', { agent: 'claude' }), ['/usr/local/bin/claude', '--session-id', other])).toEqual(['claude']);
-  expect(restartArgv(FakeHub.term('p3', { agent: 'claude', agent_session: session }), ['zsh'])).toEqual(['zsh']);
+  expect(hub.model.layout('m')!.workspaces[0].tabs[1].root).toMatchObject({ resume: 'claude', session });
 });
 
 it.each(['reconnect', 'pid reuse', 'foreground change'])('drops a pending restart on %s', async (change) => {
@@ -172,11 +179,11 @@ it('replaces the original pane after its tab reorders while confirming restart',
   const pending = restartTerminal('m', 'p3');
   await settle();
   hub.model.mutate('m', (l) => L.moveTab(l, 'work', 1, 0));
-  expect(hub.layout('m')!.workspaces[0].tabs[0].focused).toBe('p3');
+  expect(hub.model.layout('m')!.workspaces[0].tabs[0].focused).toBe('p3');
   await answerConfirm();
   await pending;
   await settle();
   expect(calls()).toMatchObject([{ method: 'terminal.run' }, { method: 'terminal.kill', params: { terminal: 'p3' } }]);
   expect(hub.layout('m')!.workspaces[0].tabs[0]).toMatchObject({ root: { terminal: 't1' }, name: 'agent' });
-  expect(hub.layout('m')!.workspaces[0].tabs[1].root).toEqual(split);
+  expect(hub.model.layout('m')!.workspaces[0].tabs[1].root).toEqual(split);
 });

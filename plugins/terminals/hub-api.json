@@ -36,7 +36,9 @@
     "unknown_machine",
     "upgrade_required"
   ],
-  "capabilities": [],
+  "capabilities": [
+    "terminal.snapshot"
+  ],
   "protocols": {
     "term": {
       "path": "/api/v1/term",
@@ -77,6 +79,7 @@
         "rid",
         "rows",
         "s",
+        "sync",
         "t",
         "terminal"
       ],
@@ -97,7 +100,11 @@
       "binaryFrameKinds": {
         "Automatic": 6,
         "Data": 0,
-        "Resize": 3
+        "Grid": 9,
+        "Output": 8,
+        "Resize": 3,
+        "Snapshot": 7,
+        "Synced": 10
       },
       "errorCodes": [
         "busy",

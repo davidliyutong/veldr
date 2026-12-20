@@ -163,7 +163,7 @@ describe('an agent as a terminal’s program', () => {
     expect(L.selectedWorkspace(model.layout('m')!)!.id).toBe('w1');
     // No agent before the machine sees it: a leaf with an agent but not
     // its program's pid would read as one whose program is gone.
-    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resume: 'claude' });
+    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resumeFor: '100/1', resume: 'claude' });
     // Its pane attaches: the machine confirms the session, and the page
     // types the kind's command into the shell, once.
     const pane = { attached: true, type: vi.fn() };
@@ -187,10 +187,9 @@ describe('an agent as a terminal’s program', () => {
     await settle();
     const record = useTerms.getState().machines.m?.terminals.t1;
     expect(chatTarget(leafOf(model, 't1') as L.TerminalLeaf, record)).toEqual({ kind: 'claude', session: S });
-    // The terminal core starts again: the new terminal asks for the
-    // agent back in that session.
+    // A new shell requires an explicit choice.
     const restored = replaceTerminal(model.layout('m')!, 't1', 't9');
-    expect(resumeSession(restored, 't9')).toEqual({ agent: 'claude', session: S });
+    expect(resumeSession(restored, 't9')).toBeUndefined();
   });
 
   it('takes only a session id and a kind that resumes by it', async () => {
@@ -202,33 +201,34 @@ describe('an agent as a terminal’s program', () => {
 
   it('finds the live terminal whose agent runs a session', async () => {
     await setup([
-      FakeHub.term('b', { agent: 'claude', agent_session: S }),
+      FakeHub.term('b', { agent: 'claude', agent_session: S, agent_session_source: 'pid' }),
       FakeHub.term('c', { agent_session: 'other' }),
       FakeHub.term('d', { agent: 'codex', agent_session: 'other', state: 'finished' }),
     ]);
-    expect(sessionTerminal('m', S)).toBe('b');
-    expect(sessionTerminal('m', 'other')).toBeUndefined();
-    expect(sessionTerminal('m', '')).toBeUndefined();
+    expect(sessionTerminal('m', 'claude', S)).toBe('b');
+    expect(sessionTerminal('m', 'codex', S)).toBeUndefined();
+    expect(sessionTerminal('m', 'claude', 'other')).toBeUndefined();
+    expect(sessionTerminal('m', 'claude', '')).toBeUndefined();
   });
 
-  it('finds the live terminal whose leaf names the session until an agent detected in it quits', async () => {
+  it('does not treat a remembered session as a current binding after launch', async () => {
     const { hub } = await setup();
     const address = await resumeInTerminal('m', 'claude', S, { cwd: DIR });
     await settle();
     // Asked to resume, the agent not seen yet.
-    expect(sessionTerminal('m', S)).toBe(address);
-    expect(sessionTerminal('m', 'other')).toBeUndefined();
+    expect(sessionTerminal('m', 'claude', S)).toBe(address);
+    expect(sessionTerminal('m', 'claude', 'other')).toBeUndefined();
     // The machine sees the agent, without its session yet.
     hub.event('m', 'agent', address!, { agent: 'claude' });
     await settle();
     await settle();
-    expect(sessionTerminal('m', S)).toBe(address);
+    expect(sessionTerminal('m', 'claude', S)).toBeUndefined();
     // It quits: the leaf keeps the session to continue it in a chat, but
     // nothing runs it there.
     hub.event('m', 'agent', address!, { agent: null });
     await settle();
     await settle();
-    expect(sessionTerminal('m', S)).toBeUndefined();
+    expect(sessionTerminal('m', 'claude', S)).toBeUndefined();
   });
 });
 
@@ -269,7 +269,7 @@ describe('a chat continued in a terminal', () => {
     expect(runs(hub)[0].argv).toBeUndefined();
     const ws = model.layout('m')!.workspaces.find((w) => w.id === 'w2')!;
     expect(ws.tabs.map((t) => L.tabPanes(t))).toEqual([['view:v1'], ['t1']]);
-    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resume: 'claude' });
+    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resumeFor: '100/1', resume: 'claude' });
     expect(L.focusedPane(model.layout('m')!)).toBe('t1');
     expect(toasts()).toEqual([]);
   });
@@ -280,7 +280,7 @@ describe('a chat continued in a terminal', () => {
     await continueInTerminal('m', VIEW);
     await settle();
     expect(runs(hub)).toHaveLength(1);
-    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resume: 'codex' });
+    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resumeFor: '100/1', resume: 'codex' });
   });
 
   it('goes by the page’s states of the chat while no chat host serves', async () => {
@@ -294,7 +294,7 @@ describe('a chat continued in a terminal', () => {
     await continueInTerminal('m', VIEW);
     await settle();
     expect(runs(hub)).toEqual([expect.objectContaining({ cwd: DIR })]);
-    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resume: 'codex' });
+    expect(leafOf(model, 't1')).toEqual({ terminal: 't1', session: S, resumeFor: '100/1', resume: 'codex' });
   });
 
   it('starts no terminal unless the host let the session go', async () => {
@@ -330,7 +330,7 @@ describe('a chat continued in a terminal', () => {
     await settle();
     expect(chats.requests).toHaveLength(2);
     // Detected: the next ask goes to the machine and shows t1.
-    hub.event('m', 'agent', 't1', { agent: 'claude' });
+    hub.event('m', 'agent', 't1', { agent: 'claude', agent_session: S, agent_session_source: 'pid' });
     await settle();
     await settle();
     actions.focusPane('m', 'view:v1');
@@ -417,7 +417,10 @@ describe('a chat continued in a terminal', () => {
   });
 
   it('shows the terminal that already runs the session instead of starting another', async () => {
-    const { hub, model } = await setup([FakeHub.term('b', { agent: 'claude', agent_session: S, pid: 300 })], ['b']);
+    const { hub, model } = await setup(
+      [FakeHub.term('b', { agent: 'claude', agent_session: S, agent_session_source: 'pid', pid: 300 })],
+      ['b'],
+    );
     await continueInTerminal('m', VIEW);
     await settle();
     expect(chats.requests.at(-1)).toBe(`POST /api/m/m/p/chat/handoff?chat=${CHAT}`);

@@ -335,7 +335,7 @@ test('sessions from the machine', async () => {
   wantEventSession(d, '', '');
   wantSession(await record(r), '', '');
   expect(r.ws.length).toBe(1);
-  await waitFor('the first stream closed', () => r.sim.detects[0].closed);
+  await waitFor('detection resumed without sessions', () => r.sim.detects[0].closed && r.sim.openDetects().length === 1);
   expect(r.sim.openDetects().map((x) => x.sessions)).toEqual([false]);
 });
 

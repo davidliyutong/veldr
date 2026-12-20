@@ -125,7 +125,7 @@ export const vscodePlugin: PluginDef = {
           syncFocusedPane() {
             const frame = focusedFrame();
             const fr = frame ? useFrames.getState().frames[frame] : undefined;
-            if (fr) terms.mutate(fr.m, (l) => L.focusPane(l, L.codeKey(fr.id)));
+            if (fr) terms.navigate(fr.m, { pane: L.codeKey(fr.id) });
           },
         }),
       ),

@@ -97,7 +97,7 @@ const terminals: Record<string, Record<string, HubTerminalRecord & { cols: numbe
       ...(scene === 'previewPicker'
         ? { agent_session_status: 'ambiguous' }
         : previewScene
-          ? { agent_session: SESSION, agent_session_source: scene === 'previewSplit' ? 'start' : 'pid' }
+          ? { agent_session: SESSION, agent_session_source: scene === 'previewSplit' ? 'user' : 'pid' }
           : {}),
       // Started days ago; its status began minutes ago (the row tells this).
       agent_status_ms: now - 4 * 60_000,
@@ -281,6 +281,7 @@ function fixtureLink(): MobileOpLink {
               () =>
                 r({
                   kind: 'claude',
+                  generation: 'g',
                   candidates: [
                     { id: SESSION, reason: 'open', cwd: '~/webherdr', modified: now - 40_000, title: 'Fix the flaky reconnect test' },
                     {

@@ -1,7 +1,7 @@
 // Render-state reader for libghostty-vt: updates a Frame in place with dirty
 // rows, colors, cursor, selection diffs, graphemes, and resolved cell styles.
 
-import { OUT_OF_SPACE, SUCCESS, type Vt } from '../module';
+import { OUT_OF_SPACE, SUCCESS, type Vt } from '../runtime';
 import {
   F_BLINK,
   F_BOLD,
@@ -68,7 +68,7 @@ export class TerminalRenderState {
   }
 
   /** Brings a frame up to date: dirty rows, cursor, and colors. */
-  update(frame: Frame, cols: number, rows: number, boldIsBright: boolean): boolean {
+  update(frame: Frame, cols: number, rows: number, boldIsBright: boolean, full: boolean): boolean {
     const vt = this.vt;
     const x = (n: string) => vt.fn(n);
     x('ghostty_render_state_update')(this.rs, this.t);
@@ -77,11 +77,13 @@ export class TerminalRenderState {
     const RD = (n: string) => vt.enumValue('GhosttyRenderStateData', n);
     x('ghostty_render_state_get')(this.rs, RD('DIRTY'), p);
     const dirty = dv().getInt32(p, true);
-    let changed = dirty !== vt.enumValue('GhosttyRenderStateDirty', 'FALSE');
+    let changed = full || dirty !== vt.enumValue('GhosttyRenderStateDirty', 'FALSE');
     if (frame.cols !== cols || frame.rows !== rows) {
       frame.cols = cols;
       frame.rows = rows;
       frame.lines = Array.from({ length: rows }, () => newRow(cols));
+      frame.dirty.clear();
+      full = true;
       changed = true;
     }
     // Colors.
@@ -112,6 +114,7 @@ export class TerminalRenderState {
       colors.bg = bg;
       colors.cursor = cursor;
       colors.palette = pal;
+      full = true;
       changed = true;
     }
     // Cursor (update in place to avoid per-frame object allocation).
@@ -145,9 +148,12 @@ export class TerminalRenderState {
     dv().setUint32(slot, this.iter, true);
     x('ghostty_render_state_get')(this.rs, RD('ROW_ITERATOR'), slot);
     const ypos = this.scratch + 72;
-    const nextDirty = x('ghostty_render_state_row_iterator_next_dirty');
-    while (nextDirty(this.iter, ypos)) {
-      const y = dv().getUint16(ypos, true);
+    // Dirty rows are relative to the previous frame. New storage and a
+    // changed palette also need the rows the program did not touch.
+    const next = x(full ? 'ghostty_render_state_row_iterator_next' : 'ghostty_render_state_row_iterator_next_dirty');
+    let row = 0;
+    while (next(this.iter, ypos)) {
+      const y = full ? row++ : dv().getUint16(ypos, true);
       if (y >= frame.rows) continue;
       this.readRow(frame.lines[y], frame.colors.palette, boldIsBright);
       frame.dirty.add(y);

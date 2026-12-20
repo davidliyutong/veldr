@@ -1,31 +1,10 @@
-// What brings a machine's workspaces back after its terminal core started
-// again (a reboot, a stop and start): the tabs with their directories and
-// the coding agents' conversations.
-//
-// The layout document survives the core and names terminals by addresses
-// that are never given twice. A terminal started as one to keep gets a new
-// shell from the core itself, at its address, in the directory it was in.
-// One the core reports finished with the core's own end as the reason is
-// started again by the page that reads the layout first, in the directory
-// it started in, and takes the old one's place.
-//
-// A program is never started again. For an agent that can pick up a
-// conversation, the layout's leaf remembers which agent ran (`agent`, with
-// the `pid` of the terminal's program then) and the session it ran
-// (`session`) when the machine found it from the agent's process; a
-// terminal whose program is another one since has lost it, and the leaf
-// says `resume`. A page that has the terminal attached (shown, or kept
-// while another tab is) takes the request out of the layout and, once that
-// layout is written, types the agent's own command for it into the new
-// shell: of several pages only the one whose write the core took types.
-// The command is the agent kind's (conversation/kinds.ts), never text of
-// the document, which any client of the machine writes: the session's by
-// its id when the machine confirmed that session for the terminal's
-// directory (confirmSession), else the directory's latest.
+// A replacement shell offers the last confirmed session (recover). Only
+// an explicit selection or transfer requests a command (resume). The
+// versioned layout claim lets at most one attached pane submit it.
 import * as L from './layout';
-import { CORE_ENDED, isLive, type TerminalRecord } from '@workspace/terminal/protocol';
-import { agentOf, agentSession, UNAMBIGUOUS_SESSION_SOURCES } from '../lib/machine';
-import { agentKind, isSessionId, resumeCommand } from '@workspace/client-core/agents';
+import { CORE_ENDED, isLive, runningProgram, type RunningProgram, type TerminalRecord } from '@workspace/terminal/protocol';
+import { agentOf, confirmedAgentSession } from '../lib/machine';
+import { agentKind, isSessionIdFor, resumeCommand, type SessionRef } from '@workspace/client-core/agents';
 import { jsonBody } from '../lib/api';
 
 /** How long a terminal is without its agent before the layout forgets it:
@@ -33,8 +12,6 @@ import { jsonBody } from '../lib/api';
  * before the connection does. */
 export const AGENT_FORGET_MS = 30_000;
 
-/** How long a page waits for the machine to confirm a session before it
- * continues the directory's latest conversation instead. */
 export const RESOLVE_TIMEOUT_MS = 3_000;
 
 /** Whether a terminal ended because its core or its machine did, not its program. */
@@ -59,23 +36,10 @@ export function missingOnEmptyCore(layout: L.Layout, records: readonly TerminalR
   return L.layoutTerminals(layout);
 }
 
-/** Whether an agent can be brought back: its kind continues the
- * directory's latest conversation (continueLatest). */
-const resumable = (agent: unknown): agent is string => typeof agent === 'string' && resumeCommand(agent) !== undefined;
+const resumable = (agent: unknown): agent is string => typeof agent === 'string' && !!agentKind(agent)?.resumeById?.length;
 
-/** How the machine finds a session from the agent's own process, by a
- * confident heuristic or as the user chose it (agentproto's
- * SessionFrom*): the sources a leaf remembers. A guess (the newest session
- * of the agent's directory) may be another terminal's, and a source this
- * page does not know is taken as one. */
-const REMEMBERED_SOURCES: ReadonlySet<string> = UNAMBIGUOUS_SESSION_SOURCES;
-
-/** The session of a terminal's agent that its leaf may remember: the
- * record's, when the machine found it from the agent's process and not by
- * a guess. */
 export function rememberedSession(r: TerminalRecord | undefined): string | undefined {
-  const s = agentSession(r);
-  return s && REMEMBERED_SOURCES.has(s.source) ? s.id : undefined;
+  return confirmedAgentSession(r)?.session;
 }
 
 function without(leaf: L.TerminalLeaf, ...fields: string[]): L.TerminalLeaf {
@@ -84,15 +48,19 @@ function without(leaf: L.TerminalLeaf, ...fields: string[]): L.TerminalLeaf {
   return next;
 }
 
-/** The layout with what its live terminals' leaves remember brought up to
- * date: the agent running in each with its session, and `resume` where the
- * program the agent ran in is gone. The session follows the record's
- * (a /clear starts another); a record that names none, or only a guess,
- * leaves the leaf's as it is unless the leaf remembered another agent: a
- * new agent's tab carries the session it started the agent with before any
- * record does. gone(address) says whether a terminal has been without its
- * agent for AGENT_FORGET_MS: the agent and its session are forgotten then.
- * The same layout when nothing changed. */
+// Never carry pending input across a shell replacement. A restart event
+// also invalidates the request when a PID and creation time are reused.
+const shellKey = (program: RunningProgram) => `${program.pid}/${program.started ?? ''}`;
+export function withResume(layout: L.Layout, address: string, ref: SessionRef, program: RunningProgram | undefined): L.Layout {
+  return L.mapTerminals(layout, (leaf) => {
+    if (leaf.terminal !== address || leaf.resume !== undefined) return leaf;
+    const next = { ...without(leaf, 'recover', 'agent', 'pid'), session: ref.id };
+    return program ? { ...next, resume: ref.kind, resumeFor: shellKey(program) } : { ...next, recover: ref.kind };
+  });
+}
+
+/** Losing detection preserves a hint for manual recovery only. A running
+ * agent's identity always comes from the current terminal record. */
 export function rememberAgents(
   layout: L.Layout,
   record: (address: string) => TerminalRecord | undefined,
@@ -101,40 +69,44 @@ export function rememberAgents(
 ): L.Layout {
   return L.mapTerminals(layout, (leaf) => {
     const r = record(leaf.terminal);
-    if (!r || !isLive(r) || typeof r.pid !== 'number') return leaf;
-    if (resumable(leaf.agent) && (leaf.pid !== r.pid || restarted?.(leaf.terminal)))
-      return { ...without(leaf, 'agent', 'pid'), resume: leaf.agent };
+    const program = runningProgram(r);
+    if (!program) return leaf;
+    if (resumable(leaf.resume) && (leaf.resumeFor !== shellKey(program) || restarted?.(leaf.terminal))) {
+      return { ...without(leaf, 'resume', 'resumeFor'), recover: leaf.resume };
+    }
+    if (resumable(leaf.agent) && (leaf.pid !== program.pid || restarted?.(leaf.terminal)))
+      return { ...without(leaf, 'agent', 'pid', 'resume'), recover: leaf.agent };
+    // A reconnect snapshot may still include the previous agent's activity
+    // during the hub's redetection grace. It cannot consume the offer.
+    if (
+      leaf.recover &&
+      r?.restored_shell &&
+      !rememberedSession(r) &&
+      (program.foreground === undefined || program.foreground === program.pid)
+    )
+      return leaf;
     const agent = agentOf(r);
     if (resumable(agent)) {
-      const kept = leaf.agent === undefined || leaf.agent === agent ? leaf.session : undefined;
+      const previous = leaf.agent ?? leaf.recover ?? leaf.resume;
+      const kept = previous === undefined || previous === agent ? leaf.session : undefined;
       const session = rememberedSession(r) ?? kept;
-      if (leaf.agent === agent && leaf.pid === r.pid && leaf.session === session) return leaf;
-      const next: L.TerminalLeaf = { ...without(leaf, 'resume', 'session'), agent, pid: r.pid };
+      if (leaf.agent === agent && leaf.pid === program.pid && leaf.session === session) return leaf;
+      const next: L.TerminalLeaf = { ...without(leaf, 'resume', 'resumeFor', 'recover', 'session'), agent, pid: program.pid };
       return session === undefined ? next : { ...next, session };
     }
     return leaf.agent !== undefined && gone(leaf.terminal) ? without(leaf, 'agent', 'pid', 'session') : leaf;
   });
 }
 
-/** A session a terminal's leaf asks to resume by its id: when it asks for
- * its agent back, the agent's kind resumes a session by its id, and the
- * leaf's session is a session id. Undefined otherwise, when only the
- * directory's latest conversation can be asked for. */
 export function resumeSession(layout: L.Layout, address: string): { agent: string; session: string } | undefined {
   const leaf = L.findLeaf(layout, address);
   if (!leaf || !L.isTerminalLeaf(leaf)) return undefined;
   const { resume: agent, session } = leaf;
-  if (!resumable(agent) || !agentKind(agent)?.resumeById?.length || !isSessionId(session)) return undefined;
+  if (!resumable(agent) || !isSessionIdFor(agent, session)) return undefined;
   return { agent, session };
 }
 
-/** The command to type into a terminal that asks for its agent back, and
- * the layout without the request; undefined when it asks for none. The
- * command resumes the leaf's session by its id only when confirmed names
- * that agent and that session (what the machine confirmed for the
- * terminal's directory, confirmSession), else it continues the directory's
- * latest; there is none for a `resume` that names no agent that can be
- * brought back. */
+/** A failed confirmation returns the request to the recovery notice. */
 export function takeResume(
   layout: L.Layout,
   address: string,
@@ -142,22 +114,26 @@ export function takeResume(
 ): { layout: L.Layout; command?: string } | undefined {
   const leaf = L.findLeaf(layout, address);
   if (!leaf || !L.isTerminalLeaf(leaf) || leaf.resume === undefined) return undefined;
-  const byId = confirmed && confirmed.agent === leaf.resume && confirmed.session === leaf.session ? confirmed.session : undefined;
-  const command = resumable(leaf.resume) ? resumeCommand(leaf.resume, byId) : undefined;
-  return { layout: L.mapTerminals(layout, (x) => (x.terminal === address ? without(x, 'resume') : x)), command };
+  if (confirmed && (confirmed.agent !== leaf.resume || confirmed.session !== leaf.session)) return undefined;
+  const command = confirmed && resumeCommand(confirmed.agent, confirmed.session);
+  return {
+    layout: L.mapTerminals(layout, (x) => {
+      if (x.terminal !== address) return x;
+      const next = without(x, 'resume', 'resumeFor', 'recover');
+      return !command && resumable(x.resume) ? { ...next, recover: x.resume } : next;
+    }),
+    command,
+  };
 }
 
-/** The layout with a terminal started in place of one that ended with its
- * core: the leaf has the new address, says which terminal it took the
- * place of (`before`), keeps how its pane shows it and its session, and
- * asks for its agent back. The same layout when the old one is no longer
- * in it. */
+/** A replacement never inherits permission to type into the original program. */
 export function replaceTerminal(layout: L.Layout, old: string, address: string): L.Layout {
   return L.mapTerminals(layout, (leaf) => {
     if (leaf.terminal !== old) return leaf;
-    const next: L.TerminalLeaf = { ...without(leaf, 'agent', 'pid', 'before'), terminal: address };
+    const next: L.TerminalLeaf = { ...without(leaf, 'agent', 'pid', 'before', 'resume', 'resumeFor'), terminal: address };
     if (L.isAddress(old)) next.before = old;
-    return resumable(leaf.agent) ? { ...next, resume: leaf.agent } : next;
+    const kind = leaf.agent ?? leaf.resume;
+    return resumable(kind) ? { ...next, recover: kind } : next;
   });
 }
 
@@ -182,7 +158,7 @@ const RESOLVE_RETRY_MS = 200;
  * request is made for a session that is not a session id or an agent that
  * does not resume one by its id. Never rejects. */
 export function confirmSession(m: string, agent: string, session: string, cwd: string | undefined): Promise<boolean> {
-  if (!isSessionId(session) || !resumable(agent) || !agentKind(agent)?.resumeById?.length || !askableDirectory(cwd)) {
+  if (!resumable(agent) || !isSessionIdFor(agent, session) || !askableDirectory(cwd)) {
     return Promise.resolve(false);
   }
   return new Promise((done) => {

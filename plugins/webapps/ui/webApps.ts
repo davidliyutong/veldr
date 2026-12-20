@@ -1,19 +1,19 @@
-// @state web-catalog | Built-in hub, window and configuration digest | replacement, missing digest or conflicting save | refresh from the hub before saving | never infer profile deletion from a missing entry | Verified Web App catalog
+// @state web-catalog | Desktop shell, window and configuration digest | replacement, missing digest or conflicting save | refresh from the shell before saving | never infer profile deletion from a missing entry | Verified Web App catalog
 // @state-input web-profiles | Changes to the shared document retire stale whole-document writes
 // Desktop Web Apps & Browser Identity Pools client store, helpers, and
 // 4-step delete-profile flow (docs/features/45-web-apps.md).
 //
-// Definitions live on the built-in Hub (/api/ui/web-apps, desktop-only) and
-// layout views store ONLY IDs (`app`, `profile?`) — never URLs or titles for
-// App tabs.
+// Definitions are this computer's, kept by the desktop shell
+// (host().profiles), whichever hub the window shows; layout views store ONLY
+// IDs (`app`, `profile?`) — never URLs or titles for App tabs.
 
 import { create } from 'zustand';
 import { actions, current } from '@host/workspace';
 import { captureView } from '@host/actionContext';
 import { confirmDialog } from '@workspace/ui/dialogState';
-import { host, hostCaps } from '@host/desktop';
+import { host, hostCaps, type WebAppsCatalogSnapshot } from '@host/desktop';
 import { t } from '@host/i18n';
-import { answer, ApiError, failureOf, jsonInit, request } from '@host/http';
+import { ApiError, makeErrorText } from '@host/http';
 import { listReader } from '@host/listReader';
 import { safeWebUrl } from '@workspace/client-core/webUrl';
 import { useStore } from '@host/windowState';
@@ -29,6 +29,7 @@ import {
   ID_RE as WEBAPPS_ID_RE,
   WEBAPPS_VERSION,
   DEFAULT_WEB_APP_USER_AGENT,
+  boundedWebAppUrl,
   webAppName,
   type WebAppUserAgent,
 } from '../shared/contract.ts';
@@ -43,6 +44,8 @@ export {
 
 /** Settings core page id for "Web Apps & Profiles". */
 export const WEBAPPS_PAGE = 'webapps';
+/** The Web Apps panel: a section of the left sidebar (its one place). */
+export const WEBAPPS_PANEL = 'webapps';
 
 /** Preset profile swatch colors offered in the profile editor. */
 export const PROFILE_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'] as const;
@@ -61,7 +64,7 @@ export interface WebApp {
   newTabMenu?: false;
 }
 
-/** An app with its fields as the hub stores them: the default user agent,
+/** An app with its fields as the catalog stores them: the default user agent,
  * the `auto` icon and being in the new-tab menu are no fields, and a user
  * agent needs a profile. */
 export function normalizeWebApp(app: WebApp): WebApp {
@@ -73,7 +76,7 @@ export function normalizeWebApp(app: WebApp): WebApp {
   return out;
 }
 
-/** The user agent the apps of `profile` have (the first one's; the hub keeps them equal). */
+/** The user agent the apps of `profile` have (the first one's; the catalog keeps them equal). */
 export function profileUserAgent(profile: string | undefined, apps: readonly WebApp[], exceptApp?: string): WebAppUserAgent {
   if (!profile) return DEFAULT_WEB_APP_USER_AGENT;
   const other = apps.find((a) => a.profile === profile && a.id !== exceptApp);
@@ -111,7 +114,10 @@ export class WebAppsError extends ApiError {
   }
 }
 
-const failure = failureOf((code, message) => new WebAppsError(code, message));
+const conflict = () => new WebAppsError('web_apps_conflict', t('webapps.conflict'));
+
+// The shell answers codes: each has its text (errorText).
+makeErrorText(WebAppsError, 'webapps.error', { special: (e) => (e.code === 'web_apps_conflict' ? t('webapps.conflict') : undefined) });
 
 interface StoreState {
   apps: WebApp[];
@@ -147,9 +153,6 @@ function pruneDeletedProfiles(prev: Record<string, true>, profiles: readonly Web
   return next ?? prev;
 }
 
-/** The built-in Hub's route of Web Apps & Profiles (desktop-only). */
-const WEBAPPS_URL = '/api/ui/web-apps';
-
 // Recreating an identical profile restores the digest, but advances the revision.
 function sameCatalog(base: Pick<WebAppsState, 'digest' | 'rev'>) {
   const current = useWebApps.getState();
@@ -174,11 +177,12 @@ function clearCatalog() {
 }
 
 const catalog = listReader(
-  async (signal) => {
-    const r = await fetch(WEBAPPS_URL + '?cleanup=explicit', { cache: 'no-store', signal });
-    return r.status === 404 ? null : answer<WebAppsState>(r, failure);
+  async (): Promise<WebAppsCatalogSnapshot> => {
+    const r = await host().profiles.catalog();
+    if (!r.ok) throw new WebAppsError(r.error, r.error);
+    return r.catalog;
   },
-  (data) => (data ? publishCatalog(data) : clearCatalog()),
+  (data) => publishCatalog(data),
   () => {
     // Preserve drafts and the last display, but withdraw permission to save.
     if (useWebApps.getState().loaded) useWebApps.setState({ refreshFailed: true, digest: undefined });
@@ -206,34 +210,22 @@ export async function loadWebApps(opts?: { fresh?: boolean }): Promise<boolean> 
   return !!(await catalog.load(opts?.fresh).catch(() => undefined));
 }
 
-/** Saves the full Web Apps & Profiles document via PUT /api/ui/web-apps and
- * synchronizes the main process's profile partition whitelist immediately. */
+/** Saves the full Web Apps & Profiles document over the catalog base was
+ * read from; the shell's profile whitelist follows before it answers. */
 export async function saveWebApps(doc: WebAppsDoc, base = useWebApps.getState(), deleteProfile?: string): Promise<WebAppsState> {
-  if (!sameCatalog(base)) throw new WebAppsError('web_apps_conflict', t('webapps.conflict'));
+  if (!sameCatalog(base) || !base.digest) throw conflict();
   const epoch = catalogEpoch;
-  const r = await request(
-    WEBAPPS_URL,
-    jsonInit('PUT', { ...doc, digest: base.digest, rev: deleteProfile ? base.rev : undefined, deleteProfile }),
-  );
-  if (r.status === 409) {
+  const r = await host().profiles.saveCatalog({ ...doc, digest: base.digest, ...(deleteProfile ? { rev: base.rev, deleteProfile } : {}) });
+  if (!r.ok) {
+    if (r.error !== 'web_apps_conflict') throw new WebAppsError(r.error, r.error);
     await loadWebApps({ fresh: true });
-    throw new WebAppsError('web_apps_conflict', t('webapps.conflict'));
+    throw conflict();
   }
-  const next = await answer<WebAppsState>(r, failure);
-  if (epoch !== catalogEpoch || (!sameCatalog(base) && !sameCatalog(next))) {
-    throw new WebAppsError('web_apps_conflict', t('webapps.conflict'));
-  }
+  const next = r.catalog;
+  if (epoch !== catalogEpoch || (!sameCatalog(base) && !sameCatalog(next))) throw conflict();
   catalogEpoch++;
   catalog.reset();
   publishCatalog(next, deleteProfile);
-  const profilesPort = host().profiles;
-  if (profilesPort.available) {
-    try {
-      await profilesPort.syncProfiles();
-    } catch {
-      // Main process will refresh on next event if sync failed transiently.
-    }
-  }
   return next;
 }
 
@@ -280,7 +272,7 @@ export async function removeWebApps(list: readonly WebApp[]): Promise<void> {
 export async function renameWebApp(app: WebApp, name: string): Promise<void> {
   const now = useWebApps.getState();
   const currentApp = now.apps.find((a) => a.id === app.id);
-  if (!currentApp || currentApp.name !== app.name) throw new WebAppsError('web_apps_conflict', t('webapps.conflict'));
+  if (!currentApp || currentApp.name !== app.name) throw conflict();
   await saveWebApps({ version: WEBAPPS_VERSION, apps: withAppSaved(now.apps, { ...currentApp, name }), profiles: now.profiles });
 }
 
@@ -344,12 +336,12 @@ export function validateWebAppName(raw: string): string | undefined {
   return webAppName(raw).value;
 }
 
-/** Validates a Web App URL (http/https, no embedded credentials, not this hub's own address). */
+/** Validates a Web App URL (http/https, no embedded credentials, not the app's own address). */
 export function validateWebAppUrl(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-  return safeWebUrl(normalized);
+  return boundedWebAppUrl(safeWebUrl(normalized));
 }
 
 export function resolveApp(appId: string, apps: readonly WebApp[] = useWebApps.getState().apps): WebApp | undefined {
@@ -502,7 +494,7 @@ export async function deleteProfileWithFlow(profileId: string): Promise<boolean>
     affectedTabs.length !== findOpenTabsForProfile(profileId).length ||
     !affectedTabs.every((tab) => tab.target.current())
   )
-    throw new WebAppsError('web_apps_conflict', t('webapps.conflict'));
+    throw conflict();
 
   // Inherited tabs need to show the deleted profile instead of opening Default.
   for (const tab of affectedTabs) {

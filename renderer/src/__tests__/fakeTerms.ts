@@ -19,7 +19,8 @@ import {
   type MachineTransport,
   type UnusableCode,
 } from '../lib/machine';
-import type { Layout } from '../core/layout';
+import { parseLayout, type Layout } from '../core/layout';
+import { isSharedLayout } from '@workspace/hub-contract/layout';
 import { layoutOf, termTab, viewTab, workspaceOf } from './layoutFixtures';
 
 export interface FakeMachine {
@@ -183,14 +184,14 @@ export class FakeHub {
   async mount(...list: MachineState[]) {
     const prior = terms;
     const snapshot = useTerms.getState();
-    const { machines, machinesLoaded, order, machineId, workspaceId, connected } = useStore.getState();
+    const { machines, machinesLoaded, order, machineId, connected } = useStore.getState();
     const model = this.install();
     const release = () => {
       if (terms !== model) return;
       try {
         model.connection.close();
       } finally {
-        useStore.setState({ machines, machinesLoaded, order, machineId, workspaceId, connected });
+        useStore.setState({ machines, machinesLoaded, order, machineId, connected });
         setTermModel(prior);
         useTerms.setState(snapshot);
       }
@@ -214,8 +215,10 @@ export class FakeHub {
     this.push({ t: 'event', m, type, terminal, data });
   }
 
+  /** Committed structure as seen by a fresh device. Use model.layout for this window's choices. */
   layout(m: string): Layout | undefined {
-    return this.machines.get(m)?.layout as Layout | undefined;
+    const value = this.machines.get(m)?.layout;
+    return value == null ? undefined : parseLayout(value);
   }
 
   /** Pause the next layout write before its version check. */
@@ -251,6 +254,7 @@ export class FakeHub {
           case 'doc.get':
             return res({ name: 'layout', version: fm.version, value: fm.layout ?? null });
           case 'doc.set':
+            if (params.name === 'layout' && !isSharedLayout(params.value)) return fail('usage');
             if (params.version !== fm.version) return fail('conflict');
             fm.version++;
             fm.layout = JSON.parse(JSON.stringify(params.value));

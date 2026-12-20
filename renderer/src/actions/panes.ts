@@ -10,7 +10,7 @@ import { useWindowUI, useStore } from '../state/store';
 import { takeClosed, type ClosedRecord } from '../workbench/closedPanes';
 import { captureTab } from '../workbench/layoutTarget';
 import { captureWrite } from '../state/writeContext';
-import { clearMulti, tabId } from '../workbench/multiSelect';
+import { clearMulti } from '../workbench/multiSelect';
 import { t } from '../i18n';
 import { newWorkspaceDialog } from '@workspace/ui/dialogState';
 import {
@@ -19,7 +19,6 @@ import {
   withReviewedClose,
   current,
   focusDom,
-  focusPaneInLayout,
   paneDirectory,
   report,
   tabsAt,
@@ -122,7 +121,7 @@ export function createPaneActions(self: PaneActionDeps) {
       const leaf = shown && L.findLeaf(shown, pane);
       if (!leaf || terms.presentationKey(m, pane) !== pane) return;
       const matches = (l: L.Layout) => L.samePane(leaf, L.findLeaf(l, pane));
-      terms.mutate(m, (l) => (matches(l) ? focusPaneInLayout(l, pane) : l));
+      terms.navigate(m, { pane });
       const layout = terms.layout(m);
       if (!layout || !matches(layout)) return;
       const cwd = paneDirectory(m, leaf);
@@ -289,7 +288,7 @@ export function createPaneActions(self: PaneActionDeps) {
       });
     },
 
-    /** Closes the tabs holding these panes (one each, of one workspace):
+    /** Closes the named tabs of one workspace:
      * one Undo Close brings them all back. Closing several that end
      * terminals asks first, naming what ends (confirmBulkClose), unless the
      * user held the menu item that said so (`held`). */
@@ -318,7 +317,7 @@ export function createPaneActions(self: PaneActionDeps) {
     },
 
     /** The tabs of a workspace beside one, as closeTabsBeside closes them
-     * (each by its first pane): every other one (others), those after it
+     * (by id): every other one (others), those after it
      * (right) or before it (left); pinned and detached tabs stay. */
     tabsBeside(m: string, ws: string, index: number, which: 'others' | 'right' | 'left'): string[] {
       const w = terms.presented(m)?.workspaces.find((x) => x.id === ws);
@@ -331,7 +330,7 @@ export function createPaneActions(self: PaneActionDeps) {
             !detachedRecordForTab(m, tab, records) &&
             (which === 'others' ? i !== index : which === 'right' ? i > index : i < index),
         )
-        .map((tab) => L.tabPanes(tab)[0]);
+        .map((tab) => tab.id);
     },
 
     /** Closes every tab of a workspace but one (others), those after it
@@ -357,7 +356,7 @@ export function createPaneActions(self: PaneActionDeps) {
       terms.editTab(m, ws, index, (l, i) => L.pinTab(l, ws, i, pinned));
     },
 
-    /** Moves the tabs holding these panes to the end of another workspace
+    /** Moves the named tabs to the end of another workspace
      * (a new one: create), which is shown with the last of them; Undo puts
      * them back where they were. */
     moveTabsToWorkspace(m: string, keys: string[], target: string, create?: { name: string; cwd: string }) {
@@ -404,7 +403,7 @@ export function createPaneActions(self: PaneActionDeps) {
         kind: 'tab',
         m,
         ws,
-        id: tabId(tab),
+        id: tab.id,
         save(name) {
           const now = locate();
           if (now === undefined || !writable()) return;

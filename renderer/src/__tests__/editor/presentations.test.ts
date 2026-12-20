@@ -34,7 +34,7 @@ async function setup(layout = tabs(view('one')), terminals: string[] = []) {
   const fm = hub.machine(
     'm',
     terminals.map((t) => FakeHub.term(t)),
-    layout,
+    L.sharedLayout(layout),
   );
   await hub.mount(readyMachine('m'));
   const { copy, release } = workingCopies.acquire({ uri: fileCopyUri('m', '/a'), path: '/a', m: 'm', name: 'a' }, 'view:one');
@@ -43,7 +43,8 @@ async function setup(layout = tabs(view('one')), terminals: string[] = []) {
   release();
   const model = hub.model;
   const update = async (next: unknown) => {
-    fm.layout = next;
+    const parsed = L.readLayoutDocument(next);
+    fm.layout = parsed.kind === 'complete' ? L.sharedLayout(parsed.layout) : next;
     hub.event('m', 'doc', '', { name: 'layout', version: ++fm.version });
     await settle();
   };
@@ -143,7 +144,7 @@ it('settles the submitted close even when the next write in its batch fails', as
 it('does not authorize discard from a close coalesced away before dispatch', async () => {
   const { hub, model, copy, held } = await setup(tabs(view('one'), view('two', '/b')));
   const sent = hub.holdLayoutWrite();
-  model.mutate('m', (l) => L.focusPane(l, 'view:two'));
+  model.mutate('m', (l) => L.renameTab(l, 'wwwwwwww', 1, 'second'));
   const reply = await sent;
   const close = model.closePresentations('m', ['view:one']);
   model.mutate('m', (l) => L.openPane(l, { view: view('one') }));

@@ -309,8 +309,14 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       clearData(target) {
         return shell.profiles?.clearData ? shell.profiles.clearData(target) : Promise.resolve(false);
       },
-      syncProfiles() {
-        return shell.profiles ? shell.profiles.sync() : Promise.resolve({ ok: false, profiles: [] });
+      catalog() {
+        return shell.profiles ? shell.profiles.catalog() : Promise.resolve({ ok: false, error: 'unavailable' });
+      },
+      saveCatalog(request) {
+        return shell.profiles ? shell.profiles.saveCatalog(request) : Promise.resolve({ ok: false, error: 'unavailable' });
+      },
+      onCatalogChanged(fn) {
+        return shell.profiles?.onCatalogChanged ? shell.profiles.onCatalogChanged(fn) : noop;
       },
       appIcons() {
         return shell.profiles?.appIcons ? shell.profiles.appIcons() : Promise.resolve({ icons: [] });

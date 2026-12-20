@@ -1,5 +1,5 @@
 import { test, expect } from '../harness/fixtures';
-import { leafTerminals, type Layout } from '../harness/term';
+import { leafTerminals, TermClient, type Layout } from '../harness/term';
 import { byAddress, cdInTerminal, focusTerminal, newTerminalTab, run, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 
@@ -69,4 +69,40 @@ test('workspaces come back after the terminal core stops and starts again', asyn
   await tabs.first().click();
   await expect(app.locator('.pane-header')).toHaveCount(2);
   await focusTerminal(app);
+});
+
+test('a hub restart preserves the local tab and pane without another layout write', async ({ app, instance, term }) => {
+  await newTerminalTab(app);
+  await terminalOfPane(term, 1);
+  await newTerminalTab(app);
+  await terminalOfPane(term, 2);
+  await app.getByRole('button', { name: 'Split Right' }).first().click();
+  const address = await terminalOfPane(term, 3);
+  const focused = app.locator('.pane:not(.kept):has(> .pane-header.focused)');
+  await expect(focused).toHaveAttribute('data-pane', address);
+  const read = (client: TermClient) => client.call<{ version: number; value: Layout }>('doc.get', { name: 'layout' });
+  const before = await waitFor(
+    async () => {
+      const doc = await read(term);
+      return shape(doc.value)[0]?.[1]?.terminals.includes(address) ? doc : undefined;
+    },
+    { what: 'the split saved before restarting the hub' },
+  );
+  term.close();
+  await instance.stopHub(false);
+  const restarted = await instance.again();
+  try {
+    const next = new TermClient(restarted);
+    try {
+      await expect(app.locator('.statusbar .conn.on')).toBeVisible({ timeout: 45_000 });
+      await expect(focused).toHaveAttribute('data-pane', address);
+      await focusTerminal(app);
+      await run(app, next, address, 'echo resumed-$((6*7))', /^resumed-42$/m);
+      expect(await read(next)).toEqual(before);
+    } finally {
+      next.close();
+    }
+  } finally {
+    await restarted.stopHub();
+  }
 });

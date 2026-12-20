@@ -100,8 +100,12 @@ export const channels = {
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
   /** main page → shell, answered: clear a profile's site data ('' the Default one). */
   profilesClearData: HOST_ENDPOINTS['profiles.clearData'].channel,
-  /** page → shell, answered: refresh profile whitelist from built-in Hub /api/ui/web-apps. */
-  profilesSync: HOST_ENDPOINTS['profiles.sync'].channel,
+  /** page → shell, answered: this computer's Web Apps catalog. */
+  profilesCatalog: HOST_ENDPOINTS['profiles.catalog'].channel,
+  /** page → shell, answered: save a whole Web Apps document over the catalog read. */
+  profilesSaveCatalog: HOST_ENDPOINTS['profiles.saveCatalog'].channel,
+  /** shell → page: the Web Apps catalog changed (its revision). */
+  profilesCatalogChanged: HOST_ENDPOINTS['profiles.catalogChanged'].channel,
   /** page → shell, answered: every Web App's detected icon. */
   profilesAppIcons: HOST_ENDPOINTS['profiles.appIcons'].channel,
   /** shell → page: a Web App's detected icon changed. */

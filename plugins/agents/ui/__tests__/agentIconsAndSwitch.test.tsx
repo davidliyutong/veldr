@@ -51,7 +51,8 @@ describe('Colored vector SVG agent icons', () => {
       ['claude', 'var(--usage-claude)'],
       ['codex', 'var(--usage-codex)'],
       ['agy', 'var(--usage-antigravity)'],
-      ['kimi', 'var(--usage-kimi)'],
+      // Kimi's mark is black or white; its charts keep --usage-kimi.
+      ['kimi', 'var(--fg)'],
       ['grok', 'var(--usage-grok)'],
       ['opencode', 'var(--usage-opencode)'],
       ['pi', 'var(--usage-pi)'],

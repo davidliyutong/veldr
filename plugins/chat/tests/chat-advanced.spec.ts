@@ -50,7 +50,7 @@ async function openAnotherChat(page: Page, instance: Instance): Promise<Locator>
   const prevTabs = await page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab').count();
   const prevChats = (await chats(instance)).length;
   await page.locator('[data-new-tab-kinds]').first().click();
-  await page.getByRole('menuitem', { name: 'Kimi Code Chat' }).click();
+  await page.getByRole('menuitem', { name: 'Kimi Code', exact: true }).click();
   await expect(page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab')).toHaveCount(prevTabs + 1);
   await waitFor(async () => (await chats(instance)).length === prevChats + 1, { what: 'new chat created on host' });
   const pane = chatPane(page);

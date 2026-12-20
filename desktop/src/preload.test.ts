@@ -256,7 +256,8 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     assert.equal(det.detached, true);
     assert.deepEqual(Object.keys(det).sort(), expectedDetached);
     assert.equal('deletePartition' in det.profiles!, false, 'detached windows cannot delete profile partitions');
-    assert.equal(typeof det.profiles!.sync, 'function');
+    assert.equal(typeof det.profiles!.catalog, 'function');
+    assert.equal(typeof det.profiles!.saveCatalog, 'function');
     assert.ok(det.vscode);
     assert.equal('titlebar' in det, false);
     assert.equal('privacy' in det, false);
@@ -641,7 +642,8 @@ test('Step 2 native browser, profiles, and isolated VS Code preload bridges vali
   sent.length = 0;
   answers.set(channels.browserCreate, { ok: true });
   answers.set(channels.browserDevtools, true);
-  answers.set(channels.profilesSync, { ok: true, profiles: ['work'] });
+  const catalog = { version: 1, apps: [], profiles: [{ id: 'work', name: 'Work', color: 'blue' }], rev: 1, digest: 'f'.repeat(64) };
+  answers.set(channels.profilesCatalog, { ok: true, catalog });
   answers.set(channels.profilesDeletePartition, true);
   answers.set(channels.vscodeOpen, true);
 
@@ -658,7 +660,9 @@ test('Step 2 native browser, profiles, and isolated VS Code preload bridges vali
   shell.browser!.setShortcuts!(['cmd+l', 'ctrl+shift+p']);
   shell.browser!.setShortcuts!(Array(65).fill('cmd+l')); // exceeds 64 cap -> dropped
 
-  assert.deepEqual(await shell.profiles!.sync(), { ok: true, profiles: ['work'] });
+  assert.deepEqual(await shell.profiles!.catalog(), { ok: true, catalog });
+  // A document that is not one drops before IPC.
+  assert.deepEqual(await shell.profiles!.saveCatalog({ ...catalog, version: 2 } as never), { ok: false, error: 'unavailable' });
   assert.equal(await shell.profiles!.deletePartition!({ profileId: '../escape', removalId: 'a'.repeat(64) }), false);
   assert.equal(await shell.profiles!.deletePartition!({ profileId: 'work', removalId: 'a'.repeat(64) }), true);
 
@@ -667,7 +671,7 @@ test('Step 2 native browser, profiles, and isolated VS Code preload bridges vali
 
   assert.deepEqual(
     invoked.map((i) => i.channel),
-    [channels.browserCreate, channels.browserDevtools, channels.profilesSync, channels.profilesDeletePartition, channels.vscodeOpen],
+    [channels.browserCreate, channels.browserDevtools, channels.profilesCatalog, channels.profilesDeletePartition, channels.vscodeOpen],
   );
   assert.deepEqual(
     sent.map((s) => s.channel),

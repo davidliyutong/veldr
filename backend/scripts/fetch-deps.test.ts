@@ -105,8 +105,8 @@ describe('submodule release pins', () => {
 
   test('a digest mismatch and both forms of oversize download leave the cache untouched', async () => {
     const cacheDir = tempDir('deps-stream-');
-    const rel = ALL_SUBMODULES.vt;
-    const art = rel.artifacts.wasm!;
+    const rel = ALL_SUBMODULES.encoder;
+    const art = rel.artifacts[ENCODER_PLATFORMS[0]]!;
     const url = depUrlOf(rel, art);
     const data = new Uint8Array(101);
     const download = (source: ReturnType<typeof streamSource>) =>
@@ -119,9 +119,9 @@ describe('submodule release pins', () => {
 
   test('a GitHub asset redirect keeps one deadline, checks each address and publishes a verified cache entry once', async () => {
     const cacheDir = tempDir('deps-release-');
-    const rel = ALL_SUBMODULES.vt;
+    const rel = ALL_SUBMODULES.encoder;
     const data = Buffer.from('archive');
-    const art = { ...rel.artifacts.wasm!, sha256: sha256(data) };
+    const art = { ...rel.artifacts[ENCODER_PLATFORMS[0]]!, sha256: sha256(data) };
     const signed = 'https://release-assets.githubusercontent.com/release?sig=secret-token';
     const hosts: string[] = [];
     const requests: string[] = [];
@@ -157,8 +157,8 @@ describe('submodule release pins', () => {
 
   test('foreign redirects, loops and interrupted signed streams never leak tokens or leave temporary files', async () => {
     const cacheDir = tempDir('deps-refused-');
-    const rel = ALL_SUBMODULES.vt;
-    const art = rel.artifacts.wasm!;
+    const rel = ALL_SUBMODULES.encoder;
+    const art = rel.artifacts[ENCODER_PLATFORMS[0]]!;
     const signed = 'https://release-assets.githubusercontent.com/release?sig=secret-token';
     for (const mode of ['foreign', 'loop', 'interrupted']) {
       let requests = 0;
@@ -191,10 +191,8 @@ describe('submodule release pins', () => {
     const { root } = repo;
     const cacheDir = repo.path('dist', 'deps', 'cache');
 
-    const vtTgz = await makeTarGz({
-      'ghostty-vt.wasm': new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]),
-      LICENSE: 'MIT\n',
-    });
+    const wasm = readFileSync(join(import.meta.dir, '../../packages/terminal/src/vt/ghostty-vt.wasm'));
+    repo.write('dist/native/ghostty-vt.wasm', wasm);
     const encFiles: Record<string, string | Uint8Array> = { encoder: new Uint8Array([1, 2, 3]) };
     for (const lic of ENCODER_LICENSES) encFiles[lic] = `license ${lic}\n`;
     // One archive per platform, glibc's and musl's.
@@ -211,7 +209,6 @@ describe('submodule release pins', () => {
     });
 
     const submodules: Record<SubmoduleKind, SubmoduleRelease> = {
-      vt: { repo: 'veldr-vt', version: '0.1.0', artifacts: { wasm: { name: 'vt.tar.gz', sha256: sha256(vtTgz) } } },
       encoder: {
         repo: 'veldr-encoder',
         version: '0.1.0',
@@ -230,7 +227,6 @@ describe('submodule release pins', () => {
       const a = rel.artifacts[key]!;
       writeFileSync(join(cacheDir, `${rel.repo}-v${rel.version}-${a.name}`), bytes);
     };
-    seed(submodules.vt, 'wasm', vtTgz);
     for (const p of ENCODER_PLATFORMS) seed(submodules.encoder, p, encs[p]!);
 
     // Core staging + checkDeps passes without downloading ai-runtime when not staged on disk.
@@ -240,18 +236,6 @@ describe('submodule release pins', () => {
     const offline = { lookup: blocked, fetch: blocked };
     const local = { repoRoot: root, submodules };
     await stageDeps(['vt', 'encoder'], { ...local, quiet: true, transport: offline });
-    await checkDeps(local);
-
-    // A missing archive makes --check fail locally even if the stamp is
-    // current. Re-staging repairs only that cache entry.
-    const vt = submodules.vt;
-    const wasm = vt.artifacts.wasm!;
-    const cache = join(cacheDir, `${vt.repo}-v${vt.version}-${wasm.name}`);
-    const restore = streamSource(depUrlOf(vt, wasm), vtTgz);
-    rmSync(cache);
-    await expect(checkDeps(local)).rejects.toThrow('make deps');
-    await stageDeps(['vt', 'encoder'], { ...local, quiet: true, transport: restore.transport });
-    expect(restore.calls).toEqual([depUrlOf(vt, wasm)]);
     await checkDeps(local);
 
     // Stage ai-runtime via streamed local mock fetch into dist/deps/ai-runtime/darwin-arm64.
@@ -301,11 +285,10 @@ describe('submodule release pins', () => {
     await expect(checkDeps(local)).rejects.toThrow(/ai-runtime-archives/);
     rmSync(stagedArchive);
 
-    // Corrupt vt wasm -> fails checkDeps; re-staging restores it.
+    // Verify the module itself even when the stage stamp is current.
     repo.write('packages/terminal/src/vt/ghostty-vt.wasm', 'corrupted');
     await expect(checkDeps(local)).rejects.toThrow(/ghostty-vt\.wasm does not match/);
-    rmSync(repo.path('dist', 'deps', '.staged-vt.json'), { force: true });
-    await stageDeps(['vt'], { repoRoot: root, submodules, quiet: true, transport: offline });
+    await stageDeps(['vt'], { ...local, quiet: true, transport: offline });
     await checkDeps(local);
 
     // Remove vt wasm -> fails checkDeps offline immediately.

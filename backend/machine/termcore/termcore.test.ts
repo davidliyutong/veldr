@@ -1,7 +1,6 @@
 import screenVectors from '../../../spec/vectors/terminal-screen.json';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { DatabaseSync } from 'node:sqlite';
-import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -17,24 +16,23 @@ import {
 import { connect } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Conn, HCError, probe, type Hello, type Notification, type Terminal } from '#shared/proto/hc/index.ts';
+import { FrameKind, Checkpoint, CURSOR_BYTES, type SyncKind } from '../../../packages/hub-contract/src/terminal.ts';
 import { WINDOW } from '#shared/proto/hc/wire.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 import { TerminalCore } from '../core.ts';
 import { serveHC } from '../coreop.ts';
 import { FakeCore } from '../testdata/fakehc.ts';
+import { OutputWindow } from './output.ts';
 import { EventBus } from './events.ts';
 import { execInHolder, exitRecordPath, exitReservationPath } from './holder.ts';
 import { InternalCoreServer } from './server.ts';
 import { VtTracker, sameForeground } from './vt.ts';
-
-const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
 
 function makeDirs(root: string, name: string): Dirs {
   const home = posix.join(root, name);
@@ -106,12 +104,14 @@ async function callServeHC(hc: TerminalCore, header: Header): Promise<Reply> {
 describe('termcore units', () => {
   test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
     const vt = new VtTracker(40, 5);
-    const d1 = vt.feed(Buffer.from('hello\r\n\x1b]7;file://host/tmp/my%20dir\x07\x1b]7501;state=working;msg=go\x1b\\'));
+    const goB64 = Buffer.from('go').toString('base64');
+    const d1 = vt.feed(Buffer.from(`hello\r\n\x1b]7;file://host/tmp/my%20dir\x07\x1b]7501;state=working:msg=${goB64}\x1b\\`));
     expect(d1.cwdChanged).toBe('/tmp/my dir');
     expect(d1.statusChanged?.status).toEqual({ state: 'working', msg: 'go' });
-    const d2 = vt.feed(Buffer.from('\x1b]7501;clear\x07'));
+    const d2 = vt.feed(Buffer.from('\x1b]7501;state=clear\x07'));
     expect(d2.statusChanged?.status).toBeNull();
     expect(d2.statusChanged?.reported).toBe(true);
+    expect(d2.statusChanged?.turn).toBe(1);
 
     // EventBus overflow collapses queued events into a `missed` snapshot once credit returns.
     const frames: string[] = [];
@@ -182,7 +182,7 @@ describe('termcore units', () => {
           {
             meta: { title: string; cwd: string; address: string; sock_path: string; state: string };
             vt: VtTracker;
-            rawRing: { push(c: Uint8Array): void };
+            output: OutputWindow;
             streams: Set<unknown>;
             lastSeq: bigint;
           }
@@ -235,7 +235,7 @@ describe('termcore units', () => {
           keep: false,
         },
         vt: new VtTracker(80, 24),
-        rawRing: { push: () => {} },
+        output: new OutputWindow(),
         streams: new Set(),
         lastSeq: 0n,
       };
@@ -284,14 +284,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
   beforeAll(() => {
     // Keep unix socket paths short (macOS sun_path max is 104 bytes).
     tmpRoot = mkdtempSync('/tmp/tc-');
-    const explicit = process.env.PTY_HOLDER_BIN;
-    if (explicit && existsSync(explicit)) {
-      holderBin = explicit;
-    } else {
-      holderBin = posix.join(tmpRoot, 'pty-holder');
-      execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
-    }
-  }, 60_000);
+    holderBin = testHolder(tmpRoot);
+  }, HOLDER_BUILD_TIMEOUT_MS);
 
   afterEach(async () => {
     for (const c of cleanupCores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
@@ -319,7 +313,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     expect(probed.version.startsWith('internal-')).toBe(true);
     expect(probed.framed).toBe(false);
     expect(probed.core.name).toBe('sess-doc');
-    expect(probed.features).toEqual(['paint_end', 'internal']);
+    expect(probed.features).toEqual(['paint_end', 'internal', 'vt_snapshot']);
 
     const { conn, hello } = await dialCore(core.socketPath);
     try {
@@ -366,7 +360,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
 
   test('2. terminal.run, list, get, label, keep, read, OSC 0 title & OSC 7501 status + events.subscribe', async () => {
     const dirs = nextDirs('r');
-    const core = new InternalCoreServer({ dirs, session: 'sess-run', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    const core = new InternalCoreServer({ dirs, session: 'sess-run', ptyHolderBin: holderBin, heartbeatMs: 0, foregroundPollMs: 50 });
     cleanupCores.push(core);
     await core.start();
 
@@ -414,11 +408,13 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       // back-to-back writes into a single DATA chunk, and VtTracker.feed emits only
       // the final status snapshot of a chunk.
       const { stream } = await conn.attach({ terminal: 't1', cols: 80, rows: 24 });
+      const compilingB64 = Buffer.from('compiling').toString('base64');
+      const readyB64 = Buffer.from('ready').toString('base64');
       stream.write(
         Buffer.from(
           'printf "SCREEN_MARKER_42\\n"\n' +
             'printf "\\033]0;MyBuildTitle\\007"\n' +
-            'printf "\\033]7501;state=working;app=agent;msg=compiling;progress=50\\033\\\\"\n',
+            `printf "\\033]7501;state=working:app=agent:msg=${compilingB64}:progress=50\\033\\\\"\n`,
         ),
       );
 
@@ -429,15 +425,22 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         events,
         (n) => n.type === 'status' && n.terminal === 't1' && (n.data as { status?: { state?: string } })?.status?.state === 'working',
       );
-      expect((statusWorking.data as { status: { app: string; progress: number }; reported: boolean }).status.app).toBe('agent');
-      expect((statusWorking.data as { status: { progress: number } }).status.progress).toBe(50);
+      expect(
+        (statusWorking.data as { status: { state: string; app: string; msg: string; progress: number }; reported: boolean }).status,
+      ).toEqual({
+        state: 'working',
+        app: 'agent',
+        msg: 'compiling',
+        progress: 50,
+      });
 
-      stream.write(Buffer.from('printf "\\033]7501;state=done;app=agent;msg=ready\\033\\\\"\n'));
+      stream.write(Buffer.from(`printf "\\033]7501;state=done:app=agent:msg=${readyB64}\\033\\\\"\n`));
 
       const statusDone = await nextMatchingEvent(
         events,
         (n) => n.type === 'status' && n.terminal === 't1' && (n.data as { status?: { state?: string } })?.status?.state === 'done',
       );
+      expect((statusDone.data as { status: { msg: string }; turn: number; reported: boolean }).status.msg).toBe('ready');
       expect((statusDone.data as { turn: number; reported: boolean }).turn).toBe(1);
       expect((statusDone.data as { reported: boolean }).reported).toBe(true);
 
@@ -455,11 +458,43 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(finalRec.status?.state).toBe('done');
       expect(finalRec.turn).toBe(1);
 
+      // A child process that leaves OSC 7501 working status behind clears when
+      // returning to the root interactive shell.
+      const stopChild = posix.join(dirs.home, 'stop-child');
+      stream.write(
+        Buffer.from(
+          `/bin/sh -c 'printf "\\033]7501;state=working:app=codex\\033\\\\"; while [ ! -e "${stopChild}" ]; do sleep 0.02; done'\n`,
+        ),
+      );
+      let sawCodexStatus = false;
+      let sawChildFg = false;
+      const deadline = Date.now() + 5000;
+      while (!sawCodexStatus || !sawChildFg) {
+        const left = deadline - Date.now();
+        if (left <= 0) throw new Error(`timed out waiting for child status/fg (${sawCodexStatus}/${sawChildFg})`);
+        const n = await events.recv(AbortSignal.timeout(left));
+        if (n.terminal !== 't1') continue;
+        if (n.type === 'status' && (n.data as { status?: { app?: string } })?.status?.app === 'codex') sawCodexStatus = true;
+        if (
+          n.type === 'foreground' &&
+          typeof (n.data as { pid?: unknown })?.pid === 'number' &&
+          (n.data as { pid: number }).pid !== created.pid
+        )
+          sawChildFg = true;
+      }
+      writeFileSync(stopChild, '');
+      const clearedOnShellReturn = await nextMatchingEvent(
+        events,
+        (n) => n.type === 'status' && n.terminal === 't1' && (n.data as { status?: unknown })?.status === null,
+      );
+      expect((clearedOnShellReturn.data as { turn: number }).turn).toBe(2);
+
       // terminal.interrupt sends SIGINT, and terminal.kill ends with reason 'killed'.
       await conn.call('terminal.interrupt', { terminal: 't1' });
       await conn.call('terminal.kill', { terminal: 't1' });
       const finEv = await nextMatchingEvent(events, (n) => n.type === 'finished' && n.terminal === 't1');
       expect((finEv.data as { reason?: string }).reason).toBe('killed');
+      expect((await conn.call<Terminal>('terminal.get', { terminal: 't1' })).status).toBeNull();
 
       stream.close();
       events.close();
@@ -632,6 +667,96 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       conn.close();
     }
   });
+
+  test('an adopted holder checkpoints both screens and a half-written CSI after losing the entire byte prefix', async () => {
+    const dirs = nextDirs('vt');
+    const options = { dirs, session: 'sess-checkpoint', ptyHolderBin: holderBin, heartbeatMs: 0, ringBytes: 64 << 10 };
+    const first = new InternalCoreServer(options);
+    cleanupCores.push(first);
+    await first.start();
+    const old = await dialCore(first.socketPath);
+    let address: string;
+    let epoch: string;
+    try {
+      const program = [
+        'stty raw -echo',
+        "printf 'SHELL\\033]2;offline\\007\\033[?1049h\\033[HHEAD\\033[?1000;1006;2004h'",
+        'dd if=/dev/zero bs=65536 count=2 2>/dev/null',
+        "printf '\\033[2;4H\\033[6n'",
+        'dsr=$(dd bs=1 count=6 2>/dev/null | od -An -tx1)',
+        'printf \'\\033[2;1HQUERY:%s\\033[3;\' "$dsr"',
+        'key=$(dd bs=1 count=1 2>/dev/null)',
+        'printf \'4HTAIL:%s\' "$key"',
+        'cat >/dev/null',
+      ];
+      const record = await old.conn.call<Terminal>('terminal.run', {
+        argv: ['/bin/sh', '-c', program.join('; ')],
+        cwd: dirs.home,
+        size: { cols: 80, rows: 24 },
+      });
+      address = record.address;
+      // The holder answers the device status request with no viewer.
+      let initial = '';
+      await waitFor(async () => {
+        const text = (await old.conn.call<{ text: string }>('terminal.read', { terminal: address })).text;
+        initial = text;
+        return text.includes('QUERY:');
+      });
+      expect(initial.trim().split('QUERY:')[1]?.trim().split(/\s+/)).toEqual(['1b', '5b', '32', '3b', '34', '52']);
+      const prior = await old.conn.attach({ terminal: address, cols: 0, rows: 0, sync: true });
+      epoch = prior.attached.epoch!;
+      expect(epoch).toBeTruthy();
+      prior.stream.close();
+    } finally {
+      old.conn.close();
+    }
+    await first.stop();
+    cleanupCores.pop();
+
+    const next = new InternalCoreServer(options);
+    cleanupCores.push(next);
+    await next.start();
+    const { conn } = await dialCore(next.socketPath);
+    const viewer = new VtTracker(1, 1);
+    try {
+      // Attach immediately, before waiting for a terminal.read or a repaint.
+      const { stream, attached } = await conn.attach({ terminal: address, cols: 80, rows: 24, sync: { epoch, seq: '0' } });
+      expect(attached.epoch).toBeTruthy();
+      expect(attached.epoch).not.toBe(epoch);
+      const deadline = AbortSignal.timeout(5000);
+      const receive = async (kind: SyncKind) => {
+        const out = await stream.recv(deadline);
+        if (!out || !('data' in out)) throw new Error('expected ordered terminal output');
+        expect(out.kind).toBe(kind);
+        stream.ack(out.data.length);
+        return out.data;
+      };
+      const firstChunk = await receive(FrameKind.Snapshot);
+      const checkpoint = new Checkpoint(firstChunk, true);
+      checkpoint.append(firstChunk);
+      while (!checkpoint.complete) checkpoint.append(await receive(FrameKind.Snapshot));
+      expect(viewer.restore(checkpoint.bytes)).toMatchObject({ cols: 80, rows: 24 });
+      expect(viewer.title).toBe('offline');
+      expect(viewer.screenText()).toMatch(/^HEAD\s+QUERY:/);
+      stream.writeAutomatic(Buffer.from('X'));
+      stream.write(Buffer.from('K'));
+      let seq = checkpoint.seq;
+      while (!viewer.screenText().includes('TAIL:')) {
+        const buf = await receive(FrameKind.Output);
+        const delta = buf.subarray(CURSOR_BYTES);
+        seq += BigInt(delta.length);
+        expect(buf.readBigUInt64BE()).toBe(seq);
+        viewer.feed(delta);
+      }
+      expect(viewer.screenText().split('\n')[2]).toBe('   TAIL:K');
+      viewer.feed(Buffer.from('\x1b[?1049l'));
+      expect(viewer.screenText()).toMatch(/^SHELL/);
+      stream.close();
+    } finally {
+      viewer.dispose();
+      conn.close();
+    }
+  }, 20_000);
 
   test("5. the terminal's variables and machine.exec in a pty-holder of its own", async () => {
     const dirs = nextDirs('v');

@@ -262,7 +262,7 @@ describe('whiteboards panel', () => {
           name: 'Training',
           cwd: '/ml',
           selected: 0,
-          tabs: [{ root: { view: { id: 'wb1', plugin: 'whiteboard', kind: 'panel' } }, focused: 'view:wb1' }],
+          tabs: [{ id: 'wb1', root: { view: { id: 'wb1', plugin: 'whiteboard', kind: 'panel' } }, focused: 'view:wb1' }],
         },
       ],
     };

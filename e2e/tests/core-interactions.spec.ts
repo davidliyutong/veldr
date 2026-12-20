@@ -938,7 +938,8 @@ test('another desktop adding a tab invalidates an outstanding workspace close', 
 
   const { win: other } = await desktop.connectRemote(instance);
   const rows = '.ws-item[data-m="local"]';
-  await expect(other.locator(rows)).toHaveCount(2);
+  await expect(other.locator(rows).first()).toHaveAttribute('aria-current', 'true');
+  await other.locator(rows).nth(1).click();
   await expect(tabsOf(other)).toHaveCount(1);
   await app.locator(rows).nth(1).click();
   await app
@@ -958,12 +959,9 @@ test('another desktop adding a tab invalidates an outstanding workspace close', 
   await question.getByRole('button', { name: 'Close 2 Workspaces', exact: true }).click();
   await expect(question).toHaveCount(0);
 
-  // A subsequent change made by the answering client reaches the other
-  // desktop only after it has processed the confirmation and kept the tabs.
-  await expect(tabsOf(app)).toHaveCount(2);
+  // The new tab is selected only on the desktop that opened it.
+  await expect(tabsOf(app).first()).toHaveAttribute('aria-selected', 'true');
   await expect(tabsOf(other).last()).toHaveAttribute('aria-selected', 'true');
-  await tabsOf(app).first().click();
-  await expect(tabsOf(other).first()).toHaveAttribute('aria-selected', 'true');
   // Keep typing in the original tab while the other client changes its index.
   const original = await tabsOf(app).first().getAttribute('data-tab-pane');
   expect(original).toBeTruthy();
@@ -974,6 +972,8 @@ test('another desktop adding a tab invalidates an outstanding workspace close', 
   const moved = tabsOf(app).last();
   await expect(moved).toHaveAttribute('data-tab-pane', original!);
   await expect(moved.locator('input')).toHaveValue('build log');
+  await expect(moved).toHaveAttribute('aria-selected', 'true');
+  await expect(tabsOf(other).first()).toHaveAttribute('aria-selected', 'true');
   await moved.locator('input').press('Enter');
   await expect(tabsOf(other).last()).toContainText('build log');
 

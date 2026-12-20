@@ -1,4 +1,5 @@
 // Each supported operation declares its parameters, queue and recovery policy here.
+import { isTerminalSync, parseDisplay, type TerminalSync, type Display } from '@workspace/terminal/protocol';
 import type { UncertainActionRecord } from '../storage/idb.ts';
 import { HubOpError } from './hubTypes.ts';
 
@@ -91,11 +92,14 @@ export interface MobileOpParams {
     readonly cols?: number;
     readonly rows?: number;
     readonly history?: number;
+    readonly sync?: TerminalSync;
+    readonly display?: Display;
   };
   'terminal.unsubscribe': { readonly machineId: string; readonly terminal: string };
   'terminal.input': { readonly machineId: string; readonly terminal: string } & TerminalDataPayload;
   'terminal.answer': { readonly machineId: string; readonly terminal: string; readonly s: number } & TerminalDataPayload;
   'terminal.ack': { readonly machineId: string; readonly terminal: string; readonly s: number; readonly n: number };
+  'terminal.facts': { readonly machineId: string; readonly terminal: string; readonly s: number; readonly display: Display };
   'terminal.resize': { readonly machineId: string; readonly terminal: string; readonly cols: number; readonly rows: number };
   'terminal.focus': { readonly machineId: string; readonly terminal: string; readonly focused?: boolean };
   'terminal.kill': { readonly machineId: string; readonly terminal: string };
@@ -105,7 +109,7 @@ export interface MobileOpParams {
   'agents.tail': { readonly machineId: string; readonly s: string; readonly wait?: number };
   'agents.resolve': { readonly machineId: string; readonly kind: string; readonly session: string; readonly cwd?: string };
   'agents.candidates': { readonly machineId: string; readonly terminal: string };
-  'agents.choose': { readonly machineId: string; readonly terminal: string; readonly session: string };
+  'agents.choose': { readonly generation: string; readonly machineId: string; readonly terminal: string; readonly session: string };
 }
 
 export interface ChatChannelDispatch {
@@ -126,7 +130,16 @@ export interface TermChannelDispatch {
   ready(m: string, passive?: boolean): Promise<void>;
   unwatch(m: string): Promise<unknown>;
   call(m: string, method: string, params: Record<string, unknown>): Promise<unknown>;
-  attach(m: string, terminal: string, cols: number, rows: number, history: number): Promise<unknown>;
+  attach(
+    m: string,
+    terminal: string,
+    cols: number,
+    rows: number,
+    history: number,
+    sync?: TerminalSync,
+    display?: Display,
+  ): Promise<unknown>;
+  facts(s: number, display: Display): Promise<unknown>;
   input(m: string, terminal: string, data: string | Uint8Array): Promise<unknown>;
   answer(s: number, bytes: Uint8Array): Promise<unknown>;
   ack(s: number, n: number): void;
@@ -450,7 +463,11 @@ const _MOBILE_OP_TABLE = {
       const rows = optInt(p, 'rows', 0, 1000) ?? 24;
       const history = optInt(p, 'history', 0, 5000) ?? 0;
       if ((cols === 0) !== (rows === 0)) throw new HubOpError('usage', 'cols and rows: both 0, or both a size');
-      return ctx.term().attach(m, term, cols, rows, history);
+      const sync = p.sync;
+      if (sync !== undefined && !isTerminalSync(sync)) throw new HubOpError('usage', 'invalid terminal cursor');
+      const display = parseDisplay(p.display);
+      if (display === undefined) throw new HubOpError('usage', 'invalid terminal display');
+      return ctx.term().attach(m, term, cols, rows, history, sync, display ?? undefined);
     },
   },
   'terminal.unsubscribe': {
@@ -498,6 +515,18 @@ const _MOBILE_OP_TABLE = {
       if (s === undefined || n === undefined) throw new HubOpError('usage', 's and n: the stream and the bytes drawn');
       ctx.termIfOpen()?.ack(s, n);
       return Promise.resolve({});
+    },
+  },
+  'terminal.facts': {
+    queue: 'terminal',
+    targetKey: 'terminal',
+    dispatch: (ctx, p) => {
+      str(p, 'machineId');
+      str(p, 'terminal');
+      const s = optInt(p, 's', 0, 0xffff_ffff);
+      const display = parseDisplay(p.display);
+      if (s === undefined || !display) throw new HubOpError('usage', 's and display');
+      return ctx.termIfOpen()?.facts(s, display) ?? Promise.resolve({});
     },
   },
   'terminal.resize': {
@@ -571,7 +600,7 @@ const _MOBILE_OP_TABLE = {
     body: (p) => {
       const session = p.session;
       if (typeof session !== 'string') throw new HubOpError('usage', 'session: a session id, or "" for none');
-      return { terminal: str(p, 'terminal'), session };
+      return { terminal: str(p, 'terminal'), session, generation: str(p, 'generation') };
     },
   }),
 } satisfies Record<keyof MobileOpParams, MobileOpSpec>;

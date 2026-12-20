@@ -129,13 +129,10 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
     },
     '/api/ui/keybindings': { commands: [], effective: { mac: [{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }] } },
   });
-  const got: { bindings: Binding[][]; settings: ShellSettings[]; webApps: number } = { bindings: [], settings: [], webApps: 0 };
+  const got: { bindings: Binding[][]; settings: ShellSettings[] } = { bindings: [], settings: [] };
   const stop = followHub(hub, 'mac', {
     bindings: (b) => got.bindings.push(b),
     settings: (s) => got.settings.push(s),
-    webApps: () => {
-      got.webApps++;
-    },
   });
   assert.equal(sockets[0].path, '/api/ui/ws');
   assert.deepEqual(fetched, []);
@@ -146,14 +143,12 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
     { theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque', mobileWhenDesktop: 'suppress_active' },
   ]);
   assert.deepEqual(got.bindings, [[{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }]]);
-  assert.equal(got.webApps, 1);
 
   // A rebinding or UI settings change arrives as a push on /api/ui/ws.
   sockets[0].push({ t: 'keybindings', effective: { mac: [{ key: 'cmd+shift+t', command: 'tab.new', when: 'terminal' }], pc: [] } });
   sockets[0].push({ t: 'ui.settings', values: { 'appearance.language': { value: 'zh-CN' }, 'window.zoom': { value: 90 } } });
   // Backend-side events (including legacy combined 'settings' and 'machines') are ignored.
   sockets[0].push({ t: 'settings', values: { 'appearance.theme': { value: 'light' } } });
-  sockets[0].push({ t: 'webApps', rev: 2 });
   sockets[0].push({ t: 'machines', list: [] });
   sockets[0].on.message('not json');
   sockets[0].on.message(new Uint8Array([1]));
@@ -168,7 +163,6 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
   });
   assert.equal(got.settings.length, 2);
   assert.equal(got.bindings.length, 2);
-  assert.equal(got.webApps, 2);
 
   stop();
   assert.ok(sockets[0].closed);

@@ -45,8 +45,8 @@ async function seedLayout() {
     version: 2,
     selected: 0,
     workspaces: [
-      { id: 'ws1', name: 'one', cwd: '/a', selected: 0, tabs: [{ root: { terminal: 't1' }, focused: 't1' }] },
-      { id: 'ws2', name: 'two', cwd: '/b', selected: 0, tabs: [{ root: { terminal: 't2' }, focused: 't2' }] },
+      { id: 'ws1', name: 'one', cwd: '/a', selected: 0, tabs: [{ id: 't1', root: { terminal: 't1' }, focused: 't1' }] },
+      { id: 'ws2', name: 'two', cwd: '/b', selected: 0, tabs: [{ id: 't2', root: { terminal: 't2' }, focused: 't2' }] },
     ],
   };
   hub.machine(
@@ -55,7 +55,7 @@ async function seedLayout() {
     layout,
   );
   await hub.mount();
-  return { hub, layout: () => hub.layout('gpu')! };
+  return { hub, layout: () => hub.model.layout('gpu')! };
 }
 
 let calls: { url: string; method: string }[] = [];

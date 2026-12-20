@@ -120,7 +120,7 @@ const plugin = (id: string, icon = Files): PluginDef => ({
 
 /** A workspace of n tabs, of one terminal each (t1, t2, …), showing the first. */
 function layoutOf(n: number): L.Layout {
-  const tabs = Array.from({ length: n }, (_, i) => ({ root: { terminal: `t${i + 1}` }, focused: `t${i + 1}` }));
+  const tabs = Array.from({ length: n }, (_, i) => ({ id: `t${i + 1}`, root: { terminal: `t${i + 1}` }, focused: `t${i + 1}` }));
   return { version: 2, selected: 0, workspaces: [{ id: 'ws1', name: 'demo', cwd: '/tmp', selected: 0, tabs }] };
 }
 

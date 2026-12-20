@@ -115,7 +115,9 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
       expect(reply).toMatchObject({ ok: false, error: 'offline' });
     }
     // The offline machine refuses the request, which is still audited.
-    await expect(ops.call('agents.choose', { machineId: 'm1', terminal: 't1', session: S }).promise).resolves.toMatchObject({
+    await expect(
+      ops.call('agents.choose', { generation: 'g', machineId: 'm1', terminal: 't1', session: S }).promise,
+    ).resolves.toMatchObject({
       ok: false,
       error: 'offline',
     });

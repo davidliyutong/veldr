@@ -11,6 +11,7 @@
 // stand-in that records what it is told.
 
 import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { closeMenu, isItem, useMenu } from '@workspace/ui/contextMenu';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
@@ -41,6 +42,9 @@ vi.mock('@workspace/terminal/vt/pane', () => ({
     focus() {
       this.focuses++;
       this.t.focus();
+    }
+    canSend() {
+      return this.attached;
     }
     setShown(shown: boolean) {
       this.shownCalls.push(shown);
@@ -91,19 +95,21 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  closeMenu(false);
+  vi.unstubAllGlobals();
   host.remove();
 });
 
 describe('a terminal’s view', () => {
   it('updates the registered tab icon when an agent starts and exits', async () => {
-    const tab = { root: { terminal: 't1' }, focused: 't1' };
+    const tab = { id: 't1', root: { terminal: 't1' }, focused: 't1' };
     await act(async () => root.render(createElement(TerminalTabIcon, { m: 'a', tab })));
     const icon = () => host.querySelector<HTMLElement>('.tab-kind.ai-logo');
     await act(async () => {
       hub.event('a', 'agent', 't1', { agent: 'kimi', agent_status: 'idle' });
       await settle();
     });
-    expect(icon()?.style.color).toBe('var(--usage-kimi)');
+    expect(icon()?.style.color).toBe('var(--fg)');
     expect(icon()?.querySelector('svg')).toBeTruthy();
     await act(async () => {
       hub.event('a', 'agent', 't1', { agent: null, agent_status: null });
@@ -167,11 +173,75 @@ describe('a terminal’s view', () => {
     root = createRoot(host);
   });
 
+  it('waits for an explicit recovery choice and validates the native session id before typing', async () => {
+    const pane = made[0] as unknown as { attached: boolean; type: ReturnType<typeof vi.fn> };
+    pane.attached = true;
+    pane.type = vi.fn();
+    const resolve = vi.fn(async () => new Response(JSON.stringify({ ok: true })));
+    vi.stubGlobal('fetch', resolve);
+    await act(async () => {
+      hub.event('a', 'agent', 't1', { agent: 'opencode', agent_session: 'ses_native987', agent_session_source: 'user' });
+      await settle();
+      await settle();
+      hub.event('a', 'restarted', 't1', FakeHub.term('t1', { pid: 211, restored_shell: true }));
+      await settle();
+      await settle();
+    });
+    expect(pane.type).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    const button = host.querySelector<HTMLButtonElement>('[data-action="resume-last"]');
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    await flush();
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(pane.type).toHaveBeenCalledWith('opencode --session ses_native987\r');
+  });
+
+  it.each(['choose-session', 'fresh-session'])('offers %s even if no prior session was confirmed', async (action) => {
+    const pane = made[0] as unknown as { attached: boolean; type: ReturnType<typeof vi.fn> };
+    pane.attached = true;
+    pane.type = vi.fn();
+    const id = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
+    const fetch = vi.fn(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(url.includes('/candidates?') ? { kind: 'codex', candidates: [{ id, title: 'Review' }] } : { ok: true }),
+        ),
+    );
+    vi.stubGlobal('fetch', fetch);
+    await act(async () => {
+      hub.event('a', 'agent', 't1', { agent: 'codex', agent_session: id, agent_session_source: 'start' });
+      await settle();
+      await settle();
+      hub.event('a', 'restarted', 't1', FakeHub.term('t1', { pid: 211, restored_shell: true }));
+      await settle();
+      await settle();
+    });
+    expect(host.querySelector('[data-action="resume-last"]')).toBeNull();
+    const button = host.querySelector<HTMLButtonElement>(`[data-action="${action}"]`);
+    await act(async () => button!.click());
+    if (action === 'choose-session') {
+      const item = useMenu.getState().menu?.entries.find(isItem);
+      expect(item?.label).toBe('Review');
+      await act(async () => item!.run!());
+    }
+    await flush();
+    await flush();
+    expect(fetch).toHaveBeenCalledTimes(action === 'choose-session' ? 2 : 0);
+    expect(pane.type).toHaveBeenCalledWith(action === 'choose-session' ? `codex resume ${id}\r` : 'codex\r');
+  });
+
   it('retries resumeAgent automatically when shell startup foreground returns to the shell prompt', async () => {
     const pane = made[0] as unknown as {
       attached: boolean;
       type: ReturnType<typeof vi.fn>;
     };
+    const session = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ ok: true }))),
+    );
     pane.attached = true;
     const typed: string[] = [];
     pane.type = vi.fn((text: string) => void typed.push(text));
@@ -183,7 +253,13 @@ describe('a terminal’s view', () => {
       fm.layout = {
         version: 2,
         workspaces: [
-          { id: 'w1', name: '', cwd: '/home/u', tabs: [{ root: { terminal: 't1', resume: 'claude' }, focused: 't1' }], selected: 0 },
+          {
+            id: 'w1',
+            name: '',
+            cwd: '/home/u',
+            tabs: [{ root: { terminal: 't1', resume: 'claude', resumeFor: '200/1', session }, focused: 't1' }],
+            selected: 0,
+          },
         ],
         selected: 0,
       };
@@ -201,7 +277,9 @@ describe('a terminal’s view', () => {
       await settle();
       await settle();
     });
-    expect(typed).toEqual(['claude --continue\r']);
+    await flush();
+    await flush();
+    expect(typed).toEqual([`claude --resume ${session}\r`]);
   });
 
   it('syncs setShown(false) when mounted hidden or switching terminals while hidden, and calls setShown(true) when shown', async () => {

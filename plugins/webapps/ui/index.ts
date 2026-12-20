@@ -2,12 +2,10 @@ import { createElement } from 'react';
 import { PanelsTopLeft } from 'lucide-react';
 import { WebAppsService } from '@host/contracts';
 import type { PluginDef } from '@host/contributions';
-import { hostCaps } from '@host/desktop';
-import { onReconnect } from '@host/reconnect';
-import { onUiEvent } from '@host/uiChannel';
+import { host, hostCaps } from '@host/desktop';
 import { useStore } from '@host/windowState';
 import { appIconComponent } from './appIcons';
-import { WebAppsSidebar } from './WebAppsSidebar';
+import { WebAppsPanel } from './WebAppsPanel';
 import { WebAppsSettings } from './WebAppsSettings';
 import {
   bindCatalogReads,
@@ -22,6 +20,7 @@ import {
   resolveProfile,
   useWebApps,
   WEBAPPS_PAGE,
+  WEBAPPS_PANEL,
   webAppRow,
 } from './webApps';
 
@@ -36,7 +35,16 @@ export const webappsPlugin: PluginDef = {
     keywords: ['webapps', 'pwa'],
     layout: ({ visit }) => createElement(WebAppsSettings, { visit, section: () => null }),
   },
-  sidebar: [{ id: 'web-apps', component: WebAppsSidebar }],
+  panels: [
+    {
+      id: WEBAPPS_PANEL,
+      title: 'webapps.title',
+      icon: PanelsTopLeft,
+      component: WebAppsPanel,
+      places: ['left'],
+      available: () => hostCaps().webApps,
+    },
+  ],
   activate(ctx) {
     bindCatalogReads(ctx.signal);
     if (!hostCaps().webApps) return;
@@ -53,8 +61,8 @@ export const webappsPlugin: PluginDef = {
       manage: (app) => useStore.getState().openSettings({ page: WEBAPPS_PAGE, row: app ? webAppRow('app', app) : undefined }),
     });
     if (!useWebApps.getState().loaded) void loadWebApps();
-    ctx.onDeactivate(onReconnect(() => void loadWebApps({ fresh: true })));
-    ctx.onDeactivate(onUiEvent('webApps', () => void loadWebApps({ fresh: true })));
+    // A save in any window, of any hub, or a hand edit of the file.
+    ctx.onDeactivate(host().profiles.onCatalogChanged(() => void loadWebApps({ fresh: true })));
   },
   newTabItems: () =>
     hostCaps().webApps

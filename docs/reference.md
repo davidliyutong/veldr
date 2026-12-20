@@ -553,8 +553,8 @@ Read each owner’s settings when its connection opens. For every settings PUT o
 | --- | --- |
 | `/` | The guard every request passes: Host, Origin and the caller's authentication ([SECURITY.md](../SECURITY.md)). |
 | `GET /ws` | The hub's event channel (WebSocket). |
-| `GET /api/ui/ws` | The UI event channel for local settings, shortcuts, Web Apps and capabilities (WebSocket). |
-| `GET /api/v1/term` | The terminal protocol (WebSocket, [22](features/22-terminal-protocol.md)). |
+| `GET /api/ui/ws` | The UI event channel for local settings, shortcuts and capabilities (WebSocket). |
+| `GET /api/v1/term` | [Terminal WebSocket](features/22-terminal-protocol.md) for calls, subscriptions, checkpoint recovery and ordered output. |
 | `GET /api/config`, `GET /api/backend/config`, `GET /api/ui/config` | Application and hub versions, session identity and connection features. |
 | `GET /api/ui/capabilities` | Read-only availability of local services such as dictation. Follow `ui.capabilities` on `/api/ui/ws`. |
 | `PUT /api/backend/settings/unknown` | Remove the unknown entries shown in the Hub settings. Send `entries` with the distinct `token` strings of all unknown problems. Refresh and review again after a conflict. Success includes the backend settings snapshot and `applied.removed`. |
@@ -563,7 +563,6 @@ Read each owner’s settings when its connection opens. For every settings PUT o
 | `GET /api/backend/settings`, `PUT /api/backend/settings`, `DELETE /api/backend/settings` | Backend definitions and values, including per-machine overrides. To clear an existing override for a removed machine use `DELETE` with `key`, `machine` and `orphan=1`. |
 | `GET /api/ui/settings`, `PUT /api/ui/settings`, `DELETE /api/ui/settings` | Read, set or reset local UI settings. |
 | `GET /api/ui/keybindings`, `PUT /api/ui/keybindings` | GET includes the ordered user rules and their revision. PUT replaces the array. PUT requires `?expectedRevision=…` and returns HTTP 409 for a missing or stale revision. |
-| `GET /api/ui/web-apps`, `PUT /api/ui/web-apps` | Desktop-only [Web Apps](features/45-web-apps.md). Use `GET /api/ui/web-apps?cleanup=explicit` to opt into explicit partition cleanup. Without the query parameter GET returns 409 for a readable catalog. Send the GET `digest` with PUT. To remove a profile, also send the same response's `rev` and name the profile in `deleteProfile`. Reload on 409. A catalog that cannot be read returns 503. After a removal, PUT and the current GET identify the same `removedProfile` and `removalId`. The main window supplies both values to the desktop shell for a single cleanup attempt. |
 | `GET /api/perf` | The hub process's CPU and memory use. |
 | `GET /api/diagnostics`, `DELETE /api/diagnostics` | Read redacted diagnostics or clear the hub log buffer. |
 | `GET /api/m/{id}/diagnostics` | Read redacted diagnostics for this machine. |
@@ -709,7 +708,7 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | `GET /api/m/{id}/p/usage/session` | One agent session's use at API prices. The request is bound to the current node connection. If the connection changes, request a fresh estimate. |
 | `GET /api/m/{id}/p/agents/resolve` | Whether a session's transcript exists ([33](features/33-workspace-restore.md)). |
 | `GET /api/m/{id}/p/agents/tail` | Pages of sessions' transcripts ([35](features/35-agent-native-view.md)). |
-| `GET /api/m/{id}/p/agents/candidates`, `POST /api/m/{id}/p/agents/choose` | The sessions that may be a terminal's agent's; the user's choice. |
+| `GET /api/m/{id}/p/agents/candidates`, `POST /api/m/{id}/p/agents/choose` | List by `terminal` for a live agent or by `kind` and `cwd` for a restored shell. For a live choice send `terminal`, the returned `generation` and an offered `session` (empty to decline). |
 | `GET /api/m/{id}/p/history`, `GET /api/m/{id}/p/history/read`, `DELETE /api/m/{id}/p/history`, `POST /api/m/{id}/p/history/adopt` | Terminal output snapshots ([36](features/36-terminal-history.md)): list, read, remove, hand to the terminal that replaced theirs. |
 | `GET /api/p/providers`, `POST /api/p/providers`, `PATCH /api/p/providers/{pid}`, `DELETE /api/p/providers/{pid}` | AI provider entries ([44](features/44-ai-providers.md)). For edits, deletion, key changes, model refreshes and endpoint tests, send the entry’s `editRevision` as `expectedRevision` in the query. A missing or stale value returns 409 (`provider_changed`). On API entries `modelRevision` is an independent opaque identifier for invalidating cached model lists within a hub process. |
 | `PUT /api/p/providers/{pid}/key`, `DELETE /api/p/providers/{pid}/key` | An entry's API key. |
@@ -864,7 +863,7 @@ On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 - `known_hosts`: the host keys the hub's ssh trusts, apart from the user's ([02](features/02-multi-machine-transport.md)); `ssh_config` beside it on Windows, where there is no control directory.
 - `vault.json`: the variable vault, its values encrypted ([30](features/30-variable-vault.md)).
 - `ai-providers.json`, `ai-credentials.json`: AI provider entries, editable by hand, and their keys ([44](features/44-ai-providers.md)).
-- `web-apps.json`: the desktop app's Web Apps and profiles.
+- `web-apps.json`: the desktop app's [Web Apps](features/45-web-apps.md) and profiles, which its shell keeps (no hub reads it).
 - `databases.json`, `databases-credentials.json`, `databases.key`: the database viewer's connections and their sealed credentials.
 - `hub-identity.json`, `hub-wss.json`, `hub-cloud.json`: the hub's id and key, the WSS endpoint's self-signed certificate, the Cloud's credentials ([46](features/46-remote-mode.md)).
 - `deps-overrides.json`, `artifacts/`: dependencies pinned by hand, and the verified dependency cache.

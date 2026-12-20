@@ -83,13 +83,16 @@ describe('the palette’s agents', () => {
   });
 
   it('start the registry’s command line split to the right of the focused pane', async () => {
-    const { hub, model } = await setup([{ root: { terminal: 'a' }, focused: 'a' }]);
+    const { hub, model } = await setup([{ id: 'a', root: { terminal: 'a' }, focused: 'a' }]);
     for (const item of PINNED) {
       const before = hub.calls.length;
       await choose(item.label);
       expect(host!.querySelector('.palette')).toBeNull();
       const runs = hub.calls.slice(before).filter((c) => c.method === 'terminal.run');
-      expect(runs.map((c) => c.params.argv)).toEqual([item.argv]);
+      const expected = ['start:claude', 'start:pi'].includes(item.id)
+        ? [...item.argv, '--session-id', expect.stringMatching(/^[a-f0-9-]{36}$/)]
+        : item.argv;
+      expect(runs.map((c) => c.params.argv)).toEqual([expected]);
     }
     // One tab, its panes the first terminal and one per agent, in order.
     const ws = model.layout('m')!.workspaces[0];

@@ -109,21 +109,6 @@ export function moveTo(steps: () => void) {
   noteShown();
 }
 
-/** Updates focus to `key` in `layout`: in a detached window, updates only
- * that tab's focused pane without mutating `layout.selected` or `ws.selected`
- * so the main window never jumps workspaces or tabs. */
-export function focusPaneInLayout(layout: L.Layout, key: string): L.Layout {
-  if (!isDetachedWindow()) return L.focusPane(layout, key);
-  const at = L.locate(layout, key);
-  if (!at) return layout;
-  const ws = layout.workspaces[at.workspace];
-  const tab = ws.tabs[at.tab];
-  if (tab.focused === key) return layout;
-  const tabs = ws.tabs.map((t, i) => (i === at.tab ? { ...t, focused: key } : t));
-  const workspaces = layout.workspaces.map((w, i) => (i === at.workspace ? { ...w, tabs } : w));
-  return { ...layout, workspaces };
-}
-
 /** The shown machine's selected workspace and tab, and the focused pane. */
 export function current() {
   if (isDetachedWindow()) {
@@ -492,17 +477,16 @@ export const quotedNames = (names: readonly string[]) =>
     (n) => t('list.more', { n }),
   );
 
-/** The tabs of a layout holding these panes (one each), as the workspace
- * of the first and their indexes in it. */
+// Never act on a subset when a tab disappeared or changed workspace.
 export function tabsAt(layout: L.Layout, keys: readonly string[]): { ws: L.Workspace; indexes: number[] } | undefined {
-  const at = keys.map((k) => L.locate(layout, k)).filter((x) => x !== null);
-  if (!at.length) return undefined;
-  const ws = layout.workspaces[at[0].workspace];
-  const indexes = [...new Set(at.filter((a) => a.workspace === at[0].workspace).map((a) => a.tab))].sort((a, b) => a - b);
-  return { ws, indexes };
+  if (!keys.length) return;
+  const ids = new Set(keys);
+  const ws = layout.workspaces.find((w) => w.tabs.some((tab) => tab.id === keys[0]));
+  if (!ws) return;
+  const indexes = ws.tabs.flatMap((tab, i) => (ids.has(tab.id) ? [i] : []));
+  return indexes.length === keys.length ? { ws, indexes } : undefined;
 }
 
-/** Every pane of the tabs of machine m holding these panes (tabsAt). */
 export function tabsPanes(m: string, keys: readonly string[]): string[] {
   const layout = terms.presented(m);
   const at = layout && tabsAt(layout, keys);

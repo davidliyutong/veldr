@@ -25,7 +25,8 @@ export interface PortalTab extends DetachedRecord {
   target: Window;
   root: HTMLElement;
   ports: HostPorts;
-  dock?: (close: boolean) => Promise<boolean>;
+  /** Closes the window, its tab back in the main window (DetachedTabApp.tsx). */
+  dock?: () => Promise<boolean>;
   dispose(): void;
 }
 const portals = new Map<string, PortalTab>();
@@ -86,7 +87,7 @@ export function detachedRecordForPane(
 }
 
 export function requestDockAll(m?: string, ws?: string) {
-  for (const p of portals.values()) if ((!m || m === p.m) && (!ws || getDetachedCurrent(p.target)?.wsId === ws)) void p.dock?.(false);
+  for (const p of portals.values()) if ((!m || m === p.m) && (!ws || getDetachedCurrent(p.target)?.wsId === ws)) void p.dock?.();
 }
 export async function focusDetachedRecord(rec: DetachedRecord, _title?: string) {
   const portal = portals.get(rec.winId);
@@ -95,10 +96,7 @@ export async function focusDetachedRecord(rec: DetachedRecord, _title?: string) 
   return true;
 }
 export function dockCurrentTab(target: Window = commandWindow()) {
-  void portalFor(target)?.dock?.(false);
-}
-export function closeDetachedWindow() {
-  void portalFor()?.dock?.(true);
+  void portalFor(target)?.dock?.();
 }
 function publish() {
   const records: Record<string, DetachedRecord> = {};
@@ -180,7 +178,7 @@ function mount(target: Window, winId: string, m: string, panes: string[]) {
     // blocked navigation) only returns ownership to the opener. Browsers
     // report a manual popup close after it has already happened.
     if (ports.window.detached || !target.closed || !portal.dock) return portal.dispose();
-    void portal.dock(true).then(portal.dispose, portal.dispose);
+    void portal.dock().then(portal.dispose, portal.dispose);
   };
   const hidden = () =>
     setTimeout(() => {

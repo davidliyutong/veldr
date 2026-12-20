@@ -349,7 +349,7 @@ function PreviewContent({ generation, m, pane, path, focused, shown = true, onAc
   const activate = () => {
     if (!shown || focused) return;
     if (onActivate) onActivate();
-    else terms.mutate(m, (l) => L.focusPane(l, pane));
+    else terms.navigate(m, { pane });
   };
 
   const onBodyContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {

@@ -369,7 +369,7 @@ describe('collab web plugin', () => {
   });
 
   it("configures a workspace by choosing among every machine and that machine's workspaces, by name", async () => {
-    useStore.setState({ machines: MACHINES as never, order: ['local', 'gpu'], machineId: 'gpu', workspaceId: 'w2' });
+    useStore.setState({ machines: MACHINES as never, order: ['local', 'gpu'], machineId: 'gpu' });
     // The layout of the machine shown has been read; the local machine's not yet.
     useTerms.setState({
       machines: {

@@ -1,7 +1,5 @@
-// Fetches and verifies the pinned native submodule releases (deps.ts) into
-// dist/deps/ and packages/terminal/src/vt/ (the helpers built from native/ are not
-// fetched: native/build.sh builds them, backend/scripts/native.ts checks them):
-//   - vt:         packages/terminal/src/vt/{ghostty-vt.wasm,LICENSE}
+// Stages the pinned terminal module and verifies upstream release archives.
+//   - vt:         packages/terminal/src/vt/ghostty-vt.wasm
 //   - encoder:    dist/deps/encoder/encoder-linux-{amd64,arm64}{,-musl}.gz
 //                 dist/deps/licenses/encoder/*
 //   - ai-runtime: dist/deps/ai-runtime/<platform>/* (plus .staged-<platform>.json beside it)
@@ -21,6 +19,7 @@ import { sha256File } from '../shared/host/checksum.ts';
 import { SLUG } from '../shared/lib/brand.ts';
 import {
   ALL_SUBMODULES,
+  VT_SHA256,
   ENCODER_LICENSES,
   ENCODER_PLATFORMS,
   MAX_AI_RUNTIME_ARCHIVE,
@@ -31,7 +30,7 @@ import {
   type SubmoduleKind,
   type SubmoduleRelease,
 } from './deps.ts';
-import { archivePath, pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
+import { pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
 import type { Artifact } from './hcdist.ts';
 import { linkOrCopyAtomic, runScriptMain, sha256Hex, writeFileAtomic } from './script-utils.ts';
 
@@ -39,8 +38,8 @@ const REPO = join(import.meta.dir, '..', '..');
 export const DEPS_DIR = join(REPO, 'dist', 'deps');
 const CACHE_DIR = join(DEPS_DIR, 'cache');
 
-export const CORE_SUBMODULES = ['vt', 'encoder'] as const;
-type CoreSubmoduleKind = (typeof CORE_SUBMODULES)[number];
+const CORE_DEPS = ['vt', 'encoder'] as const;
+type Dependency = SubmoduleKind | 'vt';
 
 /** Streams a regular file from disk into SHA-256 without buffering large archives in RAM. */
 export { sha256File };
@@ -246,29 +245,11 @@ interface AiRuntimeStamp {
   symlinks: Record<string, string>;
 }
 
-function pinMap(
-  kinds: readonly CoreSubmoduleKind[],
-  submodules: Record<SubmoduleKind, SubmoduleRelease> = ALL_SUBMODULES,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const k of kinds) {
-    const rel = submodules[k];
-    for (const [plat, a] of Object.entries(rel.artifacts)) out[`${k}:${plat}`] = `${rel.version}:${a.sha256}`;
-  }
-  return out;
-}
-
-function stampValid(
-  stampPath: string,
-  kinds: readonly CoreSubmoduleKind[],
-  repoRoot: string,
-  submodules: Record<SubmoduleKind, SubmoduleRelease> = ALL_SUBMODULES,
-): boolean {
+function encoderStampValid(stampPath: string, repoRoot: string, pins: Stamp['pins']): boolean {
   if (!existsSync(stampPath)) return false;
   try {
     const stamp = JSON.parse(readFileSync(stampPath, 'utf8')) as Stamp;
-    const wantPins = pinMap(kinds, submodules);
-    for (const [k, v] of Object.entries(wantPins)) if (stamp.pins?.[k] !== v) return false;
+    for (const [k, v] of Object.entries(pins)) if (stamp.pins?.[k] !== v) return false;
     for (const [relPath, wantHash] of Object.entries(stamp.files ?? {})) {
       const full = join(repoRoot, relPath);
       if (!existsSync(full) || sha256Hex(readFileSync(full)) !== wantHash) return false;
@@ -389,8 +370,36 @@ export async function stageAiRuntime(
   }
 }
 
+const VT_WASM = 'ghostty-vt.wasm';
+const stagedVt = (root: string) => join(root, 'packages', 'terminal', 'src', 'vt', VT_WASM);
+
+function checkVt(root: string): void {
+  const path = stagedVt(root);
+  if (!existsSync(path)) throw new Error(path + " is missing; run 'make deps'");
+  if (sha256Hex(readFileSync(path)) !== VT_SHA256) throw new Error(path + " does not match pinned Ghostty; run 'make deps'");
+}
+
+function stageVt(root: string): void {
+  const dest = stagedVt(root);
+  if (existsSync(dest) && sha256Hex(readFileSync(dest)) === VT_SHA256) return;
+  // CI builds once with the other helpers. A fresh checkout can build the
+  // module alone. Check the same pinned digest before staging either one.
+  const built = join(root, 'dist', 'native', VT_WASM);
+  let data = existsSync(built) ? readFileSync(built) : undefined;
+  if (!data || sha256Hex(data) !== VT_SHA256) {
+    const prefix = execFileSync('bash', ['native/scripts/vt.sh', 'wasm32-freestanding'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    }).trim();
+    data = readFileSync(join(prefix, 'bin', VT_WASM));
+  }
+  if (sha256Hex(data) !== VT_SHA256) throw new Error('unexpected Ghostty build digest ' + sha256Hex(data));
+  writeFileAtomic(dest, data);
+}
+
 export async function stageDeps(
-  kinds: readonly SubmoduleKind[] = [...CORE_SUBMODULES],
+  kinds: readonly Dependency[] = CORE_DEPS,
   opts: {
     repoRoot?: string;
     quiet?: boolean;
@@ -403,23 +412,16 @@ export async function stageDeps(
 ): Promise<void> {
   const root = opts.repoRoot ?? REPO;
   const submodules = opts.submodules ?? ALL_SUBMODULES;
-  const coreKinds = kinds.filter((k): k is CoreSubmoduleKind => k !== 'ai-runtime');
-  const wantsAiRuntime = kinds.includes('ai-runtime');
-
-  if (coreKinds.length > 0) {
-    const vt = submodules.vt;
+  if (kinds.includes('vt')) stageVt(root);
+  if (kinds.includes('encoder')) {
     const encoder = submodules.encoder;
     const depsDir = join(root, 'dist', 'deps');
     const cacheDir = join(depsDir, 'cache');
-    const vtDir = join(root, 'packages', 'terminal', 'src', 'vt');
-    const stampPath = join(depsDir, `.staged-${coreKinds.slice().sort().join('_')}.json`);
+    const stampPath = join(depsDir, '.staged-encoder.json');
+    const pins: Stamp['pins'] = {};
+    for (const [plat, artifact] of Object.entries(encoder.artifacts)) pins[`encoder:${plat}`] = `${encoder.version}:${artifact.sha256}`;
 
-    if (stampValid(stampPath, coreKinds, root, submodules)) {
-      // --check compares the staged module with the pinned archive, not the
-      // machine-generated stamp. A cache eviction must be repairable by make deps.
-      if (coreKinds.includes('vt'))
-        await fetchDepArchiveToFile(vt, vt.artifacts.wasm!, { cacheDir, timeoutMs: 5 * 60_000, transport: opts.transport });
-    } else {
+    if (!encoderStampValid(stampPath, root, pins)) {
       const { extract } = await import('./fetch-hc.ts');
       const recordedFiles: Record<string, string> = {};
       const record = (absPath: string, data: Uint8Array, mode = 0o644) => {
@@ -428,42 +430,27 @@ export async function stageDeps(
         recordedFiles[rel] = sha256Hex(data);
       };
 
-      for (const kind of coreKinds) {
-        if (kind === 'vt') {
-          const a = vt.artifacts.wasm!;
-          const archive = await fetchDepArchive(vt, a, cacheDir, opts.transport);
-          const wasm = await extract(a, archive, 'ghostty-vt.wasm', MAX_DEP_BINARY);
-          const lic = await extract(a, archive, 'LICENSE', MAX_DEP_LICENSE);
-          record(join(vtDir, 'ghostty-vt.wasm'), wasm);
-          record(join(vtDir, 'LICENSE'), lic);
-          if (!opts.quiet) console.log(`    ${vt.repo} ${vt.version} (verified, ${Math.floor(wasm.length / 1000)} kB wasm)`);
-        } else if (kind === 'encoder') {
-          for (const [i, key] of ENCODER_PLATFORMS.entries()) {
-            const a = encoder.artifacts[key];
-            if (!a) throw new Error(`${encoder.repo} ${encoder.version}: no archive pinned for ${key}`);
-            const archive = await fetchDepArchive(encoder, a, cacheDir, opts.transport);
-            const bin = await extract(a, archive, 'encoder', MAX_DEP_BINARY);
-            const gz = gzipSync(bin, { level: 9 });
-            record(join(depsDir, 'encoder', `encoder-${key}.gz`), gz);
-            if (i === 0) {
-              for (const name of ENCODER_LICENSES) {
-                const text = await extract(a, archive, name, MAX_DEP_LICENSE);
-                record(join(depsDir, 'licenses', 'encoder', name), text);
-              }
-            }
-            if (!opts.quiet) console.log(`    ${encoder.repo} ${encoder.version} ${key} (verified, ${Math.floor(gz.length / 1000)} kB gz)`);
+      for (const [i, key] of ENCODER_PLATFORMS.entries()) {
+        const a = encoder.artifacts[key];
+        if (!a) throw new Error(`${encoder.repo} ${encoder.version}: no archive pinned for ${key}`);
+        const archive = await fetchDepArchive(encoder, a, cacheDir, opts.transport);
+        const bin = await extract(a, archive, 'encoder', MAX_DEP_BINARY);
+        const gz = gzipSync(bin, { level: 9 });
+        record(join(depsDir, 'encoder', `encoder-${key}.gz`), gz);
+        if (i === 0) {
+          for (const name of ENCODER_LICENSES) {
+            const text = await extract(a, archive, name, MAX_DEP_LICENSE);
+            record(join(depsDir, 'licenses', 'encoder', name), text);
           }
         }
+        if (!opts.quiet) console.log(`    ${encoder.repo} ${encoder.version} ${key} (verified, ${Math.floor(gz.length / 1000)} kB gz)`);
       }
 
-      writeFileAtomic(
-        stampPath,
-        Buffer.from(JSON.stringify({ pins: pinMap(coreKinds, submodules), files: recordedFiles } satisfies Stamp, null, 2) + '\n'),
-      );
+      writeFileAtomic(stampPath, Buffer.from(JSON.stringify({ pins, files: recordedFiles } satisfies Stamp, null, 2) + '\n'));
     }
   }
 
-  if (wantsAiRuntime) {
+  if (kinds.includes('ai-runtime')) {
     const platforms = resolveAiRuntimePlatforms(opts.aiRuntimePlatforms, submodules['ai-runtime'], {
       explicit: opts.explicitAiRuntime ?? true,
     });
@@ -483,11 +470,9 @@ export async function stageDeps(
 export async function checkDeps(opts: { repoRoot?: string; submodules?: Record<SubmoduleKind, SubmoduleRelease> } = {}): Promise<void> {
   const root = opts.repoRoot ?? REPO;
   const submodules = opts.submodules ?? ALL_SUBMODULES;
-  const vt = submodules.vt;
   const aiRuntime = submodules['ai-runtime'];
   const depsDir = join(root, 'dist', 'deps');
-  const cacheDir = join(depsDir, 'cache');
-  const vtDir = join(root, 'packages', 'terminal', 'src', 'vt');
+  checkVt(root);
 
   const hex64 = /^[0-9a-f]{64}$/;
   for (const [kind, rel] of Object.entries(submodules)) {
@@ -495,24 +480,6 @@ export async function checkDeps(opts: { repoRoot?: string; submodules?: Record<S
     for (const [plat, a] of Object.entries(rel.artifacts)) {
       if (!hex64.test(a.sha256)) throw new Error(`deps.ts: ${kind} ${plat} has invalid sha256 "${a.sha256}"`);
     }
-  }
-
-  const { extract } = await import('./fetch-hc.ts');
-  const requireFile = (fullPath: string, label: string): Buffer => {
-    if (!existsSync(fullPath)) {
-      throw new Error(`${label} is missing; run 'make deps' or 'bun backend/scripts/fetch-deps.ts'`);
-    }
-    return readFileSync(fullPath);
-  };
-
-  const wasmBuf = requireFile(join(vtDir, 'ghostty-vt.wasm'), 'packages/terminal/src/vt/ghostty-vt.wasm');
-  const licBuf = requireFile(join(vtDir, 'LICENSE'), 'packages/terminal/src/vt/LICENSE');
-  const vtArt = vt.artifacts.wasm!;
-  const vtArchive = readArchive(archivePath(cacheDir, vtArt, vt), MAX_DEP_ARCHIVE);
-  const wantWasm = await extract(vtArt, vtArchive, 'ghostty-vt.wasm', MAX_DEP_BINARY);
-  const wantLic = await extract(vtArt, vtArchive, 'LICENSE', MAX_DEP_LICENSE);
-  if (sha256Hex(wasmBuf) !== sha256Hex(wantWasm) || sha256Hex(licBuf) !== sha256Hex(wantLic)) {
-    throw new Error(`packages/terminal/src/vt/ghostty-vt.wasm does not match pinned ${vt.repo} v${vt.version}; run 'make deps'`);
   }
 
   // Verify any staged AI runtime platform directories on disk without forcing
@@ -564,14 +531,14 @@ if (import.meta.main) {
     } else {
       const explicitOnly = o.only.trim().length > 0;
       const skipAi = process.env.SKIP_AI_RUNTIME === '1';
-      const kinds: SubmoduleKind[] = explicitOnly
-        ? (parseCsvList(o.only) as SubmoduleKind[])
+      const kinds: Dependency[] = explicitOnly
+        ? (parseCsvList(o.only) as Dependency[])
         : skipAi
-          ? [...CORE_SUBMODULES]
-          : [...CORE_SUBMODULES, 'ai-runtime'];
+          ? [...CORE_DEPS]
+          : [...CORE_DEPS, 'ai-runtime'];
       for (const k of kinds) {
-        if (!(k in ALL_SUBMODULES)) {
-          throw new Error(`unknown submodule "${k}" (expected ${Object.keys(ALL_SUBMODULES).join(', ')})`);
+        if (k !== 'vt' && !(k in ALL_SUBMODULES)) {
+          throw new Error(`unknown submodule "${k}" (expected vt, ${Object.keys(ALL_SUBMODULES).join(', ')})`);
         }
       }
       await stageDeps(kinds, {

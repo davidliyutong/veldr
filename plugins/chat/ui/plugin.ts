@@ -17,7 +17,7 @@ import { chatHandTargets } from './handTargets';
 import { cancelHandoffSettles } from './handoff';
 import { chatImportApi } from './imports';
 import { chatManifest } from './manifest';
-import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
+import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, startRename } from './ops';
 import { dropSources } from './source';
 import {
   agentsKnown,
@@ -133,14 +133,18 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
     newTabItems(m) {
       follow();
       void loadAgents(m);
-      return offeredKinds(m)
-        .filter((k) => inNewTabMenu(k.id))
-        .map((k) => ({
-          id: `chat.${k.id}`,
-          title: newTabTitle(k.id),
-          icon: kindIcon(k.id),
-          run: (machine: string, ws: string) => void newChat(machine, k.id, { workspace: ws }),
-        }));
+      return (
+        offeredKinds(m)
+          .filter((k) => inNewTabMenu(k.id))
+          // The agent's name alone: the group is the chats'.
+          .map((k) => ({
+            id: `chat.${k.id}`,
+            title: 'chat.newTab' as const,
+            label: agentName(k.id),
+            icon: kindIcon(k.id),
+            run: (machine: string, ws: string) => void newChat(machine, k.id, { workspace: ws }),
+          }))
+      );
     },
     // A new workspace's agents are known before the user picks one: its
     // machine is asked, starting its chat host (which idles out).

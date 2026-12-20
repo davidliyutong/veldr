@@ -1,6 +1,7 @@
 // A visible layout is not necessarily a revision that can be edited or used
 // to forget local data. Only the current core's complete document can settle.
 import type { Layout } from '../core/layout';
+import type { SharedLayout } from '@workspace/hub-contract/layout';
 import type { RunningProgram } from '@workspace/terminal/protocol';
 
 /** An attached terminal pane can receive input. */
@@ -18,7 +19,7 @@ export interface WriteReceipt {
   included(layout: Layout): boolean;
   finish(result: WriteOutcome): void;
 }
-type Writing = { kind: 'writing'; sent: Layout; waiters: Set<Reply> };
+type Writing = { kind: 'writing'; sent: Layout; next?: SharedLayout; waiters: Set<Reply> };
 type Write = { kind: 'saved' | 'refused' } | Writing;
 export type LayoutReply = { kind: 'saved'; version: unknown } | { kind: 'refused'; code?: string };
 type Live = { kind: 'ready' | 'refreshing'; layout: Layout; confirmed: Layout; version: number; write: Write };
@@ -241,25 +242,41 @@ export class LayoutSession {
     this.finishLoads(kind === 'complete');
   }
 
+  /** Reproject the same structure, also while it is being refreshed.
+   * A local change never queues a follow-up write or settles a receipt. */
+  navigate(layout: Layout) {
+    const doc = this.doc;
+    if (doc.kind === 'retired') return false;
+    if (!('layout' in doc)) {
+      if (doc.prior?.kind !== 'offline') return false;
+      doc.prior.layout = layout;
+      return true;
+    }
+    if ('confirmed' in doc && doc.layout === doc.confirmed) doc.confirmed = layout;
+    doc.layout = layout;
+    return true;
+  }
+
   /** Immutable edits replace the outgoing value. Queue only the newest
    * layout and retain the same waiters until the whole batch finishes. */
-  change(layout: Layout, receipt?: WriteReceipt) {
+  change(layout: Layout, value: SharedLayout, receipt?: WriteReceipt) {
     if (this.doc.kind !== 'ready') return;
     this.doc.layout = layout;
     if (this.doc.write.kind === 'writing') {
+      this.doc.write.next = value;
       if (receipt) this.queued.push(receipt);
       return;
     }
     if (receipt) this.sent.push(receipt);
     this.cancelRead();
     this.doc.write = { kind: 'writing', sent: layout, waiters: new Set() };
-    return { value: layout, version: this.doc.version };
+    return { value, version: this.doc.version };
   }
 
   reply(result: LayoutReply) {
     const doc = this.doc;
     if ((doc.kind !== 'ready' && doc.kind !== 'refreshing') || doc.write.kind !== 'writing') return;
-    const { sent, waiters } = doc.write;
+    const { sent, next, waiters } = doc.write;
     const version = result.kind === 'saved' ? result.version : undefined;
     // An announcement may overtake the response. The receipt still
     // acknowledges this write, even if the session needs a newer snapshot.
@@ -268,16 +285,16 @@ export class LayoutSession {
     const definite = result.kind === 'refused' && (result.code === 'conflict' || result.code === 'refused');
     for (const r of this.sent.splice(0)) r.finish(committed ? 'committed' : definite ? 'rejected' : 'unknown');
     for (const r of this.queued.splice(0)) {
-      if (saved && doc.layout !== sent && r.included(doc.layout)) this.sent.push(r);
+      if (saved && next && r.included(doc.layout)) this.sent.push(r);
       else r.finish('rejected');
     }
     if (saved) {
       this.failed = undefined;
       doc.version = version;
-      doc.confirmed = sent;
-      if (doc.layout !== sent) {
-        doc.write.sent = doc.layout;
-        return { kind: 'again' as const, value: doc.layout, version: doc.version };
+      doc.confirmed = next ? sent : doc.layout;
+      if (next) {
+        doc.write = { kind: 'writing', sent: doc.layout, waiters };
+        return { kind: 'again' as const, value: next, version: doc.version };
       }
     }
     const conflict = result.kind === 'refused' && result.code === 'conflict';

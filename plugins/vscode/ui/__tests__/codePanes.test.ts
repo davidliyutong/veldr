@@ -262,7 +262,11 @@ describe('Open in VS Code', () => {
     expect(tabs().length).toBe(2);
     const [view] = codeIn(0);
     expect(view.view.folder).toBe('/home/u/w1/src');
-    expect(tabs()[1]).toEqual({ root: { code: { id: view.view.id, folder: '/home/u/w1/src' } }, focused: view.key });
+    expect(tabs()[1]).toEqual({
+      id: expect.any(String),
+      root: { code: { id: view.view.id, folder: '/home/u/w1/src' } },
+      focused: view.key,
+    });
     expect(layout().workspaces[0].selected).toBe(1);
     // From the first tab again: the same folder selects that tab.
     hub.model.mutate('a', (l) => L.selectTab(l, 'w1', 0));

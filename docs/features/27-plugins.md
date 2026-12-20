@@ -94,7 +94,7 @@ Isolate failures at the contribution that failed. Repeated faults suspend the pl
 
 ### Panels small, large content as panes
 
-Keep navigation and lists in [panels](52-ui-components.md#panels). Open large documents and comparisons as [panes](52-ui-components.md#panes) so they can split and move. The user chooses panel placement. Each instance follows its own machine.
+Keep navigation and lists in [panels](52-ui-components.md#panels). Open large documents and comparisons as [panes](52-ui-components.md#panes) so they can split and move. The user chooses panel placement among the places a panel allows ([the rail and the dock](04-layout-and-keyboard.md#the-rail-and-the-dock)). A plugin has no private place in the layout: Web Apps reaches the left sidebar the way any panel would. Each instance follows its own machine.
 
 ### Menus by object, commands with targets
 

@@ -4,24 +4,7 @@
 // about the agents' sessions on this machine. A request names a session by
 // its agent's kind and id, never by a path: the id is checked before it
 // reaches one, and the transcript is found inside the kind's own session
-// root (#machine/agents/sessions.ts). The actions only read:
-//
-//   - resolve {kind, session, cwd} → {ok, code?}: whether the session's
-//     transcript exists and ran in cwd, which is only compared with the
-//     directory the transcript records, never opened. A transcript that
-//     records none yet is answered as not found: it holds no conversation
-//     to resume.
-//   - tail {refs, waitMs?} → {tails}: bounded forward/backward paging of
-//     transcripts for all 6 supported agents (Claude, Codex, agy, Kimi,
-//     Grok JSONL + OpenCode read-only SQLite via ReadOnlySQLiteWorker).
-//   - candidates {terminal} → {kind, candidates, code?}: the sessions the
-//     user may choose from for the agent a detect stream follows in the
-//     terminal (./candidates.ts), ranked, at most
-//     CandidateLimits.max, each with its title or first prompt.
-//   - choose {terminal, session} → {ok, code?}: the user's choice of that
-//     agent's session ("" for none of them), kept in the node's memory for
-//     the agent's process (machine/choices.ts) and taken by the detect
-//     streams; the session must exist (its transcript is located).
+// root (#machine/agents/sessions.ts).
 //
 // Replies carry codes, never an error's text: that would name a path of
 // the machine.
@@ -33,17 +16,16 @@ import {
   TranscriptCode,
   TranscriptLimits,
   type ResolveReply,
-  type SessionCandidate,
   type TailReply,
   type TranscriptRef,
 } from '../../../backend/shared/proto/agentproto/index.ts';
-import { sessionCandidates } from './candidates.ts';
+import { sessionCandidates, offeredSessions } from './candidates.ts';
 import { Resolver, SessionError, clean } from '../../../backend/machine/agents/sessions.ts';
 import { tailTranscripts } from './transcript.ts';
 import { defineMachine } from '../../../backend/machine/feature.ts';
 import { SessionChoices } from './choices.ts';
 import { serveDetect, type DetectOptions } from './detect.ts';
-import { agentsProtocol } from '../protocol.ts';
+import { agentsProtocol, type CandidatesReply } from '../protocol.ts';
 
 /** Bounds the directory a resolve compares, in bytes. */
 export const MAX_CWD = 4096;
@@ -107,7 +89,7 @@ export async function resolveSession(r: Resolver, req: { kind: string; session: 
     return { ok: false, code: TranscriptCode.BadRequest };
   let cwd: string;
   try {
-    cwd = (await r.describe(req.kind, req.session)).cwd;
+    cwd = (await r.verifySession(req.kind, req.session)).cwd;
   } catch (e) {
     if (e instanceof SessionError && e.code === 'compressed') return { ok: false, code: TranscriptCode.Compressed };
     return { ok: false, code: TranscriptCode.NotFound };
@@ -135,12 +117,23 @@ export async function candidatesOf(
   choices: SessionChoices,
   req: { terminal: string },
   signal?: AbortSignal,
-): Promise<{ kind: string; candidates: SessionCandidate[]; code?: string }> {
+): Promise<CandidatesReply> {
   const f = choices.following(req.terminal);
   if (!f) return { kind: '', candidates: [], code: ChoiceCode.Unknown };
-  if ((await r.startOf(f.proc.pid)) === null) return { kind: f.kind, candidates: [], code: ChoiceCode.Gone };
-  const candidates = await sessionCandidates(r, f.kind, f.proc, signal ?? new AbortController().signal);
-  return { kind: f.kind, candidates };
+  const start = await r.startOf(f.proc.pid);
+  if (start === null) return { kind: f.kind, candidates: [], code: ChoiceCode.Gone };
+  const candidates = await sessionCandidates(r, f.kind, f.proc, signal ?? new AbortController().signal, f.recommended);
+  if (signal?.aborted || (await r.startOf(f.proc.pid)) !== start || choices.following(req.terminal) !== f)
+    return { kind: f.kind, candidates: [], code: ChoiceCode.Gone };
+  const generation = f.listing?.start === start ? f.listing.generation : crypto.randomUUID();
+  f.listing = { generation, start, ids: new Set(candidates.map((c) => c.id)) };
+  return { kind: f.kind, candidates, generation };
+}
+
+export async function recoveryCandidates(r: Resolver, req: { kind: string; cwd: string }, signal: AbortSignal): Promise<CandidatesReply> {
+  if (!byId(req.kind)?.transcript || !validCwd(req.cwd)) return { kind: req.kind, candidates: [], code: TranscriptCode.BadRequest };
+  const candidates = await sessionCandidates(r, req.kind, { pid: 0, argv: [], cwd: req.cwd }, signal);
+  return { kind: req.kind, candidates };
 }
 
 /** Records the user's choice of the session of the agent followed in a
@@ -149,23 +142,21 @@ export async function candidatesOf(
 export async function chooseSession(
   r: Resolver,
   choices: SessionChoices,
-  req: { terminal: string; session: string },
+  req: { terminal: string; generation: string; session: string },
 ): Promise<{ ok: boolean; code?: string }> {
   const f = choices.following(req.terminal);
   if (!f) return { ok: false, code: ChoiceCode.Unknown };
+  const listing = f.listing;
+  if (!listing || listing.generation !== req.generation) return { ok: false, code: ChoiceCode.Gone };
   if (req.session !== '') {
     if (!validSessionIdFor(f.kind, req.session)) return { ok: false, code: TranscriptCode.BadRequest };
-    try {
-      await r.locate(f.kind, req.session);
-    } catch (e) {
-      return {
-        ok: false,
-        code: e instanceof SessionError && e.code === 'compressed' ? TranscriptCode.Compressed : TranscriptCode.NotFound,
-      };
-    }
+    if (!listing.ids.has(req.session)) return { ok: false, code: TranscriptCode.NotFound };
+    const confirmed = await resolveSession(r, { kind: f.kind, cwd: f.proc.cwd, session: req.session });
+    if (!confirmed.ok) return confirmed;
   }
   const start = await r.startOf(f.proc.pid);
-  if (start === null) return { ok: false, code: ChoiceCode.Gone };
+  if (start !== listing.start || choices.following(req.terminal) !== f || f.listing?.generation !== req.generation)
+    return { ok: false, code: ChoiceCode.Gone };
   choices.choose(req.terminal, { kind: f.kind, pid: f.proc.pid, start, session: req.session, at: r.now() });
   return { ok: true };
 }
@@ -186,9 +177,23 @@ export function agentsMachine(o: AgentsMachineOptions = {}) {
         resolve: (p) => resolveSession(resolver, p),
         tail: (p, ctx) => tailSem.run(ctx.signal, () => tailSessions(resolver, p, ctx.signal)),
         candidates: (p, ctx) => candidateSem.run(ctx.signal, () => candidatesOf(resolver, choices, p, ctx.signal)),
+        recover: (p, ctx) => candidateSem.run(ctx.signal, () => recoveryCandidates(resolver, p, ctx.signal)),
         choose: (p) => chooseSession(resolver, choices, p),
       },
-      ops: { [Op.Detect]: serveDetect({ ...o.detect, choices: o.detect?.choices ?? choices }) },
+      ops: {
+        [Op.Detect]: serveDetect({
+          ...o.detect,
+          choices: o.detect?.choices ?? choices,
+          roots: (kind, p, signal) =>
+            candidateSem.run(signal, async () => {
+              // Pi exposes only an explicit launch ID to a running picker, but a
+              // new project transcript can still invalidate a previous choice.
+              const scope = kind === 'pi' ? { ...p, pid: 0 } : p;
+              return (await offeredSessions(resolver, kind, scope, signal)).map((c) => c.id);
+            }),
+          recommend: (matcher, kind, p, signal) => candidateSem.run(signal, () => matcher.recommend(resolver, kind, p, signal)),
+        }),
+      },
       close: () => resolver.close(),
     };
   });

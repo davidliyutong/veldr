@@ -243,7 +243,9 @@ function layoutOf(...leaves: TerminalLeaf[]): Layout {
   return {
     version: 2,
     selected: 0,
-    workspaces: [{ id: 'w', name: '', cwd: '', selected: 0, tabs: leaves.map((leaf) => ({ root: leaf, focused: leaf.terminal })) }],
+    workspaces: [
+      { id: 'w', name: '', cwd: '', selected: 0, tabs: leaves.map((leaf) => ({ id: leaf.terminal, root: leaf, focused: leaf.terminal })) },
+    ],
   };
 }
 

@@ -5,7 +5,7 @@ import { detachedRecordForPane, focusDetachedRecord, isDetachedWindow, shownTabs
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { go, isSettingsSpot, isWorkspaceSpot } from '../core/paneHistory';
-import { current, focusDom, focusPaneInLayout, moveTo, paneDirectory, placeOpen, showLayoutTab, tabName, whenLoaded } from './context';
+import { current, focusDom, moveTo, paneDirectory, placeOpen, showLayoutTab, tabName, whenLoaded } from './context';
 
 export interface NavigationActionDeps {
   selectWorkspace(m: string, ws: string): void;
@@ -25,22 +25,14 @@ export function createNavigationActions(self: NavigationActionDeps) {
       moveTo(() => {
         useStore.getState().selectMachine(m);
         terms.subscribe(m);
-        const local = terms.presented(m)?.workspaces.find((w) => w.id === ws);
-        const selected = local?.tabs[local.selected]?.focused;
-        terms.focusLocal(m, L.isHeld(selected) ? selected : undefined);
-        if (!L.isHeld(selected)) terms.mutate(m, (l) => L.selectWorkspace(l, ws));
+        terms.navigate(m, { workspace: ws });
         showLayoutTab();
       });
     },
 
     selectTab(m: string, ws: string, index: number) {
       moveTo(() => {
-        const tab = terms.presented(m)?.workspaces.find((w) => w.id === ws)?.tabs[index];
-        if (tab && L.hasHeld(tab)) terms.focusLocal(m, tab.focused);
-        else {
-          terms.focusLocal(m);
-          terms.editTab(m, ws, index, (l, i) => L.selectTab(l, ws, i));
-        }
+        terms.navigate(m, { workspace: ws, tab: index });
         showLayoutTab();
       });
     },
@@ -50,42 +42,16 @@ export function createNavigationActions(self: NavigationActionDeps) {
      * updates that tab's focused pane in place and brings the detached window
      * forward instead of leaving the main window on a hidden tab. */
     focusPane(m: string, pane: string) {
-      if (L.isHeld(pane)) {
-        const detached = detachedRecordForPane(m, pane);
-        if (detached) {
-          terms.focusLocal(m, pane);
-          void focusDetachedRecord(detached);
-        } else
-          moveTo(() => {
-            useStore.getState().selectMachine(m);
-            terms.subscribe(m);
-            terms.focusLocal(m, pane);
-            focusDom(m, pane);
-          });
+      const detached = !isDetachedWindow() && detachedRecordForPane(m, pane);
+      if (detached) {
+        terms.navigate(m, { pane });
+        void focusDetachedRecord(detached);
         return;
-      }
-      if (!isDetachedWindow()) {
-        const detached = detachedRecordForPane(m, pane);
-        if (detached) {
-          terms.mutate(m, (l) => {
-            const at = L.locate(l, pane);
-            if (!at) return l;
-            const ws = l.workspaces[at.workspace];
-            const tab = ws.tabs[at.tab];
-            if (tab.focused === pane) return l;
-            const tabs = ws.tabs.map((t, i) => (i === at.tab ? { ...t, focused: pane } : t));
-            const workspaces = l.workspaces.map((w, i) => (i === at.workspace ? { ...w, tabs } : w));
-            return { ...l, workspaces };
-          });
-          void focusDetachedRecord(detached);
-          return;
-        }
       }
       moveTo(() => {
         useStore.getState().selectMachine(m);
         terms.subscribe(m);
-        terms.focusLocal(m);
-        terms.mutate(m, (l) => focusPaneInLayout(l, pane));
+        terms.navigate(m, { pane });
         focusDom(m, pane);
       });
     },
@@ -106,7 +72,7 @@ export function createNavigationActions(self: NavigationActionDeps) {
     focusDirection(dir: L.Direction) {
       const c = current();
       if (!c?.ws || !c.tab) return;
-      const scoped: L.Layout = { version: c.layout.version, selected: 0, workspaces: [{ ...c.ws, selected: c.tabIndex }] };
+      const scoped: L.Layout = { selected: 0, workspaces: [{ ...c.ws, selected: c.tabIndex }] };
       const next = L.neighbor(scoped, dir);
       if (next) self.focusPane(c.m, next);
     },

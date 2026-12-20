@@ -77,7 +77,7 @@ The shell runs the hub executable as a child process (`veldr desktop`, instance 
 
 The main window loads `https://<slug>.localhost/`, a secure context stable across launches. The [path classifier](../packages/hub-contract/src/path.ts) reserves [shell navigation and assets](../packages/desktop-contract/src/shellPaths.ts) for local reads. HTTP and WebSocket requests under `/api/ui` go to the built-in hub. Other hub traffic goes to the selected hub with the requesting frame's Origin. The shell rejects ambiguous destinations before forwarding ([16](features/16-desktop-packaging.md)).
 
-A detached tab is a portal into a blank child of the main page. The app has one renderer workbench, hub connection, plugin host and registry of working copies. Each window owns its focus, menus and overlays. Devices share the layout. A [local display projection](features/04-layout-and-keyboard.md#a-local-view-of-shared-work) preserves displaced drafts without feeding local panes into writes or terminal recovery.
+A detached tab is a portal into a blank child of the main page. The app has one renderer workbench, hub connection, plugin host and registry of working copies. Each window owns its focus, menus and overlays. The machine’s terminal core stores the shared arrangement. Each desktop combines it with navigation and split proportions saved in that hub’s local partition. A [local display projection](features/04-layout-and-keyboard.md#a-local-view-of-shared-work) preserves displaced drafts without feeding local panes into writes or terminal recovery.
 
 The sandboxed renderer reaches the shell through the typed IPC allowlist composed of core endpoints (`packages/desktop-contract`) and generated desktop plugin endpoint tables (`desktop/src/pluginEndpoints.ts`). Runtime schemas determine the payload types. The main process independently checks the frame, channel, window, mode, platform and arguments. Only the shell's [pairing catalog](features/46-remote-mode.md#desktop-client) can authorize a remote partition. The shell checks view identity on open and acknowledges a detached window’s return only after transferring its browser and editor views together. The renderer reads capabilities through its desktop adapter. Local diagnostics remain available when the hub is unreachable.
 
@@ -129,11 +129,13 @@ The desktop renderer, session views and shared controls read one [active languag
 
 ## Terminals
 
-The [terminal core](features/21-terminal-core.md) owns the machine’s terminals on `<run>/hc.sock`. In the built-in core, a holder owns each PTY. Record explicit termination before stopping a kept program so adoption cannot accidentally restart it. A status snapshot cannot establish that a service is safe to stop.
+The [terminal core](features/21-terminal-core.md) owns the machine’s terminals on `<run>/hc.sock`. Each built-in PTY holder owns its Ghostty state and answers terminal queries even while the node is absent. A successor node restores a replica from that holder. Record explicit termination before stopping a kept program so adoption cannot accidentally restart it. A status snapshot cannot establish that a service is safe to stop.
 
-The [terminal protocol](features/22-terminal-protocol.md) carries control messages and binary terminal data. Clients return credit as output is drawn. Desktop and mobile use the same [emulator](features/26-web-terminals.md) and input encoding. Background readers must avoid history requests that can scroll a live alternate screen.
+The [terminal protocol](features/22-terminal-protocol.md) carries checkpoints and ordered changes under per-viewer credit. Desktop and mobile use the same [Ghostty WebAssembly replica](features/26-web-terminals.md) for display and input. A missing predecessor requires a fresh checkpoint. Background readers must avoid history requests that can scroll a live herdr-core alternate screen.
 
 ## Chats
+
+The [agents plugin](features/35-agent-native-view.md) resolves session identity on the machine. Desktop and mobile share the binding contract. The hub invalidates session identity when observation stops, independently of the activity status. A saved layout can offer a previous conversation without claiming it is still active.
 
 The [chat host](features/37-agent-chats.md) runs coding agents headless in a hidden terminal, keeping sessions alive across connection and node replacement. Recognition requires both reserved name and label. A program can set its own label. Terminal listings, agent detection and history use the same exclusion rule.
 

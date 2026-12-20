@@ -140,9 +140,21 @@ export const PANEL_WIDTH = { def: 320, min: 260, max: 720 };
  * can be dragged in; the page keeps room for the panes above it besides. */
 export const DOCK_HEIGHT = { def: 240, min: 120, max: 1200 };
 
-/** Where a panel is shown: in the right sidebar, or in the dock under the
- * panes. Every panel can be in either; plugins do not choose. */
-export type PanelPlace = 'right' | 'bottom';
+/** Where a panel is shown: in the right sidebar, in the dock under the
+ * panes, or as a section of the left sidebar under the machines, which a
+ * panel opts into (PanelDef.places). */
+export type PanelPlace = 'left' | 'right' | 'bottom';
+/** The places of the rail's groups, each showing one panel at a time
+ * (the left sidebar shows each of its panels in a section of its own). */
+export type RailPlace = Exclude<PanelPlace, 'left'>;
+const PLACES: readonly PanelPlace[] = ['left', 'right', 'bottom'];
+/** Where a panel may be (allowed, in this order) and where it is until the
+ * user moves it (home, one of them). */
+export interface PanelPlacement {
+  home: PanelPlace;
+  allowed: readonly PanelPlace[];
+}
+const RAIL_PLACEMENT: PanelPlacement = { home: 'right', allowed: ['right', 'bottom'] };
 
 type PaletteMode = 'commands' | 'workspaces';
 export const useWindowUI = windowStore((owner) =>
@@ -162,11 +174,8 @@ export interface UIState {
   /** The first full list distinguishes an empty hub from a window still starting. */
   machinesLoaded: boolean;
 
-  /** The machine shown. Its workspaces, tabs and focus are in its layout
-   * document, shared with every client (state/terms.ts). */
+  /** This device's selected machine in the current hub partition. */
   machineId?: string;
-  /** The workspace the machine's layout selects. */
-  workspaceId?: string;
 
   sidebarOpen: boolean;
   /** The settings tab when open: its page and scope (a machine's id, or
@@ -189,12 +198,14 @@ export interface UIState {
   dockHeight: number;
   /** The dock takes the whole of the panes' area (until it is hidden). */
   dockMaximized: boolean;
-  /** The panels placed at the bottom; any other is at the right. Kept in
-   * this browser. */
+  /** The panels placed elsewhere than their default. Kept in this browser. */
   panelPlaces: Record<string, PanelPlace>;
   /** Where a panel was shown last: the group of the rail a swipe steps
    * through. */
-  lastPlace: PanelPlace;
+  lastPlace: RailPlace;
+  /** The left sidebar's sections folded to their header. Kept in this
+   * browser. */
+  foldedPanels: string[];
   /** What each panel instance (`<panel>#<instance>`: the sidebar's, or a
    * pane's) is pinned to; one not listed follows the pane
    * (workbench/panelScope.ts). Kept in this browser. */
@@ -211,7 +222,6 @@ export interface UIState {
   upsertMachine(st: MachineState): void;
   replaceMachine(oldId: string, next: MachineState): void;
   selectMachine(m: string): void;
-  setWorkspace(ws: string | undefined): void;
   setZoomed(z: PaneRef | undefined): void;
   toggleSidebar(): void;
   setPalette(p: PaletteMode | undefined): void;
@@ -223,16 +233,19 @@ export interface UIState {
   /** Changes what the open settings tab shows (its page, scope, search). */
   setSettingsView(patch: Partial<SettingsView>): void;
   setSidebarWidth(w: number): void;
-  /** Shows a panel where it is placed: in the right sidebar, or in the dock
-   * when it is at the bottom; undefined hides the right sidebar. */
+  /** Shows a panel where it is placed: in the right sidebar, in the dock
+   * when it is at the bottom, or unfolded in the left sidebar (shown too);
+   * undefined hides the right sidebar. */
   setPanel(id: string | undefined): void;
+  /** Folds a section of the left sidebar to its header, or unfolds it. */
+  setPanelFolded(id: string, folded: boolean): void;
   setPanelWidth(w: number): void;
   /** Shows a panel placed at the bottom in the dock (one at the right goes
    * to the right sidebar), or hides the dock (undefined). */
   setDock(id: string | undefined): void;
   setDockHeight(h: number): void;
   setDockMaximized(on: boolean): void;
-  /** Places a panel at the right or the bottom; shown, it goes along. */
+  /** Places a panel; shown, it goes along. */
   setPanelPlace(id: string, place: PanelPlace): void;
   /** Pins a panel instance's scope, or (undefined) lets it follow again. */
   setPanelScope(key: string, pin: PanelScopePin | undefined): void;
@@ -309,13 +322,17 @@ const PANEL_SCOPES_KEY = 'panelScopes';
 const PANEL_PLACES_KEY = 'panelPlaces';
 const DOCK_KEY = 'dock';
 const DOCK_HEIGHT_KEY = 'dockHeight';
+const FOLDED_KEY = 'foldedPanels';
 
-let panelDefaultPlaceFn: (id: string) => PanelPlace = () => 'right';
+let placementFn: (id: string) => PanelPlacement = () => RAIL_PLACEMENT;
 
-/** Registers a lookup for a panel's default placement (set by plugins/registry.ts)
+/** Where panel id may be and is by default (PanelDef.places, defaultPlace). */
+export const panelPlacement = (id: string): PanelPlacement => placementFn(id);
+
+/** Registers the lookup of the panels' placements (set by plugin-host/catalog.ts)
  * and reconciles any persisted panel/dock state against the resolved placements. */
-export function setPanelDefaultPlace(fn: (id: string) => PanelPlace): void {
-  panelDefaultPlaceFn = fn;
+export function setPanelPlacements(fn: (id: string) => PanelPlacement): void {
+  placementFn = fn;
   if (typeof useStore === 'undefined') return;
   const s = useStore.getState();
   const nextPanel = s.panel && panelPlace(s.panel, s.panelPlaces) === 'right' ? s.panel : undefined;
@@ -335,25 +352,32 @@ export function setPanelDefaultPlace(fn: (id: string) => PanelPlace): void {
   useStore.setState(patch);
 }
 
-/** Where a panel is placed: user override if stored, else its default ('right' unless declared 'bottom'). */
+const isPlace = (place: unknown): place is PanelPlace => PLACES.includes(place as PanelPlace);
+
+/** Where a panel is placed: the user's choice if stored and allowed, else its home. */
 export function panelPlace(id: string, places: Readonly<Record<string, PanelPlace>> = useStore.getState().panelPlaces): PanelPlace {
   const explicit = places[id];
-  if (explicit === 'bottom' || explicit === 'right') return explicit;
-  return panelDefaultPlaceFn(id);
+  const { home, allowed } = placementFn(id);
+  return isPlace(explicit) && allowed.includes(explicit) ? explicit : home;
 }
 
-/** Whether a panel is shown, in the right sidebar or in the dock. */
-export function panelShown(id: string, s: Pick<UIState, 'panel' | 'dock'> = useStore.getState()): boolean {
+/** Whether a panel is shown: in the right sidebar, in the dock, or
+ * unfolded in the left sidebar while that is open. */
+export function panelShown(
+  id: string,
+  s: Pick<UIState, 'panel' | 'dock' | 'sidebarOpen' | 'foldedPanels' | 'panelPlaces'> = useStore.getState(),
+): boolean {
+  if (panelPlace(id, s.panelPlaces) === 'left') return s.sidebarOpen && !s.foldedPanels.includes(id);
   return s.panel === id || s.dock === id;
 }
 
-/** Explicit panel placement overrides as saved (panel id → 'right' | 'bottom'). */
+/** Explicit panel placement overrides as saved (panel id → place). */
 function loadPlaces(): Record<string, PanelPlace> {
   const raw = loadPref<unknown>(PANEL_PLACES_KEY, {});
   const out: Record<string, PanelPlace> = {};
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     for (const [id, place] of Object.entries(raw)) {
-      if (id && (place === 'bottom' || place === 'right')) out[id] = place;
+      if (id && isPlace(place)) out[id] = place;
     }
   }
   return out;
@@ -371,8 +395,8 @@ function loadShown(places: Record<string, PanelPlace>): { panel?: string; dock?:
   const panel = savedId('panel');
   const dock = savedId(DOCK_KEY);
   return {
-    panel: panel && places[panel] !== 'bottom' ? panel : undefined,
-    dock: dock && places[dock] !== 'right' ? dock : undefined,
+    panel: panel && (places[panel] ?? 'right') === 'right' ? panel : undefined,
+    dock: dock && (places[dock] ?? 'bottom') === 'bottom' ? dock : undefined,
   };
 }
 
@@ -432,6 +456,7 @@ export const useStore = create<UIState>((set, get) => ({
   dockMaximized: false,
   panelPlaces: placesAtLoad,
   lastPlace: shownAtLoad.dock && !shownAtLoad.panel ? 'bottom' : 'right',
+  foldedPanels: loadIds(FOLDED_KEY),
   panelScopes: loadPanelScopes(),
   hiddenStatusWidgets: loadIds('hiddenStatusWidgets'),
   railOrder: loadIds('railOrder'),
@@ -443,7 +468,7 @@ export const useStore = create<UIState>((set, get) => ({
     const machines: Record<string, MachineState> = {};
     for (const m of list) machines[m.id] = m;
     const order = list.map((m) => m.id);
-    set({ machines, order, machinesLoaded: true, ...selectionFor(get().machineId, machines, order) });
+    set({ machines, order, machinesLoaded: true, ...selectionFor(get().machinesLoaded ? get().machineId : undefined, machines, order) });
   },
   stageMachineOrder: (next) => {
     const order = [...next];
@@ -481,7 +506,6 @@ export const useStore = create<UIState>((set, get) => ({
       if (s.machineId === oldId) {
         savePref('machine', next.id);
         patch.machineId = next.id;
-        patch.workspaceId = undefined;
       }
       return patch;
     });
@@ -489,10 +513,7 @@ export const useStore = create<UIState>((set, get) => ({
   selectMachine: (m) => {
     if (get().machineId === m) return;
     savePref('machine', m);
-    set({ machineId: m, workspaceId: undefined });
-  },
-  setWorkspace: (workspaceId) => {
-    if (get().workspaceId !== workspaceId) set({ workspaceId });
+    set({ machineId: m });
   },
   setZoomed: (zoomed) => useWindowUI.getState().setZoomed(zoomed),
   toggleSidebar: () => {
@@ -534,15 +555,22 @@ export const useStore = create<UIState>((set, get) => ({
     set({ sidebarWidth: width });
   },
   setPanel: (panel) => {
-    // A panel placed at the bottom shows in the dock, whoever asks.
-    if (panel && panelPlace(panel, get().panelPlaces) === 'bottom') return get().setDock(panel);
+    const place = panel && panelPlace(panel, get().panelPlaces);
+    // A panel placed at the bottom shows in the dock, whoever asks; one at
+    // the left in its section, unfolded, the left sidebar open.
+    if (place === 'bottom') return get().setDock(panel);
+    if (place === 'left') {
+      get().setPanelFolded(panel!, false);
+      if (!get().sidebarOpen) get().toggleSidebar();
+      return;
+    }
     savePref('panel', panel ?? null);
     if (panel) savePref('lastPanel', panel);
     // The width stays: switching panels never moves the panes.
     set(panel ? { panel, lastPanel: panel, lastPlace: 'right' } : { panel: undefined });
   },
   setDock: (dock) => {
-    if (dock && panelPlace(dock, get().panelPlaces) === 'right') return get().setPanel(dock);
+    if (dock && panelPlace(dock, get().panelPlaces) !== 'bottom') return get().setPanel(dock);
     savePref(DOCK_KEY, dock ?? null);
     // Hidden, it is no longer maximized: shown again, the panes show too.
     set(dock ? { dock, lastDock: dock, lastPlace: 'bottom' } : { dock: undefined, dockMaximized: false });
@@ -557,22 +585,31 @@ export const useStore = create<UIState>((set, get) => ({
     if (on === get().dockMaximized || (on && !get().dock)) return;
     set({ dockMaximized: on });
   },
+  setPanelFolded: (id, folded) => {
+    const cur = get().foldedPanels;
+    const next = folded ? (cur.includes(id) ? cur : [...cur, id]) : cur.filter((x) => x !== id);
+    if (next.length === cur.length) return;
+    savePref(FOLDED_KEY, next);
+    set({ foldedPanels: next });
+  },
   setPanelPlace: (id, place) => {
     const s = get();
-    if (!id || panelPlace(id, s.panelPlaces) === place) return;
+    const { home, allowed } = placementFn(id);
+    if (!id || !allowed.includes(place) || panelPlace(id, s.panelPlaces) === place) return;
+    const shown = panelShown(id, s);
     const { [id]: _was, ...rest } = s.panelPlaces;
-    const isDefault = place === panelDefaultPlaceFn(id);
+    const isDefault = place === home;
     const panelPlaces: Record<string, PanelPlace> = isDefault ? rest : { ...rest, [id]: place };
     savePref(PANEL_PLACES_KEY, panelPlaces);
-    set({ panelPlaces });
     // Shown where it was, it is shown where it goes.
-    if (place === 'bottom' && s.panel === id) {
-      get().setPanel(undefined);
-      get().setDock(id);
-    } else if (place === 'right' && s.dock === id) {
-      get().setDock(undefined);
-      get().setPanel(id);
-    }
+    set({
+      panelPlaces,
+      ...(s.panel === id ? { panel: undefined } : {}),
+      ...(s.dock === id ? { dock: undefined, dockMaximized: false } : {}),
+    });
+    if (s.panel === id) savePref('panel', null);
+    if (s.dock === id) savePref(DOCK_KEY, null);
+    if (shown) get().setPanel(id);
   },
   setPanelWidth: (w) => {
     const width = clampPanel(w);
@@ -776,5 +813,5 @@ function selectionFor(current: string | undefined, machines: UIState['machines']
   const saved = loadPref<unknown>('machine', undefined);
   const machineId =
     typeof saved === 'string' && Object.hasOwn(machines, saved) ? saved : (order.find((m) => machines[m]?.kind === 'local') ?? order[0]);
-  return { machineId, workspaceId: undefined };
+  return { machineId };
 }

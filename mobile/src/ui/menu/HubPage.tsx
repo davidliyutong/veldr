@@ -250,7 +250,7 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
             className="m-row-danger m-hub-detail"
             icon={<Trash2 />}
             title={t('hubs.remove')}
-            meta={t(direct ? 'hubs.removeHint' : 'hubs.cloudRemoveHint')}
+            meta={t('hubs.removeHint')}
             onOpen={() => setRemoval('confirm')}
             data-row="remove"
           />
@@ -269,7 +269,7 @@ function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRec
                 </button>
               </>
             ) : (
-              t(direct ? 'hubs.removeBody' : 'hubs.cloudRemoveBody')
+              t('hubs.removeBody')
             )
           }
           busy={removal === 'busy'}

@@ -28,6 +28,10 @@ export interface MenuItem {
   submenu?: MenuEntry[];
   /** More text the filter matches, not shown (a workspace's machine). */
   keywords?: string;
+  /** Drawn with the inline items beside it in one row of tiles, its icon
+   * over its label (the new-tab menu's kinds of tab): ← and → move along
+   * the row, ↑ and ↓ leave it. A tile shows no hint, hold or submenu. */
+  inline?: boolean;
   /** The item acts only when held: for an action started with the pointer
    * that ends several things or a running program at once (docs/features/
    * 52-ui-components.md, the guards). The text says what it ends ("Ends 3

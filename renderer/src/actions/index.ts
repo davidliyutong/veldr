@@ -41,7 +41,6 @@ export {
   workspacesPanes,
   type CloseCount,
   type CloseOptions,
-  focusPaneInLayout,
   followShown,
   paneDirectory,
   paneRects,

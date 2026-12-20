@@ -567,11 +567,11 @@ describe('test-changed selection', () => {
     );
   });
 
-  test('traces a shared Web App contract to all three consumers', () => {
+  test('traces a shared Web App contract to the shell and the UI', () => {
     const plan = planChangedTests(['plugins/webapps/shared/contract.ts']);
     expect(plan.selections.flatMap((s) => s.tests)).toEqual(
       expect.arrayContaining([
-        'plugins/webapps/hub/__tests__/webapps.test.ts',
+        'desktop/src/webAppsCatalog.test.ts',
         'desktop/src/webAppIcons.test.ts',
         'plugins/webapps/ui/__tests__/appIcons.test.tsx',
       ]),

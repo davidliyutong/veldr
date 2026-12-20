@@ -32,7 +32,7 @@ import { Desktop, desktopUnavailable } from '../harness/desktop';
 import { expect, test } from '../harness/fixtures';
 import type { Instance } from '../harness/instance';
 import { paths, repoRoot } from '../harness/paths';
-import { newTerminalTab, run, terminalOfPane } from '../harness/ui';
+import { newTerminalTab, run, terminalOfPane, startTerminalProbe, expectTerminalProbe } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 
 test.use({ instanceOptions: { args: ['--wss-listen', '127.0.0.1:0'] } });
@@ -330,6 +330,143 @@ test('a paired desktop opens machine tools and controls the same terminal', asyn
   }
 });
 
+async function pairPhone(instance: Instance, page: Page) {
+  const issued = await instance.api<{ code: { id: string }; offer: string }>('POST', '/api/access/pair-codes', {
+    deviceClass: 'mobile',
+  });
+  await page.getByRole('button', { name: 'Pair a Hub' }).first().click();
+  await page.locator('#mobile-qr-payload').fill(issued.offer);
+  await page.getByRole('button', { name: 'Pair', exact: true }).click();
+  await waitFor(
+    async () =>
+      (await instance.api<{ code: { state: string } }>('GET', `/api/access/pair-codes/${issued.code.id}`)).code.state === 'claimed',
+    { what: 'Mobile PWA to claim the pairing code', timeout: 30_000 },
+  );
+  await instance.api('POST', `/api/access/pair-codes/${issued.code.id}/approve`);
+  await expect(page.getByText(/^Paired with/)).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('button', { name: 'Done' }).click();
+}
+
+test('two desktops and a phone share the work but resume their own views', async ({ app, desktop, instance, remoteClient, term }) => {
+  test.setTimeout(180_000);
+  const tabs = (page: Page) => page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab');
+  const focused = (page: Page) => page.locator('.pane:not(.kept):has(> .pane-header.focused)');
+  const selected = (page: Page, address: string) => expect(focused(page)).toHaveAttribute('data-pane', address, { timeout: 30_000 });
+  const ratio = (page: Page) =>
+    page
+      .locator('.tab-panes:visible')
+      .evaluate((el) => el.querySelector('.pane:not(.kept)')!.getBoundingClientRect().width / el.getBoundingClientRect().width);
+  async function resize(page: Page, share: number) {
+    const area = (await page.locator('.tab-panes:visible').boundingBox())!;
+    const divider = page.locator('.split-handle:visible');
+    await divider.hover();
+    await page.mouse.down();
+    await page.mouse.move(area.x + area.width * share, area.y + area.height / 2);
+    await page.mouse.up();
+    await expect.poll(() => ratio(page)).toBeCloseTo(share, 2);
+  }
+
+  await newTerminalTab(app);
+  const first = await terminalOfPane(term, 1);
+  await newTerminalTab(app);
+  const left = await terminalOfPane(term, 2);
+  const { win: other } = await desktop.connectRemote(instance, { deviceName: 'Other desktop' });
+  await selected(other, first);
+  await app.getByRole('button', { name: 'Split Right' }).first().click();
+  const right = await terminalOfPane(term, 3);
+  await selected(app, right);
+  await selected(other, first);
+  await tabs(other).nth(1).click();
+  await selected(other, left);
+
+  const cert = await publishOperatorWss(instance);
+  const pwa = await serveMobilePwa(cert);
+  let mobile: MobileBrowserHandle | undefined;
+  try {
+    mobile = await openMobileBrowser(pwa.url + '/', cert, remoteClient.desktop);
+    const phone = mobile.page;
+    await pairPhone(instance, phone);
+    const row = phone.locator(`[data-row="term:local:${first}"]`);
+    await expect(row).toBeVisible({ timeout: 30_000 });
+    await phone.locator('[data-hint="rowHold"]').getByRole('button', { name: 'Dismiss' }).click();
+    await row.locator('.ui-row-main').click();
+    const input = phone.locator('.m-term-host textarea');
+    await expect(input).toBeEditable({ timeout: 30_000 });
+    await phone.locator('[data-hint="terminal"]').getByRole('button', { name: 'Dismiss' }).click();
+
+    await resize(app, 0.3);
+    await resize(other, 0.6);
+    await expect.poll(() => ratio(app)).toBeCloseTo(0.3, 2);
+    await app.locator('[data-head-action="workspace.new"]').click();
+    await app
+      .getByRole('dialog', { name: /^New workspace/ })
+      .getByRole('button', { name: 'Create', exact: true })
+      .click();
+    const fourth = await terminalOfPane(term, 4);
+    await expect(other.locator('.ws-item[data-m="local"]')).toHaveCount(2);
+    await selected(other, left);
+    await selected(app, fourth);
+    const read = () => term.call<{ version: number; value: unknown }>('doc.get', { name: 'layout' });
+    await expect.poll(async () => JSON.stringify((await read()).value)).toContain(`"terminal":"${fourth}"`);
+    const before = await read();
+
+    await app.reload();
+    await other.reload();
+    await selected(app, fourth);
+    await selected(other, left);
+    await app.locator('.ws-item[data-m="local"]').first().click();
+    await selected(app, right);
+    await expect.poll(() => ratio(app)).toBeCloseTo(0.3, 2);
+    await expect.poll(() => ratio(other)).toBeCloseTo(0.6, 2);
+
+    await focused(app).locator('.term-host').click();
+    await run(app, term, right, 'echo right-$((6*7))', /^right-42$/m);
+    await focused(other).locator('.term-host').click();
+    await run(other, term, left, 'echo left-$((6*7))', /^left-42$/m);
+    await input.focus();
+    await run(phone, term, first, 'echo phone-$((6*7))', /^phone-42$/m);
+    expect(await read()).toEqual(before);
+  } finally {
+    await mobile?.close();
+    await pwa.close();
+  }
+});
+
+test('a phone waking from suspension draws the missed screen and sends an application cursor key', async ({
+  app,
+  instance,
+  remoteClient,
+  term,
+}) => {
+  await newTerminalTab(app);
+  const addr = await terminalOfPane(term, 1);
+  const cert = await publishOperatorWss(instance);
+  const pwa = await serveMobilePwa(cert);
+  let mobile: MobileBrowserHandle | undefined;
+  try {
+    mobile = await openMobileBrowser(`${pwa.url}/`, cert, remoteClient.desktop);
+    const page = mobile.page;
+    await pairPhone(instance, page);
+    const row = page.locator(`[data-row="term:local:${addr}"]`);
+    await expect(row).toBeVisible({ timeout: 30_000 });
+    await page.locator('[data-hint="rowHold"]').getByRole('button', { name: 'Dismiss' }).click();
+    await row.locator('.ui-row-main').click();
+    const host = page.locator('.m-term-host');
+    await expect(host.locator('textarea')).toBeEditable({ timeout: 30_000 });
+    await page.locator('[data-hint="terminal"]').getByRole('button', { name: 'Dismiss' }).click();
+    await page.evaluate(() => document.dispatchEvent(new Event('freeze')));
+    await startTerminalProbe(app, term, addr, 'arrow');
+    await page.evaluate(() => document.dispatchEvent(new Event('resume')));
+    await expectTerminalProbe(host, remoteClient.desktop);
+    await host.locator('textarea').focus();
+    await page.keyboard.press('ArrowUp');
+    await term.waitScreen(addr, /^  received:\s*1b\s+4f\s+41/m);
+  } finally {
+    await mobile?.close();
+    await pwa.close();
+  }
+});
+
 test('a paired phone answers requests after reconnect, opens sheets and controls the terminal', async ({
   app,
   instance,
@@ -357,20 +494,7 @@ test('a paired phone answers requests after reconnect, opens sheets and controls
   try {
     mobile = await openMobileBrowser(`${pwa.url}/`, cert, remoteClient.desktop);
     const page = mobile.page;
-    const issued = await instance.api<{ code: { id: string }; offer: string }>('POST', '/api/access/pair-codes', {
-      deviceClass: 'mobile',
-    });
-    await page.getByRole('button', { name: 'Pair a Hub' }).first().click();
-    await page.locator('#mobile-qr-payload').fill(issued.offer);
-    await page.getByRole('button', { name: 'Pair', exact: true }).click();
-    await waitFor(
-      async () =>
-        (await instance.api<{ code: { state: string } }>('GET', `/api/access/pair-codes/${issued.code.id}`)).code.state === 'claimed',
-      { what: 'Mobile PWA to claim the pairing code', timeout: 30_000 },
-    );
-    await instance.api('POST', `/api/access/pair-codes/${issued.code.id}/approve`);
-    await expect(page.getByText(/^Paired with/)).toBeVisible({ timeout: 30_000 });
-    await page.getByRole('button', { name: 'Done' }).click();
+    await pairPhone(instance, page);
 
     // Home page loads rows from the real Hub.
     const termRow = page.locator(`[data-row="term:local:${shellAddr}"]`);

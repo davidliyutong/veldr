@@ -70,7 +70,7 @@ describe('Sidebar machines', () => {
     expect(ui.host.querySelector('.inbox')?.textContent).toContain('claude');
     await act(async () => items[0].click());
     await act(settle);
-    expect(hub.layout('gpu')?.selected).toBe(0);
+    expect(hub.model.layout('gpu')?.selected).toBe(0);
   });
 
   it('moves between the agents with the arrows, one Tab stop, and shows one with Enter', async () => {
@@ -105,7 +105,7 @@ describe('Sidebar machines', () => {
     await key('End');
     await key('Enter');
     await act(settle);
-    expect(hub.layout('gpu')?.selected).toBe(1);
+    expect(hub.model.layout('gpu')?.selected).toBe(1);
   });
 
   it('names workspaces without a name after their folder, keeps rows quiet and renames them in place', async () => {

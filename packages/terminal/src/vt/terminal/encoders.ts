@@ -1,6 +1,6 @@
 // Key, mouse, paste, and focus encoders backed by libghostty-vt.
 
-import { OUT_OF_SPACE, SUCCESS, type Vt } from '../module';
+import { OUT_OF_SPACE, SUCCESS, type Vt } from '../runtime';
 import { flattenPasteNewlines, keyName, type KeyInput, type MouseInput } from './types';
 
 export class TerminalEncoders {

@@ -21,8 +21,8 @@ import { resetUndoHistory, undoEntries, undoEntry, undoLatest } from '@workspace
 describe('the undo history with a terminal core', () => {
   let hub: FakeHub;
   const term = (address: string) => FakeHub.term(address, { pid: 10, cwd: '/srv' });
-  const tab = (terminal: string): L.Tab => ({ root: { terminal }, focused: terminal });
-  const layout = () => hub.layout('m')!;
+  const tab = (terminal: string): L.Tab => ({ id: terminal, root: { terminal }, focused: terminal });
+  const layout = () => hub.model.layout('m')!;
   const panes = (ws: string) =>
     layout()
       .workspaces.find((w) => w.id === ws)
@@ -121,8 +121,8 @@ describe('the undo history with a terminal core', () => {
   it('moving a pane out of a split tab offers Undo, restoring its split, sibling and ratio', async () => {
     hub.model.mutate('m', (l) => {
       const a = l.workspaces[0];
-      const split: L.Node = { split: 'horizontal', ratio: 0.35, children: [{ terminal: 't1' }, { terminal: 't2' }] };
-      const tabs: L.Tab[] = [{ root: split, focused: 't1' }, tab('t3')];
+      const split: L.Node = { id: 'split', split: 'horizontal', ratio: 0.35, children: [{ terminal: 't1' }, { terminal: 't2' }] };
+      const tabs: L.Tab[] = [{ id: 'pair', root: split, focused: 't1' }, tab('t3')];
       return { ...l, workspaces: [{ ...a, tabs, selected: 0 }, l.workspaces[1]], selected: 0 };
     });
     await tick();
@@ -137,7 +137,8 @@ describe('the undo history with a terminal core', () => {
     await tick();
     expect(layout().selected).toBe(0);
     expect(layout().workspaces[0].tabs[0]).toEqual({
-      root: { split: 'horizontal', ratio: 0.35, children: [{ terminal: 't1' }, { terminal: 't2' }] },
+      id: 'pair',
+      root: { id: 'split', split: 'horizontal', ratio: 0.35, children: [{ terminal: 't1' }, { terminal: 't2' }] },
       focused: 't1',
     });
     expect(panes('bbbbbbbb')).toEqual(['t4']);
@@ -162,8 +163,8 @@ describe('the undo history with a terminal core', () => {
     // undoing t1's move puts t1 back in a rather than pulling it into c.
     hub.model.mutate('m', (l) => {
       const a = l.workspaces[0];
-      const split: L.Node = { split: 'vertical', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] };
-      return { ...l, workspaces: [{ ...a, tabs: [{ root: split, focused: 't1' }, tab('t3')], selected: 0 }, l.workspaces[1]] };
+      const split: L.Node = { id: 'split', split: 'vertical', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] };
+      return { ...l, workspaces: [{ ...a, tabs: [{ id: 'pair', root: split, focused: 't1' }, tab('t3')], selected: 0 }, l.workspaces[1]] };
     });
     await tick();
     actions.movePaneToWorkspace('m', 't1', 'bbbbbbbb');

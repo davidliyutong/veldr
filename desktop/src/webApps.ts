@@ -1,9 +1,9 @@
-// @state browser-profiles | Local hub and profile | configuration or directory identity changes | synchronize with a verified profile list | require confirmed removal and matching partition | Hub profile manifest
+// @state browser-profiles | Desktop shell and profile | configuration or directory identity changes | synchronize with a verified profile list | require confirmed removal and matching partition | Local Web Apps catalog
 // @state-input web-profiles | Catalog changes invalidate permitted views and outstanding deletion receipts
 // Desktop Web Apps support:
-// 1. Profile partition whitelist synced from the built-in Hub's `/api/ui/web-apps`,
-//    refusing unknown or deleted profiles, clearing partitions when a profile is
-//    explicitly deleted.
+// 1. Profile partition whitelist synced from this computer's catalog
+//    (webAppsCatalog.ts), refusing unknown or deleted profiles, clearing
+//    partitions when a profile is explicitly deleted.
 // 2. Bounded local favicon cache (at most 64 icons, each at most 32 KiB) for
 //    native browser views' `page-favicon-updated` events.
 import { createHash } from 'node:crypto';
@@ -11,16 +11,8 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, wri
 import { join, resolve } from 'node:path';
 import { ProfilePartitionReclaimer, type PartitionConfirmResult, type PartitionReclaimDecision } from './partition';
 import { sniffWebAppIconMime } from '../../plugins/webapps/shared/contract';
-import { CONTRACT_LIMITS, type BrowserViewError, type EndpointParams, type ProfileSyncResult } from '@workspace/desktop-contract';
-import {
-  BROWSER_PARTITION,
-  DEFAULT_BROWSER_USER_AGENT_MODE,
-  isBrowserUserAgentMode,
-  isValidProfileId,
-  profilePartition,
-  safeWebUrl,
-  type BrowserUserAgentMode,
-} from './policy';
+import type { BrowserViewError, EndpointParams, WebAppsCatalogSnapshot } from '@workspace/desktop-contract';
+import { BROWSER_PARTITION, DEFAULT_BROWSER_USER_AGENT_MODE, profilePartition, safeWebUrl, type BrowserUserAgentMode } from './policy';
 
 export const MAX_FAVICON_ICONS = 64;
 export const MAX_FAVICON_BYTES = 32 * 1024;
@@ -37,31 +29,9 @@ const ALLOWED_FAVICON_MIMES: ReadonlySet<string> = new Set([
   'image/svg+xml',
 ]);
 
-export interface HubWebAppsLink {
-  fetch(path: string, init?: RequestInit): Promise<{ ok: boolean; status?: number; json(): Promise<unknown> }>;
-}
-
-/** Parses valid whitelisted profile IDs from a `GET /api/ui/web-apps` payload. */
-export function parseWebAppsProfileIds(reply: unknown): string[] | undefined {
-  if (typeof reply !== 'object' || reply === null) return undefined;
-  const rawProfiles = (reply as { profiles?: unknown }).profiles;
-  if (!Array.isArray(rawProfiles) || rawProfiles.length > CONTRACT_LIMITS.maxProfiles) return undefined;
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of rawProfiles) {
-    if (typeof item !== 'object' || item === null) return undefined;
-    const id = (item as { id?: unknown }).id;
-    if (typeof id !== 'string' || !isValidProfileId(id)) return undefined;
-    if (seen.has(id)) return undefined;
-    seen.add(id);
-    out.push(id);
-  }
-  return out;
-}
-
-/** What the main process keeps of a Web App from `GET /api/ui/web-apps`: where
- * its start page is, its profile, the user agent of that profile, and whether
- * its icon is detected (`auto`). Names and images stay with the page. */
+/** What the main process keeps of a Web App: where its start page is, its
+ * profile, the user agent of that profile, and whether its icon is detected
+ * (`auto`). Names and images stay with the page. */
 export interface SyncedWebApp {
   readonly id: string;
   readonly url: string;
@@ -70,40 +40,19 @@ export interface SyncedWebApp {
   readonly autoIcon: boolean;
 }
 
-/** Parses the apps of a `GET /api/ui/web-apps` payload (as the built-in Hub
- * validated them: plugins/webapps/hub/store.ts), or undefined when one does
- * not read, so that a sync fails closed. */
-export function parseWebAppsApps(reply: unknown): SyncedWebApp[] | undefined {
-  if (typeof reply !== 'object' || reply === null) return undefined;
-  const rawApps = (reply as { apps?: unknown }).apps;
-  if (rawApps === undefined) return [];
-  if (!Array.isArray(rawApps) || rawApps.length > CONTRACT_LIMITS.maxWebApps) return undefined;
-  const out: SyncedWebApp[] = [];
-  const seen = new Set<string>();
-  for (const item of rawApps) {
-    if (typeof item !== 'object' || item === null) return undefined;
-    const a = item as { id?: unknown; url?: unknown; profile?: unknown; userAgent?: unknown; icon?: unknown };
-    if (typeof a.id !== 'string' || !isValidProfileId(a.id) || seen.has(a.id)) return undefined;
-    if (typeof a.url !== 'string' || a.url.length > CONTRACT_LIMITS.maxWebUrlLen) return undefined;
-    if (a.profile != null && (typeof a.profile !== 'string' || !isValidProfileId(a.profile))) return undefined;
-    const userAgent = a.userAgent == null ? DEFAULT_BROWSER_USER_AGENT_MODE : a.userAgent;
-    if (!isBrowserUserAgentMode(userAgent)) return undefined;
-    const kind = a.icon == null ? 'auto' : typeof a.icon === 'object' ? (a.icon as { kind?: unknown }).kind : undefined;
-    seen.add(a.id);
-    out.push({
-      id: a.id,
-      url: a.url,
-      ...(typeof a.profile === 'string' && a.profile ? { profile: a.profile } : {}),
-      userAgent,
-      autoIcon: kind === 'auto',
-    });
-  }
-  return out;
+/** The apps of a catalog as the main process keeps them. */
+export function syncedApps(apps: WebAppsCatalogSnapshot['apps']): SyncedWebApp[] {
+  return apps.map((a) => ({
+    id: a.id,
+    url: a.url,
+    ...(a.profile ? { profile: a.profile } : {}),
+    userAgent: a.userAgent ?? DEFAULT_BROWSER_USER_AGENT_MODE,
+    autoIcon: !a.icon,
+  }));
 }
 
 /** The user agent of each named profile's partition: what its apps ask for
- * (the built-in Hub refuses apps of one profile that disagree; the first one
- * counts should a hand edit slip through). The Default partition is never in
+ * (the catalog refuses apps of one profile that disagree). The Default partition is never in
  * it: it keeps DEFAULT_BROWSER_USER_AGENT_MODE. */
 export function profileUserAgentModes(apps: readonly SyncedWebApp[]): Map<string, BrowserUserAgentMode> {
   const out = new Map<string, BrowserUserAgentMode>();
@@ -117,10 +66,15 @@ export type PartitionResolution =
   | { readonly ok: true; readonly partition: string; readonly profile?: string }
   | { readonly ok: false; readonly error: Extract<BrowserViewError, 'unknown_profile' | 'deleted_profile'> };
 
-const HEX64_RE = /^[0-9a-f]{64}$/;
+/** What a sync says: whether the catalog read, and the profiles allowed. */
+export interface ProfileSyncResult {
+  readonly ok: boolean;
+  readonly profiles: string[];
+}
 
 export interface ProfileWhitelistOptions {
-  hub: HubWebAppsLink;
+  /** This computer's catalog (webAppsCatalog.ts); snapshot throws while it does not read. */
+  catalog: { snapshot(): WebAppsCatalogSnapshot };
   userDataDir: string;
   platform?: string;
   onProfileDisabled?: (profileId: string) => void;
@@ -132,8 +86,8 @@ export interface ProfileWhitelistOptions {
 }
 
 /** Authoritative main-process whitelist of browser identity profiles read from
- * the built-in Hub's `/api/ui/web-apps`. Refuses views for unknown or deleted
- * profiles. Only an explicit committed deletion may clear site data. */
+ * this computer's catalog. Refuses views for unknown or deleted profiles.
+ * Only an explicit committed deletion may clear site data. */
 export class ProfileWhitelist {
   private readonly allowed = new Set<string>();
   private readonly deleted = new Set<string>();
@@ -141,13 +95,11 @@ export class ProfileWhitelist {
   private userAgentModes = new Map<string, BrowserUserAgentMode>();
   // Permission, revision and removal receipt come from one successful read.
   private catalog?: {
-    digest?: string;
-    rev?: number;
+    digest: string;
+    rev: number;
     removal?: { profileId: string; removalId: string };
   };
   private readonly reclaimer: ProfilePartitionReclaimer;
-  private syncing?: Promise<ProfileSyncResult>;
-  private refreshPending = false;
 
   constructor(private readonly o: ProfileWhitelistOptions) {
     this.reclaimer = new ProfilePartitionReclaimer(o.onReclaimDecision);
@@ -188,99 +140,44 @@ export class ProfileWhitelist {
     return { ok: false, error: 'unknown_profile' };
   }
 
-  /** Fetches `/api/ui/web-apps` from the built-in Hub, updates the whitelist,
-   * and disables views for profiles no longer listed. */
-  sync(): Promise<ProfileSyncResult> {
-    if (this.syncing) {
-      this.refreshPending = true;
-      return this.syncing;
-    }
-    // A broadcast can arrive after the Hub read the first snapshot. Drain
-    // that invalidation before any caller acts on the result.
-    const refresh = async () => {
-      let result: ProfileSyncResult;
-      do {
-        this.refreshPending = false;
-        const read = await this.doSync();
-        // A reservation is not a new whitelist. Keep active profiles, but
-        // require a fresh catalog for any clear or removal.
-        result = read === 'retiring' ? { ok: false, profiles: this.list() } : read;
-        if (read !== 'retiring' && !result.ok && !this.refreshPending) {
-          const wasSynced = this.catalog;
-          this.catalog = undefined;
-          if (wasSynced) for (const id of this.allowed) this.o.onProfileDisabled?.(id);
-        }
-      } while (this.refreshPending);
-      return result;
-    };
-    const run = refresh().finally(() => {
-      if (this.syncing === run) this.syncing = undefined;
-    });
-    this.syncing = run;
-    return run;
-  }
-
-  private async doSync(): Promise<ProfileSyncResult | 'retiring'> {
-    let ids: string[] | undefined;
-    let apps: SyncedWebApp[] | undefined;
-    let catalog: typeof this.catalog;
+  /** Reads the catalog, updates the whitelist, and disables views for
+   * profiles no longer listed; while the catalog does not read, every named
+   * profile is refused. */
+  sync(): ProfileSyncResult {
+    let snap: WebAppsCatalogSnapshot;
     try {
-      const res = await this.o.hub.fetch('/api/ui/web-apps?cleanup=explicit', { signal: AbortSignal.timeout(5_000) });
-      if (!res.ok) {
-        if (res.status === 503 && ((await res.json()) as { error?: string })?.error === 'plugin_unavailable') return 'retiring';
-        return { ok: false, profiles: this.list() };
-      }
-      const reply = await res.json();
-      if (!reply || typeof reply !== 'object' || !('version' in reply) || reply.version !== 1 || !('apps' in reply))
-        return { ok: false, profiles: this.list() };
-      catalog = {
-        digest: 'digest' in reply && typeof reply.digest === 'string' && HEX64_RE.test(reply.digest) ? reply.digest : undefined,
-        rev: 'rev' in reply && typeof reply.rev === 'number' && Number.isSafeInteger(reply.rev) && reply.rev >= 0 ? reply.rev : undefined,
-        removal:
-          'removedProfile' in reply &&
-          typeof reply.removedProfile === 'string' &&
-          isValidProfileId(reply.removedProfile) &&
-          'removalId' in reply &&
-          typeof reply.removalId === 'string' &&
-          HEX64_RE.test(reply.removalId)
-            ? { profileId: reply.removedProfile, removalId: reply.removalId }
-            : undefined,
-      };
-      ids = parseWebAppsProfileIds(reply);
-      apps = parseWebAppsApps(reply);
+      snap = this.o.catalog.snapshot();
     } catch {
+      const wasSynced = this.catalog;
+      this.catalog = undefined;
+      if (wasSynced) for (const id of this.allowed) this.o.onProfileDisabled?.(id);
       return { ok: false, profiles: this.list() };
     }
-    if (!ids || !apps || apps.some((a) => a.profile && !ids?.includes(a.profile))) return { ok: false, profiles: this.list() };
-
-    // A newer invalidation arrived before this reply. Avoid exposing stale
-    // permissions to onAppsSynced, even for the duration of the next fetch.
-    if (this.refreshPending) return { ok: true, profiles: this.list() };
-    const next = new Set(ids);
-    const removed: string[] = [];
-    for (const prev of this.allowed) {
-      if (!next.has(prev)) removed.push(prev);
-    }
-
+    const next = new Set(snap.profiles.map((p) => p.id));
+    const removed = [...this.allowed].filter((prev) => !next.has(prev));
     this.allowed.clear();
     for (const id of next) {
       this.allowed.add(id);
       this.deleted.delete(id);
     }
     for (const id of removed) this.deleted.add(id);
+    const apps = syncedApps(snap.apps);
     this.syncedApps = apps;
     this.userAgentModes = profileUserAgentModes(apps);
-    this.catalog = catalog;
+    this.catalog = {
+      digest: snap.digest,
+      rev: snap.rev,
+      ...(snap.removedProfile && snap.removalId ? { removal: { profileId: snap.removedProfile, removalId: snap.removalId } } : {}),
+    };
     this.o.onAppsSynced?.(apps);
-
     for (const id of removed) this.o.onProfileDisabled?.(id);
     return { ok: true, profiles: this.list() };
   }
 
   /** Clears a profile's site data (cookies, storage, cache) with `clear`
    * given its partition: the Default profile's (`''`, `persist:browser`) or
-   * a profile the whitelist has after a refresh from `/api/ui/web-apps`; any
-   * other id clears nothing. */
+   * a profile of the catalog at the digest and revision the page confirmed;
+   * any other id clears nothing. */
   async clearData(target: EndpointParams<'profiles.clearData'>, clear: (partition: string) => Promise<boolean>): Promise<boolean> {
     if (target === '') return clear(BROWSER_PARTITION);
     // A remove and recreate can restore the exact same digest.
@@ -289,9 +186,7 @@ export class ProfileWhitelist {
     return this.reclaimer.runExclusive(
       target.profileId,
       async () => {
-        while (this.syncing) await this.syncing;
-        const result = await this.sync();
-        if (!result.ok || this.syncing || this.refreshPending || !this.catalog) return false;
+        if (!this.sync().ok || !this.catalog) return false;
         if (this.catalog.digest !== target.digest || this.catalog.rev !== target.rev || !this.allowed.has(target.profileId)) return false;
         return clear(part);
       },
@@ -300,11 +195,8 @@ export class ProfileWhitelist {
   }
 
   private async confirmRemoval(profileId: string, removalId: string): Promise<PartitionConfirmResult> {
-    while (this.syncing) await this.syncing;
-    const result = await this.sync();
-    if (!result.ok || this.syncing || this.refreshPending || !this.catalog) {
-      return { ok: false, reason: 'catalog_unavailable' };
-    }
+    const result = this.sync();
+    if (!result.ok || !this.catalog) return { ok: false, reason: 'catalog_unavailable' };
     if (result.profiles.includes(profileId)) return { ok: false, reason: 'profile_active' };
     const lower = profileId.toLowerCase();
     if (result.profiles.some((id) => id.toLowerCase() === lower)) return { ok: false, reason: 'case_alias' };

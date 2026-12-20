@@ -1,4 +1,4 @@
-// @state machine-preferences | Browser partition and machine id | Directory choice or history change | Read the latest stored map per operation | Prune missing machines on write after a complete list | Local directory preferences
+// @state machine-preferences | Browser partition and machine id | Layout view or directory change | Read the latest stored map per operation | Prune missing machines on write after a complete list | Local machine preferences
 // @state-input machine-list | Only a complete list, including an empty one, proves absence
 // @state-input browser-preferences | Preserve other machines' values across window updates
 import { readPersistent, restoreRecord, writePersistent } from '@workspace/ui/persistentState';

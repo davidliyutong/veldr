@@ -4,8 +4,7 @@ import { commandWindow } from '@workspace/ui/window';
 // @state-input persistent-ui | Exclude folded machines from workspace ranges
 // Rows selected together in the sidebar and the tab bar, to act on them at
 // once: machines, workspaces (of any machines unfolded in the sidebar, each
-// known by its machine and its id, wsKey), or tabs of one workspace (a
-// tab known by its first pane, since tabs have no ids of their own). A
+// known by its machine and its id, wsKey), or tabs of one workspace. A
 // click with ⌘ (Ctrl elsewhere) adds or removes a row, Shift adds the rows
 // from the last one clicked, ⌘/Ctrl+A takes every row of the list and
 // Escape or a press outside the rows clears; a plain click clears the
@@ -16,7 +15,6 @@ import { commandWindow } from '@workspace/ui/window';
 
 import { create } from 'zustand';
 import { detachedRecordForTab, useDetachedTabs } from './detachedWindow';
-import * as L from '../core/layout';
 import { readPersistent, restoreOptionalBoolean, useRememberedState, writePersistent } from '@workspace/ui/persistentState';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
@@ -27,9 +25,6 @@ type MultiSelection = Selection & MultiScope;
 export const tabScope = (m: string, ws: string): MultiScope => ({ kind: 'tab', m, ws });
 
 export const useMulti = create<{ sel?: MultiSelection }>(() => ({}));
-
-/** A tab's id in a selection: its first pane. */
-export const tabId = (tab: L.Tab) => L.tabPanes(tab)[0] ?? '';
 
 /** The workspaces' list, of every machine. */
 export const WORKSPACES: MultiScope = { kind: 'workspace' };
@@ -79,7 +74,7 @@ export function rowIds(scope: MultiScope): string[] {
   const ws = terms.presented(scope.m)?.workspaces.find((w) => w.id === scope.ws);
   if (!ws) return [];
   const records = useDetachedTabs.getState().records;
-  return ws.tabs.filter((tb) => !detachedRecordForTab(scope.m, tb, records)).map(tabId);
+  return ws.tabs.filter((tb) => !detachedRecordForTab(scope.m, tb, records)).map((tab) => tab.id);
 }
 
 /** The rows selected in a list that are still there, in the list's order;

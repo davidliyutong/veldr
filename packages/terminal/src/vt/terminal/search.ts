@@ -1,6 +1,6 @@
 // Incremental and synchronous scrollback search backed by libghostty-vt.
 
-import { OUT_OF_SPACE, SUCCESS, type Vt } from '../module';
+import { OUT_OF_SPACE, SUCCESS, type Vt } from '../runtime';
 import { viewportOf } from './gridRef';
 import type { FindMatch } from './types';
 

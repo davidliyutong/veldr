@@ -2,11 +2,11 @@
 // docs/deployment.md#remote-resources): no path leaves one running that no
 // node can reach or knows of.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { parentOf } from '../sys/proc.ts';
 import { Conn, type Terminal } from '#shared/proto/hc/index.ts';
@@ -14,9 +14,6 @@ import { InternalCore } from './backend.ts';
 import { discoverAndAttachHolders, encodeFrame, spawnPtyHolder, stopHolderAt, PtyMsgKind } from './holder.ts';
 import { FINISHED_RETENTION_MS, InternalCoreServer } from './server.ts';
 import { TermcoreStore, newPersistedTerminal } from './store.ts';
-
-const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
 
 function makeDirs(root: string, name: string): Dirs {
   const home = posix.join(root, name);
@@ -74,14 +71,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
   beforeAll(() => {
     // Short: macOS limits unix socket paths to 104 bytes.
     tmpRoot = mkdtempSync('/tmp/tl-');
-    const explicit = process.env.PTY_HOLDER_BIN;
-    if (explicit && existsSync(explicit)) {
-      holderBin = explicit;
-    } else {
-      holderBin = posix.join(tmpRoot, 'pty-holder');
-      execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
-    }
-  }, 60_000);
+    holderBin = testHolder(tmpRoot);
+  }, HOLDER_BUILD_TIMEOUT_MS);
   afterEach(async () => {
     for (const c of cores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
     for (const s of servers.splice(0)) s.close();
@@ -571,8 +562,12 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
           expect(current === original).toBe(!stalled);
           expect(current.info.pid).toBe(t.pid!);
           expect(await conn.call('terminal.get', { terminal })).toMatchObject({ state: 'live', pid: t.pid });
-          // The ring wrapped. Seeing its tail is not proof that no bytes were lost.
-          expect(await conn.call('terminal.read', { terminal })).toMatchObject({ complete: false });
+          // The checkpoint spans both sides of the lost interval, even
+          // though the ring no longer contains the first line.
+          expect(await conn.call('terminal.read', { terminal })).toMatchObject({
+            complete: true,
+            text: expect.stringContaining(`READY:${t.pid}\n\nTAIL:${t.pid}`),
+          });
           stream.write(Buffer.from('ping\n'));
           await receive('REPLY:' + t.pid + ':ping');
           stream.close();

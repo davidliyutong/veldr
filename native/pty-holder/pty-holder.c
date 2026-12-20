@@ -8,6 +8,7 @@
 #endif
 
 #include "protocol.h"
+#include <ghostty/vt.h>
 
 #include <ctype.h>
 #include <dirent.h>
@@ -385,7 +386,9 @@ typedef struct {
     int fd;
     ByteQueue in;
     ByteQueue out;
-    bool replay_active;
+    enum { LIVE, AWAIT_REPLAY, REPLAY } flow;
+    uint8_t *snapshot;
+    size_t snapshot_len, snapshot_off;
     uint64_t replay_cursor;
     int64_t last_write_ms;
     bool connected_while_alive;
@@ -407,7 +410,9 @@ static void client_close(ClientState *c) {
     }
     bq_free(&c->in);
     bq_free(&c->out);
-    c->replay_active = false;
+    if (c->snapshot) ghostty_free(NULL, c->snapshot, c->snapshot_len);
+    c->snapshot = NULL;
+    c->flow = LIVE;
     c->replay_cursor = 0;
     c->last_write_ms = 0;
     c->connected_while_alive = false;
@@ -455,6 +460,9 @@ typedef struct {
     bool done;
     int64_t next_sock_check_ms;
 
+    GhosttyTerminal vt;
+    GhosttySizeReportSize display;
+    GhosttyColorScheme scheme;
     RingBuf ring;
     ByteQueue pty_in;
     ClientState client;
@@ -568,10 +576,10 @@ static bool client_queue_hello(HolderState *st) {
     char json[512];
     int n = snprintf(
         json, sizeof(json),
-        "{\"v\":%u,\"pid\":%ld,\"pgid\":%ld,\"cols\":%u,\"rows\":%u,"
+        "{\"v\":%u,\"snapshot\":%s,\"pid\":%ld,\"pgid\":%ld,\"cols\":%u,\"rows\":%u,"
         "\"exited\":%s,\"exit_code\":%d,\"signal\":%d,"
         "\"ring_start_seq\":%" PRIu64 ",\"ring_end_seq\":%" PRIu64 "}",
-        (unsigned)PTY_HOLDER_PROTO_VERSION,
+        (unsigned)PTY_HOLDER_PROTO_VERSION, st->vt ? "true" : "false",
         (long)st->child_pid,
         (long)st->child_pgid,
         (unsigned)st->cols,
@@ -616,16 +624,42 @@ static bool client_queue_replay_end(HolderState *st, uint64_t end_seq) {
 
 static void client_pump_replay(HolderState *st) {
     ClientState *c = &st->client;
-    while (c->fd >= 0 && c->replay_active) {
-        uint64_t rstart = ring_start_seq(&st->ring);
-        if (c->replay_cursor < rstart) {
-            c->replay_cursor = rstart;
+    while (c->fd >= 0 && c->flow == REPLAY) {
+        if (bq_pending(&c->out) >= REPLAY_HIGH_WATER) break;
+        /* Finish a checkpoint before considering a newer one. The PTY keeps
+         * draining, even if another resize or gap occurs during this send. */
+        if (c->snapshot) {
+            uint8_t hdr[16];
+            pty_put_u64be(hdr, c->replay_cursor);
+            pty_put_u32be(hdr + 8, (uint32_t)c->snapshot_len);
+            pty_put_u32be(hdr + 12, (uint32_t)c->snapshot_off);
+            size_t n = c->snapshot_len - c->snapshot_off;
+            if (n > REPLAY_CHUNK_SIZE) n = REPLAY_CHUNK_SIZE;
+            if (!client_queue_frame2(st, PTY_MSG_CHECKPOINT, hdr, sizeof(hdr), c->snapshot + c->snapshot_off, n)) break;
+            c->snapshot_off += n;
+            if (c->snapshot_off == c->snapshot_len) {
+                ghostty_free(NULL, c->snapshot, c->snapshot_len);
+                c->snapshot = NULL;
+            }
+            continue;
         }
+        uint64_t rstart = ring_start_seq(&st->ring);
+        if (c->replay_cursor < rstart && st->vt) {
+            if (ghostty_snapshot_encode_alloc(st->vt, NULL, &c->snapshot, &c->snapshot_len) != GHOSTTY_SUCCESS ||
+                c->snapshot_len == 0 || c->snapshot_len > (16u << 20)) {
+                client_close(c);
+                return;
+            }
+            c->replay_cursor = st->ring.end_seq;
+            c->snapshot_off = 0;
+            continue;
+        }
+        if (c->replay_cursor < rstart) c->replay_cursor = rstart;
         if (c->replay_cursor >= st->ring.end_seq) {
             if (!client_queue_replay_end(st, st->ring.end_seq)) {
                 break; /* Wait for POLLOUT to free buffer space. */
             }
-            c->replay_active = false;
+            c->flow = LIVE;
             if (st->child_exited && !c->exited_queued) {
                 if (!client_queue_exited(st)) {
                     client_close(c);
@@ -633,9 +667,6 @@ static void client_pump_replay(HolderState *st) {
                 }
             }
             break;
-        }
-        if (bq_pending(&c->out) >= REPLAY_HIGH_WATER) {
-            break; /* Wait for POLLOUT before queueing more replay chunks. */
         }
         size_t chunk_len = 0;
         const uint8_t *chunk = ring_slice(&st->ring, c->replay_cursor, REPLAY_CHUNK_SIZE, &chunk_len);
@@ -688,21 +719,56 @@ static void write_pty_input(HolderState *st, const uint8_t *data, size_t len) {
     }
 }
 
+/* Exactly one terminal answers queries, even with no viewers attached.
+ * It has no clipboard, notification, file, or window callbacks. */
+static void vt_reply(GhosttyTerminal terminal, void *user, const uint8_t *data, size_t len) {
+    (void)terminal;
+    write_pty_input(user, data, len);
+}
+
+static bool vt_size(GhosttyTerminal terminal, void *user, GhosttySizeReportSize *out) {
+    (void)terminal;
+    *out = ((HolderState *)user)->display;
+    return true;
+}
+
+static bool vt_scheme(GhosttyTerminal terminal, void *user, GhosttyColorScheme *out) {
+    (void)terminal;
+    *out = ((HolderState *)user)->scheme;
+    return true;
+}
+
+static bool valid_grid(uint16_t cols, uint16_t rows) {
+    return cols && rows && cols <= 4096 && rows <= 4096 && (uint32_t)cols * rows <= 1000000;
+}
+
+static bool vt_init(HolderState *st) {
+    const size_t bytes = 4u << 20, lines = 2000, continuation = 1u << 20;
+    const GhosttyTerminalModeConfig grapheme = { GHOSTTY_MODE_GRAPHEME_CLUSTER, true };
+    st->display = (GhosttySizeReportSize){ st->rows, st->cols, 8, 16 };
+    st->scheme = GHOSTTY_COLOR_SCHEME_DARK;
+    return ghostty_terminal_new(NULL, &st->vt, st->cols, st->rows) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_USERDATA, st) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &grapheme) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, &continuation) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_WRITE_PTY, vt_reply) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_SIZE, vt_size) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, vt_scheme) == GHOSTTY_SUCCESS;
+}
+
 static void emit_pty_bytes(HolderState *st, const uint8_t *buf, size_t n) {
     if (n == 0) return;
+    if (st->vt) ghostty_terminal_vt_write(st->vt, buf, n);
     ring_append(&st->ring, buf, n);
 
     ClientState *c = &st->client;
-    if (c->fd >= 0 && !c->replay_active) {
+    if (c->fd >= 0 && c->flow == LIVE) {
         if (!client_queue_data(st, st->ring.end_seq, buf, n)) {
-            /* A client behind by a full queue is not dropped (a node that
-             * lost its holder would take the terminal for gone while its
-             * program runs on): it is fed from the ring from here on, as a
-             * REPLAY is, skipping what the ring no longer holds, and gets a
-             * REPLAY_END when it has caught up. One that makes no progress
-             * at all is closed by the stall timeout. */
+            /* Retry through the ring or a checkpoint once the peer drains. */
             if (c->fd < 0) return;
-            c->replay_active = true;
+            c->flow = REPLAY;
             c->replay_cursor = st->ring.end_seq - (uint64_t)n;
             return;
         }
@@ -972,7 +1038,7 @@ static void reap_child(HolderState *st) {
      * finds the record to remove. */
     if (!st->stopping) write_exit_record(st);
 
-    if (st->client.fd >= 0 && !st->client.replay_active && !st->client.exited_queued) {
+    if (st->client.fd >= 0 && st->client.flow == LIVE && !st->client.exited_queued) {
         if (!client_queue_exited(st)) {
             client_close(&st->client);
         } else {
@@ -1018,6 +1084,7 @@ static void accept_clients(HolderState *st) {
         }
         client_init(&st->client);
         st->client.fd = cfd;
+        if (st->vt) st->client.flow = AWAIT_REPLAY;
         st->client.last_write_ms = now_ms();
         st->client.connected_while_alive = !st->child_exited;
 
@@ -1025,7 +1092,7 @@ static void accept_clients(HolderState *st) {
             client_close(&st->client);
             continue;
         }
-        if (st->child_exited) {
+        if (st->child_exited && !st->vt) {
             if (!client_queue_exited(st)) {
                 client_close(&st->client);
                 continue;
@@ -1041,11 +1108,46 @@ static bool dispatch_client_frame(HolderState *st, uint8_t kind, const uint8_t *
             write_pty_input(st, payload, len);
             return true;
 
+        case PTY_MSG_DISPLAY: {
+            if (!st->vt || len != 14u) return false;
+            const uint8_t mask = payload[13];
+            if (mask & 8) {
+                st->display.cell_width = pty_get_u16be(payload);
+                st->display.cell_height = pty_get_u16be(payload + 2);
+            }
+            const GhosttyColorRgb fg = { payload[4], payload[5], payload[6] };
+            const GhosttyColorRgb bg = { payload[7], payload[8], payload[9] };
+            const GhosttyColorRgb cursor = { payload[10], payload[11], payload[12] };
+            if (mask & 1) ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &fg);
+            if (mask & 2) {
+                st->scheme = 299 * bg.r + 587 * bg.g + 114 * bg.b < 128000 ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT;
+                ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &bg);
+            }
+            if (mask & 4) ghostty_terminal_set(st->vt, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cursor);
+            return true;
+        }
+
         case PTY_MSG_RESIZE: {
             if (len != 4u) return false;
             uint16_t cols = pty_get_u16be(payload);
             uint16_t rows = pty_get_u16be(payload + 2);
-            if (cols < 1u || rows < 1u) return true;
+            if (!cols || !rows || (st->vt && !valid_grid(cols, rows))) return true;
+            if (st->cols == cols && st->rows == rows) return true;
+            if (st->vt) {
+                st->display.columns = cols;
+                st->display.rows = rows;
+                if (ghostty_terminal_resize(st->vt, cols, rows, st->display.cell_width, st->display.cell_height) != GHOSTTY_SUCCESS)
+                    return false;
+                /* Resizing is an ordered mutation. A byte suffix alone cannot
+                 * express a resize, including a resize back to the old grid. */
+                st->ring.len = 0;
+                uint8_t seq[8];
+                pty_put_u64be(seq, ++st->ring.end_seq);
+                if (st->client.flow == LIVE && !client_queue_frame2(st, PTY_MSG_GRID, seq, sizeof(seq), payload, len)) {
+                    st->client.flow = REPLAY;
+                    st->client.replay_cursor = st->ring.end_seq - 1;
+                }
+            }
             st->cols = cols;
             st->rows = rows;
             if (st->master_fd >= 0) {
@@ -1071,9 +1173,9 @@ static bool dispatch_client_frame(HolderState *st, uint8_t kind, const uint8_t *
         case PTY_MSG_REPLAY: {
             if (len != 8u) return false;
             uint64_t from_seq = pty_get_u64be(payload);
-            uint64_t rstart = ring_start_seq(&st->ring);
-            st->client.replay_active = true;
-            st->client.replay_cursor = (from_seq > rstart) ? from_seq : rstart;
+            if (st->client.flow == REPLAY || from_seq > st->ring.end_seq) return false;
+            st->client.flow = REPLAY;
+            st->client.replay_cursor = from_seq;
             client_pump_replay(st);
             return st->client.fd >= 0;
         }
@@ -1533,7 +1635,7 @@ static int compute_poll_timeout_ms(const HolderState *st, int64_t now) {
     }
 
     const ClientState *c = &st->client;
-    if (c->fd >= 0 && (bq_pending(&c->out) > 0 || c->replay_active)) {
+    if (c->fd >= 0 && (bq_pending(&c->out) > 0 || c->flow == REPLAY)) {
         int64_t deadline = c->last_write_ms + CLIENT_STALL_TIMEOUT_MS;
         int64_t rem = deadline - now;
         int t = rem <= 0 ? 1 : (rem > INT_MAX ? INT_MAX : (int)rem);
@@ -1578,7 +1680,7 @@ static void run_event_loop(HolderState *st) {
             idx_client = (int)nfds;
             pfds[nfds].fd = st->client.fd;
             short ev = POLLIN;
-            if (bq_pending(&st->client.out) > 0 || st->client.replay_active) {
+            if (bq_pending(&st->client.out) > 0 || st->client.flow == REPLAY) {
                 ev |= POLLOUT;
             }
             pfds[nfds].events = ev;
@@ -1617,7 +1719,7 @@ static void run_event_loop(HolderState *st) {
             short rev = pfds[idx_client].revents;
             if (rev & POLLOUT) {
                 client_flush(st);
-                if (st->client.fd >= 0 && st->client.replay_active) {
+                if (st->client.fd >= 0 && st->client.flow == REPLAY) {
                     client_pump_replay(st);
                 }
             }
@@ -1640,7 +1742,7 @@ static void run_event_loop(HolderState *st) {
             if (st->done) break;
         }
 
-        if (st->client.fd >= 0 && (bq_pending(&st->client.out) > 0 || st->client.replay_active)) {
+        if (st->client.fd >= 0 && (bq_pending(&st->client.out) > 0 || st->client.flow == REPLAY)) {
             if (now - st->client.last_write_ms >= CLIENT_STALL_TIMEOUT_MS) {
                 /* Stalled client making zero write progress: disconnect cleanly. */
                 client_close(&st->client);
@@ -1687,6 +1789,7 @@ typedef struct {
     uint16_t rows;
     size_t ring_bytes;
     uint32_t exit_grace_ms;
+    bool terminal;
     bool detach;
     /* argv's index of the --detach option (0 when absent): the one argument
      * spawn_disclaimed leaves out, never an option's value that reads the
@@ -1712,7 +1815,7 @@ static void print_usage(FILE *f) {
     fprintf(
         f,
         "Usage: pty-holder --sock <path> [--cols <N>] [--rows <N>] [--cwd <dir>]\n"
-        "                  [--ring-bytes <N>] [--exit-grace-ms <N>] [--detach] -- <argv...>\n"
+        "                  [--terminal] [--ring-bytes <N>] [--exit-grace-ms <N>] [--detach] -- <argv...>\n"
     );
 }
 
@@ -1738,6 +1841,11 @@ static int parse_args(int argc, char **argv, Options *opts) {
         if (strcmp(arg, "--version") == 0) {
             printf("pty-holder %u\n", (unsigned)PTY_HOLDER_PROTO_VERSION);
             return 1;
+        }
+        if (strcmp(arg, "--terminal") == 0) {
+            opts->terminal = true;
+            i++;
+            continue;
         }
         if (strcmp(arg, "--detach") == 0) {
             if (opts->detach) {
@@ -1839,6 +1947,10 @@ static int parse_args(int argc, char **argv, Options *opts) {
         print_usage(stderr);
         return -1;
     }
+    if (opts->terminal && !valid_grid(opts->cols, opts->rows)) {
+        fprintf(stderr, "pty-holder: terminal grid too large\n");
+        return -1;
+    }
     opts->child_argv = &argv[i];
     return 0;
 }
@@ -1902,6 +2014,10 @@ static int run_holder(const Options *opts, int ready_fd) {
         goto fail;
     }
 
+    if (opts->terminal && !vt_init(&st)) {
+        report_startup_error(ready_fd, "failed to initialize terminal", ENOMEM);
+        goto fail;
+    }
     if (!spawn_pty_child(&st, opts->cwd, opts->child_argv, ready_fd)) {
         goto fail;
     }
@@ -1977,6 +2093,7 @@ static int run_holder(const Options *opts, int ready_fd) {
     if (st.sig_read_fd >= 0) close(st.sig_read_fd);
     if (st.sig_write_fd >= 0) close(st.sig_write_fd);
     bq_free(&st.pty_in);
+    if (st.vt) ghostty_terminal_free(st.vt);
     ring_free(&st.ring);
     return 0;
 
@@ -1991,6 +2108,7 @@ fail:
     if (st.sig_read_fd >= 0) close(st.sig_read_fd);
     if (st.sig_write_fd >= 0) close(st.sig_write_fd);
     bq_free(&st.pty_in);
+    if (st.vt) ghostty_terminal_free(st.vt);
     ring_free(&st.ring);
     return 1;
 }

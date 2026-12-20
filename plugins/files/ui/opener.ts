@@ -330,7 +330,7 @@ export async function openTerminal(m: string, dir: string): Promise<void> {
       return next === l ? L.openTerminal(l, a) : next;
     });
     if (address) {
-      terms.mutate(m, (l) => L.focusPane(l, address));
+      terms.navigate(m, { pane: address });
       withView(m, address, (h) => h.focus());
     }
   } catch (e) {

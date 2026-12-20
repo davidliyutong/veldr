@@ -8,14 +8,14 @@
 // refused text saving nothing), and adding one choosing it.
 
 import { dispatchInput } from '@workspace/ui/testing/input';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { act, createElement } from 'react';
 
 import { t } from '@host/i18n';
 import { isItem, useMenu } from '@workspace/ui/contextMenu';
 import { loadWebApps, useWebApps, type WebApp, type WebProfile } from '../webApps';
 import { WebAppsSettings } from '../WebAppsSettings';
-import { click, webAppFixture, fakeBrowserApi, flush, json } from '../../../browser/ui/__tests__/browserHarness';
+import { click, webAppFixture, fakeBrowserApi, flush } from '../../../browser/ui/__tests__/browserHarness';
 
 const WORK: WebProfile = { id: 'work', name: 'Work', color: '#3b82f6' };
 const CONSOLE: WebApp = { id: 'console', name: 'Console', url: 'https://console.example.com/', profile: 'work' };
@@ -28,6 +28,11 @@ const seed = (apps: WebApp[] = [CONSOLE, MAIL], profiles: WebProfile[] = [WORK])
   useWebApps.setState({ digest: 'test-digest', apps, profiles, rev: 1, loaded: true, deletedProfiles: {} });
 
 const q = <T extends Element = HTMLElement>(sel: string) => fixture.host.querySelector<T>(sel);
+
+/** The shell's answer to a read of this catalog. */
+const catalog = (o: { apps: WebApp[]; profiles: WebProfile[]; rev?: number; digest?: string }) =>
+  ({ ok: true, catalog: { version: 1, rev: 1, digest: 'd'.repeat(64), ...o } }) as const;
+const saves = () => fixture.desktop.catalogSaves;
 
 /** Types text into a field as a user does. */
 async function type(input: HTMLInputElement, text: string) {
@@ -45,13 +50,13 @@ const rows = () => Array.from(fixture.host.querySelectorAll('[data-testid^="weba
 
 describe('Web Apps settings: a master–detail list', () => {
   it('shows that it is loading, not that there is none, until the catalog arrives', async () => {
-    let answer!: (r: Response) => void;
-    vi.stubGlobal('fetch', () => new Promise<Response>((r) => (answer = r)));
+    let answer!: (r: ReturnType<typeof catalog>) => void;
+    fixture.desktop.catalogRead = () => new Promise((r) => (answer = r));
     await mount();
     expect(q('.ui-loading')?.textContent).toContain(t('webapps.loading'));
     expect(fixture.host.textContent).not.toContain(t('webapps.empty'));
 
-    await act(async () => answer(json({ version: 1, apps: [CONSOLE], profiles: [WORK], rev: 1 })));
+    await act(async () => answer(catalog({ apps: [CONSOLE], profiles: [WORK] })));
     await flush();
     expect(q('.ui-loading')).toBeNull();
     expect(rows()).toEqual(['webapps-app-row-console']);
@@ -61,10 +66,7 @@ describe('Web Apps settings: a master–detail list', () => {
 
   it('says that loading failed, and loads again on retry', async () => {
     let fail = true;
-    vi.stubGlobal('fetch', async () => {
-      if (fail) throw new Error('offline');
-      return json({ version: 1, apps: [], profiles: [], rev: 1 });
-    });
+    fixture.desktop.catalogRead = () => (fail ? { ok: false, error: 'unavailable' } : catalog({ apps: [], profiles: [] }));
     await mount();
     await flush();
     expect(q('[role="alert"]')?.textContent).toContain(t('webapps.loadFailed'));
@@ -80,9 +82,8 @@ describe('Web Apps settings: a master–detail list', () => {
   it('retains drafts but pauses writes when a refresh fails, then permits retry', async () => {
     seed();
     let available = false;
-    vi.stubGlobal('fetch', async () =>
-      available ? json({ version: 1, rev: 2, profiles: [WORK], apps: [MAIL], digest: 'recovered' }) : new Response(null, { status: 503 }),
-    );
+    fixture.desktop.catalogRead = () =>
+      available ? catalog({ rev: 2, profiles: [WORK], apps: [MAIL], digest: 'recovered' }) : { ok: false, error: 'web_apps_unavailable' };
     await mount();
     await click(q('[data-testid="webapps-add-profile"]'));
     const field = () => q<HTMLInputElement>('[data-testid="webapps-profile-form"] input[type=text]')!;
@@ -132,7 +133,7 @@ describe('Web Apps settings: a master–detail list', () => {
   });
 
   it('shows the chosen app and saves a field edited in place when it is left', async () => {
-    const calls = fakeBrowserApi();
+    fakeBrowserApi();
     seed();
     await mount();
     await click(q('[data-testid="webapps-select-app-console"]'));
@@ -146,15 +147,14 @@ describe('Web Apps settings: a master–detail list', () => {
     await press(name, 'Escape');
     await leave(name);
     expect(name.value).toBe('Console');
-    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
+    expect(saves()).toHaveLength(0);
 
     // Left with another name: saved.
     await type(name, 'Cloud console');
     await leave(name);
     await flush();
-    const puts = calls.filter((c) => c.method === 'PUT');
-    expect(puts).toHaveLength(1);
-    expect((puts[0]!.body as { apps: WebApp[] }).apps[0]).toEqual({ ...CONSOLE, name: 'Cloud console' });
+    expect(saves()).toHaveLength(1);
+    expect(saves()[0]!.apps[0]).toEqual({ ...CONSOLE, name: 'Cloud console' });
     expect(q('[data-testid="webapps-select-app-console"]')?.textContent).toBe('Cloud console');
 
     // An address that is not one says why, as its row's note, and saves nothing.
@@ -163,7 +163,7 @@ describe('Web Apps settings: a master–detail list', () => {
     await press(url, 'Enter');
     expect(url.closest('.setting')!.querySelector('[role="alert"]')?.textContent).toBe(t('webapps.invalidUrl'));
     expect(url.getAttribute('aria-invalid')).toBe('true');
-    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(1);
+    expect(saves()).toHaveLength(1);
   });
 
   it('draws the chosen app’s fields, and a form’s, as setting rows: name, control, what needs the width under it', async () => {
@@ -201,7 +201,7 @@ describe('Web Apps settings: a master–detail list', () => {
   });
 
   it('takes an app out of the new-tab menu with its switch, and puts it back', async () => {
-    const calls = fakeBrowserApi();
+    fakeBrowserApi();
     seed();
     await mount();
     await click(q('[data-testid="webapps-select-app-console"]'));
@@ -210,7 +210,7 @@ describe('Web Apps settings: a master–detail list', () => {
 
     await click(toggle());
     await flush();
-    const saved = () => (calls.filter((c) => c.method === 'PUT').at(-1)!.body as { apps: WebApp[] }).apps[0];
+    const saved = () => saves().at(-1)!.apps[0];
     expect(saved()).toEqual({ ...CONSOLE, newTabMenu: false });
     expect(toggle().getAttribute('aria-checked')).toBe('false');
 
@@ -222,7 +222,7 @@ describe('Web Apps settings: a master–detail list', () => {
   });
 
   it('edits a profile in place and lists the apps using it', async () => {
-    const calls = fakeBrowserApi();
+    fakeBrowserApi();
     seed();
     await mount();
     await click(q('[data-testid="webapps-select-profile-work"]'));
@@ -232,8 +232,7 @@ describe('Web Apps settings: a master–detail list', () => {
     await type(name, 'Office');
     await press(name, 'Enter');
     await flush();
-    const put = calls.filter((c) => c.method === 'PUT').at(-1);
-    expect((put?.body as { profiles: WebProfile[] }).profiles).toEqual([{ ...WORK, name: 'Office' }]);
+    expect(saves().at(-1)?.profiles).toEqual([{ ...WORK, name: 'Office' }]);
 
     // One of its apps opens from there.
     const app = Array.from(fixture.host.querySelectorAll<HTMLButtonElement>('[data-testid="webapps-profile-detail"] button.link')).find(
@@ -287,7 +286,7 @@ describe('Web Apps settings: a master–detail list', () => {
   });
 
   it('adds an app from its form and chooses it', async () => {
-    const calls = fakeBrowserApi({ putWebApps: (body) => json({ ...body, rev: 2 }) });
+    fakeBrowserApi();
     seed([], []);
     await mount();
     expect(fixture.host.textContent).toContain(t('webapps.empty'));
@@ -299,8 +298,7 @@ describe('Web Apps settings: a master–detail list', () => {
     await act(async () => form.requestSubmit());
     await flush();
 
-    const put = calls.find((c) => c.method === 'PUT');
-    expect((put?.body as { apps: WebApp[] }).apps).toEqual([{ id: expect.any(String), name: 'Docs', url: 'https://docs.example.com/' }]);
+    expect(saves()[0]?.apps).toEqual([{ id: expect.any(String), name: 'Docs', url: 'https://docs.example.com/' }]);
     expect(q('[data-testid="webapps-app-form"]')).toBeNull();
     expect(q('[data-testid="webapps-app-detail"] h3')?.textContent).toBe('Docs');
   });

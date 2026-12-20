@@ -61,6 +61,6 @@ export const whiteboardManifest = {
   commands: {
     [WHITEBOARD_OPEN_COMMAND]: { enabled: () => !!actions.focusedContext() },
   },
-  newTabItems: [{ id: WHITEBOARD_PLUGIN, title: 'whiteboard.newTab', icon: PenTool }],
+  newTabItems: [{ id: WHITEBOARD_PLUGIN, title: 'whiteboard.newTab', icon: PenTool, kind: true }],
   onMessage: (_m, data) => applyWhiteboardMessage(data),
 } as const satisfies LazyPluginStub;

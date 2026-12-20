@@ -3,7 +3,7 @@
 # for every supported platform and packages them into dist/release/ with
 # SHA256SUMS.
 #
-# Fetches and verifies the pinned native submodules (vt and encoder via
+# Stages the pinned terminal module and video encoder (via
 # backend/scripts/fetch-deps.ts) and herdr-core (via
 # backend/scripts/fetch-hc.ts), builds the helpers of native/
 # (native/build.sh; SKIP_NATIVE=1 takes dist/native as it is, still checked
@@ -35,7 +35,7 @@ RELEASE_URL=${RELEASE_URL:-}
 # shellcheck disable=SC2086
 bun backend/scripts/targets.ts --check $TARGETS
 
-echo "==> native submodules (vt, encoder)"
+echo "==> terminal module and encoder"
 bun backend/scripts/fetch-deps.ts
 if [[ -z "${SKIP_NATIVE:-}" ]]; then
   echo "==> native helpers (native/build.sh)"
@@ -48,15 +48,16 @@ if [[ -z "${SKIP_WEB:-}" ]]; then
   (cd renderer && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
 fi
 
+bridge_dir=plugins/vscode/bridge
 mkdir -p "$PAYLOAD/ext"
-if [[ -z "${SKIP_EXT:-}" && -d "extensions/${SLUG}-bridge" ]]; then
+if [[ -z "${SKIP_EXT:-}" && -d "$bridge_dir" ]]; then
   echo "==> vscode bridge extension"
   # Fixed timestamps keep the VSIX (and so the hub binary) reproducible.
-  (cd "extensions/${SLUG}-bridge" && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null &&
+  (cd "$bridge_dir" && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null &&
     find . -path ./node_modules -prune -o -type f -exec touch -h -t 198001010000 {} + &&
     pnpm exec vsce package --no-dependencies --allow-missing-repository -o "${SLUG}-bridge.vsix" >/dev/null)
-  bun backend/scripts/zipnorm.ts "extensions/${SLUG}-bridge/${SLUG}-bridge.vsix"
-  cp "extensions/${SLUG}-bridge/${SLUG}-bridge.vsix" "$PAYLOAD/ext/"
+  bun backend/scripts/zipnorm.ts "$bridge_dir/${SLUG}-bridge.vsix"
+  cp "$bridge_dir/${SLUG}-bridge.vsix" "$PAYLOAD/ext/"
 fi
 
 echo "==> herdr-core for the executables"

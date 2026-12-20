@@ -24,9 +24,13 @@
  *                     sends it without reading HELLO to end a holder whose
  *                     version it does not speak.
  *
+ *   0x07 DISPLAY    : cell width and height (u16be each), then fg/bg/cursor
+ *                     (three RGB triples), presence flags (1 fg, 2 bg,
+ *                     4 cursor, 8 cell) for terminal query replies.
+ *
  * Holder -> Client frames:
  *   0x81 HELLO      : UTF-8 JSON object:
- *                     {"v":1,"pid":...,"pgid":...,"cols":...,"rows":...,
+ *                     {"v":1,"snapshot":true,"pid":...,"pgid":...,"cols":...,"rows":...,
  *                      "exited":bool,"exit_code":int,"signal":int,
  *                      "ring_start_seq":u64,"ring_end_seq":u64}
  *                     When exited is false: exit_code=0, signal=0.
@@ -40,7 +44,14 @@
  *   0x84 REPLAY_END : [u64be ring_end_seq]
  *                     Also sent unasked when a client that fell behind by
  *                     its whole queue was fed from the ring and caught up
- *                     (DATA's seq then skips what the ring no longer held).
+ *   0x85 CHECKPOINT : [u64be seq][u32be size][u32be offset][snapshot bytes]
+ *   0x86 GRID       : [u64be seq][u16be cols][u16be rows]
+ *
+ * A terminal holder advertises snapshot in HELLO. Its output starts on
+ * REPLAY. Each resize occupies one sequence position and invalidates the
+ * byte ring. If a cursor predates the ring, the holder first supplies an
+ * atomic Ghostty checkpoint, then continues from its exact cursor. A raw
+ * command (machine.exec) has no emulator and uses only the byte ring.
  */
 
 #define PTY_HOLDER_PROTO_VERSION       1u
@@ -75,12 +86,15 @@
 #define PTY_MSG_REPLAY                 0x04u
 #define PTY_MSG_STATUS                 0x05u
 #define PTY_MSG_STOP                   0x06u
+#define PTY_MSG_DISPLAY                0x07u
 
 /* Holder -> Client message kinds */
 #define PTY_MSG_HELLO                  0x81u
 #define PTY_MSG_DATA                   0x82u
 #define PTY_MSG_EXITED                 0x83u
 #define PTY_MSG_REPLAY_END             0x84u
+#define PTY_MSG_CHECKPOINT             0x85u
+#define PTY_MSG_GRID                   0x86u
 
 static inline void pty_put_u16be(uint8_t *dst, uint16_t v) {
     dst[0] = (uint8_t)(v >> 8);

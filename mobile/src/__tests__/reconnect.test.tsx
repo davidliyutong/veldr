@@ -165,6 +165,52 @@ describe('which Hub the phone reconnects to', () => {
   });
 });
 
+describe('removing a direct pairing', () => {
+  /** Menu › Hubs › hubId › Remove pairing, confirmed. */
+  async function remove(hubId: string) {
+    act(() => navigate({ page: 'menu', menu: 'hub', hubId }));
+    await act(async () => (row(app.container, 'remove')!.querySelector('.ui-row-main') as HTMLButtonElement).click());
+    const dialog = document.querySelector('.modal.dialog') as HTMLElement;
+    expect(dialog.textContent).toContain(t('hubs.removeBody'));
+    await act(async () => (dialog.querySelector('button.danger') as HTMLButtonElement).click());
+  }
+
+  it('revokes the phone on the Hub, over a link of its own for a Hub in the background', async () => {
+    const lab = hubRig(cleanups);
+    const home = hubRig(cleanups);
+    const phone = await pairedPhone([
+      ['lab', lab, 5000],
+      ['home', home, 4999],
+    ]);
+    const [inFront, behind] = phone.pairings;
+    await mount(phone.store, phone.connectWss);
+    await until(() => state().connectionStatus === 'connected' && state().activeHubId === lab.identity.hubId);
+
+    await remove(home.identity.hubId);
+    await until(() => state().pairings.length === 1);
+    expect(home.devices.get(behind!.deviceId)).toBeUndefined();
+    await until(() => home.server.activeSessionCount === 0);
+    expect(state()).toMatchObject({ activeHubId: lab.identity.hubId, connectionStatus: 'connected' });
+
+    await remove(lab.identity.hubId);
+    await until(() => state().pairings.length === 0);
+    expect(lab.devices.get(inFront!.deviceId)).toBeUndefined();
+    expect(await phone.store.listAllPairings()).toEqual([]);
+  });
+
+  it('a Hub that already revoked the phone confirms the removal', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await pairedPhone([['lab', lab]]);
+    lab.devices.revoke(phone.pairings[0]!.deviceId);
+    await mount(phone.store, phone.connectWss);
+    await until(() => state().connectionStatus === 'revoked');
+
+    await remove(lab.identity.hubId);
+    await until(() => state().pairings.length === 0);
+    expect(button(document.body, t('hubs.forgetLocal'))).toBeUndefined();
+  });
+});
+
 describe('connecting again with backoff', () => {
   it('retries a first connection the Hub closes in the handshake, 1 s doubling, until it gets in', async () => {
     const lab = hubRig(cleanups, { server: { maxSessions: 1 } });
@@ -433,7 +479,7 @@ describe('a cloud pairing over WebRTC', () => {
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId }));
     await act(async () => (row(app.container, 'remove')!.querySelector('.ui-row-main') as HTMLButtonElement).click());
     const dialog = document.querySelector('.modal.dialog') as HTMLElement;
-    expect(dialog.textContent).toContain(t('hubs.cloudRemoveBody'));
+    expect(dialog.textContent).toContain(t('hubs.removeBody'));
     expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
     await act(async () => (dialog.querySelector('button.danger') as HTMLButtonElement).click());
 
@@ -451,7 +497,7 @@ describe('a cloud pairing over WebRTC', () => {
     expect(phone.requests).toContain('DELETE /v1/push/subscriptions/rt_phone');
     expect(await phone.store.listAllPairings()).toEqual([]);
     expect(await phone.store.getPendingPushUnregistrations()).toEqual([]);
-    // The removal is the phone's own: the Hub still lists it until revoked there.
+    // Forgotten on this phone only: the Hub still lists it until revoked there.
     expect(lab.devices.get(phone.device.id)).toBeTruthy();
   });
 

@@ -203,7 +203,12 @@ describe('a session’s choice (agents.choose)', () => {
     const client = new MobileOpsClient();
     const f = createFakeLink();
     client.attachLink(f.link);
-    const choice = client.call('agents.choose', { machineId: 'm1', terminal: 't1', session: '22222222-2222-4222-8222-222222222222' });
+    const choice = client.call('agents.choose', {
+      generation: 'g',
+      machineId: 'm1',
+      terminal: 't1',
+      session: '22222222-2222-4222-8222-222222222222',
+    });
     expect(f.sent[0]).toMatchObject({
       op: 'agents.choose',
       params: { machineId: 'm1', terminal: 't1', session: '22222222-2222-4222-8222-222222222222' },

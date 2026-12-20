@@ -145,7 +145,7 @@ export async function importSession(m: string, target: ImportTarget, from?: stri
   }
   const current = captureChatWrite(m);
   if (!current()) return undefined;
-  const busy = sessionTerminal(m, session);
+  const busy = sessionTerminal(m, kind, session);
   if (busy) {
     const place = terminalPlace(m, busy);
     s.toast(

@@ -1,24 +1,7 @@
-// A coding agent's session resumed in a terminal of its own, in a new tab:
-// what continues a chat's session in a terminal (handoff.ts),
-// and the terminals whose agent runs a session.
-//
-// The terminal is the machine's shell, in the session's directory, which
-// stays when the agent exits (its pane can then continue the session in a
-// chat again, plugins/agents/ui/ContinueInChat.tsx). Its leaf gets, in the
-// same write that places it (core/layout.ts setTerminalFields), the session
-// and the request for its agent back (`resume`, restore.ts): once its pane
-// is attached, the page types the agent kind's own command that resumes the
-// session (conversation/kinds.ts resumeCommand, by its id when the machine
-// confirms that session for the terminal's directory, else the directory's
-// latest), the way a restore after the terminal core started again does
-// (state/terms.ts resumeAgent; docs/features/33). The command is the
-// kind's, never text of a document or of a machine; only a session id that
-// is a lower-case UUID goes into it. Once the machine detects the agent in
-// the terminal, the page adds the agent and its program's pid to the leaf
-// and keeps the leaf's session (rememberAgents). Until then the leaf's
-// session says which terminal is about to run it (sessionTerminal).
+// An explicit handoff asks the attached shell to resume only the selected
+// session. The machine validates its directory before the claim.
 import { resumeArgv } from '@workspace/client-core/agents';
-import { agentOf } from '@host/machine';
+import { confirmedAgentSession } from '@host/machine';
 import { withView } from '@workspace/terminal/panes';
 import { useStore } from '@host/windowState';
 import { terms, useTerms } from '@host/terminals';
@@ -50,11 +33,8 @@ export async function resumeInTerminal(
 ): Promise<string | undefined> {
   if (!resumeArgv(kind, session)) return undefined;
   const ws = o.workspace;
-  const address = await terms.run(m, { workspace: ws, cwd: o.cwd }, (l, a) =>
-    L.mapTerminals(
-      L.setTerminalFields(L.openTerminal(l, a, ws && l.workspaces.some((w) => w.id === ws) ? ws : undefined), a, { session }),
-      (leaf) => (leaf.terminal === a ? { ...leaf, resume: kind } : leaf),
-    ),
+  const address = await terms.run(m, { workspace: ws, cwd: o.cwd, resume: { kind, id: session } }, (l, a) =>
+    L.openTerminal(l, a, ws && l.workspaces.some((w) => w.id === ws) ? ws : undefined),
   );
   if (address) {
     useStore.getState().selectMachine(m);
@@ -63,28 +43,21 @@ export async function resumeInTerminal(
   return address;
 }
 
-/** The live terminal of machine m that runs session, or is on its way
- * to: the one whose agent runs it (as the machine found it: the record's
- * agent_session), else one whose leaf names the session (its `session`)
- * and that runs an agent whose session the machine did not tell yet, or
- * in which no agent was detected since the leaf took the session (a
- * resume asked for or typed, whose agent the machine did not see yet).
- * A leaf whose agent quit keeps the session (to continue it in a chat,
- * plugins/agents/ui/ContinueInChat.tsx), but nothing runs it there: not that
- * one. Undefined when there is none. */
-export function sessionTerminal(m: string, session: string): string | undefined {
+/** A historical hint alone never establishes a live writer. */
+export function sessionTerminal(m: string, kind: string, session: string): string | undefined {
   if (!session) return undefined;
   const machine = useTerms.getState().machines[m];
   const records = machine?.terminals ?? {};
   for (const r of Object.values(records)) {
-    if (isLive(r) && agentOf(r) && r.agent_session === session) return r.address;
+    const binding = confirmedAgentSession(r);
+    if (isLive(r) && binding?.kind === kind && binding.session === session) return r.address;
   }
   for (const ws of machine?.layout?.workspaces ?? []) {
     for (const tab of ws.tabs) {
       for (const leaf of L.leavesOf(tab.root)) {
-        if (!L.isTerminalLeaf(leaf) || leaf.session !== session) continue;
+        if (!L.isTerminalLeaf(leaf) || leaf.session !== session || leaf.recover !== undefined) continue;
         const r = records[leaf.terminal];
-        if (r && isLive(r) && (agentOf(r) || leaf.agent === undefined)) return leaf.terminal;
+        if (r && isLive(r) && leaf.resume === kind) return leaf.terminal;
       }
     }
   }

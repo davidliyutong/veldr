@@ -15,18 +15,7 @@ import {
   ratioFromPointerPx,
   type PixelDivider,
 } from '../core/pixelLayout';
-import {
-  actions,
-  current,
-  focusPaneInLayout,
-  holdFor,
-  paneRects,
-  paneTitle,
-  tabCaptionParts,
-  tabName,
-  tabsPanes,
-  tabStatus,
-} from '../actions';
+import { actions, current, holdFor, paneRects, paneTitle, tabCaptionParts, tabName, tabsPanes, tabStatus } from '../actions';
 import { withView } from '@workspace/terminal/panes';
 import { TerminalView } from '../terminal/desktopView';
 import { TerminalTabIcon } from '../terminal/programs';
@@ -84,7 +73,6 @@ import {
   selectedGroup,
   selectAllRows,
   selectedIds,
-  tabId,
   targetIds,
   useMulti,
   tabScope,
@@ -99,7 +87,7 @@ const shownTab = (m: string, ws: string) => {
   const records = useDetachedTabs.getState().records;
   const visible = w.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(m, tb, records));
   const tab = (visible.find((x) => x.i === w.selected) ?? visible[0])?.tb;
-  return tab ? tabId(tab) : undefined;
+  return tab?.id;
 };
 
 /** The menu of a tab, or of the tabs selected with it. */
@@ -266,22 +254,26 @@ function SettingsPanel() {
 /** The bar of tabs over the workspace's body, one line by default: the
  * sidebar's toggle, the layout's tabs (with a workspace) and the settings
  * tab when open in a strip that scrolls sideways (the wheel too), or wraps
- * onto more rows with layout.wrapTabs, then what ends it (`end`: New Tab and its kinds, All Tabs; or the bar of
- * the tabs selected together). Its empty area's menu has New Tab, Undo
- * Close and Close All Tabs. Without a workspace and without the settings
- * tab it is empty but for the toggle. */
+ * onto more rows with layout.wrapTabs, New Tab and its kinds after the last
+ * tab (in the strip's last row when it wraps), then what ends it (`end`:
+ * All Tabs, or the bar of the tabs selected together). Its empty area's
+ * menu has New Tab, Undo Close and Close All Tabs. Without a workspace and
+ * without the settings tab it is empty but for the toggle. */
 const TabBar = memo(function TabBar({
   tabsRef,
   m,
   ws,
   tabs,
+  newTab,
   end,
   shown,
 }: {
+  /** The strip: what scrolls sideways or wraps (the tab list is in it). */
   tabsRef: React.RefObject<HTMLDivElement | null>;
   m?: string;
   ws?: string;
   tabs?: ReactNode;
+  newTab?: ReactNode;
   end?: ReactNode;
   /** The tab shown (its data-nav): scrolled into the strip's view as it changes. */
   shown?: string;
@@ -335,53 +327,60 @@ const TabBar = memo(function TabBar({
     >
       <SidebarToggle />
       {list && (
-        <div
-          ref={tabsRef}
-          // Tabs that wrap flow as content does (the kit's one wrapping rule).
-          className={wrap ? 'tabs ui-flow' : 'tabs'}
-          role="tablist"
-          aria-label={t('workspace.tabs')}
-          aria-multiselectable={ws !== undefined}
-          data-m={ws !== undefined ? m : undefined}
-          data-ws={ws}
-          onKeyDown={(e) => onTabsKey(e, m, ws)}
-          onFocus={(e) => {
-            const row = (e.target as HTMLElement).closest<HTMLElement>(`.tab${ROW}`);
-            if (row && tabsRef.current) rove(tabsRef.current, row);
-          }}
-        >
-          {tabs}
-          {settings && <SettingsTabItem />}
+        // Tabs that wrap flow as content does (the kit's one wrapping rule),
+        // New Tab after the last of them: the list draws no box of its own.
+        <div ref={tabsRef} className={wrap ? 'tabs ui-flow' : 'tabs'}>
+          <div
+            className="tabs-list"
+            role="tablist"
+            aria-label={t('workspace.tabs')}
+            aria-multiselectable={ws !== undefined}
+            data-m={ws !== undefined ? m : undefined}
+            data-ws={ws}
+            onKeyDown={(e) => onTabsKey(e, m, ws)}
+            onFocus={(e) => {
+              const row = (e.target as HTMLElement).closest<HTMLElement>(`.tab${ROW}`);
+              if (row && tabsRef.current) rove(tabsRef.current, row);
+            }}
+          >
+            {tabs}
+            {settings && <SettingsTabItem />}
+          </div>
+          {wrap && newTab}
         </div>
       )}
+      {!wrap && newTab}
       {end}
     </div>
   );
 });
 
-/** What ends the tab bar of workspace ws: New Tab (a ⌘/Ctrl-click or a
- * right click offers the kinds of tab) and the kinds' menu, then All Tabs
- * at the bar's end, a list of every tab by the name its tab shows (the
- * strip scrolls; this finds a tab out of sight). */
-function TabBarEnd({ m, ws, shown }: { m: string; ws: string; shown: number }) {
+/** New Tab of workspace ws (a ⌘/Ctrl-click or a right click offers the
+ * kinds of tab) and the kinds' menu. */
+function NewTab({ m, ws }: { m: string; ws: string }) {
   const kinds = newTabGroups(m).length > 0;
   return (
-    <>
-      <span className="tabbar-new" onContextMenu={(e) => openMenu(e, newTabMenu(m, ws))}>
-        <IconButton
-          icon={Plus}
-          label={t('command.tab.new')}
-          command="tab.new"
-          data-new-tab={ws}
-          data-m={m}
-          onPress={(e) => (e.metaKey || e.ctrlKey ? openMenuAt(e.currentTarget, newTabMenu(m, ws)) : void actions.newTab(m, ws))}
-        />
-        {kinds && <MenuButton icon={ChevronDown} label={t('tab.newMenu')} data-new-tab-kinds="" entries={() => newTabMenu(m, ws)} />}
-      </span>
-      <span className="tabbar-end">
-        <MenuButton icon={List} label={t('workspace.allTabs')} data-all-tabs="" entries={() => allTabsMenu(m, ws, shown)} />
-      </span>
-    </>
+    <span className="tabbar-new" onContextMenu={(e) => openMenu(e, newTabMenu(m, ws))}>
+      <IconButton
+        icon={Plus}
+        label={t('command.tab.new')}
+        command="tab.new"
+        data-new-tab={ws}
+        data-m={m}
+        onPress={(e) => (e.metaKey || e.ctrlKey ? openMenuAt(e.currentTarget, newTabMenu(m, ws)) : void actions.newTab(m, ws))}
+      />
+      {kinds && <MenuButton icon={ChevronDown} label={t('tab.newMenu')} data-new-tab-kinds="" entries={() => newTabMenu(m, ws)} />}
+    </span>
+  );
+}
+
+/** All Tabs at the tab bar's end: every tab of workspace ws by the name its
+ * tab shows (the strip scrolls; this finds a tab out of sight). */
+function AllTabs({ m, ws, shown }: { m: string; ws: string; shown: number }) {
+  return (
+    <span className="tabbar-end">
+      <MenuButton icon={List} label={t('workspace.allTabs')} data-all-tabs="" entries={() => allTabsMenu(m, ws, shown)} />
+    </span>
   );
 }
 
@@ -464,7 +463,7 @@ const TabItem = memo(function TabItem({
   // A plugin or adapted legacy pane's title follows its plugin's state too (a chat renamed).
   const focusedAdapted = focusedLeaf ? leafView(focusedLeaf) : undefined;
   useViewsOf(() => (focusedAdapted ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
-  const key = tabId(tb);
+  const key = tb.id;
   const count = L.tabPanes(tb).length;
   const nonTermLeaf = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
   const nonTermView = nonTermLeaf ? leafView(nonTermLeaf) : undefined;
@@ -540,7 +539,7 @@ const TabItem = memo(function TabItem({
         onContextMenu={(e) => {
           if (editing) return;
           const live = liveTab();
-          if (live) openMenu(e, tabMenuFor(m, wsId, live.index, tabId(live.tab)));
+          if (live) openMenu(e, tabMenuFor(m, wsId, live.index, live.tab.id));
         }}
         aria-label={tb.name ? name : t('workspace.tabNumber', { n: index + 1, title: spoken })}
         data-tab={index}
@@ -751,9 +750,9 @@ export const Workspace = memo(function Workspace() {
         tabsRef={tabsRef}
         m={m}
         ws={ws.id}
-        shown={settingsShown ? SETTINGS_NAV : tab ? tabId(tab) : undefined}
+        shown={settingsShown ? SETTINGS_NAV : tab?.id}
         tabs={visibleTabs.map(({ tb, i }) => {
-          const key = tabId(tb);
+          const key = tb.id;
           return (
             <TabItem
               key={JSON.stringify([m, ws.id, key])}
@@ -770,11 +769,12 @@ export const Workspace = memo(function Workspace() {
             />
           );
         })}
+        newTab={picked.size > 1 ? undefined : <NewTab m={m} ws={ws.id} />}
         end={
           picked.size > 1 ? (
             <TabSelection m={m} ws={ws.id} keys={[...picked]} total={visibleTabs.length} />
           ) : (
-            <TabBarEnd m={m} ws={ws.id} shown={activeTabIndex} />
+            <AllTabs m={m} ws={ws.id} shown={activeTabIndex} />
           )
         }
       />
@@ -819,7 +819,7 @@ export function focusShownPane(): boolean {
 }
 
 interface SplitBar {
-  path: boolean[];
+  id: string;
   axis: L.Axis;
   /** The split's area, as fractions of the tab. */
   area: { x: number; y: number; w: number; h: number };
@@ -827,18 +827,18 @@ interface SplitBar {
 }
 
 /** The splits of a tree with their areas, for their handles. */
-function splitBars(node: L.Node, area = { x: 0, y: 0, w: 1, h: 1 }, path: boolean[] = [], out: SplitBar[] = []): SplitBar[] {
+function splitBars(node: L.Node, area = { x: 0, y: 0, w: 1, h: 1 }, out: SplitBar[] = []): SplitBar[] {
   if (!L.isSplit(node)) return out;
-  out.push({ path, axis: node.split, area, ratio: node.ratio });
+  out.push({ id: node.id, axis: node.split, area, ratio: node.ratio });
   const [a, b] = node.children;
   if (node.split === 'horizontal') {
     const w1 = area.w * node.ratio;
-    splitBars(a, { ...area, w: w1 }, [...path, false], out);
-    splitBars(b, { ...area, x: area.x + w1, w: area.w - w1 }, [...path, true], out);
+    splitBars(a, { ...area, w: w1 }, out);
+    splitBars(b, { ...area, x: area.x + w1, w: area.w - w1 }, out);
   } else {
     const h1 = area.h * node.ratio;
-    splitBars(a, { ...area, h: h1 }, [...path, false], out);
-    splitBars(b, { ...area, y: area.y + h1, h: area.h - h1 }, [...path, true], out);
+    splitBars(a, { ...area, h: h1 }, out);
+    splitBars(b, { ...area, y: area.y + h1, h: area.h - h1 }, out);
   }
   return out;
 }
@@ -857,28 +857,6 @@ function paneAbout(m: string, leaf: L.Leaf | null, key: string, record: Paramete
     return d.path ? `${head} · ${shortPath(d.path, home)}` : d.aboutTitle ? `${head} · ~` : head;
   }
   return terminalTitle(record, key);
-}
-
-/** Updates the ratio of a split in the tab holding `paneKey` (without relying
- * on layout.selected / ws.selected, so resizing splits in detached windows or
- * fallback tabs mutates the right tab). */
-function setSplitRatio(layout: L.Layout, paneKey: string, path: readonly boolean[], ratio: number): L.Layout {
-  const at = L.locate(layout, paneKey);
-  if (!at || !Number.isFinite(ratio)) return layout;
-  const clamped = Math.min(0.9, Math.max(0.1, ratio));
-  const ws = layout.workspaces[at.workspace];
-  const tab = ws.tabs[at.tab];
-  const update = (node: L.Node, rest: readonly boolean[]): L.Node => {
-    if (!L.isSplit(node)) return node;
-    if (!rest.length) return { ...node, ratio: clamped };
-    const [step, ...tail] = rest;
-    const [a, b] = node.children;
-    return { ...node, children: step ? [a, update(b, tail)] : [update(a, tail), b] };
-  };
-  const nextTab = { ...tab, root: update(tab.root, path) };
-  const tabs = ws.tabs.map((t, i) => (i === at.tab ? nextTab : t));
-  const workspaces = layout.workspaces.map((w, i) => (i === at.workspace ? { ...w, tabs } : w));
-  return { ...layout, workspaces };
 }
 
 const NOOP = () => {};
@@ -905,8 +883,7 @@ const PaneSlot = memo(function PaneSlot(
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const onActivate = useCallback(() => {
-    if (L.isHeld(pane)) return terms.focusLocal(m, pane);
-    if (!focusedRef.current) terms.mutate(m, (l) => focusPaneInLayout(l, pane));
+    if (!focusedRef.current) terms.navigate(m, { pane });
   }, [m, pane]);
   useLayoutEffect(() => {
     if (kept) clearHiddenSubtreeState(slotRef.current);
@@ -1045,11 +1022,10 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
 
   const dragBar = (e: React.PointerEvent<HTMLDivElement>, target: HandleTarget) => {
     e.preventDefault();
-    const matches = L.captureTabInstance(tab);
     const handleEl = e.currentTarget;
     const box = body.current!.getBoundingClientRect();
     const axis = target.kind === 'px' ? target.divider.axis : target.bar.axis;
-    const path = target.kind === 'px' ? target.divider.path : target.bar.path;
+    const split = target.kind === 'px' ? target.divider.id : target.bar.id;
     const initialRatio = target.kind === 'px' ? target.divider.ratio : target.bar.ratio;
     const ratioAt = (ev: { clientX: number; clientY: number }) => {
       if (target.kind === 'px') {
@@ -1093,11 +1069,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       }
       const ratio = ratioAt(ev);
       handleEl.style.setProperty('--split-pos', posOf(ratio));
-      if (panes[0])
-        terms.mutate(m, (l) => {
-          const at = L.locate(l, panes[0]);
-          return at && matches(l.workspaces[at.workspace].tabs[at.tab]) ? setSplitRatio(l, panes[0], path, ratio) : l;
-        });
+      terms.navigate(m, { split, ratio });
     };
     const up = (ev: PointerEvent) => finish(ev, true);
     const cancel = (ev: PointerEvent) => finish(ev, false);
@@ -1169,14 +1141,14 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                     width: pixelEdgeSpan(d.x, d.w, pixelLayout.width),
                     height: `${d.h}px`,
                   };
-            return <div key={`div:${d.path.map(Number).join('') || 'root'}`} className="split-divider" style={style} aria-hidden="true" />;
+            return <div key={`div:${d.id}`} className="split-divider" style={style} aria-hidden="true" />;
           })
         : fallbackBars.map((b) => {
             const style: React.CSSProperties =
               b.axis === 'horizontal'
                 ? { left: pct(b.area.x + b.area.w * b.ratio), top: pct(b.area.y), width: `${DEFAULT_DIVIDER_PX}px`, height: pct(b.area.h) }
                 : { left: pct(b.area.x), top: pct(b.area.y + b.area.h * b.ratio), width: pct(b.area.w), height: `${DEFAULT_DIVIDER_PX}px` };
-            return <div key={`div:${b.path.map(Number).join('') || 'root'}`} className="split-divider" style={style} aria-hidden="true" />;
+            return <div key={`div:${b.id}`} className="split-divider" style={style} aria-hidden="true" />;
           })}
       {L.hasHeld(tab)
         ? null
@@ -1196,7 +1168,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                     } as React.CSSProperties);
               return (
                 <div
-                  key={d.path.map(Number).join('') || 'root'}
+                  key={d.id}
                   className={`split-handle ${d.axis === 'horizontal' ? 'h' : 'v'}`}
                   style={style}
                   role="separator"
@@ -1204,7 +1176,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                   aria-label={t('pane.dividerHint')}
                   onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'px', divider: d })}
                   // A double click shares the split equally again.
-                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], d.path, 0.5))}
+                  onDoubleClick={() => terms.navigate(m, { split: d.id, ratio: 0.5 })}
                 />
               );
             })
@@ -1223,7 +1195,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                     } as React.CSSProperties);
               return (
                 <div
-                  key={b.path.map(Number).join('') || 'root'}
+                  key={b.id}
                   className={`split-handle ${b.axis === 'horizontal' ? 'h' : 'v'}`}
                   style={style}
                   role="separator"
@@ -1231,7 +1203,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                   aria-label={t('pane.dividerHint')}
                   onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'pct', bar: b })}
                   // A double click shares the split equally again.
-                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
+                  onDoubleClick={() => terms.navigate(m, { split: b.id, ratio: 0.5 })}
                 />
               );
             })}

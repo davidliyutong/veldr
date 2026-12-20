@@ -14,6 +14,7 @@ import {
   profileRemovalSchema,
   shortcutSchema,
   plainText,
+  text,
   boundedList,
   CONTRACT_LIMITS,
   emptyAsAbsent,
@@ -57,7 +58,84 @@ const browserCreateSchema = z
   })
   .check(z.overwrite(omitUndefined));
 const browserShortcutsSchema = boundedList(shortcutSchema, CONTRACT_LIMITS.maxBrowserShortcuts);
-const profileSyncResultSchema = z.strictObject({ ok: z.boolean(), profiles: boundedList(profileIdSchema, CONTRACT_LIMITS.maxProfiles) });
+const hex64 = z.string().check(z.regex(HEX64_RE));
+const revSchema = intRangeSchema(0, Number.MAX_SAFE_INTEGER);
+
+// The Web Apps & Profiles catalog of this computer, which the shell keeps
+// (desktop/src/webAppsCatalog.ts). What a page saves or the file holds is
+// read loosely here, as a hand edit may have it (null for absent, the
+// default user agent or icon spelled out); the catalog gives it its meaning
+// and its stored form, which is what pages are given.
+const webAppInputSchema = z.object({
+  id: text(64),
+  name: text(1024),
+  url: text(CONTRACT_LIMITS.maxWebUrlLen),
+  profile: z.nullish(text(64)),
+  userAgent: z.nullish(text(32)),
+  icon: z.nullish(z.unknown()),
+  newTabMenu: z.nullish(z.boolean()),
+});
+const webProfileInputSchema = z.object({ id: text(64), name: text(1024), color: text(64) });
+const webAppsDocShape = {
+  version: z.literal(1),
+  apps: boundedList(webAppInputSchema, CONTRACT_LIMITS.maxWebApps),
+  profiles: boundedList(webProfileInputSchema, CONTRACT_LIMITS.maxProfiles),
+};
+/** A Web Apps & Profiles document as web-apps.json holds it. */
+export const webAppsDocSchema = z.object(webAppsDocShape);
+/** A whole document saved over the catalog the page read (its digest), with
+ * the one profile it removes and the revision it saw when it removes one. */
+const webAppsSaveSchema = z.object({
+  ...webAppsDocShape,
+  digest: hex64,
+  rev: z.optional(revSchema),
+  deleteProfile: z.optional(profileIdSchema),
+});
+// The stored form: the default user agent (`standard`), the detected icon
+// (`auto`) and being in the new-tab menu are no fields
+// (plugins/webapps/shared/contract.ts).
+const webAppSchema = z
+  .strictObject({
+    id: profileIdSchema,
+    name: plainText(256),
+    url: text(CONTRACT_LIMITS.maxWebUrlLen, 1),
+    profile: z.optional(profileIdSchema),
+    userAgent: z.optional(z.literal('embedded')),
+    icon: z.optional(
+      z.union([
+        z.strictObject({ kind: z.literal('lucide'), name: plainText(64) }),
+        z.strictObject({ kind: z.literal('image'), data: z.custom<string>((v) => isWebAppIcon(v) && v !== '') }),
+      ]),
+    ),
+    newTabMenu: z.optional(z.literal(false)),
+  })
+  .check(z.overwrite(omitUndefined));
+const webProfileSchema = z.strictObject({ id: profileIdSchema, name: plainText(256), color: plainText(64) });
+/** The catalog as the shell read it: its digest and revision guard a save,
+ * and the receipt of the profile its last save removed authorizes deleting
+ * that profile's partition. */
+const webAppsCatalogSchema = z
+  .strictObject({
+    version: z.literal(1),
+    apps: boundedList(webAppSchema, CONTRACT_LIMITS.maxWebApps),
+    profiles: boundedList(webProfileSchema, CONTRACT_LIMITS.maxProfiles),
+    rev: revSchema,
+    digest: hex64,
+    removedProfile: z.optional(profileIdSchema),
+    removalId: z.optional(hex64),
+  })
+  .check(z.overwrite(omitUndefined));
+const webAppsReadResultSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), catalog: webAppsCatalogSchema }),
+  z.strictObject({ ok: z.literal(false), error: z.enum(['web_apps_unavailable', 'unavailable']) }),
+]);
+const webAppsSaveResultSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), catalog: webAppsCatalogSchema }),
+  z.strictObject({
+    ok: z.literal(false),
+    error: z.enum(['bad_request', 'web_apps_conflict', 'web_apps_unavailable', 'save', 'unavailable']),
+  }),
+]);
 const webAppIconUpdateSchema = z.strictObject({ app: profileIdSchema, icon: z.custom<string>(isWebAppIcon) });
 const webAppIconListSchema = z.strictObject({ icons: boundedList(webAppIconUpdateSchema, CONTRACT_LIMITS.maxWebApps) });
 const clearProfileSchema = z.union([
@@ -75,7 +153,12 @@ export type BrowserViewResult = z.output<typeof browserViewResultSchema>;
 export type BrowserCreateOptions = z.output<typeof browserCreateSchema>;
 export type BrowserPlaceArgs = z.output<typeof viewPlaceSchema>;
 export type BrowserNavigateArgs = z.output<typeof browserNavigateSchema>;
-export type ProfileSyncResult = z.output<typeof profileSyncResultSchema>;
+export type WebAppsDocInput = z.output<typeof webAppsDocSchema>;
+export type WebAppsSaveRequest = z.output<typeof webAppsSaveSchema>;
+export type WebAppsCatalogSnapshot = z.output<typeof webAppsCatalogSchema>;
+export type WebAppsReadResult = z.output<typeof webAppsReadResultSchema>;
+export type WebAppsSaveResult = z.output<typeof webAppsSaveResultSchema>;
+export type WebAppsCatalogError = Extract<WebAppsSaveResult, { ok: false }>['error'];
 export type WebAppIconUpdate = z.output<typeof webAppIconUpdateSchema>;
 export type WebAppIconList = z.output<typeof webAppIconListSchema>;
 
@@ -213,15 +296,36 @@ export const BROWSER_CORE_ENDPOINTS = {
     result: booleanSchema,
     fallback: false,
   },
-  'profiles.sync': {
-    name: 'profiles.sync',
-    channel: 'desktop:profiles-sync',
+  // The Web Apps & Profiles catalog of this computer, whichever hub the
+  // window shows.
+  'profiles.catalog': {
+    name: 'profiles.catalog',
+    channel: 'desktop:profiles-catalog',
     kind: 'call',
     windows: ALL_WINDOWS,
     modes: ALL_MODES,
     params: voidSchema,
-    result: profileSyncResultSchema,
-    fallback: { ok: false, profiles: [] } as ProfileSyncResult,
+    result: webAppsReadResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as WebAppsReadResult,
+  },
+  'profiles.saveCatalog': {
+    name: 'profiles.saveCatalog',
+    channel: 'desktop:profiles-save-catalog',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: webAppsSaveSchema,
+    result: webAppsSaveResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as WebAppsSaveResult,
+  },
+  // shell → page: the catalog changed (a save, a hand edit); its revision.
+  'profiles.catalogChanged': {
+    name: 'profiles.catalogChanged',
+    channel: 'desktop:profiles-catalog-changed',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: revSchema,
   },
   'profiles.appIcons': {
     name: 'profiles.appIcons',

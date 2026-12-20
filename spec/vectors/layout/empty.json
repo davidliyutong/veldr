@@ -3,5 +3,5 @@
   "input": { "other": true, "selected": 3 },
   "ops": [{ "op": "openTerminal", "terminal": "t1" }],
   "changed": false,
-  "expected": { "version": 2, "other": true, "workspaces": [], "selected": 0 }
+  "expected": { "other": true, "workspaces": [], "selected": 0 }
 }

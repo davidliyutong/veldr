@@ -13,6 +13,6 @@ export const monitorManifest = {
   panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, command: 'view.panel.monitor' }],
   overlays: [{ id: 'monitor.hover' }],
   statusWidgets: [{ id: 'monitor', title: 'monitor.title', setting: 'monitor.statusBar', priority: 30 }],
-  newTabItems: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity }],
+  newTabItems: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, kind: true }],
   hasAgentContext: ['process'],
 } as const satisfies LazyPluginStub;

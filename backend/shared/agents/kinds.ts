@@ -365,17 +365,4 @@ export function chatSpec(id: string): ChatSpec | undefined {
   return r?.chat && copy(r.chat);
 }
 
-const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-/** OpenCode's session identifiers in opencode.db (e.g. ses_abc123). */
-export const OPENCODE_SESSION_ID = /^ses_[A-Za-z0-9_-]{4,128}$/;
-
-/** Whether s is a session id as the agents write them: a UUID in
- * lower-case hexadecimal, nothing else. Only such an id is ever put into a
- * command line. */
-export const validSessionId = (s: string): boolean => sessionId.test(s);
-
-/** Whether s is a valid session id for agent kind: a lower-case UUID for all
- * agents, plus OpenCode's ses_* format for opencode. */
-export const validSessionIdFor = (kind: string, s: string): boolean =>
-  validSessionId(s) || (kind === 'opencode' && OPENCODE_SESSION_ID.test(s));
+export { isSessionId as validSessionId, isSessionIdFor as validSessionIdFor, OPENCODE_SESSION_ID } from '../contracts/terminal.ts';

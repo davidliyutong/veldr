@@ -1,3 +1,4 @@
+import { snapshot } from '../src/vt/snapshot';
 import type { Appearance } from '@workspace/terminal/vt/appearance';
 import { vtFromBytes } from '@workspace/terminal/vt/module';
 import type { AttachOptions, StreamHandler } from '@workspace/terminal/connection';
@@ -10,6 +11,25 @@ const fsModule = 'node:fs';
 const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string): Uint8Array<ArrayBuffer> };
 const cwd = (globalThis as unknown as { process: { cwd(): string } }).process.cwd();
 export const vt = vtFromBytes(fs.readFileSync(`${cwd}/../packages/terminal/src/vt/ghostty-vt.wasm`));
+
+// A headless sender, with no view, selection or callbacks.
+export function capture(text: string, cols = 100, rows = 25) {
+  const t = vt.handle((slot) => vt.fn('ghostty_terminal_new')(0, slot, cols, rows));
+  const input = vt.encode(text);
+  const p = vt.copyIn(input);
+  const limit = vt.alloc(4);
+  try {
+    vt.dv().setUint32(limit, 4 << 20, true);
+    for (const name of ['SCROLLBACK_MAX_BYTES', 'CONTINUATION_MAX_BYTES'])
+      vt.fn('ghostty_terminal_set')(t, vt.enumValue('GhosttyTerminalOption', name), limit);
+    vt.fn('ghostty_terminal_vt_write')(t, p, input.length);
+    return snapshot(vt, t);
+  } finally {
+    vt.free(p, input.length);
+    vt.free(limit, 4);
+    vt.fn('ghostty_terminal_free')(t);
+  }
+}
 
 /** A link to a hub that takes every attach as stream 1 and records the
  * rest; held, an attach is answered only when release (or refuse) is

@@ -23,13 +23,12 @@ export type FileSession = {
 
 export type ResolvedSession =
   | FileSession
-  | { id: string; source: typeof SessionFrom.Argv | typeof SessionFrom.PID | typeof SessionFrom.Start | typeof SessionFrom.Hook };
+  | { id: string; source: typeof SessionFrom.Argv | typeof SessionFrom.PID | typeof SessionFrom.Start | typeof SessionFrom.Text };
 
 export type Found = ResolvedSession | { id: string; source: typeof SessionFrom.User } | { id: ''; source: '' };
 export const NO_SESSION: Found = Object.freeze({ id: '', source: '' });
 
-/** Strict session resolution outcome: renders transcripts only on 'resolved',
- * offers the candidates on 'ambiguous', and waits on 'none'. seen, when a
+/** A resolved id may still be a suggestion. seen, when a
  * driver tells it, holds the root sessions of the directory its heuristic
  * looked at (made or written since the process started): one that was not
  * there when the user chose a session is a session started since, which
@@ -163,6 +162,11 @@ export interface Location {
 
 /** The matches of a search: the most recently modified wins. */
 export class Search {
+  private readonly uniqueRoot: boolean;
+  constructor(uniqueRoot = false) {
+    this.uniqueRoot = uniqueRoot;
+  }
+
   best: Location | null = null;
   private mod = -1n;
   compressed = false;
@@ -176,6 +180,9 @@ export class Search {
     if (!real || !real.startsWith(root + '/')) return false;
     const st = await files.lstatOwn(real);
     if (!st) return false;
+    // A CLI started in another storage namespace may open a different
+    // conversation even when the ID and working directory both match.
+    if (this.uniqueRoot && this.best && this.best.root !== root) throw new SessionError('not_found');
     if (!this.best || st.mtimeNs > this.mod) {
       this.best = { file: real, root, id: { dev: st.dev, ino: st.ino } };
       this.mod = st.mtimeNs;

@@ -5,6 +5,7 @@ import { settings } from './settings.ts';
 import { term } from '../shared/messages.ts';
 export const declarations = declareHub(manifest, {
   protocols: { term },
+  capabilities: ['terminal.snapshot'],
   audit: 'term',
   settings,
   errorCodes: ERROR_CODES,

@@ -11,7 +11,21 @@ import {
 export { MAX_OPEN_FILES, type OpenFile };
 import { ApiError } from '@workspace/client-core/apiError';
 
-export { FrameKind, encodeFrame, decodeFrame, frameGrid, type Frame } from '@workspace/hub-contract/terminal';
+export {
+  isTerminalSync,
+  parseDisplay,
+  type TerminalSync,
+  type Display,
+  isSyncKind,
+  type TerminalCursor,
+  FrameKind,
+  snapshotPayload,
+  deltaPayload,
+  encodeFrame,
+  decodeFrame,
+  frameGrid,
+  type Frame,
+} from '@workspace/hub-contract/terminal';
 
 /** A failed call: the hub's error kind (not_found, refused,
  * unavailable, ...), which is its code as errorText reads it. */

@@ -5,16 +5,27 @@
 // each terminal (follow), and the session a user chose for one of them,
 // or that none of the offered ones is it (an empty session). A detector
 // takes a choice over its heuristics (start, recent, ambiguous) until the
-// process ends or changes, its own process names a session (argv, pid,
-// fd, hook), or a session of the directory starts that was not there when
+// process ends or changes, its own process names a session (pid, fd), or a session of the directory starts that was not there when
 // the choice was made (detector.ts). Only the node's memory holds them,
 // bounded; a node that starts again asks again.
 import type { Proc } from '../../../backend/machine/agents/sessions.ts';
+
+export function sameProc(
+  a: (Pick<Proc, 'pid' | 'cwd'> & { argv: readonly string[] | null }) | null,
+  b: (Pick<Proc, 'pid' | 'cwd'> & { argv: readonly string[] | null }) | null,
+): boolean {
+  if (!a || !b) return a === b;
+  const x = a.argv ?? [],
+    y = b.argv ?? [];
+  return a.pid === b.pid && a.cwd === b.cwd && x.length === y.length && x.every((v, i) => v === y[i]);
+}
 
 /** An agent a detect stream follows in a terminal. */
 export interface Followed {
   kind: string;
   proc: Proc;
+  recommended?: string;
+  listing?: { generation: string; start: number; ids: Set<string> };
 }
 
 /** A user's choice for the agent of kind that process pid (started at
@@ -52,6 +63,9 @@ export class SessionChoices {
   /** A detect stream follows the agent of kind that proc runs in
    * terminal. */
   follow(terminal: string, kind: string, proc: Proc): void {
+    const prev = this.followed.get(terminal);
+    if (prev && prev.kind === kind && sameProc(prev.proc, proc)) return;
+    this.drop(terminal);
     setBounded(this.followed, terminal, { kind, proc: { pid: proc.pid, argv: [...proc.argv], cwd: proc.cwd } }, CHOICE_LIMITS.terminals);
   }
 

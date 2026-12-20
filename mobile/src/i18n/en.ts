@@ -61,9 +61,6 @@ export const en = {
   'pair.deviceKey': 'This phone',
   'pair.match': 'Both fingerprints match',
   'pair.windowClosed': 'Open Cloud pairing on the Hub and try again.',
-  'hubs.cloudRemoveHint': 'Revoke this phone on the Hub and remove its saved pairing',
-  'hubs.cloudRemoveBody':
-    'This asks the Hub to revoke this phone and removes the pairing, local data and notifications from this phone. Other Hubs stay paired.',
   'hubs.revokeFailed':
     'The Hub did not confirm revocation. Try again or forget the pairing here. If you forget it, check the device list on the Hub and revoke this phone there.',
   'hubs.forgetLocal': 'Forget on this phone only',
@@ -273,10 +270,10 @@ export const en = {
   'hubs.security': 'Security',
   'hubs.pinnedKeyTitle': 'Pinned Hub key',
   'hubs.pairingGroup': 'Pairing',
-  'hubs.removeHint': 'Forgets the Hub, its keys and its notifications on this phone only',
+  'hubs.removeHint': 'Revoke this phone on the Hub and remove its saved pairing',
   'hubs.removeTitle': 'Remove {hub}?',
   'hubs.removeBody':
-    'This phone forgets the Hub, its pinned key and the actions of unknown outcome, and its lock-screen notifications stop. The Hub still lists this phone among its paired devices until it is revoked there. To reach it again, pair it with a new code from the Hub.',
+    'This asks the Hub to revoke this phone and removes the pairing, local data and notifications from this phone. Other Hubs stay paired.',
   'auth.signOutTitle': 'Sign out of the Cloud?',
   'auth.signOutBody':
     'The Hubs paired through the Cloud are hidden until you sign in again, and their lock-screen notifications stop: switch them on again after signing in. Hubs paired directly stay.',

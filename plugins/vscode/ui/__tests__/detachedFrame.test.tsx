@@ -38,7 +38,11 @@ describe('VS Code detached window frames', () => {
   it('retains the shared VS Code frame once its pane moves to a detached window', async () => {
     const hub = new FakeHub();
     const codeLayout = layoutOf(
-      workspaceOf([{ root: { code: { id: 'c1', folder: '/tmp' } }, focused: 'code:c1' }], { id: 'ws1', name: 'demo', cwd: '/tmp' }),
+      workspaceOf([{ id: 'c1', root: { code: { id: 'c1', folder: '/tmp' } }, focused: 'code:c1' }], {
+        id: 'ws1',
+        name: 'demo',
+        cwd: '/tmp',
+      }),
     );
     hub.machine('local', [], codeLayout);
     await hub.mount(readyMachine('local', { kind: 'local', label: 'Local' }));

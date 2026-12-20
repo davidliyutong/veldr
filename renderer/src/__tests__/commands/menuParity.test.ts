@@ -37,7 +37,7 @@ const layout = () =>
         termTab('p1', { name: 'a' }),
         termTab('p2', { name: 'b' }),
         splitTab({ terminal: 'p3' }, { preview: { id: 'pv1', path: '/src/a.md' } }, { focused: 'p3', name: 'd' }),
-        { root: { code: { id: 'c1', folder: '/src' } }, focused: CODE },
+        { id: 'c1', root: { code: { id: 'c1', folder: '/src' } }, focused: CODE },
       ],
       { id: W1, name: 'one', cwd: '/src' },
     ),

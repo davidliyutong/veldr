@@ -3,11 +3,9 @@ import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
   'settings.plugins.agents.enabled': '编程智能体',
-  'settings.plugins.agents.enabled.desc':
-    '在各机器上找出终端中每个编程智能体（Claude Code、Codex）的会话：状态栏显示它的用量，终端核心重新启动后，智能体会回到它自己的对话中。',
+  'settings.plugins.agents.enabled.desc': '识别终端中的智能体会话，用于预览和查看用量。重启后可选择要继续的会话。',
   'agents.title': '编程智能体',
-  'agents.description':
-    '在机器上识别终端中运行的编程智能体（Claude Code、Codex、Antigravity、Kimi Code、Grok、OpenCode）会话：支持下拉卷帘富文本预览、会话用量统计与工作区恢复。',
+  'agents.description': '在各台机器上识别编程智能体会话。无法确定时，在预览中推荐候选会话，确认后再打开。',
   'agents.continueInChat': '在对话中继续',
   'agents.continueInChat.title': '在对话中继续这个 {agent} 会话',
   'agents.switchToChat.label': '切到对话',

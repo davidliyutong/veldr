@@ -1,21 +1,24 @@
-// The arrangement of a machine's panes that every client shares: workspaces
-// (a name and a directory), each with tabs, each a tree of split panes whose
-// leaves are terminals, VS Code views and previews of a file. It is the
-// document "layout" in the machine's terminal core
-// (docs/features/22-terminal-protocol.md), tested with the vectors in
-// spec/vectors/layout. The functions return new values and never change
-// their arguments; a layout is its own document value, and fields this
-// version does not know are kept at every level.
-
-import { isSessionId } from '@workspace/client-core/sessionId';
-import { isTerminalAddress as isAddress } from '@workspace/hub-contract/terminal';
+// A window's view of a machine. Selection and proportions are local.
+// Only sharedLayout crosses the doc.set boundary. Preserve unknown fields
+// at each structural level, including those in plugin-owned leaves.
+import {
+  isSharedLayout,
+  LAYOUT_VERSION,
+  MAX_LAYOUT_DEPTH,
+  type SharedLayout,
+  type SharedNode,
+  type WorkspaceFields,
+  type TabFields,
+  type SplitFields,
+} from '@workspace/hub-contract/layout';
+import { isSessionId, isSessionIdFor, isTerminalAddress as isAddress } from '@workspace/hub-contract/terminal';
 export { isSessionId, isAddress };
+export { LAYOUT_DOCUMENT } from '@workspace/hub-contract/layout';
 
-export const LAYOUT_DOCUMENT = 'layout';
 /** The id of the workspace a version 1 document's tabs are read into. */
 export const DEFAULT_WORKSPACE_ID = 'default';
 
-export type Axis = 'horizontal' | 'vertical';
+export type Axis = SplitFields['split'];
 
 /** Fields of a newer client, written back as they were. */
 type Extra = { [key: string]: unknown };
@@ -26,7 +29,7 @@ type Extra = { [key: string]: unknown };
  * versions wrote that this one drops (terminalFields). */
 export type TerminalLeaf = Extra & {
   terminal: string;
-  /** The session of the agent in it (a lower-case UUID, isSessionId). */
+  /** Last known native ID. Validate against the kind before use. */
   session?: string;
   /** The address of the terminal this one took the place of (isAddress). */
   before?: string;
@@ -42,8 +45,12 @@ export const TERMINAL_FIELDS = ['session', 'before'] as const;
 export const DROPPED_TERMINAL_FIELDS = ['render'] as const;
 
 /** Whether a checked field of a terminal leaf has a value it may have. */
-function validTerminalField(field: (typeof TERMINAL_FIELDS)[number], v: unknown): boolean {
-  if (field === 'session') return isSessionId(v);
+function validTerminalField(leaf: TerminalLeaf, field: (typeof TERMINAL_FIELDS)[number], v: unknown): boolean {
+  if (field === 'session') {
+    // Between the claim and detection the shell carries the native ID alone.
+    const kind = leaf.agent ?? leaf.resume ?? leaf.recover;
+    return isSessionIdFor(typeof kind === 'string' ? kind : 'opencode', v);
+  }
   return isAddress(v);
 }
 
@@ -52,7 +59,7 @@ function validTerminalField(field: (typeof TERMINAL_FIELDS)[number], v: unknown)
  * none of either. */
 function terminalFields(leaf: TerminalLeaf): TerminalLeaf {
   const bad = [
-    ...TERMINAL_FIELDS.filter((f) => Object.hasOwn(leaf, f) && !validTerminalField(f, leaf[f])),
+    ...TERMINAL_FIELDS.filter((f) => Object.hasOwn(leaf, f) && !validTerminalField(leaf, f, leaf[f])),
     ...DROPPED_TERMINAL_FIELDS.filter((f) => Object.hasOwn(leaf, f)),
   ];
   if (!bad.length) return leaf;
@@ -78,44 +85,20 @@ export type PluginLeaf = Extra & { view: PluginView; [presentation]?: string };
 /** A pane: a terminal, a VS Code view, a preview or a plugin's pane. */
 export type Leaf = TerminalLeaf | CodeLeaf | PreviewLeaf | PluginLeaf;
 /** ratio is the first child's share, 0.1 to 0.9. */
-export type Split = Extra & { split: Axis; ratio: number; children: [Node, Node] };
+export type Split = SplitFields & { ratio: number; children: [Node, Node] };
 /** A leaf, a split, or a node of a kind this version does not know, kept as it is. */
 export type Node = Leaf | Split | Extra;
 
-export type Tab = Extra & {
-  /** Set only when the user named the tab. */
-  name?: string;
-  /** Pinned: it stays left of the others, Close Others and Close to the
-   * Right leave it, pane.close leaves its last pane, and it shows a pin
-   * where the others have ×. */
-  pinned?: true;
-  /** Muted: its agents and terminals make no sound, no notification, no
-   * unread/attention badge, and do not count toward the app badge. */
-  muted?: true;
-  root: Node;
-  /** The pane with the keyboard focus (paneKey). */
-  focused: string;
-};
+// These fields exist only on the device's projection. Indices are
+// resolved from saved identities each time the structure arrives.
+export type Tab = TabFields & { root: Node; focused: string };
+export type Workspace = WorkspaceFields & { tabs: Tab[]; selected: number };
+export type Layout = Extra & { workspaces: Workspace[]; selected: number };
 
-export type Workspace = Extra & {
-  id: string;
-  /** The user's name for it; empty for none (workspaceTitle). */
-  name: string;
-  /** Where new terminals start; empty for none. */
-  cwd: string;
-  tabs: Tab[];
-  selected: number;
-  /** Muted: its tabs' agents and terminals make no sound, no notification,
-   * no unread/attention badge, and do not count toward the app badge. */
-  muted?: true;
-};
-
-export type Layout = Extra & { version: 2; workspaces: Workspace[]; selected: number };
-
-export const emptyLayout: Layout = { version: 2, workspaces: [], selected: 0 };
+export const emptyLayout: Layout = { workspaces: [], selected: 0 };
 
 const isObject = (v: unknown): v is Extra => typeof v === 'object' && v !== null && !Array.isArray(v);
-const clampRatio = (ratio: number) => Math.min(Math.max(ratio, 0.1), 0.9);
+export const clampRatio = (ratio: number) => (Number.isFinite(ratio) ? Math.min(Math.max(ratio, 0.1), 0.9) : 0.5);
 const clampIndex = (index: number, count: number) => (count ? Math.min(Math.max(index, 0), count - 1) : 0);
 const readIndex = (v: unknown, count: number) => (typeof v === 'number' && Number.isInteger(v) ? clampIndex(v, count) : 0);
 const text = (v: unknown) => (typeof v === 'string' ? v : '');
@@ -209,7 +192,8 @@ export function samePane(leaf: Leaf, other: Leaf | null | undefined) {
 export function captureTabInstance(tab: Tab) {
   const sameKeys = capturePanes(tabPanes(tab));
   const leaves = leavesOf(tab.root);
-  return (other: Tab) => sameKeys(tabPanes(other)) && leaves.every((leaf) => samePane(leaf, leafOf(other.root, paneKey(leaf)!)));
+  return (other: Tab) =>
+    tab.id === other.id && sameKeys(tabPanes(other)) && leaves.every((leaf) => samePane(leaf, leafOf(other.root, paneKey(leaf)!)));
 }
 export const workspaceViews = (ws: Workspace): ViewPane[] => ws.tabs.flatMap(tabViews);
 export const layoutViews = (layout: Layout): ViewPane[] => layout.workspaces.flatMap(workspaceViews);
@@ -227,7 +211,6 @@ export function focusedTerminal(layout: Layout): string | undefined {
   return tab && tabTerminals(tab).includes(tab.focused) ? tab.focused : undefined;
 }
 
-/** Where a pane is: the indexes of its workspace and tab. */
 /** Whether a terminal of the machine is none of its panes, as far as its
  * layout tells (an unknown layout tells nothing): a program in the terminal
  * core started it outside this UI (`hc run`, another app of the core's
@@ -238,6 +221,7 @@ export function unplaced(layout: Layout | undefined, address: string): boolean {
   return !!layout && !locate(layout, address);
 }
 
+/** Where a pane is: the indexes of its workspace and tab. */
 export function locate(layout: Layout, key: string): { workspace: number; tab: number } | null {
   for (const [w, ws] of layout.workspaces.entries()) {
     const t = ws.tabs.findIndex((tab) => tabPanes(tab).includes(key));
@@ -308,7 +292,7 @@ export function folderHolds(folder: string, path: string): boolean {
   return !!f && (path === f || path.startsWith(f === '/' ? '/' : f + '/'));
 }
 
-/** A short random id for a new workspace or pane. */
+/** A short random id for a new workspace, tab, split or pane. */
 export function newId(): string {
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
   return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => alphabet[b % alphabet.length]).join('');
@@ -316,7 +300,11 @@ export function newId(): string {
 
 // Reading a document.
 
-function parseNode(raw: Extra, onUnknown?: () => void): Node {
+function parseNode(raw: Extra, path: string, onUnknown?: () => void, depth = 0): Node {
+  if (depth > MAX_LAYOUT_DEPTH) {
+    onUnknown?.();
+    return {};
+  }
   if (typeof raw.terminal === 'string' && raw.terminal) return terminalFields({ ...raw, terminal: raw.terminal });
   if (id(raw.code)) {
     const code = raw.code as Extra;
@@ -326,20 +314,30 @@ function parseNode(raw: Extra, onUnknown?: () => void): Node {
   if (isPluginLeaf(raw)) return { ...raw, view: { ...raw.view } };
   const { split, ratio, children, ...extra } = raw;
   if ((split === 'horizontal' || split === 'vertical') && Array.isArray(children) && children.length === 2 && children.every(isObject)) {
-    const r = typeof ratio === 'number' && Number.isFinite(ratio) ? clampRatio(ratio) : 0.5;
-    return { ...extra, split, ratio: r, children: [parseNode(children[0], onUnknown), parseNode(children[1], onUnknown)] };
+    if (extra.id !== undefined && !text(extra.id)) onUnknown?.();
+    const r = typeof ratio === 'number' ? clampRatio(ratio) : 0.5;
+    return {
+      ...extra,
+      id: text(extra.id) || path,
+      split,
+      ratio: r,
+      children: [parseNode(children[0], path + '0', onUnknown, depth + 1), parseNode(children[1], path + '1', onUnknown, depth + 1)],
+    };
   }
   onUnknown?.();
   return raw;
 }
 
-function parseTab(raw: unknown, onUnknown?: () => void): Tab | null {
+function parseTab(raw: unknown, fallback?: string, onUnknown?: () => void): Tab | null {
   if (!isObject(raw) || !isObject(raw.root)) return null;
   const { name, root: rawRoot, focused, pinned, muted, ...extra } = raw;
-  const root = parseNode(rawRoot, onUnknown);
+  if (extra.id !== undefined && !text(extra.id)) onUnknown?.();
+  const id = text(extra.id) || fallback || newId();
+  const root = parseNode(rawRoot, id + '/', onUnknown);
   const panes = panesOf(root);
   return {
     ...extra,
+    id,
     ...(typeof name === 'string' && name ? { name } : {}),
     ...(pinned === true ? { pinned: true as const } : {}),
     ...(muted === true ? { muted: true as const } : {}),
@@ -350,17 +348,21 @@ function parseTab(raw: unknown, onUnknown?: () => void): Tab | null {
 
 /** A missing document can be initialized. A projection that skipped a
  * workspace or tab, or has opaque subtrees, cannot prove a pane is gone. */
-export function readLayoutDocument(value: unknown): { kind: 'complete' | 'partial'; layout: Layout } {
-  if (!isObject(value)) return { kind: value == null ? 'complete' : 'partial', layout: emptyLayout };
+export function readLayoutDocument(
+  value: unknown,
+): { kind: 'complete'; layout: Layout; migrate: boolean } | { kind: 'partial'; layout: Layout } {
+  if (value == null) return { kind: 'complete', layout: emptyLayout, migrate: false };
+  if (!isObject(value)) return { kind: 'partial', layout: emptyLayout };
   const { version, workspaces: rawWorkspaces, tabs, selected, ...extra } = value;
-  const v2 = Array.isArray(rawWorkspaces);
+  const grouped = Array.isArray(rawWorkspaces);
   const legacy = Array.isArray(tabs) && rawWorkspaces === undefined;
-  let complete = v2 ? version === undefined || version === 2 : legacy && (version === undefined || version === 1);
+  const migrate = grouped ? version === undefined || version === 2 : legacy && (version === undefined || version === 1);
+  let complete = migrate || isSharedLayout(value);
   const partial = () => {
     complete = false;
   };
-  const source = v2 ? rawWorkspaces : Array.isArray(tabs) ? [{ id: DEFAULT_WORKSPACE_ID, tabs, selected }] : [];
-  if (v2 && tabs !== undefined) extra.tabs = tabs;
+  const source = grouped ? rawWorkspaces : Array.isArray(tabs) ? [{ id: DEFAULT_WORKSPACE_ID, tabs, selected }] : [];
+  if (grouped && tabs !== undefined) extra.tabs = tabs;
   const seen = new Set<string>();
   const workspaces: Workspace[] = [];
   for (const raw of source) {
@@ -374,7 +376,9 @@ export function readLayoutDocument(value: unknown): { kind: 'complete' | 'partia
     if (!Array.isArray(rawTabs)) partial();
     else
       for (const item of rawTabs) {
-        const tab = parseTab(item, partial);
+        // Concurrent readers of the same legacy revision must seed the
+        // same local identities even when another device wins the upgrade.
+        const tab = parseTab(item, 'legacy-' + workspaces.length + '-' + tabs.length, partial);
         if (tab) tabs.push(tab);
         else partial();
       }
@@ -388,10 +392,9 @@ export function readLayoutDocument(value: unknown): { kind: 'complete' | 'partia
       ...(muted === true ? { muted: true } : {}),
     });
   }
-  return {
-    kind: complete ? 'complete' : 'partial',
-    layout: { ...extra, version: 2, workspaces, selected: readIndex(selected, workspaces.length) },
-  };
+  const layout = { ...extra, workspaces, selected: readIndex(selected, workspaces.length) };
+  if (!complete || (migrate && !isSharedLayout(sharedLayout(layout)))) return { kind: 'partial', layout };
+  return { kind: 'complete', layout, migrate };
 }
 
 /** Read what is recognizable, including a version 1 document as one workspace. */
@@ -399,14 +402,29 @@ export function parseLayout(value: unknown): Layout {
   return readLayoutDocument(value).layout;
 }
 
+// Strip only local fields at their owning levels. Leaves are opaque.
+export function sharedLayout({ selected: _, workspaces, ...fields }: Layout): SharedLayout {
+  const tree = (node: Node): SharedNode => {
+    if (!isSplit(node)) return node;
+    const { ratio: _, children, ...split } = node;
+    const pair: [SharedNode, SharedNode] = [tree(children[0]), tree(children[1])];
+    return { ...split, children: pair };
+  };
+  return {
+    ...fields,
+    version: LAYOUT_VERSION,
+    workspaces: workspaces.map(({ selected: _, tabs, ...ws }) => ({
+      ...ws,
+      tabs: tabs.map(({ focused: _, root, ...tab }) => ({ ...tab, root: tree(root) })),
+    })),
+  };
+}
+
 // Changing a layout.
 
-/** The selection after moving the item at from to to: it stays on its item. */
-function afterMove(selected: number, from: number, to: number): number {
-  if (selected === from) return to;
-  if (from < selected && selected <= to) return selected - 1;
-  if (to <= selected && selected < from) return selected + 1;
-  return selected;
+function keepSelection<T extends { id: string }>(items: T[], index: number, next: T[]) {
+  const kept = next.findIndex((item) => item.id === items[index]?.id);
+  return kept < 0 ? clampIndex(index, next.length) : kept;
 }
 
 function moved<T>(list: readonly T[], from: number, to: number): T[] {
@@ -415,9 +433,13 @@ function moved<T>(list: readonly T[], from: number, to: number): T[] {
   return next;
 }
 
-/** The selection after removing the item at index of count: its next item, else the one before. */
-const afterRemoval = (selected: number, index: number, count: number) =>
-  clampIndex(index < selected || (index === selected && index === count - 1) ? selected - 1 : selected, count - 1);
+function withTabs(ws: Workspace, tabs: Tab[]): Workspace {
+  return { ...ws, tabs, selected: keepSelection(ws.tabs, ws.selected, tabs) };
+}
+
+function withWorkspaces(layout: Layout, workspaces: Workspace[]): Layout {
+  return { ...layout, workspaces, selected: keepSelection(layout.workspaces, layout.selected, workspaces) };
+}
 
 const workspaceIndex = (layout: Layout, wsId: string) => layout.workspaces.findIndex((w) => w.id === wsId);
 
@@ -432,7 +454,7 @@ function pinnedFirst(ws: Workspace): Workspace {
   const pinned = ws.tabs.filter((t) => t.pinned);
   if (ws.tabs.slice(0, pinned.length).every((t) => t.pinned)) return ws;
   const tabs = [...pinned, ...ws.tabs.filter((t) => !t.pinned)];
-  return { ...ws, tabs, selected: Math.max(0, tabs.indexOf(ws.tabs[ws.selected])) };
+  return withTabs(ws, tabs);
 }
 
 function updateWorkspace(layout: Layout, wsId: string, change: (ws: Workspace) => Workspace): Layout {
@@ -467,7 +489,7 @@ export function closeWorkspace(layout: Layout, wsId: string): Layout {
   const index = workspaceIndex(layout, wsId);
   if (index < 0) return layout;
   const workspaces = layout.workspaces.filter((_, i) => i !== index);
-  return { ...layout, workspaces, selected: afterRemoval(layout.selected, index, layout.workspaces.length) };
+  return withWorkspaces(layout, workspaces);
 }
 
 /** Puts a closed workspace back at its place (index, within the list),
@@ -488,7 +510,7 @@ export function moveWorkspace(layout: Layout, wsId: string, to: number): Layout 
   const from = workspaceIndex(layout, wsId);
   const target = clampIndex(to, layout.workspaces.length);
   if (from < 0 || from === target) return layout;
-  return { ...layout, workspaces: moved(layout.workspaces, from, target), selected: afterMove(layout.selected, from, target) };
+  return withWorkspaces(layout, moved(layout.workspaces, from, target));
 }
 
 export function selectWorkspace(layout: Layout, wsId: string): Layout {
@@ -506,37 +528,15 @@ export function renameTab(layout: Layout, workspace: string, tab: number, name: 
   });
 }
 
-/** The layout after, which closed tabs of before: a workspace whose shown
- * tab went shows the tab holding the pane focused most recently that it
- * still has (recent: pane keys, the latest first), as a browser goes back
- * to the tab it showed before; with none of them, the tab that closing
- * left shown (its next, else the one before). A workspace that lost no tab
- * keeps its selection, also when the shown tab's panes changed their keys. */
-export function showRecentTab(before: Layout, after: Layout, recent: readonly string[]): Layout {
-  if (!recent.length) return after;
-  let changed = false;
-  const workspaces = after.workspaces.map((ws) => {
-    const was = before.workspaces.find((w) => w.id === ws.id);
-    const shown = was?.tabs[was.selected];
-    if (!was || !shown || ws.tabs.length >= was.tabs.length) return ws;
-    const gone = new Set(tabPanes(shown));
-    if (ws.tabs.some((t) => tabPanes(t).some((p) => gone.has(p)))) return ws;
-    for (const key of recent) {
-      const i = ws.tabs.findIndex((t) => tabPanes(t).includes(key));
-      if (i < 0) continue;
-      if (i === ws.selected) return ws;
-      changed = true;
-      return { ...ws, selected: i };
-    }
-    return ws;
-  });
-  return changed ? { ...after, workspaces } : after;
-}
-
 /** Removes a tab; its terminals keep running until the caller ends them. */
 export function closeTab(layout: Layout, workspace: string, tab: number): Layout {
   return updateWorkspace(layout, workspace, (ws) =>
-    ws.tabs[tab] ? { ...ws, tabs: ws.tabs.filter((_, i) => i !== tab), selected: afterRemoval(ws.selected, tab, ws.tabs.length) } : ws,
+    ws.tabs[tab]
+      ? withTabs(
+          ws,
+          ws.tabs.filter((_, i) => i !== tab),
+        )
+      : ws,
   );
 }
 
@@ -551,7 +551,7 @@ export function pinTab(layout: Layout, workspace: string, tab: number, pinned: b
     const next: Tab = pinned ? { ...rest, root: keptPreviews(rest.root), pinned: true } : rest;
     const tabs = ws.tabs.map((t, i) => (i === tab ? next : t));
     const target = tabs.filter((t, i) => t.pinned && i !== tab).length;
-    return { ...ws, tabs: moved(tabs, tab, target), selected: afterMove(ws.selected, tab, target) };
+    return withTabs(ws, moved(tabs, tab, target));
   });
 }
 
@@ -598,7 +598,7 @@ export function moveTab(layout: Layout, workspace: string, from: number, to: num
   return updateWorkspace(layout, workspace, (ws) => {
     const target = clampIndex(to, ws.tabs.length);
     if (!ws.tabs[from] || from === target) return ws;
-    const next = pinnedFirst({ ...ws, tabs: moved(ws.tabs, from, target), selected: afterMove(ws.selected, from, target) });
+    const next = pinnedFirst(withTabs(ws, moved(ws.tabs, from, target)));
     return next.tabs.every((t, i) => t === ws.tabs[i]) ? ws : next;
   });
 }
@@ -618,9 +618,9 @@ export function movedBlock<T>(list: readonly T[], picked: readonly number[], slo
  * slot of its tabs; the selected tab stays selected. */
 export function moveTabs(layout: Layout, workspace: string, tabs: readonly number[], slot: number): Layout {
   return updateWorkspace(layout, workspace, (ws) => {
-    const next = pinnedFirst({ ...ws, tabs: movedBlock(ws.tabs, tabs, slot) });
+    const next = pinnedFirst(withTabs(ws, movedBlock(ws.tabs, tabs, slot)));
     if (next.tabs.every((t, i) => t === ws.tabs[i])) return ws;
-    return { ...next, selected: Math.max(0, next.tabs.indexOf(ws.tabs[ws.selected])) };
+    return next;
   });
 }
 
@@ -630,7 +630,7 @@ export function moveWorkspaces(layout: Layout, ids: readonly string[], slot: num
   const picked = ids.map((x) => workspaceIndex(layout, x));
   const next = movedBlock(layout.workspaces, picked, slot);
   if (next.every((w, i) => w === layout.workspaces[i])) return layout;
-  return { ...layout, workspaces: next, selected: Math.max(0, next.indexOf(layout.workspaces[layout.selected])) };
+  return withWorkspaces(layout, next);
 }
 
 /** Moves tabs of a workspace, in their order, to the end of another one,
@@ -646,12 +646,9 @@ export function moveTabsToWorkspace(layout: Layout, workspace: string, tabs: rea
   if (!set.size) return layout;
   const moving = src.tabs.filter((_, i) => set.has(i));
   const rest = src.tabs.filter((_, i) => !set.has(i));
-  const kept = rest.indexOf(src.tabs[src.selected]);
-  const before = [...set].filter((i) => i < src.selected).length;
-  const selected = kept >= 0 ? kept : clampIndex(src.selected - before, rest.length);
   const dst = layout.workspaces[to];
   const added = pinnedFirst({ ...dst, tabs: [...dst.tabs, ...moving], selected: dst.tabs.length + moving.length - 1 });
-  const workspaces = layout.workspaces.map((w, i) => (i === from ? { ...w, tabs: rest, selected } : i === to ? added : w));
+  const workspaces = layout.workspaces.map((w, i) => (i === from ? withTabs(w, rest) : i === to ? added : w));
   return { ...layout, workspaces, selected: to };
 }
 
@@ -664,14 +661,14 @@ export function selectTab(layout: Layout, workspace: string, tab: number): Layou
 }
 
 /** Selects a pane's workspace and tab and gives it the focus. */
-export function focusPane(layout: Layout, key: string): Layout {
+export function focusPane(layout: Layout, key: string, select = true): Layout {
   const at = locate(layout, key);
   if (!at) return layout;
   const ws = layout.workspaces[at.workspace];
   const tab = ws.tabs[at.tab];
-  if (layout.selected === at.workspace && ws.selected === at.tab && tab.focused === key) return layout;
+  if ((!select || (layout.selected === at.workspace && ws.selected === at.tab)) && tab.focused === key) return layout;
   const tabs = ws.tabs.map((t, i) => (i === at.tab ? { ...t, focused: key } : t));
-  return withWorkspace(layout, at.workspace, { ...ws, tabs, selected: at.tab }, true);
+  return withWorkspace(layout, at.workspace, { ...ws, tabs, selected: select ? at.tab : ws.selected }, select);
 }
 
 /** Opens a pane in a new tab of a workspace (the selected one by default) and
@@ -684,7 +681,7 @@ export function openPane(layout: Layout, leaf: Leaf, workspace?: string, select 
   const index = workspace === undefined ? layout.selected : workspaceIndex(layout, workspace);
   const ws = layout.workspaces[index];
   if (!ws) return layout;
-  const tabs = [...ws.tabs, { root: { ...leaf }, focused: key }];
+  const tabs = [...ws.tabs, { id: newId(), root: { ...leaf }, focused: key }];
   return withWorkspace(layout, index, { ...ws, tabs, selected: select ? tabs.length - 1 : ws.selected }, select);
 }
 
@@ -699,7 +696,7 @@ export function openTerminal(layout: Layout, address: string, workspace?: string
 function splitting(node: Node, target: string, axis: Axis, added: Node, before: boolean): Node {
   if (isLeaf(node)) {
     if (paneKey(node) !== target) return node;
-    return { split: axis, ratio: 0.5, children: before ? [added, node] : [node, added] };
+    return { id: newId(), split: axis, ratio: 0.5, children: before ? [added, node] : [node, added] };
   }
   if (!isSplit(node)) return node;
   const [a, b] = node.children;
@@ -776,8 +773,7 @@ export function closePane(layout: Layout, key: string): Layout {
     if (!ws.tabs.some((t) => tabPanes(t).includes(key))) return ws;
     changed = true;
     const tabs: Tab[] = [];
-    let selected = ws.selected;
-    for (const [index, tab] of ws.tabs.entries()) {
+    for (const tab of ws.tabs) {
       const root = removing(tab.root, key);
       if (root === tab.root) {
         tabs.push(tab);
@@ -785,11 +781,9 @@ export function closePane(layout: Layout, key: string): Layout {
         const panes = panesOf(root);
         const sibling = panesOf(siblingOf(tab.root, key) ?? root)[0];
         tabs.push({ ...tab, root, focused: panes.includes(tab.focused) ? tab.focused : (sibling ?? panes[0] ?? '') });
-      } else if (index < ws.selected || (index === ws.selected && index === ws.tabs.length - 1)) {
-        selected--;
       }
     }
-    return { ...ws, tabs, selected: clampIndex(selected, tabs.length) };
+    return withTabs(ws, tabs);
   });
   return changed ? { ...layout, workspaces } : layout;
 }
@@ -835,20 +829,25 @@ export function mapTerminals(layout: Layout, change: (leaf: TerminalLeaf) => Ter
   return changed ? { ...layout, workspaces } : layout;
 }
 
-/** Sets the ratio of the split at path (false: first child, true: second) in the selected tab. */
-export function setRatio(layout: Layout, path: readonly boolean[], ratio: number): Layout {
-  const ws = selectedWorkspace(layout);
-  const tab = ws?.tabs[ws.selected];
-  if (!ws || !tab || !Number.isFinite(ratio)) return layout;
-  const at = (node: Node, rest: readonly boolean[]): Node => {
+// The divider id survives a tab move, a new ancestor or a sibling closing.
+export function setRatio(layout: Layout, split: string, ratio: number): Layout {
+  if (!Number.isFinite(ratio)) return layout;
+  const value = clampRatio(ratio);
+  const update = (node: Node): Node => {
     if (!isSplit(node)) return node;
-    if (!rest.length) return { ...node, ratio: clampRatio(ratio) };
-    const [step, ...tail] = rest;
+    if (node.id === split) return node.ratio === value ? node : { ...node, ratio: value };
     const [a, b] = node.children;
-    return { ...node, children: step ? [a, at(b, tail)] : [at(a, tail), b] };
+    const first = update(a),
+      second = update(b);
+    return first === a && second === b ? node : { ...node, children: [first, second] };
   };
-  const next = { ...tab, root: at(tab.root, path) };
-  return withWorkspace(layout, layout.selected, { ...ws, tabs: ws.tabs.map((t, i) => (i === ws.selected ? next : t)) });
+  for (const [i, ws] of layout.workspaces.entries()) {
+    for (const tab of ws.tabs) {
+      const root = update(tab.root);
+      if (root !== tab.root) return withWorkspace(layout, i, { ...ws, tabs: ws.tabs.map((t) => (t === tab ? { ...tab, root } : t)) });
+    }
+  }
+  return layout;
 }
 
 /** Swaps two panes, also across tabs and workspaces; each tab keeps the focus it had. */
@@ -993,7 +992,7 @@ export function setTerminalFields(layout: Layout, terminal: string, patch: Extra
     let next: TerminalLeaf = leaf;
     for (const f of fields) {
       const v = patch[f];
-      const set = v !== undefined && v !== null && validTerminalField(f, v);
+      const set = v !== undefined && v !== null && validTerminalField(leaf, f, v);
       if (set ? Object.hasOwn(next, f) && next[f] === v : !Object.hasOwn(next, f)) continue;
       // A copy with the field defined on it (never a write through a prototype).
       next = { ...next };
@@ -1123,7 +1122,7 @@ export function dropOnPane(layout: Layout, key: string, target: string, zone: Dr
   return movePane(layout, key, target, axis, zone === 'left' || zone === 'top');
 }
 
-function jsonEqual(a: unknown, b: unknown): boolean {
+export function jsonEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null || Array.isArray(a) !== Array.isArray(b)) return false;
   if (Array.isArray(a)) return a.length === (b as unknown[]).length && a.every((v, i) => jsonEqual(v, (b as unknown[])[i]));
@@ -1133,7 +1132,7 @@ function jsonEqual(a: unknown, b: unknown): boolean {
   return keys.length === Object.keys(y).length && keys.every((k) => Object.hasOwn(y, k) && jsonEqual(x[k], y[k]));
 }
 
-/** Whether two layouts are the same document. */
+/** Includes this device's navigation and split proportions. */
 export function sameLayout(a: Layout, b: Layout): boolean {
   return jsonEqual(a, b);
 }
@@ -1242,7 +1241,8 @@ export function reopen(layout: Layout, c: Closed, restored: ReadonlyMap<string, 
     return withWorkspace(layout, at.workspace, { ...ws, tabs, selected: at.tab }, true);
   }
 
-  // The tab is gone: it comes back with what is restored of it.
+  // No original pane remains. The tab itself may still exist with
+  // replacement panes, in which case the restored group is a new tab.
   const root = rebuild(c.tab.root, (k) => added.get(k));
   if (!root) return layout;
   let index = workspaceIndex(layout, c.ws);
@@ -1250,7 +1250,8 @@ export function reopen(layout: Layout, c: Closed, restored: ReadonlyMap<string, 
   const ws = layout.workspaces[index];
   if (!ws) return layout;
   const place = Math.min(Math.max(c.index, 0), ws.tabs.length);
-  const tab: Tab = { ...c.tab, root, focused: focused ?? panesOf(root)[0] };
+  const id = layout.workspaces.some((w) => w.tabs.some((t) => t.id === c.tab.id)) ? newId() : c.tab.id;
+  const tab: Tab = { ...c.tab, id, root, focused: focused ?? panesOf(root)[0] };
   const tabs = [...ws.tabs.slice(0, place), tab, ...ws.tabs.slice(place)];
   return withWorkspace(layout, index, pinnedFirst({ ...ws, tabs, selected: place }), true);
 }

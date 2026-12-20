@@ -171,7 +171,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
         e.preventDefault();
         actions.focusPane(m, pane);
       }}
-      onFocus={() => !focused && terms.mutate(m, (l) => L.focusPane(l, pane))}
+      onFocus={() => !focused && terms.navigate(m, { pane })}
       onKeyDown={(e) => onHeaderKey(e, m, pane, onRename)}
       onContextMenu={(e) => !(e.target as HTMLElement).closest('input') && openMenu(e, paneMenu(m, pane))}
     >

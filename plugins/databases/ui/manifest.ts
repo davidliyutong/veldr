@@ -22,6 +22,6 @@ export const databasesManifest = {
   commands: {
     [DATABASES_OPEN_COMMAND]: { enabled: () => !!actions.focusedContext() },
   },
-  newTabItems: [{ id: DATABASES_PLUGIN, title: 'databases.title', icon: Database }],
+  newTabItems: [{ id: DATABASES_PLUGIN, title: 'databases.title', icon: Database, kind: true }],
   receivesMessages: true,
 } as const satisfies LazyPluginStub;

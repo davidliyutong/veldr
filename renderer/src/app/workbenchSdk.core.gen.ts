@@ -134,6 +134,7 @@ export * as '@workspace/desktop-contract/portSocket' from '@workspace/desktop-co
 export * as '@workspace/desktop-contract/shellPaths' from '@workspace/desktop-contract/shellPaths';
 export * as '@workspace/hub-contract/chat' from '@workspace/hub-contract/chat';
 export * as '@workspace/hub-contract/chatPage' from '@workspace/hub-contract/chatPage';
+export * as '@workspace/hub-contract/layout' from '@workspace/hub-contract/layout';
 export * as '@workspace/hub-contract/machine' from '@workspace/hub-contract/machine';
 export * as '@workspace/hub-contract/pairing' from '@workspace/hub-contract/pairing';
 export * as '@workspace/hub-contract/path' from '@workspace/hub-contract/path';

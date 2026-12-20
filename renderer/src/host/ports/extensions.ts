@@ -12,7 +12,6 @@ import type {
   PairSshArgs,
   PairSshResult,
   EndpointParams,
-  ProfileSyncResult,
   WebAppIconList,
   WebAppIconUpdate,
   RemoteForwardListResult,
@@ -21,6 +20,9 @@ import type {
   RemoteForwardSetArgs,
   RemoteForwardStopArgs,
   RemoteForwardsChangedEvent,
+  WebAppsReadResult,
+  WebAppsSaveRequest,
+  WebAppsSaveResult,
 } from '@workspace/desktop-contract';
 
 /** Browser identity pools and desktop Web Apps partition management. */
@@ -36,8 +38,14 @@ export interface ProfilesPort {
   /** Clears the cookies, storage and cache of a profile ('' the Default
    * one); sign-ins of its sites are lost. */
   clearData(target: EndpointParams<'profiles.clearData'>): Promise<boolean>;
-  /** Refreshes the main process's profile partition whitelist from the built-in Hub /api/ui/web-apps. */
-  syncProfiles(): Promise<ProfileSyncResult>;
+  /** This computer's Web Apps & Profiles catalog, which the shell keeps,
+   * whichever hub the window shows. */
+  catalog(): Promise<WebAppsReadResult>;
+  /** Saves a whole document over the catalog read (its digest); the shell's
+   * whitelist follows before it answers. */
+  saveCatalog(request: WebAppsSaveRequest): Promise<WebAppsSaveResult>;
+  /** Subscribes to the catalog changing (a save in any window, a hand edit). */
+  onCatalogChanged(fn: (rev: number) => void): () => void;
   /** Every Web App's icon detected by the main process (apps whose icon is `auto`). */
   appIcons(): Promise<WebAppIconList>;
   /** Subscribes to a Web App's detected icon changing. */

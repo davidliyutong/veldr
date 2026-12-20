@@ -86,7 +86,6 @@ export function settingsOf(reply: unknown): ShellSettings | undefined {
 export interface Follower {
   bindings(b: Binding[]): void;
   settings(s: ShellSettings): void;
-  webApps?(): void;
 }
 
 /** What followHub uses of the hub (hub.ts HubHost; stand-ins in
@@ -148,7 +147,6 @@ export function followHub(hub: HubLink, platform: string, on: Follower): () => v
         openedAt = performance.now();
         void settings.read();
         void keys.read();
-        on.webApps?.();
       },
       message(data) {
         if (state !== active || typeof data !== 'string') return;
@@ -160,7 +158,6 @@ export function followHub(hub: HubLink, platform: string, on: Follower): () => v
         }
         if (m?.t === 'keybindings') keys.push(m);
         else if (m?.t === 'ui.settings') settings.push(m);
-        else if (m?.t === 'webApps') on.webApps?.();
       },
       close() {
         if (state !== active) return;

@@ -76,8 +76,6 @@ export interface Routes {
   stopProcess?: (port: number, body: Record<string, unknown>) => Response | Promise<Response>;
   forwards?: () => Response;
   stop?: (port: number) => Response;
-  getWebApps?: () => Response;
-  putWebApps?: (body: Record<string, unknown>) => Response;
 }
 
 export const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -89,12 +87,6 @@ export function fakeBrowserApi(routes: Routes = {}) {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     const u = String(url);
     calls.push({ method, url: u, body });
-    if (u.endsWith('/api/ui/web-apps?cleanup=explicit') && method === 'GET') {
-      return routes.getWebApps ? routes.getWebApps() : json({ version: 1, apps: [], profiles: [], rev: 0 });
-    }
-    if (u.endsWith('/api/ui/web-apps') && method === 'PUT') {
-      return routes.putWebApps ? routes.putWebApps(body) : json({ ...body, rev: 1 });
-    }
     if (u.endsWith('/p/browser/forwards') && method === 'POST') {
       return routes.forward ? routes.forward(body) : json({ m: 'a', port: body.port, local: body.port, created: '', connections: 0 });
     }

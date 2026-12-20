@@ -24,7 +24,7 @@ export const MATH_APPROACH_MS = 800;
 
 /** A program may hold the screen still (synchronized output) this long. */
 export const HOLD_MS = 1000;
-// The first paint of an attach (the screen and its history) comes as output
+// Only herdr-core and raw PTYs lack a checkpoint boundary. Their paint comes as output
 // like any other, in as many frames as its size and the stream's credit
 // make of it; drawn as it comes, it is the history running past before the
 // screen stands. Nothing says where it ends, but it comes in bulk: so

@@ -2,13 +2,24 @@
 // sequences, narrow screens, reflow/scrollback, and real program transcripts).
 // Every screen-text expectation here is cross-checked against libghostty-vt
 // at identical dimensions in packages/terminal/__tests__/vt.test.ts.
-import { describe, expect, test } from 'bun:test';
-import { VtTracker } from './vt.ts';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { VtTracker, isInteractiveShell, parseOsc7501 } from './vt.ts';
+
+const trackers: VtTracker[] = [];
+function tracker(cols: number, rows: number) {
+  const vt = new VtTracker(cols, rows);
+  trackers.push(vt);
+  return vt;
+}
+
+afterEach(() => {
+  for (const vt of trackers.splice(0)) vt.dispose();
+});
 
 type Action = string | [number, number];
 
 function run(cols: number, rows: number, actions: readonly Action[], split = false): VtTracker {
-  const vt = new VtTracker(cols, rows);
+  const vt = tracker(cols, rows);
   for (const act of actions) {
     if (typeof act === 'string') {
       const bytes = Buffer.from(act, 'utf8');
@@ -25,6 +36,17 @@ function run(cols: number, rows: number, actions: readonly Action[], split = fal
 }
 
 describe('VtTracker control sequences and parity', () => {
+  test('history captures the shell behind an alternate screen without disturbing its pending escape sequence', () => {
+    const vt = run(30, 3, ['older\r\nsaved\r\nshell\r\nprompt\r\nready\x1b[?1049h\x1b[Heditor\x1b[2;']);
+    const replay = run(30, 3, [vt.paint(1).toString()]);
+    expect(replay.readText(10)).toBe('saved\nshell\nprompt\nready\neditor');
+    expect(vt.screenText()).toBe('editor');
+    vt.feed(Buffer.from('3H!'));
+    expect(vt.screenText()).toBe('editor\n  !');
+    vt.feed(Buffer.from('\x1b[?1049l'));
+    expect(vt.readText(10)).toBe('older\nsaved\nshell\nprompt\nready');
+  });
+
   test('does not mis-execute CSI sequences with private prefixes or intermediates (Kitty kbd, SL/SR, XTPUSHSGR)', () => {
     for (const split of [false, true]) {
       expect(run(10, 5, ['hello\x1b[>1uworld'], split).screenText()).toBe('helloworld');
@@ -121,8 +143,18 @@ describe('VtTracker narrow screens and resize boundaries', () => {
     expect(run(10, 3, ['L1\r\nL2\r\nL3\r\nL4\r\nL5\x1b[1;1H', [10, 5]]).screenText()).toBe('L3\nL4\nL5');
   });
 
+  test('a drained terminal still answers text reads at every history depth', () => {
+    for (const tail of ['end', '\r\n\r\n', '\x1b[2J', '\x1b[?1049h\x1b[Halt']) {
+      const vt = run(6, 3, ['0\r\n1234567890\r\n\r\n2\r\n3\r\n4\r\n5\r\n', tail]);
+      const read = () => [0, 1, 2, 3, 4, 20].map((lines) => vt.readText(lines));
+      const before = read();
+      vt.retire();
+      expect(read()).toEqual(before);
+    }
+  });
+
   test('enforces byte and line scrollback bounds on huge outputs and long lines', () => {
-    const vt = new VtTracker(100, 4);
+    const vt = tracker(100, 4);
     const longLine = 'x'.repeat(100) + '\r\n';
     for (let i = 0; i < 6000; i++) vt.feed(Buffer.from(longLine));
     const lines = vt.readText(5000).split('\n');
@@ -211,47 +243,159 @@ describe('VtTracker real program transcripts', () => {
 });
 
 describe('terminal reattachment', () => {
-  test('a retained TUI delta restores the alternate screen, unchanged rows and mouse reporting', () => {
+  test('a reset clears the restored title and directory report, even after a split application status', () => {
+    const live = tracker(80, 24);
+    const next = tracker(1, 1);
+    live.feed(Buffer.from('\x1b]0;editor\x07\x1b]7;file://host/tmp/path%20here\x07\x1b]7501;state=w'));
+    expect(next.restore(live.snapshot().bytes).delta).toEqual({ titleChanged: 'editor', cwdChanged: '/tmp/path here' });
+    expect(next.feed(Buffer.from('orking:app=agent\x07')).statusChanged?.status).toEqual({ state: 'working', app: 'agent' });
+    expect(next.cwdReported).toBe(true);
+    expect(next.feed(Buffer.from('\x1bc')).titleChanged).toBe('');
+    expect(next.cwdReported).toBe(false);
+  });
+
+  test('a checkpoint restores both screens and unchanged rows of a TUI', () => {
     const start = '\x1b[?1049h\x1b[?1000;1002;1006h\x1b[?25lHeader';
     const tail = '\x1b[2;1H\x1b[32mDone\x1b[0m';
     const live = run(20, 4, [start, tail], true);
-    const paint = live.buildInitialPaint(Buffer.from(tail), '');
-    const viewer = new VtTracker(20, 4);
-    viewer.feed(paint);
+    const paint = live.snapshot();
+    const viewer = tracker(20, 4);
+    viewer.restore(paint.bytes);
     expect(viewer.screenText()).toBe('Header\nDone');
-    expect(paint.toString()).toContain(tail);
-    for (const mode of [1000, 1002, 1006]) expect(paint.toString()).toContain(`\x1b[?${mode}h`);
     viewer.feed(Buffer.from('!'));
     expect(viewer.screenText()).toBe('Header\nDone!');
     viewer.feed(Buffer.from('\x1b[?1049l'));
     expect(viewer.screenText()).toBe('');
   });
 
-  test('a resized TUI keeps clipped rows and the next live write wraps after a repaired row', () => {
+  test('the next live write wraps identically after a resized TUI is restored', () => {
     const raw = '\x1b[?1049h12345678\x1b[3;1Habc好';
     const live = run(8, 4, [raw, [5, 4]]);
-    const viewer = new VtTracker(5, 4);
-    viewer.feed(live.buildInitialPaint(Buffer.from(raw), ''));
+    const viewer = tracker(5, 4);
+    viewer.restore(live.snapshot().bytes);
     expect(viewer.screenText()).toBe(live.screenText());
     for (const vt of [viewer, live]) vt.feed(Buffer.from('!'));
     expect(viewer.screenText()).toBe(live.screenText());
   });
 
-  test('a full reset retires earlier mouse reporting after both commands leave the ring', () => {
-    const live = run(20, 4, ['\x1b[?1000;1006h\x1bc$ ']);
-    const paint = live.buildInitialPaint(Buffer.from('$ '), '').toString();
-    expect(paint).not.toMatch(/\x1b\[\?100[06]h/);
-  });
-
   test('attaching between PTY writes does not interrupt a control sequence or UTF-8 character', () => {
     const bytes = Buffer.from('A\x1b[2;3H好');
     for (let i = 1; i < bytes.length; i++) {
-      const live = new VtTracker(10, 3);
-      const viewer = new VtTracker(10, 3);
+      const live = tracker(10, 3);
+      const viewer = tracker(10, 3);
       live.feed(bytes.subarray(0, i));
-      viewer.feed(live.buildInitialPaint(bytes.subarray(0, i), 'title'));
+      viewer.restore(live.snapshot().bytes);
       viewer.feed(bytes.subarray(i));
       expect(viewer.screenText()).toBe('A\n  好');
     }
+  });
+});
+
+describe('OSC 7501 program status', () => {
+  const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
+
+  test('parses Codex colon-separated root and dialog sub-record reports', () => {
+    const vt = tracker(80, 24);
+    // Startup dialog sub-record does not touch root status.
+    const d0 = vt.feed(Buffer.from('\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x1b\\'));
+    expect(d0.statusChanged?.status).toBeNull();
+    expect(d0.statusChanged?.records).toEqual({ 'startup/trust': { state: 'blocked', app: 'codex', kind: 'permission' } });
+    expect(d0.statusChanged?.reported).toBe(true);
+    expect(d0.statusChanged?.turn).toBe(0);
+
+    const d1 = vt.feed(Buffer.from('\x1b]7501;state=clear:id=startup/trust\x1b\\'));
+    expect(d1.statusChanged?.status).toBeNull();
+    expect(d1.statusChanged?.records).toEqual({});
+
+    const d2 = vt.feed(Buffer.from('\x1b]7501;state=idle:app=codex\x1b\\'));
+    expect(d2.statusChanged?.status).toEqual({ state: 'idle', app: 'codex' });
+    expect(d2.statusChanged?.turn).toBe(0);
+
+    const d3 = vt.feed(Buffer.from('\x1b]7501;state=working:app=codex\x1b\\'));
+    expect(d3.statusChanged?.status).toEqual({ state: 'working', app: 'codex' });
+    expect(d3.statusChanged?.turn).toBe(0);
+
+    // Leaving working increments turn on blocked, done, idle, error, and clear.
+    const d4 = vt.feed(Buffer.from('\x1b]7501;state=blocked:app=codex:kind=question\x1b\\'));
+    expect(d4.statusChanged?.status).toEqual({ state: 'blocked', app: 'codex', kind: 'question' });
+    expect(d4.statusChanged?.turn).toBe(1);
+
+    vt.feed(Buffer.from('\x1b]7501;state=working:app=codex\x1b\\'));
+    const d5 = vt.feed(Buffer.from('\x1b]7501;state=done:app=codex\x1b\\'));
+    expect(d5.statusChanged?.status).toEqual({ state: 'done', app: 'codex' });
+    expect(d5.statusChanged?.turn).toBe(2);
+
+    vt.feed(Buffer.from('\x1b]7501;state=working:app=codex\x1b\\'));
+    const d6 = vt.feed(Buffer.from('\x1b]7501;state=idle:app=codex\x1b\\'));
+    expect(d6.statusChanged?.turn).toBe(3);
+
+    vt.feed(Buffer.from('\x1b]7501;state=working:app=codex\x1b\\'));
+    const d7 = vt.feed(Buffer.from('\x1b]7501;state=error:app=codex\x1b\\'));
+    expect(d7.statusChanged?.turn).toBe(4);
+
+    vt.feed(Buffer.from('\x1b]7501;state=working:app=codex\x1b\\'));
+    const d8 = vt.feed(Buffer.from('\x1b]7501;state=clear\x1b\\'));
+    expect(d8.statusChanged?.status).toBeNull();
+    expect(d8.statusChanged?.turn).toBe(5);
+  });
+
+  test('decodes base64 msg/title, enforces field rules, and clears sub-record trees', () => {
+    const vt = tracker(80, 24);
+    const unpaddedHello = b64('hello').replace(/=+$/, '');
+    const cjkTitle = b64('思考中…');
+    const d1 = vt.feed(
+      Buffer.from(`\x1b]7501;state=working:app=codex:msg=${unpaddedHello}:title=${cjkTitle}:progress=50:kind=permission\x1b\\`),
+    );
+    expect(d1.statusChanged?.status).toEqual({ state: 'working', app: 'codex', msg: 'hello', title: '思考中…', progress: 50 });
+
+    // Invalid base64, control characters, out-of-range progress, bad app and bad kind are dropped cleanly.
+    const d2 = vt.feed(
+      Buffer.from(`\x1b]7501;state=blocked:app=has space:kind=bogus:progress=150:msg=not!b64:title=${b64('hi\n\x1b[31m')}\x1b\\`),
+    );
+    expect(d2.statusChanged?.status).toEqual({ state: 'blocked' });
+
+    // Hierarchical id clear removes exact id and descendants; root clear wipes all sub-records.
+    vt.feed(Buffer.from('\x1b]7501;state=working:id=a/b\x1b\\\x1b]7501;state=working:id=a/c\x1b\\\x1b]7501;state=working:id=other\x1b\\'));
+    const d3 = vt.feed(Buffer.from('\x1b]7501;state=clear:id=a\x1b\\'));
+    expect(Object.keys(d3.statusChanged?.records ?? {})).toEqual(['other']);
+    const d4 = vt.feed(Buffer.from('\x1b]7501;state=clear\x1b\\'));
+    expect(d4.statusChanged?.status).toBeNull();
+    expect(d4.statusChanged?.records).toEqual({});
+  });
+
+  test('rejects malformed reports, queries, semicolon syntax, and invalid ids without setting reported', () => {
+    const vt = tracker(80, 24);
+    for (const bad of [
+      '',
+      '?',
+      'clear',
+      'state=bogus:app=codex',
+      'state=working;app=codex',
+      'STATE=working',
+      'state=WORKING',
+      'state=working:id=/leading',
+      'state=working:id=trailing/',
+      'state=working:id=a//b',
+      'state=working:id=',
+      '{"state":"working"}',
+    ]) {
+      expect(parseOsc7501(bad)).toBeNull();
+      const d = vt.feed(Buffer.from(`\x1b]7501;${bad}\x1b\\`));
+      expect(d.statusChanged).toBeUndefined();
+    }
+    expect(vt.statusSnapshot()).toEqual({ status: null, status_ms: null, records: {}, reported: false, turn: 0 });
+  });
+
+  test('identifies interactive shells vs command/script wrappers', () => {
+    expect(isInteractiveShell(['/bin/sh'])).toBe(true);
+    expect(isInteractiveShell(['/bin/zsh', '-l'])).toBe(true);
+    expect(isInteractiveShell(['-zsh'])).toBe(true);
+    expect(isInteractiveShell(['/bin/bash', '--login', '-i'])).toBe(true);
+    expect(isInteractiveShell(['/bin/bash', '--rcfile', '/tmp/rc'])).toBe(true);
+    expect(isInteractiveShell(['/bin/sh', '-c', 'codex'])).toBe(false);
+    expect(isInteractiveShell(['/bin/bash', '-lc', 'codex'])).toBe(false);
+    expect(isInteractiveShell(['/bin/sh', '/tmp/script.sh'])).toBe(false);
+    expect(isInteractiveShell(['codex', '--remote', 'ws://127.0.0.1:9000'])).toBe(false);
+    expect(isInteractiveShell(null)).toBe(false);
   });
 });

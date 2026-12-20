@@ -2,7 +2,7 @@
 SLUG := $(shell sed -n "s/^export const SLUG = '\(.*\)';$$/\1/p" backend/shared/lib/brand.ts)
 # This host as <os>-<arch> (darwin-arm64, linux-amd64…).
 HOST_PLATFORM := $(shell scripts/platform.sh)
-EXT  := extensions/$(SLUG)-bridge
+EXT  := plugins/vscode/bridge
 # Deployment configs (D1 id, custom domains, vars) live in git-ignored
 # wrangler.local.* files created by `*-cf-init` / `*-cf-config`. Without them
 # the committed open-source templates are used.

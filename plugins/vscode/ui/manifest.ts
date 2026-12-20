@@ -90,5 +90,5 @@ export const vscodeManifest = {
       enabled: (targets?: CommandTargets) => vscodeConnected(vscodeMachineOf(targets)),
     },
   },
-  newTabItems: [{ id: 'code', title: 'plugins.vscode.title', icon: CodeIcon }],
+  newTabItems: [{ id: 'code', title: 'plugins.vscode.title', icon: CodeIcon, kind: true }],
 } as const satisfies LazyPluginStub;

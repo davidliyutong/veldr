@@ -1,6 +1,6 @@
 // Selection gesture state machine and plain-text formatter backed by libghostty-vt.
 
-import { SUCCESS, type Vt } from '../module';
+import { SUCCESS, type Vt } from '../runtime';
 import { refAt } from './gridRef';
 
 export class TerminalSelection {

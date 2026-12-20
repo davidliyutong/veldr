@@ -11,7 +11,7 @@ import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
 
-export type Helper = 'pty-holder' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick';
+export type Helper = 'pty-holder' | 'vt' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick';
 
 const DARWIN_LINUX = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64'] as const;
 const LINUX = ['linux-amd64', 'linux-arm64'] as const;
@@ -19,6 +19,7 @@ const LINUX = ['linux-amd64', 'linux-arm64'] as const;
 /** Each helper's platforms, as native/build.sh --print-matrix lists them. */
 export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
   'pty-holder': [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
+  vt: ['wasm32-freestanding'],
   quic: [...DARWIN_LINUX, 'windows-amd64'],
   rtc: [...DARWIN_LINUX, 'windows-amd64'],
   'gui-helper': LINUX,
@@ -28,6 +29,8 @@ export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
 /** The file of a helper for a platform. */
 export function nativeFile(helper: Helper, platform: string): string {
   switch (helper) {
+    case 'vt':
+      return 'ghostty-vt.wasm';
     case 'pty-holder':
     case 'gui-helper':
       return `${helper}-${platform}`;

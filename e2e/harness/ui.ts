@@ -1,6 +1,7 @@
 // Steps of the UI that several tests take.
 
 import { expect, type Locator, type Page } from '@playwright/test';
+import type { Desktop } from './desktop';
 import type { TermClient } from './term';
 import { waitFor } from './wait';
 
@@ -43,6 +44,43 @@ export async function run(page: Page, term: TermClient, addr: string, command: s
   await page.keyboard.type(command);
   await page.keyboard.press('Enter');
   return term.waitScreen(addr, expect);
+}
+
+export async function startTerminalProbe(page: Page, term: TermClient, addr: string, input: 'wheel' | 'arrow') {
+  // Keep the program alive without a redraw, keyboard input, or a new
+  // mode request. Finish a split cursor movement after the first input.
+  await page.keyboard.type(
+    [
+      'stty raw -echo',
+      "printf '\\033[?1049h\\033[H\\033[?1;1000;1006h\\033[?25l\\033[48;2;238;30;144mPROBE-READY\\033[0m\\033[2;'",
+      `bytes=$(dd bs=1 count=${input === 'wheel' ? 6 : 3} 2>/dev/null | od -An -tx1)`,
+      'printf \'3Hreceived:%s\' "$bytes"',
+      'cat >/dev/null',
+    ].join('; '),
+  );
+  await page.keyboard.press('Enter');
+  await term.waitScreen(addr, /^PROBE-READY$/m);
+}
+
+export async function expectTerminalProbe(host: Locator, desktop: Desktop) {
+  // Check pixels before any input. The PTY would still report the right
+  // screen if the compositor had lost the pane's texture.
+  await expect
+    .poll(
+      async () => {
+        const png = (await host.screenshot({ scale: 'css' })).toString('base64');
+        return desktop.app.evaluate(({ nativeImage }, image) => {
+          const bytes = nativeImage.createFromDataURL('data:image/png;base64,' + image).toBitmap();
+          let pink = 0;
+          for (let i = 0; i < bytes.length; i += 4) {
+            if (bytes[i + 2] > 200 && bytes[i + 1] < 80 && bytes[i] > 100 && bytes[i] < 190) pink++;
+          }
+          return pink;
+        }, png);
+      },
+      { timeout: 30_000 },
+    )
+    .toBeGreaterThan(100);
 }
 
 /** Changes the focused terminal's directory and waits until the terminal

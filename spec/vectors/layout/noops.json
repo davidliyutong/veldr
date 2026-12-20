@@ -30,7 +30,6 @@
   ],
   "changed": false,
   "expected": {
-    "version": 2,
     "workspaces": [{ "id": "w1", "name": "one", "cwd": "", "tabs": [{ "root": { "terminal": "t1" }, "focused": "t1" }], "selected": 0 }],
     "selected": 0
   }

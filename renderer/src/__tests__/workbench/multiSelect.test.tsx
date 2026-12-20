@@ -113,7 +113,7 @@ describe('tabs selected together', () => {
     await render(() => <Workspace />);
     // Ctrl adds a tab without showing it; the tab shown is part of the selection.
     await press(tabs()[2], { ctrlKey: true });
-    expect(hub.layout('m')!.workspaces[0].selected).toBe(0);
+    expect(hub.model.layout('m')!.workspaces[0].selected).toBe(0);
     expect(tabs().map((t) => t.classList.contains('multi'))).toEqual([true, false, true, false]);
     // Shift selects the tabs from the last one clicked; Ctrl adds more.
     await press(tabs()[3], { shiftKey: true });
@@ -133,7 +133,7 @@ describe('tabs selected together', () => {
       item(item(items, 'Move to Workspace').submenu!.filter(isItem), 'three').run!();
       await settle();
     });
-    const l = hub.layout('m')!;
+    const l = hub.model.layout('m')!;
     expect(l.workspaces[0].tabs.map((t) => t.name)).toEqual(['b']);
     expect(l.workspaces[2].tabs.map((t) => t.focused)).toEqual(['p6', 'p1', 'p3', 'p4']);
     expect(l.selected).toBe(2);
@@ -217,7 +217,7 @@ describe('tabs selected together', () => {
     // Enter shows the tab; F2 renames it; the menu key opens its menu.
     await key(tabs()[2], 'Enter');
     await flush();
-    expect(hub.layout('m')!.workspaces[0].selected).toBe(2);
+    expect(hub.model.layout('m')!.workspaces[0].selected).toBe(2);
     await key(tabs()[2], 'F2');
     expect(useStore.getState().renaming).toMatchObject({ kind: 'tab', m: 'm', ws: 'w1w1w1w1', id: 'p3' });
     await act(async () => useStore.getState().setRenaming(undefined));
@@ -249,7 +249,7 @@ describe('workspaces and machines selected together', () => {
     await act(async () => rows()[1].click());
     await flush();
     expect(useMulti.getState().sel).toBeUndefined();
-    expect(hub.layout('m')!.selected).toBe(1);
+    expect(hub.model.layout('m')!.selected).toBe(1);
     await act(async () => rows()[2].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
     expect(wsIds()).toEqual(['w2w2w2w2', 'w3w3w3w3']);
     const items = await menuOf(rows()[2]);
@@ -414,7 +414,7 @@ describe('workspaces and machines selected together', () => {
     await act(async () => useStore.getState().setRenaming(undefined));
     await key(rows()[1], 'Enter');
     await flush();
-    expect(hub.layout('m')!.selected).toBe(1);
+    expect(hub.model.layout('m')!.selected).toBe(1);
     // Ctrl+A on a machine selects the machines.
     await key(heads()[1], 'a', { ctrlKey: true });
     expect(selectedIds({ kind: 'machine' })).toEqual(['m', 'gpu', 'db', 'web']);
@@ -531,7 +531,7 @@ describe('dragging a block', () => {
   it('moves workspaces as a block, keeping what is shown', async () => {
     actions.moveWorkspaces('m', ['w1w1w1w1', 'w3w3w3w3'], 2);
     await settle();
-    const l = hub.layout('m')!;
+    const l = hub.model.layout('m')!;
     expect(l.workspaces.map((w) => w.name)).toEqual(['two', 'one', 'three']);
     expect(l.selected).toBe(1);
   });

@@ -1,6 +1,6 @@
 # 26 · Web terminals
 
-The web UI emulates terminals itself: it parses each terminal's raw output, keeps the scrollback, encodes keys and mouse for the program's modes, and answers programs as a desktop terminal would.
+Desktop and mobile use the same emulator for drawing, selection, search and input. Program replies belong to the [holder](21-terminal-core.md).
 
 ## Context
 
@@ -14,7 +14,7 @@ The desktop terminal package registers its renderer before the workspace mounts.
 
 ### Ghostty's emulator as WebAssembly
 
-The emulator is Ghostty's libghostty-vt built as WebAssembly in its own repository, pinned by SHA-256 in `backend/scripts/deps.ts` and fetched, so building the product needs no zig. xterm.js was rejected for its own parsing and key encodings; Ghostty's library brings a desktop terminal's emulation and encoders. Rendering on the machine (or reading screens with `terminal.read`) was rejected: scrollback, selection and find would each need a round trip, and nothing could answer programs or encode keys for their modes. `packages/terminal/src/vt/module.ts` reads struct layouts from the library's own type description (`ghostty_type_json`), so no offset is hard-coded.
+The holder and WebAssembly replicas build from the same pinned Ghostty revision. A snapshot must agree on both the record format and the behavior of future writes. Screen text alone cannot restore keyboard, mouse, colors or parser state. Local rendering keeps selection, search and input independent of network latency. The runtime reads C layouts from Ghostty’s own type description.
 
 ### One WebGL2 canvas per window
 
@@ -22,17 +22,19 @@ Each window (main or detached) draws every visible terminal on one WebGL2 canvas
 
 ### Output is acknowledged once drawn
 
-Credit goes back only for bytes the page has drawn, so a program floods only as fast as the page draws, and a page far behind gets a fresh paint.
+Return credit after drawing live changes. Invalidate the visible canvas after page restoration or compositor loss, even when no program bytes arrive.
 
-### The first paint waits for the bulk to pause
+### The first paint follows a validated boundary
 
 A stream number is local to a connection. The first frame or even a close can arrive before the attach promise settles. A delayed reply must never detach a replacement that reused the number.
 
-The protocol has no end-of-paint mark, so nothing is drawn until the bulk output after an attach pauses or a deadline passes; small frames such as an agent's spinner do not extend the wait. Drawing the first paint as it arrives was rejected: the history visibly scrolls past before the screen stands.
+Ghostty’s [incremental decoder](https://lib.ghostty.org/vt/guide-snapshots.html) validates the active screens and modes at READY. Keep the previous frame until then. FINISH validates the remaining history. A short replay with the same epoch is usable once the core confirms its end. Only herdr-core’s unmarked initial paint needs a quiet interval.
+
+Window measurements request a size. Apply it only in PTY order. A replica never pulls rows from its private scrollback into the active area. If the authoritative resize did, the core supplies the resulting state. Clear therefore affects only local scrollback on these streams.
 
 ### Saved output from before a restart is untrusted
 
-Output saved from before a terminal's program was replaced (the prelude, [36](36-terminal-history.md)) is written into each new emulator before the stream, so it stays above the terminal's history. Its answers and side effects are dropped and a complete reset follows.
+Parse [saved output](36-terminal-history.md) in a separate emulator without effects. Copy only its primary history pages ahead of the current program’s history. Resetting selected modes would let an unanticipated escape sequence change the live session.
 
 ### Recently shown terminals stay attached
 

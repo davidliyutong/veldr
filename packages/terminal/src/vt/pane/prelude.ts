@@ -2,48 +2,14 @@
 
 import type { Prelude } from '../../preludes';
 import { findPlace, noteScroll, takeScroll } from '../scrollMemory';
-import { newFrame, type Frame, type Terminal } from '../terminal';
+import { newFrame, type Frame, Terminal } from '../terminal';
+import type { Vt } from '../runtime';
 import { rowCols } from './types';
 
-// What the pane writes after a prelude's bytes (replay). They are output a
-// machine saved of a program, as untrusted as any program's: every state
-// they may have set is brought back to the one of a new emulator
-// (vt/terminal.ts makes each with libghostty-vt's defaults and grapheme
-// clusters on), so that none of it reaches the live terminal, also when
-// the core sends no first paint (it drops one above 4 MiB), which resets
-// much of it.
-const PRELUDE_RESET = [
-  // A sequence the bytes cut short ends (CAN), and a hyperlink left open
-  // is closed: every cell written after it would link to its target, and a
-  // link is opened before the text's own.
-  '\x18\x1b]8;;\x1b\\\x1b[0m',
-  // The main screen, however the alternate one was entered (its content
-  // is not kept), and there the same, a soft reset (margins, origin,
-  // wrapping, insert, character sets, a visible cursor) and plain styles.
-  '\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b]8;;\x1b\\\x1b[!p\x1b[0m',
-  // The alternate screen has a cursor and keyboard flags of its own: the
-  // same there, while it is empty (entering it clears it).
-  '\x1b[?1049h\x1b]8;;\x1b\\\x1b[!p\x1b[0m\x1b[<99u\x1b[=0;1u\x1b[?1049l',
-  // Keys as a new emulator encodes them: no kitty keyboard flags (every
-  // pushed set popped), no modifyOtherKeys, normal cursor and keypad keys,
-  // Backspace sending DEL, Alt as an ESC prefix, the keypad following Num
-  // Lock.
-  '\x1b[<99u\x1b[=0;1u\x1b[>4;0m\x1b[?1l\x1b[?66l\x1b[?67l\x1b[?1035h\x1b[?1036h\x1b[?1039l',
-  // Nothing reported that the live program did not ask for: the mouse in
-  // any encoding, focus, pastes bracketed, the color scheme, the size in
-  // band; no synchronized output held; and the wheel as arrow keys on the
-  // alternate screen, as new.
-  '\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l' +
-    '\x1b[?2031l\x1b[?2048l\x1b[?2026l\x1b[?1007h',
-  // The display and the other modes: no reverse video, no slow scroll, no
-  // autorepeat, no switching to 132 columns, grapheme clusters as wide as
-  // Unicode has them, no local echo (SRM set), a line feed that only moves
-  // down (LNM reset).
-  '\x1b[?5l\x1b[?4l\x1b[?8l\x1b[?40l\x1b[?2027h\x1b[12h\x1b[20l',
-  // The theme's palette, foreground, background and cursor colors, and
-  // the cursor's style of the settings.
-  '\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07\x1b[0 q',
-].join('');
+// Saved output runs only in an isolated terminal. Finish a truncated
+// sequence and return to its primary screen to scroll the last rows and
+// the note into history. No parser state or effects cross into the viewer.
+const END_SAVED_OUTPUT = '\x18\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b]8;;\x1b\\\x1b[!p\x1b[0m';
 
 const utf8 = new TextEncoder();
 
@@ -61,15 +27,22 @@ export function lastContentRow(term: Terminal): number {
   return -1;
 }
 
-/** Writes a prelude (@workspace/terminal/preludes) into a new emulator before the
- * first byte of its stream, resetting terminal state so none of the
- * prelude leaks into the live session and scrolling its content into
- * scrollback above the terminal's own history. */
-export function replayPrelude(term: Terminal, p: Prelude) {
+export function prependPrelude(vt: Vt, dest: Terminal, p: Prelude, lines: number) {
+  const saved = new Terminal(vt, dest.cols, dest.rows);
+  try {
+    saved.setScrollback(lines);
+    replayPrelude(saved, p);
+    dest.prependHistory(saved);
+  } finally {
+    saved.dispose();
+  }
+}
+
+function replayPrelude(term: Terminal, p: Prelude) {
   const live = { cols: term.cols, rows: term.rows };
   if (p.cols && p.rows) term.resize(p.cols, p.rows);
   term.write(p.bytes);
-  term.write(utf8.encode(PRELUDE_RESET));
+  term.write(utf8.encode(END_SAVED_OUTPUT));
   const rows = term.rows;
   let last = lastContentRow(term);
   let tail = '';

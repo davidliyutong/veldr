@@ -40,9 +40,7 @@ export async function resolveClaudeStatus(r: Resolver, kind: string, p: Proc, si
   return { status: 'resolved', found: match };
 }
 
-/** The command line first, then Claude Code's record of the program or of
- * a descendant (which wins when it names another session than the command
- * line: /clear starts a new one), then a guess. */
+/** A live PID record follows /clear. An argument names only the launch session. */
 export async function claudeMatch(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ClaudeMatch | null> {
   const initial = claudeArgv(p.argv);
   const fromArgv: ResolvedSession | null = initial ? { id: initial, source: SessionFrom.Argv } : null;
@@ -50,7 +48,7 @@ export async function claudeMatch(r: Resolver, kind: string, p: Proc, signal: Ab
   const { rec, cands, child } = await claudeRecord(r, p, signal);
   if (rec) {
     r.remember(p.pid, rec.file);
-    return rec.id === initial ? fromArgv : { id: rec.id, source: SessionFrom.PID };
+    return { id: rec.id, source: SessionFrom.PID };
   }
   r.remember(p.pid, '');
   if (fromArgv) return fromArgv;
@@ -95,6 +93,7 @@ async function claudeRecord(
   const attempt = async (pid: number) => {
     const { dirs, child: c } = await claudeDirsOf(r, pid, p.cwd);
     child ||= c;
+    if (c) return null;
     for (const d of dirs) {
       const file = posix.join(d, 'sessions', `${pid}.json`);
       const id = await r.readRecord(file, pid);
@@ -107,9 +106,12 @@ async function claudeRecord(
   const cands = await r.candidates(p.pid);
   for (const c of cands.slice(1)) {
     if (signal.aborted) break;
-    if ((rec = await attempt(c))) return { rec, cands, child };
+    const next = await attempt(c);
+    if (!next) continue;
+    if (rec && rec.id !== next.id) return { rec: null, cands, child: true };
+    rec = next;
   }
-  return { rec: null, cands, child };
+  return { rec, cands, child };
 }
 
 /** The configuration directories a process of Claude Code may keep its
@@ -336,7 +338,7 @@ export async function claudeStamp(r: Resolver, p: Proc, last: Found, out: string
     const rec = r.remembered(p.pid);
     if (rec) await r.stampFile(out, rec);
   }
-  if (last.id === '' && p.cwd !== '')
+  if (last.source !== SessionFrom.PID && p.cwd !== '')
     for (const d of uniq(...dirs, ...r.claudeDirs())) {
       const projects = posix.join(d, 'projects');
       await r.stampFile(out, projects);

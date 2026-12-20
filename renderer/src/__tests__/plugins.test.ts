@@ -200,7 +200,7 @@ describe('plugins', () => {
       const previousTerms = useTerms.getState();
       try {
         const root = { view: { id: 'diff', plugin: 'git', kind: 'diff' } };
-        const ws = { id: 'repo', name: 'Repo', cwd: '/', selected: 0, tabs: [{ root, focused: 'view:diff' }] };
+        const ws = { id: 'repo', name: 'Repo', cwd: '/', selected: 0, tabs: [{ id: 'diff', root, focused: 'view:diff' }] };
         useTerms.setState({ machines: { gpu: { terminals: {}, layout: { version: 2, selected: 0, workspaces: [ws] } } } });
         expect(await disable()).toBe(false);
         expect(send).not.toHaveBeenCalled();
@@ -618,6 +618,7 @@ describe('plugins', () => {
       selected: 0,
       tabs: [
         {
+          id: 'c1',
           focused: 'code:c1',
           root: {
             split: 'horizontal',

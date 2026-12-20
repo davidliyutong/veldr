@@ -15,7 +15,7 @@ import type { SessionChoices } from './choices.ts';
 import type { ActionContext, OpHandler } from '../../../backend/machine/feature.ts';
 import { dialHC } from '../../../backend/machine/hidden.ts';
 import type { Conn } from '../../../backend/machine/stream.ts';
-import { Detector, type Clock, type DetectTiming, type SessionResolver } from './detector.ts';
+import { Detector, type Clock, type DetectTiming, type DetectorOptions, type SessionResolver } from './detector.ts';
 
 export interface DetectOptions {
   timing?: Partial<DetectTiming>;
@@ -33,6 +33,8 @@ export interface DetectOptions {
   /** The node's users' choices of sessions (agentsMachine shares one with
    * its actions). */
   choices?: SessionChoices;
+  recommend?: DetectorOptions['recommend'];
+  roots?: DetectorOptions['roots'];
 }
 
 const SILENCE_MS = 45_000;
@@ -101,7 +103,16 @@ export function serveDetect(o: DetectOptions = {}): OpHandler {
     }
     const end = () => ended.abort();
     const out = new Outbox(conn.stream, o.maxQueued ?? MAX_QUEUED, end);
-    const d = new Detector({ core: hc, send: (ev) => out.push(ev), signal, clock: o.clock, timing: o.timing, choices: o.choices });
+    const d = new Detector({
+      core: hc,
+      send: (ev) => out.push(ev),
+      signal,
+      clock: o.clock,
+      timing: o.timing,
+      choices: o.choices,
+      recommend: o.recommend,
+      roots: o.roots,
+    });
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     const resetWatchdog = () => {
       if (watchdog !== undefined) clearTimeout(watchdog);

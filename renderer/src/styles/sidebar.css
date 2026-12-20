@@ -253,12 +253,52 @@ body.resizing .sidebar-resizer::after {
   gap: 6px;
   align-items: center;
 }
-/* Plugin sections anchored at the bottom of the sidebar (PluginDef.sidebar). */
-.sidebar-plugins {
+/* The panels placed at the left, a section each at the bottom of the
+   sidebar (SidebarPanels.tsx): the open ones share up to 40% of its
+   height, each body scrolling in its share. */
+.sidebar-panels {
   flex: none;
   border-top: 1px solid var(--line);
   max-height: 40%;
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+.sidebar-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+}
+.sidebar-panel + .sidebar-panel {
+  border-top: 1px solid var(--line);
+}
+/* As compact as the sidebar's rows: a button high, not a header. */
+.sidebar-panel-head > .ui-panel-header-row {
+  height: calc(var(--ctl) + 4px);
+  padding: 0 6px 0 4px;
+}
+/* Its title, a toggle that folds the section. */
+.sidebar-panel-toggle {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 0 4px;
+  cursor: pointer;
+  text-align: left;
+}
+.sidebar-panel-toggle .caret .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.sidebar-panel-body {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 6px;
 }

@@ -7,7 +7,7 @@ import { packageOrder } from './packageOrder.gen';
 import { localParts } from '../core/hubPlugins.gen';
 import { activation, bindHubPlugin, hasHubPlugin, pluginRow, useHubPlugins } from '../core/hubPlugins';
 import { builtinDefaults, useSettings } from '../core/settings';
-import { setPanelDefaultPlace, useStore } from '../state/store';
+import { setPanelPlacements, useStore, type PanelPlacement } from '../state/store';
 import { captureMachine } from '../state/writeContext';
 import { isStandalonePage, registerStandaloneRoute } from '../platform/windowMode';
 import { DisposableStore, isPluginSuspended, pluginHost, useSuspendedPlugins } from './platform';
@@ -194,14 +194,24 @@ function requestCatalog(request: Catalog, register: (p: PluginDef) => void) {
   }
 }
 
+/** Where a panel may be (the right sidebar and the dock unless it says) and
+ * where it is by default (its defaultPlace if allowed, else the right
+ * sidebar if allowed, else the first it names). */
+export function panelPlacementOf(panel: Pick<PanelDef, 'places' | 'defaultPlace'>): PanelPlacement {
+  const allowed = panel.places?.length ? panel.places : (['right', 'bottom'] as const);
+  const home =
+    panel.defaultPlace && allowed.includes(panel.defaultPlace) ? panel.defaultPlace : allowed.includes('right') ? 'right' : allowed[0];
+  return { home, allowed };
+}
+
 function install(pending: Installing, previous: Catalog, register: (p: PluginDef) => void) {
   const { list, routes, positions } = pending.catalog;
   previous.routes.dispose();
   const incremental = previous.mount === pending.catalog.mount;
   if (!incremental) actionScopes.clear();
-  const bottom = new Set<string>();
-  for (const plugin of list) for (const panel of plugin.panels ?? []) if (panel.defaultPlace === 'bottom') bottom.add(panel.id);
-  setPanelDefaultPlace((id) => (bottom.has(id) ? 'bottom' : 'right'));
+  const placements = new Map<string, PanelPlacement>();
+  for (const plugin of list) for (const panel of plugin.panels ?? []) placements.set(panel.id, panelPlacementOf(panel));
+  setPanelPlacements((id) => placements.get(id) ?? panelPlacementOf({}));
   for (const old of previous.list) {
     const index = positions.get(old.id);
     if (index === undefined || list[index] !== old) actionScopes.delete(old.id);

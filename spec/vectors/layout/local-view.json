@@ -1,0 +1,46 @@
+{
+  "description": "Workspace and tab selection, pane focus and divider movement leave the shared document unchanged.",
+  "input": {
+    "version": 3,
+    "workspaces": [
+      { "id": "one", "name": "", "cwd": "", "tabs": [] },
+      {
+        "id": "two",
+        "name": "Build",
+        "cwd": "/build",
+        "tabs": [
+          { "id": "shell", "root": { "terminal": "a" } },
+          { "id": "tools", "root": { "id": "pair", "split": "horizontal", "children": [{ "terminal": "b" }, { "terminal": "c" }] } }
+        ]
+      }
+    ]
+  },
+  "ops": [
+    { "op": "selectWorkspace", "workspace": "two" },
+    { "op": "selectTab", "workspace": "two", "tab": 1 },
+    { "op": "focus", "terminal": "c" },
+    { "op": "setRatio", "path": [], "ratio": 0.3 }
+  ],
+  "changed": true,
+  "localOnly": true,
+  "expected": {
+    "selected": 1,
+    "workspaces": [
+      { "id": "one", "name": "", "cwd": "", "tabs": [], "selected": 0 },
+      {
+        "id": "two",
+        "name": "Build",
+        "cwd": "/build",
+        "selected": 1,
+        "tabs": [
+          { "id": "shell", "root": { "terminal": "a" }, "focused": "a" },
+          {
+            "id": "tools",
+            "focused": "c",
+            "root": { "id": "pair", "split": "horizontal", "ratio": 0.3, "children": [{ "terminal": "b" }, { "terminal": "c" }] }
+          }
+        ]
+      }
+    ]
+  }
+}

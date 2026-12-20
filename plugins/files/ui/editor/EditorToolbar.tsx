@@ -83,7 +83,7 @@ export function MediaFile({ m, pane, view, focused, shown = true }: PaneViewProp
   }
   items.push(...fileItems(m, pane, view));
   return (
-    <div className="files-editor" data-autofocus tabIndex={-1} onMouseDown={() => !focused && terms.mutate(m, (l) => L.focusPane(l, pane))}>
+    <div className="files-editor" data-autofocus tabIndex={-1} onMouseDown={() => !focused && terms.navigate(m, { pane })}>
       <PaneHeaderActions config={{ actions: items, order: 1 }} label={t('pane.actions')} />
       <div className="preview-body">
         <MediaView m={m} path={path} pane={pane} shown={shown} menu={() => openFileMenu(m, path)} />

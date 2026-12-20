@@ -160,7 +160,7 @@ export async function continueInTerminal(m: string, view: PluginView): Promise<v
       if (e.code === 'in_terminal') held = e;
     }
     if (!claim.current() || chatHandedOverTo(useChats.getState(), m, chat)) return;
-    const running = sessionTerminal(m, info.sessionId);
+    const running = sessionTerminal(m, info.kind, info.sessionId);
     if (running) return actions.focusPane(m, running);
     // A terminal the page does not know of runs it: not another.
     if (held) return void failed(held);

@@ -22,7 +22,7 @@ export function bindCodeActions(signal: AbortSignal) {
 async function showCode(m: string, key: string, view: { id: string; folder: string }, fresh: boolean, cmd?: BridgeCommand) {
   setStopped(m, false);
   useStore.getState().selectMachine(m);
-  terms.mutate(m, (l) => L.focusPane(l, key));
+  terms.navigate(m, { pane: key });
   focusDom(m, key);
   if (cmd) await bridge.command(m, view.id, view.folder, cmd, fresh).catch(report);
 }

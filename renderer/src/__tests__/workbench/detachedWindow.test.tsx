@@ -63,8 +63,8 @@ import { actions, current } from '../../actions';
 import { commandEnabled } from '../../commands/keymap';
 import { useSettings } from '../../core/settings';
 import { useStore } from '../../state/store';
-import { terms, useTerms } from '../../state/terms';
-import { machineMap, readyMachine } from '../fakeTerms';
+import { terms } from '../../state/terms';
+import { FakeHub, machineMap, readyMachine } from '../fakeTerms';
 import { layoutOf, termTab, workspaceOf } from '../layoutFixtures';
 import { setUnsaved } from '../../state/panes';
 import { workingCopies } from '../../editor/workingCopy';
@@ -74,62 +74,37 @@ import { noteViewSeen } from '../../attention/seen';
 import { t } from '../../i18n';
 import { registerStandaloneRoute } from '../../platform/windowMode';
 import { APP_NAME } from '@workspace/client-core/brand';
-import type * as L from '../../core/layout';
-import '../../commands/commands';
+import * as L from '../../core/layout';
+import { commands } from '../../commands/commands';
 
 function tabLayout(count = 2): L.Layout {
   const tabs = Array.from({ length: count }, (_, i) => termTab('t' + (i + 1)));
   return layoutOf(workspaceOf(tabs, { id: 'ws1', name: 'demo', cwd: '/tmp' }));
 }
 
-function setLiveLayout(initial: L.Layout) {
-  let layout = initial;
-  const session = Symbol();
-  vi.spyOn(terms, 'layoutSession').mockImplementation((m) => (m === 'local' ? session : undefined));
-  vi.spyOn(terms, 'layoutSynced').mockImplementation((m) => m === 'local');
-  vi.spyOn(terms, 'syncedVersion').mockImplementation((m) => (terms.layoutSession(m) ? 1 : undefined));
-  vi.spyOn(terms, 'layout').mockImplementation((m) => (m === 'local' ? layout : undefined));
-  vi.spyOn(terms, 'mutate').mockImplementation((m, fn) => {
-    if (m !== 'local') return false;
-    const next = fn(layout);
-    if (next === layout) return false;
-    layout = next;
-    useTerms.setState((s) => ({
-      machines: { ...s.machines, local: { ...s.machines.local, layout } },
-    }));
-    return true;
-  });
-  vi.spyOn(terms, 'start').mockImplementation(() => {});
-  vi.spyOn(terms, 'subscribe').mockImplementation(() => {});
-  vi.spyOn(terms, 'call').mockImplementation(async () => ({}));
-  useTerms.setState({
-    machines: {
-      local: {
-        backend: { phase: 'ready', code: '', version: '' },
-        layout,
-        terminals: {
-          t1: { address: 't1', title: 'zsh', cwd: '/tmp', exited: false, labels: {} },
-          t2: { address: 't2', title: 'vim', cwd: '/tmp', exited: false, labels: {} },
-          t3: { address: 't3', title: 'node', cwd: '/tmp', exited: false, labels: {} },
-        },
-      },
-    },
-  });
-  return () => layout;
+async function setLiveLayout(initial: L.Layout) {
+  const hub = new FakeHub();
+  hub.machine(
+    'local',
+    ['t1', 't2', 't3'].map((address, i) => FakeHub.term(address, { title: ['zsh', 'vim', 'node'][i], cwd: '/tmp' })),
+    L.sharedLayout(initial),
+  );
+  await hub.mount(readyMachine('local', { kind: 'local' }));
+  return () => hub.model.layout('local')!;
 }
 
 describe('detached tab windows', () => {
   let host: HTMLDivElement;
   let root: Root;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     shellRef.current = undefined;
     connHandlers.current = undefined;
     openedChannels.length = 0;
     window.history.replaceState({}, '', '/');
     vi.spyOn(window, 'focus').mockImplementation(() => {});
 
-    setLiveLayout(tabLayout());
+    await setLiveLayout(tabLayout());
     useSettings.setState({
       client: 'desktop',
       values: {},
@@ -138,7 +113,6 @@ describe('detached tab windows', () => {
     useDialog.setState({ current: undefined });
     useStore.setState({
       machineId: 'local',
-      workspaceId: 'ws1',
       order: ['local'],
       machines: machineMap(
         readyMachine('local', {
@@ -250,12 +224,12 @@ describe('detached tab windows', () => {
       for (const frame of frames) frame.remove();
     }
   });
-  it('a closed browser popup retires its idle panes and returns its remaining tab on a refused write', async () => {
+  it('closing a browser popup returns its whole tab to the main window and ends nothing', async () => {
     const frame = document.body.appendChild(document.createElement('iframe'));
     const child = frame.contentWindow!;
     vi.spyOn(child, 'focus').mockImplementation(() => {});
     vi.spyOn(window, 'open').mockReturnValue(child);
-    const close = vi.spyOn(terms, 'closePresentations').mockResolvedValue(false);
+    const close = vi.spyOn(terms, 'closePresentations');
     try {
       await openDetachedTab('local', 'ws1', 0);
       await act(async () => root.render(createElement(DetachedTabs)));
@@ -264,9 +238,65 @@ describe('detached tab windows', () => {
         child.dispatchEvent(new Event('pagehide'));
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
-      expect(close).toHaveBeenCalledWith('local', ['t1'], []);
+      expect(close).not.toHaveBeenCalled();
+      expect(portalTabs()).toHaveLength(0);
+      expect(useDetachedTabs.getState().records).toEqual({});
+      expect(terms.layout('local')?.workspaces[0].tabs).toHaveLength(2);
+    } finally {
+      act(() => portalTabs().forEach((p) => p.dispose()));
+      frame.remove();
+    }
+  });
+  it('closing a native window returns its tab, whatever runs in it', async () => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    vi.spyOn(child, 'focus').mockImplementation(() => {});
+    vi.spyOn(window, 'open').mockReturnValue(child);
+    let request: (() => void) | undefined;
+    const answer = vi.fn();
+    const childShell = {
+      detached: true,
+      windows: { dock: vi.fn().mockResolvedValue(true) },
+      setUnsaved: vi.fn(),
+      onCloseRequest: (fn: () => void) => {
+        request = fn;
+        return () => {};
+      },
+      answerClose: answer,
+    };
+    shellRef.current = { windows: { openTab: async () => 'one', auxiliary: () => childShell } };
+    const close = vi.spyOn(terms, 'closePresentations');
+    try {
+      await openDetachedTab('local', 'ws1', 0);
+      await act(async () => root.render(createElement(DetachedTabs)));
+      await act(async () => {
+        request?.();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(childShell.windows.dock).toHaveBeenCalledOnce();
+      expect(answer).toHaveBeenCalledWith('close');
+      expect(close).not.toHaveBeenCalled();
       expect(portalTabs()).toHaveLength(0);
       expect(terms.layout('local')?.workspaces[0].tabs).toHaveLength(2);
+    } finally {
+      act(() => portalTabs().forEach((p) => p.dispose()));
+      frame.remove();
+    }
+  });
+  it("Close Tab in a detached window closes that window's tab", async () => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    vi.spyOn(child, 'focus').mockImplementation(() => {});
+    vi.spyOn(window, 'open').mockReturnValue(child);
+    const close = vi.spyOn(terms, 'closePresentations').mockResolvedValue(false);
+    try {
+      await openDetachedTab('local', 'ws1', 0);
+      await act(async () => root.render(createElement(DetachedTabs)));
+      await act(async () => {
+        inWindow(child, () => commands['tab.close'].run());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(close).toHaveBeenCalledWith('local', ['t1'], []);
     } finally {
       act(() => portalTabs().forEach((p) => p.dispose()));
       frame.remove();
@@ -288,14 +318,14 @@ describe('detached tab windows', () => {
       const [portal] = portalTabs();
       const before = terms.layout('local');
       await act(async () => {
-        expect(await portal.dock?.(true)).toBe(false);
+        expect(await portal.dock?.()).toBe(false);
       });
       expect(terms.layout('local')).toBe(before);
       expect(child.document.querySelector('.mock-term')?.textContent).toBe('t1');
       expect(answer).not.toHaveBeenCalled();
       expect(portalTabs()[0] === portal).toBe(true);
       await act(async () => {
-        expect(await portal.dock?.(false)).toBe(true);
+        expect(await portal.dock?.()).toBe(true);
       });
       expect(answer).toHaveBeenCalledWith('close');
       expect(off).toHaveBeenCalledOnce();
@@ -306,7 +336,7 @@ describe('detached tab windows', () => {
     }
   });
 
-  it('hides detached tabs from the main tab bar and shows Bring All Back when all are detached', () => {
+  it('hides detached tabs from the main tab bar and shows Bring All Back when all are detached', async () => {
     const layout = tabLayout();
     expect(detachedRecordForTab('local', layout.workspaces[0].tabs[0])).toBeUndefined();
 
@@ -333,8 +363,8 @@ describe('detached tab windows', () => {
     expect(host.textContent).toContain(t('window.bringAllBack'));
   });
 
-  it('fixes main-window current(), onTabsKey, tabDrag slot mapping, and switchTab when tabs are detached', () => {
-    const getLayout = setLiveLayout(tabLayout(3));
+  it('fixes main-window current(), onTabsKey, tabDrag slot mapping, and switchTab when tabs are detached', async () => {
+    const getLayout = await setLiveLayout(tabLayout(3));
     // Detach tab 0 (t1); ws.selected is 0 in layout, tabs 1 (t2) and 2 (t3) remain visible.
     useDetachedTabs.setState({
       records: { w1: { winId: 'w1', m: 'local', panes: ['t1'] } },
@@ -389,8 +419,8 @@ describe('detached tab windows', () => {
     expect(commandEnabled('tab.close')).toBe(false);
   });
 
-  it('evicts detached panes from main-window keptPanes immediately', () => {
-    const getLayout = setLiveLayout(tabLayout());
+  it('evicts detached panes from main-window keptPanes immediately', async () => {
+    const getLayout = await setLiveLayout(tabLayout());
     act(() => root.render(createElement(Workspace)));
     expect(host.querySelectorAll('.pane.kept')).toHaveLength(0);
     act(() => {

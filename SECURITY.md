@@ -21,7 +21,7 @@ A hub opens no TCP port by default. Publish it explicitly in [Remote Access](doc
 - [Noise IK](docs/features/46-remote-mode.md) authenticates the device and pins the hub's static key across SSH, WSS and WebRTC. Only a paired key can open a workspace session. The hub takes identity from the transport alone: Host, Origin, proxy headers, loopback addresses and device names cannot authenticate a peer.
 - The built-in desktop uses private stdio. On Linux and macOS, direct access to the private `client.sock` permits local pairing and device management. A restricted SSH command running `veldr dial` gets only the relay, and a pairing made through it still gives full access.
 - An unknown key can only ask to pair. The one-time code travels inside Noise and binds to the first device key that claims it. Check the fingerprint on both screens before approving: a device name or a familiar hub name proves nothing about the key.
-- Revoking a pairing disconnects the device. A phone must demonstrate liveness before replacing its older session, because a first Noise message can be replayed.
+- Revoking a pairing disconnects the device. A phone must demonstrate liveness before replacing its older session, because a first Noise message can be replayed. Removing a hub on a phone revokes the phone at the hub first; only an explicit "forget on this phone only" after an unconfirmed revocation leaves the device registered there.
 - A corrupt or symlinked hub identity stops startup instead of being replaced.
 - Hub identity, WSS and Cloud credentials are private files. Desktop device keys are in the system credential store, a phone's are non-extractable WebCrypto keys. Compromise of the device, or of the origin serving the phone app, still lets an attacker use them.
 
@@ -85,7 +85,9 @@ Each [remote resource](docs/deployment.md#remote-resources) has an owner and an 
 
 ### Terminals and program windows
 
-The hub exposes a subset of terminal methods and checks the addressed terminal. Restoring a layout never executes text stored in it: a restored agent command needs a matching machine-side record.
+The hub exposes a subset of terminal methods and checks the addressed terminal. Restoring a layout never executes text stored in it: a restored agent command needs a matching machine-side record. Text matches and timestamps can only suggest a session. Choosing one requires a current candidate list for that process.
+
+Live terminal checkpoints are in-memory data. The holder answers terminal queries without access to a client clipboard. Restoring a checkpoint or replaying missed changes cannot write to the clipboard. The viewer parses saved output in a separate emulator and imports only history rows.
 
 Terminal history capture is opt-in and can record secrets. The private node database and its backups can contain terminal contents. Program windows take input and clipboard changes only from the hub that controls the display. GUI access and GPU isolation are described in the [deployment guide](docs/deployment.md#remote-resources).
 

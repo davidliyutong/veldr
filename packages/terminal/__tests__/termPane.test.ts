@@ -62,12 +62,13 @@ vi.mock('@workspace/terminal/vt/atlas', async (actual) => {
 
 import type { Vt } from '@workspace/terminal/vt/module';
 import { TermPane, type PaneOptions } from '@workspace/terminal/vt/pane';
+import { FrameKind, deltaPayload, snapshotPayload } from '@workspace/hub-contract/terminal';
 import { Terminal, newFrame } from '@workspace/terminal/vt/terminal';
 import { noteScroll } from '@workspace/terminal/vt/scrollMemory';
 import { cssColor, hexColor } from '@workspace/terminal/vt/renderer';
 import { setPrelude } from '@workspace/terminal/preludes';
 import { setClientScope } from '@workspace/client-core/clientScope';
-import { DEFAULT_APPEARANCE, PaneLink, vt } from './paneLink';
+import { DEFAULT_APPEARANCE, PaneLink, vt, capture } from './paneLink';
 
 /** The pane's ResizeObservers, to tell them the pane's size changed. */
 const observers: Array<(entries?: ResizeObserverEntry[]) => void> = [];
@@ -178,6 +179,143 @@ describe('a terminal’s pane', () => {
     made.push(p);
     return { p, attached, size };
   }
+
+  it('restores a TUI before old history, then completes its pending CSI and sends wheel events in the requested mode', async () => {
+    link.held = true;
+    const { p, attached } = pane();
+    await loadEmulator();
+    const image = capture('first\r\n' + 'older\r\n'.repeat(400) + 'shell\x1b[?1049h\x1b[H\x1b[?1002;1006;2004h\x1b[31mHeader\x1b[2;');
+    const seq = 9007199254740993n;
+    const handler = link.handler!;
+    handler.synchronized!('one');
+    link.release!();
+    await settle(800);
+    expect(p.canSend()).toBe(false);
+    expect(attached).not.toHaveBeenCalled();
+    handler.output(snapshotPayload(seq, image, 0, image.ready), FrameKind.Snapshot);
+    await settle(0);
+    expect(attached).toHaveBeenCalledOnce();
+    expect(p.bracketedPaste).toBe(true);
+    p.wheel(-1, 1, 1);
+    expect(link.written).toEqual(['\x1b[<64;1;1M']);
+    handler.output(snapshotPayload(seq, image, image.ready, image.bytes.length - image.ready), FrameKind.Snapshot);
+    const live = enc('3H好\x1b[6n');
+    handler.output(deltaPayload(seq + BigInt(live.length), live), FrameKind.Output);
+    await settle(10);
+    expect(p.screenText().split('\n').slice(0, 2)).toEqual(['Header', '  好']);
+    // Only the holder answers DSR. Restoring does not invoke client effects.
+    expect(link.written).toHaveLength(1);
+    const end = enc('\x1b[?1002;1006l\x1b[?1049l');
+    handler.output(deltaPayload(seq + BigInt(live.length + end.length), end), FrameKind.Output);
+    expect(p.term!.mouseTracking).toBe(false);
+    expect(lines(p.term!)).toContain('first');
+    expect(lines(p.term!)).toContain('shell');
+  });
+
+  it('retains an emulator across a short disconnect, rejects a hole, and starts over with a checkpoint', async () => {
+    link.held = true;
+    const { p, size } = pane();
+    await loadEmulator();
+    const image = capture('shell\x1b[?1049h\x1b[?1007h\x1b[Hhello');
+    const handler = link.handler!;
+    handler.synchronized!('a');
+    handler.output(snapshotPayload(41n, image, 0, image.bytes.length), FrameKind.Snapshot);
+    link.release!();
+    await settle(10);
+    p.wheel(-1, 1, 1);
+    expect(link.written).toEqual(['\x1b[A']);
+    handler.closed('disconnected');
+    link.connection!(true);
+    expect(link.attaches.at(-1)?.sync).toEqual({ epoch: 'a', seq: '41' });
+    const next = link.handler!;
+    next.synchronized!('a');
+    link.release!();
+    await settle(10);
+    expect(p.canSend()).toBe(false);
+    size.w = 640;
+    observers.forEach((f) => f());
+    expect(p.term!.cols).toBe(100);
+    next.output(deltaPayload(42n, { cols: 80, rows: 25 }), FrameKind.Grid);
+    next.output(deltaPayload(43n, enc('!')), FrameKind.Output);
+    next.output(deltaPayload(43n), FrameKind.Synced);
+    expect(p.term!.cols).toBe(80);
+    expect(lines(p.term!)).toContain('hello!');
+    expect(p.canSend()).toBe(true);
+    next.output(deltaPayload(45n, enc('x')), FrameKind.Output);
+    expect(p.canSend()).toBe(false);
+    expect(link.detached).toEqual([1]);
+    await settle(ATTACH_WAIT);
+    expect(link.attaches.at(-1)?.sync).toBe(true);
+    link.handler!.synchronized!('a');
+    link.handler!.output(snapshotPayload(45n, image, 0, image.bytes.length), FrameKind.Snapshot);
+    link.release!();
+    await settle(10);
+    expect(p.canSend()).toBe(true);
+    expect(lines(p.term!)).toContain('hello');
+  });
+
+  it('rejects a corrupt history tail and never resumes, acknowledges or types into the damaged image', async () => {
+    link.held = true;
+    const { p } = pane();
+    await loadEmulator();
+    const image = capture('old\r\n'.repeat(120) + 'ready');
+    const handler = link.handler!;
+    handler.synchronized!('epoch');
+    link.release!();
+    await settle();
+    handler.output(snapshotPayload(60n, image, 0, image.ready), FrameKind.Snapshot);
+    await settle();
+    expect(p.canSend()).toBe(true);
+    const before = link.acked;
+    const tail = snapshotPayload(60n, image, image.ready, image.bytes.length - image.ready);
+    tail[tail.length - 1] ^= 1;
+    handler.output(tail, FrameKind.Snapshot);
+    handler.output(deltaPayload(61n, enc('x')), FrameKind.Output);
+    p.type('dropped');
+    expect(p.canSend()).toBe(false);
+    expect(link.written).toEqual([]);
+    expect(link.acked).toBe(before);
+    await settle(ATTACH_WAIT);
+    expect(link.attaches.at(-1)?.sync).toBe(true);
+    expect(link.detached).toEqual([1]);
+  });
+
+  it('preserves a pending control sequence across clearing private scrollback and restoring an idle page', async () => {
+    link.held = true;
+    const { p } = pane();
+    await loadEmulator();
+    const image = capture('old\r\n'.repeat(60) + '\x1b[Hone\x1b[2;');
+    const handler = link.handler!;
+    handler.synchronized!('epoch');
+    handler.output(snapshotPayload(6n, image, 0, image.bytes.length), FrameKind.Snapshot);
+    link.release!();
+    await settle();
+    expect(p.clearHistory()).toBe(true);
+    expect(p.scrollbar()?.total).toBe(p.term!.rows);
+    handler.output(deltaPayload(9n, enc('3H!')), FrameKind.Output);
+    await settle();
+    const screen = p.screenText();
+    expect(screen.split('\n')[1]).toBe('ol!');
+    window.dispatchEvent(new Event('pageshow'));
+    await settle();
+    expect(p.screenText()).toBe(screen);
+    expect(link.written).toEqual([]);
+    expect(link.attaches).toHaveLength(1);
+  });
+
+  it('prepends only saved scrollback to a checkpoint, without leaking the previous program’s modes', async () => {
+    setPrelude('a', 't1', enc('before\x1b[?1003h\x1b[?1006h'), 'saved');
+    link.held = true;
+    const { p } = pane();
+    await loadEmulator();
+    const image = capture('after');
+    link.handler!.synchronized!('new');
+    link.handler!.output(snapshotPayload(7n, image, 0, image.bytes.length), FrameKind.Snapshot);
+    link.release!();
+    await settle();
+    expect(lines(p.term!).slice(0, 3)).toEqual(['before', 'saved', 'after']);
+    expect(p.term!.mouseTracking).toBe(false);
+  });
 
   it('kept before it attached, neither attaches nor draws until it is shown', async () => {
     const { p } = pane();
@@ -943,12 +1081,13 @@ describe('a terminal’s pane', () => {
       await loadEmulator();
       expect(link.attaches).toHaveLength(1);
       expect([link.attaches[0].cols, link.attaches[0].rows]).toEqual([15, 25]);
-      // Window widens before remote attach resolves: local term resizes, attach must still send resize on resolve.
+      // The window widens before the attach resolves. The first grid
+      // presented and sent to the remote process must reflect the change.
       setWidth(800); // 100 cols
-      expect(p.term!.cols).toBe(100);
       expect(link.resized).toEqual([]);
       link.release!();
       await settle(20);
+      expect(p.term!.cols).toBe(100);
       expect(link.resized).toContainEqual([100, 25]);
 
       // 2. Collapsing to zero width and restoring to the exact same width forces a resize & redraw.

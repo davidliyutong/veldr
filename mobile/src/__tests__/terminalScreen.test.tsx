@@ -27,6 +27,8 @@ vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts
 vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
 import { forgetClientScope, setClientScope } from '@workspace/client-core/clientScope';
+import { capture } from '@workspace/terminal/testing/paneLink';
+import { FrameKind, deltaPayload, snapshotPayload } from '@workspace/terminal/protocol';
 import { paneHandle } from '@workspace/terminal/panes';
 import { tooltipText } from '@workspace/ui/testing';
 import { t } from '../i18n/index.ts';
@@ -70,7 +72,8 @@ function typed(): string[] {
 /** Answers what the view sends that waits for no one (acks, answers, sizes). */
 function settle(): void {
   for (const s of fake.sent)
-    if (['terminal.ack', 'terminal.answer', 'terminal.resize', 'terminal.input', 'terminal.unsubscribe'].includes(s.op)) s.resolve({});
+    if (['terminal.ack', 'terminal.answer', 'terminal.resize', 'terminal.facts', 'terminal.input', 'terminal.unsubscribe'].includes(s.op))
+      s.resolve({});
 }
 
 const flush = async (ms = 0) => {
@@ -173,10 +176,46 @@ afterEach(() =>
 );
 
 describe('a terminal another client sizes', () => {
+  it('restores an idle program and resumes it after a transport change without retrying input', async () => {
+    const ta = await mount();
+    const image = capture('shell\x1b[?1049h\x1b[HREADY\x1b[?1;2004h\x1b[2;', 100, 30);
+    const checkpoint = snapshotPayload(17n, image, 0, image.bytes.length);
+    const deliver = (kind: number, data: Uint8Array) =>
+      fake.emit({ v: 1, event: 'terminal.output', data: { machineId: M, terminal: T, s: 7, kind, data } });
+    const connect = () => {
+      const sub = fake.sent.find((s) => s.op === 'terminal.subscribe')!;
+      fake.emit({ v: 1, event: 'terminal.attached', data: { machineId: M, terminal: T, s: 7, epoch: 'a' } });
+      sub.resolve({ stream: 7 });
+      return sub.params.sync;
+    };
+    await act(async () => {
+      expect(connect()).toBe(true);
+      deliver(FrameKind.Snapshot, checkpoint);
+    });
+    await flush(50);
+    expect(paneHandle(M, T)?.screenText()).toMatch(/^READY/);
+    expect(fake.sent.find((s) => s.op === 'terminal.ack')?.params.n).toBe(checkpoint.length);
+    key(ta, { key: 'ArrowUp', code: 'ArrowUp' });
+    await flush(20);
+    expect(typed()).toEqual(['\x1bOA']);
+    await act(async () => fake.disconnect('wifi_drop'));
+    fake = createFakeLink();
+    await act(async () => ops.attachLink(fake.link));
+    await flush(100);
+    await act(async () => {
+      expect(connect()).toEqual({ epoch: 'a', seq: '17' });
+      deliver(FrameKind.Output, deltaPayload(20n, enc('3H!')));
+      deliver(FrameKind.Synced, deltaPayload(20n));
+    });
+    await flush(50);
+    expect(paneHandle(M, T)?.screenText()).toMatch(/^READY\n  !/);
+    expect(typed()).toEqual([]);
+  });
+
   it('attaches without a size, shows it at the core’s size and never resizes it', async () => {
     await mount();
     const sub = fake.sent.find((s) => s.op === 'terminal.subscribe')!;
-    expect(sub.params).toEqual({ machineId: M, terminal: T, cols: 0, rows: 0, history: attachHistoryLines() });
+    expect(sub.params).toEqual({ machineId: M, terminal: T, cols: 0, rows: 0, history: attachHistoryLines(), sync: true });
     await attach(7, '\x1b[32mready\x1b[0m\r\n$ ');
     expect(paneHandle(M, T)?.screenText()).toContain('ready');
     // Drawn output is acknowledged, all of it.
@@ -194,6 +233,7 @@ describe('a terminal another client sizes', () => {
     });
     await flush(50);
     expect(fake.sent.some((s) => s.op === 'terminal.resize')).toBe(false);
+    expect(fake.sent.some((s) => s.op === 'terminal.facts')).toBe(false);
     // The host is the grid in cells: 80 columns of the size that fits the width.
     const host = container!.querySelector<HTMLElement>('.m-term-host')!;
     expect(Number.parseFloat(host.style.width)).toBeLessThanOrEqual(844);
@@ -208,6 +248,7 @@ describe('a terminal another client sizes', () => {
     // 13 px text: cells of 8 × 16 in 390 × 600.
     const sizes = () => fake.sent.filter((s) => s.op === 'terminal.resize').map((s) => [s.params.cols, s.params.rows]);
     expect(sizes()).toEqual([[48, 37]]);
+    expect(fake.sent.find((s) => s.op === 'terminal.facts')?.params).toMatchObject({ s: 7, display: { cell: [8, 16] } });
     await act(async () => setFitted(terminalViewKey(M, T), false));
     await flush(50);
     expect(sizes()).toEqual([

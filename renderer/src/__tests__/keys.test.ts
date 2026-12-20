@@ -95,7 +95,7 @@ describe('keybindings', () => {
           selected: 0,
           tabs: Array.from({ length: count }, (_, i) => {
             const terminal = 't' + (i + 1);
-            return { focused: terminal, root: { terminal } };
+            return { id: terminal, focused: terminal, root: { terminal } };
           }),
         },
       ],

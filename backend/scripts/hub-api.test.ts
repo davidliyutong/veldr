@@ -21,7 +21,6 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     expect(routePaths.has('/api/ui/config')).toBe(false);
     expect(routePaths.has('/api/ui/settings')).toBe(false);
     expect(routePaths.has('/api/ui/keybindings')).toBe(false);
-    expect(routePaths.has('/api/ui/web-apps')).toBe(false);
     expect(routePaths.has('/*')).toBe(false);
 
     // Includes backend routes, devices, proxies, and WS endpoints

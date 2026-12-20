@@ -315,6 +315,7 @@ describe('a native browser view lifecycle', () => {
             tabs: [
               ...ws.tabs,
               {
+                id: 'p2',
                 root: { view: { id: 'p2', plugin: 'browser', kind: 'page', url: 'http://localhost:3000/two', m: 'a', port: 3000 } },
                 focused: 'view:p2',
               },

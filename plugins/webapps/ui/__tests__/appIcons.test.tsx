@@ -38,7 +38,7 @@ import {
   withAppSaved,
   type WebApp,
 } from '../webApps';
-import { WebAppsSidebar } from '../WebAppsSidebar';
+import { WebAppsPanel } from '../WebAppsPanel';
 import { WebAppsSettings } from '../WebAppsSettings';
 import { useDialog } from '@workspace/ui/dialogState';
 import { webAppFixture, fakeBrowserApi, flush } from '../../../browser/ui/__tests__/browserHarness';
@@ -130,7 +130,7 @@ describe('Web App icons in the UI', () => {
       deletedProfiles: {},
     });
     followAppIcons();
-    const el = await fixture.render(createElement(WebAppsSidebar));
+    const el = await fixture.render(createElement(WebAppsPanel));
     await flush();
     expect(el.querySelector<HTMLImageElement>('[data-testid="webapp-launch-chat"] img')?.getAttribute('src')).toBe(pngUrl());
     expect(el.querySelector('[data-testid="webapp-launch-mail"] svg.lucide-mail')).not.toBeNull();
@@ -191,7 +191,7 @@ describe('one user agent per profile', () => {
   });
 
   it('the settings: the user agent is fixed for the Default profile and saved for every app of a profile', async () => {
-    const calls = fakeBrowserApi();
+    fakeBrowserApi();
     useWebApps.setState({ digest: 'test-digest', apps: [chat, mail, docs], profiles: [WORK], loaded: true, rev: 1, deletedProfiles: {} });
     const el = await fixture.render(createElement(WebAppsSettings, { visit: 1, section: () => null }));
     await flush();
@@ -218,8 +218,7 @@ describe('one user agent per profile', () => {
     await flush();
     await act(async () => el.querySelector<HTMLButtonElement>('[data-testid="webapps-icon-rocket"]')!.click());
     await flush();
-    const put = calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/api/ui/web-apps')).at(-1);
-    expect((put?.body as { apps: WebApp[] }).apps).toEqual([
+    expect(fixture.desktop.catalogSaves.at(-1)?.apps).toEqual([
       { id: 'chat', name: 'Chat', url: 'https://chat.example.com/', profile: 'work' },
       { id: 'mail', name: 'Mail', url: 'https://mail.example.com/', profile: 'work' },
       { id: 'docs', name: 'Docs', url: 'https://docs.example.com/', profile: 'work', icon: { kind: 'lucide', name: 'rocket' } },
@@ -227,7 +226,7 @@ describe('one user agent per profile', () => {
   });
 
   it('deleting a profile moves its apps to Default without a user agent, keeping their icons', async () => {
-    const calls = fakeBrowserApi();
+    fakeBrowserApi();
     useWebApps.setState({
       digest: 'test-digest',
       apps: [{ ...chat, icon: { kind: 'image', data: pngUrl() } }, docs],
@@ -242,8 +241,7 @@ describe('one user agent per profile', () => {
     expect(dlg?.kind).toBe('confirm');
     if (dlg?.kind === 'confirm') await act(async () => dlg.resolve(true));
     expect(await done).toBe(true);
-    const put = calls.find((c) => c.method === 'PUT');
-    expect((put?.body as { apps: WebApp[] }).apps[0]).toEqual({
+    expect(fixture.desktop.catalogSaves[0]?.apps[0]).toEqual({
       id: 'chat',
       name: 'Chat',
       url: 'https://chat.example.com/',

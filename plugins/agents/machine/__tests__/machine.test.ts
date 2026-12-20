@@ -20,7 +20,15 @@ import { AgentError } from '../../../../backend/kernel/machines/transport/sessio
 import type { ProcSource } from '../../../../backend/machine/agents/procs.ts';
 import { Resolver } from '../../../../backend/machine/agents/sessions.ts';
 import { machineOf, rig, until, type Rig } from '../../../../backend/machine/testing.ts';
-import { MAX_CWD, agentsMachine, candidatesOf, chooseSession, resolveSession, type AgentsMachineOptions } from '../index.ts';
+import {
+  MAX_CWD,
+  agentsMachine,
+  candidatesOf,
+  chooseSession,
+  recoveryCandidates,
+  resolveSession,
+  type AgentsMachineOptions,
+} from '../index.ts';
 import { SessionChoices } from '../choices.ts';
 import type { SessionResolver } from '../detector.ts';
 import { agentsProtocol } from '../../protocol.ts';
@@ -119,6 +127,22 @@ describe('resolve', () => {
     }
   });
 
+  test('a second storage root cannot silently change the target of a resume', async () => {
+    const home = (await newRig()).home;
+    const res = new Resolver({ home });
+    try {
+      const req = { kind: 'claude', session: CLAUDE_SESSION, cwd: VECTOR_CWD };
+      const seed = (root: string) =>
+        write(posix.join(home, root, 'projects/p', CLAUDE_SESSION + '.jsonl'), vectorLines('claude-2.1.330-tools'));
+      seed('.claude');
+      expect(await resolveSession(res, req)).toEqual({ ok: true });
+      seed('.config/claude');
+      expect((await resolveSession(res, req)).ok).toBe(false);
+    } finally {
+      res.close();
+    }
+  });
+
   // The resolver keeps what it found between requests: a transcript
   // removed after it was located is not found again.
   test('one resolver for the agent', async () => {
@@ -170,21 +194,41 @@ describe('choosing a session', () => {
       [sid(2), 'recent', 'Fix the login bug'],
     ]);
     expect(JSON.stringify(got)).not.toContain(home);
+    const recover = (cwd: string) => recoveryCandidates(res, { kind: 'codex', cwd }, new AbortController().signal);
+    expect((await recover(VECTOR_CWD)).candidates.map((c) => c.id)).toEqual([sid(1), sid(2)]);
+    expect((await recover('/other')).candidates).toEqual([]);
+    expect((await recover('relative')).code).toBe(TranscriptCode.BadRequest);
 
-    expect(await chooseSession(res, choices, { terminal: 't2', session: sid(1) })).toEqual({ ok: false, code: ChoiceCode.Unknown });
-    expect(await chooseSession(res, choices, { terminal: 't1', session: 'ses_abcdef' })).toEqual({
+    expect(await chooseSession(res, choices, { generation: got.generation!, terminal: 't2', session: sid(1) })).toEqual({
+      ok: false,
+      code: ChoiceCode.Unknown,
+    });
+    expect(await chooseSession(res, choices, { generation: got.generation!, terminal: 't1', session: 'ses_abcdef' })).toEqual({
       ok: false,
       code: TranscriptCode.BadRequest,
     });
-    expect(await chooseSession(res, choices, { terminal: 't1', session: sid(9) })).toEqual({ ok: false, code: TranscriptCode.NotFound });
+    expect(await chooseSession(res, choices, { generation: got.generation!, terminal: 't1', session: sid(9) })).toEqual({
+      ok: false,
+      code: TranscriptCode.NotFound,
+    });
     expect(choices.choice('t1')).toBeUndefined();
-    expect(await chooseSession(res, choices, { terminal: 't1', session: sid(2) })).toEqual({ ok: true });
+    expect(await chooseSession(res, choices, { generation: got.generation!, terminal: 't1', session: sid(2) })).toEqual({ ok: true });
     expect(choices.choice('t1')).toMatchObject({ kind: 'codex', pid: 100, start, session: sid(2) });
-    expect(await chooseSession(res, choices, { terminal: 't1', session: '' })).toEqual({ ok: true });
+    expect(await chooseSession(res, choices, { generation: got.generation!, terminal: 't1', session: '' })).toEqual({ ok: true });
     expect(choices.choice('t1')?.session).toBe('');
+    procs.start = async (pid) => (pid === 100 ? start + 1 : null);
+    expect(await chooseSession(res, choices, { generation: got.generation!, terminal: 't1', session: sid(1) })).toEqual({
+      ok: false,
+      code: ChoiceCode.Gone,
+    });
+    const afterReuse = await candidatesOf(res, choices, { terminal: 't1' });
+    expect(afterReuse.generation).not.toBe(got.generation);
     // The process is gone.
     choices.follow('t1', 'codex', { pid: 101, argv: ['codex'], cwd: VECTOR_CWD });
-    expect(await chooseSession(res, choices, { terminal: 't1', session: sid(1) })).toEqual({ ok: false, code: ChoiceCode.Gone });
+    expect(await chooseSession(res, choices, { generation: got.generation!, terminal: 't1', session: sid(1) })).toEqual({
+      ok: false,
+      code: ChoiceCode.Gone,
+    });
     expect(await candidatesOf(res, choices, { terminal: 't1' })).toEqual({ kind: 'codex', candidates: [], code: ChoiceCode.Gone });
     res.close();
   });

@@ -168,7 +168,7 @@ describe('runMenuCommand', () => {
       return L.focusPane(L.pinTab(both, 'wwwwwwww', 0, true), 't3');
     });
     await settle();
-    expect(hub.layout('m')!.workspaces[0].selected).toBe(1);
+    expect(hub.model.layout('m')!.workspaces[0].selected).toBe(1);
     const tick = closeClock();
     // Repeats close the second tab, then stop at the pinned one.
     runMenuCommand('pane.close');

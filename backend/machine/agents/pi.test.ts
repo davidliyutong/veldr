@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { appendFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { SessionFrom, TranscriptCode } from '#shared/proto/agentproto/index.ts';
+import { sessionCandidates } from '../../../plugins/agents/machine/candidates.ts';
 import { sid, TestEnv } from './testing.ts';
 import { tailOneTranscript } from '../../../plugins/agents/machine/transcript.ts';
 
@@ -39,6 +40,11 @@ test('Pi checks the file and header UUID, ignores links and waits for LF', async
     const target = e.write('other', header() + message + '\n', e.now + 5000);
     symlinkSync(target, other.replace('stamp_', 'link_'));
     expect(await e.r.describe('pi', id)).toEqual({ cwd: '/work/project', started: Date.parse('2026-11-15T10:00:00Z') });
+    const candidates = (pid: number, cwd = '/work/project') =>
+      sessionCandidates(e.r, 'pi', { pid, argv: ['pi'], cwd }, new AbortController().signal);
+    expect((await candidates(0)).map((c) => c.id)).toEqual([id]);
+    expect(await candidates(0, '/other')).toEqual([]);
+    expect(await candidates(42)).toEqual([]);
     const first = await tailOneTranscript(e.r, ref);
     expect(first.events).toEqual([]);
     expect(first.next).toBe(Buffer.byteLength(header()));

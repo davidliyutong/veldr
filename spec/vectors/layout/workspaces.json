@@ -18,7 +18,6 @@
   ],
   "changed": true,
   "expected": {
-    "version": 2,
     "workspaces": [
       { "id": "w3", "name": "three", "cwd": "/c", "tabs": [{ "root": { "terminal": "t1" }, "focused": "t1" }], "selected": 0 }
     ],

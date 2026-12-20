@@ -7,7 +7,7 @@
 // agent message, which notifications and sounds follow. A turn that ended
 // (done) counts as seen (idle) once a client has the terminal focused, and
 // that outlives the terminal core through a label. What the hub knows of
-// the agents outlives their detection: its end tells nobody anything, and
+// the agents outlives their detection: only the session binding expires, and
 // an agent is told gone (agent_left) only once the hub found it no more.
 import { setTimeout as delay } from 'node:timers/promises';
 import { validSessionIdFor } from '../../../backend/plugin-api/agents.ts';
@@ -54,11 +54,11 @@ const sessionStatusOf = (s: unknown): SessionStatus | undefined =>
  * an agent. */
 export function checkSession(ev: DetectEvent): DetectEvent {
   const out: DetectEvent = { terminal: ev.terminal, agent: ev.agent, status: ev.status };
-  if (ev.agent && validSessionIdFor(ev.agent, ev.session ?? '') && SOURCES.has(ev.session_source ?? '')) {
+  if (ev.agent && sessionStatusOf(ev.session_status)) {
+    out.session_status = ev.session_status;
+  } else if (ev.agent && validSessionIdFor(ev.agent, ev.session ?? '') && SOURCES.has(ev.session_source ?? '')) {
     out.session = ev.session;
     out.session_source = ev.session_source;
-  } else if (ev.agent && sessionStatusOf(ev.session_status)) {
-    out.session_status = ev.session_status;
   }
   return out;
 }
@@ -172,7 +172,7 @@ export class Agents {
   }
 
   /** The detection of the machine's agents ended: what is known of each
-   * stands, unconfirmed, and nobody is told. While the hub goes on
+   * keeps its status but loses its session binding. While the hub goes on
    * observing the machine (observing: the connection or the detect stream
    * was lost, the sessions switched), the agents not confirmed within
    * agentsStaleMs of the first such end are gone; when it stopped observing
@@ -182,7 +182,15 @@ export class Agents {
     clearTimeout(this.grace);
     this.grace = undefined;
     this.pending.clear();
-    for (const addr of this.byTerminal.keys()) this.unconfirmed.add(addr);
+    for (const [addr, prev] of this.byTerminal) {
+      this.unconfirmed.add(addr);
+      if (!prev.session && !prev.session_status) continue;
+      // Status survives the observation gap. Write authority does not.
+      const next: KnownAgent = { terminal: addr, agent: prev.agent, status: prev.status, since: prev.since };
+      this.byTerminal.set(addr, next);
+      this.merge(addr);
+      this.host.broadcast(this.message(next));
+    }
     if (!observing) {
       clearTimeout(this.stale);
       this.stale = undefined;

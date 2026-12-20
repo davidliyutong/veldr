@@ -7,7 +7,7 @@ import {
   startMachineRename,
   removeMachines,
 } from '../plugin-host/machineSidebar';
-import { memo, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Bell, BellOff, ChevronDown, ChevronRight, Ellipsis, FolderPlus, ServerPlus, Settings, X } from 'lucide-react';
 import { RenameField } from './RenameField';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
@@ -15,8 +15,7 @@ import { terms, useTerms } from '../state/terms';
 import * as L from '../core/layout';
 import { actions, attentionList, workspaceStatus, workspaceTitle } from '../actions';
 import { coreVersion, machineCodeText, failureText, machineStatusLabel, shortPath, type MachineState } from '../lib/machine';
-import { useSidebarSections, useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugin-host/registry';
-import { PluginBoundary } from '../plugin-host/PluginBoundary';
+import { useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugin-host/registry';
 import { StatusDot } from '@workspace/session-views/components/StatusDot';
 import { t } from '../i18n';
 import { commandLabel, runCommand } from '../commands/keymap';
@@ -51,6 +50,7 @@ import { agentOfKey, useSidebarPick, useSwipe, workspaceKey } from '../commands/
 import { isMac } from '@workspace/input/keys';
 import { DragClass } from '../workbench/drag';
 import { Inbox } from '../attention/inbox';
+import { SidebarPanels } from './SidebarPanels';
 
 const MACHINES: MultiScope = { kind: 'machine' };
 /** The workspace a machine's layout selects (its wsKey), which starts a
@@ -276,7 +276,7 @@ export const Sidebar = memo(function Sidebar() {
           </div>
         )}
       </div>
-      <SidebarPluginSections />
+      <SidebarPanels />
       <SidebarSwitcher root={root} />
       {dropOn && <div className="sidebar-drop">{t('sidebar.dropFolders', { machine: dropOn })}</div>}
       <SidebarResizer />
@@ -358,27 +358,6 @@ function workspaceBatch(keys: string[]): ActionBarItem[] {
     },
   ];
 }
-
-/** Collapsible plugin sections rendered at the bottom of the left sidebar
- * (`PluginDef.sidebar`). */
-const SidebarPluginSections = memo(function SidebarPluginSections() {
-  const sections = useSidebarSections();
-  if (!sections.length) return null;
-  return (
-    <div className="sidebar-plugins">
-      {sections.map(({ plugin, section }) => {
-        const Section = section.component;
-        return (
-          <PluginBoundary key={`${plugin.id}:${section.id}`} plugin={t(plugin.title)} pluginId={plugin.id} compact>
-            <Suspense fallback={null}>
-              <Section />
-            </Suspense>
-          </PluginBoundary>
-        );
-      })}
-    </div>
-  );
-});
 
 /** The note a swipe through the left sidebar shows under the list
  * (swipe.ts), while the agent or workspace row picked is marked and

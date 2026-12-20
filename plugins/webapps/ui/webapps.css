@@ -1,44 +1,9 @@
-/* ---------- Web Apps sidebar section ---------- */
-.webapps-sidebar {
+/* ---------- Web Apps panel ---------- */
+.webapps-panel,
+.webapps-panel-list {
   display: flex;
   flex-direction: column;
   min-height: 0;
-}
-/* Its title row, as a panel header's: the title, then "+", Select and "⋯". */
-.webapps-sidebar-head {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 6px 2px 4px;
-}
-.webapps-sidebar-toggle {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  border: none;
-  background: transparent;
-  color: inherit;
-  padding: 2px 4px;
-  cursor: pointer;
-  text-align: left;
-}
-.webapps-sidebar-toggle .section-title {
-  padding: 4px 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.webapps-sidebar-new {
-  display: inline-flex;
-  flex: none;
-}
-.webapps-sidebar-list {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding-bottom: 6px;
 }
 /* A row's content (the kit's List draws the row): the App's mark, its
    name, where it is, and a dot while a tab shows it. */

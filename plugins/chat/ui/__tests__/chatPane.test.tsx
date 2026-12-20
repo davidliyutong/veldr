@@ -200,7 +200,7 @@ describe('the chat pane', () => {
     await act(async () => pill.click());
     await tick();
     // The origin's pane (a tab of the workspace) is the focused one.
-    expect(L.focusedPane(hub.layout('m')!)).toBe(L.viewKey(view(B).id));
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe(L.viewKey(view(B).id));
     // Its origin gone, the pill leads nowhere.
     await act(async () => applyStates('m', [st(A, { title: 'why?', sideOf: B })], true));
     expect(q('.pane-header button[data-chat-side]')).toBeNull();
@@ -587,8 +587,8 @@ describe('the chat pane', () => {
             name: 'one',
             cwd: '/src',
             tabs: [
-              { root: { view: codexView }, focused: L.viewKey(codexView.id) },
-              { name: 'My Review', root: { view: agyView }, focused: L.viewKey(agyView.id) },
+              { id: 'codex', root: { view: codexView }, focused: L.viewKey(codexView.id) },
+              { id: 'agy', name: 'My Review', root: { view: agyView }, focused: L.viewKey(agyView.id) },
             ],
             selected: 1,
           },
@@ -907,7 +907,7 @@ describe('the Chats panel', () => {
     await ui.renderAsync(panel());
     await act(async () => rowOf('in a pane').click());
     await tick();
-    const ws = () => hub.layout('m')!.workspaces[0];
+    const ws = () => hub.model.layout('m')!.workspaces[0];
     expect(ws().selected).toBe(1);
     expect(ws().tabs).toHaveLength(2);
     await act(async () => rowOf('no pane').click());

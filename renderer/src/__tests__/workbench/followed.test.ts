@@ -49,7 +49,6 @@ describe('followed machines', () => {
   it('clears a removed selection in the same publication as the machine list', () => {
     const s = useStore.getState();
     s.setMachines([machine('a', 'ready')]);
-    s.setWorkspace('ws');
     const stale: string[] = [];
     const off = useStore.subscribe((x) => {
       if (x.machineId && !x.machines[x.machineId]) stale.push(x.machineId);
@@ -58,7 +57,6 @@ describe('followed machines', () => {
       s.setMachines([]);
       expect(stale).toEqual([]);
       expect(useStore.getState().machineId).toBeUndefined();
-      expect(useStore.getState().workspaceId).toBeUndefined();
       s.setMachines([machine('a', 'ready')]);
       s.setMachines([machine('b', 'ready')]);
       expect(useStore.getState().machineId).toBe('b');

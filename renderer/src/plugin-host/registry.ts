@@ -31,7 +31,6 @@ import {
   type PanelDef,
   type PaneViewDef,
   type PluginDef,
-  type SidebarSectionDef,
   type TerminalOverlayDef,
   type TerminalOverlayProps,
   type UnopenedAgent,
@@ -166,7 +165,11 @@ export function sectionPlugin(
 
 export { PluginBoundary as PluginSettingsBoundary, type PluginBoundaryProps as PluginSettingsBoundaryProps };
 
-export const activePanels = (machine?: string): PanelDef[] => activePlugins(machine).flatMap((p) => p.panels ?? []);
+/** A plugin's panels this window can show (PanelDef.available). */
+const panelsHere = (p: PluginDef): PanelDef[] =>
+  (p.panels ?? []).filter((panel) => !panel.available || safeInvoke(p.id, `panels.${panel.id}.available`, () => panel.available!(), false));
+
+export const activePanels = (machine?: string): PanelDef[] => activePlugins(machine).flatMap(panelsHere);
 
 // Bind a menu item to the original plugin registration. A new
 // registration can reuse both the panel id and the definition object.
@@ -221,7 +224,7 @@ export function useEditorPreview(machine: string, path: string) {
 
 export function usePanels(): PanelDef[] {
   const machine = useStore((s) => s.machineId);
-  return useActivePlugins(machine).flatMap((p) => p.panels ?? []);
+  return useActivePlugins(machine).flatMap(panelsHere);
 }
 
 /** Reactive hook of overlays contributed by active (non-suspended) plugins. */
@@ -308,11 +311,6 @@ export const TerminalOverlays = memo(function TerminalOverlays(props: TerminalOv
     ),
   );
 });
-
-/** Left-sidebar sections registered by active plugins. */
-export function useSidebarSections(): Array<{ plugin: PluginDef; section: SidebarSectionDef }> {
-  return useActivePlugins().flatMap((plugin) => (plugin.sidebar ?? []).map((section) => ({ plugin, section })));
-}
 
 /** WorkspaceDialog form sections registered by active plugins. */
 export function useWorkspaceDialogSections(): Array<{ plugin: PluginDef; section: WorkspaceDialogSectionDef }> {

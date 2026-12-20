@@ -14,7 +14,7 @@
 //
 // A session the user chose for a terminal (choices.ts) is taken over
 // the resolver's heuristics until the process changes, the agent's own
-// process names a session (argv, pid, fd, hook), or a session of the
+// process names a session (pid, fd), or a session of the
 // directory starts that was not there when the choice was made.
 //
 // Every event of an agent carries the session last found, so an event
@@ -32,7 +32,8 @@ import {
 } from '../../../backend/shared/proto/agentproto/index.ts';
 import type { AttachParams, Foreground, Notification, Output, Status, Terminal } from '../../../backend/shared/proto/hc/index.ts';
 import { NO_SESSION, clean, type Found, type Proc, type ResolutionResult } from '../../../backend/machine/agents/sessions.ts';
-import type { SessionChoices } from './choices.ts';
+import { TextMatcher } from './textMatch.ts';
+import { sameProc, type SessionChoices } from './choices.ts';
 import { identify } from './detect/identify.ts';
 import { manifestFor } from './detect/manifests.ts';
 import { TRACKER_TIMING, Tracker, type TrackerTiming } from './detect/tracker.ts';
@@ -131,6 +132,8 @@ interface Watched {
   /** A choice of the user's for the terminal was made or ended since the
    * follower last looked. */
   chosen?: boolean;
+  matcher?: TextMatcher;
+  generation?: object;
 }
 
 /** A wake-up that is remembered once when nobody waits for it. */
@@ -170,13 +173,6 @@ export function watchable(r: Terminal): boolean {
   return r.state === 'live' && !!r.foreground && !hidden(r.name ?? '', (r.labels ?? {})[HIDDEN_LABEL] ?? '');
 }
 
-const sameProc = (a: { pid: number; argv: readonly string[] | null } | null, b: { pid: number; argv: readonly string[] | null } | null) => {
-  if (!a || !b) return a === b;
-  const x = a.argv ?? [];
-  const y = b.argv ?? [];
-  return a.pid === b.pid && x.length === y.length && x.every((v, i) => v === y[i]);
-};
-
 /** The state a terminal's program reported itself (OSC 7501); "" for
  * none. */
 const stateOf = (r: Terminal): string => (typeof r.status?.state === 'string' ? r.status.state : '');
@@ -210,6 +206,8 @@ export interface DetectorOptions {
   /** The users' choices of sessions, and what the actions need to know of
    * the agents followed (shared by the node's detect streams). */
   choices?: SessionChoices;
+  roots?: (kind: string, p: Proc, signal: AbortSignal) => Promise<string[]>;
+  recommend?: (matcher: TextMatcher, kind: string, p: Proc, signal: AbortSignal) => Promise<string | undefined>;
   /** Ends every follower. */
   signal: AbortSignal;
   clock?: Clock;
@@ -222,6 +220,8 @@ export class Detector {
   private readonly send: (ev: DetectEvent) => void;
   resolver: SessionResolver | undefined;
   private readonly choices: SessionChoices | undefined;
+  private readonly roots: DetectorOptions['roots'];
+  private readonly recommend: DetectorOptions['recommend'];
   private readonly offChoices: () => void;
   private readonly signal: AbortSignal;
   private readonly clock: Clock;
@@ -238,6 +238,8 @@ export class Detector {
     this.send = o.send;
     this.resolver = o.resolver;
     this.choices = o.choices;
+    this.roots = o.roots;
+    this.recommend = o.recommend;
     this.offChoices =
       o.choices?.on((terminal) => {
         const w = this.terms.get(terminal);
@@ -262,6 +264,7 @@ export class Detector {
   /** Applies one notification of the terminal core's subscription. */
   event(n: Notification): void {
     if (n.method === 'missed') {
+      for (const w of this.terms.values()) this.resetScreen(w);
       this.resync(n.terminals ?? []);
       return;
     }
@@ -305,6 +308,7 @@ export class Detector {
         this.update(n.terminal, (r) => (r.title = typeof data.title === 'string' ? data.title : ''));
         break;
       case 'size':
+        this.resetScreen(this.terms.get(n.terminal));
         this.update(n.terminal, (r) => {
           r.cols = typeof data.cols === 'number' ? data.cols : 0;
           r.rows = typeof data.rows === 'number' ? data.rows : 0;
@@ -367,6 +371,7 @@ export class Detector {
     w.stop = null;
     w.wake = null;
     w.screenWake = undefined;
+    w.matcher = undefined;
     w.session = NO_SESSION;
     w.sessionStatus = undefined;
     if (clear) this.send({ terminal: addr, agent: '', status: '' });
@@ -395,6 +400,11 @@ export class Detector {
       return;
     }
     if (!agent) return;
+    if (!sameProc(before, fg)) {
+      this.followed(addr, w);
+      this.setSession(addr, w, w.tracker!, NO_SESSION);
+      w.wake?.poke();
+    }
     const state = stateOf(w.rec);
     const reported = w.tracker!.selfReported();
     if (state !== '' || reported) {
@@ -412,21 +422,18 @@ export class Detector {
       w.output++;
       w.screenWake?.poke();
     }
-    if (!sameProc(before, fg)) {
-      this.followed(addr, w);
-      w.wake?.poke();
-    }
   }
 
   /** Tells the choices which process the agent of w runs now (for an
    * agent whose session is followed); a choice made for another process
    * ends. */
   private followed(addr: string, w: Watched): void {
-    if (!this.choices || !this.resolver || !hasSessions(w.agent) || !watchable(w.rec)) return;
+    if (!this.resolver || !hasSessions(w.agent) || !watchable(w.rec)) return;
+    w.generation = {};
+    if (this.recommend) w.matcher = new TextMatcher();
+    if (!this.choices) return;
     const fg = w.rec.foreground!;
     this.choices.follow(addr, w.agent, { pid: fg.pid, argv: [...(fg.argv ?? [])], cwd: fg.cwd });
-    const c = this.choices.choice(addr);
-    if (c && c.pid !== fg.pid) this.choices.drop(addr, c);
   }
 
   private start(addr: string, w: Watched, agent: string): void {
@@ -470,32 +477,50 @@ export class Detector {
     });
   }
 
+  private resetScreen(w?: Watched): void {
+    if (w?.matcher) w.matcher = new TextMatcher();
+  }
+
+  private mayMatch(addr: string, w: Watched): boolean {
+    return (
+      !!w.matcher &&
+      !EXACT_SESSION_SOURCES.has(w.session.source) &&
+      w.session.source !== SessionFrom.User &&
+      w.sessionStatus !== SessionStatus.Declined &&
+      !this.choices?.choice(addr)
+    );
+  }
+
   /** Reads the screen of terminal addr while tracker's agent runs there:
    * every pollMs when output arrived since the last read, every
    * idleRecheckMs while an idle reading waits for confirmation, never
-   * during the startup grace or while the program reports its own
-   * status. */
+   * during the startup grace. Self-reports suppress status detection;
+   * only new output can warrant a read for session matching then. */
   private async follow(addr: string, w: Watched, tracker: Tracker, wake: Wake, signal: AbortSignal): Promise<void> {
     const cols = Math.max(w.rec.cols ?? 0, 1);
     const rows = Math.max(w.rec.rows ?? 0, 1);
     let always = false;
+    let newOutput = false;
     try {
       const { stream } = await this.core.attach({ terminal: addr, cols, rows, observe: true }, { signal });
       void (async () => {
         try {
           for (;;) {
             const o = await stream.recv(signal);
-            if (o === null) return;
+            if (o === null || signal.aborted) return;
+            if (!('data' in o) || o.kind !== undefined) this.resetScreen(w);
             if ('data' in o && o.data.length > 0) {
               stream.ack(o.data.length);
               w.output++;
-              if (!tracker.selfReported()) wake.poke();
+              newOutput = true;
+              if (!tracker.selfReported() || this.mayMatch(addr, w)) wake.poke();
             }
           }
         } catch {
           // ended
         } finally {
           stream.close();
+          if (!signal.aborted) this.resetScreen(w);
           always = true;
           wake.poke();
         }
@@ -508,15 +533,18 @@ export class Detector {
     const t = this.timing;
     let next = this.clock.now() + (tracker.graceLeft(this.clock.now()) || t.pollMs);
     while (!signal.aborted) {
-      if (tracker.selfReported() || (!tracker.pending() && !always && read === w.output)) {
+      if (tracker.selfReported() ? !newOutput || !this.mayMatch(addr, w) : !tracker.pending() && !always && read === w.output) {
         await this.sleep(undefined, 'screen', signal, wake);
         continue;
       }
       const now = this.clock.now();
       const wait = Math.max(tracker.graceLeft(now), next - now);
       if (wait > 0 && (await this.sleep(wait, 'screen', signal)) === 'abort') return;
-      if (tracker.selfReported()) continue;
+      const match = this.mayMatch(addr, w) ? w.matcher : undefined;
+      if (tracker.selfReported() && (!match || !newOutput)) continue;
+      newOutput = false;
       read = w.output;
+      const generation = w.generation;
       let text: string;
       try {
         const sig = AbortSignal.any([signal, AbortSignal.timeout(this.timing.readMs)]);
@@ -524,10 +552,17 @@ export class Detector {
         text = typeof res?.text === 'string' ? res.text : '';
       } catch {
         if (signal.aborted) return;
+        this.resetScreen(w);
         next = this.clock.now() + t.pollMs;
         continue;
       }
       if (w.tracker !== tracker) return; // another agent took over meanwhile
+      if (generation !== w.generation) continue;
+      if (match && match === w.matcher && this.mayMatch(addr, w)) match.observe(text, this.clock.now());
+      if (tracker.selfReported()) {
+        next = this.clock.now() + t.pollMs;
+        continue;
+      }
       const [status, changed] = tracker.observe(this.clock.now(), { screen: text, title: w.rec.title ?? '' });
       next = this.clock.now() + (tracker.pending() ? t.idleRecheckMs : t.pollMs);
       if (changed) {
@@ -554,17 +589,31 @@ export class Detector {
     const t = this.timing;
     const poll = byId(kind)?.transcript === 'claude' ? t.claudeStampMs : t.codexStampMs;
     let last: Found = NO_SESSION; // the session of proc, as last found
-    let proc: Proc | null = null; // the process resolve last ran for
+    let resolvedGeneration: object | undefined;
+    let started: number | null | undefined;
+    const startOf = (p: Proc) => this.resolver!.startOf?.(p.pid).catch(() => null);
     let stamp = ''; // the stamp taken before that resolve
     let fails = 0; // resolves in a row that found nothing
     let due = 0; // when, while nothing is found, resolve runs again
     let force = true;
+    let matchAfter = 0;
     const retryDelay = (n: number) => (n >= 1 && n <= t.sessionRetries ? t.sessionRetryMs * 2 ** (n - 1) : t.sessionRecheckMs);
     for (;;) {
+      const generation = w.generation;
       const p = this.procOf(w, tracker);
       if (!p) return;
-      if (!sameProc(p, proc)) {
-        // Another process: its tries start over.
+      const start = await startOf(p);
+      if (signal.aborted) return;
+      if (generation !== w.generation) continue;
+      if (generation === resolvedGeneration && start !== started) {
+        this.choices?.unfollow(addr);
+        this.followed(addr, w);
+        this.setSession(addr, w, tracker, NO_SESSION);
+        continue;
+      }
+      if (generation !== resolvedGeneration) {
+        matchAfter = 0;
+        last = NO_SESSION;
         force = true;
         fails = 0;
       } else if (last.id === '' && this.clock.now() >= due) force = true;
@@ -577,13 +626,21 @@ export class Detector {
         // as no stamp
       }
       if (signal.aborted) return;
-      if (s !== stamp) force = true;
+      if (generation !== w.generation) continue;
+      const match = this.clock.now() >= matchAfter && this.mayMatch(addr, w) && w.matcher?.pending(this.clock.now());
+      if (s !== stamp || match || (last.source === SessionFrom.Text && this.clock.now() >= matchAfter)) force = true;
       if (force) {
         stamp = s;
-        const res = await this.resolve(addr, kind, p, signal);
+        if (match) matchAfter = this.clock.now() + poll;
+        const matcher = match ? w.matcher : undefined;
+        const res = await this.resolve(addr, kind, p, signal, matcher);
+        if (matcher && matcher !== w.matcher) continue;
+        if (generation !== w.generation) continue;
         if (signal.aborted) return;
-        const chosen = await this.chosen(addr, kind, p, res);
+        if ((await startOf(p)) !== start) continue;
         if (signal.aborted) return;
+        if (generation !== w.generation) continue;
+        const chosen = this.chosen(addr, kind, p, res, start);
         let found: Found;
         let status: SessionStatus | undefined;
         if (chosen) {
@@ -604,11 +661,10 @@ export class Detector {
         } else {
           fails++;
           due = this.clock.now() + retryDelay(fails);
-          // The same process keeps the session it was found to have (its
-          // record may be being rewritten).
-          found = sameProc(p, proc) ? last : NO_SESSION;
+          found = NO_SESSION;
         }
-        proc = p;
+        resolvedGeneration = generation;
+        started = start;
         last = found;
         if (!this.setSession(addr, w, tracker, found, status)) return;
         force = false;
@@ -630,16 +686,17 @@ export class Detector {
 
   /** The session the user chose for the agent of kind in terminal addr
    * (choices.ts) while the choice holds: the same process (pid and start),
-   * no exact session from the agent's own process (argv, pid, fd, hook),
+   * no exact session from the agent's own process (pid, fd),
    * and no root session of the directory in res.seen that was not seen
    * first after the choice, unless another terminal runs it. A choice that
    * no longer holds ends; undefined then, and without a choice. */
-  private async chosen(
+  private chosen(
     addr: string,
     kind: string,
     p: Proc,
     res: ResolutionResult,
-  ): Promise<{ found: Found; status?: SessionStatus } | undefined> {
+    start: number | null | undefined,
+  ): { found: Found; status?: SessionStatus } | undefined {
     const c = this.choices?.choice(addr);
     if (!c) return undefined;
     const end = () => {
@@ -647,20 +704,24 @@ export class Detector {
       return undefined;
     };
     if (c.kind !== kind || c.pid !== p.pid) return end();
-    if (c.start !== null && this.resolver?.startOf) {
-      const start = await this.resolver.startOf(p.pid).catch(() => null);
-      if (start !== null && start !== c.start) return end();
-    }
+    if (start !== undefined && start !== c.start) return end();
     if (res.status === 'resolved' && EXACT_SESSION_SOURCES.has(res.found.source)) return end();
     const seen = res.seen ?? [];
     if (!c.known) c.known = new Set(c.session ? [...seen, c.session] : seen);
-    else if (seen.some((id) => !c.known!.has(id) && !this.runsElsewhere(addr, id))) return end();
+    else if (seen.some((id) => !c.known!.has(id) && !this.runsElsewhere(addr, kind, id))) return end();
     return c.session ? { found: { id: c.session, source: SessionFrom.User } } : { found: NO_SESSION, status: SessionStatus.Declined };
   }
 
   /** Whether a terminal other than addr runs session id, as last found. */
-  private runsElsewhere(addr: string, id: string): boolean {
-    for (const [a, w] of this.terms) if (a !== addr && w.session.id === id) return true;
+  private runsElsewhere(addr: string, kind: string, id: string): boolean {
+    for (const [a, w] of this.terms)
+      if (
+        a !== addr &&
+        w.agent === kind &&
+        w.session.id === id &&
+        (w.session.source === SessionFrom.User || EXACT_SESSION_SOURCES.has(w.session.source))
+      )
+        return true;
     return false;
   }
 
@@ -671,6 +732,10 @@ export class Detector {
     if (w.tracker !== tracker) return false;
     if (w.session.id !== found.id || w.session.source !== found.source || w.sessionStatus !== status) {
       w.session = found;
+      if (EXACT_SESSION_SOURCES.has(found.source) || found.source === SessionFrom.User || status === SessionStatus.Declined)
+        this.resetScreen(w);
+      const f = this.choices?.following(addr);
+      if (f && f.kind === w.agent && sameProc(f.proc, w.rec.foreground ?? null)) f.recommended = found.id || undefined;
       w.sessionStatus = status;
       this.send(this.eventOf(addr, w, tracker.status()));
     }
@@ -680,7 +745,7 @@ export class Detector {
   /** Resolves the session of the agent of kind in terminal addr, one at a
    * time and within resolveMs. A session that is not a session id with a
    * source counts as none. */
-  private resolve(addr: string, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult> {
+  private resolve(addr: string, kind: string, p: Proc, signal: AbortSignal, matcher?: TextMatcher): Promise<ResolutionResult> {
     const run = async (): Promise<ResolutionResult> => {
       if (signal.aborted) return { status: 'none', found: null };
       this.resolving = addr;
@@ -689,6 +754,15 @@ export class Detector {
         const result = await this.resolver!.resolveStatus(kind, p, sig);
         if (sig.aborted || (result.status === 'resolved' && !validSessionIdFor(kind, result.found.id)))
           return { status: 'none', found: null };
+        if (this.choices?.choice(addr) && this.roots && !result.seen && !EXACT_SESSION_SOURCES.has(result.found?.source ?? '')) {
+          const seen = await this.roots(kind, p, sig);
+          if (!sig.aborted) return { ...result, seen };
+        }
+        if (matcher && this.recommend && !EXACT_SESSION_SOURCES.has(result.found?.source ?? '')) {
+          const id = await this.recommend(matcher, kind, p, sig).catch(() => undefined);
+          if (id && !sig.aborted && validSessionIdFor(kind, id))
+            return { seen: result.seen, status: 'resolved', found: { id, source: SessionFrom.Text } };
+        }
         return result;
       } catch {
         return { status: 'none', found: null };

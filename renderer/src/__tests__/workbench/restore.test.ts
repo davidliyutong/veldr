@@ -22,7 +22,7 @@ afterEach(() => {
 const layoutOf = (...leaves: L.TerminalLeaf[]): L.Layout =>
   makeLayout(
     workspaceOf(
-      leaves.map((leaf) => ({ root: leaf, focused: leaf.terminal })),
+      leaves.map((leaf) => ({ id: leaf.terminal, root: leaf, focused: leaf.terminal })),
       { name: '' },
     ),
   );
@@ -58,15 +58,13 @@ describe('restore', () => {
     expect(leaves(rememberAgents(l, get, (a) => a === 't1'))[0]).toEqual({ terminal: 't1' });
   });
 
-  it('asks for the agent back once the terminal runs another program, and takes the request once', () => {
+  it('offers recovery without submitting a command to a new program', () => {
     const l = layoutOf({ terminal: 't1', agent: 'codex', pid: 7 });
     // The terminal core gave the kept terminal a new shell.
     const after = rememberAgents(l, () => FakeHub.term('t1', { pid: 70 }), never);
-    expect(leaves(after)).toEqual([{ terminal: 't1', resume: 'codex' }]);
-    const taken = takeResume(after, 't1')!;
-    expect(taken.command).toBe('codex resume --last');
-    expect(leaves(taken.layout)).toEqual([{ terminal: 't1' }]);
-    expect(takeResume(taken.layout, 't1')).toBeUndefined();
+    expect(leaves(after)).toEqual([{ terminal: 't1', recover: 'codex' }]);
+    expect(takeResume(after, 't1')).toBeUndefined();
+    expect(rememberAgents(after, () => FakeHub.term('t1', { pid: 70, agent: 'codex', restored_shell: true }), never)).toBe(after);
     // A name the document made up is no command.
     expect(takeResume(layoutOf({ terminal: 't1', resume: 'rm -rf ~' }), 't1')!.command).toBeUndefined();
     // The agent started by then: nothing is asked for.
@@ -78,14 +76,14 @@ describe('restore', () => {
   it('puts a new terminal in the place of an ended one, with the focus', () => {
     const l = layoutOf({ terminal: 't1', agent: 'claude', pid: 7 }, { terminal: 't2' });
     const next = replaceTerminal(l, 't1', 't5');
-    expect(leaves(next)).toEqual([{ terminal: 't5', before: 't1', resume: 'claude' }, { terminal: 't2' }]);
+    expect(leaves(next)).toEqual([{ terminal: 't5', before: 't1', recover: 'claude' }, { terminal: 't2' }]);
     expect(next.workspaces[0].tabs[0].focused).toBe('t5');
     expect(replaceTerminal(next, 't1', 't6')).toBe(next);
   });
 
   it("types nothing in the page whose layout lost to another page's", async () => {
     const hub = new FakeHub();
-    const fm = hub.machine('m', [FakeHub.term('t1', { pid: 70 })], layoutOf({ terminal: 't1', resume: 'codex' }));
+    const fm = hub.machine('m', [FakeHub.term('t1', { pid: 70 })], layoutOf({ terminal: 't1', resume: 'codex', resumeFor: '70/1' }));
     const model = hub.install();
     model.subscribe('m');
     await settle();
@@ -101,7 +99,7 @@ describe('restore', () => {
 
   it('takes nothing for a pane that is not attached, or a terminal that is not live', async () => {
     const hub = new FakeHub();
-    const fm = hub.machine('m', [FakeHub.term('t1', { pid: 70 })], layoutOf({ terminal: 't1', resume: 'codex' }));
+    const fm = hub.machine('m', [FakeHub.term('t1', { pid: 70 })], layoutOf({ terminal: 't1', resume: 'codex', resumeFor: '70/1' }));
     const model = hub.install();
     model.subscribe('m');
     await settle();
@@ -109,20 +107,24 @@ describe('restore', () => {
     model.resumeAgent('m', 't1', { attached: false, type: (text) => void typed.push(text) });
     await settle();
     expect(typed).toEqual([]);
-    expect(leaves(fm.layout as L.Layout)).toEqual([{ terminal: 't1', resume: 'codex' }]);
+    expect(leaves(fm.layout as L.Layout)).toEqual([{ terminal: 't1', resume: 'codex', resumeFor: '70/1' }]);
     hub.event('m', 'finished', 't1', { state: 'finished', reason: 'server_stop' });
     await settle();
     model.resumeAgent('m', 't1', into(typed));
     await settle();
     expect(typed).toEqual([]);
-    expect(leaves(fm.layout as L.Layout)).toEqual([{ terminal: 't1', resume: 'codex' }]);
+    expect(leaves(fm.layout as L.Layout)).toEqual([{ terminal: 't1', resume: 'codex', resumeFor: '70/1' }]);
   });
 
   // A machine whose terminal t1 ended with its core, its record and pane kept.
   const ended = () => {
     const hub = new FakeHub();
     hub.next = 3;
-    const fm = hub.machine('m', [FakeHub.term('t1', { state: 'finished', reason: 'stopped_by_restart' })], layoutOf({ terminal: 't1' }));
+    const fm = hub.machine(
+      'm',
+      [FakeHub.term('t1', { state: 'finished', reason: 'stopped_by_restart' })],
+      L.sharedLayout(layoutOf({ terminal: 't1' })),
+    );
     const handle = hub.handle.bind(hub);
     const removed = (a: string) => hub.calls.some((c) => c.method === 'terminal.rm' && c.params.terminal === a);
     return { hub, fm, handle, removed };
@@ -173,7 +175,7 @@ describe('restore', () => {
       } else {
         // A restart can reuse even the original pid and creation time.
         if (outcome === 'restarted') hub.event('m', 'restarted', 't3', FakeHub.term('t3'));
-        fm.layout = outcome === 'confirmed' ? layoutOf({ terminal: 't3', before: 't1' }) : L.emptyLayout;
+        fm.layout = L.sharedLayout(outcome === 'confirmed' ? layoutOf({ terminal: 't3', before: 't1' }) : L.emptyLayout);
         hub.event('m', 'doc', '', { name: 'layout', version: ++fm.version });
       }
       await settle();
@@ -268,7 +270,7 @@ describe('restore', () => {
       if (first && msg.t === 'call' && msg.method === 'doc.set') {
         first = false;
         // Another page wrote first, a layout that still names t1.
-        fm.layout = layoutOf({ terminal: 't1', agent: 'claude', pid: 7 });
+        fm.layout = L.sharedLayout(layoutOf({ terminal: 't1', agent: 'claude', pid: 7 }));
         fm.version++;
       }
       handle(msg);
@@ -280,8 +282,8 @@ describe('restore', () => {
     // t3 lost and ended; t1 stayed and was started again as t4, whose
     // layout was written before t1 was removed.
     expect(hub.calls.some((c) => c.method === 'terminal.kill' && c.params.terminal === 't3')).toBe(true);
-    expect(leaves(model.layout('m')!)).toEqual([{ terminal: 't4', before: 't1', resume: 'claude' }]);
-    expect(leaves(hub.layout('m')!)).toEqual([{ terminal: 't4', before: 't1', resume: 'claude' }]);
+    expect(leaves(model.layout('m')!)).toEqual([{ terminal: 't4', before: 't1', recover: 'claude' }]);
+    expect(leaves(hub.layout('m')!)).toEqual([{ terminal: 't4', before: 't1', recover: 'claude' }]);
     expect(removed('t1')).toBe(true);
   });
 
@@ -310,7 +312,7 @@ describe('restore', () => {
     expect(removed('t1')).toBe(true);
   });
 
-  it('starts terminals that ended with the core again when the layout is read, and types the resume command once', async () => {
+  it('starts terminals that ended with the core again when the layout is read, without submitting input', async () => {
     const hub = new FakeHub();
     hub.next = 3;
     hub.machine(
@@ -328,16 +330,15 @@ describe('restore', () => {
     // t2's program ended: its tab is gone. t1 has a successor in its directory.
     expect(now).toHaveLength(1);
     expect(now[0].terminal).not.toBe('t1');
-    expect(now[0].resume).toBe('claude');
+    expect(now[0].recover).toBe('claude');
     expect(now[0].before).toBe('t1');
     expect(model.terminal('m', now[0].terminal)?.cwd).toBe('/srv/app');
     const typed: string[] = [];
     model.resumeAgent('m', now[0].terminal, into(typed));
     model.resumeAgent('m', now[0].terminal, into(typed));
-    // Typed once the terminal core took the layout without the request, not before.
     expect(typed).toEqual([]);
     await settle();
-    expect(typed).toEqual(['claude --continue\r']);
+    expect(typed).toEqual([]);
   });
 
   it('preserves workspaces, kept/restarting terminals, agent sessions and open file tabs across offline -> disable -> re-enable -> reboot', async () => {
@@ -348,9 +349,9 @@ describe('restore', () => {
     const initial = makeLayout(
       workspaceOf(
         [
-          { root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' },
+          { id: 't1', root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' },
           viewTab(editorLeaf.view),
-          { root: previewLeaf, focused: 'preview:p1' },
+          { id: 'p1', root: previewLeaf, focused: 'preview:p1' },
         ],
         { id: 'w1', name: 'proj', cwd: '/srv/proj' },
       ),
@@ -388,14 +389,14 @@ describe('restore', () => {
     // Core finishes restarting kept t1 — even if Linux reused the exact same pid (7)!
     hub.event('m', 'restarted', 't1', FakeHub.term('t1', { pid: 7, keep: true }));
     await vi.advanceTimersByTimeAsync(10);
-    expect(leaves(model.layout('m')!)).toEqual([{ terminal: 't1', session: S1, resume: 'claude' }, editorLeaf, previewLeaf]);
+    expect(leaves(model.layout('m')!)).toEqual([{ terminal: 't1', session: S1, recover: 'claude' }, editorLeaf, previewLeaf]);
   });
 
   it('restores terminals on an empty core (e.g. >24h disable/reboot) in workspace cwd, keeps file tabs, and recovers if doc is null', async () => {
     const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
     const editorLeaf: L.PluginLeaf = { view: { id: 'e1', plugin: 'files', kind: 'editor', path: '/srv/proj/a.ts' } };
     const initial = makeLayout(
-      workspaceOf([{ root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' }, viewTab(editorLeaf.view)], {
+      workspaceOf([{ id: 't1', root: { terminal: 't1', agent: 'claude', pid: 7, session: S1 }, focused: 't1' }, viewTab(editorLeaf.view)], {
         id: 'w1',
         name: 'proj',
         cwd: '/srv/proj',
@@ -419,7 +420,7 @@ describe('restore', () => {
     await settle();
     await settle();
     const afterEmpty = leaves(model.layout('m')!);
-    expect(afterEmpty).toEqual([{ terminal: 't3', before: 't1', session: S1, resume: 'claude' }, editorLeaf]);
+    expect(afterEmpty).toEqual([{ terminal: 't3', before: 't1', session: S1, recover: 'claude' }, editorLeaf]);
     expect(model.terminal('m', 't3')?.cwd).toBe('/srv/proj');
 
     // Even if the rebooted core lost its layout document entirely (value: null)
@@ -433,7 +434,7 @@ describe('restore', () => {
     await settle();
     await settle();
     const recovered = leaves(model.layout('m')!);
-    expect(recovered).toEqual([{ terminal: 't4', before: 't3', session: S1, resume: 'claude' }, editorLeaf]);
+    expect(recovered).toEqual([{ terminal: 't4', before: 't3', session: S1, recover: 'claude' }, editorLeaf]);
     expect(leaves(hub.layout('m')!)).toEqual(recovered);
   });
 
@@ -490,7 +491,7 @@ describe('restore', () => {
     // Now doc.get resolves: pending restart is applied so resume is set instead of forgetting the agent.
     handle(heldGet!);
     await settle();
-    expect(leaves(model.layout('m')!)).toEqual([{ terminal: 't1', session: S1, resume: 'claude' }]);
+    expect(leaves(model.layout('m')!)).toEqual([{ terminal: 't1', session: S1, recover: 'claude' }]);
   });
 
   it('does not prune sibling terminals when loadLayout runs mid-restore on an empty core', async () => {
@@ -499,8 +500,8 @@ describe('restore', () => {
     const initial = makeLayout(
       workspaceOf(
         [
-          { root: { terminal: 't1', agent: 'claude', pid: 7 }, focused: 't1' },
-          { root: { terminal: 't2', agent: 'codex', pid: 8 }, focused: 't2' },
+          { id: 't1', root: { terminal: 't1', agent: 'claude', pid: 7 }, focused: 't1' },
+          { id: 't2', root: { terminal: 't2', agent: 'codex', pid: 8 }, focused: 't2' },
         ],
         { id: 'w1', name: 'proj', cwd: '/srv/proj' },
       ),
@@ -536,8 +537,8 @@ describe('restore', () => {
     await settle();
     await settle();
     expect(leaves(model.layout('m')!)).toEqual([
-      { terminal: 't3', before: 't1', resume: 'claude' },
-      { terminal: 't4', before: 't2', resume: 'codex' },
+      { terminal: 't3', before: 't1', recover: 'claude' },
+      { terminal: 't4', before: 't2', recover: 'codex' },
     ]);
     expect(hub.calls.some((c) => c.method === 'terminal.kill')).toBe(false);
   });

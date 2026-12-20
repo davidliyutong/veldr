@@ -201,9 +201,6 @@ const BOB = { id: 'bob', name: 'Bob', color: '#10b981' };
 export async function installSite(desktop: Desktop, site: BrowserSite, profiles = [ALICE, BOB]) {
   const app = { id: 'multisite', name: 'MultiSite', url: site.baseUrl, profile: ALICE.id };
   await saveWebApps(desktop, { profiles, apps: [app] });
-  await desktop.win.evaluate(() =>
-    (window as unknown as { desktopShell: { profiles: { sync(): Promise<unknown> } } }).desktopShell.profiles.sync(),
-  );
   return app;
 }
 

@@ -44,21 +44,19 @@ describe('Workspace Aggregation & Unified Attention Inbox', () => {
     const layoutDoc = {
       version: 3,
       value: {
-        version: 2,
-        selected: 0,
+        version: 3,
         workspaces: [
           {
             id: 'ws_app',
             name: 'webherdr',
             cwd: '/Users/dev/Projects/webherdr',
-            selected: 0,
             tabs: [
               {
                 name: 'Agent',
-                focused: 'view:v1',
+                id: 'agent',
                 root: {
                   split: 'horizontal',
-                  ratio: 0.5,
+                  id: 'pair',
                   children: [
                     { view: { id: 'v1', plugin: 'chat', kind: 'chat', chat: 'c0123456789abcdef', agent: 'claude', title: 'Fix TURN' } },
                     { terminal: 't1' },
@@ -66,7 +64,7 @@ describe('Workspace Aggregation & Unified Attention Inbox', () => {
                 },
               },
               {
-                focused: 't2',
+                id: 'shell',
                 root: { terminal: 't2' },
               },
             ],
@@ -456,7 +454,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     expect(fake.sent.filter((s) => s.op === 'terminal.watch').map((s) => s.params)).toEqual([{ machineId: 'local' }]);
     const subTerm = fake.sent.find((s) => s.op === 'terminal.subscribe');
     // Without a size (the desktop's stays), with the history that fills the phone's screen, no more.
-    expect(subTerm?.params).toEqual({ machineId: 'local', terminal: 't1', cols: 0, rows: 0, history: attachHistoryLines() });
+    expect(subTerm?.params).toEqual({ machineId: 'local', terminal: 't1', cols: 0, rows: 0, history: attachHistoryLines(), sync: true });
     expect(attachHistoryLines()).toBeLessThanOrEqual(120);
     await act(async () => {
       fake.emit({ v: 1, event: 'terminal.attached', data: { machineId: 'local', terminal: 't1', s: 1, cols: 100, rows: 30 } });

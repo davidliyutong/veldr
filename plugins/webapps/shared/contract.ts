@@ -1,9 +1,16 @@
-// Catalog rules shared by the built-in hub, desktop shell and renderer.
-// Keep this module independent of its consumers.
+// Catalog rules shared by the desktop shell, which keeps the catalog, and
+// the renderer. Keep this module independent of its consumers.
 export const WEBAPPS_VERSION = 1 as const;
 export const MAX_WEB_APPS = 64;
 export const MAX_WEB_PROFILES = 64;
 export const MAX_NAME_LEN = 64;
+/** The longest address a Web App may start at. */
+export const MAX_WEB_APP_URL_LEN = 2048;
+
+/** Percent encoding can expand a short input beyond the stored URL limit. */
+export function boundedWebAppUrl(href: string | undefined): string | undefined {
+  return href && href.length <= MAX_WEB_APP_URL_LEN ? href : undefined;
+}
 
 /** Safe identifier usable in Electron session partition names (`persist:profile-<id>`). */
 export const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;

@@ -74,13 +74,13 @@ describe('the attention list', () => {
   it('goes to the pane that most needs the user, a blocked one of a plugin', async () => {
     actions.openAttention();
     await settle();
-    const layout = hub.layout('m')!;
+    const layout = hub.model.layout('m')!;
     expect(L.selectedTab(layout)?.focused).toBe('view:v1');
     setViewStatus('v1', 'idle');
     // Then the done terminal, before the done pane.
     actions.openAttention();
     await settle();
-    expect(L.selectedTab(hub.layout('m')!)?.focused).toBe('d');
+    expect(L.selectedTab(hub.model.layout('m')!)?.focused).toBe('d');
   });
 
   it('acknowledges a finished pane even when it belongs to a detached window', () => {

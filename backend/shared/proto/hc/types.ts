@@ -1,4 +1,5 @@
 // herdr-core's API types (protocol generation 1).
+import type { TerminalSync, Display } from '../../../../packages/hub-contract/src/terminal.ts';
 
 /** A JSON-RPC error from the core. kind is stable ("not_found", "conflict",
  * "unavailable", "needs_framed"…); message and hint are the core's English
@@ -93,14 +94,7 @@ export interface Terminal {
   [field: string]: unknown;
 }
 
-/** What a viewer tells the core about itself: colors as the core's color
- * strings and the cell size in pixels. */
-export interface Display {
-  fg?: string;
-  bg?: string;
-  cursor?: string;
-  cell?: number[];
-}
+export type { Display };
 
 export interface AttachParams {
   terminal: string;
@@ -114,6 +108,8 @@ export interface AttachParams {
   resize_notifications?: boolean;
   /** Continues a stream lost with its connection. */
   resumed?: boolean;
+  /** Request a checkpoint or resume a retained emulator at this cursor. */
+  sync?: TerminalSync;
   display?: Display;
 }
 
@@ -121,6 +117,7 @@ export interface Attached {
   channel: number;
   terminal: Terminal;
   automatic_input?: boolean;
+  epoch?: string;
   resize_notifications?: boolean;
 }
 

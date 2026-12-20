@@ -5,8 +5,9 @@
 // - App tabs persist IDs ONLY (`app`, `profile?`) and NEVER write `url`/`title` to layout.
 // - Unknown App ID or unknown profile ID shows placeholder with "Open with default profile".
 // - Switching profile reloads the current URL in the target session and updates tab indicator.
-// - Sidebar launcher (`WebAppsSidebar`) appears only when `hostCaps().webApps`, focuses
-//   existing tab matching same App + same profile, and exposes context menu actions.
+// - The Web Apps panel, a section of the left sidebar (`SidebarPanels`), appears only
+//   when `hostCaps().webApps`, focuses an existing tab matching the same App and profile,
+//   and exposes context menu actions.
 // - Browser client shows desktop-only placeholder for App tabs and desktop-only note for dev
 //   pages with a profile.
 // - Settings page (`WebAppsSettings`) manages CRUD + 64/64 limits + 4-step delete-profile flow,
@@ -33,7 +34,7 @@ import {
   type WebApp,
   type WebProfile,
 } from '../webApps';
-import { WebAppsSidebar } from '../WebAppsSidebar';
+import { SidebarPanels } from '../../../../renderer/src/components/SidebarPanels';
 import { WebAppsSettings } from '../WebAppsSettings';
 import { useBrowserTabIndicator } from '../../../browser/ui/manifest';
 import { pageTitle } from '../../../browser/ui/BrowserPane';
@@ -43,8 +44,8 @@ import { useStore } from '../../../../renderer/src/state/store';
 
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { webappsPlugin } from '..';
-import { dispatchUiEvent } from '@host/uiChannel';
-import { webAppFixture, fakeBrowserApi, flush, json, mountPane, click, type Harness } from '../../../browser/ui/__tests__/browserHarness';
+import type { WebAppsCatalogSnapshot } from '@host/desktop';
+import { webAppFixture, fakeBrowserApi, flush, mountPane, click, type Harness } from '../../../browser/ui/__tests__/browserHarness';
 
 let h: Harness | undefined;
 const fixture = webAppFixture(() => {
@@ -62,18 +63,38 @@ function seedCatalog(apps: WebApp[] = [CONSOLE_APP], profiles: WebProfile[] = [W
   useWebApps.setState({ digest: 'test-digest', apps, profiles, rev: 1, loaded: true, deletedProfiles: {} });
 }
 
+const snapshot = (o: Partial<WebAppsCatalogSnapshot>): WebAppsCatalogSnapshot => ({
+  version: 1,
+  apps: [],
+  profiles: [],
+  digest: 'd'.repeat(64),
+  rev: 1,
+  ...o,
+});
+
+/** The fake shell takes each save: the document over the digest it was
+ * read at, at the next revision, with these fields. */
+function takeSaves(extra: Partial<WebAppsCatalogSnapshot> = {}) {
+  fixture.desktop.catalogSave = ({ apps, profiles, digest }) => ({
+    ok: true,
+    catalog: snapshot({
+      apps: apps as WebAppsCatalogSnapshot['apps'],
+      profiles,
+      digest,
+      rev: fixture.desktop.catalogSaves.length + 1,
+      ...extra,
+    }),
+  });
+}
+
 it('does not roll back a successful save when an older catalog read finishes', async () => {
   seedCatalog();
-  let respond!: (r: Response) => void;
-  const old = new Promise<Response>((resolve) => {
-    respond = resolve;
-  });
-  vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) =>
-    init?.method === 'PUT' ? json({ ...CATALOG, digest: 'new', rev: 2 }) : old,
-  );
+  let respond!: (r: { ok: true; catalog: WebAppsCatalogSnapshot }) => void;
+  fixture.desktop.catalogRead = () => new Promise((resolve) => (respond = resolve));
+  fixture.desktop.catalogSave = () => ({ ok: true, catalog: snapshot({ ...CATALOG, digest: 'new', rev: 2 }) });
   const reading = loadWebApps({ fresh: true });
   await saveWebApps({ version: 1, ...CATALOG });
-  respond(json({ apps: [], profiles: [], digest: 'old', rev: 1 }));
+  respond({ ok: true, catalog: snapshot({ digest: 'old', rev: 1 }) });
   await reading;
   expect(useWebApps.getState().digest).toBe('new');
   expect(useWebApps.getState().profiles).toEqual(CATALOG.profiles);
@@ -230,11 +251,12 @@ describe('App tabs layout persistence, placeholders & profile switching', () => 
   });
 });
 
-describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
-  it('hides sidebar section when hostCaps().webApps is false', async () => {
+describe('the Web Apps panel as a launcher, and deduplicated tab focus', () => {
+  it('has no section in the left sidebar while hostCaps().webApps is false', async () => {
     fixture.desktop.uninstall();
-    const extraHost = await fixture.render(createElement(WebAppsSidebar));
-    expect(extraHost.querySelector('[data-testid="webapps-sidebar"]')).toBeNull();
+    definePlugins([webappsPlugin]);
+    const extraHost = await fixture.render(createElement(SidebarPanels));
+    expect(extraHost.querySelector('[data-panel-section="webapps"]')).toBeNull();
   });
 
   it('opens App with default profile (IDs only), focuses existing matching App+profile tab, and supports context menu', async () => {
@@ -242,7 +264,7 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
     h = await mountPane({ url: '' }, { webApps: CATALOG });
     await flush();
 
-    const extraHost = await fixture.render(createElement(WebAppsSidebar));
+    const extraHost = await fixture.render(createElement(SidebarPanels));
 
     const launchBtn = extraHost.querySelector<HTMLButtonElement>('[data-testid="webapp-launch-console"]')!;
     await click(launchBtn);
@@ -295,7 +317,7 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
   });
 
   it('selects apps with Ctrl and Shift without opening them, removes them with one Undo, and renames one in place', async () => {
-    const calls = fakeBrowserApi();
+    fakeBrowserApi();
     const three = {
       ...CATALOG,
       apps: [
@@ -306,9 +328,9 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
     };
     h = await mountPane({ url: '' }, { webApps: three });
     await flush();
-    const extraHost = await fixture.render(createElement(WebAppsSidebar));
+    const extraHost = await fixture.render(createElement(SidebarPanels));
     // The kit's List: its rows carry their ids.
-    const items = () => [...extraHost.querySelectorAll<HTMLElement>('[data-testid="webapps-sidebar"] [role="row"][data-sel-id]')];
+    const items = () => [...extraHost.querySelectorAll<HTMLElement>('[data-testid="webapps-panel"] [role="row"][data-sel-id]')];
     const tabs = h.layout().workspaces[0].tabs.length;
     const ids = items().map((b) => b.dataset.selId);
     await act(async () => void items()[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
@@ -320,7 +342,7 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
     expect(menu.map((e) => e.label)).toEqual([t('webapps.removeN', { n: 2 }), t('ui.selection.select')]);
     await act(async () => menu[0].run!());
     await flush();
-    const put = () => calls.filter((c) => c.method === 'PUT').at(-1)?.body as { apps: { id: string }[] };
+    const put = () => fixture.desktop.catalogSaves.at(-1)!;
     expect(put().apps.map((a) => a.id)).toEqual(ids.slice(2));
     const undo = useStore.getState().toasts.at(-1)!;
     expect(undo.msg).toBe(t('webapps.removedN', { n: 2 }));
@@ -343,27 +365,32 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
   });
 });
 
-describe('the Web Apps section of the sidebar', () => {
-  it('has a header of a panel: "+" adds an App in place, its menu and its empty space\'s offer it with Manage; rows say where an App is and whether a tab shows it', async () => {
-    const calls = fakeBrowserApi();
+describe('the Web Apps section of the left sidebar', () => {
+  it('has a header of a panel: "+" adds an App in place, its menu and its empty space\'s offer it with Manage; rows say where an App is and whether a tab shows it; its title folds it', async () => {
+    fakeBrowserApi();
     h = await mountPane({ url: '' }, { webApps: { apps: [], profiles: [] } });
     await flush();
-    const extraHost = await fixture.render(createElement(WebAppsSidebar));
-    const section = extraHost.querySelector<HTMLElement>('[data-testid="webapps-sidebar"]')!;
+    const extraHost = await fixture.render(createElement(SidebarPanels));
+    const section = extraHost.querySelector<HTMLElement>('[data-panel-section="webapps"]')!;
     // Empty: the next step, Add Web App.
     expect(section.textContent).toContain(t('webapps.empty'));
     expect([...section.querySelectorAll('.empty-note button')].map((b) => b.textContent)).toEqual([t('webapps.addApp')]);
-    // Its title's menu.
+    // Its title's menu: the panel's own, and nowhere else to go (Web Apps' one place is the left).
     await act(
       async () =>
         void section
-          .querySelector('.webapps-sidebar-head')!
+          .querySelector('.sidebar-panel-head')!
           .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
     );
     expect((useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label)).toEqual([t('webapps.addApp'), t('webapps.manage')]);
     closeMenu(false);
+    // Its header is a panel's, without Open in Pane or Hide.
+    const head = section.querySelector<HTMLElement>('.sidebar-panel-head')!;
+    const labels = [...head.querySelectorAll('button')].map((b) => b.getAttribute('aria-label'));
+    expect(labels).not.toContain(t('ui.panel.openInPane'));
+    expect(labels).not.toContain(t('ui.panel.hide'));
     // "+" is the kit's icon button, as in every panel, and opens the form in place.
-    const plus = section.querySelector<HTMLButtonElement>('[data-testid="webapps-sidebar-add"]')!;
+    const plus = head.querySelector<HTMLButtonElement>(`button[aria-label="${t('webapps.addApp')}"]`)!;
     expect(plus.classList.contains('ui-icon-button')).toBe(true);
     await act(async () => plus.click());
     const form = document.querySelector<HTMLFormElement>('.ui-inline-form-popover form')!;
@@ -372,8 +399,7 @@ describe('the Web Apps section of the sidebar', () => {
     await fillInput(url, 'http://localhost:3000/app');
     await act(async () => void url.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
     await flush();
-    const put = calls.filter((c) => c.method === 'PUT').at(-1)?.body as { apps: WebApp[] };
-    expect(put.apps).toEqual([{ id: 'dev-server', name: 'Dev server', url: 'http://localhost:3000/app' }]);
+    expect(fixture.desktop.catalogSaves.at(-1)?.apps).toEqual([{ id: 'dev-server', name: 'Dev server', url: 'http://localhost:3000/app' }]);
     expect(document.querySelector('.ui-inline-form-popover')).toBeNull();
     // Its row: the name, where it is, no dot until a tab shows it.
     const row = () => section.querySelector<HTMLElement>('[data-testid="webapp-launch-dev-server"]')!;
@@ -382,6 +408,16 @@ describe('the Web Apps section of the sidebar', () => {
     await click(row());
     await flush();
     expect(row().querySelector('.ui-dot')).not.toBeNull();
+    // Its title folds it to its header, which keeps "+", and the fold is kept.
+    const toggle = head.querySelector<HTMLButtonElement>('.sidebar-panel-toggle')!;
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(section.querySelector<HTMLElement>('.sidebar-panel-body')!.hidden).toBe(true);
+    expect(useStore.getState().foldedPanels).toContain('webapps');
+    // "+" unfolds it.
+    await act(async () => head.querySelector<HTMLButtonElement>(`button[aria-label="${t('webapps.addApp')}"]`)!.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    closeMenu(false);
   });
 });
 
@@ -401,30 +437,8 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
       dlg.resolve(true);
     });
 
-  it('a profile recreated during shell synchronization supersedes the old removal', async () => {
-    seedCatalog();
-    fakeBrowserApi({
-      putWebApps: (body) =>
-        json(
-          body.deleteProfile
-            ? { ...body, digest: 'removed', rev: 2, removedProfile: 'work', removalId: 'a'.repeat(64) }
-            : { ...body, digest: 'test-digest', rev: 3 },
-        ),
-    });
-    vi.spyOn(fixture.desktop.ports.profiles, 'syncProfiles').mockImplementationOnce(async () => {
-      await saveWebApps({ version: 1, ...CATALOG });
-      return { ok: true, profiles: ['work', 'personal'] };
-    });
-    const saved = askToDelete();
-    await confirm();
-    expect(await saved).toBe(true);
-    expect(useWebApps.getState().profiles).toEqual(CATALOG.profiles);
-    expect(useWebApps.getState().deletedProfiles.work).toBeUndefined();
-    expect(fixture.desktop.profileDeletes).toEqual([]);
-  });
-
   it('requires a fresh confirmation when another app inherits the profile in the same pane', async () => {
-    const calls = fakeBrowserApi();
+    fakeBrowserApi();
     const webApps = { ...CATALOG, apps: [CONSOLE_APP, { ...CONSOLE_APP, id: 'docs', name: 'Docs' }] };
     h = await mountPane({ app: 'console' }, { webApps });
     const first = askToDelete();
@@ -433,7 +447,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     await confirm();
     await conflict;
     expect(h.view().profile).toBeUndefined();
-    expect(calls.some((c) => c.method === 'PUT')).toBe(false);
+    expect(fixture.desktop.catalogSaves).toEqual([]);
     expect(fixture.desktop.profileDeletes).toEqual([]);
 
     const again = askToDelete();
@@ -443,13 +457,9 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
   });
 
   it('executes 4-step delete-profile flow: confirm with affected apps/tabs -> reassign apps -> deletePartition -> deleted state on open tab', async () => {
-    const savedDocs: Array<{ apps: unknown[]; profiles: unknown[] }> = [];
-    fakeBrowserApi({
-      putWebApps: (body) => {
-        savedDocs.push(body as { apps: unknown[]; profiles: unknown[] });
-        return json({ ...body, rev: savedDocs.length + 1, removedProfile: 'work', removalId: 'a'.repeat(64) });
-      },
-    });
+    const savedDocs = fixture.desktop.catalogSaves;
+    fakeBrowserApi();
+    takeSaves({ removedProfile: 'work', removalId: 'a'.repeat(64) });
     // Mount an open App tab using profile 'work'.
     h = await mountPane({ app: 'console', profile: 'work' }, { webApps: CATALOG });
     await flush();
@@ -473,12 +483,11 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     }
     await flush();
 
-    // Step 2: Console app reassigned to Default (no `profile`) and saved via PUT /api/ui/web-apps + syncProfiles.
+    // Step 2: Console app reassigned to Default (no `profile`) and saved through the shell.
     expect(savedDocs).toHaveLength(1);
     expect(savedDocs[0]).toMatchObject({ digest: 'test-digest', rev: 1, deleteProfile: 'work' });
     expect(savedDocs[0].profiles).toEqual([PERSONAL]);
     expect(savedDocs[0].apps).toEqual([{ id: 'console', name: 'Console', url: 'https://console.example.com/' }]);
-    expect(fixture.desktop.profileSyncs).toBeGreaterThanOrEqual(1);
 
     // Step 3: deletePartition called for 'work'.
     expect(fixture.desktop.profileDeletes).toEqual(['work']);
@@ -514,13 +523,9 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
   });
 
   it('removes an App at once, with Undo that puts it back where it was', async () => {
-    const savedDocs: Array<{ apps: unknown[]; profiles: unknown[] }> = [];
-    fakeBrowserApi({
-      putWebApps: (body) => {
-        savedDocs.push(body as { apps: unknown[]; profiles: unknown[] });
-        return json({ ...body, rev: savedDocs.length + 1 });
-      },
-    });
+    const savedDocs = fixture.desktop.catalogSaves;
+    fakeBrowserApi();
+    takeSaves();
     seedCatalog();
     useStore.setState({ toasts: [] });
     const extraHost = await fixture.render(createElement(WebAppsSettings, { visit: 1, section: () => null }));
@@ -543,7 +548,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     await act(async () => toast!.action!.run());
     await flush();
     expect(savedDocs).toHaveLength(2);
-    expect((savedDocs[1].apps as WebApp[]).map((a) => a.id)).toEqual(['console']);
+    expect(savedDocs[1].apps.map((a) => a.id)).toEqual(['console']);
   });
 
   it("clears a profile's site data, the Default one's too, only once confirmed", async () => {
@@ -590,13 +595,16 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     expect(extraHost.querySelector('[data-testid="webapps-add-app"]')!.getAttribute('aria-disabled')).toBe('true');
   });
 
-  it('refreshes the catalog for an attached window after the local plugin is published', async () => {
-    const calls = fakeBrowserApi();
+  it('reads the catalog again when the shell says it changed, a save in any window or a hand edit', async () => {
+    fakeBrowserApi();
+    let reads = 0;
+    fixture.desktop.catalogRead = () => (reads++, { ok: true, catalog: snapshot({ ...CATALOG, rev: 2 }) });
     seedCatalog();
     definePlugins([webappsPlugin]);
-    dispatchUiEvent({ t: 'webApps', rev: 2 });
+    fixture.desktop.emitCatalogChanged(2);
     await flush();
-    expect(calls.filter((c) => c.url.endsWith('/api/ui/web-apps?cleanup=explicit'))).toHaveLength(1);
+    expect(reads).toBe(1);
+    expect(useWebApps.getState().rev).toBe(2);
   });
 
   it('opens settings and edits the desktop catalog with the browser plugin absent', async () => {

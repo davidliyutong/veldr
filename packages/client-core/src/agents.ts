@@ -6,25 +6,12 @@
 // the chat host runs it through headless with its permission modes. It is
 // the UI's one list of the agents: the chats', the AI providers' and the
 // usage plugin's lists derive from it.
-// Layout resume requests use UUIDs. A copied command can also use a
-// kind-specific native session id validated by isSessionIdFor.
 import registry from '../../../spec/generated/session.json';
 import { isSessionId } from './sessionId';
 
-/** Whether s is a session id as the agents write them: a lower-case UUID
- * (agentkinds.ValidSessionID), the only kind of value of a layout leaf's
- * session. */
-export { isSessionId };
-
-/** OpenCode's native SQLite session id format (`ses_<id>`). */
-export const OPENCODE_SESSION_ID = /^ses_[A-Za-z0-9_-]{4,128}$/;
-
-/** Whether s is a valid session id for the given agent kind (UUID for all
- * agents, plus `ses_*` for OpenCode). */
-export function isSessionIdFor(kind: string | undefined, s: unknown): s is string {
-  if (isSessionId(s)) return true;
-  return kind === 'opencode' && typeof s === 'string' && OPENCODE_SESSION_ID.test(s);
-}
+import { isSessionIdFor } from '@workspace/hub-contract/terminal';
+export { isSessionId, isSessionIdFor };
+export { OPENCODE_SESSION_ID, type SessionRef } from '@workspace/hub-contract/terminal';
 
 export interface AgentKind {
   /** The detector's id ("claude"). */
@@ -126,20 +113,18 @@ function fill(tokens: readonly string[], session: string | undefined, kind?: str
  * the kind resumes none by its id or session is not a session id. */
 export function resumeArgv(kind: string | undefined, session: string | undefined): string[] | undefined {
   const tokens = agentKind(kind)?.resumeById;
-  if (!tokens?.length || !isSessionId(session)) return undefined;
+  if (!tokens?.length || !isSessionIdFor(kind, session)) return undefined;
   return fill(tokens, session, kind);
 }
 
-/** The command line, as typed into a shell, that brings the agent's
- * conversation back: the session's by its id when session is a session id
- * and the agent resumes by id, else the directory's latest; undefined when
- * the agent has neither. */
-export function resumeCommand(id: string | undefined, session?: string): string | undefined {
-  const k = agentKind(id);
-  if (!k) return undefined;
-  const byId = k.resumeById?.length && isSessionIdFor(id, session) ? fill(k.resumeById, session, id) : undefined;
-  const tokens = byId ?? (k.continueLatest?.length ? fill(k.continueLatest, undefined, id) : undefined);
-  return tokens?.join(' ');
+export function resumeCommand(kind: string | undefined, session?: string): string | undefined {
+  return resumeArgv(kind, session)?.join(' ');
+}
+
+/** Only for an explicit request to continue the latest conversation. */
+export function continueLatestArgv(kind: string): string[] | undefined {
+  const tokens = agentKind(kind)?.continueLatest;
+  return tokens?.length ? [...tokens] : undefined;
 }
 
 /** The argv that starts the agent: with session when it is a session id
@@ -150,4 +135,9 @@ export function startArgv(id: string | undefined, session?: string): string[] | 
   if (!k?.start?.length) return undefined;
   const extra = k.newSession?.length && isSessionId(session) ? fill(k.newSession, session) : undefined;
   return [...k.start, ...(extra ?? [])];
+}
+
+/** Allocate once per launch, never when constructing a menu. */
+export function freshArgv(kind: string): string[] | undefined {
+  return startArgv(kind, agentKind(kind)?.newSession?.length ? crypto.randomUUID() : undefined);
 }

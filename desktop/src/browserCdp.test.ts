@@ -365,7 +365,7 @@ function makeHarness(
   const views = new Map<string, FakeWebContents>();
   const createdList: FakeWebContents[] = [];
   const profiles = new ProfileWhitelist({
-    hub: { fetch: async () => new Response(JSON.stringify({ apps: [], profiles: [] }), { status: 200 }) },
+    catalog: { snapshot: () => ({ version: 1, apps: [], profiles: [], rev: 0, digest: 'f'.repeat(64) }) },
     userDataDir: '/tmp/nonexistent-p9-test',
     platform: 'darwin',
   });

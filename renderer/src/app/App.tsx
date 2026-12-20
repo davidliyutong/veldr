@@ -56,8 +56,7 @@ import { startWindowConnection } from './windowConnection';
 const Palette = lazy(() => import('../components/Palette').then((m) => ({ default: m.Palette })));
 const Dialogs = lazy(() => import('../components/Dialogs').then((m) => ({ default: m.Dialogs })));
 
-/** Follows the shown machine's terminals (and those followed before,
- * state/followed.ts) and keeps the store's view of its layout current. */
+/** Follows the shown machine and those followed before (state/followed.ts). */
 function followTerms() {
   terms.start();
   // `<slug> open` in a terminal this window typed into last shows here.
@@ -73,19 +72,10 @@ function followTerms() {
     // Machines removed from the hub are no longer followed.
     for (const m of prev.order) if (!s.machines[m] && prev.machines[m]) terms.forget(m);
   });
-  const offTerms = useTerms.subscribe((st, prev) => {
-    const s = useStore.getState();
-    const m = s.machineId;
-    const layout = m ? st.machines[m]?.layout : undefined;
-    if (layout && layout !== (m ? prev.machines[m]?.layout : undefined)) {
-      s.setWorkspace(L.selectedWorkspace(layout)?.id);
-    }
-  });
   return () => {
     offOpen();
     offShown();
     offStore();
-    offTerms();
     offFollowed();
   };
 }

@@ -8,7 +8,6 @@ export {
   dismissAllAttentionItems,
   dismissAttention,
   focusAttention,
-  focusPaneInLayout,
   lostText,
   paneDirectory,
   paneTitle,

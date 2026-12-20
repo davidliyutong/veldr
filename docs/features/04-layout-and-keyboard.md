@@ -8,7 +8,11 @@ Clients share the arrangement of a machine's terminals and views. Each window ne
 
 ### One layout document per machine
 
-A machine's [terminal core](22-terminal-protocol.md) stores one versioned layout document. Workspace selection, tab selection, focused pane and split ratios travel with it. Moving a pane across machines would leave its terminal behind, so moves stay on the original machine. Preserve unfamiliar fields and node kinds when editing an existing document.
+A machine's [terminal core](22-terminal-protocol.md) stores the workspaces, ordered tabs, pane contents and split tree. Moving a pane across machines would leave its terminal behind, so moves stay on the original machine.
+
+The desktop remembers its selected machine, workspace, tab, pane and split proportions in that hub's local partition. Selecting a view or resizing a split must never advance the shared revision, including while a structural write is pending. A terminal still has [one PTY size](22-terminal-protocol.md).
+
+Follow stable identities across reorders. A tab can lose its first pane and a split can change depth. If a selected object disappears, use the next item at its old position or the preceding one at the end. A new device starts with the first available item and equal splits. Only complete, confirmed state can retire saved choices.
 
 Serialize writes against the last acknowledged version. A conflict requires reading the winning layout again. A cached layout may remain visible through a disconnect to preserve unsaved work. It cannot establish that a write succeeded. Actions waiting for an initial layout expire on timeout, disconnect or removal. Reusing a machine ID cannot transfer the action to the new session.
 
@@ -38,13 +42,15 @@ Creating a workspace from a terminal uses the directory and machine shown in its
 
 ### The tab bar
 
-Wrapping tabs is optional because every added row resizes the terminals below it and can make programs redraw. The selection toolbar replaces existing controls for the same reason. All Tabs also offers actions from the bar's empty area because macOS can reserve that area for dragging the window. A [remote connection warning](46-remote-mode.md#desktop-client) must leave tabs and pane content reachable.
+Wrapping tabs is optional because every added row resizes the terminals below it and can make programs redraw. New Tab sits after the last tab, also when tabs wrap, so it stays where the next tab will appear. Its menu draws the kinds of tab (Terminal, Browser, Task Manager) as one row of tiles and lists under it what a plugin offers by name (a chat's agents, the Web Apps): a separator per single kind made the short choices the longest part of the menu. The selection toolbar replaces existing controls for the same reason. All Tabs also offers actions from the bar's empty area because macOS can reserve that area for dragging the window. A [remote connection warning](46-remote-mode.md#desktop-client) must leave tabs and pane content reachable.
 
 An unnamed terminal tab shows its position and foreground program. A program controls its terminal title, which can change while a user is finding a tab. Keep the title secondary. Switching tabs moves keyboard focus out of hidden views, even when those views stay mounted. Focusing a terminal can mark its agent's completed turn [read](07-agent-native-workflow.md).
 
 ### The rail and the dock
 
 Users place panels on the right or at the bottom. A results table may need the full width of the workspace in one window and fit beside it in another. Keep the rail stable and the right sidebar at a common width so changing tools does not resize terminals. Hovering over a button shows a hint. Loading a panel and starting its subscriptions requires a deliberate action.
+
+A panel can also opt into the left sidebar, under the machines, where Web Apps lives. The left sidebar belongs to the machine tree, so only a small list used beside it belongs there, and no panel goes there unless it declares the place. Its panels are sections that stay together, each folded or open, instead of one at a time as on the right or at the bottom: they are glanced at while working with the machines, not opened as a tool.
 
 The bottom dock leaves the sidebars at full height. With no panel at the bottom it takes no space and its shortcut remains available to the focused program. Maximizing the dock covers the panes so their sizes stay unchanged. On narrow screens a covered [editor companion](27-plugins.md#editor-and-preview-identity) keeps its size and scroll position but yields keyboard navigation and Escape to the editor.
 
@@ -62,7 +68,7 @@ An editor and a working-tree diff count equally when deciding whether a draft st
 
 An optimistic close hides its panes while the write is pending. Discard only the reviewed revision after the write containing that close succeeds. A later write in the batch cannot decide an earlier one's outcome. Preserve the draft at its original position if the reply is inconclusive or the user has typed again. A purely local close needs no connection.
 
-Closing a detached window asks no questions. Return its held panes, last presentations of drafts and terminals with agents working or waiting for an answer to the main window together in their tab. Close the other panes with the usual undo period. A failed native handoff leaves the whole window intact. To end a busy agent, close its pane explicitly.
+A detached window is only a view of its tab. Closing it asks nothing and closes nothing: the whole tab returns to the main window, so the same click never does different things depending on what its panes are doing. Close Tab closes the tab there as in the main window, with the same questions and undo period, and the window goes with it. A failed native handoff leaves the whole window intact.
 
 The terminal carries a closing deadline so another client can finish a close after the initiating window exits. Expiry alone is insufficient. Wait for the layout write, check that no newer revision is pending and confirm that the synchronized layout still leaves the terminal unplaced. Another client's closing label must still match. If ending the program fails, keep a visible retry path.
 

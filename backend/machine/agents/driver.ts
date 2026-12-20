@@ -18,9 +18,9 @@ import {
 } from './common.ts';
 import type { FileId } from '#shared/host/regular.ts';
 import { readMetadata } from './files.ts';
-import { grokInfo, grokStamp, resolveGrokStatus, searchGrok } from './grok.ts';
-import { kimiInfo, kimiStamp, kimiSubagents, resolveKimiStatus, searchKimi } from './kimi.ts';
-import { openCodeInfo, openCodeStamp, resolveOpenCodeStatus, searchOpenCode } from './opencode.ts';
+import { grokCandidates, grokInfo, grokStamp, resolveGrokStatus, searchGrok } from './grok.ts';
+import { kimiCandidates, kimiInfo, kimiStamp, kimiSubagents, resolveKimiStatus, searchKimi } from './kimi.ts';
+import { openCodeCandidates, openCodeInfo, openCodeStamp, resolveOpenCodeStatus, searchOpenCode } from './opencode.ts';
 import { piDriver } from './pi.ts';
 import type { Resolver } from './sessions.ts';
 
@@ -114,6 +114,7 @@ const kimiDriver: SessionDriver = {
   format: Format.Kimi,
   resolve: resolveKimiStatus,
   stamp: kimiStamp,
+  candidates: kimiCandidates,
   search: searchKimi,
   describe: async (r, _id, _openFile, locate) => {
     const loc = await locate();
@@ -126,6 +127,7 @@ const grokDriver: SessionDriver = {
   format: Format.Grok,
   resolve: resolveGrokStatus,
   stamp: grokStamp,
+  candidates: grokCandidates,
   search: searchGrok,
   describe: async (_r, _id, openFile) => {
     const { fh, loc } = await openFile();
@@ -141,6 +143,7 @@ const openCodeDriver: SessionDriver = {
   format: Format.OpenCode,
   resolve: resolveOpenCodeStatus,
   stamp: openCodeStamp,
+  candidates: openCodeCandidates,
   search: searchOpenCode,
   describe: async (r, id, _openFile, locate) => {
     const loc = await locate();

@@ -5,7 +5,7 @@
 // transcripts it locates) share this.
 //
 // Resolution ranks process evidence before directory heuristics. Only a
-// resolved result opens a preview. Keep the sessions seen during a scan so
+// confirmed result opens a preview. Keep the sessions seen during a scan so
 // a later root session can invalidate a manual choice.
 //
 // locate maps a session id to its transcript. The id is the only thing a
@@ -238,6 +238,27 @@ export class Resolver {
       id,
       () => this.open(f, id),
       () => this.locateIn(f, id),
+    );
+  }
+
+  /** Recheck all storage roots for a choice or launch, bypassing preview
+   * caches. A directory match by itself cannot distinguish duplicate IDs. */
+  async verifySession(kind: string, id: string): Promise<Info> {
+    const driver = driverOf(this.check(kind, id));
+    if (!driver) throw new SessionError('unknown_kind');
+    const search = new Search(true);
+    await driver.search(this, search, id, { now: this.now(), full: true });
+    const loc = search.best;
+    if (!loc) throw new SessionError(search.compressed ? 'compressed' : 'not_found');
+    return driver.describe(
+      this,
+      id,
+      async () => {
+        const fh = await this.files.openAs(loc.file, loc.id);
+        if (!fh) throw new SessionError('not_found');
+        return { fh, loc };
+      },
+      async () => loc,
     );
   }
 
@@ -484,7 +505,7 @@ export class Resolver {
   /** The session Claude Code's record of process pid names (<pid>.json;
    * the <pid>.<hex>.key beside it is never read): when the record is a
    * file of the user's own in a directory no one else may write, is of
-   * that pid, names a session id and, when the process's start is known,
+   * that pid, names a session id and its live process
    * has a numeric startedAt within recordSlackMs of it (a pid reused by
    * another process has an old record, and a record without the time
    * proves nothing). null otherwise. */
@@ -505,10 +526,9 @@ export class Resolver {
     const r = rec as Record<string, unknown>;
     if (r.pid !== pid || typeof r.sessionId !== 'string' || !validSessionId(r.sessionId)) return null;
     const start = await this.startOf(pid);
-    if (start !== null) {
-      const ms = r.startedAt;
-      if (typeof ms !== 'number' || ms <= 0 || ms > 1e15 || Math.abs(start - Math.trunc(ms)) > TIMING.recordSlackMs) return null;
-    }
+    if (start === null) return null;
+    const ms = r.startedAt;
+    if (typeof ms !== 'number' || ms <= 0 || ms > 1e15 || Math.abs(start - Math.trunc(ms)) > TIMING.recordSlackMs) return null;
     return r.sessionId;
   }
 

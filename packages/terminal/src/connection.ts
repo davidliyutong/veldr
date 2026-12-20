@@ -1,25 +1,18 @@
+import { isSyncKind, type TerminalSync, type Display, type SyncKind } from '@workspace/hub-contract/terminal';
 import { decodeFrame, encodeFrame, frameGrid, FrameKind, TermError } from './protocol';
 import { SocketCycle, type Attempt } from '@workspace/client-core/retry';
 
 /** What a stream delivers to the pane that attached it, in the order the hub sent it. */
 export interface StreamHandler {
-  output(data: Uint8Array): void;
+  /** Set synchronously before the first checkpoint or resumed delta. */
+  synchronized?(epoch: string): void;
+  output(data: Uint8Array, kind?: SyncKind): void;
   resized?(cols: number, rows: number): void;
   /** The stream is over: the program's end (exited, killed, ...) or "disconnected". */
   closed(reason: string, exitCode?: number): void;
 }
 
-/** What a viewer tells the terminal core about itself: the colors (as
- * `#rrggbb`) and cell size (pixels) the core answers programs' queries
- * with (OSC 10/11, `CSI ? 996 n`, size reports). The core answers those
- * itself and keeps them from the viewer, so without them programs see its
- * defaults (a dark background). */
-export interface Display {
-  fg?: string;
-  bg?: string;
-  cursor?: string;
-  cell?: [number, number];
-}
+export type { Display };
 
 export interface AttachOptions {
   machine: string;
@@ -29,6 +22,7 @@ export interface AttachOptions {
   /** Lines above the screen the first paint brings. */
   history?: number;
   observe?: boolean;
+  sync?: TerminalSync;
   /** Sent unless observing. */
   display?: Display;
 }
@@ -144,7 +138,8 @@ export class TermConnection {
     const frame = decodeFrame(data);
     const handler = frame && this.streams.get(frame.stream);
     if (!frame || !handler) return;
-    if (frame.kind === FrameKind.Data) handler.output(frame.payload);
+    if (isSyncKind(frame.kind)) handler.output(frame.payload, frame.kind);
+    else if (frame.kind === FrameKind.Data) handler.output(frame.payload);
     else {
       const grid = frameGrid(frame);
       if (grid) handler.resized?.(grid.cols, grid.rows);
@@ -171,6 +166,7 @@ export class TermConnection {
         else if (msg.t === 'attached' && reply.kind === 'attach' && typeof msg.s === 'number') {
           // Register synchronously before the first binary frame.
           this.streams.set(msg.s, reply.handler);
+          if (typeof msg.epoch === 'string') reply.handler.synchronized?.(msg.epoch);
           reply.resolve(msg.s);
         } else if (msg.t === 'res' && reply.kind === 'call') reply.resolve((msg.result ?? {}) as Record<string, unknown>);
         else reply.reject(new TermError('unavailable'));
@@ -250,6 +246,7 @@ export class TermConnection {
             rows: o.rows,
             history: o.history ?? 0,
             observe: o.observe ?? false,
+            ...(o.sync ? { sync: o.sync } : {}),
             ...(o.display && !o.observe ? { display: o.display } : {}),
           },
           { kind: 'attach', handler, resolve, reject },

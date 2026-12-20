@@ -93,11 +93,11 @@ describe('ownership check script', () => {
       'backend/kernel/ownership.ts': "import { x } from '#shared/lib/brand.ts';\nexport const y = x;\n",
       'backend/kernel/ui/bad.ts':
         "import { Machines } from '#kernel/machines/manager.ts';\nimport { chatPlugin } from '../../../plugins/chat/hub/index.ts';\nexport const z = [Machines, chatPlugin];\n",
-      'plugins/webapps/hub/routes.ts': "import './store.ts';\nimport '../../browser/hub/forwards.ts';\nimport '../shared/contract.ts';\n",
-      'plugins/webapps/shared/contract.ts': "import 'node:fs';\n",
+      'plugins/sample/hub/routes.ts': "import './store.ts';\nimport '../../browser/hub/forwards.ts';\nimport '../shared/contract.ts';\n",
+      'plugins/sample/shared/contract.ts': "import 'node:fs';\n",
     });
-    const errors = checkUiDependencyDirection(root);
-    expect(errors.filter((e) => e.startsWith('plugins/webapps/'))).toEqual([
+    const errors = checkUiDependencyDirection(root, ['plugins/sample']);
+    expect(errors.filter((e) => e.startsWith('plugins/sample/'))).toEqual([
       expect.stringContaining('../../browser/hub/forwards.ts'),
       expect.stringContaining('contract.ts: must have zero imports'),
     ]);

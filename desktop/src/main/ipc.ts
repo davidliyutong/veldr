@@ -246,13 +246,19 @@ export function registerMainIpc(
     state.profileWhitelist ? await state.profileWhitelist.deletePartition(profileId, removalId) : false,
   );
   // A profile's site data (cookies, storage, cache), of the Default profile
-  // or one the hub's Web Apps list names (webApps.ts clearData).
+  // or one the Web Apps catalog names (webApps.ts clearData).
   ipc.handle('profiles.clearData', async (_ctx, target) =>
     state.profileWhitelist && state.browserHost
       ? await state.profileWhitelist.clearData(target, () => state.browserHost!.clearPartitionData(target === '' ? '' : target.profileId))
       : false,
   );
-  ipc.handle('profiles.sync', async () => (state.profileWhitelist ? await state.profileWhitelist.sync() : { ok: false, profiles: [] }));
+  // This computer's Web Apps catalog (webAppsCatalog.ts); a save syncs the
+  // whitelist and tells every window before it answers.
+  ipc.handle('profiles.catalog', () => state.webAppsCatalog?.read() ?? ({ ok: false, error: 'unavailable' } as const));
+  ipc.handle(
+    'profiles.saveCatalog',
+    (_ctx, request) => state.webAppsCatalog?.saveFor(request) ?? ({ ok: false, error: 'unavailable' } as const),
+  );
   // Detected Web App icons (webAppIcons.ts): raster data URLs of at most 32 KiB only.
   ipc.handle('profiles.appIcons', () => ({ icons: (state.webAppIcons?.list() ?? []).filter((u) => isWebAppIcon(u.icon)) }));
 

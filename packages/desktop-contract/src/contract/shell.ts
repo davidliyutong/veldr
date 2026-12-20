@@ -70,7 +70,9 @@ export interface DesktopBrowser {
 export interface DesktopProfiles {
   deletePartition?: CallMethod<'profiles.deletePartition'>;
   clearData?: CallMethod<'profiles.clearData'>;
-  sync: CallMethod<'profiles.sync'>;
+  catalog: CallMethod<'profiles.catalog'>;
+  saveCatalog: CallMethod<'profiles.saveCatalog'>;
+  onCatalogChanged?: EventMethod<'profiles.catalogChanged'>;
   appIcons?: CallMethod<'profiles.appIcons'>;
   onAppIcon?: EventMethod<'profiles.appIcon'>;
 }

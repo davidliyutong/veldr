@@ -184,7 +184,7 @@ function frameFocused(k: string) {
   const focused = layout && L.focusedPane(layout);
   if (focused === key) return;
   if (wanted(k)) {
-    terms.mutate(fr.m, (l) => L.focusPane(l, key));
+    terms.navigate(fr.m, { pane: key });
     return;
   }
   if (focused) withView(fr.m, focused, (h) => h.focus(), 0);

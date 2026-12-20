@@ -8,6 +8,9 @@
 // edited, edits are written one at a time with the version last read, and
 // another client's newer version wins a conflict.
 
+import type { SharedLayout } from '@workspace/hub-contract/layout';
+import { resumeArgv, type SessionRef } from '@workspace/client-core/agents';
+import { tabWindows } from './tabWindows';
 import { Presentations } from './presentations';
 import { readPresentations, documentOf, documentGuard } from './panes';
 import { create } from 'zustand';
@@ -34,7 +37,6 @@ import {
   type ResumeRequest,
   type ResumeTarget,
 } from './layoutSession';
-import { recentPanes } from '../core/paneHistory';
 import { nextPlace, settled, SETTLE_MS, type Place } from '../core/terminalPlace';
 import { currentDisplay } from '../core/appearance';
 import { t } from '../i18n';
@@ -50,6 +52,7 @@ import {
   replaceTerminal,
   resumeSession,
   takeResume,
+  withResume,
 } from '../core/restore';
 import { agentOf, terminalTitle } from '../lib/machine';
 import { clearDismissedForMachine } from './dismissedAttention';
@@ -94,6 +97,7 @@ export interface RunOptions {
   split?: boolean;
   /** The program, else the machine's shell. */
   argv?: string[];
+  resume?: SessionRef;
   cwd?: string;
   /** The NVIDIA GPU (UUID) the pane's programs get when they name none
    * (program windows' gpupick). */
@@ -231,7 +235,8 @@ export class TermModel {
   private retireLayout(m: string, hide: boolean) {
     const entry = this.layouts.get(m);
     if (!entry) return;
-    const layout = entry.kind === 'live' ? entry.previous : entry.layout;
+    const prior = entry.kind === 'live' ? entry.previous : entry.layout;
+    const layout = prior && prior !== visibleLayout(entry) ? this.display(m).view.restore(prior) : prior;
     if (layout) this.layouts.set(m, { kind: hide || !visibleLayout(entry) ? 'hidden' : 'offline', layout });
     else this.layouts.delete(m);
     if (entry.kind === 'live') {
@@ -242,6 +247,8 @@ export class TermModel {
 
   /** A machine that is gone: no longer followed. */
   forget(m: string) {
+    // Hiding terminals retires the subscription but preserves this device's view.
+    if (!Object.hasOwn(useStore.getState().machines, m)) this.displays.get(m)?.view.forget();
     this.displays.delete(m);
     this.resetMachineSession(m);
     this.subscribed.delete(m);
@@ -276,9 +283,52 @@ export class TermModel {
       return i === undefined || i < 0 ? l : change(l, i);
     });
   }
-  focusLocal(m: string, pane?: string) {
-    if (this.display(m).select(pane)) this.publish(m);
+  /** Navigation applies to the visible revision even during a refresh.
+   * A pane hosted in a separate window only changes focus inside its tab. */
+  navigate(m: string, target: { workspace: string; tab?: number } | { pane: string } | { split: string; ratio: number }) {
+    const shown = this.presented(m);
+    if (!shown) return;
+    const before = this.layout(m);
+    const display = this.display(m);
+    let after = before;
+    if ('split' in target) {
+      if (before) after = L.setRatio(before, target.split, target.ratio);
+    } else {
+      let held: string | undefined;
+      if ('pane' in target) {
+        const { pane } = target;
+        if (L.isHeld(pane)) held = pane;
+        else if (before) after = L.focusPane(before, pane, !tabWindows(m, shown).has(pane));
+      } else {
+        const ws = shown.workspaces.find((w) => w.id === target.workspace);
+        if (!ws) return;
+        const tab = ws.tabs[target.tab ?? ws.selected];
+        if (tab && L.hasHeld(tab)) held = tab.focused;
+        else if (before && target.tab === undefined) after = L.selectWorkspace(before, ws.id);
+        else if (before && tab) {
+          const index = before.workspaces.find((w) => w.id === ws.id)?.tabs.findIndex((t) => t.id === tab.id);
+          if (index !== undefined) after = L.selectTab(before, ws.id, index);
+        }
+      }
+      if (display.select(held) && after === before) this.publish(m);
+    }
+    if (before && after && before !== after) this.changeView(m, before, after);
   }
+
+  private changeView(m: string, before: L.Layout, after: L.Layout) {
+    const entry = this.layouts.get(m);
+    if (!entry || entry.kind === 'hidden') return false;
+    const optimistic = entry.kind === 'live' && entry.previous !== before;
+    if (entry.kind === 'live') {
+      if (!entry.navigate(after)) return false;
+    } else entry.layout = after;
+    const display = this.display(m);
+    display.changing(before, after);
+    display.view.remember(after, optimistic ? before : undefined);
+    this.publish(m);
+    return true;
+  }
+
   followDocument(m: string, key: string, from: string, to: string, fields: Record<string, unknown>) {
     this.display(m).follow(key, from, to, fields);
   }
@@ -525,16 +575,17 @@ export class TermModel {
       const version = doc.version;
       if (!session.accepts(version) || doc.value === undefined || (doc.value === null && version !== 0)) return retry();
       const parsed = L.readLayoutDocument(doc.value);
+      const view = this.display(m).view;
+      const rawRead = view.restore(parsed.layout);
       if (parsed.kind === 'partial') {
         // A lossy projection can display surviving panes. It must never
         // replace the document, prune data or authorize closing a terminal.
-        session.receive(version, parsed.layout, 'partial');
+        session.receive(version, rawRead, 'partial');
         this.publish(m);
         this.notifySettled();
         return;
       }
       const records = this.store.terminals(m);
-      const rawRead = parsed.layout;
       const docPresent = doc.value !== null;
       const previous = session.previous;
       const read =
@@ -543,6 +594,7 @@ export class TermModel {
         previous?.workspaces.some((w) => w.tabs.length)
           ? previous
           : rawRead;
+      if (docPresent) view.remember(read);
       const named = new Set(L.layoutTerminals(read));
       const back = new Set<string>();
       if (session.recovery(version) !== 'uncertain') this.settleReplacements(m, session, named, current, back);
@@ -558,7 +610,7 @@ export class TermModel {
         for (const a of missingOnEmptyCore(read, records)) back.add(a);
         for (const a of back) live.add(a);
         const layout = this.firstWorkspace(L.pruneLayout(read, live), docPresent || read !== rawRead);
-        if (!L.sameLayout(layout, rawRead)) this.save(m, session, layout);
+        if (parsed.migrate || !L.sameLayout(layout, rawRead)) this.save(m, session, layout, L.sharedLayout(layout));
         for (const a of back) {
           if (!session.ready) return;
           this.restore(m, session, a, workspaceCwdOf(read, a));
@@ -573,10 +625,10 @@ export class TermModel {
     }, retry);
   }
 
-  private save(m: string, session: LayoutSession, layout: L.Layout, receipt?: WriteReceipt) {
-    const write = session.change(layout, receipt);
+  private save(m: string, session: LayoutSession, layout: L.Layout, value: SharedLayout, receipt?: WriteReceipt) {
+    const write = session.change(layout, value, receipt);
     if (!write) return;
-    const send = (value: L.Layout, version: number) => {
+    const send = (value: SharedLayout, version: number) => {
       this.call(m, 'doc.set', { name: L.LAYOUT_DOCUMENT, value, version }).then(
         (doc) => finish({ kind: 'saved', version: doc.version }),
         (e: { kind?: string }) => finish({ kind: 'refused', code: e?.kind }),
@@ -594,6 +646,7 @@ export class TermModel {
         if (this.session(m) === session) send(result.value, result.version);
         return;
       }
+      if (result.saved && confirmed) this.display(m).view.remember(confirmed);
       for (const fn of result.waiters) fn(result.saved && this.session(m) === session);
       this.notifySettled();
       if (result.reload && this.session(m) === session) this.loadLayout(m);
@@ -667,12 +720,14 @@ export class TermModel {
       const placed = change(L.createWorkspace(before, L.newId(), ''));
       if (placed.workspaces.some((w) => w.tabs.length)) after = placed;
     }
-    // A closed tab that was shown gives way to the one the user saw last.
-    after = L.showRecentTab(before, after, recentPanes(m));
     if (!session.ready || session.visible !== before || L.sameLayout(after, before)) return false;
     if (L.layoutViews(after).some((v) => L.isHeld(v.key))) return false;
-    this.displays.get(m)?.changing(before, after);
-    this.save(m, session, after, receipt);
+    // A compound command such as opening an existing file may resolve
+    // to navigation alone. Never turn it into a layout revision.
+    const value = L.sharedLayout(after);
+    if (L.jsonEqual(L.sharedLayout(before), value)) return !receipt && this.changeView(m, before, after);
+    this.display(m).changing(before, after);
+    this.save(m, session, after, value, receipt);
     if (this.session(m) !== session) return false;
     for (const address of L.layoutTerminals(after)) {
       const key = m + '\n' + address;
@@ -754,32 +809,16 @@ export class TermModel {
     );
   }
 
-  /** Types the command that brings an agent's conversation back into a
-   * terminal that lost its agent with its core, into its pane once that is
-   * attached (it calls this from onAttached). The request is taken out of the layout first and the
-   * command typed once the core took that layout: of several pages that
-   * have the terminal, the one whose write won types, and the others read
-   * a layout that asks for nothing.
-   *
-   * A leaf that names a session the agent resumes by its id is asked about
-   * first (confirmSession, at most RESOLVE_TIMEOUT_MS), before the request
-   * is taken: the answer only chooses between two commands of the agent's
-   * kind, and the versioned write that follows still decides whether
-   * anything is typed. Asking after the write would leave a layout that no
-   * longer asks for the agent while nothing is typed yet, for as long as
-   * the machine takes to answer, and a page closed meanwhile would lose the
-   * resume. The request is taken from the layout as it is once the answer
-   * came, and the session is resumed by its id only while the leaf still
-   * names the agent and session confirmed.
-   *
-   * By then the user may have started something else in the terminal: the
-   * request is taken only while the pane is attached (it may have gone, or
-   * be attaching again, while the question was on its way) and the
-   * terminal runs what it ran when this was asked (sameProgram), else it
-   * stays for the pane's next attach; and the command is typed only while
-   * the terminal still does, else nothing more happens (the user is in
-   * control of the terminal). While a question is on its way for a
-   * terminal, other calls for it only give the newest pane. */
+  /** An explicit recovery choice or program restart. A new shell must
+   * still validate the selected ID before the layout claim. */
+  requestResume(m: string, address: string, ref: SessionRef): boolean {
+    const program = this.programOf(m, address);
+    if (!program || (program.foreground !== undefined && program.foreground !== program.pid) || !resumeArgv(ref.kind, ref.id)) return false;
+    return this.mutate(m, (layout) => withResume(layout, address, ref, program));
+  }
+
+  /** Resolve before claiming so closing a page while waiting leaves the
+   * request intact. Only the page that commits the claim submits input. */
   resumeAgent(m: string, address: string, pane: ResumeTarget) {
     const session = this.session(m);
     if (!session) return;
@@ -789,7 +828,8 @@ export class TermModel {
       return;
     }
     const program = this.programOf(m, address);
-    if (!program) return;
+    if (!program || (program.foreground !== undefined && program.foreground !== program.pid)) return;
+    const cwd = this.directory(m, address);
     const request: ResumeRequest = { pane, program };
     session.resuming.set(address, request);
 
@@ -802,7 +842,13 @@ export class TermModel {
       if (this.session(m) !== session) return;
       session.withLayout(request, (layout) => {
         if (session.resuming.get(address) !== request) return;
-        if (!request.pane.attached || !this.sameProgram(m, address, program) || !L.locate(layout, address)) return finish();
+        if (
+          !request.pane.attached ||
+          !this.sameProgram(m, address, program) ||
+          this.directory(m, address) !== cwd ||
+          !L.locate(layout, address)
+        )
+          return finish();
         use(layout);
       });
     };
@@ -821,8 +867,13 @@ export class TermModel {
     accept((layout) => {
       const asked = resumeSession(layout, address);
       if (!asked) return take(layout);
-      void confirmSession(m, asked.agent, asked.session, this.directory(m, address)).then((ok) => {
-        accept((current) => take(current, ok ? asked : undefined));
+      void confirmSession(m, asked.agent, asked.session, cwd).then((ok) => {
+        accept((current) => {
+          const next = resumeSession(current, address);
+          if (next?.agent !== asked.agent || next.session !== asked.session) return finish();
+          if (!ok) showToast(t('terms.unverifiedSession'), 'warning');
+          take(current, ok ? asked : undefined);
+        });
       });
     });
   }
@@ -1059,7 +1110,11 @@ export class TermModel {
     if (!session.ready && (!(await session.whenReady()) || !session.ready)) return;
     // The first pane of a workspace without a directory gives it its own.
     const dir = (typeof rec.cwd === 'string' && rec.cwd) || cwd;
-    this.mutate(m, (l) => (dir ? L.adoptDirectory(place(l, address), address, dir, home) : place(l, address)));
+    this.mutate(m, (l) => {
+      const placed = place(l, address);
+      const next = o.resume ? withResume(placed, address, o.resume, runningProgram(rec as TerminalRecord)) : placed;
+      return dir ? L.adoptDirectory(next, address, dir, home) : next;
+    });
     return address;
   }
 

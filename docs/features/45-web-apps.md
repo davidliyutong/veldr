@@ -2,7 +2,7 @@
 
 ## Context
 
-Several profiles can keep independent sign-ins to the same site. An always-on Web Apps plugin on the [built-in hub](../architecture.md#the-hubs-two-halves) owns the catalog. It remains manageable in remote windows and when the browser plugin is off. The shell keeps cookies and storage on that computer. A shared layout can name an app and profile by ID but cannot supply their address, credentials or partition path.
+Several profiles can keep independent sign-ins to the same site. Those sign-ins are cookies and storage in partitions of the computer the desktop app runs on, so the apps and profiles belong to that computer, not to a hub. The desktop shell keeps the catalog (`web-apps.json` beside the built-in hub's settings), and every window reads and saves it there, whichever hub it shows; it stays manageable when the browser plugin is off. A hub plugin cannot hold it: a window of a remote hub would list that hub's profiles, which this computer's partitions do not have, and the catalog would be unavailable whenever the plugin restarted. A shared layout can name an app and profile by ID but cannot supply their address, credentials or partition path.
 
 ## Decisions
 
@@ -14,11 +14,11 @@ Move all views of a returning tab together, including hidden ones. Closing the s
 
 ### Profile lifetime
 
-Validate the complete catalog and use its normalized digest and file signature to guard edits across windows, external disk changes and restarts. A successful save retires earlier reads, and an external replacement invalidates any pending removal receipt. After a failed refresh, settings can retain the last good list and unsaved edits but must withdraw the write precondition and disable access to named profiles. During a plugin restart, an unavailable catalog cannot establish that a profile was removed. Refresh the shell’s copy as soon as the replacement starts.
+Validate the complete catalog and use its normalized digest and file signature to guard edits across windows, external disk changes and restarts. A successful save retires earlier reads, and an external replacement invalidates any pending removal receipt. The shell updates its profile whitelist before it answers a save and tells every window that the catalog changed, so a profile just created opens at once. After a failed refresh, settings can retain the last good list and unsaved edits but must withdraw the write precondition and disable access to named profiles. An unavailable or vanished catalog cannot establish that a profile was removed.
 
 Recreating a profile can restore the exact catalog contents. Bind confirmation to remove a profile or clear its site data to the catalog revision as well as the digest. Recheck the affected tabs before pinning an inherited profile because a pane can move between windows or open a different page during confirmation.
 
-Losing a profile closes its views. Absence from a list cannot authorize deletion of site data because even a valid empty catalog could follow data loss. Require a client that supports [explicit cleanup](../reference.md#hub).
+Losing a profile closes its views. Absence from a list cannot authorize deletion of site data because even a valid empty catalog could follow data loss.
 
 The shell needs a single-use receipt for the specific committed removal. Consume it before clearing the session, even if cleanup fails, and remember consumed receipts across later removals. Electron lowercases partition directory names on all platforms, so case variants share one directory: suppress removal receipts while a case alias remains active, serialize clears and reclamation by normalized profile key, and require the exact directory entry name. Recheck the removal, session clear, and ancestor/target identities around each wait, then stage the directory by atomic rename and verify the staged inode before recursive deletion. Write a record of the verified identity before the first rename: a removal interrupted after it is finished at the next startup, but only for a staging directory that still matches the record, creation time included, because a name alone cannot tell the verified partition from a replacement, and device and inode alone can be reused by a directory created later. A later registration can reuse the same path, and a failed clear or a replacement can leave a directory to inspect manually. [Retention](../deployment.md#remote-resources) favors preserving unverified data.
 

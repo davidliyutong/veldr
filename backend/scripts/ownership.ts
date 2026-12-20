@@ -54,13 +54,6 @@ export const FORBIDDEN_BACKEND_IMPORTS: readonly string[] = [
 ];
 
 const uiPluginRoots = declarations.filter((p) => p.owner === 'ui').map((p) => 'plugins/' + p.id);
-const uiPaths = [
-  OWNERSHIP_REL_PATH,
-  'backend/kernel/ui',
-  'backend/kernel/config/ui',
-  'backend/kernel/config/keybindings',
-  ...uiPluginRoots.flatMap((path) => [path + '/hub', path + '/shared']),
-];
 
 export interface CollectedOwnership {
   readonly modules: readonly Module[];
@@ -93,11 +86,19 @@ export function isForbiddenBackendImport(resolvedPath: string): boolean {
   return FORBIDDEN_BACKEND_IMPORTS.some((prefix) => (prefix.endsWith('/') ? resolvedPath.startsWith(prefix) : resolvedPath === prefix));
 }
 
-/** Checks UI-side dependency direction under root. */
-export function checkUiDependencyDirection(root: string): string[] {
+/** Checks UI-side dependency direction under root, of the core's UI-side
+ * modules and those of the hub plugins (`plugins/<id>`) the UI owns. */
+export function checkUiDependencyDirection(root: string, plugins: readonly string[] = uiPluginRoots): string[] {
   const errors: string[] = [];
+  const uiPaths = [
+    OWNERSHIP_REL_PATH,
+    'backend/kernel/ui',
+    'backend/kernel/config/ui',
+    'backend/kernel/config/keybindings',
+    ...plugins.flatMap((path) => [path + '/hub', path + '/shared']),
+  ];
   for (const rel of uiPaths) {
-    const plugin = uiPluginRoots.find((path) => rel.startsWith(path + '/'));
+    const plugin = plugins.find((path) => rel.startsWith(path + '/'));
     for (const abs of productionSources(join(root, rel))) {
       const relFile = relative(root, abs).replaceAll('\\', '/');
       const specifiers = extractImports(parseSource(readFileSync(abs, 'utf8'), relFile)).map((ref) => ref.specifier);

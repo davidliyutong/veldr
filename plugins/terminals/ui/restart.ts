@@ -1,5 +1,5 @@
-import { agentOf, paneName } from '@host/machine';
-import { resumeArgv, startArgv } from '@workspace/client-core/agents';
+import { agentOf, paneName, confirmedAgentSession } from '@host/machine';
+import { freshArgv, startArgv } from '@workspace/client-core/agents';
 import { isLive, type TerminalRecord } from '@workspace/terminal/protocol';
 import { GPU_LABEL, terms } from '@host/terminals';
 import { useStore } from '@host/windowState';
@@ -9,18 +9,16 @@ import { t } from '@host/i18n';
 import * as L from '@host/layout';
 import { closeCount, guardClose, lostText, focusDom, report, type CloseOptions } from '@host/actionContext';
 
-/** The argv that runs a terminal's program again (Restart Program): an
- * agent that is the terminal's own program (its argv's command is the
- * kind's) resumes the session it ran, else starts afresh, never repeating
- * the session arguments it was started with (an id it took, a resume of
- * another session); any other program runs as it was. */
-export function restartArgv(r: TerminalRecord | undefined, argv: string[] | undefined): string[] | undefined {
+// Start a replacement shell first. Only after the writer exits may that
+// shell receive a validated resume request.
+function restartPlan(r: TerminalRecord) {
+  const ran = Array.isArray(r.argv) && r.argv.length && r.argv.every((x) => typeof x === 'string') ? (r.argv as string[]) : undefined;
   const kind = agentOf(r);
   const start = startArgv(kind);
-  const command = (s: string) => s.slice(s.lastIndexOf('/') + 1);
-  if (!argv?.length || !start?.length || command(argv[0]) !== command(start[0])) return argv;
-  const session = typeof r?.agent_session === 'string' ? r.agent_session : undefined;
-  return resumeArgv(kind, session) ?? start;
+  if (!kind || !ran || !start?.length || ran[0]?.split('/').pop() !== start[0]) return { argv: ran };
+  const confirmed = confirmedAgentSession(r);
+  if (confirmed) return { argv: undefined, resume: { kind, id: confirmed.session } };
+  return { argv: freshArgv(kind), fresh: true };
 }
 
 const claimRestart = writeClaims<string>();
@@ -37,15 +35,24 @@ export async function restartTerminal(m: string, terminal: string, opts: CloseOp
   const claim = claimRestart(JSON.stringify([m, terminal]));
   if (!claim) return;
   try {
+    const { argv, resume, fresh } = restartPlan(r);
+    const identity = JSON.stringify(confirmedAgentSession(r));
     const valid = guardClose(m, [terminal]);
     const sameProgram = terms.guardProgram(m, terminal);
-    const current = () => claim.current() && (opts.current?.() ?? true) && valid([terminal]) && sameProgram();
+    const current = () =>
+      claim.current() &&
+      (opts.current?.() ?? true) &&
+      valid([terminal]) &&
+      sameProgram() &&
+      identity === JSON.stringify(confirmedAgentSession(terms.terminal(m, terminal)));
     if (!current()) return;
     const c = closeCount(m, [terminal]);
-    if (!opts.held || c.working) {
+    if (fresh || !opts.held || c.working) {
       const ok = await confirmDialog({
         title: t('terminals.restartTitle'),
-        message: t(c.working ? 'terminals.restartWorking' : 'terminals.restartBody', { what: lostText(c) }),
+        message: t(fresh ? 'terminals.restartFresh' : c.working ? 'terminals.restartWorking' : 'terminals.restartBody', {
+          what: lostText(c),
+        }),
         confirm: t('terms.menu.restartProgram'),
         danger: true,
       });
@@ -54,8 +61,6 @@ export async function restartTerminal(m: string, terminal: string, opts: CloseOp
     const layout = terms.layout(m);
     const at = layout && L.locate(layout, terminal);
     const workspace = at ? layout.workspaces[at.workspace]?.id : undefined;
-    const ran = Array.isArray(r.argv) && r.argv.length && r.argv.every((x) => typeof x === 'string') ? (r.argv as string[]) : undefined;
-    const argv = restartArgv(r, ran);
     const cwd = (typeof r.cwd === 'string' && r.cwd) || terms.directory(m, terminal);
     const name = paneName(r);
     const labels = r.labels as Record<string, unknown> | undefined;
@@ -85,7 +90,13 @@ export async function restartTerminal(m: string, terminal: string, opts: CloseOp
     if (!replaced()) return changed();
     focusDom(m, address);
     if (!replaced()) return changed();
-    if (!(await terms.kill(m, terminal))) useStore.getState().toast(t('terms.restartEndFailed'), undefined, undefined, 'error');
+    const sameReplacement = terms.guardProgram(m, address);
+    if (!(await terms.kill(m, terminal))) {
+      useStore.getState().toast(t('terms.restartEndFailed'), undefined, undefined, 'error');
+      return;
+    }
+    if (resume && (!sameReplacement() || !claim.current() || !(opts.current?.() ?? true) || !terms.requestResume(m, address, resume)))
+      changed();
   } finally {
     claim.release();
   }

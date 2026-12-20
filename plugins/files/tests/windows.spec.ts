@@ -312,7 +312,7 @@ test('two devices keep different edits at the same id after every workspace disa
   await expect(lines(other)).toContainText('second');
   await edit(other, 'beta');
   const second = await read();
-  const empty = { version: 2, workspaces: [], selected: 0 };
+  const empty = { version: 3, workspaces: [] };
   await term.call('doc.set', { name: 'layout', version: second.version, value: empty });
   await expect(other.locator('.pane[data-pane^="held:"]')).toBeVisible();
   await expect(lines(app)).toContainText('alpha');
@@ -448,11 +448,10 @@ test('a remote merge keeps the draft in the main window and shows the replacemen
   await expect.poll(async () => JSON.stringify((await read()).value)).toContain('peer.txt');
   const { version, value } = await read();
   const ws = value.workspaces![0];
-  const originalTab = ws.tabs!.find((t) => t.focused === key)!;
-  const childTab = ws.tabs!.find((t) => t.focused !== key)!;
+  const originalTab = ws.tabs!.find((t) => JSON.stringify(t.root).includes(original))!;
+  const childTab = ws.tabs!.find((t) => t !== originalTab)!;
   const moved = JSON.parse(JSON.stringify(originalTab.root).replace(original, replacement));
-  ws.tabs = [{ ...childTab, root: { split: 'horizontal', ratio: 0.5, children: [childTab.root, moved] } }];
-  ws.selected = 0;
+  ws.tabs = [{ ...childTab, root: { id: 'merged', split: 'horizontal', children: [childTab.root, moved] } }];
   await term.call('doc.set', { name: 'layout', version, value });
   const held = app.locator('.pane[data-pane^="held:"]');
   await expect(held).toContainText('draft');
@@ -697,7 +696,7 @@ test.describe('a disconnected paired desktop', () => {
     await edit(app, 'before');
     await expect.poll(async () => JSON.stringify(await term.layout())).toContain(path);
     const doc = await term.call<{ version: number; value: Layout }>('doc.get', { name: 'layout' });
-    const partial = { ...doc.value, workspaces: [{ ...doc.value.workspaces![0], tabs: [null] }] };
+    const partial = { ...doc.value, workspaces: [{ ...doc.value.workspaces![0], tabs: [{ id: 'opaque', root: { future: true } }] }] };
     await term.call('doc.set', { name: 'layout', version: doc.version, value: partial });
     const held = app.locator('.pane[data-pane^="held:"]');
     await expect(held).toBeVisible();

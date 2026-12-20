@@ -1,16 +1,20 @@
-import { describe, expect, it } from 'vitest';
-import { agentSession } from '../../lib/machine';
+import { expect, it } from 'vitest';
+import { agentBinding, confirmedAgentSession } from '../../lib/machine';
 
-const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
-
-describe('a terminal record’s session', () => {
-  it('is read when its id is a session id', () => {
-    const r = (extra: Record<string, unknown>) => ({ address: 't1', agent: 'claude', ...extra });
-    expect(agentSession(r({ agent_session: S1, agent_session_source: 'pid' }))).toEqual({ id: S1, source: 'pid' });
-    expect(agentSession(r({ agent_session: S1 }))).toEqual({ id: S1, source: '' });
-    expect(agentSession(r({ agent_session: 'x; rm -rf ~', agent_session_source: 'argv' }))).toBeUndefined();
-    expect(agentSession(r({ agent_session: 7 }))).toBeUndefined();
-    expect(agentSession(r({}))).toBeUndefined();
-    expect(agentSession(undefined)).toBeUndefined();
-  });
+it('only a valid confirmation can identify a session for an action', () => {
+  const r = { address: 't1', agent: 'claude', agent_session: '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f', agent_session_source: 'pid' };
+  expect(confirmedAgentSession(r)?.session).toBe(r.agent_session);
+  for (const source of ['argv', 'recent', 'text', 'start']) {
+    const suggestion = { ...r, agent_session_source: source };
+    expect(agentBinding(suggestion).state).toBe('suggested');
+    expect(confirmedAgentSession(suggestion)).toBeUndefined();
+  }
+  for (const extra of [
+    { agent_session: 'ses_notClaude' },
+    { agent_session_source: 'unknown' },
+    { agent_session: 7 },
+    { agent_session_status: 'declined' },
+    { agent_session_status: 'ambiguous' },
+  ])
+    expect(confirmedAgentSession({ ...r, ...extra })).toBeUndefined();
 });

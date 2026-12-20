@@ -28,7 +28,6 @@ import { useEditorPreview } from '@host/registry';
 import { PluginBoundary } from '@host/pluginBoundary';
 
 import { terms } from '@host/terminals';
-import * as L from '@host/layout';
 import type { PaneViewProps } from '@host/contributions';
 import type { EditorViewState } from '@host/editor';
 import { monacoFindKey, useMonacoFind } from '@host/editorFind';
@@ -267,7 +266,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
       className="files-editor"
       data-autofocus
       tabIndex={-1}
-      onMouseDown={() => !focused && terms.mutate(m, (l) => L.focusPane(l, pane))}
+      onMouseDown={() => !focused && terms.navigate(m, { pane })}
       onFocus={(e) => {
         if (e.target === e.currentTarget && showEditor) edRef.current?.editor.focus();
       }}

@@ -101,7 +101,7 @@ describe('Kimi Code SessionDriver', () => {
     );
     setMtime(wire1, e.now - 2000);
 
-    // 1. Explicit argv is always unambiguous, even with peers.
+    // 1. Explicit argv remains a hint, even with peers.
     peerCount = 2;
     const byArgv = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi', '--session', s1], cwd: e.work });
     expect(byArgv).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.Argv } });
@@ -119,7 +119,7 @@ describe('Kimi Code SessionDriver', () => {
     // 4. Single fresh session in cwd with peers === 0 -> unambiguous Start.
     peerCount = 0;
     const single = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi'], cwd: e.work });
-    expect(single).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.Start } });
+    expect(single).toEqual({ status: 'resolved', seen: [s1], found: { id: s1, source: SessionFrom.Start } });
 
     // 5. Two active sessions in same cwd without argv/FD -> explicit ambiguous!
     const s2Dir = join(e.home, '.kimi-code', 'sessions', 'ws-a', `session_${s2}`);
@@ -130,7 +130,18 @@ describe('Kimi Code SessionDriver', () => {
     setMtime(wire2, e.now - 1000);
 
     const multi = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi'], cwd: e.work });
-    expect(multi).toEqual({ status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: 2 });
+    expect(multi).toMatchObject({ status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: 2 });
+
+    // A second owner in the foreground job makes the latest file only a hint.
+    const proc = { pid: 100, argv: ['kimi', '--session', s1], cwd: e.work };
+    e.fds.set(100, [wire2]);
+    const held = await e.r.resolveStatus('kimi', proc);
+    expect(held.found).toEqual({ id: s2, source: SessionFrom.FD, ownerPid: 100 });
+    const stamp = await e.r.stamp('kimi', proc, held.found!);
+    e.procs.set(101, { ppid: 100, pgid: 100, start: e.now - 5000 });
+    e.fds.set(101, [wire1]);
+    expect(await e.r.stamp('kimi', proc, held.found!)).not.toBe(stamp);
+    expect((await e.r.resolveStatus('kimi', proc)).found).toEqual({ id: s2, source: SessionFrom.Recent, ownerPid: 100 });
 
     // 6. locate, describe, and tailOneTranscript work cleanly.
     const loc = await e.r.locate('kimi', s1);
@@ -197,6 +208,7 @@ describe('Grok SessionDriver', () => {
     // Single unambiguous session
     expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toEqual({
       status: 'resolved',
+      seen: [s1],
       found: { id: s1, source: SessionFrom.Start },
     });
 
@@ -215,7 +227,7 @@ describe('Grok SessionDriver', () => {
     const u2 = join(d2, 'updates.jsonl');
     writeFileSync(u2, '{}\n');
     setMtime(u2, e.now - 500);
-    expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toEqual({
+    expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toMatchObject({
       status: 'ambiguous',
       found: null,
       reason: 'multiple_sessions',
@@ -365,10 +377,11 @@ describe('OpenCode SessionDriver (Read-Only SQLite Worker)', () => {
       // Single unambiguous session resolves cleanly in read-only mode.
       expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode'], cwd: e.work })).toEqual({
         status: 'resolved',
+        seen: [s1],
         found: { id: s1, source: SessionFrom.Start },
       });
 
-      // Explicit argv resolves unambiguously even with peers.
+      // Explicit argv is a hint even with peers.
       peerCount = 3;
       expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode', '--session', s1], cwd: e.work })).toEqual({
         status: 'resolved',
@@ -418,7 +431,7 @@ describe('OpenCode SessionDriver (Read-Only SQLite Worker)', () => {
     } finally {
       db.close();
     }
-    expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode'], cwd: e.work })).toEqual({
+    expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode'], cwd: e.work })).toMatchObject({
       status: 'ambiguous',
       found: null,
       reason: 'multiple_sessions',

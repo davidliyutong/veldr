@@ -14,19 +14,19 @@ The agents plugin owns preview ranking and streaming. [Chats](37-agent-chats.md)
 
 ### Finding the session without touching the agent
 
-Prefer evidence tied to the foreground process, such as an explicit session argument, a PID record, an open file or a conversation lock. Codex's writer lock can identify a thread before its transcript exists. A shared daemon holds locks for many clients and cannot identify the terminal's thread.
+A validated process record or an exclusively held root session can identify the current conversation. A shared daemon cannot. A launch argument describes the initial conversation and can survive a switch. Treat it and timing clues as suggestions. Resolve conflicts before using a session for input, transfer or restart.
 
-Mark inferences as correctable. A lone new root session since startup can belong to an IDE even when no other terminal runs that agent in the directory. Among several open sessions the most recently written one can also be wrong. Leave ambiguous transcripts closed until the user chooses.
+The node can compare changes on the visible screen with recent assistant replies while a terminal is observed. Repeated text, shared history and missing candidates can all produce plausible matches. Even repeated matches only recommend a choice. Keep fingerprints local and ephemeral. A suggestion never opens a transcript or authorizes input.
 
 Pi can close its session file while idle. Require an explicit UUID for preview. Pi v3 records a tree. Show changes of parent in file order to preserve abandoned branches without repeating ancestors. Reading an older format stops at a version notice because migration requires writes.
 
 ### Choosing a session
 
-Keep the choice local to the running process. Direct process evidence overrides it. A new root session can indicate a conversation change, so reconsider the choice then. Use single-press controls outside the Tab order because a [selectable list](52-ui-components.md#lists-dropdowns-and-fields) would take keyboard input from the terminal.
+Bind the offered list and the choice to the observed process. Reject a selection from an earlier observation even when the address is unchanged. Direct process evidence overrides it. A new root session can indicate a conversation change, so reconsider the choice then. Use single-press controls outside the Tab order because a [selectable list](52-ui-components.md#lists-dropdowns-and-fields) would take keyboard input from the terminal.
 
 ### Transcripts parsed on the machine
 
-Validate IDs for the agent kind before using them in paths or commands. OpenCode accepts `ses_*` IDs, while layout leaves accept only lowercase UUIDs. Read only user-owned regular files under the agent's session root. Limit record sizes and output, replace images with placeholders and isolate [read-only database access](29-ai-usage.md#other-programs-databases) from the node's event loop. Forward transcript tails and cached rollout metadata verify their consumed prefix or SQLite message snapshots (`backend/machine/agents/version.ts`) so in-place rewrites rotate the opaque file identity and reset the cursor while pure appends advance without reloading.
+Validate IDs for the agent kind before using them in paths or commands. OpenCode also accepts native `ses_*` IDs throughout preview and recovery. Read only user-owned regular files under the agent's session root. Limit record sizes and output, replace images with placeholders and isolate [read-only database access](29-ai-usage.md#other-programs-databases) from the node's event loop. Forward transcript tails and cached rollout metadata verify their consumed prefix or SQLite message snapshots (`backend/machine/agents/version.ts`) so in-place rewrites rotate the opaque file identity and reset the cursor while pure appends advance without reloading.
 
 Show an agent's queue read-only when its transcript records it. An in-memory queue cannot be reconstructed safely.
 

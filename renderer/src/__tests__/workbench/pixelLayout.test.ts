@@ -86,14 +86,14 @@ describe('core/pixelLayout', () => {
   });
 
   it('partitions odd and even widths deterministically with exact 1px interior divider', () => {
-    const split: L.Split = { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] };
+    const split: L.Split = { id: 'divider', split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] };
 
     // Odd width 999: 499 + 1 + 499 = 999 (perfectly symmetric).
     const odd = assertPartitionInvariants(split, 999, 600);
     expect(odd.panes.get('t1')).toEqual({ x: 0, y: 0, w: 499, h: 600 });
     expect(odd.panes.get('t2')).toEqual({ x: 500, y: 0, w: 499, h: 600 });
     expect(odd.dividers).toEqual([
-      { path: [], axis: 'horizontal', x: 499, y: 0, w: 1, h: 600, areaPx: { x: 0, y: 0, w: 999, h: 600 }, ratio: 0.5 },
+      { id: 'divider', axis: 'horizontal', x: 499, y: 0, w: 1, h: 600, areaPx: { x: 0, y: 0, w: 999, h: 600 }, ratio: 0.5 },
     ]);
 
     // Even width 1000: 500 + 1 + 499 = 1000.
@@ -199,7 +199,7 @@ describe('core/pixelLayout', () => {
   });
 
   it('round-trips drag pointer coordinates to exact integer divider positions with zero jump on commit', () => {
-    const split: L.Split = { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] };
+    const split: L.Split = { id: 'divider', split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] };
     const layout = computePixelLayout(split, 999, 600);
     const divider = layout.dividers[0]!;
 
@@ -376,10 +376,10 @@ describe('Workspace TabView integer pixel layout integration', () => {
   });
 
   // A double click on a split's handle shares it equally again: the ratio
-  // a split starts with (core/layout.ts), saved in the layout like a drag's.
+  // a split starts with (core/layout.ts), saved on this device like a drag's.
   it('shares a split equally again on a double click of its handle, the press before it leaving the ratio', async () => {
     const ratio = () => {
-      const saved = hub.layout('m')?.workspaces[0].tabs[0].root;
+      const saved = hub.model.layout('m')?.workspaces[0].tabs[0].root;
       return saved && 'ratio' in saved ? saved.ratio : undefined;
     };
     await mount();

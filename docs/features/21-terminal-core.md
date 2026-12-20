@@ -8,7 +8,7 @@ A machine's terminals must survive SSH loss, hub restarts and [node replacement]
 
 ### A pty-holder per terminal
 
-A detached [pty-holder](../../native/pty-holder/README.md) owns the PTY, its process group and a bounded output ring. The node can therefore serve the protocol and keep records in SQLite without making programs depend on its lifetime. A successor attaches to existing holders and replays their output.
+A detached [pty-holder](../../native/pty-holder/README.md) owns the PTY, its process group and the native Ghostty terminal. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while the node is absent.
 
 Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration, the product's command and the chat host find their terminal through them, and nothing fails visibly at spawn when they are missing.
 
@@ -26,11 +26,11 @@ Keep terminal programs separate from the launching user's own multiplexers and c
 
 ### Backpressure from the slowest hop
 
-Return stream credit only as consumers accept output. The holder continues draining its PTY independently. Recover slow readers from bounded history and refresh their screen when output was lost. Register a newly opened channel before reading another frame because its data can immediately follow the reply. A fresh attachment receives a first paint that clears the visible screen while preserving scrollback. No marker separates that paint from subsequent output.
+The holder drains the PTY independently of viewer credit. A successor node requests a contiguous suffix or receives a Ghostty checkpoint at a known position. A resize has its own position because output on either side belongs to different grids. The node’s read-only replica serves reads and viewer checkpoints at the exact position it has forwarded. It never sends a second reply to a program.
 
-A bounded replay can lose the mouse protocol and alternate-screen entry long before a TUI exits. Preserve persistent modes independently. After truncation or resize, compare the replay at the viewer's geometry with the live grid. Repair only differing rows because the grid retains text but the raw output also carries styling. Leave unfinished sequences adjacent to the next live bytes.
+Each viewer tracks a cursor into the terminal’s shared bounded suffix. A stale cursor or a resize that can expose older rows requires a replacement checkpoint. Even when the node has no history, a larger grid can pull a viewer’s private [prelude](36-terminal-history.md) into the live screen. No terminal byte stream is recorded to disk for reconnection.
 
-Yield between complete holder frames so a busy PTY cannot starve control requests. A replay follows a moving tail. Keep controls available while it runs and report incomplete history until the holder confirms contiguous delivery. A new connection may resume output but must never retry input or a stop from the earlier connection.
+Yield between complete holder frames so a busy PTY cannot starve control requests. A replay follows a moving tail. A new attachment waits for the fixed position observed after its size request. Never retry input or a stop from the earlier connection.
 
 Preserve output order through the final exit. Bound history by lines and bytes. Erasing scrollback must preserve visible cells and pending wrap. Reflow the primary screen on resize and clip the alternate screen. Background reads must omit history lines because herdr-core can scroll the alternate screen for every viewer.
 

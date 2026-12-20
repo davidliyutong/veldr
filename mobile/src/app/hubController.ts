@@ -563,13 +563,19 @@ export class MobileHubController {
     }
   }
 
-  // Reuse the selected link or briefly open a second one. Removing a
-  // background Hub must not change the workspace or its queued operations.
-  readonly revokeCloudPairing = async (pairing: HubPairingRecord): Promise<boolean> => {
+  /** Asks the Hub to revoke this phone; whether it confirmed. A pairing
+   * through the Cloud goes by its Cloud route, a direct one deletes the
+   * device the Hub lists under this phone's key: a Hub that no longer knows
+   * the key has nothing left to revoke. Reuse the selected link or briefly
+   * open a second one. Removing a background Hub must not change the
+   * workspace or its queued operations. */
+  readonly revokePairing = async (pairing: HubPairingRecord): Promise<boolean> => {
     const mount = this.mount;
     const { account } = useMobileStore.getState();
+    const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
     const pairingId = pairing.cloudPairingId;
-    if (mount.kind !== 'running' || !pairingId || !account || account.id !== pairing.accountId || !this.snapshot.cloud) return false;
+    if (mount.kind !== 'running') return false;
+    if (!direct && (!pairingId || !account || account.id !== pairing.accountId || !this.snapshot.cloud)) return false;
     const current = () =>
       this.mount === mount &&
       useMobileStore.getState().account === account &&
@@ -580,17 +586,27 @@ export class MobileHubController {
     if (mount.removal) return false;
     const removal = (mount.removal = new AbortController());
     const signal = AbortSignal.any([removal.signal, AbortSignal.timeout(45000)]);
+    const host = hubHost(pairing.hubId, APP_SLUG);
     try {
       if (!session) session = (await this.dialPairing(pairing, signal))?.session ?? null;
       if (!session || !current()) return false;
-      const result = await hublinkRequest(session.mux, hubHost(pairing.hubId, APP_SLUG), {
-        method: 'DELETE',
-        path: '/api/remote/cloud/pairing',
-        body: { deviceId: pairing.deviceId, pairingId },
-        signal,
-      });
+      if (!direct) {
+        const result = await hublinkRequest(session.mux, host, {
+          method: 'DELETE',
+          path: '/api/remote/cloud/pairing',
+          body: { deviceId: pairing.deviceId, pairingId },
+          signal,
+        });
+        return result.status === 200 || session.mux.peerGoaway === 'device_revoked';
+      }
+      const keys = await this.storage.getDeviceKeys(pairing.accountId);
+      const listed = await hublinkRequest(session.mux, host, { method: 'GET', path: '/api/devices', signal });
+      const id = keys && listed.status === 200 ? authenticatedDevice(listed.json(), pairing.hubId, keys.noisePublicKeyRaw) : undefined;
+      if (!id || !current()) return false;
+      const result = await hublinkRequest(session.mux, host, { method: 'DELETE', path: `/api/devices/${encodeURIComponent(id)}`, signal });
       return result.status === 200 || session.mux.peerGoaway === 'device_revoked';
-    } catch {
+    } catch (err) {
+      if (direct && err instanceof MobileNoiseError && (err.code === 'device_unknown' || err.code === 'device_revoked')) return true;
       return session?.mux.peerGoaway === 'device_revoked';
     } finally {
       mount.removal = undefined;

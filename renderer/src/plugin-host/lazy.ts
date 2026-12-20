@@ -24,7 +24,6 @@ import {
   type PluginMenusDef,
   type PluginSettingsDef,
   type RunOptions,
-  type SidebarSectionDef,
   type StatusWidgetDef,
   type TabIndicator,
   type TerminalOverlayDef,
@@ -59,12 +58,10 @@ export interface LazyPanelStub {
   title: MessageKey;
   icon: IconComponent;
   command?: string;
-}
-
-export interface LazySidebarStub {
-  id: string;
-  /** Optional predicate checked before lazily loading the plugin for this sidebar section. */
-  visible?(): boolean;
+  places?: PanelDef['places'];
+  defaultPlace?: PanelDef['defaultPlace'];
+  /** Checked without loading the plugin (PanelDef.available). */
+  available?(): boolean;
 }
 
 export interface LazyPaneViewStub {
@@ -115,6 +112,7 @@ export interface LazyNewTabStub {
   id: string;
   title: MessageKey;
   icon: IconComponent;
+  kind?: boolean;
 }
 
 export interface LazyPluginStub {
@@ -132,7 +130,6 @@ export interface LazyPluginStub {
    * 'onService:git.repo'). */
   activationEvents?: readonly ActivationEvent[];
   panels?: readonly LazyPanelStub[];
-  sidebar?: readonly LazySidebarStub[];
   paneViews?: Record<string, LazyPaneViewStub>;
   /** CommandDef's members known before the plugin loads: `enabled` until
    * it has, the kinds of targets (so menus list the command), and the flags. */
@@ -347,17 +344,11 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       icon: p.icon,
       command: p.command,
       editorExtensions: p.editorExtensions,
+      places: p.places,
+      defaultPlace: p.defaultPlace,
+      available: p.available,
       component: LazyPanel,
     };
-  });
-
-  const sidebar: SidebarSectionDef[] | undefined = stub.sidebar?.map((s) => {
-    const LazySection = slot((real) => real.sidebar?.find((x) => x.id === s.id)?.component);
-    const Guarded: ComponentType = () => {
-      if (s.visible && !safeInvoke(stub.id, `sidebar.${s.id}.visible`, () => s.visible!(), false)) return null;
-      return createElement(LazySection);
-    };
-    return { id: s.id, component: Guarded };
   });
 
   const paneViews: Record<string, PaneViewDef> | undefined = stub.paneViews
@@ -588,6 +579,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
           id: item.id,
           title: item.title,
           icon: item.icon,
+          kind: item.kind,
           run: (machine, ws) => {
             const owner = capturePluginAction(m, stub.id);
             const valid = () => owner?.() && (currentWorkspace?.() ?? true);
@@ -609,7 +601,6 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(headerActions ? { headerActions } : {}),
     ...(workspaceDialogSections ? { workspaceDialogSections } : {}),
     ...(panels ? { panels } : {}),
-    ...(sidebar ? { sidebar } : {}),
     ...(paneViews ? { paneViews } : {}),
     ...(commands ? { commands } : {}),
     ...(newTabItems ? { newTabItems } : {}),

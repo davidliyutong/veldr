@@ -46,7 +46,7 @@ describe("a plugin's pane's notification", () => {
     ]);
     shown[0].onclick!();
     await settle();
-    const layout = page.hub.layout('m')!;
+    const layout = page.hub.model.layout('m')!;
     expect(L.selectedTab(layout)?.focused).toBe('view:v1');
   });
 
@@ -57,7 +57,7 @@ describe("a plugin's pane's notification", () => {
     expect(shown.map(({ body, tag }) => ({ body, tag }))).toEqual([{ body: 'gpu\nfix tests', tag: undefined }]);
     shown[0].onclick!();
     await settle();
-    expect(L.selectedTab(page.hub.layout('m')!)?.focused).toBe('t1');
+    expect(L.selectedTab(page.hub.model.layout('m')!)?.focused).toBe('t1');
   });
 
   it('says a blocked pane in a toast while the page is in front', () => {

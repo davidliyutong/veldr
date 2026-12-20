@@ -156,7 +156,7 @@ describe('Claude Code', () => {
 
     // The command line's session is the initial answer; the record wins
     // when it names another one.
-    expect(await e.identified('claude', { ...p, argv: ['claude', '--session-id', sid(2)] })).toEqual(found(sid(2), SessionFrom.Argv));
+    expect(await e.identified('claude', { ...p, argv: ['claude', '--session-id', sid(2)] })).toEqual(found(sid(2), SessionFrom.PID));
     expect(await e.identified('claude', { ...p, argv: ['claude', '--session-id', sid(1)] })).toEqual(found(sid(2), SessionFrom.PID));
     unlinkSync(rec);
     expect(await e.identified('claude', { ...p, argv: ['claude', '--session-id', sid(1)] })).toEqual(found(sid(1), SessionFrom.Argv));
@@ -182,11 +182,6 @@ describe('Claude Code', () => {
       write(e);
       expect([name, await e.identified('claude', { pid: 100, argv: [], cwd })]).toEqual([name, null]);
     }
-    // Without a start time to compare (the process is gone), the record is
-    // believed.
-    const e = newEnv();
-    e.record('', 100, sid(1), cwd, start - 3 * HOUR);
-    expect((await e.identified('claude', { pid: 100, argv: [], cwd }))?.id).toBe(sid(1));
   });
 
   test('startedAt must agree with the process’s start', async () => {
@@ -211,11 +206,8 @@ describe('Claude Code', () => {
     }
     e.write('.claude/sessions/100.json', `{"pid":100,"sessionId":"${sid(7)}","startedAt":${start + 1000}}`);
     expect(await e.identified('claude', p)).toEqual(found(sid(7), SessionFrom.PID));
-    // Without a start time to compare (the process is gone), the record is
-    // believed, also without startedAt.
     e.procs.delete(100);
-    e.write('.claude/sessions/100.json', `{"pid":100,"sessionId":"${sid(7)}"}`);
-    expect((await e.identified('claude', p))?.id).toBe(sid(7));
+    expect(await e.identified('claude', p)).toBeNull();
   });
 
   test('a record is believed only as the user’s own file in a directory no one else writes', async () => {
@@ -664,6 +656,7 @@ describe('Codex', () => {
     const first = e.rollout('', sid(2), cwd, t, t + 10_000);
     fs.add(200, 1, 200, 'codex', t, ['PATH=/bin'], { '39': first, '43': lock(sid(2), t), '47': lock(sid(3), t + 20_000) });
     expect(await e.r.resolveStatus('codex', at(200))).toEqual({
+      seen: expect.arrayContaining([sid(2), sid(3)]),
       status: 'resolved',
       found: { id: sid(3), source: SessionFrom.Recent, ownerPid: 200 },
     });

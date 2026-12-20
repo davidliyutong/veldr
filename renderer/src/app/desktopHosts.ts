@@ -76,8 +76,8 @@ setTerminalPreviewHost({
     answer<CandidatesAnswer>(
       await request(`${agentRoute(m)}/candidates?${new URLSearchParams({ terminal })}`, { cache: 'no-store', signal }),
     ),
-  choose: async (m, terminal, session) =>
-    answer<{ ok: boolean; code?: string }>(await request(`${agentRoute(m)}/choose`, jsonInit('POST', { terminal, session }))),
+  choose: async (m, terminal, session, generation) =>
+    answer<{ ok: boolean; code?: string }>(await request(`${agentRoute(m)}/choose`, jsonInit('POST', { terminal, session, generation }))),
   useRecord: (m, terminal) => useTerms((s) => s.machines[m]?.terminals[terminal]),
   record: (m, terminal) => useTerms.getState().machines[m]?.terminals[terminal],
   useEnabled: () => useActivePlugins().some((p) => p.terminalPreview),

@@ -153,7 +153,7 @@ describe('dropped folders', () => {
     await act(fake.settle);
     // Each a workspace without a name of its own, shown with its folder's,
     // the last one selected.
-    const layout = hub.layout('local')!;
+    const layout = hub.model.layout('local')!;
     expect(layout.workspaces.slice(1).map((w) => [w.name, w.cwd, workspaceTitle(w)])).toEqual([
       ['', '/Users/u/Projects/app', 'app'],
       ['', '/Users/u/Projects/lib', 'lib'],

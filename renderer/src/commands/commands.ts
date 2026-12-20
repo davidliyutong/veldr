@@ -16,7 +16,7 @@ import { Bell, BellOff, Columns2, FolderPlus, Maximize2, Pencil, Pin, PinOff, Pl
 import { actions, attentionList, current, holdFor, holdForAll, placeOpen, tabsPanes, workspacesPanes } from '../actions';
 import { hasClosed } from '../workbench/closedPanes';
 import { captureLayout } from '../workbench/layoutTarget';
-import { closeDetachedWindow, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from '../workbench/detachedWindow';
+import { detachedRecordForTab, isDetachedWindow, useDetachedTabs } from '../workbench/detachedWindow';
 import { activeFindMatch, type ActiveFindMatch, type FindTarget } from '../workbench/findTarget';
 import { corePackageCommands } from '../plugin-host/coreCommands';
 import { t, type MessageKey } from '../i18n';
@@ -28,7 +28,7 @@ import type { CommandDef, CommandTargets, RunOptions } from '../plugin-host/api'
 import { activePanels, isDetachedCommandAllowed } from '../plugin-host/registry';
 import { dockPanel, railPool, sidebarPanel, swipePlace } from '../workbench/railPool';
 import { singleLineSeedWithin } from '../actions/selectionActions';
-import { selectedGroup, tabScope, tabId, wsKey } from '../workbench/multiSelect';
+import { selectedGroup, tabScope, wsKey } from '../workbench/multiSelect';
 import { paneHandle } from '@workspace/terminal/panes';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
@@ -189,11 +189,10 @@ function machineReady(m: string): boolean {
   return !!st && !st.code && st.status === 'ready';
 }
 
-/** Where a tab is now: a TabRef names it by its first pane, which stays
- * with it when tabs move. */
+/** Resolve after any intervening reorder. */
 function tabOf(ref: TabRef): { m: string; ws: string; index: number; tab: L.Tab } | undefined {
   const w = terms.presented(ref.m)?.workspaces.find((x) => x.id === ref.ws);
-  const index = w ? w.tabs.findIndex((tb) => tabId(tb) === ref.tab) : -1;
+  const index = w ? w.tabs.findIndex((tb) => tb.id === ref.tab) : -1;
   return w && index >= 0 ? { m: ref.m, ws: ref.ws, index, tab: w.tabs[index] } : undefined;
 }
 
@@ -236,7 +235,7 @@ const onTabs =
 /** The tab shown, which the tab commands' keys act on. */
 function shownTabRef(): ObjectRef[] | undefined {
   const c = current();
-  return c?.ws && c.tab ? [{ kind: 'tab', m: c.m, ws: c.ws.id, tab: tabId(c.tab) }] : undefined;
+  return c?.ws && c.tab ? [{ kind: 'tab', m: c.m, ws: c.ws.id, tab: c.tab.id }] : undefined;
 }
 
 /** The workspace shown, which the workspace commands' keys act on. */
@@ -462,8 +461,8 @@ export const commands: Record<string, CommandDef> = {
         for (const r of refsOf(targets, 'workspace')) void actions.editWorkspace(r.m, r.ws);
         return;
       }
-      const s = store();
-      if (s.machineId && s.workspaceId) void actions.editWorkspace(s.machineId, s.workspaceId);
+      const c = current();
+      if (c?.ws) void actions.editWorkspace(c.m, c.ws.id);
     },
   },
   'workspace.mute': {
@@ -482,8 +481,8 @@ export const commands: Record<string, CommandDef> = {
     keyTargets: shownWorkspaceRef,
     run(targets) {
       if (targets) return muteWorkspaces(targets, true);
-      const s = store();
-      if (s.machineId && s.workspaceId) actions.muteWorkspace(s.machineId, s.workspaceId, true);
+      const c = current();
+      if (c?.ws) actions.muteWorkspace(c.m, c.ws.id, true);
     },
   },
   'workspace.unmute': {
@@ -495,8 +494,8 @@ export const commands: Record<string, CommandDef> = {
     keyTargets: shownWorkspaceRef,
     run(targets) {
       if (targets) return muteWorkspaces(targets, false);
-      const s = store();
-      if (s.machineId && s.workspaceId) actions.muteWorkspace(s.machineId, s.workspaceId, false);
+      const c = current();
+      if (c?.ws) actions.muteWorkspace(c.m, c.ws.id, false);
     },
   },
   'workspace.close': {
@@ -522,8 +521,8 @@ export const commands: Record<string, CommandDef> = {
           );
         return;
       }
-      const s = store();
-      if (s.machineId && s.workspaceId) void actions.closeWorkspace(s.machineId, s.workspaceId);
+      const c = current();
+      if (c?.ws) void actions.closeWorkspace(c.m, c.ws.id);
     },
   },
   'workspace.closeOthers': {
@@ -594,14 +593,12 @@ export const commands: Record<string, CommandDef> = {
     hold: holdTabs,
     run(targets, opts) {
       if (targets) return closeTabs(targets, opts);
-      if (isDetachedWindow()) {
-        closeDetachedWindow();
-        return;
-      }
       if (settingsShown()) return store().openSettings(false);
       const c = actions.currentTab();
       if (!c) return;
-      const keys = selectedGroup(tabScope(c.m, c.ws));
+      // A detached window closes its own tab, whatever the main window has
+      // selected; the window goes with it.
+      const keys = !isDetachedWindow() && selectedGroup(tabScope(c.m, c.ws));
       if (keys) return void actions.closeTabs(c.m, keys);
       void actions.closeTab(c.m, c.ws, c.index);
     },

@@ -9,7 +9,7 @@ import { useStore } from '@host/windowState';
 import { terms, useTerms } from '@host/terminals';
 import * as L from '@host/layout';
 import { registerTerminalDictationTarget } from '@host/terminalHooks';
-import { NoticeBar } from '@workspace/ui/NoticeBar';
+import { RecoveryNotice } from './Recovery';
 import { isLive, programStart } from '@workspace/terminal/protocol';
 import { keyboardLeftBehind } from '@host/panes';
 import { registerPane } from '@workspace/terminal/panes';
@@ -145,24 +145,6 @@ export const TerminalView = memo(function TerminalView(props: Props) {
     </>
   );
 });
-
-// The built-in core replaces a shell at the original address. A page
-// restoring a missing terminal instead records its former address.
-function RecoveryNotice({ m, terminal }: Pick<Props, 'm' | 'terminal'>) {
-  const [dismissed, dismiss] = useState<string>();
-  const restored = useTerms((s) => {
-    const machine = s.machines[m];
-    const r = machine?.terminals[terminal];
-    if (!r || !isLive(r)) return;
-    if (r.restored_shell !== true) {
-      const leaf = machine.layout && L.findLeaf(machine.layout, terminal);
-      if (!leaf || !L.isTerminalLeaf(leaf) || !leaf.before || leaf.before === terminal) return;
-    }
-    return JSON.stringify([m, terminal, r.pid, programStart(r)]);
-  });
-  if (!restored || restored === dismissed) return null;
-  return <NoticeBar data-terminal-recovery="" text={t('terminals.recoveredShell')} onDismiss={() => dismiss(restored)} />;
-}
 
 const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, onActivate, shown = true }: Props) {
   const window = useWindow();
@@ -311,7 +293,7 @@ const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, on
         onRenderer: (kind) => {
           host.dataset.renderer = kind;
         },
-        // A terminal that lost its agent with its core gets it back (restore.ts).
+        // An explicit request may have arrived before attach.
         onAttached: () => {
           setAttachError(undefined);
           terms.resumeAgent(m, terminal, pane);
@@ -390,7 +372,7 @@ const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, on
     if (!r || !isLive(r) || typeof r.pid !== 'number') return undefined;
     const fg = (r.foreground as { pid?: unknown } | null | undefined)?.pid;
     if (typeof fg === 'number' && fg !== r.pid) return undefined;
-    return JSON.stringify([leaf.resume, r.pid, programStart(r)]);
+    return JSON.stringify([leaf.resume, leaf.session, r.pid, programStart(r)]);
   });
   useEffect(() => {
     const pane = paneRef.current;

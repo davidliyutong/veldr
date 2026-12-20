@@ -26,7 +26,7 @@ import { AgentIcon } from '@workspace/session-views/components/AgentIcon';
 import type { DraftAddition } from '@workspace/conversation/drafts';
 import { agentKind, chatAdapter } from '@workspace/client-core/agents';
 import { confirmDialog } from '@workspace/ui/dialogState';
-import { hasMessage, t, type MessageKey } from '@host/i18n';
+import { t, type MessageKey } from '@host/i18n';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { setSetting, useSettings } from '@host/settings';
 import { captureWrite } from '@host/writeContext';
@@ -118,12 +118,6 @@ export function brandKindIcon(kind: string): ComponentType<{ className?: string 
     brandIcons.set(kind, icon);
   }
   return icon;
-}
-
-/** The new-tab menu's name of a chat with an agent. */
-export function newTabTitle(kind: string): MessageKey {
-  const k = `chat.newTab.${kind}`;
-  return hasMessage(k) ? k : 'chat.newTab';
 }
 
 /** A path of a machine as the chat host takes a directory: absolute,

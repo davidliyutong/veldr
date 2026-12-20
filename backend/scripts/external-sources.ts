@@ -374,6 +374,12 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
     },
     // Non-TS toolchain pins, packaging, and installer scripts
     {
+      file: 'native/scripts/vt.sh',
+      host: 'codeload.github.com',
+      category: 'build-download',
+      purpose: 'Pinned Ghostty source for native and WebAssembly terminal snapshots',
+    },
+    {
       file: 'native/scripts/toolchains.env',
       host: 'ziglang.org',
       category: 'toolchain-pin',

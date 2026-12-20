@@ -47,6 +47,7 @@ import { commandItem } from './commandItem';
 import { detachedRecordForTab, dockCurrentTab, isDetachedWindow, openDetachedTab, useDetachedTabs } from '../workbench/detachedWindow';
 import { pathRef, type FileRef, type DirRef, type ObjectRef } from '@workspace/ui/objects';
 import { describeView, leafView, newTabGroups, paneView, pluginMenuEntries } from '../plugin-host/registry';
+import type { NewTabItem } from '../plugin-host/api';
 import { openMenu, openMenuAt, ownedMenu, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
 import { selectionMenuItems, type SelectionAnchor } from '../actions/selectionActions';
 import { downloadDialog } from '@workspace/ui/dialogState';
@@ -62,7 +63,7 @@ import { copyWithFeedback } from '@workspace/ui/toast';
 import { captureFileOpener } from '../actions/views';
 import { terms } from '../state/terms';
 import * as L from '../core/layout';
-import { tabId, wsByMachine } from '../workbench/multiSelect';
+import { wsByMachine } from '../workbench/multiSelect';
 import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
 
 /** A command's key, as menu items show it; none when it is unbound. */
@@ -86,10 +87,21 @@ export function newTabMenu(m: string, ws: string): MenuEntry[] {
     const shown = shownContext();
     return session() && shown?.m === m && shown.ws?.id === ws;
   };
-  const out: MenuEntry[] = [commandItem('tab.new', wsRef(m, ws), { label: t('tab.newKind.terminal'), icon: <SquareTerminal /> })];
-  for (const group of newTabGroups(m, current)) {
-    out.push('sep');
-    for (const item of group) out.push({ label: item.label ?? t(item.title), icon: <item.icon />, run: () => void item.run(m, ws) });
+  const groups = newTabGroups(m, current);
+  const entry = (item: NewTabItem): MenuItem => ({
+    label: item.label ?? t(item.title),
+    icon: <item.icon />,
+    run: () => void item.run(m, ws),
+  });
+  // The kinds of tab in one row of tiles, the Terminal first; then each
+  // plugin's own list (a chat's agents, the Web Apps).
+  const out: MenuEntry[] = [
+    { ...commandItem('tab.new', wsRef(m, ws), { label: t('tab.newKind.terminal'), icon: <SquareTerminal /> }), inline: true },
+    ...groups.flatMap((group) => group.filter((item) => item.kind).map((item) => ({ ...entry(item), inline: true }))),
+  ];
+  for (const group of groups) {
+    const listed = group.filter((item) => !item.kind);
+    if (listed.length) out.push('sep', ...listed.map(entry));
   }
   return ownedMenu(out, current);
 }
@@ -395,14 +407,14 @@ function menuTab(m: string, ws: string, tab: L.Tab) {
 
 function selectedTabs(m: string, ws: string, keys: string[]) {
   const selected = new Set(keys);
-  const tabs = workspaceOf(m, ws)?.tabs.filter((tb) => selected.has(tabId(tb))) ?? [];
+  const tabs = workspaceOf(m, ws)?.tabs.filter((tb) => selected.has(tb.id)) ?? [];
   if (!tabs.length || tabs.length !== keys.length) return () => false;
   const resolve = tabs.map((tb) => menuTab(m, ws, tb));
   const writable = captureWrite();
   return () => writable() && resolve.every((at) => at() !== undefined);
 }
 
-/** Moving tabs (by their first panes) to another workspace of their
+/** Moving tabs to another workspace of their
  * machine, or into a new one (also the tab bar's selection bar's). */
 function workspaceMoves(m: string, ws: string, keys: string[]): MenuEntry[] {
   const others = (terms.presented(m)?.workspaces ?? []).filter((w) => w.id !== ws);
@@ -497,12 +509,11 @@ export function tabsMenu(m: string, ws: string, keys: string[]): MenuEntry[] {
   );
 }
 
-/** The tabs of a workspace that Close All Tabs closes, each by its first
- * pane: all but the pinned ones and those in windows of their own (as
+/** The tabs of a workspace that Close All Tabs closes: all but the pinned ones and those in windows of their own (as
  * Close Other Tabs leaves them). */
 function closableTabs(m: string, ws: string): string[] {
   const records = useDetachedTabs.getState().records;
-  return (workspaceOf(m, ws)?.tabs ?? []).filter((tb) => !tb.pinned && !detachedRecordForTab(m, tb, records)).map((tb) => tabId(tb));
+  return (workspaceOf(m, ws)?.tabs ?? []).filter((tb) => !tb.pinned && !detachedRecordForTab(m, tb, records)).map((tb) => tb.id);
 }
 
 /** The menu of the tab bar's empty area: New Tab, Undo Close (which
@@ -608,7 +619,7 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
   const shownLeaf = L.leafOf(shownTab.root, shownTab.focused);
   const resolve = menuTab(m, ws, shownTab);
   const n = w.tabs.length;
-  const target = tabRefs(m, ws, [tabId(shownTab)]);
+  const target = tabRefs(m, ws, [shownTab.id]);
   const writable = captureWrite();
   const move = (by: -1 | 1) => () => {
     const now = resolve();
@@ -640,7 +651,7 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
       'sep',
       { label: t('menu.moveLeft'), icon: <ArrowLeft />, ...unless(index <= 0, because('menu.disabled.first')), run: move(-1) },
       { label: t('menu.moveRight'), icon: <ArrowRight />, ...unless(index >= n - 1, because('menu.disabled.last')), run: move(1) },
-      { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: workspaceMoves(m, ws, [tabId(shownTab)]) },
+      { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: workspaceMoves(m, ws, [shownTab.id]) },
       {
         label: t('menu.openInNewWindow'),
         icon: <ExternalLink />,

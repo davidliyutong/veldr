@@ -8,8 +8,10 @@ import { isDomElement, useWindow } from '../window';
 // this draws it.
 //
 // A list of items (kept inside the window, scrolling when taller than it);
-// an item with a submenu opens it beside itself. Keys: arrows, PgUp, PgDn,
-// Home, End, Enter and Space, → opens a submenu and ← or Escape closes it.
+// an item with a submenu opens it beside itself, and inline items beside
+// each other are one row of tiles. Keys: arrows, PgUp, PgDn, Home, End,
+// Enter and Space, → opens a submenu and ← or Escape closes it (in a row of
+// tiles ← and → move along it, ↑ and ↓ leave it).
 // Typing filters the items (a field shows what is typed; menus of
 // FILTER_FIELD_AT items or more show it from the start), Backspace widens
 // the filter and Escape clears it before it closes the menu. The keys stop
@@ -40,6 +42,7 @@ import {
   type MenuEntry,
   type MenuItem,
   type MenuState,
+  type ShownEntry,
 } from '../contextMenu';
 import { Highlight } from './Highlight';
 import { confirmDialog } from '../dialogState';
@@ -276,11 +279,27 @@ function MenuList({
     }, HOLD_MS);
   };
 
+  /** Whether item i is a tile of a row (MenuItem.inline). */
+  const tile = (i: number) => i >= 0 && i < list.length && isItem(list[i]) && !!(list[i] as MenuItem).inline;
+  /** The first and the last index of the row of tiles i is in. */
+  const rowEdge = (i: number, dir: 1 | -1) => {
+    let at = i;
+    while (tile(at + dir)) at += dir;
+    return at;
+  };
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     // Keys stay in the menu: no prefix bindings while it is open.
     e.stopPropagation();
     const inField = e.target === field.current;
     const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
+    // Along a row of tiles: the next or the previous of it.
+    const along = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+    if (along && !inField && tile(active) && tile(active + along)) {
+      e.preventDefault();
+      move(stepIndex(list, active, along, true));
+      return;
+    }
     switch (e.key) {
       case 'ArrowRight':
         // In the field the caret moves unless the item opens a submenu.
@@ -299,10 +318,10 @@ function MenuList({
         break;
       // The keys stop at disabled items that say why, to show it.
       case 'ArrowDown':
-        move(stepIndex(list, active, 1, true));
+        move(stepIndex(list, tile(active) ? rowEdge(active, 1) : active, 1, true));
         break;
       case 'ArrowUp':
-        move(stepIndex(list, active < 0 ? 0 : active, -1, true));
+        move(stepIndex(list, active < 0 ? 0 : tile(active) ? rowEdge(active, -1) : active, -1, true));
         break;
       case 'PageDown':
         move(pageFrom(list, active, PAGE));
@@ -344,6 +363,71 @@ function MenuList({
     e.preventDefault();
   };
 
+  /** An item of the list, the i-th shown (a tile of a row when inline). */
+  const item = ({ entry: e, index, ranges, i }: ShownItem) => (
+    <div
+      key={index}
+      ref={(el) => {
+        items.current[i] = el;
+      }}
+      id={`${reasonId}-item${i}`}
+      role="menuitem"
+      aria-disabled={e.disabled || undefined}
+      aria-describedby={whyShown(e, i) ? `${reasonId}-${i}` : undefined}
+      aria-haspopup={e.submenu ? 'menu' : undefined}
+      aria-expanded={e.submenu ? sub?.index === i : undefined}
+      className={`context-item ${e.inline ? 'context-tile' : ''} ${i === active ? 'sel' : ''} ${e.danger ? 'danger' : ''} ${e.disabled ? 'disabled' : ''} ${e.hold !== undefined ? 'hold' : ''}`}
+      data-holding={holding === i || undefined}
+      style={e.hold !== undefined ? { ['--hold-ms' as string]: `${HOLD_MS}ms` } : undefined}
+      onPointerDown={(ev) => ev.button === 0 && startHold(i)}
+      onPointerUp={() => stopHold(true)}
+      onPointerLeave={() => stopHold(true)}
+      onPointerCancel={() => stopHold(false)}
+      onMouseEnter={() => {
+        setActive(reachable(e, true) ? i : -1);
+        if (e.submenu) openSub(i);
+        else setSub(undefined);
+      }}
+      // A held item's click is the end of a press: only the hold
+      // itself runs it. A click no press came before (assistive
+      // technology) asks, as the keyboard does.
+      onClick={(ev) => (e.hold === undefined || ev.detail === 0) && run(i)}
+    >
+      <span className="context-icon">{e.icon}</span>
+      {e.hold === undefined && !whyShown(e, i) ? (
+        <span className="ellipsis">
+          <Highlight text={e.label} ranges={ranges} />
+        </span>
+      ) : (
+        // A second line under the label: what a held item ends,
+        // or why the active item is disabled.
+        <span className="context-hold">
+          <span className="ellipsis">
+            <Highlight text={e.label} ranges={ranges} />
+          </span>
+          {e.hold && <span className="context-hold-what small">{e.hold}</span>}
+          {whyShown(e, i) && (
+            <span id={`${reasonId}-${i}`} className="context-hold-what small">
+              {whyShown(e, i)}
+            </span>
+          )}
+        </span>
+      )}
+      {e.hold !== undefined ? (
+        <span className="hint muted small" role={nudged === i ? 'status' : undefined}>
+          {t(nudged === i ? 'menu.holdMore' : 'menu.hold')}
+        </span>
+      ) : (
+        e.hint && !e.inline && <span className="hint muted small">{e.hint}</span>
+      )}
+      {e.submenu && (
+        <span className="hint context-chevron">
+          <ChevronRight />
+        </span>
+      )}
+    </div>
+  );
+
   const subEntry = sub ? list[sub.index] : undefined;
   return (
     <>
@@ -378,71 +462,15 @@ function MenuList({
           </label>
         )}
         <div className="context-list">
-          {shown.map(({ entry: e, index, ranges }, i) =>
-            isItem(e) ? (
-              <div
-                key={index}
-                ref={(el) => {
-                  items.current[i] = el;
-                }}
-                id={`${reasonId}-item${i}`}
-                role="menuitem"
-                aria-disabled={e.disabled || undefined}
-                aria-describedby={whyShown(e, i) ? `${reasonId}-${i}` : undefined}
-                aria-haspopup={e.submenu ? 'menu' : undefined}
-                aria-expanded={e.submenu ? sub?.index === i : undefined}
-                className={`context-item ${i === active ? 'sel' : ''} ${e.danger ? 'danger' : ''} ${e.disabled ? 'disabled' : ''} ${e.hold !== undefined ? 'hold' : ''}`}
-                data-holding={holding === i || undefined}
-                style={e.hold !== undefined ? { ['--hold-ms' as string]: `${HOLD_MS}ms` } : undefined}
-                onPointerDown={(ev) => ev.button === 0 && startHold(i)}
-                onPointerUp={() => stopHold(true)}
-                onPointerLeave={() => stopHold(true)}
-                onPointerCancel={() => stopHold(false)}
-                onMouseEnter={() => {
-                  setActive(reachable(e, true) ? i : -1);
-                  if (e.submenu) openSub(i);
-                  else setSub(undefined);
-                }}
-                // A held item's click is the end of a press: only the hold
-                // itself runs it. A click no press came before (assistive
-                // technology) asks, as the keyboard does.
-                onClick={(ev) => (e.hold === undefined || ev.detail === 0) && run(i)}
-              >
-                <span className="context-icon">{e.icon}</span>
-                {e.hold === undefined && !whyShown(e, i) ? (
-                  <span className="ellipsis">
-                    <Highlight text={e.label} ranges={ranges} />
-                  </span>
-                ) : (
-                  // A second line under the label: what a held item ends,
-                  // or why the active item is disabled.
-                  <span className="context-hold">
-                    <span className="ellipsis">
-                      <Highlight text={e.label} ranges={ranges} />
-                    </span>
-                    {e.hold && <span className="context-hold-what small">{e.hold}</span>}
-                    {whyShown(e, i) && (
-                      <span id={`${reasonId}-${i}`} className="context-hold-what small">
-                        {whyShown(e, i)}
-                      </span>
-                    )}
-                  </span>
-                )}
-                {e.hold !== undefined ? (
-                  <span className="hint muted small" role={nudged === i ? 'status' : undefined}>
-                    {t(nudged === i ? 'menu.holdMore' : 'menu.hold')}
-                  </span>
-                ) : (
-                  e.hint && <span className="hint muted small">{e.hint}</span>
-                )}
-                {e.submenu && (
-                  <span className="hint context-chevron">
-                    <ChevronRight />
-                  </span>
-                )}
+          {rows(shown).map((row) =>
+            row.kind === 'sep' ? (
+              <div key={row.index} role="separator" className="context-sep" />
+            ) : row.kind === 'tiles' ? (
+              <div key={row.items[0].index} className="context-row" role="none">
+                {row.items.map(item)}
               </div>
             ) : (
-              <div key={index} role="separator" className="context-sep" />
+              item(row.item)
             ),
           )}
           {query && !shown.length && <div className="context-empty muted">{t('menu.noMatch')}</div>}
@@ -480,6 +508,24 @@ function MenuList({
 /** The enabled item about delta rows from cur, kept within the list: the
  * nearest enabled one at or before the row reached (after it going up);
  * disabled ones that say why count as enabled (reachable). */
+type ShownItem = { entry: MenuItem; index: number; ranges: ShownEntry['ranges']; i: number };
+type ShownRow = { kind: 'sep'; index: number } | { kind: 'item'; item: ShownItem } | { kind: 'tiles'; items: ShownItem[] };
+
+/** The shown entries as the list draws them: inline items beside each
+ * other in one row of tiles, each other item and separator a row. */
+function rows(shown: readonly ShownEntry[]): ShownRow[] {
+  const out: ShownRow[] = [];
+  shown.forEach(({ entry, index, ranges }, i) => {
+    if (!isItem(entry)) return void out.push({ kind: 'sep', index });
+    const item = { entry, index, ranges, i };
+    const last = out[out.length - 1];
+    if (!entry.inline) out.push({ kind: 'item', item });
+    else if (last?.kind === 'tiles') last.items.push(item);
+    else out.push({ kind: 'tiles', items: [item] });
+  });
+  return out;
+}
+
 function pageFrom(list: readonly MenuEntry[], cur: number, delta: number): number {
   const enabled = list.map((e, i) => (reachable(e, true) ? i : -1)).filter((i) => i >= 0);
   if (!enabled.length) return -1;

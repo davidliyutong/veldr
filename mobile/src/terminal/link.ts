@@ -11,7 +11,7 @@
 // channel would; the view attaches again when one is back, or when the
 // machine's terminal core is ready again (onConnection).
 import type { AttachOptions, StreamHandler } from '@workspace/terminal/connection';
-import { TermError } from '@workspace/terminal/protocol';
+import { TermError, isSyncKind, type Display } from '@workspace/terminal/protocol';
 import type { TermLink } from '@workspace/terminal/vt/pane';
 import { terminalPayload, type MobileOpsClient, type MobileWireEvent } from '../ops/index.ts';
 
@@ -85,6 +85,8 @@ export class PhoneTermLink implements TermLink {
         cols: o.cols,
         rows: o.rows,
         history: o.history ?? 0,
+        ...(o.sync ? { sync: o.sync } : {}),
+        ...(o.display ? { display: o.display } : {}),
       }).promise;
     } catch (err) {
       this.pending.delete(k);
@@ -142,6 +144,11 @@ export class PhoneTermLink implements TermLink {
     if (b && count > 0) quietly(() => this.ops.call('terminal.ack', { machineId: b.m, terminal: b.terminal, s: stream, n: count }));
   }
 
+  facts(stream: number, display: Display): void {
+    const b = this.streams.get(stream);
+    if (b) quietly(() => this.ops.call('terminal.facts', { machineId: b.m, terminal: b.terminal, s: stream, display }));
+  }
+
   resize(stream: number, cols: number, rows: number): void {
     const b = this.streams.get(stream);
     if (b) quietly(() => this.ops.call('terminal.resize', { machineId: b.m, terminal: b.terminal, cols, rows }));
@@ -177,10 +184,15 @@ export class PhoneTermLink implements TermLink {
         if (!bound) return;
         this.pending.delete(k);
         this.streams.set(d.s, bound);
+        if (typeof d.epoch === 'string') bound.handler.synchronized?.(d.epoch);
         return;
       }
       case 'terminal.output':
-        if (typeof d.s === 'number' && ArrayBuffer.isView(d.data)) this.streams.get(d.s)?.handler.output(d.data as Uint8Array);
+        if (typeof d.s === 'number' && ArrayBuffer.isView(d.data)) {
+          const handler = this.streams.get(d.s)?.handler;
+          if (typeof d.kind === 'number' && isSyncKind(d.kind)) handler?.output(d.data as Uint8Array, d.kind);
+          else handler?.output(d.data as Uint8Array);
+        }
         return;
       case 'terminal.resize':
         if (typeof d.s === 'number' && typeof d.cols === 'number' && typeof d.rows === 'number')

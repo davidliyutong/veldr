@@ -54,7 +54,7 @@ import type { ObjectRef } from '@workspace/ui/objects';
 import { useStore } from '@host/windowState';
 import { useTerms } from '@host/terminals';
 import type { MachineState } from '@host/machine';
-import type { Layout } from '@host/layout';
+import { selectedWorkspace, type Layout } from '@host/layout';
 import { AgentIcon } from '@workspace/session-views/components/AgentIcon';
 import { agentKind } from '@workspace/client-core/agents';
 import { useShallow } from 'zustand/react/shallow';
@@ -970,7 +970,6 @@ function ConfigureWorkspace({
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
   const shownMachine = useStore((s) => s.machineId);
-  const shownWorkspace = useStore((s) => s.workspaceId);
   // The machine and workspace chosen, else the ones shown (or the first).
   const [pickedNode, setPickedNode] = usePersistentState<string | undefined>('collab.configure.node', undefined, {
     restore: restoreOptionalString,
@@ -987,6 +986,7 @@ function ConfigureWorkspace({
     () => (nodeId ? workspaceItems(nodeId, layout, workspaces, sessions) : []),
     [nodeId, layout, workspaces, sessions],
   );
+  const shownWorkspace = layout && selectedWorkspace(layout)?.id;
   const shownHere = nodeId === shownMachine && choices.some((w) => w.value === shownWorkspace) ? shownWorkspace : undefined;
   const workspaceId = pickedWorkspace ?? shownHere ?? choices[0]?.value;
   const [mcpEnabled, setMcpEnabled] = usePersistentState('collab.configure.mcp', false);

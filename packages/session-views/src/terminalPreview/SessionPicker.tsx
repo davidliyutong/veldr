@@ -42,6 +42,8 @@ export interface SessionPickerProps {
   agentTitle: string;
   /** The session the terminal's record names, marked as current. */
   current?: string;
+  suggested?: string;
+  textMatch?: boolean;
   /** Why it is shown: the machine could not tell the session (ambiguous),
    * or the user asked to change it (change, which can be cancelled). */
   intro: 'ambiguous' | 'change';
@@ -56,6 +58,8 @@ export function SessionPicker({
   terminal,
   agentTitle,
   current,
+  suggested,
+  textMatch,
   intro,
   onCancel,
   onChosen,
@@ -67,7 +71,7 @@ export function SessionPicker({
 
   // A submitted choice can outlive its picker. Its outcome still belongs
   // to the caller's operation queue, but cannot dismiss a reopened picker.
-  const visit = useRef<{ signal: AbortSignal; choosing: boolean } | null>(null);
+  const visit = useRef<{ signal: AbortSignal; generation?: string; choosing: boolean } | null>(null);
   useLayoutEffect(() => {
     const ac = new AbortController();
     visit.current = { signal: ac.signal, choosing: false };
@@ -77,6 +81,7 @@ export function SessionPicker({
     routes.candidates(m, terminal, ac.signal).then(
       (a) => {
         if (ac.signal.aborted) return;
+        if (visit.current) visit.current.generation = a.generation;
         if (a.code) setFailure(choiceCodeText(a.code));
         setCandidates(Array.isArray(a.candidates) ? a.candidates : []);
       },
@@ -92,11 +97,12 @@ export function SessionPicker({
   const pick = async (session: string) => {
     const owner = visit.current;
     if (!owner || owner.signal.aborted || owner.choosing) return;
+    if (!owner.generation) return setFailure(choiceCodeText('gone'));
     owner.choosing = true;
     setBusy(true);
     setFailure(undefined);
     try {
-      const answer = await routes.choose(m, terminal, session);
+      const answer = await routes.choose(m, terminal, session, owner.generation);
       if (owner.signal.aborted) return;
       if (answer.ok) onChosen?.();
       else setFailure(choiceCodeText(answer.code ?? 'unexpected'));
@@ -136,7 +142,11 @@ export function SessionPicker({
         <ul className="tp-picker-list">
           {candidates.map((c) => {
             const meta = [
-              t(REASONS[c.reason] ?? 'terminalPreview.session.reason.recent'),
+              t(
+                c.id === suggested && textMatch
+                  ? 'terminalPreview.session.textMatch'
+                  : (REASONS[c.reason] ?? 'terminalPreview.session.reason.recent'),
+              ),
               c.cwd,
               c.modified ? relativeTime(c.modified / 1000, now, locale) : undefined,
               shortSessionId(c.id),
@@ -158,9 +168,9 @@ export function SessionPicker({
                       text={c.title || t('terminalPreview.session.untitled', { id: shortSessionId(c.id) })}
                     />
                     <Truncate className="tp-picker-meta" text={meta.join(' · ')} />
-                    {c.id === current && (
+                    {(c.id === current || c.id === suggested) && (
                       <Badge tone="accent" className="tp-picker-badge">
-                        {t('terminalPreview.session.current')}
+                        {t(c.id === suggested ? 'terminalPreview.session.suggested' : 'terminalPreview.session.current')}
                       </Badge>
                     )}
                   </button>

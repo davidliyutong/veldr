@@ -105,6 +105,30 @@
   padding-left: 16px;
   white-space: nowrap;
 }
+/* A row of tiles (MenuItem.inline: the new-tab menu's kinds of tab) side
+   by side, each its icon over its label, as wide as its label, sharing
+   what is left and shrinking only past the menu's widest. */
+.context-row {
+  display: flex;
+  gap: 2px;
+}
+.context-item.context-tile {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 4px 6px;
+  text-align: center;
+}
+.context-tile .context-icon {
+  width: auto;
+  font-size: calc(var(--fs-md) * 1.3);
+}
+.context-tile > .ellipsis {
+  max-width: 100%;
+  font-size: var(--fs-sm);
+}
 /* An item that acts when held (MenuItem.hold): what it ends under its
    label, and a fill from its start edge for the time of the hold. */
 .context-item.hold {

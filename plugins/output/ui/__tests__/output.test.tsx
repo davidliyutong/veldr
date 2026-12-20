@@ -666,13 +666,17 @@ describe('output plugin and diagnostics store', () => {
     expect(uiEntries[0]!.detail).toContain('brokenWidget');
   });
 
-  it('reconciles persisted panel/dock state once defaultPlace is registered', async () => {
+  it('reconciles persisted panel/dock state once the placements are registered', async () => {
     const { storage } = await import('@workspace/client-core/brand');
-    const { setPanelDefaultPlace } = await import('../../../../renderer/src/state/store');
+    const { setPanelPlacements } = await import('../../../../renderer/src/state/store');
+    const placements = (id: string) => ({
+      home: id === 'output' ? ('bottom' as const) : ('right' as const),
+      allowed: ['right', 'bottom'] as const,
+    });
 
     // Case 1: stale persisted right-panel='output' and bottom-dock='files' with empty panelPlaces.
     useStore.setState({ panel: 'output', dock: 'files', lastDock: 'files', lastPlace: 'bottom', panelPlaces: {} });
-    setPanelDefaultPlace((id) => (id === 'output' ? 'bottom' : 'right'));
+    setPanelPlacements(placements);
     expect(useStore.getState().panel).toBeUndefined();
     expect(useStore.getState().dock).toBeUndefined();
     expect(useStore.getState().lastDock).toBeUndefined();
@@ -680,13 +684,13 @@ describe('output plugin and diagnostics store', () => {
 
     // Case 2: valid persisted dock='output' with empty panelPlaces stays intact.
     useStore.setState({ panel: 'files', dock: 'output', lastDock: 'output', lastPlace: 'bottom', panelPlaces: {} });
-    setPanelDefaultPlace((id) => (id === 'output' ? 'bottom' : 'right'));
+    setPanelPlacements(placements);
     expect(useStore.getState().panel).toBe('files');
     expect(useStore.getState().dock).toBe('output');
 
     // Case 3: explicit user override panelPlaces={ output: 'right' } keeps output in right sidebar.
     useStore.setState({ panel: 'output', dock: undefined, panelPlaces: { output: 'right' } });
-    setPanelDefaultPlace((id) => (id === 'output' ? 'bottom' : 'right'));
+    setPanelPlacements(placements);
     expect(useStore.getState().panel).toBe('output');
 
     // Case 4: full module reload with persisted panel='output', dock='files', panelPlaces={}

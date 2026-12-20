@@ -1,6 +1,7 @@
 import * as L from '../core/layout';
 import { documentGuard, documentOf, draftPanes, unsavedPanes } from './panes';
 import { tabWindows, useDetachedTabs } from './tabWindows';
+import { LayoutView } from './layoutView';
 import type { WriteOutcome } from './layoutSession';
 
 interface Position {
@@ -52,7 +53,10 @@ export class Presentations {
     return this.bindings.has(key) && layout === this.source && !!this.layout && L.samePane(shown, L.findLeaf(this.layout, key));
   }
   layout?: L.Layout;
-  constructor(private readonly m: string) {}
+  readonly view: LayoutView;
+  constructor(private readonly m: string) {
+    this.view = new LayoutView(m);
+  }
   private hold(p: Position, owner?: string) {
     if (this.findHeld(p.key, owner)) return;
     const id = 'held:' + L.newId();
@@ -148,7 +152,7 @@ export class Presentations {
     }
     const selected = previous && L.focusedPane(previous);
     const focus = this.selection ?? (selected && !L.isHeld(selected) ? this.findHeld(selected, oldWindows.get(selected))?.id : undefined);
-    const sharedFocus = next && L.focusedPane(next);
+    const sourceFocus = next && L.focusedPane(next);
     for (const { at, restored, owner } of groups.values()) {
       if (!next) continue;
       if (!L.hasWorkspace(next, at.ws.id)) {
@@ -165,7 +169,7 @@ export class Presentations {
     if (next && this.held.size) {
       if (focus && L.isHeld(focus) && L.locate(next, focus)) this.selection = focus;
       else if (this.selection && !L.locate(next, this.selection)) this.selection = undefined;
-      const key = focus && (this.selection || L.isHeld(focus)) && L.locate(next, focus) ? focus : sharedFocus;
+      const key = focus && (this.selection || L.isHeld(focus)) && L.locate(next, focus) ? focus : sourceFocus;
       if (key) next = L.focusPane(next, key);
     } else this.selection = undefined;
     this.layout = next;

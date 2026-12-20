@@ -73,7 +73,7 @@ function show(records: TerminalRecord[], focused: string) {
   const layout: L.Layout = {
     version: 2,
     selected: 0,
-    workspaces: [{ id: 'w', name: '', cwd: '', selected: 0, tabs: [{ root, focused }] }],
+    workspaces: [{ id: 'w', name: '', cwd: '', selected: 0, tabs: [{ id: 'session', root, focused }] }],
   };
   useTerms.setState({ machines: { local: { terminals: Object.fromEntries(records.map((r) => [r.address, r])), layout } } });
 }
@@ -369,7 +369,7 @@ describe('usage window in the status bar', () => {
           name: '',
           cwd: '',
           selected: 0,
-          tabs: [{ root: { view: { id: 'p1', plugin: 'chat', kind: 'chat', agent: 'codex', chat: S1 } }, focused: 'view:p1' }],
+          tabs: [{ id: 'p1', root: { view: { id: 'p1', plugin: 'chat', kind: 'chat', agent: 'codex', chat: S1 } }, focused: 'view:p1' }],
         },
       ],
     };
@@ -412,6 +412,8 @@ describe('usage window in the status bar', () => {
     expect(reads).toEqual([]);
     answers.set(S1, { status: 200, body: usage({ cost: 0.25 }) });
     await set(() => show([rec('t1', { agent: 'pi', cwd: '/work/pi', agent_session: S1, agent_session_source: 'argv' })], 't1'));
+    expect(reads).toEqual([]);
+    await set(() => show([rec('t1', { agent: 'pi', cwd: '/work/pi', agent_session: S1, agent_session_source: 'user' })], 't1'));
     expect(reads).toEqual([S1]);
     expect(item()!.querySelector('.usage-session-cost')!.textContent).toBe('$0.25');
   });

@@ -145,6 +145,16 @@ test('resolve', async () => {
 // checked before the machine is asked, and the answer passes as the
 // protocol's schema has it. Choosing one: a terminal and a session id or
 // "" (none of them), audited, the machine's code passed on.
+test('a replacement shell can list sessions without a running agent', async () => {
+  const a: Agents = { calls: [] };
+  const tc = await setup(a);
+  a.reply = () => ({ ok: true, plugin: { kind: 'codex', candidates: [] } });
+  const url = '/api/m/box/p/agents/candidates?kind=codex&cwd=';
+  expect((await tc.request('GET', url + 'relative')).status).toBe(400);
+  expect((await tc.request('GET', url + '%2Fx')).status).toBe(200);
+  expect(a.calls).toMatchObject([{ action: 'recover', params: { kind: 'codex', cwd: '/x' } }]);
+});
+
 test('candidates and choose', async () => {
   const a: Agents = { calls: [] };
   const tc = await setup(a);
@@ -171,26 +181,26 @@ test('candidates and choose', async () => {
     });
   for (const body of [
     {},
-    { terminal: 't7' },
-    { terminal: 't7', session: 'x' },
+    { terminal: 't7', session: sid1 },
+    { terminal: 't7', generation: 'g', session: 'x' },
     { terminal: '../t', session: sid1 },
-    { terminal: 't7', session: 7 },
+    { terminal: 't7', generation: 'g', session: 7 },
   ]) {
     const res = await choose(body);
     expect([body, res.status, code(await res.text())]).toEqual([body, 400, 'bad_request']);
   }
   for (const session of [sid1, '']) {
-    const res = await choose({ terminal: 't7', session });
+    const res = await choose({ terminal: 't7', generation: 'g', session });
     expect([res.status, await res.json()]).toEqual([200, { ok: true }]);
   }
   a.reply = () => ({ ok: true, plugin: { ok: false, code: 'gone' } });
-  const gone = await choose({ terminal: 't7', session: sid1 });
+  const gone = await choose({ terminal: 't7', generation: 'g', session: sid1 });
   expect(await gone.json()).toEqual({ ok: false, code: 'gone' });
   expect(a.calls.map(({ action, params }) => ({ action, params }))).toEqual([
     { action: 'candidates', params: { terminal: 't7' } },
-    { action: 'choose', params: { terminal: 't7', session: sid1 } },
-    { action: 'choose', params: { terminal: 't7', session: '' } },
-    { action: 'choose', params: { terminal: 't7', session: sid1 } },
+    { action: 'choose', params: { terminal: 't7', generation: 'g', session: sid1 } },
+    { action: 'choose', params: { terminal: 't7', generation: 'g', session: '' } },
+    { action: 'choose', params: { terminal: 't7', generation: 'g', session: sid1 } },
   ]);
   expect(tc.audit.records().filter((x) => x.event === 'agents.choose').length).toBe(8);
 });
@@ -216,7 +226,7 @@ test('a resolve ends with its request', async () => {
 
 // At most MAX_RESOLVING distinct resolves run at once per machine (more: 429
 // busy); duplicate concurrent resolves coalesce onto one call and hit the hub
-// cache; another machine is not held up.
+// concurrency limit together. Another machine is not held up.
 test('busy', async () => {
   let release!: () => void;
   const a: Agents = { calls: [], block: new Promise<void>((r) => (release = r)) };
@@ -236,39 +246,20 @@ test('busy', async () => {
   release();
   expect((await other).status).toBe(200);
   for (const r of await Promise.all(flying)) expect(r.status).toBe(200);
-  // Cached hit avoids asking the machine again.
+  // After completion, revalidate against the current machine.
   expect((await resolve(tc, 'box', q(0))).status).toBe(200);
-  expect(a.calls.length).toBe(MAX_RESOLVING + 1);
+  expect(a.calls.length).toBe(MAX_RESOLVING + 2);
   a.block = undefined;
   expect((await resolve(tc, 'box', q(MAX_RESOLVING + 1))).status).toBe(200);
 });
 
-test('resolve does not cache transient not_found misses, while caching ok and compressed hits', async () => {
+test('revalidates a formerly available transcript before a new resume', async () => {
   const a: Agents = { calls: [] };
   const tc = await setup(a);
-  let calls = 0;
-  a.reply = () => {
-    calls++;
-    if (calls === 1) return { ok: true, plugin: { ok: false, code: 'not_found' } };
-    return { ok: true, plugin: { ok: true, id: sid1 } };
-  };
-  const r1 = await resolve(tc, 'box', resolveQuery);
-  expect([r1.status, JSON.parse(r1.body)]).toEqual([200, { ok: false, code: 'not_found' }]);
-  // Second call immediately after a transient not_found MUST re-query the machine!
-  const r2 = await resolve(tc, 'box', resolveQuery);
-  expect([r2.status, JSON.parse(r2.body)]).toEqual([200, { ok: true }]);
-  expect(a.calls).toHaveLength(2);
-  // Third call hits the cache for the positive result.
-  const r3 = await resolve(tc, 'box', resolveQuery);
-  expect([r3.status, JSON.parse(r3.body)]).toEqual([200, { ok: true }]);
-  expect(a.calls).toHaveLength(2);
-
-  // Compressed results are permanent and stay cached.
-  a.reply = () => ({ ok: true, plugin: { ok: false, code: 'compressed' } });
-  const q2 = `kind=codex&session=${sid2}&cwd=/x`;
-  expect(JSON.parse((await resolve(tc, 'box', q2)).body)).toEqual({ ok: false, code: 'compressed' });
-  expect(JSON.parse((await resolve(tc, 'box', q2)).body)).toEqual({ ok: false, code: 'compressed' });
-  expect(a.calls).toHaveLength(3);
+  a.reply = () => ({ ok: true, plugin: { ok: true } });
+  expect(JSON.parse((await resolve(tc, 'box', resolveQuery)).body).ok).toBe(true);
+  a.reply = () => ({ ok: true, plugin: { ok: false, code: 'not_found' } });
+  expect(JSON.parse((await resolve(tc, 'box', resolveQuery)).body).code).toBe('not_found');
 });
 
 test('queryOf', () => {

@@ -15,18 +15,15 @@ export const en = {
   'terminalPreview.blockedHidden': '{agent} needs confirmation in the terminal — preview folded.',
   'terminalPreview.session.pickTitle': 'Which {agent} session is this?',
   'terminalPreview.session.pickBody':
-    'Several {agent} sessions could be this terminal’s, and nothing on the machine says which. Choose it to preview its transcript: the choice holds until {agent} exits or starts another session.',
-  'terminalPreview.session.changeBody':
-    'Choose the session this terminal’s {agent} runs. The choice holds until {agent} exits or starts another session.',
+    'Choose the session currently open in this {agent} terminal. A suggestion needs your confirmation before the preview opens.',
+  'terminalPreview.session.changeBody': 'Select the session currently open in {agent}.',
+  'terminalPreview.session.textMatch': 'Recent reply matches',
   'terminalPreview.session.declinedTitle': 'No session chosen',
   'terminalPreview.session.declinedBody':
     'None of the offered sessions is this terminal’s. The preview stays off until {agent} starts another session.',
   'terminalPreview.session.choose': 'Choose Session',
   'terminalPreview.session.chooseTitle': 'Choose which {agent} session this terminal runs',
   'terminalPreview.session.change': 'Change',
-  'terminalPreview.session.matched': 'Matched by time',
-  'terminalPreview.session.matchedTitle':
-    '{agent}’s session was matched by when it started or last wrote; it may be another one. Click to choose.',
   'terminalPreview.session.chosen': 'Chosen by you',
   'terminalPreview.session.chosenTitle': 'You chose this session. Click to choose another.',
   'terminalPreview.session.none': 'None of These',
@@ -34,6 +31,7 @@ export const en = {
   'terminalPreview.session.loading': 'Looking for sessions…',
   'terminalPreview.session.empty': 'No {agent} sessions of this folder were found.',
   'terminalPreview.session.untitled': 'Session {id}',
+  'terminalPreview.session.suggested': 'Suggested',
   'terminalPreview.session.current': 'Current',
   'terminalPreview.session.reason.open': 'Open in this process',
   'terminalPreview.session.reason.start': 'Started with this process',

@@ -20,6 +20,10 @@ import {
   type VscodeOpenArgs,
   type VscodeViewFocus,
   type WebAppIconUpdate,
+  type WebAppsCatalogSnapshot,
+  type WebAppsReadResult,
+  type WebAppsSaveRequest,
+  type WebAppsSaveResult,
 } from '../host';
 
 function event<T>() {
@@ -71,7 +75,13 @@ export interface FakeDesktopHost {
   profileDeletes: string[];
   /** Profiles whose site data was cleared ('' the Default one). */
   profileClears: string[];
-  profileSyncs: number;
+  /** The Web Apps documents saved, in order. */
+  catalogSaves: WebAppsSaveRequest[];
+  /** What the fake shell answers a read and a save of the Web Apps catalog
+   * with (default: an empty catalog, and every save taken). */
+  catalogRead: () => WebAppsReadResult | Promise<WebAppsReadResult>;
+  catalogSave: (request: WebAppsSaveRequest) => WebAppsSaveResult | Promise<WebAppsSaveResult>;
+  emitCatalogChanged(rev: number): void;
   /** Detected Web App icons the fake main process holds (app id -> data URL). */
   appIcons: Map<string, string>;
   vscodeOpens: VscodeOpenArgs[];
@@ -104,6 +114,8 @@ export function createFakeDesktopHost(): FakeDesktopHost {
   const foundInPage = event<BrowserFoundInPageEvent>();
   const vscodeFocus = event<VscodeViewFocus>();
   const appIcon = event<WebAppIconUpdate>();
+  const catalogChanged = event<number>();
+  let rev = 0;
 
   async function open(opts: BrowserCreateOptions) {
     fake.browserCreates.push(opts);
@@ -127,7 +139,19 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     browserStopFindInPages: [],
     profileDeletes: [],
     profileClears: [],
-    profileSyncs: 0,
+    catalogSaves: [],
+    catalogRead: () => ({ ok: true, catalog: { version: 1, apps: [], profiles: [], rev, digest: '0'.repeat(64) } }),
+    catalogSave: ({ version, apps, profiles }) => ({
+      ok: true,
+      catalog: {
+        version,
+        apps: apps as WebAppsCatalogSnapshot['apps'],
+        profiles: profiles as WebAppsCatalogSnapshot['profiles'],
+        rev: ++rev,
+        digest: rev.toString(16).padStart(64, '0'),
+      },
+    }),
+    emitCatalogChanged: catalogChanged.emit,
     appIcons: new Map<string, string>(),
     vscodeOpens: [],
     vscodePlaces: [],
@@ -222,10 +246,14 @@ export function createFakeDesktopHost(): FakeDesktopHost {
           fake.profileClears.push(target && target.profileId);
           return true;
         },
-        async syncProfiles() {
-          fake.profileSyncs++;
-          return { ok: true, profiles: [] };
+        async catalog() {
+          return fake.catalogRead();
         },
+        async saveCatalog(request) {
+          fake.catalogSaves.push(request);
+          return fake.catalogSave(request);
+        },
+        onCatalogChanged: catalogChanged.subscribe,
         async appIcons() {
           return { icons: [...fake.appIcons.entries()].map(([app, icon]) => ({ app, icon })) };
         },

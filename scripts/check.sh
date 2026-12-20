@@ -13,7 +13,7 @@
 #   7. the files generated from spec/tokens.json and the settings
 #      registry are current, and every var(--...) in renderer/src/**/*.css resolves
 #      to a defined CSS custom property or allowlisted runtime property
-#   8. the pinned native submodule releases (vt, encoder in
+#   8. the pinned terminal module and upstream releases (in
 #      backend/scripts/deps.ts) and the staged vt Wasm match their recorded
 #      SHA-256 digests; the helpers of native/ have well-formed toolchain
 #      pins and license notices for every Go module, and built ones match
@@ -97,8 +97,8 @@ slug=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.
 echo "==> brand literals"
 # String literals containing the slug outside the brand files, ignoring
 # comments.
-hits=$(grep -rnE --include='*.ts' --include='*.tsx' "[\"'\`][^\"'\`]*\b${slug}\b" renderer/src plugins packages/*/src extensions/*/src desktop/src backend site/src cloud/src cloud/web/src mobile/src --exclude-dir=node_modules 2>/dev/null \
-  | grep -vE '(packages/client-core/src/brand\.ts|backend/shared/lib/brand\.ts|extensions/[^/]+/src/brand\.ts|cloud/src/brand\.ts|cloud/web/src/brand\.ts|mobile/src/brand\.ts|\.test\.tsx?:|__tests__/|/testdata/|/testing\.ts:)' \
+hits=$(grep -rnE --include='*.ts' --include='*.tsx' "[\"'\`][^\"'\`]*\b${slug}\b" renderer/src plugins packages/*/src desktop/src backend site/src cloud/src cloud/web/src mobile/src --exclude-dir=node_modules 2>/dev/null \
+  | grep -vE '(packages/client-core/src/brand\.ts|backend/shared/lib/brand\.ts|plugins/vscode/bridge/src/brand\.ts|cloud/src/brand\.ts|cloud/web/src/brand\.ts|mobile/src/brand\.ts|\.test\.tsx?:|__tests__/|/testdata/|/testing\.ts:)' \
   | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
 if [[ -n "$hits" ]]; then
   echo "hardcoded '${slug}' (use the package's brand.ts):"
@@ -332,7 +332,7 @@ done < <(
   {
     find desktop/src desktop/helper -type f \( -name '*.ts' -o -name '*.mjs' \) 2>/dev/null
     ls desktop/*.cjs desktop/*.mjs 2>/dev/null
-    find renderer/src plugins -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
+    find renderer/src plugins -type d \( -name node_modules -o -name dist \) -prune -o -type f \( -name '*.ts' -o -name '*.tsx' \) -print 2>/dev/null
     find backend -type f -name '*.ts' -not -path 'backend/scripts/*' -not -path '*/node_modules/*' 2>/dev/null
     find cloud/src cloud/local -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
   } | xref_runtime | sort | xref_specs | grep -E ":[^:]*(^|/)(renderer|desktop|backend|mobile|cloud|spec|plugins|packages)/[^:]*$"

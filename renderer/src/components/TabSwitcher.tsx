@@ -7,14 +7,13 @@ import { tabCaptionParts, tabName } from '../actions';
 import { t } from '../i18n';
 import { isMac } from '@workspace/input/keys';
 import { useViewsOf } from '../plugin-host/registry';
-import { tabId } from '../workbench/multiSelect';
 import { useTerms } from '../state/terms';
 import { SETTINGS_TAB_ID, useSwipe } from '../commands/swipe';
 import type * as L from '../core/layout';
 
 export function TabSwitcher({ m, ws }: { m: string; ws: L.Workspace }) {
   const { target, ids, index } = useSwipe();
-  const at = target === 'tab' ? ws.tabs.findIndex((tb) => tabId(tb) === ids[index]) : -1;
+  const at = target === 'tab' ? ws.tabs.findIndex((tb) => tb.id === ids[index]) : -1;
   const tab = at >= 0 ? ws.tabs[at] : undefined;
   // Its caption in the bar, the number said before it (tabCaptionParts);
   // its title while its program is not known.

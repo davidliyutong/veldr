@@ -79,7 +79,6 @@ export function watchInspectionPanels(machine: string, invalidate: () => void) {
         next.sidebarOpen !== prev.sidebarOpen ||
         next.panel !== prev.panel ||
         next.dock !== prev.dock ||
-        next.workspaceId !== prev.workspaceId ||
         next.panelScopes !== prev.panelScopes ||
         next.panelPlaces !== prev.panelPlaces ||
         next.dockMaximized !== prev.dockMaximized
@@ -186,7 +185,7 @@ export function inspectionState(scope: 'fixture' | 'desktop'): BoundWindow | und
       return (
         shell.panelScopes[panelScopeKey(id, instance)] ?? {
           m: shell.machineId ?? context.m,
-          ws: shell.workspaceId,
+          ws: context.ws?.id,
         }
       );
     },

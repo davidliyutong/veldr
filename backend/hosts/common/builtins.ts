@@ -16,8 +16,6 @@ import { manifest as manifest_vscode } from '../../../plugins/vscode/manifest.ge
 import { declarations as info_vscode } from '../../../plugins/vscode/hub/declarations.ts';
 import { manifest as manifest_browser } from '../../../plugins/browser/manifest.gen.ts';
 import { declarations as info_browser } from '../../../plugins/browser/hub/declarations.ts';
-import { manifest as manifest_webapps } from '../../../plugins/webapps/manifest.gen.ts';
-import { declarations as info_webapps } from '../../../plugins/webapps/hub/declarations.ts';
 import { manifest as manifest_files } from '../../../plugins/files/manifest.gen.ts';
 import { declarations as info_files } from '../../../plugins/files/hub/declarations.ts';
 import { manifest as manifest_git } from '../../../plugins/git/manifest.gen.ts';
@@ -105,11 +103,6 @@ export function builtins(): CatalogEntry[] {
       declarations: () => info_browser,
       machines: state_browser.machines,
       load: async () => (await import('../../../plugins/browser/hub/index.ts')).browserPlugin().load(),
-    },
-    {
-      manifest: manifest_webapps,
-      declarations: () => info_webapps,
-      load: async () => (await import('../../../plugins/webapps/hub/index.ts')).webappsPlugin().load(),
     },
     {
       manifest: manifest_files,

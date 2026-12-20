@@ -3,7 +3,7 @@
 // side is packages/terminal/src/protocol.ts): calls and events as JSON text
 // messages with a type t, terminal bytes as binary frames
 // [stream u32 LE][kind u8][payload].
-import { FrameKind, type Display } from '../../../backend/shared/contracts/terminal.ts';
+import { FrameKind, isTerminalSync, parseDisplay, type TerminalSync, type Display } from '../../../backend/shared/contracts/terminal.ts';
 
 /** Methods every client may call. */
 export const METHODS: ReadonlySet<string> = new Set([
@@ -74,6 +74,7 @@ export interface Inbound {
   rows: number;
   history: number;
   observe: boolean;
+  sync?: TerminalSync;
   /** null when absent or null. */
   display: Display | null;
   focused: boolean;
@@ -98,6 +99,7 @@ export const INBOUND_FIELDS = [
   'rid',
   'rows',
   's',
+  'sync',
   't',
   'terminal',
 ] as const satisfies readonly (keyof Inbound)[];
@@ -108,27 +110,6 @@ void _assertAllInboundFieldsDeclared;
 
 const isInt = (v: unknown): v is number => Number.isSafeInteger(v);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-
-/** A display's facts as the hub passes them on: the colors that are
- * strings and a cell size that has members, nothing else (hc.Display). A
- * member of another type makes the whole message invalid (undefined). */
-function display(v: unknown): Display | null | undefined {
-  if (v === null || v === undefined) return null;
-  if (!isObject(v)) return undefined;
-  const d: Display = {};
-  for (const k of ['fg', 'bg', 'cursor'] as const) {
-    const c = v[k];
-    if (c === undefined || c === null) continue;
-    if (typeof c !== 'string') return undefined;
-    d[k] = c;
-  }
-  const cell = v.cell;
-  if (cell !== undefined && cell !== null) {
-    if (!Array.isArray(cell) || !cell.every(isInt)) return undefined;
-    if (cell.length) d.cell = [...cell];
-  }
-  return d;
-}
 
 /** Reads a text message; null for one that is not JSON or whose members
  * have the wrong types, which is ignored as a whole. */
@@ -153,7 +134,9 @@ export function parseInbound(text: string): Inbound | null {
     const x = o[k];
     return x === undefined || x === null ? false : typeof x === 'boolean' ? x : undefined;
   };
+  if (o.sync !== undefined && !isTerminalSync(o.sync)) return null;
   const m: Partial<Inbound> = {
+    ...(o.sync === true ? { sync: true } : o.sync ? { sync: { epoch: o.sync.epoch, seq: o.sync.seq } } : {}),
     t: str('t'),
     rid: int('rid'),
     m: str('m'),
@@ -165,7 +148,7 @@ export function parseInbound(text: string): Inbound | null {
     rows: int('rows'),
     history: int('history'),
     observe: bool('observe'),
-    display: display(o.display),
+    display: parseDisplay(o.display),
     focused: bool('focused'),
     n: int('n'),
     passive: bool('passive'),

@@ -18,6 +18,7 @@ export interface PaneViewportHost {
   isDisposed(): boolean;
   isHidden(): boolean;
   getStream(): number | undefined;
+  orderedGrid(): boolean;
   onAttachNeeded(): void;
   configureTerm(term: Terminal): void;
   redrawNow(): void;
@@ -211,7 +212,10 @@ export class PaneViewportController {
     const rows = fixed ? fixed.rows : Math.max(1, Math.floor(h / m.ch));
     const changed = cols !== this.grid.cols || rows !== this.grid.rows;
     this.grid = { cols, rows };
-    term?.resize(cols, rows, m.cw, m.ch);
+    // On ordered streams a local estimate must not reflow the emulator
+    // ahead of PTY output that still belongs to the previous grid.
+    if (term && this.h.orderedGrid()) term.resize(term.cols, term.rows, m.cw, m.ch);
+    else term?.resize(cols, rows, m.cw, m.ch);
     if (changed || wasCollapsed) this.renderer.invalidate();
     const stream = this.h.getStream();
     if (stream !== undefined && sizes) {
@@ -235,6 +239,9 @@ export class PaneViewportController {
    * recovering if a narrow collapse or remote latency left the core behind. */
   scheduleResizeVerify() {
     windowOf(this.h.host).clearTimeout(this.resizeVerifyTimer);
+    // A sequenced resize is already acknowledged by its grid mutation.
+    // Another viewer may have legitimately changed the size since then.
+    if (this.h.orderedGrid()) return;
     this.resizeVerifyTimer = windowOf(this.h.host).setTimeout(() => {
       this.resizeVerifyTimer = undefined;
       if (this.h.isDisposed() || this.h.isHidden() || this.h.o.sizing?.() === false) return;

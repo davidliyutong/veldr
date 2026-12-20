@@ -213,7 +213,7 @@ describe('two explorers at once', () => {
             ...l.workspaces[0],
             tabs: [
               ...l.workspaces[0].tabs,
-              { root: { view: { id: 'inb', plugin: 'files', kind: 'panel', panel: 'files' } }, focused: 'view:inb' },
+              { id: 'inb', root: { view: { id: 'inb', plugin: 'files', kind: 'panel', panel: 'files' } }, focused: 'view:inb' },
             ],
           },
         ],

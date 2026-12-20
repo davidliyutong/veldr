@@ -414,7 +414,7 @@ export class Desktop {
       app.process().stderr?.on('data', (d: Buffer) => log.push(d.toString()));
       const win = await app.firstWindow();
       await win.waitForURL(`${ORIGIN}/`, { timeout: 30_000 });
-      await win.locator('[role="tablist"]').first().waitFor({ timeout: 30_000 });
+      await win.locator('[role="tablist"]').first().waitFor({ state: 'attached', timeout: 30_000 });
       return new Desktop(home, app, win, log, screenshotMode, targetsDir, privateDisplay);
     } catch (e) {
       await app?.close().catch(() => {});
@@ -535,7 +535,7 @@ export class Desktop {
     this.win = nextWin;
     this.activeHubId = hubId;
     await nextWin.waitForURL(expectedUrl, { timeout: 30_000 });
-    await nextWin.locator('[role="tablist"]').first().waitFor({ timeout: 30_000 });
+    await nextWin.locator('[role="tablist"]').first().waitFor({ state: 'attached', timeout: 30_000 });
     return nextWin;
   }
 
@@ -630,29 +630,29 @@ export class Desktop {
         await setUi('window.material', 'opaque');
       }
 
-      const catalog = await fetch('/api/ui/web-apps?cleanup=explicit', { cache: 'no-store' });
-      if (!catalog.ok) throw new Error(`GET /api/ui/web-apps: ${catalog.status}`);
-      let state = (await catalog.json()) as { digest: string; rev: number; profiles: { id: string }[] };
+      // The shell's Web Apps catalog: one profile removed per save.
+      type Catalog = { digest: string; rev: number; profiles: { id: string; name: string; color: string }[] };
+      type Answer = { ok: boolean; catalog?: Catalog; error?: string };
+      const profiles = (
+        window as unknown as { desktopShell: { profiles: { catalog(): Promise<Answer>; saveCatalog(r: unknown): Promise<Answer> } } }
+      ).desktopShell.profiles;
+      const read = await profiles.catalog();
+      if (!read.catalog) throw new Error(`reading Web Apps: ${read.error}`);
+      let state = read.catalog;
       do {
-        const waRes = await fetch('/api/ui/web-apps', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            version: 1,
-            apps: [],
-            profiles: state.profiles.slice(1),
-            deleteProfile: state.profiles[0]?.id,
-            digest: state.digest,
-            rev: state.rev,
-          }),
+        const saved = await profiles.saveCatalog({
+          version: 1,
+          apps: [],
+          profiles: state.profiles.slice(1),
+          deleteProfile: state.profiles[0]?.id,
+          digest: state.digest,
+          rev: state.rev,
         });
-        if (!waRes.ok) throw new Error(`PUT /api/ui/web-apps: ${waRes.status} ${await waRes.text()}`);
-        const next = (await waRes.json()) as typeof state;
-        if (next.profiles.length && next.profiles.length >= state.profiles.length) throw new Error('Web App profile reset failed');
-        state = next;
+        if (!saved.catalog) throw new Error(`saving Web Apps: ${saved.error}`);
+        if (saved.catalog.profiles.length && saved.catalog.profiles.length >= state.profiles.length)
+          throw new Error('Web App profile reset failed');
+        state = saved.catalog;
       } while (state.profiles.length);
-      const sh = (window as unknown as { desktopShell?: { profiles?: { sync(): Promise<unknown> } } }).desktopShell;
-      await sh?.profiles?.sync();
 
       localStorage.clear();
       sessionStorage.clear();

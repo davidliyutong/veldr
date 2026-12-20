@@ -12,8 +12,9 @@ import type { Metrics } from '../atlas';
 import { programCopied, userInput } from '../clipboard';
 import type { Vt } from '../module';
 import { hexColor, type Renderer } from '../renderer';
-import { Terminal, newFrame, type Frame } from '../terminal';
-import { replayPrelude, restorePaneScroll, savePaneScroll } from './prelude';
+import { TerminalReplica } from './replica';
+import { Terminal, newFrame, type Frame, type TerminalCallbacks } from '../terminal';
+import { prependPrelude, restorePaneScroll, savePaneScroll } from './prelude';
 import {
   ATTACH_BUSY_RETRIES,
   ATTACH_RETRIES,
@@ -59,7 +60,8 @@ export interface PaneStreamHost {
 type Program = { pid: number; started?: number };
 type PendingInput = { chunks: Uint8Array[]; size: number };
 type StreamOwner =
-  { kind: 'attaching'; input?: PendingInput; unacked: number } | { kind: 'attached'; stream: number; program?: Program; unacked: number };
+  | { kind: 'attaching'; retaining: boolean; input?: PendingInput; unacked: number }
+  | { kind: 'attached'; stream: number; program?: Program; unacked: number };
 type Attachment =
   | { kind: 'idle' | 'offline' | 'exhausted' | 'disposed' }
   | { kind: 'backoff'; timer: number }
@@ -79,10 +81,21 @@ export class PaneStreamController {
   private preludeShown?: Prelude;
   private preludeTimer?: number;
   // The last frame can remain visible after the stream has ended.
-  private paint: 'empty' | 'viewed' | { bytes: number; timer?: number; end: number; limit: number } = 'empty';
+  private replica?: TerminalReplica;
+  // Only unsequenced hc streams need to infer the end of their initial paint.
+  private rawPaint?: 'viewed' | { bytes: number; timer?: number; end: number; limit: number };
 
   get painting() {
-    return typeof this.paint === 'object';
+    return this.replica ? !this.replica.ready : this.phase.kind === 'attaching' || typeof this.rawPaint === 'object';
+  }
+  get orderedGrid() {
+    return !!this.replica || (this.phase.kind === 'attaching' && this.phase.retaining);
+  }
+  get loadingHistory() {
+    return !!this.replica?.loadingHistory;
+  }
+  get ready() {
+    return this.phase.kind === 'attached' && (!this.replica || this.replica.ready);
   }
   get stream() {
     return this.phase.kind === 'attached' ? this.phase.stream : undefined;
@@ -124,10 +137,17 @@ export class PaneStreamController {
     });
     term.setBoldIsBright(a.boldIsBright);
     term.setCursorDefaults(a.cursorStyle, a.cursorBlink);
-    term.setScrollback(this.h.o.scrollback());
+    // The incremental decoder owns the history budget until FINISH.
+    if (!this.loadingHistory) term.setScrollback(this.h.o.scrollback());
+    this.refreshDisplay();
+  }
+
+  refreshDisplay() {
     // The core answers programs' color and size queries itself, from what
     // the viewer that sizes the terminal told it last.
-    if (this.stream !== undefined && this.sizes()) {
+    if (!this.sizes()) {
+      this.sentDisplay = '';
+    } else if (this.stream !== undefined) {
       const d = this.display();
       const key = JSON.stringify(d);
       if (key !== this.sentDisplay) {
@@ -185,45 +205,75 @@ export class PaneStreamController {
     const grid = this.h.getGrid();
     const link = this.h.o.connection;
     if (this.inactive || !vt || !grid.cols || !link.connected) return false;
-    let owner: StreamOwner | undefined = { kind: 'attaching', input: bufferInput ? { chunks: [], size: 0 } : undefined, unacked: 0 };
+    const prelude = preludeOf(this.h.o.m, this.h.o.address);
+    const resume = !bufferInput && prelude === this.preludeShown ? this.replica?.cursor : undefined;
+    const keepInput = bufferInput && !this.replica;
+    this.noteScroll();
+    this.replica?.dispose();
+    this.replica = undefined;
+    let owner: StreamOwner | undefined = {
+      kind: 'attaching',
+      retaining: !!resume,
+      input: keepInput ? { chunks: [], size: 0 } : undefined,
+      unacked: 0,
+    };
     this.transition(owner);
     const active = () => !this.inactive && this.phase === owner;
-    // A new emulator per attach: the first paint brings the screen and its
-    // history, and the view goes back where it was (scrollMemory.ts).
-    this.noteScroll();
-    this.cancelPaint();
-    this.paint = { bytes: 0, end: 0, limit: 0 };
+    this.cancelRawPaint();
     this.h.resetHold();
-    this.h.getTerm()?.dispose();
-    // What a prelude written into it would answer, report or ring is dropped.
-    let replaying = false;
-    const term = new Terminal(vt, grid.cols, grid.rows, {
-      reply: (data) => !replaying && active() && owner?.kind === 'attached' && link.write(owner.stream, data, true),
-      // Not for a bell of the history painted, nor of a terminal not shown.
-      bell: () => !this.painting && !this.h.isHidden() && this.h.o.onBell(),
-      title: (s) => !replaying && this.h.o.onTitle?.(s),
-      clipboard: (text) => !replaying && programCopied(this.h.o.m, text),
+    this.preludeShown = prelude;
+    const effects = () => active() && (!this.replica || this.replica.ready);
+    const callbacks: TerminalCallbacks = {
+      // Only herdr-core and stand-alone PTYs can need a client's reply.
+      reply: (data) => !this.replica && effects() && owner?.kind === 'attached' && link.write(owner.stream, data, true),
+      bell: () => effects() && !this.painting && !this.h.isHidden() && this.h.o.onBell(),
+      title: (s) => effects() && this.h.o.onTitle?.(s),
+      clipboard: (text) => effects() && programCopied(this.h.o.m, text),
       dark: () => this.h.getAppearance().theme === 'dark',
       hold: (held) => {
-        if (!replaying) this.h.onHold(held);
+        if (effects()) this.h.onHold(held);
       },
-    });
-    const metrics = this.h.getMetrics();
-    if (metrics) term.resize(grid.cols, grid.rows, metrics.cw, metrics.ch);
-    this.configure(term);
-    this.h.setTerm(term);
-    this.h.setFrame(newFrame(grid.cols, grid.rows));
-    this.h.resetCursorAndBlink();
-    this.h.getRenderer()?.invalidate();
-    this.preludeShown = preludeOf(this.h.o.m, this.h.o.address);
-    if (this.preludeShown) {
-      replaying = true;
-      try {
-        replayPrelude(term, this.preludeShown);
-      } finally {
-        replaying = false;
+    };
+    const install = (next: Terminal) => {
+      this.h.getTerm()?.dispose();
+      this.h.setTerm(next);
+      const metrics = this.h.getMetrics();
+      if (metrics) next.resize(next.cols, next.rows, metrics.cw, metrics.ch);
+      this.configure(next);
+      this.h.setFrame(newFrame(next.cols, next.rows));
+      this.h.resetCursorAndBlink();
+      this.h.getRenderer()?.invalidate();
+    };
+    // Negotiate before allocating a terminal. Keep the last rendered frame
+    // intact through the first complete checkpoint or a short replay.
+    let raw: Terminal | undefined;
+    const legacy = () => {
+      if (!raw) {
+        const { cols, rows } = this.h.getGrid();
+        this.rawPaint = { bytes: 0, end: 0, limit: 0 };
+        raw = new Terminal(vt, cols, rows, callbacks);
+        install(raw);
+        if (prelude) prependPrelude(vt, raw, prelude, this.h.o.scrollback());
       }
-    }
+      return raw;
+    };
+
+    let announced = false;
+    const announce = () => {
+      if (announced || !active() || !this.ready) return;
+      announced = true;
+      if (this.replica && this.h.getFocused()) this.send(this.h.getTerm()!.encodeFocus(true), false);
+      this.h.o.onAttached?.();
+      if (preludeOf(this.h.o.m, this.h.o.address) !== this.preludeShown) this.preludeChanged();
+    };
+    const broken = (e: unknown) => {
+      if (!active()) return;
+      this.replica?.dispose();
+      this.replica = undefined;
+      const stream = this.stream;
+      this.retry(failures, e);
+      if (stream !== undefined) link.detach(stream);
+    };
     // A pane that does not size its terminal attaches without a size, which
     // both terminal cores take as a viewer that leaves the size as it is
     // (docs/features/22-terminal-protocol.md), and tells nothing of its
@@ -240,17 +290,64 @@ export class PaneStreamController {
           cols: attachCols,
           rows: attachRows,
           history: this.h.o.history?.() ?? this.h.o.scrollback(),
+          sync: resume ?? true,
           ...(sizes ? { display: this.sentDisplayOf() } : {}),
         },
         {
-          output: (data) => {
+          synchronized: (epoch) => {
             if (!active()) return;
-            term.write(data);
-            if (active()) this.output(data.length);
+            if (owner?.kind === 'attaching') owner.input = undefined;
+            if (resume) this.h.getTerm()!.setCallbacks(callbacks);
+            this.replica = new TerminalReplica(
+              vt,
+              epoch,
+              {
+                current: () => this.h.getTerm()!,
+                begin: () => {
+                  this.noteScroll();
+                  this.h.resetHold();
+                },
+                install: (decoder, prefix) => {
+                  const restored = new Terminal(vt, 1, 1, callbacks, { decoder, prefix });
+                  install(restored);
+                  this.h.onHold(restored.mode(2026));
+                  this.h.o.onTitle?.(restored.title);
+                  this.h.schedule();
+                },
+                complete: (restored) => {
+                  const term = this.h.getTerm()!;
+                  this.configure(term);
+                  if (restored && prelude) prependPrelude(vt, term, prelude, this.h.o.scrollback());
+                  if (restored) restorePaneScroll(this.h.o.m, this.h.o.address, term, this.h.getFrame());
+                  else {
+                    this.h.onHold(term.mode(2026));
+                    this.h.o.onTitle?.(term.title);
+                  }
+                  this.h.getRenderer()?.invalidate();
+                  this.h.schedule();
+                },
+              },
+              resume,
+            );
+          },
+          output: (data, kind) => {
+            if (!active()) return;
+            try {
+              if (kind !== undefined && this.replica) {
+                this.replica.accept(kind, data);
+                announce();
+              } else if (!this.replica && kind === undefined) {
+                legacy().write(data);
+              } else throw new Error('terminal: inconsistent stream format');
+              if (active()) this.output(data.length);
+            } catch (e) {
+              broken(e);
+            }
           },
           resized: (cols, rows) => {
             if (!active()) return;
-            term.resize(cols, rows);
+            if (this.replica) return broken(new Error('terminal: unsequenced resize'));
+            legacy().resize(cols, rows);
             if (!this.h.isHidden()) this.h.schedule();
           },
           closed: (reason, exitCode) => {
@@ -259,6 +356,11 @@ export class PaneStreamController {
             const current = active();
             owner = undefined;
             if (!current) return;
+            if (reason !== 'disconnected' || !this.replica?.cursor) {
+              this.replica?.dispose();
+              this.replica = undefined;
+            }
+            if (reason === 'resync') return this.retry(failures, new TermError('unavailable'));
             const program = this.phase.kind === 'attached' ? (this.phase.program ?? this.program) : this.program;
             this.transition(
               reason === 'disconnected' ? { kind: 'offline' } : { kind: 'ended', program, coreEnded: CORE_ENDED.has(reason) },
@@ -280,7 +382,10 @@ export class PaneStreamController {
           owner = { kind: 'attached', stream: s, program: this.program, unacked: owner.unacked };
           this.transition(owner);
           this.ack();
-          this.awaitPaint();
+          if (!this.replica) {
+            legacy();
+            this.awaitRawPaint();
+          }
           const curGrid = this.h.getGrid();
           const sentGrid = this.h.getSentGrid();
           const sizing = this.sizes();
@@ -297,7 +402,7 @@ export class PaneStreamController {
             link.focus(s, true);
           }
           // The theme or font may have changed while attaching.
-          if (sizing && JSON.stringify(this.display()) !== this.sentDisplay) this.configure(term);
+          this.refreshDisplay();
           // What was typed while it attached again for a prelude.
           if (queued)
             for (const bytes of queued) {
@@ -305,28 +410,29 @@ export class PaneStreamController {
               link.write(s, bytes);
             }
           if (!active()) return;
-          this.h.o.onAttached?.();
-          // A prelude that changed while attaching is shown by attaching again.
-          if (preludeOf(this.h.o.m, this.h.o.address) !== this.preludeShown) this.preludeChanged();
+          announce();
         },
         (e) => {
-          if (!active()) return;
-          this.cancelPaint();
-          const max = e instanceof TermError && e.kind === 'busy' ? ATTACH_BUSY_RETRIES : ATTACH_RETRIES;
-          if (failures >= max) {
-            this.transition({ kind: 'exhausted' });
-            this.h.o.onAttachFailed?.(e);
-            return;
-          }
-          const base = Math.min(ATTACH_RETRY_MAX_MS, ATTACH_RETRY_MIN_MS * 2 ** failures);
-          const timer = mainWindow().setTimeout(() => {
-            this.transition({ kind: 'idle' });
-            this.begin(failures + 1);
-          }, retryDelay(base));
-          this.transition({ kind: 'backoff', timer });
+          if (active()) this.retry(failures, e);
         },
       );
     return true;
+  }
+
+  private retry(failures: number, e: unknown) {
+    this.cancelRawPaint();
+    const max = e instanceof TermError && e.kind === 'busy' ? ATTACH_BUSY_RETRIES : ATTACH_RETRIES;
+    if (failures >= max) {
+      this.transition({ kind: 'exhausted' });
+      this.h.o.onAttachFailed?.(e);
+      return;
+    }
+    const base = Math.min(ATTACH_RETRY_MAX_MS, ATTACH_RETRY_MIN_MS * 2 ** failures);
+    const timer = mainWindow().setTimeout(() => {
+      this.transition({ kind: 'idle' });
+      this.begin(failures + 1);
+    }, retryDelay(base));
+    this.transition({ kind: 'backoff', timer });
   }
 
   private output(bytes: number) {
@@ -336,16 +442,16 @@ export class PaneStreamController {
     if (!this.painting && !this.h.isHidden()) return this.h.schedule();
     // History needs credit to finish painting. Hidden panes never draw.
     this.ack();
-    this.awaitPaint(bytes);
+    if (!this.replica) this.awaitRawPaint(bytes);
   }
 
-  private cancelPaint() {
-    if (typeof this.paint === 'object') mainWindow().clearTimeout(this.paint.timer);
-    this.paint = 'empty';
+  private cancelRawPaint() {
+    if (typeof this.rawPaint === 'object') mainWindow().clearTimeout(this.rawPaint.timer);
+    this.rawPaint = undefined;
   }
 
-  private awaitPaint(bytes = 0) {
-    const paint = this.paint;
+  private awaitRawPaint(bytes = 0) {
+    const paint = this.rawPaint;
     if (typeof paint !== 'object') return;
     const now = performance.now();
     if (!paint.limit) paint.end = paint.limit = now + PAINT_MAX_MS;
@@ -359,8 +465,8 @@ export class PaneStreamController {
     mainWindow().clearTimeout(paint.timer);
     paint.timer = mainWindow().setTimeout(
       () => {
-        if (this.inactive || this.paint !== paint) return;
-        this.paint = 'viewed';
+        if (this.inactive || this.rawPaint !== paint) return;
+        this.rawPaint = 'viewed';
         const term = this.h.getTerm();
         restorePaneScroll(this.h.o.m, this.h.o.address, term, this.h.getFrame());
         if (this.h.getFocused() && term) this.send(term.encodeFocus(true), false);
@@ -410,7 +516,7 @@ export class PaneStreamController {
   }
 
   canSend(): boolean {
-    return !this.inactive && (this.phase.kind === 'attached' || (this.phase.kind === 'attaching' && !!this.phase.input));
+    return !this.inactive && (this.ready || (this.phase.kind === 'attaching' && !!this.phase.input));
   }
 
   /** Sends bytes to the program. */
@@ -441,7 +547,14 @@ export class PaneStreamController {
 
   noteScroll() {
     // Disposal can follow the switch. Remember the old view under its own key.
-    savePaneScroll(this.h.o.m, this.h.o.address, this.h.getTerm(), this.paint === 'viewed', this.h.getFrame(), this.scope);
+    savePaneScroll(
+      this.h.o.m,
+      this.h.o.address,
+      this.h.getTerm(),
+      this.replica?.ready ?? this.rawPaint === 'viewed',
+      this.h.getFrame(),
+      this.scope,
+    );
   }
 
   dispose = () => {
@@ -451,11 +564,13 @@ export class PaneStreamController {
     const stream = this.stream;
     this.transition({ kind: 'disposed' });
     if (stream !== undefined) this.h.o.connection.detach(stream);
+    this.replica?.dispose();
+    this.replica = undefined;
     this.offConnection();
     this.offPrelude();
     this.offProgram();
     this.h.clearResizeVerify();
     mainWindow().clearTimeout(this.preludeTimer);
-    this.cancelPaint();
+    this.cancelRawPaint();
   };
 }

@@ -17,11 +17,6 @@ export const MAX_TAILING = 16;
 export const MAX_TAIL_WAITING = 6;
 /** Bounds the directory of a resolve, in bytes. */
 export const MAX_CWD = 4096;
-/** How long a resolve answer is cached on the hub, in ms. Coalesces
- * multi-tab layout restores asking for the same session. */
-export const RESOLVE_CACHE_TTL_MS = 5_000;
-const RESOLVE_CACHE_MAX = 256;
-
 export interface AgentsOptions {
   /** Resolves at once per machine (MAX_RESOLVING). */
   maxResolving?: number;
@@ -29,8 +24,6 @@ export interface AgentsOptions {
   maxTailing?: number;
   /** Concurrent long-poll tail calls per machine (MAX_TAIL_WAITING). */
   maxTailWaiting?: number;
-  /** Clock function for the hub-side resolve cache (tests). */
-  now?: () => number;
 }
 
 /** Whether s can name a session for any kind (the machine checks it
@@ -83,11 +76,8 @@ export const agentsPlugin = (o: AgentsOptions = {}) =>
     /** Concurrent tail calls and long-poll waiters, by machine. */
     const tailing = new Map<string, number>();
     const tailWaiting = new Map<string, number>();
-    const resolveCache = new CoalesceCache<unknown>({
-      ttlMs: RESOLVE_CACHE_TTL_MS,
-      maxEntries: RESOLVE_CACHE_MAX,
-      now: o.now,
-    });
+    // Concurrent callers may share a lookup. Never reuse a completed verification.
+    const resolveCache = new CoalesceCache<unknown>({ ttlMs: 0, maxEntries: 0 });
     ctx.dispose(() => resolveCache.clear({ abort: true }));
     ctx.machines.onForget((m) => resolveCache.invalidatePrefix(`${m}\0`, { abort: true }));
 
@@ -98,26 +88,9 @@ export const agentsPlugin = (o: AgentsOptions = {}) =>
         throw new Fail('bad_request', 400, 'kind: an agent with transcripts; session: its session id; cwd: an absolute directory');
       const m = c.var.machine;
       const key = `${m.id}\0${kind}\0${session}\0${cwd}`;
-      const r = await resolveCache.get(key, { signal: c.req.raw.signal }, async (signal) => {
-        const n = resolving.get(m.id) ?? 0;
-        if (n >= limit) throw new Fail('busy', 429, "too many resolves of the machine's sessions at once");
-        resolving.set(m.id, n + 1);
-        try {
-          // Only the answer's own members reach the page (resolveReply).
-          return await ctx.call(m, agentsProtocol, 'resolve', { kind, session, cwd }, { signal });
-        } finally {
-          const left = (resolving.get(m.id) ?? 1) - 1;
-          if (left > 0) resolving.set(m.id, left);
-          else resolving.delete(m.id);
-        }
-      });
-      // Do not cache transient misses (not_found / other_cwd) for 5 s so newly
-      // created transcripts are found promptly (machine Resolver caches misses
-      // for 1 s); keep coalescing concurrent callers and caching ok / compressed.
-      const rep = r as { ok?: boolean; code?: string } | null;
-      if (!rep || (rep.ok !== true && rep.code !== 'compressed')) {
-        resolveCache.invalidate(key);
-      }
+      const r = await resolveCache.get(key, { signal: c.req.raw.signal }, (signal) =>
+        asResolve(m.id, () => ctx.call(m, agentsProtocol, 'resolve', { kind, session, cwd }, { signal })),
+      );
       c.header('Cache-Control', 'no-store');
       return c.json(r as object);
     });
@@ -137,7 +110,17 @@ export const agentsPlugin = (o: AgentsOptions = {}) =>
     };
 
     ctx.http.machine.get('/candidates', async (c) => {
-      const terminal = queryOf(c.req.url)?.get('terminal') ?? '';
+      const query = queryOf(c.req.url);
+      if (query?.has('kind') || query?.has('cwd')) {
+        const kind = query.get('kind') ?? '';
+        const cwd = query.get('cwd') ?? '';
+        if (query.has('terminal') || !transcriptKind(kind) || !validCwd(cwd)) throw new Fail('bad_request', 400, 'kind and cwd');
+        const m = c.var.machine;
+        const reply = await asResolve(m.id, () => ctx.call(m, agentsProtocol, 'recover', { kind, cwd }, { signal: c.req.raw.signal }));
+        c.header('Cache-Control', 'no-store');
+        return c.json(reply);
+      }
+      const terminal = query?.get('terminal') ?? '';
       if (!terminalAddress.safeParse(terminal).success) throw new Fail('bad_request', 400, "terminal: a terminal's address");
       const m = c.var.machine;
       const r = await asResolve(m.id, () => ctx.call(m, agentsProtocol, 'candidates', { terminal }, { signal: c.req.raw.signal }));
@@ -152,15 +135,21 @@ export const agentsPlugin = (o: AgentsOptions = {}) =>
       } catch {
         body = null;
       }
-      const b = (body && typeof body === 'object' ? body : {}) as { terminal?: unknown; session?: unknown };
-      if (!terminalAddress.safeParse(b.terminal).success || !choosable(b.session))
+      const b = (body && typeof body === 'object' ? body : {}) as { terminal?: unknown; session?: unknown; generation?: unknown };
+      if (
+        !terminalAddress.safeParse(b.terminal).success ||
+        !choosable(b.session) ||
+        typeof b.generation !== 'string' ||
+        !b.generation ||
+        b.generation.length > 256
+      )
         throw new Fail('bad_request', 400, "terminal: a terminal's address; session: a session id, or empty for none");
       const m = c.var.machine;
       const r = await ctx.call(
         m,
         agentsProtocol,
         'choose',
-        { terminal: b.terminal as string, session: b.session },
+        { terminal: b.terminal as string, session: b.session, generation: b.generation },
         { signal: c.req.raw.signal },
       );
       c.header('Cache-Control', 'no-store');

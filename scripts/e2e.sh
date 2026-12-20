@@ -86,7 +86,7 @@ fake() {
 }
 
 if [[ -z "${SKIP_BUILD:-}" ]]; then
-  echo "==> native submodules (vt, encoder)"
+  echo "==> terminal module and encoder"
   bun backend/scripts/fetch-deps.ts
   if [[ -z "${SKIP_NATIVE:-}" ]]; then
     echo "==> native helpers (native/build.sh)"

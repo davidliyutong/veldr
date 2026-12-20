@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:f
 import { lstat, mkdir } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { posix } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { extended } from '#shared/testdata/extended.ts';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
 import {
   attachPtyHolder,
   exitRecordPath,
@@ -18,9 +19,6 @@ import {
   encodeFrame,
   PtyMsgKind,
 } from './holder.ts';
-
-const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
 
 const decoder = new TextDecoder();
 
@@ -52,14 +50,34 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function socketClient(socket: Socket) {
+function socketClient(socket: Socket, snapshot = false) {
   return new PtyHolderClient(
     'unused',
     socket,
-    { v: 1, pid: 5, pgid: 5, cols: 80, rows: 24, exited: false, exit_code: -1, signal: 0, ring_start_seq: 0n, ring_end_seq: 0n },
+    { v: 1, snapshot, pid: 5, pgid: 5, cols: 80, rows: 24, exited: false, exit_code: -1, signal: 0, ring_start_seq: 0n, ring_end_seq: 0n },
     Buffer.alloc(0),
   );
 }
+
+extended('a stalled checkpoint releases every attach waiting on the holder', async () => {
+  const socket = new Socket();
+  socket.write = (...args: unknown[]) => {
+    const callback = args.at(-1);
+    if (typeof callback === 'function') callback();
+    return true;
+  };
+  const client = socketClient(socket, true);
+  try {
+    const pending = Promise.allSettled([client.synchronize(20), client.synchronize()]);
+    // STATUS has overtaken the checkpoint. A second STATUS is still pending.
+    socket.emit('data', encodeFrame(PtyMsgKind.Hello, Buffer.from(JSON.stringify({ ...client.info, ring_start_seq: 1, ring_end_seq: 1 }))));
+    for (const result of await pending) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(Error) });
+    expect(socket.destroyed).toBe(true);
+  } finally {
+    client.disconnect();
+    socket.destroy();
+  }
+});
 
 test('closing before write callbacks resolves stop and rejects queued replay and status requests', async () => {
   const socket = new Socket();
@@ -124,14 +142,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
   beforeAll(() => {
     // Keep socket paths short (macOS sun_path limit is 104 bytes).
     tmpDir = mkdtempSync('/tmp/ph-');
-    const explicit = process.env.PTY_HOLDER_BIN;
-    if (explicit && existsSync(explicit)) {
-      binPath = explicit;
-    } else {
-      binPath = posix.join(tmpDir, 'pty-holder');
-      execFileSync(BUILD_SH, ['host', 'pty-holder', binPath], { stdio: 'pipe' });
-    }
-  }, 60_000);
+    binPath = testHolder(tmpDir);
+  }, HOLDER_BUILD_TIMEOUT_MS);
 
   afterEach(async () => {
     for (const entry of activeHolders.splice(0)) {

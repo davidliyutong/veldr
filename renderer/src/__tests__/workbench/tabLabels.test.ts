@@ -108,7 +108,7 @@ describe('tab labels', () => {
     expect(shown(tabs()[0])).toBe('logs');
     expect(tabs()[0].querySelector('.tab-num')).toBeNull();
     // A terminal not known yet: its number.
-    expect(tabCaption('m', { root: { terminal: 'zz' }, focused: 'zz' }, 4)).toBe('5');
+    expect(tabCaption('m', { id: 'zz', root: { terminal: 'zz' }, focused: 'zz' }, 4)).toBe('5');
   });
 
   async function edit(index: number, value?: string) {
@@ -155,7 +155,7 @@ describe('tab labels', () => {
     expect(terminalPlace('m', 't4')).toBe('website · 3');
     expect(terminalPlace('m', 't2')).toBe('website · server');
     expect(terminalPlace('m', 'gone')).toBe('');
-    expect(tabLabel({ root: { terminal: 'x' }, focused: 'x' }, 4)).toBe('5');
+    expect(tabLabel({ id: 'x', root: { terminal: 'x' }, focused: 'x' }, 4)).toBe('5');
     await ui.renderAsync(createElement(Palette));
     await act(async () => useStore.getState().setPalette('workspaces'));
     const labels = [...ui.host.querySelectorAll('.palette-item .ellipsis')].map((e) => e.textContent);

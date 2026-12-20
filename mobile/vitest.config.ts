@@ -11,6 +11,8 @@ import react from '@vitejs/plugin-react';
 const backendZod = resolve(import.meta.dirname, '../backend/node_modules/zod');
 
 export default defineConfig({
+  // The terminal package imports its WASM asset by URL outside the mobile root.
+  server: { fs: { allow: [import.meta.dirname, resolve(import.meta.dirname, '../packages')] } },
   plugins: [
     react(),
     // Node 22 has `node:sqlite` (`isBuiltin('node:sqlite') === true`) but omits

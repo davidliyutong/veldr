@@ -1,10 +1,11 @@
 // The agents feature's actions on a machine, as the machine side serves them
 // (features/agents/machine):
 // - resolve: whether a coding agent's session is one to resume in a directory.
-// - tail: reads bounded pages of up to maxTailRefs transcripts (all 6 supported
+// - tail: reads bounded pages of up to maxTailRefs transcripts (all supported
 //   agents, including read-only SQLite for OpenCode), with optional long-poll wait.
 // - candidates: the sessions the user may choose from for a terminal's agent.
-// - choose: the user's choice of a terminal's agent's session.
+// - recover: list by directory when the original program is gone.
+// - choose: accept an offered session for the same observed process.
 import { TERMINAL_ADDRESS } from '../../backend/shared/contracts/terminal.ts';
 import { z } from '../../backend/shared/vendor/zod.ts';
 import { CandidateLimits, CandidateReason, TranscriptLimits } from '../../backend/shared/contracts/agentproto.ts';
@@ -81,6 +82,7 @@ export const sessionCandidateSchema = z.object({
 /** The machine's answer to candidates: the agent's kind and its candidates,
  * or a code (unknown_terminal, gone). */
 export const candidatesReply = z.object({
+  generation: z.string().optional(),
   kind: z.string(),
   candidates: z.array(sessionCandidateSchema).max(CandidateLimits.max),
   code: z.string().optional(),
@@ -106,8 +108,13 @@ export const agentsProtocol = defineProtocol('agents', {
     result: candidatesReply,
     timeoutMs: RESOLVE_MS,
   },
+  recover: {
+    params: z.object({ kind: z.string(), cwd: z.string() }),
+    result: candidatesReply,
+    timeoutMs: RESOLVE_MS,
+  },
   choose: {
-    params: z.object({ terminal: terminalAddress, session: z.string().max(160) }),
+    params: z.object({ terminal: terminalAddress, generation: z.string().min(1).max(256), session: z.string().max(160) }),
     result: resolveReply,
     timeoutMs: RESOLVE_MS,
   },

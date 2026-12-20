@@ -16,7 +16,7 @@ test('the copies of the names agree', () => {
   expect(brand.ENV_PREFIX).toBe(brand.SLUG.toUpperCase().replaceAll('-', '_') + '_');
   const web = readFileSync(join(REPO_ROOT, 'packages/client-core/src/brand.ts'), 'utf8');
   expect([tsConst(web, 'APP_NAME'), tsConst(web, 'APP_SLUG'), tsConst(web, 'APP_DOMAIN')]).toEqual([brand.NAME, brand.SLUG, brand.DOMAIN]);
-  const extDir = join(REPO_ROOT, 'extensions', brand.BRIDGE_EXT);
+  const extDir = join(REPO_ROOT, 'plugins', 'vscode', 'bridge');
   const ext = readFileSync(join(extDir, 'src', 'brand.ts'), 'utf8');
   expect([tsConst(ext, 'DATA_DIR'), tsConst(ext, 'ENV_PREFIX'), tsConst(ext, 'SLUG')]).toEqual([
     brand.DATA_DIR_NAME,

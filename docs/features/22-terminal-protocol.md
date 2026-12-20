@@ -6,7 +6,7 @@ Desktop and [mobile](53-mobile-pwa.md#terminals) emulate terminals at the client
 
 ## Decisions
 
-The hub and both clients share the binary frame codec. Keep the wire values aligned with herdr-core. Clients can return credit on different schedules, so each viewer owns its acknowledgement policy.
+The hub and both clients share the binary frame codec. The built-in core advertises checkpoint support. Translate a running herdr-core’s original stream without sending it any new operations. Each viewer owns its acknowledgement policy.
 
 ### Calls and records
 
@@ -22,9 +22,15 @@ Share one core connection per machine and hub. Publish the initial snapshot and 
 
 Bind calls, attach capacity and input callbacks to the current connection. A late response cannot use or release a replacement connection's slot. Register each stream before resolving its attach request because output can arrive immediately. Forget pending input and scrollback previews when their client scope ends.
 
+### Terminal checkpoints and ordered changes
+
+An attachment carries either a request for a checkpoint or the position of an intact emulator. Positions count PTY bytes and grid changes within one terminal epoch. A replacement emulator, node or program needs a new baseline. An output frame must start at the position already applied. Never apply a partial suffix or infer state from a quiet period.
+
+The hub binds the epoch before forwarding data. After a short disconnect, a replay boundary separates missed output from live effects. During checkpoint transfer the active screen becomes usable before older history arrives. Only a complete, validated checkpoint or replay can be resumed.
+
 ### Credit from the drawing client to the program
 
-Return credit only for bytes the [emulator](26-web-terminals.md) has drawn. Cap acknowledgements at outstanding output. Returning credit when the hub receives data would move a slow viewer's backlog into the hub. Bound pending calls, attaches and unsent data separately.
+Credit covers the full binary payload. Visible panes acknowledge live changes after drawing. Hidden panes and decoders waiting for a complete record return credit as they consume it, so a checkpoint larger than the window can finish. Cap acknowledgements at outstanding output. Bound pending calls, attaches and unsent data separately.
 
 ### Passive subscriptions
 
@@ -50,6 +56,8 @@ Route [file requests](49-terminal-command.md) to the client that last typed into
 
 ### The layout document
 
-Clients own layout edits. Compare the version last read on every write. Preserve unknown fields and node kinds so a client does not discard another client's additions. Interpret a version 1 document as one workspace. A partial or future layout can display recognizable tabs. Only a complete, acknowledged revision can establish that a pane has gone or authorize a replacement write. [Recovery on an empty core](33-workspace-restore.md#restoring-the-layout) starts from the last confirmed layout because a disconnect can hide a rejected edit. The hub reads layout for [collaboration](47-agent-collab.md) and phone notifications.
+Clients write only [shared structure](04-layout-and-keyboard.md#one-layout-document-per-machine). The hub rejects local view fields in a layout write and treats plugin payloads as opaque. Compare the revision last read on every write, including the one-time upgrade of an earlier layout. Readers of the same old revision must derive the same tab and split identities so the device that loses the write race can still restore its view.
+
+Preserve unknown fields and node kinds. A partial or future layout can display recognizable tabs. Only a complete, acknowledged revision can establish that a pane has gone or authorize a replacement write. [Recovery on an empty core](33-workspace-restore.md#restoring-the-layout) starts from the last confirmed layout because a disconnect can hide a rejected edit. The hub reads layout for [collaboration](47-agent-collab.md) and phone notifications.
 
 See [terminal safeguards](../../SECURITY.md#terminals-and-program-windows) for the protocol boundary.

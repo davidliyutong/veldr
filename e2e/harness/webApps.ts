@@ -6,13 +6,31 @@ interface WebApps {
   apps: Array<{ id: string; name: string; url: string; profile?: string; newTabMenu?: boolean }>;
 }
 
-export function webApps(desktop: Desktop) {
-  return desktop.api<WebApps & { digest: string; rev: number }>('GET', '/api/ui/web-apps?cleanup=explicit');
+interface Catalog extends WebApps {
+  digest: string;
+  rev: number;
+  removedProfile?: string;
+  removalId?: string;
 }
 
-export async function saveWebApps(desktop: Desktop, catalog: WebApps & { deleteProfile?: string }) {
+type Answer = { ok: boolean; catalog?: Catalog; error?: string };
+type Shell = { desktopShell: { profiles: { catalog(): Promise<Answer>; saveCatalog(request: unknown): Promise<Answer> } } };
+
+/** This computer's Web Apps catalog, which the desktop shell keeps whichever
+ * hub the window shows. */
+export async function webApps(desktop: Desktop): Promise<Catalog> {
+  const r = await desktop.win.evaluate(() => (window as unknown as Shell).desktopShell.profiles.catalog());
+  if (!r.ok || !r.catalog) throw new Error(`reading Web Apps: ${r.error}`);
+  return r.catalog;
+}
+
+/** Saves catalog over the one the shell holds now. */
+export async function saveWebApps(desktop: Desktop, catalog: WebApps & { deleteProfile?: string }): Promise<Catalog> {
   const { digest, rev } = await webApps(desktop);
-  return desktop.api<{ digest: string; rev: number }>('PUT', '/api/ui/web-apps', { ...catalog, version: 1, digest, rev });
+  const request = { ...catalog, version: 1, digest, rev };
+  const r = await desktop.win.evaluate((req) => (window as unknown as Shell).desktopShell.profiles.saveCatalog(req), request);
+  if (!r.ok || !r.catalog) throw new Error(`saving Web Apps: ${r.error}`);
+  return r.catalog;
 }
 
 export async function openWebAppSettings(app: Page) {

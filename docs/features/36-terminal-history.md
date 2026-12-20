@@ -20,13 +20,15 @@ Only the machine can keep one history across hubs that connect at different time
 
 A snapshot is the first paint of an observing attach, styled and unnoticed by the program and other viewers; an unchanged screen is detected by a hash of `terminal.read` without history lines, which never scrolls a program (`machine/capture.ts`). Rejected: `terminal.read` text as the snapshot (no styles, and with history lines it scrolls alternate-screen programs for every viewer, AGENTS.md), and recording every byte (a stream per terminal at the busiest program's speed and an ever-growing file).
 
+When a full-screen program is active, the built-in core archives the underlying shell before the alternate screen. Both must remain readable in a single scrollback after that program is gone.
+
 ### Not herdr-core's `restore_screen` alone
 
 It is the user's setting in a file this product does not write, off by default and empty after a power loss. Where herdr-core restored the screen itself, the page shows no snapshot over it.
 
 ### Replayed as untrusted output
 
-The snapshot becomes the pane's prelude ([26](26-web-terminals.md)): untrusted output replayed before the stream, then ordinary scrollback. The routes serve it as an attachment with `nosniff`, a sandboxing CSP and `no-store`, never a document of the UI's origin.
+The pane parses this untrusted prelude in isolation and imports only [scrollback](26-web-terminals.md). Live PTY checkpoints stay in memory and never replace this opt-in archive. The routes serve saved output as an attachment with `nosniff`, a sandboxing CSP and `no-store`.
 
 ### Non-goals
 

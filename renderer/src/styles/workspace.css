@@ -42,7 +42,8 @@
    do not fit scroll sideways in their strip (the wheel too), which gives
    way before New Tab and All Tabs at its end; All Tabs lists them all. One
    row is as tall as an icon button. With layout.wrapTabs (data-wrap) they
-   wrap onto rows of that height instead, the bar growing with them. */
+   wrap onto rows of that height instead, the bar growing with them, and
+   New Tab follows the last tab in the strip. */
 .tabbar {
   --tab-row: var(--ctl);
   display: flex;
@@ -70,7 +71,12 @@
 .tabs::-webkit-scrollbar {
   display: none;
 }
-.tabs > .tab {
+/* The tab list draws no box: its tabs are the strip's items, so that New
+   Tab can follow the last of them in a wrapped strip. */
+.tabs-list {
+  display: contents;
+}
+.tabs-list > .tab {
   flex: none;
 }
 /* Wrapped (ui-flow): the strip takes the bar's width and as many rows as
@@ -87,8 +93,8 @@
   row-gap: 2px;
   overflow: visible;
 }
-/* New Tab and its kinds after the last tab; All Tabs, or the bar of the
-   tabs selected together, at the bar's end. */
+/* New Tab and its kinds after the last tab (in the strip when it wraps);
+   All Tabs, or the bar of the tabs selected together, at the bar's end. */
 .tabbar-new,
 .tabbar-end {
   display: inline-flex;
@@ -98,6 +104,10 @@
 }
 .tabbar-end {
   margin-left: auto;
+}
+/* In a wrapped strip, as far from the last tab as the bar's gap. */
+.tabs > .tabbar-new {
+  margin-left: calc(8px - 2px);
 }
 .tabbar-selection {
   flex: 0 1 auto;

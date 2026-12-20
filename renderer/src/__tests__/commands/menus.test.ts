@@ -113,7 +113,7 @@ describe('menus', () => {
       display: expect.any(Object),
     });
     await settle();
-    expect(hub.layout('m')!.workspaces[0].tabs[0]).toMatchObject({
+    expect(hub.model.layout('m')!.workspaces[0].tabs[0]).toMatchObject({
       root: { split: 'vertical', children: [{ terminal: 'p1' }, { terminal: 't1' }] },
       focused: 't1',
     });
@@ -124,7 +124,7 @@ describe('menus', () => {
     expect(labels(sub)).toEqual(['two', 'New Workspace…']);
     find(sub, 'two').run!();
     await settle();
-    let l = hub.layout('m')!;
+    let l = hub.model.layout('m')!;
     expect(l.selected).toBe(1);
     expect(l.workspaces[0].tabs.map((t) => t.name)).toEqual(['b', 'd']);
     expect(l.workspaces[1].tabs.map((t) => t.focused)).toEqual(['p4', 'p1']);
@@ -138,7 +138,7 @@ describe('menus', () => {
     req.resolve({ cwd: '/tmp', label: 'three' });
     await moving;
     await settle();
-    l = hub.layout('m')!;
+    l = hub.model.layout('m')!;
     expect(l.workspaces.map((w) => w.name)).toEqual(['one', 'two', 'three']);
     expect(l.workspaces[2]).toMatchObject({ cwd: '/tmp', tabs: [{ root: { terminal: 'p4' }, focused: 'p4' }] });
     expect(l.workspaces[1].tabs.map((t) => t.focused)).toEqual(['p1']);
@@ -162,7 +162,7 @@ describe('menus', () => {
     await settle();
     expect(tabNames()).toEqual(['b', 'a', 'd']);
     // The selection stays with its tab.
-    expect(hub.layout('m')!.workspaces[0].selected).toBe(1);
+    expect(hub.model.layout('m')!.workspaces[0].selected).toBe(1);
   });
 
   it('moves from where the item is when the menu item runs', async () => {
@@ -183,7 +183,7 @@ describe('menus', () => {
     find(menu, 'Close Tabs to the Left').run!();
     select.run!();
     await settle();
-    expect(hub.layout('m')!.workspaces[1].selected).toBe(2);
+    expect(hub.model.layout('m')!.workspaces[1].selected).toBe(2);
     const open = vi.spyOn(detached, 'openDetachedTab').mockResolvedValue(true);
     try {
       find(menu, 'Move to New Window').run!();
@@ -431,6 +431,43 @@ describe('ContextMenu', () => {
     expect(ran).toEqual(['c', 'y']);
     expect(menus()).toHaveLength(0);
     await act(async () => root.unmount());
+  });
+
+  it('draws inline items beside each other as one row of tiles: ← and → move along it, ↓ and ↑ leave it', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(ContextMenu)));
+    const ran: string[] = [];
+    const item = (label: string, inline = false): MenuItem => ({ label, inline, hint: '⌘T', run: () => ran.push(label) });
+    const ev = { clientX: 10, clientY: 10, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    await act(async () => openMenu(ev, [item('terminal', true), item('browser', true), item('monitor', true), 'sep', item('claude')]));
+    const menu = () => host.querySelector<HTMLElement>('[role=menu]')!;
+    const row = menu().querySelector('.context-row')!;
+    // A tile is its icon over its label, without a hint.
+    expect([...row.querySelectorAll('.context-tile')].map((e) => e.textContent)).toEqual(['terminal', 'browser', 'monitor']);
+    const active = () => menu().querySelector('.context-item.sel .ellipsis')?.textContent;
+    const key = (k: string) => act(async () => void menu().dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true })));
+    await key('ArrowDown');
+    expect(active()).toBe('terminal');
+    await key('ArrowRight');
+    await key('ArrowRight');
+    expect(active()).toBe('monitor');
+    // The row's end: → does nothing more; ← goes back along it.
+    await key('ArrowRight');
+    expect(active()).toBe('monitor');
+    await key('ArrowLeft');
+    expect(active()).toBe('browser');
+    // ↓ leaves the row, ↑ comes back into it.
+    await key('ArrowDown');
+    expect(active()).toBe('claude');
+    await key('ArrowUp');
+    expect(active()).toBe('monitor');
+    await key('ArrowLeft');
+    await key('Enter');
+    expect(ran).toEqual(['browser']);
+    await act(async () => root.unmount());
+    host.remove();
   });
 
   it('filters its items as one types: Backspace widens, Escape clears, then closes', async () => {

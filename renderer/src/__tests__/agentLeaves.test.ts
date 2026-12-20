@@ -143,9 +143,9 @@ describe('agent leaves', () => {
   });
 
   it('are kept by the other operations, as an older client keeps fields it does not know', () => {
-    let l = layoutOf({ split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1', ...agent }, { terminal: 't2' }] });
+    let l = layoutOf({ id: 'split', split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1', ...agent }, { terminal: 't2' }] });
     l = L.renameTab(l, 'w', 0, 'agents');
-    l = L.setRatio(l, [], 0.3);
+    l = L.setRatio(l, 'split', 0.3);
     l = L.pinTab(l, 'w', 0, true);
     l = L.splitPane(l, 't2', 'vertical', { terminal: 't3' });
     l = L.closePane(l, 't2');
@@ -164,11 +164,10 @@ describe('agent leaves', () => {
     const l = layoutOf({ terminal: 't1', ...agent, agent: 'claude', pid: 7 });
     const replaced = replaceTerminal(l, 't1', 't5');
     // It says which terminal it took the place of.
-    expect(leaves(replaced)).toEqual([{ terminal: 't5', ...agent, before: 't1', resume: 'claude' }]);
-    const taken = takeResume(replaced, 't5')!;
-    expect(leaves(taken.layout)).toEqual([{ terminal: 't5', ...agent, before: 't1' }]);
+    expect(leaves(replaced)).toEqual([{ terminal: 't5', ...agent, before: 't1', recover: 'claude' }]);
+    expect(takeResume(replaced, 't5')).toBeUndefined();
     const remembered = rememberAgents(
-      taken.layout,
+      replaced,
       () => FakeHub.term('t5', { pid: 9, agent: 'claude' }),
       () => false,
     );

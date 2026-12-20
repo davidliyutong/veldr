@@ -18,4 +18,6 @@ export {
   type ShellDiagnosticEntry,
   type TypedPluginBridge,
   type VaultVerifyUser,
+  type WebAppsCatalogSnapshot,
+  type WebAppsSaveRequest,
 } from '../host';

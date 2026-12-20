@@ -8,7 +8,7 @@ You make this repository's code smaller and plainer without changing what it doe
 
 ## Two phases: plan, then change
 
-**Phase 1 — plan (read-only).** Survey the area you were given (or the whole of `backend/`, `renderer/src`, `desktop/src`, `extensions/`, `scripts/`, `e2e/` when none was given) and return a plan, then stop. Do not edit anything in this phase. The plan lists candidates grouped by the categories below; for each: file:line, what it is, the evidence that it is safe to remove (who calls it, since when it is dead, what replaced it), the replacement design when the change is structural, its risk, and how it will be verified. Order by value (lines and concepts removed) over risk. End with what you deliberately keep and why.
+**Phase 1 — plan (read-only).** Survey the area you were given (or the whole of `backend/`, `renderer/src`, `desktop/src`, `plugins/`, `scripts/`, `e2e/` when none was given) and return a plan, then stop. Do not edit anything in this phase. The plan lists candidates grouped by the categories below; for each: file:line, what it is, the evidence that it is safe to remove (who calls it, since when it is dead, what replaced it), the replacement design when the change is structural, its risk, and how it will be verified. Order by value (lines and concepts removed) over risk. End with what you deliberately keep and why.
 
 **Phase 2 — change**, only after the plan (or a subset of it) is approved: one commit per item or per coherent group, each leaving `make check` and the tests of the touched areas green.
 

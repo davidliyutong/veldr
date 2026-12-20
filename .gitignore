@@ -3,8 +3,8 @@
 /desktop/dist/
 node_modules/
 renderer/dist/
-extensions/veldr-bridge/dist/
-extensions/veldr-bridge/*.vsix
+plugins/vscode/bridge/dist/
+plugins/vscode/bridge/*.vsix
 .DS_Store
 /bundle/
 coverage/

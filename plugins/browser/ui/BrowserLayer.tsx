@@ -8,7 +8,7 @@ import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, 
 import { terms, useTerms } from '@host/terminals';
 import * as L from '@host/layout';
 import { CONTRACT_LIMITS, host, hostCaps, type BrowserFoundInPageEvent } from '@host/desktop';
-import { actions, focusPaneInLayout } from '@host/workspace';
+import { actions } from '@host/workspace';
 import { PaneFindBar } from '@host/findBar';
 import { PREVIEW_CYCLE_COMMAND } from '@workspace/session-views/terminalPreview/cycle';
 import { ownsPane, detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '@host/detachedWindow';
@@ -279,7 +279,7 @@ export function BrowserLayer() {
         if (!shown) return;
         const fr = useFrames.getState().frames[k] ?? shown;
         setNativeFindTarget(paneFindKey(fr.m, L.viewKey(fr.id)));
-        terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
+        terms.navigate(fr.m, { pane: L.viewKey(fr.id) });
       }),
     );
     offs.push(
@@ -288,7 +288,7 @@ export function BrowserLayer() {
         const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
         if (fr) {
           const pane = L.viewKey(fr.id);
-          terms.mutate(fr.m, (l) => focusPaneInLayout(l, pane));
+          terms.navigate(fr.m, { pane });
           withPreferredFindTarget(paneFindKey(fr.m, pane), () => handleForwardedShortcut(ev.stroke, 'terminal'));
           return;
         }

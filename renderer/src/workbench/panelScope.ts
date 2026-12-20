@@ -206,10 +206,9 @@ export function usePanelScope(panel: string, given?: string): PanelScope {
   const key = panelScopeKey(panel, instance);
   const pinned = useStore((s) => s.panelScopes[key]);
   const shownMachine = useStore((s) => s.machineId);
-  const shownWorkspace = useStore((s) => s.workspaceId);
   const known = useStore((s) => (pinned ? !!s.machines[pinned.m] : false));
   // The pane's machine and workspace, for a panel in a pane; else the
-  // workspace the shown machine's layout selects, while the page names none.
+  // workspace selected on this device.
   const home = useTerms((s) => (instance === SIDEBAR ? undefined : paneHome(s.machines, instance)));
   const selected = useTerms((s) => {
     const layout = shownMachine ? s.machines[shownMachine]?.layout : undefined;
@@ -217,7 +216,7 @@ export function usePanelScope(panel: string, given?: string): PanelScope {
   });
   const followed = home
     ? { m: home.slice(0, home.indexOf('\0')), ws: home.slice(home.indexOf('\0') + 1) }
-    : { m: shownMachine, ws: shownWorkspace ?? selected };
+    : { m: shownMachine, ws: selected };
   const following = !pinned || !known;
   return {
     following,

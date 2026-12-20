@@ -6,13 +6,15 @@ The phone and desktop share the [plugin state reader](../../packages/client-core
 
 ## Navigation
 
+The phone reads [shared layout](04-layout-and-keyboard.md) for session grouping and notification muting. Its own saved page determines which session opens, independently of every desktop's active tab.
+
 Keep the navigation stack in browser history so Back dismisses one layer, including selection. While Back is in flight, apply new destinations to the requested stack before committing them to history.
 
 A phone can reach one hub directly and through Cloud accounts. Scope routes to both account and hub. Start a new history branch on a hub switch because session and machine IDs can repeat. Show the hub fingerprint to distinguish identical names.
 
 ### Pairing and saved state
 
-The phone and desktop share [directory pairing and transport selection](46-remote-mode.md#the-cloud). A phone can also scan the hub’s QR code. Removing a Cloud pairing asks the hub to revoke it. If the hub does not confirm, keep the record until an explicit local removal or a successful retry. A short separate connection for removal leaves the active workspace alone.
+The phone and desktop share [directory pairing and transport selection](46-remote-mode.md#the-cloud). A phone can also scan the hub’s QR code. Removing a pairing, direct or through the Cloud, asks the hub to revoke this phone: a direct one deletes the device the hub lists under the phone's key, and a hub that no longer knows the key has nothing left to revoke. A pairing removed only on the phone would leave a device with full access at the hub, which nobody looks for any more. If the hub does not confirm, keep the record until an explicit local removal or a successful retry. A short separate connection for removal leaves the active workspace alone.
 
 Concurrent tabs must use the first key stored for their scope. Direct pairing verifies the pinned hub key through Noise. Bind Cloud confirmation to the original account, challenge, session, hub, device and push key. Recheck key ownership and pairing in the IndexedDB transaction that installs the result. Late approval cannot restore a removed pairing.
 
@@ -54,6 +56,8 @@ On iOS the keyboard can shrink only the visual viewport. Anchor pages and backdr
 
 A resize affects every viewer. Even repeating old dimensions can take control back. Follow the cursor and zoom locally until the user chooses **Fit to phone**. Reattach for more history because a passive history read can scroll herdr-core's alternate screen for everyone.
 
+The phone requests a short history with the same [checkpoint protocol](22-terminal-protocol.md) as the desktop. The node trims a private copy so other viewers retain their history. A transport change resumes only a complete emulator.
+
 Use the [terminal encoder](26-web-terminals.md) to respect application modes. Commit composition once and clear the field so autocorrection cannot revise sent bytes. Never queue disconnected input or persist terminal bytes and previews for review. Even a short preview can contain a password.
 
 ### The agent's preview
@@ -68,4 +72,4 @@ Observe agents while phones are offline. Honor layout mutes but allow alerts for
 
 Hold suppressed pushes briefly because iOS can suspend a page before its visibility update leaves. Track desktop activity separately for the same user. Recheck outstanding requests, read positions, mutes and pairing before release. A failed relay can go stale, so never retry it.
 
-Several hubs can share one browser subscription. Preserve other routes when removing a pairing and protect newer registrations from late cleanup. Rotate a shared subscription if the removed hub could not be reached. **Forgetting a hub on the phone leaves its device registration active at the hub.**
+Several hubs can share one browser subscription. Preserve other routes when removing a pairing and protect newer registrations from late cleanup. Rotate a shared subscription if the removed hub could not be reached. **Forgetting a hub on this phone only, when the hub did not confirm revocation, leaves its device registration active at the hub.**

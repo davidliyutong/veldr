@@ -176,6 +176,7 @@ export const workbenchExports: ReadonlySet<string> = new Set([
   '@workspace/hub-contract/chat',
   '@workspace/hub-contract/chatPage',
   '@workspace/hub-contract/gui',
+  '@workspace/hub-contract/layout',
   '@workspace/hub-contract/machine',
   '@workspace/hub-contract/pairing',
   '@workspace/hub-contract/path',

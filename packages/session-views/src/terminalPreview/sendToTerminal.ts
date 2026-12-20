@@ -1,7 +1,7 @@
 // Paste and Enter can target different programs even in the same pane.
 // Check both the mount and the foreground recipient before each write.
 import { waitForDelay } from '@workspace/client-core/retry';
-import { agentStatus } from '@workspace/terminal/agent';
+import { agentStatus, confirmedAgentSession } from '@workspace/terminal/agent';
 import { capturePane, paneHandle, type PaneHandle } from '@workspace/terminal/panes';
 import { isLive, runningProgram } from '@workspace/terminal/protocol';
 import { terminalPreviewHost } from './host';
@@ -44,7 +44,13 @@ export function captureTerminalRecipient(m: string, terminal: string) {
   // prompt changes who would receive Enter.
   const target = () => {
     const record = terminalPreviewHost.record(m, terminal);
-    return JSON.stringify([runningProgram(record), record?.agent, record?.agent_session]);
+    return JSON.stringify([
+      runningProgram(record),
+      record?.agent,
+      record?.agent_session,
+      record?.agent_session_source,
+      record?.agent_session_status,
+    ]);
   };
   const original = target();
   return () => target() === original;
@@ -67,6 +73,7 @@ export async function sendToTerminal(
     if (opts.signal?.aborted) return { ok: false, reason: 'aborted' } as const;
     const target = checkTerminalSendState(m, terminal);
     if (!target.ok) return target;
+    if (!confirmedAgentSession(terminalPreviewHost.record(m, terminal))) return { ok: false, reason: 'aborted' } as const;
     if (opts.signal?.aborted || registered() !== target.handle || !current()) return { ok: false, reason: 'aborted' } as const;
     return target;
   }

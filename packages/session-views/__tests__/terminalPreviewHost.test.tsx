@@ -95,7 +95,8 @@ describe('the terminal preview on a client’s answers', () => {
           ],
         });
       },
-      candidates: () => Promise.resolve({ kind: 'claude', candidates: [{ id: S2, reason: 'start', title: 'Another session' }] }),
+      candidates: () =>
+        Promise.resolve({ kind: 'claude', generation: 'g', candidates: [{ id: S2, reason: 'start', title: 'Another session' }] }),
       choose: (m, terminal, session) => {
         chosen.push([m, terminal, session]);
         return Promise.resolve({ ok: true });

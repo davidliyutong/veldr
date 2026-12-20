@@ -64,7 +64,7 @@ export interface TerminalPreviewHost {
    * throws an ApiError (lib/api.ts) with its code. */
   candidates(m: string, terminal: string, signal?: AbortSignal): Promise<CandidatesAnswer>;
   /** The user's choice of terminal's session (POST …/agents/choose). */
-  choose(m: string, terminal: string, session: string): Promise<{ ok: boolean; code?: string }>;
+  choose(m: string, terminal: string, session: string, generation: string): Promise<{ ok: boolean; code?: string }>;
   /** The form a terminal's curtain is in until the user picks one for it;
    * absent, folded (cli). */
   defaultMode?(record: TerminalRecord | undefined): CurtainMode;

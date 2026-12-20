@@ -5,10 +5,10 @@
 export const en = {
   'settings.plugins.agents.enabled': 'Coding agents',
   'settings.plugins.agents.enabled.desc':
-    'The session of each coding agent in a terminal (Claude Code, Codex), found on its machine: its usage in the status bar, and the agent back in its own conversation after the terminal core starts again.',
+    'Identify terminal sessions for preview and usage. After a restart, choose which conversation to resume.',
   'agents.title': 'Coding Agents',
   'agents.description':
-    'Finds the session each coding agent in a terminal runs (Claude Code, Codex, Antigravity, Kimi Code, Grok, OpenCode) on its machine: powers the roll-down transcript preview curtain, session usage, and workspace restore.',
+    'Finds coding agent sessions on each machine. When the session is uncertain, review the suggested conversation before opening it.',
   'agents.continueInChat': 'Continue in Chat',
   'agents.continueInChat.title': 'Continue this {agent} session in a chat',
   'agents.switchToChat.label': 'Switch to Chat',

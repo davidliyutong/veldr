@@ -5,9 +5,8 @@ import { useTerms } from '@host/terminals';
 import { useSettings } from '@host/settings';
 import * as L from '@host/layout';
 import { directoryOf, isLive, type TerminalRecord } from '@workspace/terminal/protocol';
-import { agentOf, agentStatus, UNAMBIGUOUS_SESSION_SOURCES, type AgentStatus } from '@host/machine';
-import { rememberedSession } from '@host/restore';
-import { AGENT_KINDS, chatAdapter, isSessionId, usageProvider } from '@workspace/client-core/agents';
+import { agentOf, agentStatus, confirmedAgentSession, type AgentStatus } from '@host/machine';
+import { AGENT_KINDS, chatAdapter, isSessionIdFor, usageProvider } from '@workspace/client-core/agents';
 import { useUsage } from './state';
 import { targetKey } from './session';
 
@@ -16,25 +15,7 @@ import { targetKey } from './session';
  * priced (a usage provider and transcripts that are read; Codex for extra
  * Codex homes / resumed sessions). Pi requires an explicit session id. */
 const CWD_SESSION_KINDS = new Set(AGENT_KINDS.filter((k) => k.usageProvider && k.transcript && k.transcript !== 'pi').map((k) => k.id));
-const OPENCODE_SESSION_ID = /^ses_[A-Za-z0-9_-]{4,128}$/;
-const CONFIRMED_SOURCES: ReadonlySet<string> = UNAMBIGUOUS_SESSION_SOURCES;
-
 const cleanDir = (p: string) => p.replace(/\/+$/, '') || '/';
-
-function confirmedUsageSession(kind: string | undefined, r: TerminalRecord | undefined): string | undefined {
-  const uuid = rememberedSession(r);
-  if (uuid) return uuid;
-  if (
-    kind === 'opencode' &&
-    typeof r?.agent_session === 'string' &&
-    OPENCODE_SESSION_ID.test(r.agent_session) &&
-    typeof r.agent_session_source === 'string' &&
-    CONFIRMED_SOURCES.has(r.agent_session_source)
-  ) {
-    return r.agent_session;
-  }
-  return undefined;
-}
 
 function foregroundPid(r: TerminalRecord | undefined): number | undefined {
   const fg = r?.foreground as { pid?: unknown } | null | undefined;
@@ -98,10 +79,10 @@ export function useFocusedAgent(): FocusedAgent | undefined {
   const kind = chatKind ?? agentOf(record);
   const rawSession = record?.agent_session;
   const hasRawSession = typeof rawSession === 'string' && rawSession !== '';
-  const session = hasRawSession ? confirmedUsageSession(kind, record) : undefined;
+  const session = hasRawSession ? confirmedAgentSession(record)?.session : undefined;
   // A detector guess is not trusted as a session id, but still falls back to
   // an unambiguous cwd match; a malformed or unknown-source id blocks both.
-  const validRawFormat = !hasRawSession || isSessionId(rawSession) || (kind === 'opencode' && OPENCODE_SESSION_ID.test(rawSession));
+  const validRawFormat = !hasRawSession || isSessionIdFor(kind, rawSession);
   const allowCwd = !session && (!hasRawSession || (record?.agent_session_source === 'guess' && validRawFormat));
   const rawCwd = allowCwd && record && kind && CWD_SESSION_KINDS.has(kind) ? directoryOf(record) : undefined;
   const cwd = rawCwd && rawCwd.startsWith('/') && peerCount(terminals, record!.address, kind!, rawCwd) === 0 ? rawCwd : undefined;

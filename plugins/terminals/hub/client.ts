@@ -3,6 +3,7 @@
 // credit for as it draws. Calls reach the terminal core only through the
 // allowlist; terminals that are none of the clients' are answered as
 // terminals that do not exist.
+import { LAYOUT_DOCUMENT, isSharedLayout } from '../../../backend/plugin-api/layout.ts';
 import { isForeignRuntimeVar } from '../../../backend/plugin-api/environment.ts';
 import type { Logger } from '../../../backend/plugin-api/log.ts';
 import {
@@ -455,6 +456,15 @@ export class TermClient implements Subscriber {
       if (m.params !== null && !isObject(m.params)) return this.fail(m.rid, 'usage');
       params = m.params;
     }
+    if (m.method === 'doc.set' && params?.name === LAYOUT_DOCUMENT) {
+      if (
+        typeof params.version !== 'number' ||
+        !Number.isSafeInteger(params.version) ||
+        params.version < 0 ||
+        !isSharedLayout(params.value)
+      )
+        return this.fail(m.rid, 'usage');
+    }
     // "on" would address a machine the terminal core itself added.
     if (params && ROUTING_PARAM in params) {
       this.audit('denied.term', { machine: m.m, method: m.method, param: ROUTING_PARAM });
@@ -685,6 +695,8 @@ export class TermClient implements Subscriber {
     }
     const { observe } = m;
     const p: AttachParams = { terminal: addr, cols: m.cols, rows: m.rows };
+    // A running herdr-core keeps its raw hc stream until it is drained.
+    if (conn.snapshots && m.sync) p.sync = m.sync;
     if (m.history) p.history = m.history;
     if (observe) {
       p.observe = true;
@@ -697,10 +709,12 @@ export class TermClient implements Subscriber {
     let stream: Stream;
     let rec: Record<string, unknown>;
     let automatic: boolean;
+    let epoch: string | undefined;
     try {
       const a = await conn.attach(p, { signal });
       stream = a.stream;
       rec = isObject(a.attached.terminal) ? a.attached.terminal : {};
+      epoch = a.attached.epoch;
       automatic = a.attached.automatic_input === true;
     } catch (e) {
       return this.failErr(m.rid, e);
@@ -750,6 +764,7 @@ export class TermClient implements Subscriber {
       rows: typeof rec.rows === 'number' ? rec.rows : 0,
       observe,
       automatic,
+      ...(epoch ? { epoch } : {}),
     });
     void this.d.work.track(this.pump(id, ts));
     // Hidden in the instant before the backend knew the stream: it ends now.
@@ -782,9 +797,10 @@ export class TermClient implements Subscriber {
         );
         return;
       }
+      if (this.attached.get(id) !== ts) return;
       if ('data' in out) {
-        if (this.attached.get(id) === ts) ts.unacked += out.data.length;
-        this.send(encodeFrame(id, FrameKind.Data, out.data));
+        ts.unacked += out.data.length;
+        this.send(encodeFrame(id, out.kind ?? FrameKind.Data, out.data));
       } else this.send(resizeFrame(id, out.cols, out.rows));
     }
   }

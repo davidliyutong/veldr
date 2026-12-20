@@ -72,7 +72,8 @@ function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
     },
     profiles: {
       deletePartition: async () => true,
-      sync: async () => ({ ok: true, profiles: ['work'] }),
+      catalog: async () => ({ ok: true, catalog: { version: 1, apps: [], profiles: [], rev: 2, digest: 'f'.repeat(64) } }),
+      saveCatalog: async () => ({ ok: false, error: 'web_apps_conflict' }),
     },
     hubs: {
       list: async () => ({ activeHubId: 'local', devicePubkey: 'aa'.repeat(32), hubs: [] }),
@@ -169,7 +170,7 @@ describe('host adapter layer', () => {
     expect(h.profiles.available).toBe(false);
     expect(h.profiles.canDeletePartition).toBe(false);
     expect(await h.profiles.deletePartition('work', 'a'.repeat(64))).toBe(false);
-    expect(await h.profiles.syncProfiles()).toEqual({ ok: false, profiles: [] });
+    expect(await h.profiles.catalog()).toEqual({ ok: false, error: 'unavailable' });
     expect(h.vscode.available).toBe(false);
     expect(await h.vscode.open({ viewId: 'c1', machineId: 'local' })).toBe(false);
     expect(await h.window.dock()).toBe(false);
@@ -308,7 +309,11 @@ describe('host adapter layer', () => {
     expect(h.speech.target).toBe('local-hub');
     expect(await h.browser.create({ viewId: 'v1', url: 'https://example.com' })).toEqual({ ok: true });
     expect(await h.browser.devtools('v1')).toBe(true);
-    expect(await h.profiles.syncProfiles()).toEqual({ ok: true, profiles: ['work'] });
+    expect(await h.profiles.catalog()).toMatchObject({ ok: true, catalog: { rev: 2 } });
+    expect(await h.profiles.saveCatalog({ version: 1, apps: [], profiles: [], digest: 'f'.repeat(64) })).toEqual({
+      ok: false,
+      error: 'web_apps_conflict',
+    });
     expect(await h.profiles.deletePartition('work', 'a'.repeat(64))).toBe(true);
     expect(await h.vscode.open({ viewId: 'c1', machineId: 'local' })).toBe(true);
 
@@ -385,7 +390,10 @@ describe('host adapter layer', () => {
         create: async () => ({ ok: true }),
         place: () => {},
       },
-      profiles: { sync: async () => ({ ok: true, profiles: [] }) },
+      profiles: {
+        catalog: async () => ({ ok: false, error: 'unavailable' }),
+        saveCatalog: async () => ({ ok: false, error: 'unavailable' }),
+      },
       vscode: {
         open: async () => true,
         place: () => {},

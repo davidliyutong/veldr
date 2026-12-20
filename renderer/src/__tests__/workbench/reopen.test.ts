@@ -13,26 +13,16 @@ import { hasClosed, MAX_REOPEN, resetClosed, takeClosed } from '../../workbench/
 import { resetUndoHistory } from '@workspace/ui/undoHistory';
 import { readPersistent } from '@workspace/ui/persistentState';
 import { useDialog } from '@workspace/ui/dialogState';
-import {
-  canGo,
-  go,
-  isSettingsSpot,
-  isWorkspaceSpot,
-  noteFocus,
-  recentPanes,
-  recentSpots,
-  resetHistory,
-  type Place,
-} from '../../core/paneHistory';
+import { canGo, go, isSettingsSpot, isWorkspaceSpot, noteFocus, recentSpots, resetHistory, type Place } from '../../core/paneHistory';
 import * as L from '../../core/layout';
 
 const t = (terminal: string, extra = {}) => ({ terminal, ...extra });
-const split = (axis: L.Axis, ratio: number, a: L.Node, b: L.Node): L.Split => ({ split: axis, ratio, children: [a, b] });
+const split = (axis: L.Axis, ratio: number, a: L.Node, b: L.Node): L.Split => ({ id: axis, split: axis, ratio, children: [a, b] });
 const layoutWith = (...tabs: L.Tab[]): L.Layout => layoutOf(workspaceOf(tabs));
 
 describe('layout.reopen', () => {
   const root = split('horizontal', 0.3, t('t1'), split('vertical', 0.7, t('t2', { name: 'logs' }), t('t3')));
-  const tab: L.Tab = { root, focused: 't2' };
+  const tab: L.Tab = { id: 'tab', root, focused: 't2' };
   const closed: L.Closed = { ws: 'wwwwwwww', index: 0, tab, closed: ['t2'] };
 
   it('restores only the recorded views from session history, never terminal undo state', () => {
@@ -47,6 +37,7 @@ describe('layout.reopen', () => {
     const after = L.closePane(layoutWith(tab), 't2');
     const back = L.reopen(after, closed, new Map([['t2', t('t9', { name: 'logs' })]]));
     expect(back.workspaces[0].tabs[0]).toEqual({
+      id: tab.id,
       root: split('horizontal', 0.3, t('t1'), split('vertical', 0.7, t('t9', { name: 'logs' }), t('t3'))),
       focused: 't9',
     });
@@ -59,14 +50,14 @@ describe('layout.reopen', () => {
     const r = back.workspaces[0].tabs[0].root;
     expect(L.panesOf(r)).toEqual(['t1', 't4', 't9', 't3']);
     // Above t3, as it was.
-    expect(L.isSplit(r) && r.children[1]).toEqual(split('vertical', 0.5, t('t9'), t('t3')));
+    expect(L.isSplit(r) && r.children[1]).toEqual({ ...split('vertical', 0.5, t('t9'), t('t3')), id: expect.any(String) });
     expect(back.workspaces[0].tabs[0].focused).toBe('t9');
   });
 
   it('brings a closed tab back at its place, pane by pane', () => {
-    const other: L.Tab = { root: t('t5'), focused: 't5' };
+    const other: L.Tab = { id: 'other', root: t('t5'), focused: 't5' };
     const code = { code: { id: 'c1', folder: '/srv' } };
-    const named: L.Tab = { name: 'build', root: split('horizontal', 0.6, t('t1'), code), focused: 'code:c1' };
+    const named: L.Tab = { id: 'build', name: 'build', root: split('horizontal', 0.6, t('t1'), code), focused: 'code:c1' };
     const all: L.Closed = { ws: 'wwwwwwww', index: 0, tab: named, closed: ['t1', 'code:c1'] };
     const after = L.closeTab(layoutWith(named, other), 'wwwwwwww', 0);
     const one = L.reopen(after, all, new Map([['t1', t('t7')]]));
@@ -79,8 +70,23 @@ describe('layout.reopen', () => {
         ['code:c1', code],
       ]),
     );
-    expect(both.workspaces[0].tabs[0]).toEqual({ name: 'build', root: split('horizontal', 0.6, t('t7'), code), focused: 'code:c1' });
+    expect(both.workspaces[0].tabs[0]).toEqual({
+      id: named.id,
+      name: 'build',
+      root: split('horizontal', 0.6, t('t7'), code),
+      focused: 'code:c1',
+    });
     expect(both.workspaces[0].selected).toBe(0);
+  });
+
+  it('can reopen a pane after all of its neighbors were replaced in the original tab', () => {
+    const after = L.splitPane(L.closePane(layoutWith(tab), 't2'), 't1', 'vertical', t('t4'));
+    const replaced = L.closePane(L.closePane(after, 't1'), 't3');
+    const back = L.reopen(replaced, closed, new Map([['t2', t('t9')]]));
+    const [restored, existing] = L.selectedWorkspace(back)!.tabs;
+    expect(existing).toMatchObject({ id: tab.id, focused: 't4' });
+    expect(restored.id).not.toBe(existing.id);
+    expect(L.focusedPane(back)).toBe('t9');
   });
 
   it('puts a closed workspace back at its place, empty, for its tabs to follow', () => {
@@ -105,35 +111,10 @@ describe('layout.reopen', () => {
   });
 
   it('brings a tab of a workspace that is gone to the selected one', () => {
-    const all: L.Closed = { ws: 'gone', index: 3, tab: { root: t('t1'), focused: 't1' }, closed: ['t1'] };
-    const back = L.reopen(layoutWith({ root: t('t5'), focused: 't5' }), all, new Map([['t1', t('t8')]]));
+    const all: L.Closed = { ws: 'gone', index: 3, tab: { id: 'gone', root: t('t1'), focused: 't1' }, closed: ['t1'] };
+    const back = L.reopen(layoutWith({ id: 't5', root: t('t5'), focused: 't5' }), all, new Map([['t1', t('t8')]]));
     expect(back.workspaces[0].tabs.map((x) => x.root)).toEqual([t('t5'), t('t8')]);
     expect(back.workspaces[0].selected).toBe(1);
-  });
-});
-
-describe('layout.showRecentTab', () => {
-  const tab = (a: string): L.Tab => ({ root: t(a), focused: a });
-  const four = { ...layoutWith(tab('a'), tab('b'), tab('c'), tab('d')) };
-  const shown = (l: L.Layout, i: number): L.Layout => L.selectTab(l, 'wwwwwwww', i);
-
-  it('a closed tab that was shown gives way to the tab seen before it, not its neighbor', () => {
-    const before = shown(four, 1);
-    const after = L.closeTab(before, 'wwwwwwww', 1);
-    expect(after.workspaces[0].selected).toBe(1); // c, its next
-    const back = L.showRecentTab(before, after, ['b', 'd', 'a']);
-    expect(L.tabPanes(back.workspaces[0].tabs[back.workspaces[0].selected])).toEqual(['d']);
-  });
-
-  it('keeps the selection when the closed tab was not shown, when nothing seen is left, and when no tab went', () => {
-    const before = shown(four, 2);
-    const other = L.closeTab(before, 'wwwwwwww', 0);
-    expect(L.showRecentTab(before, other, ['c', 'd'])).toBe(other);
-    const shownGone = L.closeTab(before, 'wwwwwwww', 2);
-    expect(L.showRecentTab(before, shownGone, ['c', 'zz'])).toBe(shownGone);
-    // The shown tab's terminal got another address: no tab closed.
-    const moved = L.mapTerminals(before, (leaf) => (leaf.terminal === 'c' ? { ...leaf, terminal: 'c2' } : leaf));
-    expect(L.showRecentTab(before, moved, ['d'])).toBe(moved);
   });
 });
 
@@ -141,7 +122,7 @@ describe('closing with a way back, and going back, with a terminal core', () => 
   let hub: FakeHub;
   const running = (address: string, cwd: string, extra = {}) =>
     FakeHub.term(address, { pid: 10, cwd, foreground: { pid: 20, name: 'vim', argv: ['vim'], cwd }, ...extra });
-  const tabs = () => hub.layout('m')!.workspaces[0].tabs;
+  const tabs = () => hub.model.layout('m')!.workspaces[0].tabs;
 
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 
@@ -195,7 +176,8 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     runCommand('pane.undoClose');
     await tick();
     expect(tabs()[0]).toEqual({
-      root: { split: 'horizontal', ratio: 0.3, children: [{ terminal: 't1' }, { terminal: 't2' }] },
+      id: 't1',
+      root: { id: 'split-t1', split: 'horizontal', ratio: 0.3, children: [{ terminal: 't1' }, { terminal: 't2' }] },
       focused: 't2',
     });
     expect(closing('t2').at(-1)).toBe('');
@@ -225,9 +207,9 @@ describe('closing with a way back, and going back, with a terminal core', () => 
         {
           ...l.workspaces[0],
           tabs: [
-            { root: split('horizontal', 0.5, t('t1'), view('v1', '/srv/a/x.ts')), focused: 'view:v1', name: 'mixed' },
-            { root: view('v2', '/srv/b/y.ts'), focused: 'view:v2', name: 'file' },
-            { root: t('t2'), focused: 't2', name: 'term' },
+            { id: 'mixed', root: split('horizontal', 0.5, t('t1'), view('v1', '/srv/a/x.ts')), focused: 'view:v1', name: 'mixed' },
+            { id: 'file', root: view('v2', '/srv/b/y.ts'), focused: 'view:v2', name: 'file' },
+            { id: 'term', root: t('t2'), focused: 't2', name: 'term' },
           ],
           selected: 2,
         },
@@ -253,13 +235,14 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     // A tab whose terminal ended comes back with its views only.
     runCommand('pane.undoClose');
     await tick();
-    expect(tabs()[0]).toEqual({ root: view('v1', '/srv/a/x.ts'), focused: 'view:v1', name: 'mixed' });
+    expect(tabs()[0]).toEqual({ id: 'mixed', root: view('v1', '/srv/a/x.ts'), focused: 'view:v1', name: 'mixed' });
     expect(commandEnabled('pane.undoClose')).toBe(false);
     expect(killed()).toEqual(['t1']);
   });
 
   it('keeps the history of closed views in this window’s storage (a reload keeps it), at most MAX_REOPEN of them', async () => {
     const many = Array.from({ length: MAX_REOPEN + 2 }, (_, i) => ({
+      id: `tab${i}`,
       root: { view: { id: `v${i}`, plugin: 'files', kind: 'editor', path: `/f${i}` } },
       focused: `view:v${i}`,
       name: `f${i}`,
@@ -285,8 +268,8 @@ describe('closing with a way back, and going back, with a terminal core', () => 
         {
           ...l.workspaces[0],
           tabs: [
-            { root: view, focused: 'view:v-exp', name: 'readme.md' },
-            { root: t('t1'), focused: 't1', name: 'term' },
+            { id: 'file', root: view, focused: 'view:v-exp', name: 'readme.md' },
+            { id: 'term', root: t('t1'), focused: 't1', name: 'term' },
           ],
           selected: 1,
         },
@@ -308,7 +291,7 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     expect(useStore.getState().toasts).toEqual([]);
   });
 
-  it('closing the shown tab shows the tab seen before it', async () => {
+  it('closing the shown tab selects its successor even after visiting a different tab', async () => {
     await setup([running('t3', '/srv/c'), running('t4', '/srv/d')]);
     hub.model.mutate('m', (l) => L.openTerminal(L.openTerminal(l, 't3', 'wwwwwwww'), 't4', 'wwwwwwww'));
     await tick();
@@ -323,8 +306,8 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     }
     await actions.closeTab('m', 'wwwwwwww', 1);
     await tick();
-    const ws = hub.layout('m')!.workspaces[0];
-    expect(L.tabPanes(ws.tabs[ws.selected])).toEqual(['t1', 't2']);
+    const ws = hub.model.layout('m')!.workspaces[0];
+    expect(L.tabPanes(ws.tabs[ws.selected])).toEqual(['t4']);
   });
 
   it('closes a workspace at once and puts it back with its tabs and terminals', async () => {
@@ -332,20 +315,20 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     await setup([running('t3', '/srv/c')]);
     hub.model.mutate('m', (l) => L.openTerminal(l, 't3', 'wwwwwwww'));
     await tick();
-    const before = hub.layout('m')!;
+    const before = hub.model.layout('m')!;
     const terminals = L.workspaceTerminals(before.workspaces[0]);
     expect(terminals).toHaveLength(3);
     await actions.closeWorkspace('m', 'wwwwwwww');
     await tick();
     expect(useDialog.getState().current).toBeUndefined();
     // The machine's last workspace closes as any other: none is left.
-    expect(hub.layout('m')!.workspaces).toEqual([]);
+    expect(hub.model.layout('m')!.workspaces).toEqual([]);
     expect(killed()).toEqual([]);
     for (const a of terminals) expect(Number(closing(a)[0])).toBeGreaterThan(Date.now());
     expect(commandEnabled('pane.undoClose')).toBe(true);
     runCommand('pane.undoClose');
     await tick();
-    const back = hub.layout('m')!;
+    const back = hub.model.layout('m')!;
     expect(back.workspaces).toEqual(before.workspaces);
     for (const a of terminals) expect(closing(a).at(-1)).toBe('');
     await tick(500);
@@ -438,7 +421,6 @@ describe('paneHistory', () => {
     expect(go_(1)).toBe('settings:appearance');
     // The panes' own lists (the Files and Git panels', a closed tab's) are panes only.
     expect(recentSpots().map((p) => p.pane)).toEqual(['b', 'a']);
-    expect(recentPanes('m')).toEqual(['b', 'a']);
     // A closed settings tab's pages are passed over.
     const closed = (p: Place) => !isSettingsSpot(p);
     expect(go_(1, closed)).toBeUndefined();

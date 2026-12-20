@@ -10,7 +10,7 @@
 // directory are written with "~". Everything is read as the user, bounded,
 // and nothing is written.
 import { CandidateLimits, CandidateReason, Transcript, type SessionCandidate } from '../../../backend/shared/proto/agentproto/index.ts';
-import { clean, formatOf, type Candidate, type Proc } from '../../../backend/machine/agents/common.ts';
+import { clean, formatOf, sameDir, LIMITS, type Candidate, type Proc } from '../../../backend/machine/agents/common.ts';
 import { driverOf } from '../../../backend/machine/agents/driver.ts';
 import type { Resolver } from '../../../backend/machine/agents/sessions.ts';
 import { tailOneTranscript } from './transcript.ts';
@@ -87,14 +87,42 @@ export async function firstPrompt(r: Resolver, kind: string, id: string, signal?
   return '';
 }
 
-/** The sessions offered for the agent of kind that p runs, ranked and
- * named (rankCandidates, firstPrompt); none for a kind whose driver lists
- * none. */
-export async function sessionCandidates(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<SessionCandidate[]> {
+/** Text matching considers all offered sessions before the picker cuts its page. */
+export async function offeredSessions(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Candidate[]> {
   const driver = driverOf(formatOf(kind));
-  if (!driver?.candidates) return [];
+  if (!driver?.candidates || signal.aborted) return [];
+  return (await driver.candidates(r, p, signal)).slice(0, LIMITS.offered);
+}
+
+/** A known ID can predate the driver's search window. In that case the
+ * transcript must place it in this directory before it enters the picker. */
+export async function rankedSessions(r: Resolver, kind: string, p: Proc, signal: AbortSignal, recommended?: string): Promise<Candidate[]> {
   const start = p.pid > 0 ? await r.startOf(p.pid) : null;
-  const ranked = rankCandidates(await driver.candidates(r, p, signal), start);
+  const candidates = await offeredSessions(r, kind, p, signal);
+  const ranked = rankCandidates(candidates, start);
+  if (!recommended || signal.aborted) return ranked;
+  let pin = candidates.find((c) => c.id === recommended);
+  if (!pin && p.cwd) {
+    const info = await r.describe(kind, recommended).catch(() => null);
+    if (info?.cwd && (await sameDir(r.files, info.cwd, p.cwd)))
+      pin = {
+        ...info,
+        id: recommended,
+        modified: null,
+        reason: CandidateReason.Recent,
+      };
+  }
+  return pin ? [pin, ...ranked.filter((c) => c.id !== recommended)].slice(0, CandidateLimits.max) : ranked;
+}
+
+export async function sessionCandidates(
+  r: Resolver,
+  kind: string,
+  p: Proc,
+  signal: AbortSignal,
+  recommended?: string,
+): Promise<SessionCandidate[]> {
+  const ranked = await rankedSessions(r, kind, p, signal, recommended);
   const home = r.home();
   const out: SessionCandidate[] = [];
   for (const c of ranked) {

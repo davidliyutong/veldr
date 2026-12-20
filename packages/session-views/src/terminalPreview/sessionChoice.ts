@@ -23,6 +23,7 @@ export interface SessionCandidate {
 }
 
 export interface CandidatesAnswer {
+  generation?: string;
   kind: string;
   candidates: SessionCandidate[];
   /** unknown_terminal (no agent followed there), gone (its process

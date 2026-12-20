@@ -71,7 +71,7 @@ describe('the Plugins page', () => {
     const prior = useTerms.getState();
     const layout = (id: string) => {
       const root = { view: { id, plugin: demo.id, kind: 'demo' } };
-      const ws = { id: 'one', name: 'One', cwd: '/', selected: 0, tabs: [{ root, focused: 'view:' + id }] };
+      const ws = { id: 'one', name: 'One', cwd: '/', selected: 0, tabs: [{ id, root, focused: 'view:' + id }] };
       return { terminals: {}, layout: { version: 2 as const, selected: 0, workspaces: [ws] } };
     };
     try {

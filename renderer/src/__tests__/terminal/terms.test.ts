@@ -142,7 +142,11 @@ describe('TermModel', () => {
 
   it('writes one change at a time, and takes another client’s newer layout', async () => {
     const hub = new FakeHub();
-    hub.machine('m', [FakeHub.term('a'), FakeHub.term('b')], layoutOf(workspaceOf([tab('a'), tab('b')], { id: 'xxxxxxxx', name: 'x' })));
+    hub.machine(
+      'm',
+      [FakeHub.term('a'), FakeHub.term('b')],
+      L.sharedLayout(layoutOf(workspaceOf([tab('a'), tab('b')], { id: 'xxxxxxxx', name: 'x' }))),
+    );
     const model = hub.install();
     model.subscribe('m');
     await settle();
@@ -150,8 +154,9 @@ describe('TermModel', () => {
     model.mutate('m', (l) => L.renameWorkspace(l, 'xxxxxxxx', 'one'));
     model.mutate('m', (l) => L.selectTab(l, 'xxxxxxxx', 1));
     await settle();
-    expect(hub.layout('m')).toMatchObject({ workspaces: [{ name: 'one', selected: 1 }] });
-    expect(sets()).toBe(2);
+    expect(model.layout('m')).toMatchObject({ workspaces: [{ name: 'one', selected: 1 }] });
+    expect(hub.layout('m')?.workspaces[0].name).toBe('one');
+    expect(sets()).toBe(1);
     // Another client writes: its version is read.
     const fm = hub.machines.get('m')!;
     fm.layout = { ...(fm.layout as L.Layout), workspaces: [{ ...(fm.layout as L.Layout).workspaces[0], name: 'theirs' }] };
@@ -385,7 +390,7 @@ describe('TermModel', () => {
 
 it('ignores a stale layout reply within one session', async () => {
   const hub = new FakeHub();
-  const doc = (name: string) => layoutOf(workspaceOf([tab('p1')], { id: 'w1w1w1w1', name }));
+  const doc = (name: string) => L.sharedLayout(layoutOf(workspaceOf([tab('p1')], { id: 'w1w1w1w1', name })));
   hub.machine('m', [FakeHub.term('p1')], doc('base'));
   const model = hub.install();
   model.subscribe('m');

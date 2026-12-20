@@ -124,7 +124,7 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
     { id: 'files.compare.reload', label: t('files.compare.reload'), icon: RotateCw, priority: 40, onPress: () => setReloads((n) => n + 1) },
   ];
   return (
-    <div className="files-editor" data-autofocus tabIndex={-1} onMouseDown={() => !focused && terms.mutate(m, (l) => L.focusPane(l, pane))}>
+    <div className="files-editor" data-autofocus tabIndex={-1} onMouseDown={() => !focused && terms.navigate(m, { pane })}>
       <PaneHeaderActions config={{ actions }} label={t('pane.actions')} />
       {shown.kind === 'loading' && (
         <div className="files-editor-note" data-note="loading">

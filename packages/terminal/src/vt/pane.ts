@@ -4,8 +4,7 @@ import { windowOf } from '@workspace/client-core/window';
 // (renderer.ts), and the browser's keys, text, pastes, mouse and focus go
 // back as the bytes the program asked for (input.ts). Output is
 // acknowledged to the hub once it was drawn, so a busy program runs at the
-// speed the page draws; the terminal's own answers (device attributes,
-// colors, cursor position) go back as automatic input.
+// speed the page draws. A managed holder owns replies to terminal queries.
 //
 // Selections, find, links (OSC 8 and URLs or paths in the text), formulas
 // under the pointer and programs' clipboard writes (clipboard.ts) are
@@ -167,6 +166,7 @@ export class TermPane {
         isDisposed: () => this.disposed,
         isHidden: () => this.hidden,
         getStream: () => this.streamCtrl.stream,
+        orderedGrid: () => this.streamCtrl.orderedGrid,
         onAttachNeeded: () => this.streamCtrl.retryAttach(),
         configureTerm: (term) => this.streamCtrl.configure(term),
         redrawNow: () => this.redrawNow(),
@@ -224,6 +224,17 @@ export class TermPane {
     panes.add(this);
     this.input.install(this.listeners.signal);
     this.pointer.install(this.listeners.signal);
+    // The compositor can discard a background canvas without losing the
+    // WebGL context. An idle TUI might never send another dirty row.
+    const visible = () => {
+      if (this.disposed || this.hidden || host.ownerDocument.hidden) return;
+      this.cancelScheduledDraw();
+      this.viewport.measureSize();
+      this.renderer?.invalidate();
+      this.schedule();
+    };
+    host.ownerDocument.addEventListener('visibilitychange', visible, { signal: this.listeners.signal });
+    windowOf(host).addEventListener('pageshow', visible, { signal: this.listeners.signal });
     void loadVt().then((vt) => {
       if (this.disposed) return;
       this.vt = vt;
@@ -239,7 +250,7 @@ export class TermPane {
 
   /** Updates scrollback limit without flushing the glyph atlas or redrawing. */
   setScrollback(lines: number) {
-    this.term?.setScrollback(lines);
+    if (!this.streamCtrl.loadingHistory) this.term?.setScrollback(lines);
   }
 
   /** Updates macOS Option-as-Meta key handling without redrawing. */
@@ -260,6 +271,7 @@ export class TermPane {
    * the pane sizes it (PaneOptions.sizing). */
   remeasure() {
     this.viewport.measureSize(true);
+    this.streamCtrl.refreshDisplay();
   }
 
   /** Attaches again with a new emulator, for a first paint that asks for
@@ -276,7 +288,7 @@ export class TermPane {
 
   /** Whether input reaches the terminal's program now. */
   get attached(): boolean {
-    return this.streamCtrl.stream !== undefined;
+    return this.streamCtrl.ready;
   }
 
   /** Shows the pane again, or keeps it while its tab is not shown. */
@@ -300,7 +312,7 @@ export class TermPane {
 
   /** What the pane holds, for the settings' Performance page. */
   get usage(): PaneUsage {
-    return { hidden: this.hidden, attached: this.streamCtrl.stream !== undefined, renderer: this.renderer?.kind };
+    return { hidden: this.hidden, attached: this.streamCtrl.ready, renderer: this.renderer?.kind };
   }
 
   // ---- drawing ----
@@ -543,13 +555,11 @@ export class TermPane {
     this.schedule();
   }
 
-  /** Clears the screen above the cursor and the scrollback of this view
-   * (the menu's Clear, Terminal.clearHistory): nothing is sent to the
-   * program, and the terminal core keeps its history, which comes back
-   * when the pane attaches again. Returns whether it cleared. */
+  /** Only local history can be erased from a replica. The next delta can
+   * depend on every active row and even a partially accepted CSI. */
   clearHistory(): boolean {
     const term = this.term;
-    if (!term?.clearHistory()) return false;
+    if (this.streamCtrl.loadingHistory || !term?.clearHistory(this.streamCtrl.orderedGrid)) return false;
     this.hideMath();
     this.renderer?.invalidate();
     this.schedule();

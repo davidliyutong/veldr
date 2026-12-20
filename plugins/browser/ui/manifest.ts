@@ -70,7 +70,7 @@ export const browserManifest = {
     [BrowserCommand.Reload]: { detached: true, enabled: () => !!focusedBrowser() },
     [BrowserCommand.FocusAddress]: { detached: true, captureInEditor: true, enabled: () => !!focusedBrowser() },
   },
-  newTabItems: [{ id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe }],
+  newTabItems: [{ id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe, kind: true }],
   openWebLink: openBrowserWebLink,
   onMessage: browserMessage,
 } as const satisfies LazyPluginStub;

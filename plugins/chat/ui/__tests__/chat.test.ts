@@ -86,7 +86,6 @@ describe('the chat plugin', () => {
     );
     expect(newTabGroups('a').map((g) => g.map((i) => i.id))).toEqual([['chat.claude', 'chat.codex', 'chat.agy', 'chat.kimi', 'chat.grok']]);
     vi.unstubAllGlobals();
-    expect(hasMessage('chat.newTab.agy')).toBe(true);
     expect(chatPlugin.panels?.map((p) => p.id)).toEqual(['chat']);
     expect(chatPlugin.statusItems?.map((i) => (typeof i === 'object' ? i.id : ''))).toEqual(['chat.usage']);
     expect(Object.keys(chatPlugin.commands ?? {})).toEqual(['chat.new']);

@@ -491,6 +491,7 @@ describe('choosing the session', () => {
     const asked = await untilSent('agents.candidates');
     expect(asked.params).toEqual({ machineId: M, terminal: T });
     asked.resolve({
+      generation: 'g',
       kind: 'claude',
       candidates: [
         { id: S, reason: 'open', cwd: '~/proj', title: 'Fix the flaky reconnect test' },
@@ -503,7 +504,7 @@ describe('choosing the session', () => {
     expect(rows.map((r) => r.dataset.session)).toEqual([S, S2]);
     await act(async () => rows[1]!.click());
     const choice = await untilSent('agents.choose');
-    expect(choice.params).toEqual({ machineId: M, terminal: T, session: S2 });
+    expect(choice.params).toEqual({ machineId: M, terminal: T, session: S2, generation: 'g' });
     // The session ends before the hub answers.
     await act(async () => fake.disconnect('wifi_drop'));
     await flush(20);

@@ -192,7 +192,7 @@ test('BrowserHost captures render-process-gone and did-fail-load into diagnostic
     clearStorageData: async () => {},
     clearCache: async () => {},
   };
-  const profiles = new ProfileWhitelist({ hub: undefined as never, userDataDir: '/tmp', platform: 'darwin' });
+  const profiles = new ProfileWhitelist({ catalog: undefined as never, userDataDir: '/tmp', platform: 'darwin' });
   const favicons = new FaviconCache({ dir: '/tmp/fav-test' });
 
   const host = new BrowserHost({

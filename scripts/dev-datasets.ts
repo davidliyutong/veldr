@@ -116,7 +116,7 @@ export function scanDatasets(base = REPO_ROOT) {
     }
   }
   const unread = new Set(snapshots.keys());
-  const files = inventorySources(root, ['backend/scripts', 'scripts', 'e2e', 'extensions', 'cloud/test']);
+  const files = inventorySources(root, ['backend/scripts', 'scripts', 'e2e', 'cloud/test']);
   const known = new Set([...files, ...unread]);
   const imports = new Map<string, Set<string>>();
   const reexports = new Set<string>();

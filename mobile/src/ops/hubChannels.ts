@@ -13,7 +13,7 @@
 // one of them, with `terminal.channelClosed`, when it closed the whole
 // channel (the codes `channel_closed`).
 import { uncertainChatAck } from '@workspace/conversation/chatProtocol';
-import { decodeFrame, encodeFrame, frameGrid, FrameKind } from '@workspace/terminal/protocol';
+import { isSyncKind, type TerminalSync, type Display, decodeFrame, encodeFrame, frameGrid, FrameKind } from '@workspace/terminal/protocol';
 import { ChannelPermissions, optionDecision, preferredOption } from '../model/approvals.ts';
 import type { HublinkChannel } from '../transport/bridge.ts';
 import {
@@ -244,7 +244,15 @@ export class TermChannel extends JsonChannel {
   /** Attaches a terminal: cols × rows sets its size, 0 × 0 leaves it as it
    * is (docs/features/22-terminal-protocol.md); history lines come above
    * the screen in the first paint. */
-  attach(m: string, terminal: string, cols: number, rows: number, history: number): Promise<unknown> {
+  attach(
+    m: string,
+    terminal: string,
+    cols: number,
+    rows: number,
+    history: number,
+    sync?: TerminalSync,
+    display?: Display,
+  ): Promise<unknown> {
     if (this.dead) return Promise.reject(new LinkLostError('terminal channel closed'));
     const slot = key(m, terminal);
     const existing = this.attachments.getSlot(slot);
@@ -262,9 +270,11 @@ export class TermChannel extends JsonChannel {
         if (!this.attachments.dispatch(entry, rid, this.answerTimeoutMs, () => new LinkLostError('no answer to attach in time'))) {
           return;
         }
-        this.send(JSON.stringify({ t: 'attach', rid, m, terminal, cols, rows, ...(history > 0 ? { history } : {}) })).catch((e: Error) => {
-          this.attachments.failByEntry(entry, e);
-        });
+        this.send(JSON.stringify({ t: 'attach', rid, m, terminal, cols, rows, sync, display, ...(history > 0 ? { history } : {}) })).catch(
+          (e: Error) => {
+            this.attachments.failByEntry(entry, e);
+          },
+        );
       },
       (e: unknown) => {
         this.attachments.failByEntry(entry, e instanceof Error ? e : new Error(String(e)));
@@ -293,6 +303,11 @@ export class TermChannel extends JsonChannel {
   answer(s: number, bytes: Uint8Array): Promise<unknown> {
     if (!this.attachments.getByBinding(s)) return Promise.resolve({});
     return this.send(encodeFrame(s, FrameKind.Automatic, bytes)).then(() => ({}));
+  }
+
+  facts(s: number, display: Display): Promise<unknown> {
+    if (!this.attachments.getByBinding(s)) return Promise.resolve({});
+    return this.send(JSON.stringify({ t: 'facts', s, display })).then(() => ({}));
   }
 
   resize(m: string, terminal: string, cols: number, rows: number): Promise<unknown> {
@@ -391,6 +406,7 @@ export class TermChannel extends JsonChannel {
         const { entry } = confirmed;
         // Stream is already bound before emitting so frames in the same read find it.
         this.link.emit('terminal.attached', {
+          ...(typeof m.epoch === 'string' ? { epoch: m.epoch } : {}),
           machineId: entry.meta.machine,
           terminal: entry.meta.terminal,
           s,
@@ -434,8 +450,14 @@ export class TermChannel extends JsonChannel {
       this.link.emit('terminal.resize', { machineId: entry.meta.machine, terminal: entry.meta.terminal, s, ...grid });
       return;
     }
-    if (kind !== FrameKind.Data || payload.byteLength === 0) return;
-    this.link.emit('terminal.output', { machineId: entry.meta.machine, terminal: entry.meta.terminal, s, data: payload });
+    if (!isSyncKind(kind) && (kind !== FrameKind.Data || payload.byteLength === 0)) return;
+    this.link.emit('terminal.output', {
+      ...(isSyncKind(kind) ? { kind } : {}),
+      machineId: entry.meta.machine,
+      terminal: entry.meta.terminal,
+      s,
+      data: payload,
+    });
   }
 
   /** Acknowledges n bytes of stream s drawn, with the frame's others. */

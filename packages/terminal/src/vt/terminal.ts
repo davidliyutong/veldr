@@ -4,7 +4,8 @@
 // and focus come out as the bytes the program asked for. Selections, find
 // and hyperlinks are the library's too.
 
-import { NO_VALUE, SUCCESS, type Vt } from './module';
+import type { SnapshotDecoder } from './snapshot';
+import { NO_VALUE, SUCCESS, type Vt } from './runtime';
 import { TerminalEncoders } from './terminal/encoders';
 import { hyperlinkAt } from './terminal/gridRef';
 import { TerminalRenderState } from './terminal/renderState';
@@ -110,12 +111,22 @@ export class Terminal {
     private readonly vt: Vt,
     cols: number,
     rows: number,
-    private readonly cb: TerminalCallbacks = {},
+    private cb: TerminalCallbacks = {},
+    restore?: { decoder: SnapshotDecoder; prefix: Uint8Array },
   ) {
     this.cols = Math.max(1, Math.min(65535, Number.isFinite(cols) && Math.trunc(cols) > 0 ? Math.trunc(cols) : 1));
     this.rows = Math.max(1, Math.min(65535, Number.isFinite(rows) && Math.trunc(rows) > 0 ? Math.trunc(rows) : 1));
-    this.t = vt.handle((slot) => vt.fn('ghostty_terminal_new')(0, slot, this.cols, this.rows));
+    this.t = restore
+      ? restore.decoder.ready(restore.prefix)
+      : vt.handle((slot) => vt.fn('ghostty_terminal_new')(0, slot, this.cols, this.rows));
     this.scratch = vt.alloc(Terminal.SCRATCH);
+    if (restore) {
+      this.get('COLS', this.scratch);
+      this.cols = vt.dv().getUint16(this.scratch, true);
+      this.get('ROWS', this.scratch);
+      this.rows = vt.dv().getUint16(this.scratch, true);
+      this.titleText = this.readString('TITLE');
+    }
     this.renderState = new TerminalRenderState(vt, this.t, this.scratch);
     this.encoders = new TerminalEncoders(vt, this.t, this.scratch);
     this.selection = new TerminalSelection(
@@ -138,8 +149,14 @@ export class Terminal {
       size: (out) => this.sizeReport(out),
       renderHold: (held) => this.cb.hold?.(held),
     });
-    for (const opt of ['WRITE_PTY', 'BELL', 'TITLE_CHANGED', 'CLIPBOARD_WRITE', 'COLOR_SCHEME', 'SIZE', 'RENDER_HOLD'])
-      this.setOpt(opt, vt.callbackIndex[opt]);
+    for (const opt of ['BELL', 'TITLE_CHANGED', 'CLIPBOARD_WRITE', 'RENDER_HOLD']) this.setOpt(opt, vt.callbackIndex[opt]);
+    if (restore) {
+      this.setWith('RESIZE_PULL_SCROLLBACK', 1, (dv, p) => dv.setUint8(p, 0));
+      return;
+    }
+    // Only unreplicated terminals answer queries. A checkpoint's holder
+    // owns those effects, even if several views have the terminal open.
+    for (const opt of ['WRITE_PTY', 'COLOR_SCHEME', 'SIZE']) this.setOpt(opt, vt.callbackIndex[opt]);
     // Grapheme clusters take the width Unicode gives them (mode 2027), as
     // in Ghostty's application.
     const M = 'GhosttyTerminalModeConfig';
@@ -147,6 +164,18 @@ export class Terminal {
       dv.setUint16(p + vt.off(M, 'mode'), 2027, true);
       dv.setUint8(p + vt.off(M, 'value'), 1);
     });
+  }
+
+  /** A retained emulator now belongs to a new stream. */
+  setCallbacks(callbacks: TerminalCallbacks) {
+    this.cb = callbacks;
+  }
+
+  /** Only the saved terminal's primary scrollback crosses this boundary. */
+  prependHistory(saved: Terminal) {
+    if (saved.vt !== this.vt) throw new Error('terminal modules differ');
+    this.x('vt_prepend_history')(this.t, saved.t);
+    this.contentDirty = true;
   }
 
   private x(name: string) {
@@ -228,11 +257,12 @@ export class Terminal {
     const gridChanged = nextCols !== this.cols || nextRows !== this.rows;
     const cellChanged = nextCellW !== this.cellW || nextCellH !== this.cellH;
     if (!gridChanged && !cellChanged) return;
+    const rc = this.x('ghostty_terminal_resize')(this.t, nextCols, nextRows, nextCellW, nextCellH);
+    if (rc !== SUCCESS) throw new Error(`libghostty-vt: resize: ${rc}`);
     this.cols = nextCols;
     this.rows = nextRows;
     this.cellW = nextCellW;
     this.cellH = nextCellH;
-    this.x('ghostty_terminal_resize')(this.t, this.cols, this.rows, this.cellW, this.cellH);
     this.encoders.updateMouseSize(this.cols, this.rows, this.cellW, this.cellH);
     if (gridChanged) this.contentDirty = true;
   }
@@ -253,7 +283,9 @@ export class Terminal {
   }
 
   setBoldIsBright(on: boolean) {
+    if (this.boldIsBright === on) return;
     this.boldIsBright = on;
+    this.lastFrame = undefined;
     this.contentDirty = true;
   }
 
@@ -390,9 +422,14 @@ export class Terminal {
    * intact. Only this emulator changes: nothing reaches the program. Returns
    * false on the alternate screen, a full-screen program's own, which it is
    * left to (as Ghostty does). */
-  clearHistory(): boolean {
+  clearHistory(onlyScrollback = false): boolean {
     if (this.disposed || this.altScreen) return false;
     this.clearSelection();
+    if (onlyScrollback) {
+      this.x('vt_trim_history')(this.t, 0);
+      this.contentDirty = true;
+      return true;
+    }
     const y = this.cursorRow;
     const x = this.cursorCol;
     const origin = this.mode(6);
@@ -442,7 +479,7 @@ export class Terminal {
       this.selectionDirty = false;
       return this.renderState.updateSelectionOnly(frame);
     }
-    const changed = this.renderState.update(frame, this.cols, this.rows, this.boldIsBright);
+    const changed = this.renderState.update(frame, this.cols, this.rows, this.boldIsBright, this.lastFrame !== frame);
     this.contentDirty = false;
     this.selectionDirty = false;
     this.lastFrame = frame;

@@ -19,7 +19,6 @@ import {
   parseCliOptions,
   parseCsvList,
   parseIntFlag,
-  readBrandSlug,
   readOutput,
   renderTable,
   stripAnsi,
@@ -52,8 +51,7 @@ export interface CheckReport {
 }
 
 function defaultSteps(root: string): CheckStep[] {
-  const slug = readBrandSlug(root);
-  const extDir = `extensions/${slug}-bridge`;
+  const extDir = 'plugins/vscode/bridge';
   const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
 
   const pkgStep = (pkg: string, script: string, id = `${pkg}:${script}`): CheckStep => ({

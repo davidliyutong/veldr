@@ -43,6 +43,7 @@ import type { Verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, type VscodeHost } from '../vscodeHost';
 import type { WebAppIcons } from '../webAppIcons';
 import type { ProfileWhitelist } from '../webApps';
+import type { WebAppsCatalog } from '../webAppsCatalog';
 import type { ElectronAdapters } from './adapters';
 
 export const MAIN_WINDOW_ID = 'main';
@@ -89,6 +90,7 @@ export interface MainState {
   plugins?: DesktopPluginController;
   extensions?: LocalExtensions;
   hub?: HubHost;
+  webAppsCatalog?: WebAppsCatalog;
   profileWhitelist?: ProfileWhitelist;
   webAppIcons?: WebAppIcons;
   browserHost?: BrowserHost;
@@ -334,6 +336,11 @@ export function broadcastForwardsChanged(
   ev: Parameters<NonNullable<ConstructorParameters<typeof RemoteForwardsManager>[0]['onChanged']>>[0],
 ): void {
   broadcast(state, channels.forwardsChanged, ev, ev.hubId);
+}
+
+/** Every window of every hub reloads the Web Apps catalog at revision rev. */
+export function broadcastWebAppsCatalog(state: MainState, rev: number): void {
+  broadcast(state, channels.profilesCatalogChanged, rev);
 }
 
 export function broadcastAppIcon(state: MainState, update: WebAppIconUpdate): void {

@@ -8,7 +8,6 @@ import { declarations as plugin_transfers } from '../../../plugins/transfers/hub
 import { declarations as plugin_gui } from '../../../plugins/gui/hub/declarations.ts';
 import { declarations as plugin_vscode } from '../../../plugins/vscode/hub/declarations.ts';
 import { declarations as plugin_browser } from '../../../plugins/browser/hub/declarations.ts';
-import { declarations as plugin_webapps } from '../../../plugins/webapps/hub/declarations.ts';
 import { declarations as plugin_files } from '../../../plugins/files/hub/declarations.ts';
 import { declarations as plugin_search } from '../../../plugins/search/hub/declarations.ts';
 import { declarations as plugin_git } from '../../../plugins/git/hub/declarations.ts';
@@ -34,7 +33,6 @@ export const declarations: readonly Declarations[] = [
   plugin_gui,
   plugin_vscode,
   plugin_browser,
-  plugin_webapps,
   plugin_files,
   plugin_search,
   plugin_git,

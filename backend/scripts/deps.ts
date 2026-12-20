@@ -3,7 +3,6 @@
 // (davidliyutong/<slug>-<component>); the helpers of our own, whose protocols
 // change with the hub, are built from native/ instead (native/README.md):
 //   - encoder:    Linux FFmpeg/NVENC/VA-API/libvpx window video encoder
-//   - vt:         Ghostty libghostty-vt WebAssembly terminal emulator
 //   - ai-runtime: Hub-only local AI native workers (llama.cpp + sherpa-onnx)
 //
 // Downloads are verified against these SHA-256 digests at fetch time
@@ -74,20 +73,12 @@ export const ENCODER_LICENSES = [
   'README.md',
 ] as const;
 
-export const VT: SubmoduleRelease = {
-  repo: `${UPSTREAM}-vt`,
-  version: '0.1.0',
-  artifacts: {
-    wasm: {
-      name: `${UPSTREAM}-vt-wasm.tar.gz`,
-      sha256: '668315a60392824867118e47c4d261d4302a7427ea24ac32cffe622b471d89bc',
-    },
-  },
-};
+// The browser, mobile client and machine use the same module. The native
+// holder is built from the same source pin (native/scripts/vt.sh).
+export const VT_SHA256 = '3efd21be85f08b76994fb0ce3ca6f6bc74a1933be9ba28c707ca88f435379633';
 
 export const ALL_SUBMODULES = {
   encoder: ENCODER,
-  vt: VT,
   'ai-runtime': AI_RUNTIME,
 } as const;
 

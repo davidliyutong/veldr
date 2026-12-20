@@ -1,5 +1,6 @@
+import { existsSync } from 'node:fs';
 import { test, expect } from '../../../e2e/harness/fixtures';
-import { newTerminalTab, terminalOfPane } from '../../../e2e/harness/ui';
+import { newTerminalTab, terminalOfPane, startTerminalProbe, expectTerminalProbe } from '../../../e2e/harness/ui';
 
 test('a new tab runs a shell whose input and output go through the page', async ({ app, term }) => {
   await newTerminalTab(app);
@@ -24,4 +25,37 @@ test('a new tab runs a shell whose input and output go through the page', async 
   await app.getByRole('menuitem', { name: 'Other Terminals (1)' }).hover();
   await app.getByRole('menuitem', { name: 'other shell' }).click();
   await expect(app.locator('.pane-header.focused .pane-title')).toHaveText('other shell');
+});
+
+test('reopening an idle alternate screen delivers the first wheel event as an SGR mouse report', async ({ app, term, remoteClient }) => {
+  await newTerminalTab(app);
+  const addr = await terminalOfPane(term, 1);
+  await startTerminalProbe(app, term, addr, 'wheel');
+  await app.reload();
+  const host = app.locator('.pane:has(> .pane-header.focused) .term-host');
+  await expect(host).toHaveAttribute('data-renderer', /./);
+  await expect(host.locator('textarea')).toBeFocused();
+  await expectTerminalProbe(host, remoteClient.desktop);
+  await host.hover();
+  await app.mouse.wheel(0, -100);
+  // ESC [ < 64 ; is unambiguous even if the cell size varies by platform.
+  await term.waitScreen(addr, /^  received:\s*1b\s+5b\s+3c\s+36\s+34\s+3b/m);
+});
+
+test('a running Vim scrolls on the first wheel after a reload, then returns to the shell', async ({ app, term }) => {
+  test.skip(!existsSync('/usr/bin/vim'), 'Vim is not installed');
+  await newTerminalTab(app);
+  const addr = await terminalOfPane(term, 1);
+  await app.keyboard.type("/usr/bin/vim -Nu NONE -i NONE -n -X -c 'set mouse=a ttymouse=sgr' -c 'call setline(1, range(1000,1299))'");
+  await app.keyboard.press('Enter');
+  await term.waitScreen(addr, /^1000\n1001/);
+  await app.reload();
+  const host = app.locator('.pane:has(> .pane-header.focused) .term-host');
+  await expect(host.locator('textarea')).toBeFocused();
+  await host.hover();
+  await app.mouse.wheel(0, 100);
+  await term.waitScreen(addr, /^1(?!000)\d{3}\n/);
+  await app.keyboard.type(':q!');
+  await app.keyboard.press('Enter');
+  await term.waitScreen(addr, /^\$ ?$/m);
 });

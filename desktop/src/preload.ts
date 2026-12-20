@@ -244,12 +244,16 @@ function bridgeFor(id?: string) {
     profilesMain: {
       deletePartition: (receipt: { profileId: string; removalId: string }) => invokeValidated('profiles.deletePartition', receipt),
       clearData: (target: EndpointParams<'profiles.clearData'>) => invokeValidated('profiles.clearData', target),
-      sync: () => invokeVoid('profiles.sync'),
+      catalog: () => invokeVoid('profiles.catalog'),
+      saveCatalog: (request: EndpointParams<'profiles.saveCatalog'>) => invokeValidated('profiles.saveCatalog', request),
+      onCatalogChanged: (fn: (rev: number) => void) => listenEndpoint('profiles.catalogChanged', fn),
       appIcons: () => invokeVoid('profiles.appIcons'),
       onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
     },
     profilesDetached: {
-      sync: () => invokeVoid('profiles.sync'),
+      catalog: () => invokeVoid('profiles.catalog'),
+      saveCatalog: (request: EndpointParams<'profiles.saveCatalog'>) => invokeValidated('profiles.saveCatalog', request),
+      onCatalogChanged: (fn: (rev: number) => void) => listenEndpoint('profiles.catalogChanged', fn),
       appIcons: () => invokeVoid('profiles.appIcons'),
       onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
     },

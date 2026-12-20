@@ -172,7 +172,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
     clearInputHistory();
     clearDrafts();
 
-    pane = await previewPane('opencode', 'ses_live1234', 'start');
+    pane = await previewPane('opencode', 'ses_live1234', 'user');
   });
   afterEach(async () => {
     await ui.unmount();
@@ -673,6 +673,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
           return new Response(
             JSON.stringify({
               kind: 'codex',
+              generation: 'g',
               candidates: [
                 { id: S2, reason: 'start', cwd: '~/proj', modified: Date.now() - 60_000, title: 'Fix the login bug' },
                 { id: S3, reason: 'active', cwd: '~/proj', modified: Date.now() - 5_000 },
@@ -736,7 +737,11 @@ describe('TerminalPreviewCurtain component behavior', () => {
       expect(rows()[1].textContent).toContain('Session 01a2378b…6e05');
       expect(ui.host.querySelector('[role="dialog"]')).toBeNull();
       await click(rows()[1]);
-      expect(calls.at(-1)).toEqual({ url: '/api/m/m/p/agents/choose', method: 'POST', body: { terminal: 't1', session: S3 } });
+      expect(calls.at(-1)).toEqual({
+        url: '/api/m/m/p/agents/choose',
+        method: 'POST',
+        body: { terminal: 't1', generation: 'g', session: S3 },
+      });
       expect(fetchTail).not.toHaveBeenCalled();
       // The machine reports the choice: the transcript is read.
       await agentEvent({ agent_session: S3, agent_session_source: 'user' });
@@ -745,22 +750,17 @@ describe('TerminalPreviewCurtain component behavior', () => {
       expect(ui.host.querySelector('.tp-session-chip')?.textContent).toContain('Chosen by you');
     });
 
-    it('corrects a matched session from the header, and None of These', async () => {
-      await agentEvent({ agent_session: S2, agent_session_source: 'start' });
+    it.each(['start', 'text', 'recent', 'argv'])('requires a choice for a %s suggestion', async (source) => {
+      await agentEvent({ agent_session: S2, agent_session_source: source });
       await render();
-      expect(ui.host.querySelector('.tp-picker')).toBeNull();
-      const chip = ui.host.querySelector<HTMLButtonElement>('.tp-session-chip')!;
-      expect(chip.dataset.sessionSource).toBe('start');
-      expect(chip.textContent).toContain('Matched by time');
-      await click(chip);
-      expect(ui.host.querySelector('[data-preview-state="choosing"]')).not.toBeNull();
-      expect(rows()[0].getAttribute('aria-current')).toBe('true');
-      // Cancel goes back to the transcript.
-      await click([...ui.host.querySelectorAll('.tp-picker-actions button')].find((b) => b.textContent === 'Cancel')!);
-      expect(ui.host.querySelector('.tp-picker')).toBeNull();
-      await click(ui.host.querySelector('.tp-session-chip'));
+      expect(rows()[0].textContent).toContain('Suggested');
+      expect(calls.some((c) => c.url.includes('/tail'))).toBe(false);
       await click(ui.host.querySelector('[data-choice="none"]'));
-      expect(calls.at(-1)).toEqual({ url: '/api/m/m/p/agents/choose', method: 'POST', body: { terminal: 't1', session: '' } });
+      expect(calls.at(-1)).toEqual({
+        url: '/api/m/m/p/agents/choose',
+        method: 'POST',
+        body: { terminal: 't1', generation: 'g', session: '' },
+      });
       // The machine reports it declined: a notice that offers the choice again.
       await agentEvent({ agent_session_status: 'declined' });
       expect(ui.host.querySelector('[data-preview-state="declined"]')).not.toBeNull();

@@ -2,9 +2,11 @@
 // connection framing for `InternalCoreServer`: handles handshake/hello,
 // framed dispatch, SubscribeParams filtering, bounded queues with `missed`
 // snapshot fallback on overflow, and `WINDOW` credit accounting.
+import type { CreditStream } from './output.ts';
+import { validGrid } from '../../../packages/hub-contract/src/terminal.ts';
 import type { Socket } from 'node:net';
 import { Reader } from '#shared/lib/streamio.ts';
-import type { Exit, Hello, SubscribeParams, Terminal } from '#shared/proto/hc/types.ts';
+import type { Display, Hello, SubscribeParams, Terminal } from '#shared/proto/hc/types.ts';
 import { GENERATION, Kind, MAX_HELLO, WINDOW, encodeFrame, readFrame } from '#shared/proto/hc/wire.ts';
 
 export type EventType =
@@ -57,10 +59,7 @@ const DEFAULT_MAX_QUEUE_ITEMS = 256;
 const DEFAULT_MAX_QUEUE_BYTES = 512 * 1024;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const MAX_DATA_CHUNK = 64 * 1024;
-const STREAM_QUEUE_CAP = 4 * 1024 * 1024;
-const STREAM_EXIT_DRAIN_MS = 5000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
-const RAW_RING_CAP = 512 * 1024;
 
 export const SUPPORTED_METHODS: readonly string[] = [
   'hello',
@@ -80,7 +79,7 @@ export const SUPPORTED_METHODS: readonly string[] = [
   'templates.list',
   'machine.exec',
 ];
-export const SUPPORTED_FEATURES: readonly string[] = ['paint_end', 'internal'];
+export const SUPPORTED_FEATURES: readonly string[] = ['paint_end', 'internal', 'vt_snapshot'];
 
 export function parseRpcRequest(payload: Buffer): { id: number; method: string; params: Record<string, unknown> } | null {
   let req: { id?: number | null; method?: string; params?: unknown };
@@ -96,39 +95,6 @@ export function parseRpcRequest(payload: Buffer): { id: number; method: string; 
 export const isRecordObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 export const isStringRecord = (v: unknown): v is Record<string, string> =>
   isRecordObj(v) && Object.values(v).every((x) => typeof x === 'string');
-
-/** Bounded raw byte ring buffer for initial paint replay on `terminal.attach`. */
-export class BoundedRing {
-  private readonly cap: number;
-  private readonly chunks: Buffer[] = [];
-  private total = 0;
-
-  constructor(cap = RAW_RING_CAP) {
-    this.cap = cap;
-  }
-
-  push(data: Uint8Array): void {
-    if (data.byteLength === 0) return;
-    const copy = Buffer.from(data);
-    this.chunks.push(copy);
-    this.total += copy.length;
-    while (this.total > this.cap && this.chunks.length > 0) {
-      const excess = this.total - this.cap;
-      const head = this.chunks[0]!;
-      if (head.length <= excess) {
-        this.chunks.shift();
-        this.total -= head.length;
-      } else {
-        this.chunks[0] = head.subarray(excess);
-        this.total -= excess;
-      }
-    }
-  }
-
-  snapshot(): Buffer {
-    return this.chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this.chunks, this.total);
-  }
-}
 
 export interface ParsedRunParams {
   argv: string[];
@@ -168,6 +134,7 @@ export function parseRunParams(
   const size = isRecordObj(p.size) ? p.size : {};
   const cols = Math.max(1, Math.min(65535, Math.trunc(Number(size.cols ?? p.cols ?? 80)) || 80));
   const rows = Math.max(1, Math.min(65535, Math.trunc(Number(size.rows ?? p.rows ?? 24)) || 24));
+  if (!validGrid(cols, rows)) return { ok: false, error: 'terminal grid too large' };
   return {
     ok: true,
     value: {
@@ -193,109 +160,6 @@ export function parseSubscribeParams(p: Record<string, unknown>, resolveAddr: (t
   if (isStringRecord(p.labels)) filter.labels = { ...p.labels };
   if (Array.isArray(p.docs) && p.docs.every((d): d is string => typeof d === 'string')) filter.docs = [...p.docs];
   return filter;
-}
-
-/** Credit-windowed `hc` terminal stream (`Kind.Data`, `Kind.Resize`, `Kind.Close`). */
-export class CreditStream {
-  readonly channel: number;
-  readonly terminalAddr: string;
-  readonly observe: boolean;
-  readonly resizeNotifications: boolean;
-  focused = false;
-
-  private readonly writeFrame: (buf: Buffer) => void;
-  private readonly onDetach: () => void;
-  private credit = WINDOW;
-  private queue: Buffer[] = [];
-  private queuedBytes = 0;
-  private pendingExit: Exit | null = null;
-  private exitTimer: ReturnType<typeof setTimeout> | undefined;
-  private closed = false;
-
-  constructor(opts: {
-    channel: number;
-    terminalAddr: string;
-    observe: boolean;
-    resizeNotifications: boolean;
-    writeFrame: (buf: Buffer) => void;
-    onDetach: () => void;
-  }) {
-    this.channel = opts.channel;
-    this.terminalAddr = opts.terminalAddr;
-    this.observe = opts.observe;
-    this.resizeNotifications = opts.resizeNotifications;
-    this.writeFrame = opts.writeFrame;
-    this.onDetach = opts.onDetach;
-  }
-
-  sendData(data: Uint8Array): void {
-    if (this.closed || data.byteLength === 0) return;
-    const buf = Buffer.from(data);
-    this.queue.push(buf);
-    this.queuedBytes += buf.length;
-    while (this.queuedBytes > STREAM_QUEUE_CAP && this.queue.length > 1) {
-      this.queuedBytes -= this.queue.shift()!.length;
-    }
-    this.flush();
-  }
-
-  addCredit(n: number): void {
-    if (this.closed || n <= 0) return;
-    this.credit = Math.min(this.credit + n, 16 << 20);
-    this.flush();
-  }
-
-  sendResize(cols: number, rows: number): void {
-    if (this.closed) return;
-    const payload = Buffer.allocUnsafe(4);
-    payload.writeUInt16LE(cols, 0);
-    payload.writeUInt16LE(rows, 2);
-    this.writeFrame(encodeFrame(this.channel, Kind.Resize, payload));
-  }
-
-  finishWithExit(exit: Exit): void {
-    if (this.closed) return;
-    this.pendingExit = exit;
-    this.flush();
-    if (!this.closed && this.exitTimer === undefined) {
-      this.exitTimer = setTimeout(() => {
-        this.disconnect(exit);
-      }, STREAM_EXIT_DRAIN_MS);
-      this.exitTimer.unref?.();
-    }
-  }
-
-  private flush(): void {
-    while (!this.closed && this.credit > 0 && this.queue.length > 0) {
-      const head = this.queue[0]!;
-      const n = Math.min(head.length, this.credit, MAX_DATA_CHUNK);
-      const slice = n === head.length ? this.queue.shift()! : head.subarray(0, n);
-      if (n < head.length) this.queue[0] = head.subarray(n);
-      this.queuedBytes -= slice.length;
-      this.credit -= slice.length;
-      this.writeFrame(encodeFrame(this.channel, Kind.Data, slice));
-    }
-    if (!this.closed && this.pendingExit && this.queue.length === 0) {
-      this.disconnect(this.pendingExit);
-    }
-  }
-
-  /** An empty close detaches a viewer without claiming the program exited. */
-  disconnect(exit?: Exit): void {
-    if (this.closed) return;
-    this.writeFrame(encodeFrame(this.channel, Kind.Close, exit && Buffer.from(JSON.stringify(exit), 'utf8')));
-    this.close();
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.exitTimer !== undefined) clearTimeout(this.exitTimer);
-    this.exitTimer = undefined;
-    this.queue = [];
-    this.queuedBytes = 0;
-    this.onDetach();
-  }
 }
 
 /** Serves one `hc` Generation 1 client connection (handshake + framed loop). */
@@ -384,7 +248,8 @@ export function routeChannelFrame(
   kind: number,
   payload: Buffer,
   hooks: {
-    onInput: (terminalAddr: string, payload: Buffer) => void;
+    onInput: (terminalAddr: string, payload: Buffer, automatic: boolean) => void;
+    onDisplay: (terminalAddr: string, display: Display) => void;
     onResize: (stream: CreditStream, cols: number, rows: number) => void;
   },
 ): void {
@@ -396,12 +261,20 @@ export function routeChannelFrame(
   }
   const stream = cli.streams.get(channel);
   if (!stream) return;
-  if ((kind === Kind.Data || kind === Kind.AutomaticInput) && !stream.observe) hooks.onInput(stream.terminalAddr, payload);
-  else if (kind === Kind.Credit && payload.length === 4) stream.addCredit(payload.readUInt32LE(0));
+  if ((kind === Kind.Data || kind === Kind.AutomaticInput) && !stream.observe)
+    hooks.onInput(stream.terminalAddr, payload, kind === Kind.AutomaticInput);
+  else if (kind === Kind.Facts && !stream.observe && payload.length < 1024) {
+    try {
+      const facts: unknown = JSON.parse(payload.toString());
+      if (isRecordObj(facts)) hooks.onDisplay(stream.terminalAddr, facts);
+    } catch {
+      // Invalid display facts have no effect.
+    }
+  } else if (kind === Kind.Credit && payload.length === 4) stream.addCredit(payload.readUInt32LE(0));
   else if (kind === Kind.Resize && !stream.observe && payload.length === 4) {
     const cols = payload.readUInt16LE(0);
     const rows = payload.readUInt16LE(2);
-    if (cols >= 1 && rows >= 1) hooks.onResize(stream, cols, rows);
+    if (validGrid(cols, rows)) hooks.onResize(stream, cols, rows);
   } else if (kind === Kind.Focus && !stream.observe && payload.length >= 1) stream.focused = payload[0] !== 0;
   else if (kind === Kind.Close) stream.close();
 }

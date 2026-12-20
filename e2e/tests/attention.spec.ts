@@ -1,6 +1,6 @@
 // @covers-plugin agents chat
 import { randomUUID } from 'node:crypto';
-import { chmodSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
 import { test, expect } from '../harness/fixtures';
@@ -77,6 +77,31 @@ test('a coding agent in a terminal that waits for an answer draws attention, and
   // The page remembers the session in the terminal's leaf, for a resume
   // after the terminal core restarts.
   await waitFor(async () => JSON.stringify(await term.layout()).includes(`"session":"${id}"`), { what: 'the session in the layout' });
+});
+
+test('a replacement shell waits for an explicit choice and resumes the last confirmed ID', async ({ app, instance, term }) => {
+  const id = randomUUID();
+  const script = join(instance.work, 'claude');
+  writeFileSync(script, FAKE_CLAUDE(id), { mode: 0o755 });
+  await newTerminalTab(app);
+  const addr = await terminalOfPane(term, 1);
+  await cdInTerminal(app, term, addr, instance.work);
+  await app.keyboard.type('./claude');
+  await app.keyboard.press('Enter');
+  await waitFor(async () => JSON.stringify(await term.layout()).includes(`"session":"${id}"`), {
+    what: 'the confirmed session',
+    timeout: 30000,
+  });
+  await instance.api('POST', '/api/m/local/hc/stop');
+  await waitFor(async () => !(await instance.api<{ running: boolean }>('GET', '/api/m/local/hc')).running, { what: 'the stopped core' });
+  for (const rc of ['.bashrc', '.bash_profile']) appendFileSync(join(instance.home, rc), '\nclaude() { echo "chosen $*"; }\n');
+  await instance.api('POST', '/api/m/local/hc/start');
+  const resume = app.locator('[data-action="resume-last"]');
+  await expect(resume).toBeVisible({ timeout: 20000 });
+  expect(await term.waitScreen(addr, /^\$ ?$/m)).not.toContain('chosen ');
+  await resume.click();
+  await term.waitScreen(addr, new RegExp('^chosen --resume ' + id + '$', 'm'));
+  await expect(resume).toHaveCount(0);
 });
 
 // With the key held, a swipe up over the sidebar goes from the workspace

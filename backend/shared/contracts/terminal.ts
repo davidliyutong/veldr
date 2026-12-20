@@ -1,2 +1,13 @@
-export type { Display } from '../proto/hc/index.ts';
-export { FrameKind, TERMINAL_ADDRESS } from '../../../packages/hub-contract/src/terminal.ts';
+export {
+  FrameKind,
+  SessionFrom,
+  EXACT_SESSION_SOURCES,
+  isSessionId,
+  isSessionIdFor,
+  OPENCODE_SESSION_ID,
+  TERMINAL_ADDRESS,
+  isTerminalSync,
+  parseDisplay,
+  type TerminalSync,
+  type Display,
+} from '../../../packages/hub-contract/src/terminal.ts';

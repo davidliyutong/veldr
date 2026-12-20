@@ -16,7 +16,7 @@ import { createElement, type ReactNode } from 'react';
 import { actions, attentionList, attentionName, attentionTitle, current, focusAttention, terminalPlace, workspaceTitle } from '../actions';
 import { commandItem, commandsFor } from './commandItem';
 import { StatusDot } from '@workspace/session-views/components/StatusDot';
-import { AGENT_KINDS, startArgv } from '@workspace/client-core/agents';
+import { AGENT_KINDS, freshArgv, startArgv } from '@workspace/client-core/agents';
 import { dockCurrentTab, isDetachedWindow } from '../workbench/detachedWindow';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { locales, t, type MessageKey } from '../i18n';
@@ -135,7 +135,16 @@ export function paletteItems(mode: PaletteMode): PaletteEntry[] {
     icon: createElement(StatusDot, { status: i.status }),
     run: () => focusAttention(i),
   }));
-  for (const a of agentStartItems()) cmds.push({ id: a.id, label: a.label, run: () => void startBeside(a.argv) });
+  for (const a of agentStartItems())
+    cmds.push({
+      id: a.id,
+      label: a.label,
+      run: () => {
+        const kind = a.id.slice('start:'.length);
+        const argv = freshArgv(kind);
+        if (argv) void startBeside(argv);
+      },
+    });
   for (const l of locales) {
     cmds.push({
       id: `locale:${l.id}`,

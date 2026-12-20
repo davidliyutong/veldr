@@ -24,7 +24,9 @@ A reused pane or PID cannot establish continuity. Mark a replacement when the co
 
 A shared layout can contain another client's edits. Choose commands only from the [agent registry](35-agent-native-view.md#one-registry-of-agent-kinds). Remember sessions identified by the process and allow a brief absence during shutdown. Forget an agent that stays gone so an ordinary quit does not cause a restart.
 
-Pass a session ID only after validating the lowercase UUID and confirming its agent and directory on the machine. Otherwise the agent can continue the directory's latest conversation. A layout alone cannot select an arbitrary transcript.
+A replacement shell offers the last confirmed session as a choice. A saved ID cannot prove which conversation was active when observation ended. A user can also choose a session in that directory or start a new one. A failed lookup leaves the shell available. Never substitute a directory’s latest conversation.
+
+Only an explicit selection, transfer or confirmed program restart requests a resume. Validate the ID for its agent and check the transcript and directory on the machine before claiming it. End the previous writer before submitting the command.
 
 Claim the resume request through a versioned layout write before typing so only one page can submit it. Recheck the original program and foreground process before submitting. [Terminal history](36-terminal-history.md) can explain previous output but supplies no input.
 

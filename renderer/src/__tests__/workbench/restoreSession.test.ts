@@ -1,9 +1,3 @@
-// An agent comes back in its own session after its terminal core started
-// again: the layout's leaf remembers the session the machine found from
-// the agent's process (never a guess), and a page types the agent's
-// command for that session only when the machine confirmed it for the
-// terminal's directory; in every other case the directory's latest
-// conversation is continued, as without a session.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as L from '../../core/layout';
 import {
@@ -39,7 +33,15 @@ const HOSTILE = [
 
 const layoutOf = (...leaves: L.TerminalLeaf[]): L.Layout => ({
   version: 2,
-  workspaces: [{ id: 'wwwwwwww', name: '', cwd: '', tabs: leaves.map((leaf) => ({ root: leaf, focused: leaf.terminal })), selected: 0 }],
+  workspaces: [
+    {
+      id: 'wwwwwwww',
+      name: '',
+      cwd: '',
+      tabs: leaves.map((leaf) => ({ id: leaf.terminal, root: leaf, focused: leaf.terminal })),
+      selected: 0,
+    },
+  ],
   selected: 0,
 });
 const leaves = (l: L.Layout) => l.workspaces.flatMap((w) => w.tabs.flatMap((t) => L.leavesOf(t.root)));
@@ -84,12 +86,12 @@ describe('the session a leaf remembers', () => {
   });
 
   it('is never a guess, nor a value that is no session id', () => {
-    for (const source of ['argv', 'pid', 'fd', 'start', 'hook', 'recent', 'user'])
+    for (const source of ['pid', 'fd', 'user'])
       expect(rememberedSession(claude({ agent_session: S1, agent_session_source: source })), source).toBe(S1);
-    for (const source of ['guess', '', 'Guess', 'pid ', undefined, 7])
+    for (const source of ['argv', 'hook', 'start', 'recent', 'text', 'guess', '', 'Guess', 'pid ', undefined, 7])
       expect(rememberedSession(claude({ agent_session: S1, agent_session_source: source })), String(source)).toBeUndefined();
     for (const bad of [...HOSTILE, 7, null]) {
-      const r = claude({ agent_session: bad, agent_session_source: 'argv' });
+      const r = claude({ agent_session: bad, agent_session_source: 'pid' });
       expect(rememberedSession(r), String(bad)).toBeUndefined();
       expect(leaves(rememberAgents(layoutOf({ terminal: 't1' }), () => r, never)), String(bad)).toEqual([
         { terminal: 't1', agent: 'claude', pid: 7 },
@@ -111,7 +113,7 @@ describe('the session a leaf remembers', () => {
     const seen = rememberAgents(l, () => claude(), never);
     expect(leaves(seen)).toEqual([{ terminal: 't1', session: S1, agent: 'claude', pid: 7 }]);
     expect(rememberAgents(seen, () => claude({ agent_session: S2, agent_session_source: 'guess' }), never)).toBe(seen);
-    const named = rememberAgents(seen, () => claude({ agent_session: S2, agent_session_source: 'argv' }), never);
+    const named = rememberAgents(seen, () => claude({ agent_session: S2, agent_session_source: 'pid' }), never);
     expect(leaf(named, 't1')?.session).toBe(S2);
   });
 
@@ -131,10 +133,15 @@ describe('the session a leaf remembers', () => {
     ]);
   });
 
+  it('drops the hint if a different agent is started in the replacement shell', () => {
+    const previous = layoutOf({ terminal: 't1', recover: 'codex', session: S1 });
+    expect(leaves(rememberAgents(previous, () => claude(), never))).toEqual([{ terminal: 't1', agent: 'claude', pid: 7 }]);
+  });
+
   it('stays when the agent’s program was lost, for its resume', () => {
     const l = layoutOf({ terminal: 't1', agent: 'claude', pid: 7, session: S1 });
     const lost = rememberAgents(l, () => FakeHub.term('t1', { pid: 70 }), never);
-    expect(leaves(lost)).toEqual([{ terminal: 't1', session: S1, resume: 'claude' }]);
+    expect(leaves(lost)).toEqual([{ terminal: 't1', session: S1, recover: 'claude' }]);
     // Asked for while the new shell runs: unchanged until it is taken.
     expect(
       rememberAgents(
@@ -149,7 +156,7 @@ describe('the session a leaf remembers', () => {
 describe('a terminal started in place of one that ended with its core', () => {
   it('says which one it replaced, and keeps the leaf’s other fields and its session', () => {
     const l = layoutOf({ terminal: 't1', font: 12, session: S1, before: 't0', agent: 'claude', pid: 7 });
-    expect(leaves(replaceTerminal(l, 't1', 't5'))).toEqual([{ terminal: 't5', font: 12, session: S1, before: 't1', resume: 'claude' }]);
+    expect(leaves(replaceTerminal(l, 't1', 't5'))).toEqual([{ terminal: 't5', font: 12, session: S1, before: 't1', recover: 'claude' }]);
     // An address of a form no leaf may name as `before`: the stale one goes.
     const odd = layoutOf({ terminal: 't1.x', before: 't0' });
     expect(leaves(replaceTerminal(odd, 't1.x', 't5'))).toEqual([{ terminal: 't5' }]);
@@ -169,7 +176,7 @@ describe('the session a leaf asks to resume', () => {
       expect(resumeSession(layoutOf({ terminal: 't1', resume: 'claude', session: bad as string }), 't1'), String(bad)).toBeUndefined();
   });
 
-  it('is resumed by its id only as confirmed, else the directory’s latest', () => {
+  it('is resumed only by its confirmed id', () => {
     const l = layoutOf({ terminal: 't1', resume: 'claude', session: S1 });
     expect(takeResume(l, 't1', { agent: 'claude', session: S1 })).toEqual({
       layout: layoutOf({ terminal: 't1', session: S1 }),
@@ -178,15 +185,15 @@ describe('the session a leaf asks to resume', () => {
     expect(takeResume(layoutOf({ terminal: 't1', resume: 'codex', session: S1 }), 't1', { agent: 'codex', session: S1 })!.command).toBe(
       `codex resume ${S1}`,
     );
-    // Not confirmed, confirmed for another session or agent: the latest.
-    expect(takeResume(l, 't1')!.command).toBe('claude --continue');
-    expect(takeResume(l, 't1', { agent: 'claude', session: S2 })!.command).toBe('claude --continue');
-    expect(takeResume(l, 't1', { agent: 'codex', session: S1 })!.command).toBe('claude --continue');
+    // Not confirmed, confirmed for another session or agent: no command.
+    expect(takeResume(l, 't1')?.command).toBeUndefined();
+    expect(takeResume(l, 't1', { agent: 'claude', session: S2 })?.command).toBeUndefined();
+    expect(takeResume(l, 't1', { agent: 'codex', session: S1 })?.command).toBeUndefined();
     // A hostile session is never put into the command, confirmed or not.
     for (const bad of HOSTILE) {
       const hostile = layoutOf({ terminal: 't1', resume: 'claude', session: bad });
-      expect(takeResume(hostile, 't1', { agent: 'claude', session: bad })!.command, bad).toBe('claude --continue');
-      expect(takeResume(hostile, 't1')!.command, bad).toBe('claude --continue');
+      expect(takeResume(hostile, 't1', { agent: 'claude', session: bad })?.command, bad).toBeUndefined();
+      expect(takeResume(hostile, 't1')?.command, bad).toBeUndefined();
     }
   });
 });
@@ -279,15 +286,14 @@ describe('the machine’s confirmation of a session', () => {
 });
 
 describe('a page resuming an agent', () => {
-  /** A machine whose kept terminals t1 and t2 (in /srv/app) lost the
-   * agents the layout remembers with their sessions. */
+  /** A machine with explicit session requests in /srv/app. */
   const machine = (sessions: Array<string | undefined>, agent = 'claude') => {
     const hub = new FakeHub();
     const records = sessions.map((_, i) => FakeHub.term(`t${i + 1}`, { pid: 70 + i, cwd: '/srv/app' }));
     const tabs = sessions.map((session, i) => ({
       terminal: `t${i + 1}`,
-      agent,
-      pid: 7 + i,
+      resume: agent,
+      resumeFor: `${70 + i}/1`,
       ...(session === undefined ? {} : { session }),
     }));
     const fm = hub.machine('m', records, layoutOf(...tabs));
@@ -304,8 +310,8 @@ describe('a page resuming an agent', () => {
     model.subscribe('m');
     await flush();
     expect(leaves(model.layout('m')!)).toEqual([
-      { terminal: 't1', session: S1, resume: 'claude' },
-      { terminal: 't2', session: S2, resume: 'claude' },
+      { terminal: 't1', session: S1, resume: 'claude', resumeFor: '70/1' },
+      { terminal: 't2', session: S2, resume: 'claude', resumeFor: '71/1' },
     ]);
     const t1: string[] = [];
     const t2: string[] = [];
@@ -344,7 +350,7 @@ describe('a page resuming an agent', () => {
     expect(typed).toEqual([`codex resume ${S1}\r`]);
   });
 
-  it('continues the directory’s latest when the machine does not confirm the session', async () => {
+  it('does not submit anything when the machine does not confirm the session', async () => {
     for (const [name, reply] of [
       ['other directory', () => answer({ ok: false, code: 'other_cwd' })],
       ['no such session', () => answer({ ok: false, code: 'not_found' })],
@@ -361,12 +367,12 @@ describe('a page resuming an agent', () => {
       model.resumeAgent('m', 't1', into(typed));
       await flush();
       expect(fetch, name).toHaveBeenCalledTimes(1);
-      expect(typed, name).toEqual(['claude --continue\r']);
-      expect(leaves(hub.layout('m')!), name).toEqual([{ terminal: 't1', session: S1 }]);
+      expect(typed, name).toEqual([]);
+      expect(leaves(hub.layout('m')!), name).toEqual([{ terminal: 't1', session: S1, recover: 'claude' }]);
     }
   });
 
-  it('continues the latest without asking for a leaf without a session or with a hostile one', async () => {
+  it('skips validation and input for a leaf without a session or with a hostile one', async () => {
     for (const session of [undefined, ...HOSTILE]) {
       const { hub } = machine([session]);
       const fetch = vi.fn(() => answer({ ok: true }));
@@ -378,11 +384,11 @@ describe('a page resuming an agent', () => {
       model.resumeAgent('m', 't1', into(typed));
       await flush();
       expect(fetch, String(session)).not.toHaveBeenCalled();
-      expect(typed, String(session)).toEqual(['claude --continue\r']);
+      expect(typed, String(session)).toEqual([]);
     }
   });
 
-  it('continues the latest when the machine does not answer in time, and ignores a later answer', async () => {
+  it('keeps the recovery hint when the machine does not answer in time, and ignores a later answer', async () => {
     const { hub } = machine([S1]);
     let reply!: (r: Response) => void;
     vi.stubGlobal(
@@ -402,11 +408,11 @@ describe('a page resuming an agent', () => {
     await vi.advanceTimersByTimeAsync(1);
     vi.useRealTimers();
     await flush();
-    expect(typed).toEqual(['claude --continue\r']);
+    expect(typed).toEqual([]);
     reply(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     await flush();
-    expect(typed).toEqual(['claude --continue\r']);
-    expect(leaves(hub.layout('m')!)).toEqual([{ terminal: 't1', session: S1 }]);
+    expect(typed).toEqual([]);
+    expect(leaves(hub.layout('m')!)).toEqual([{ terminal: 't1', session: S1, recover: 'claude' }]);
   });
 
   it('asks once while an answer is on its way, and types into the newest pane', async () => {
@@ -495,13 +501,13 @@ describe('a page resuming an agent', () => {
     model.resumeAgent('m', 't1', into(typed));
     await flush();
     // Another client wrote another session meanwhile.
-    fm.layout = layoutOf({ terminal: 't1', session: S2, resume: 'claude' });
+    fm.layout = layoutOf({ terminal: 't1', session: S2, resume: 'claude', resumeFor: '70/1' });
     fm.version++;
     hub.event('m', 'doc', '', { name: 'layout', version: fm.version });
     await flush();
     reply(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     await flush();
-    expect(typed).toEqual(['claude --continue\r']);
+    expect(typed).toEqual([]);
   });
 
   /** A machine whose t1 asks for its agent back, a question for its
@@ -535,6 +541,14 @@ describe('a page resuming an agent', () => {
     await settle();
     const latest: string[] = [];
     model.resumeAgent('m', 't1', into(latest));
+    if (change === 'restart') {
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await confirm();
+      expect(typed).toEqual([]);
+      expect(latest).toEqual([]);
+      expect(leaf(hub.layout('m'), 't1')?.recover).toBe('claude');
+      return;
+    }
     expect(fetch).toHaveBeenCalledTimes(2);
     await confirm();
     expect(typed).toEqual([]);
@@ -582,13 +596,13 @@ describe('a page resuming an agent', () => {
     expect(leaf(hub.layout('m'), 't1')?.resume).toBeUndefined();
   });
 
-  it('leaves the request when the terminal got another program while the answer was on its way', async () => {
+  it('requires another choice when the terminal got another program while the answer was on its way', async () => {
     const { hub, typed, confirm } = await asking();
     hub.event('m', 'restarted', 't1', FakeHub.term('t1', { pid: 71, cwd: '/srv/app' }));
     await flush();
     await confirm();
     expect(typed).toEqual([]);
-    expect(leaf(hub.layout('m'), 't1')?.resume).toBe('claude');
+    expect(leaf(hub.layout('m'), 't1')?.recover).toBe('claude');
   });
 
   it('leaves the request when the user started a program in the shell meanwhile, and types once the shell waits again', async () => {

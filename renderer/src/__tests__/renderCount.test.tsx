@@ -240,13 +240,15 @@ describe('P0 render-count isolation', () => {
     expect(countOf('term:t1')).toBe(0);
     expect(countOf('term:t2')).toBe(0);
 
-    // Committing on pointerup writes the layout once.
+    // The divider is local, including on pointerup.
+    const revision = hub.machines.get('m')!.version;
     await act(async () => {
       window.dispatchEvent(pointerEvent('pointerup', { clientX: 650, clientY: 300 }));
       await settle();
     });
     expect(handle.classList.contains('dragging')).toBe(false);
-    const saved = hub.layout('m')?.workspaces[0].tabs[0].root;
+    expect(hub.machines.get('m')!.version).toBe(revision);
+    const saved = hub.model.layout('m')?.workspaces[0].tabs[0].root;
     expect(saved && 'ratio' in saved ? saved.ratio : 0).toBeCloseTo(0.65, 2);
   });
 });

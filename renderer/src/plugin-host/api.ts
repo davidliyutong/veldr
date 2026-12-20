@@ -1,5 +1,5 @@
 // The web UI's side of plugins: features built into the app that add
-// panels to the right sidebar, kinds of panes, commands, status bar items,
+// panels (to a sidebar or the dock), kinds of panes, commands, status bar items,
 // palette items and handlers of their messages from the hub (/ws
 // plugin {plugin, m, data}). See docs/features/27-plugins.md.
 import type { ComponentType, ReactNode } from 'react';
@@ -14,19 +14,13 @@ import type { ObjectKind, ObjectRef, ObjectRefOf } from '@workspace/ui/objects';
 import type { PluginView, TerminalLeaf } from '../core/layout';
 import type { DisabledReason } from '@workspace/ui/disabled';
 import type { StandaloneRoute } from '../platform/windowMode';
+import type { PanelPlace } from '../state/store';
 import type { ActivationEvent, OverlayDef, PluginContext } from './platform';
 
 export type { ActivationEvent, OverlayDef, PluginContext };
 
 /** An icon: lucide's, or one drawn the same way. */
 export type IconComponent = ComponentType<{ className?: string }>;
-
-/** A collapsible section a plugin adds at the bottom of the left sidebar. */
-export interface SidebarSectionDef {
-  /** Unique among all sidebar sections: <plugin> or <plugin>.<name>. */
-  id: string;
-  component: ComponentType;
-}
 
 /** A colored indicator shown on a plugin pane's tab header (e.g. browser profile color). */
 export interface TabIndicator {
@@ -45,8 +39,17 @@ export interface PanelDef {
   component: ComponentType;
   /** The command that shows it (declared in backend/kernel/config/keybindings). */
   command?: string;
-  /** Default placement when the user has not moved this panel ('right' by default). */
-  defaultPlace?: 'right' | 'bottom';
+  /** Where the user may place it: the right sidebar and the dock unless it
+   * says. 'left' is a section of the left sidebar under the machines, which
+   * a panel opts into (Web Apps' one place). */
+  places?: readonly PanelPlace[];
+  /** Where it is until the user moves it: one of places ('right' when
+   * allowed, else the first, by default). */
+  defaultPlace?: PanelPlace;
+  /** Whether this window can show it (Web Apps: the desktop app's only);
+   * one that cannot is on no rail, dock or sidebar. A layout's pane may
+   * still name it: its body says it is not available here. */
+  available?(): boolean;
   /** Its header's actions, after its title: in the right sidebar and in
    * its pane's header when it is a pane. Actions that act on what its body
    * holds (a selection, a query, the tab shown) the body draws with
@@ -306,9 +309,14 @@ export interface PluginSettingsDef {
 export interface NewTabItem {
   id: string;
   title: MessageKey;
-  /** Shown in place of title's message when the item is the user's (a Web App's name). */
+  /** Shown in place of title's message when the item is the user's (a Web
+   * App's name) or a name of its own (an agent's). */
   label?: string;
   icon: IconComponent;
+  /** A kind of tab (a browser, a task manager): one row of tiles with the
+   * Terminal at the menu's top. The others (a chat's agents, the Web Apps)
+   * are listed under it, a group per plugin. */
+  kind?: boolean;
   /** Opens the tab on machine m, in the workspace with id `workspace`
    * (the one shown). */
   run(m: string, workspace: string): void | Promise<void>;
@@ -623,8 +631,6 @@ export interface PluginDef {
   /** A menu may request the editor's bounded selection while its registration is live. */
   selectionMenu?(capture: () => SelectionTarget | undefined): MenuEntry[];
   panels?: PanelDef[];
-  /** Collapsible sections rendered at the bottom of the left sidebar. */
-  sidebar?: SidebarSectionDef[];
   /** By kind; `panel` is the core's (a panel shown as a pane). */
   paneViews?: Record<string, PaneViewDef>;
   /** By command id. */

@@ -59,6 +59,27 @@ const text = (s: string) => new TextDecoder().decode(new TextEncoder().encode(s)
 const str = (b: Uint8Array) => new TextDecoder().decode(b);
 
 describe('terminal screen vectors', () => {
+  it('rebuilds a fresh frame and re-resolves styles without waiting for the program to write again', () => {
+    const t = term();
+    try {
+      t.writeText('\x1b[1;31mRed\x1b[0m\r\n界');
+      const first = frameOf(t);
+      const fresh = frameOf(t);
+      expect(fresh.lines).toEqual(first.lines);
+      expect(fresh.lines[0].fg[0]).toBe(ansi[1]);
+      fresh.dirty.clear();
+      t.setBoldIsBright(true);
+      t.update(fresh);
+      expect(fresh.lines[0].fg[0]).toBe(ansi[9]);
+      expect(fresh.dirty.has(0)).toBe(true);
+      fresh.dirty.clear();
+      expect(t.update(fresh)).toBe(false);
+      expect(fresh.dirty.size).toBe(0);
+    } finally {
+      t.dispose();
+    }
+  });
+
   for (const { input, text, resize, resized, steps } of screenVectors) {
     it(JSON.stringify([input, steps]), () => {
       for (const split of [true, false]) {

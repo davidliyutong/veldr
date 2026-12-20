@@ -29,8 +29,7 @@ export interface PixelRect {
 
 /** An explicit interior divider between two split siblings, in exact integer CSS pixels. */
 export interface PixelDivider {
-  /** Tree path from the split root (`false` = first child, `true` = second child). */
-  path: boolean[];
+  id: string;
   /** Split axis (`horizontal` splits left/right with a vertical divider; `vertical` splits top/bottom with a horizontal divider). */
   axis: L.Axis;
   /** Exact integer CSS pixel bounds of the visible interior divider line. */
@@ -61,7 +60,6 @@ export interface PaneCssRect {
   height: string;
 }
 
-const clampRatio = (ratio: number): number => (Number.isFinite(ratio) ? Math.min(0.9, Math.max(0.1, ratio)) : 0.5);
 const toIntSpan = (v: number): number => Math.max(0, Math.round(Number.isFinite(v) ? v : 0));
 
 /** Partitions an integer span into `[first, divider, second]` whose sum is
@@ -74,7 +72,7 @@ export function splitSpanPx(
   const span = toIntSpan(totalSpan);
   const div = Math.min(span, toIntSpan(dividerPx));
   const avail = span - div;
-  const r = clampRatio(ratio);
+  const r = L.clampRatio(ratio);
   let first = Math.round(avail * r);
   if (avail >= 2) {
     first = Math.max(1, Math.min(avail - 1, first));
@@ -97,18 +95,18 @@ export function computePixelLayout(root: L.Node, width: number, height: number, 
   const panes = new Map<string, PixelRect>();
   const dividers: PixelDivider[] = [];
 
-  const walk = (node: L.Node, area: PixelRect, path: boolean[]) => {
+  const walk = (node: L.Node, area: PixelRect) => {
     if (L.isLeaf(node)) {
       panes.set(L.paneKey(node)!, area);
       return;
     }
     if (!L.isSplit(node)) return;
-    const ratio = clampRatio(node.ratio);
+    const ratio = L.clampRatio(node.ratio);
     const [a, b] = node.children;
     if (node.split === 'horizontal') {
       const { first, divider, second } = splitSpanPx(area.w, ratio, div);
       dividers.push({
-        path,
+        id: node.id,
         axis: 'horizontal',
         x: area.x + first,
         y: area.y,
@@ -117,12 +115,12 @@ export function computePixelLayout(root: L.Node, width: number, height: number, 
         areaPx: area,
         ratio,
       });
-      walk(a, { x: area.x, y: area.y, w: first, h: area.h }, [...path, false]);
-      walk(b, { x: area.x + first + divider, y: area.y, w: second, h: area.h }, [...path, true]);
+      walk(a, { x: area.x, y: area.y, w: first, h: area.h });
+      walk(b, { x: area.x + first + divider, y: area.y, w: second, h: area.h });
     } else {
       const { first, divider, second } = splitSpanPx(area.h, ratio, div);
       dividers.push({
-        path,
+        id: node.id,
         axis: 'vertical',
         x: area.x,
         y: area.y + first,
@@ -131,12 +129,12 @@ export function computePixelLayout(root: L.Node, width: number, height: number, 
         areaPx: area,
         ratio,
       });
-      walk(a, { x: area.x, y: area.y, w: area.w, h: first }, [...path, false]);
-      walk(b, { x: area.x, y: area.y + first + divider, w: area.w, h: second }, [...path, true]);
+      walk(a, { x: area.x, y: area.y, w: area.w, h: first });
+      walk(b, { x: area.x, y: area.y + first + divider, w: area.w, h: second });
     }
   };
 
-  walk(root, { x: 0, y: 0, w: totalW, h: totalH }, []);
+  walk(root, { x: 0, y: 0, w: totalW, h: totalH });
   return { panes, dividers, width: totalW, height: totalH, dividerPx: div };
 }
 
@@ -164,7 +162,7 @@ export function ratioFromPointerPx(
   const avail = span - div;
   if (avail <= 0 || !Number.isFinite(pointerInContainerPx)) return 0.5;
   const offset = pointerInContainerPx - origin - div / 2;
-  return clampRatio(offset / avail);
+  return L.clampRatio(offset / avail);
 }
 
 /** CSS size along one axis for an integer pixel slice inside a container of

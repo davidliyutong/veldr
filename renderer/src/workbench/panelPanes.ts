@@ -8,11 +8,14 @@ import { commandWindow } from '@workspace/ui/window';
 // focused pane; the rest of the tab bar or another workspace: a tab of
 // its own), or by Open in Pane in its header (split beside the focused pane);
 // Move to Sidebar in the pane's header closes the pane and shows the panel
-// in the sidebar (or in the dock, where it is placed at the bottom).
+// where it is placed (the right sidebar, the dock or the left sidebar).
 //
 // A rail button dragged along the rail reorders its group (the right
 // sidebar's or the dock's); across the divider between them, or below the
 // last button while no panel is at the bottom, it places the panel there.
+// Dragged onto the left sidebar it becomes a section there, and a
+// section's header dragged among the sections or onto the rail moves it
+// the same way.
 
 import { trackDrag, type Box, type DragStart } from './drag';
 import { captureLayoutWrite } from './layoutTarget';
@@ -21,7 +24,7 @@ import { insertSlot, near } from './reorderDrag';
 import { actions, current } from '../actions';
 import { capturePlacement, whenLoaded } from '../actions/context';
 import { panelScopeKey, SIDEBAR } from '../state/panelInstance';
-import { orderRailItems, panelPlace, placeRailId, useStore, type PanelPlace } from '../state/store';
+import { orderRailItems, panelPlace, panelPlacement, placeRailId, useStore, type RailPlace, type UIState } from '../state/store';
 import { terms } from '../state/terms';
 import * as L from '../core/layout';
 import { activePanels, capturePanel, findPanel, panelPlugin, PANEL_VIEW } from '../plugin-host/registry';
@@ -43,11 +46,13 @@ function panelPaneHere(id: string, plugin?: string): string | undefined {
   return leaf && L.paneKey(leaf);
 }
 
-/** The sidebar, or the dock, no longer shows panel id (it went to a pane). */
+/** The sidebar, or the dock, no longer shows panel id (it went to a pane);
+ * its section in the left sidebar folds. */
 function leaveSidebar(id: string) {
   const s = useStore.getState();
   if (s.panel === id) s.setPanel(undefined);
   if (s.dock === id) s.setDock(undefined);
+  if (panelPlace(id, s.panelPlaces) === 'left') s.setPanelFolded(id, true);
 }
 
 /** Shows a panel where the user has it: its pane in the tab shown, else the
@@ -66,7 +71,9 @@ function captureSidebar(panel: PanelDef, m: string | undefined) {
   const place = panelPlace(panel.id);
   const pin = panelScopeKey(panel.id, SIDEBAR);
   const owner = capturePanel(m ?? '', panel);
-  const slot = place === 'bottom' ? 'dock' : 'panel';
+  // What its place shows: the panel of the right sidebar or the dock, or
+  // whether its section is folded.
+  const shows = (s: UIState) => (place === 'left' ? s.foldedPanels.includes(panel.id) : s[place === 'bottom' ? 'dock' : 'panel']);
   return () => {
     const now = useStore.getState();
     return (
@@ -74,7 +81,7 @@ function captureSidebar(panel: PanelDef, m: string | undefined) {
       now.machineId === m &&
       panelPlace(panel.id) === place &&
       now.panelScopes[pin] === source.panelScopes[pin] &&
-      now[slot] === source[slot]
+      shows(now) === shows(source)
     );
   };
 }
@@ -146,7 +153,9 @@ export function droppedPanel(l: L.Layout, leaf: L.PluginLeaf, tg: DropTarget, ex
 }
 
 type PanelDragHit =
-  { kind: 'rail'; place: PanelPlace; index: number; box: Box; groupIds: string[] } | { kind: 'workspace'; target: DropTarget };
+  | { kind: 'rail'; place: RailPlace; index: number; box: Box; groupIds: string[] }
+  | { kind: 'left'; index: number; box: Box; groupIds: string[] }
+  | { kind: 'workspace'; target: DropTarget };
 
 /** How far below the last rail button the pointer goes to place a panel at
  * the bottom while none is there (no divider to cross yet). */
@@ -158,11 +167,11 @@ export const RAIL_BOTTOM_ZONE = 16;
 export function railDropAt(rail: Element | null, id: string, x: number, y: number): Extract<PanelDragHit, { kind: 'rail' }> | undefined {
   const all = near(rail, '.rail-button[data-panel]', 'data-panel', x, y, 'y');
   if (!rail || !all || !all.boxes.length) return undefined;
-  const placeOfButton = (pid: string): PanelPlace =>
+  const placeOfButton = (pid: string): RailPlace =>
     rail.querySelector(`.rail-group[data-place="bottom"] .rail-button[data-panel="${CSS.escape(pid)}"]`) ? 'bottom' : 'right';
   const divider = rail.querySelector('.rail-divider')?.getBoundingClientRect();
   const last = all.boxes[all.boxes.length - 1];
-  const place: PanelPlace = divider
+  const place: RailPlace = divider
     ? y < divider.top + divider.height / 2
       ? 'right'
       : 'bottom'
@@ -189,52 +198,88 @@ export function railDropAt(rail: Element | null, id: string, x: number, y: numbe
   return slot ? { kind: 'rail', place, index: slot.index, box: slot.box, groupIds: ids } : undefined;
 }
 
-/** Starts tracking a possible drag of a panel (its rail button or title)
- * onto the panes of the machine shown, or along the right rail to reorder it. */
-export function startPanelDrag(ev: DragStart, panel: PanelDef, o: { fromRail?: boolean } = {}) {
+/** Where a panel dragged to (x, y) over the left sidebar would go: a slot
+ * among its sections (beside one, or after the last while the pointer is
+ * elsewhere over the sidebar), or none when it would stay where it is. */
+export function leftDropAt(sidebar: Element | null, id: string, x: number, y: number): Extract<PanelDragHit, { kind: 'left' }> | undefined {
+  const r = sidebar?.getBoundingClientRect();
+  if (!sidebar || !r || !r.width || x < r.left || x > r.right || y < r.top || y > r.bottom) return undefined;
+  const list = sidebar.querySelector('.sidebar-panels');
+  const sections = [...(list?.querySelectorAll<HTMLElement>('[data-panel-section]') ?? [])];
+  const ids = sections.map((el) => el.dataset.panelSection!);
+  const from = ids.indexOf(id);
+  const hit = near(list, '[data-panel-section]', 'data-panel-section', x, y, 'y');
+  if (hit?.boxes.length) {
+    // From elsewhere any slot moves it (insertSlot's -2: none is its own).
+    const slot = insertSlot(hit.boxes, from < 0 ? -2 : from, x, y, 'y');
+    return slot ? { kind: 'left', index: slot.index, box: slot.box, groupIds: ids } : undefined;
+  }
+  if (from >= 0) return undefined;
+  // After the last section: a bar at the sidebar's bottom edge, where the sections are.
+  return {
+    kind: 'left',
+    index: ids.length,
+    groupIds: ids,
+    box: { left: r.left, top: r.bottom - RAIL_BOTTOM_ZONE / 2 - 1, width: r.width, height: 2 },
+  };
+}
+
+/** Starts tracking a possible drag of a panel (its rail button, its title or
+ * its left section's header) onto the panes of the machine shown, or with
+ * placing among the places: along the rail, or onto the left sidebar. */
+export function startPanelDrag(ev: DragStart, panel: PanelDef, o: { placing?: boolean } = {}) {
   const s = useStore.getState();
   const m = s.machineId;
   const plugin = panelPlugin(panel);
   if (!plugin) return;
   const source = captureSidebar(panel, m);
   const writable = m ? captureLayoutWrite(m) : () => false;
-  if (!source() || (!o.fromRail && !writable())) return;
+  if (!source() || (!o.placing && !writable())) return;
   const existing = panelPaneHere(panel.id, plugin.id);
   const home = existing ? current()?.ws?.id : undefined;
   const canDrop = () => writable() && (!existing || current()?.ws?.id === home) && panelPaneHere(panel.id, plugin.id) === existing;
   trackDrag<PanelDragHit>(ev, {
     label: t(panel.title),
-    // Across the divider it says where the panel goes.
-    ghost: (hit) => ({
-      label:
-        hit?.kind === 'rail' && hit.place !== panelPlace(panel.id)
-          ? t(hit.place === 'bottom' ? 'plugins.dragToBottom' : 'plugins.dragToRight', { name: t(panel.title) })
-          : t(panel.title),
-    }),
+    // Across the divider, or onto the left sidebar, it says where the panel goes.
+    ghost: (hit) => {
+      const to = hit?.kind === 'rail' ? hit.place : hit?.kind === 'left' ? 'left' : undefined;
+      const key = to === 'left' ? 'plugins.dragToLeft' : to === 'bottom' ? 'plugins.dragToBottom' : 'plugins.dragToRight';
+      return { label: to && to !== panelPlace(panel.id) ? t(key, { name: t(panel.title) }) : t(panel.title) };
+    },
     find: (x, y) => {
       if (!source()) return;
-      if (o.fromRail) {
-        const rail = commandWindow()?.document.querySelector('.panel-rail');
-        if (near(rail, '.rail-button[data-panel]', 'data-panel', x, y, 'y')) return railDropAt(rail, panel.id, x, y);
+      if (o.placing) {
+        // Among the places it may go (PanelDef.places).
+        const { allowed } = panelPlacement(panel.id);
+        const doc = commandWindow()?.document;
+        const rail = doc?.querySelector('.panel-rail') ?? null;
+        if (near(rail, '.rail-button[data-panel]', 'data-panel', x, y, 'y')) {
+          const hit = railDropAt(rail, panel.id, x, y);
+          return hit && allowed.includes(hit.place) ? hit : undefined;
+        }
+        const left = allowed.includes('left') ? leftDropAt(doc?.querySelector('.sidebar') ?? null, panel.id, x, y) : undefined;
+        if (left) return left;
       }
       if (!m || !canDrop()) return undefined;
       const tg = dropTargetAt(m, x, y, { pane: existing });
       return tg ? { kind: 'workspace', target: tg } : undefined;
     },
     marker: (hit) => {
-      if (hit.kind === 'rail') return { box: hit.box, zone: 'slot' };
+      if (hit.kind !== 'workspace') return { box: hit.box, zone: 'slot' };
       return dropMarker(sided(hit.target));
     },
-    // Along the rail the ghost says where it goes.
+    // Among the places the ghost says where it goes.
     describe: (hit) =>
-      hit.kind === 'rail' ? undefined : t(hit.target.kind === 'pane' || hit.target.kind === 'tab' ? 'drop.openInPane' : 'drop.openNewTab'),
+      hit.kind !== 'workspace'
+        ? undefined
+        : t(hit.target.kind === 'pane' || hit.target.kind === 'tab' ? 'drop.openInPane' : 'drop.openNewTab'),
     drop: async (hit) => {
-      if (!source() || (o.fromRail && useStore.getState().hiddenRailPanels.includes(panel.id))) return;
-      if (hit.kind === 'rail') {
+      if (!source() || (o.placing && useStore.getState().hiddenRailPanels.includes(panel.id))) return;
+      if (hit.kind !== 'workspace') {
         const cur = useStore.getState();
         const fullIds = orderRailItems(activePanels(), cur.railOrder).map((p) => p.id);
         cur.setRailOrder(placeRailId(fullIds, hit.groupIds, panel.id, hit.index));
-        cur.setPanelPlace(panel.id, hit.place);
+        cur.setPanelPlace(panel.id, hit.kind === 'left' ? 'left' : hit.place);
         return;
       }
       if (!m || !canDrop()) return;

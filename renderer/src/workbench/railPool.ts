@@ -4,11 +4,11 @@
 // through the group of the panel shown last.
 import type { PanelDef } from '../plugin-host/api';
 import { activePanels } from '../plugin-host/registry';
-import { orderRailItems, panelPlace, useStore, type PanelPlace } from '../state/store';
+import { orderRailItems, panelPlace, useStore, type RailPlace } from '../state/store';
 
 /** The tools a group of the rail shows (those at the right, or at the
  * bottom), or every one of the group when the user hid them all. */
-export function railPool(place: PanelPlace = 'right'): PanelDef[] {
+export function railPool(place: RailPlace = 'right'): PanelDef[] {
   const s = useStore.getState();
   const ordered = orderRailItems(activePanels(s.machineId), s.railOrder).filter((p) => panelPlace(p.id, s.panelPlaces) === place);
   const visible = ordered.filter((p) => !s.hiddenRailPanels.includes(p.id));
@@ -24,8 +24,8 @@ export const dockPanel = (pool: PanelDef[]): string | undefined => (pool.find((p
 
 /** The group a swipe steps through: the one a panel was shown in last,
  * unless it has none. */
-export function swipePlace(): PanelPlace {
+export function swipePlace(): RailPlace {
   const last = useStore.getState().lastPlace;
-  const other: PanelPlace = last === 'bottom' ? 'right' : 'bottom';
+  const other: RailPlace = last === 'bottom' ? 'right' : 'bottom';
   return railPool(last).length > 0 || railPool(other).length === 0 ? last : other;
 }

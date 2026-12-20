@@ -3,8 +3,8 @@
 // checks the same owner even after the result has been copied.
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
-import { uniq, type FileSession, type Found, type Proc, type ResolutionResult } from './common.ts';
+import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { mtimeOf, uniq, type Candidate, type Found, type Proc, type ResolutionResult } from './common.ts';
 import type { Resolver } from './sessions.ts';
 
 export interface ArgvFlagSpec {
@@ -98,16 +98,31 @@ export function sessionLock(target: string, roots: readonly string[]): string {
   return validSessionId(id) && roots.includes(posix.dirname(target)) ? id : '';
 }
 
-export function heldSession(id: string, ownerPid: number): FileSession {
-  return { id, ownerPid, source: SessionFrom.FD };
-}
+/** Consider the whole foreground job. A launcher can have several children
+ * holding different roots. The most recent one is only a suggestion. */
+export class HeldSessions {
+  private readonly roots = new Map<string, { ownerPid: number; modified: number }>();
+  private readonly children = new Set<string>();
 
-export function newestHeld(files: ReadonlyMap<string, number>, ownerPid: number): FileSession | null {
-  let best = '';
-  let at = -Infinity;
-  for (const [id, mtime] of files) if (mtime > at || (mtime === at && id > best)) [best, at] = [id, mtime];
-  if (!best) return null;
-  return { id: best, ownerPid, source: files.size === 1 ? SessionFrom.FD : SessionFrom.Recent };
+  add(id: string, ownerPid: number, modified: number, parent = ''): void {
+    if (parent) {
+      this.children.add(id);
+      if (!validSessionId(parent)) return;
+      id = parent;
+    }
+    const before = this.roots.get(id);
+    if (!before || modified > before.modified) this.roots.set(id, { ownerPid, modified });
+  }
+
+  result(): ResolutionResult | null {
+    for (const id of this.children) this.roots.delete(id);
+    const best = [...this.roots].sort(([a, x], [b, y]) => y.modified - x.modified || (a < b ? 1 : -1))[0];
+    if (!best) return null;
+    const found = { id: best[0], ownerPid: best[1].ownerPid };
+    return this.roots.size === 1
+      ? { status: 'resolved', found: { ...found, source: SessionFrom.FD } }
+      : { status: 'resolved', found: { ...found, source: SessionFrom.Recent }, seen: [...this.roots.keys()] };
+  }
 }
 
 type FileMatcher = (target: string, roots: readonly string[]) => string;
@@ -118,35 +133,32 @@ export async function heldLog(
   pid: number,
   signal: AbortSignal,
   match: FileMatcher,
-): Promise<FileSession | null> {
+): Promise<ResolutionResult | null> {
   if (!r.procs.readsFiles || signal.aborted) return null;
   const roots = await sessionDirs(r, homes, 'sessions');
-  const read = async (owner: number) => {
+  const held = new HeldSessions();
+  for (const owner of await r.candidates(pid)) {
+    if (signal.aborted) return null;
     for (const target of (await r.procs.fds(owner)) ?? []) {
       const id = match(target, roots);
-      if (id) return heldSession(id, owner);
+      if (!id) continue;
+      const st = await r.files.lstat(target);
+      held.add(id, owner, st ? mtimeOf(st) : 0);
     }
-    return null;
-  };
-  if (signal.aborted) return null;
-  const direct = await read(pid);
-  if (direct || signal.aborted) return direct;
-  for (const child of await r.candidates(pid)) {
-    if (signal.aborted) break;
-    if (child === pid) continue;
-    const found = await read(child);
-    if (found) return found;
   }
-  return null;
+  return held.result();
 }
 
-export async function stampHeldLog(r: Resolver, homes: string[], last: Found, match: FileMatcher, out: string[]): Promise<boolean> {
-  if (last.source !== SessionFrom.FD || !r.procs.readsFiles) return false;
+export async function stampHeldLog(
+  r: Resolver,
+  homes: string[],
+  pid: number,
+  last: Found,
+  match: FileMatcher,
+  out: string[],
+): Promise<boolean> {
   const roots = await sessionDirs(r, homes, 'sessions');
-  const files = (await r.procs.fds(last.ownerPid))?.filter((path) => !!match(path, roots));
-  if (!files?.length) return false;
-  out.push(...files.sort());
-  return true;
+  return stampHeldFiles(r, last, pid, async (owner) => ((await r.procs.fds(owner)) ?? []).filter((path) => !!match(path, roots)), out);
 }
 
 /** Stamps held session files (locks/rollouts/dbs) for drivers that track
@@ -159,21 +171,26 @@ export async function stampHeldFiles(
   heldFiles: (ownerPid: number) => Promise<string[]>,
   out: string[],
 ): Promise<boolean> {
-  if (!r.procs.readsFiles) return false;
-  const held = (await heldFiles('ownerPid' in last ? last.ownerPid : pid)).sort();
-  for (const f of held) {
-    out.push(`${f}\n`);
-    if (last.source === SessionFrom.Recent) await r.stampFile(out, f);
+  if (!r.procs.readsFiles || pid <= 0) return false;
+  const before = out.length;
+  for (const owner of await r.candidates(pid)) {
+    for (const f of (await heldFiles(owner)).sort()) {
+      out.push(`${owner}:${f}\n`);
+      if (last.source === SessionFrom.Recent) await r.stampFile(out, f);
+    }
   }
-  return held.length > 0 && (last.source === SessionFrom.FD || last.source === SessionFrom.Recent);
+  return out.length > before && (last.source === SessionFrom.FD || last.source === SessionFrom.Recent);
 }
 
 // A resumed process can have only stale matches. Even a single one needs
 // the user's choice unless it was written since the process started.
-export function byStartTime(fresh: readonly string[], resumed: number): ResolutionResult {
-  if (fresh.length === 1) return { status: 'resolved', found: { id: fresh[0]!, source: SessionFrom.Start } };
-  const candidates = fresh.length || resumed;
-  return candidates ? { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates } : { status: 'none', found: null };
+export function byStartTime(rows: readonly Candidate[], resumed: boolean): ResolutionResult {
+  const seen = rows.filter((c) => c.reason === CandidateReason.Active).map((c) => c.id);
+  if (seen.length === 1) return { status: 'resolved', found: { id: seen[0]!, source: SessionFrom.Start }, seen };
+  const candidates = seen.length || (resumed ? rows.length : 0);
+  return candidates
+    ? { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates, seen }
+    : { status: 'none', found: null, seen };
 }
 
 export function withoutMatch(r: Resolver, kind: string, p: Proc): ResolutionResult {

@@ -33,9 +33,7 @@ import { useWindow } from '@workspace/ui/window';
 // - Strict ambiguity rule: NEVER guesses or fetches a transcript when the
 //   terminal's session is ambiguous; offers the machine's candidates to
 //   choose from instead (SessionPicker.tsx), in the curtain, never as a
-//   dialog. A session matched by a heuristic or chosen by the user shows how
-//   in the header, where a click chooses another; one declined (none of
-//   them) and one not found yet offer the choice in their notices.
+//   dialog. Recommendations stay inside the picker until confirmed.
 import { AlertTriangle, ChevronDown, MessagesSquare, X } from 'lucide-react';
 import {
   memo,
@@ -56,8 +54,8 @@ import {
   agentOf,
   agentStatus,
   confirmedAgentSession,
+  agentBinding,
   isAmbiguousSession,
-  isCorrectableSession,
   isDeclinedSession,
 } from '@workspace/terminal/agent';
 import { paneHandle } from '@workspace/terminal/panes';
@@ -209,7 +207,8 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
   const ambiguous = isAmbiguousSession(record);
   const declined = isDeclinedSession(record);
   const confirmed = confirmedAgentSession(record);
-  const correctable = !!confirmed && isCorrectableSession(record);
+  const binding = agentBinding(record);
+  const suggested = binding.state === 'suggested' ? binding.ref.id : undefined;
   // The user asked to choose the session (Change, Choose Session); a
   // choice, a cancel or another session from the machine ends it.
   const [picking, setPicking] = useState(false);
@@ -648,14 +647,8 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
               <AgentIcon kind={agent} />
               <span className="tp-bar-title">{agentTitle}</span>
               <Badge>{t('terminalPreview.badge')}</Badge>
-              {correctable && !picking && (
-                <Tooltip
-                  content={
-                    confirmed.source === 'user'
-                      ? t('terminalPreview.session.chosenTitle')
-                      : t('terminalPreview.session.matchedTitle', { agent: agentTitle })
-                  }
-                >
+              {confirmed?.source === 'user' && !picking && (
+                <Tooltip content={t('terminalPreview.session.chosenTitle')}>
                   <button
                     type="button"
                     className="tp-session-chip"
@@ -663,8 +656,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
                     tabIndex={-1}
                     onClick={() => setPicking(true)}
                   >
-                    {confirmed.source === 'user' ? t('terminalPreview.session.chosen') : t('terminalPreview.session.matched')} ·{' '}
-                    {t('terminalPreview.session.change')}
+                    {t('terminalPreview.session.chosen')} · {t('terminalPreview.session.change')}
                   </button>
                 </Tooltip>
               )}
@@ -699,12 +691,14 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
           <div className="tp-body">
             {ambiguous || picking ? (
               <SessionPicker
-                key={JSON.stringify([m, terminal, agent, runningProgram(record)])}
+                key={JSON.stringify([m, terminal, agent, runningProgram(record), suggested])}
                 routes={routes}
                 m={m}
                 terminal={terminal}
                 agentTitle={agentTitle}
                 current={confirmed?.session}
+                suggested={suggested}
+                textMatch={binding.state === 'suggested' && binding.source === 'text'}
                 intro={ambiguous ? 'ambiguous' : 'change'}
                 onCancel={ambiguous ? undefined : () => setPicking(false)}
                 onChosen={() => setPicking(false)}

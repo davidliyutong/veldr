@@ -43,10 +43,14 @@ import {
   soleLeaf,
   workspaceTitle,
   setRatio,
+  selectedTab,
+  isSplit,
+  sharedLayout,
   splitFocused,
   splitPane,
   swapPanes,
   tabPanes,
+  type Node,
   type Axis,
   type Layout,
   type Leaf,
@@ -60,6 +64,7 @@ interface LayoutVector {
   input: unknown;
   ops: Array<Record<string, unknown>>;
   changed: boolean;
+  localOnly?: boolean;
   expected: unknown;
   /** The workspaces' names as shown (workspaceTitle), with home as the
    * machine's home directory. */
@@ -118,8 +123,11 @@ function applyOp(layout: Layout, op: Record<string, unknown>): Layout {
       return setTerminalFields(layout, s('terminal'), op.fields as Record<string, unknown>);
     case 'prune':
       return pruneLayout(layout, new Set(op.live as string[]));
-    case 'setRatio':
-      return setRatio(layout, op.path as boolean[], n('ratio'));
+    case 'setRatio': {
+      let node = selectedTab(layout)?.root;
+      for (const second of op.path as boolean[]) node = node && isSplit(node) ? node.children[second ? 1 : 0] : undefined;
+      return setRatio(layout, node && isSplit(node) ? node.id : 'missing', n('ratio'));
+    }
     case 'focus':
       return focusPane(layout, s('terminal') ?? s('pane'));
     case 'swap':
@@ -139,6 +147,22 @@ function applyOp(layout: Layout, op: Record<string, unknown>): Layout {
   throw new Error(`unknown op ${String(op.op)}`);
 }
 
+// Operation vectors describe the view independently of generated identities.
+function viewWithIds(value: unknown) {
+  const view = structuredClone(value) as Layout;
+  const visit = (node: Node) => {
+    if (!isSplit(node)) return;
+    node.id ??= expect.any(String);
+    node.children.forEach(visit);
+  };
+  for (const workspace of view.workspaces)
+    for (const tab of workspace.tabs) {
+      tab.id ??= expect.any(String);
+      visit(tab.root);
+    }
+  return view;
+}
+
 describe('layout', () => {
   it('has vectors', () => {
     expect(Object.keys(vectors).length).toBeGreaterThan(5);
@@ -150,10 +174,11 @@ describe('layout', () => {
       const before = JSON.stringify(input);
       const result = vector.ops.reduce(applyOp, input);
       expect(JSON.stringify(input)).toBe(before); // arguments never change
-      expect(result).toEqual(vector.expected);
-      expect(sameLayout(result, parseLayout(vector.expected))).toBe(true);
+      expect(result).toEqual(viewWithIds(vector.expected));
+      if (vector.localOnly) expect(sharedLayout(result)).toEqual(vector.input);
       expect(sameLayout(input, result)).toBe(!vector.changed);
-      // The document reads back as the same layout.
+      // The view and its independently serialized structure both round-trip.
+      expect(sharedLayout(parseLayout(sharedLayout(result)))).toEqual(sharedLayout(result));
       expect(sameLayout(parseLayout(JSON.parse(JSON.stringify(result))), result)).toBe(true);
       if (vector.titles) expect(result.workspaces.map((w) => workspaceTitle(w, vector.titles!.home))).toEqual(vector.titles.names);
     });
@@ -168,7 +193,7 @@ describe('layout', () => {
     for (const value of [
       'broken',
       {},
-      { version: 3, workspaces: [] },
+      { version: 4, workspaces: [] },
       { version: 2, tabs },
       { tabs: [null] },
       { workspaces: [{ id: 'w' }] },
@@ -184,7 +209,7 @@ describe('layout', () => {
 
   it('compares layouts as documents and makes workspace ids', () => {
     const a = parseLayout({ selected: 0, version: 2, workspaces: [] });
-    expect(sameLayout(a, { workspaces: [], selected: 0, version: 2 })).toBe(true);
+    expect(sameLayout(a, { workspaces: [], selected: 0 })).toBe(true);
     expect(sameLayout(a, { ...a, extra: 1 })).toBe(false);
     expect(sameLayout(emptyLayout, parseLayout('nonsense'))).toBe(true);
     const id = newId();

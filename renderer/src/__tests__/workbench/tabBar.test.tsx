@@ -33,7 +33,7 @@ import { FakeHub, settle } from '../fakeTerms';
 const fsModule = 'node:fs';
 const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string, enc: 'utf8'): string };
 
-const tab = (term: string, more: Partial<L.Tab> = {}): L.Tab => ({ root: { terminal: term }, focused: term, ...more });
+const tab = (term: string, more: Partial<L.Tab> = {}): L.Tab => ({ id: term, root: { terminal: term }, focused: term, ...more });
 
 let hub: FakeHub;
 const ui = withTestRoot();
@@ -101,9 +101,11 @@ describe('the tab bar', () => {
     expect($('.tabs')!.classList.contains('ui-flow')).toBe(false);
     expect($('.tabbar')!.hasAttribute('data-wrap')).toBe(false);
     expect(rule('.tabs')).toContain('overflow-x: auto');
-    expect(rule('.tabs > .tab')).toContain('flex: none');
-    // The tablist holds the tabs alone; New Tab and All Tabs follow it.
-    expect([...$('.tabs')!.children].every((c) => c.getAttribute('role') === 'tab')).toBe(true);
+    // The tablist holds the tabs alone and draws no box: they are the strip's items.
+    expect(rule('.tabs-list')).toContain('display: contents');
+    expect(rule('.tabs-list > .tab')).toContain('flex: none');
+    expect([...$('[role="tablist"]')!.children].every((c) => c.getAttribute('role') === 'tab')).toBe(true);
+    // One line: New Tab and All Tabs follow the strip, in sight while it scrolls.
     expect($('.tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
     expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
   });
@@ -118,9 +120,10 @@ describe('the tab bar', () => {
       expect(rule('.tabbar[data-wrap]')).toContain('height: auto');
       expect(rule('.tabbar[data-wrap] .tabs')).toContain('height: auto');
       expect(rule('.tabbar[data-wrap] .tabs')).toContain('overflow: visible');
-      // The tabs, New Tab and All Tabs are where they were.
+      // New Tab follows the last tab, in the strip's last row; All Tabs stays at the bar's end.
       expect(tabs()).toHaveLength(4);
-      expect($('.tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
+      expect($('.tabs > [role="tablist"] + .tabbar-new [data-new-tab]')).not.toBeNull();
+      expect($('.tabs + .tabbar-new')).toBeNull();
       expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
     } finally {
       await act(async () => useSettings.setState({ values: {} }));
@@ -190,7 +193,7 @@ describe('the tab bar', () => {
     expect(item('logs').icon).toBeFalsy();
     await act(async () => item('logs').run!());
     await act(settle);
-    expect(hub.layout('m')!.workspaces[0].selected).toBe(3);
+    expect(hub.model.layout('m')!.workspaces[0].selected).toBe(3);
   });
 
   it('offers New Tab, Undo Close and Close All Tabs on its empty area, which leaves the pinned tabs', async () => {
@@ -208,7 +211,7 @@ describe('the tab bar', () => {
       closeAll.run!();
       await settle();
     });
-    expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.name ?? x.focused)).toEqual(['notes']);
+    expect(hub.model.layout('m')!.workspaces[0].tabs.map((x) => x.name ?? x.focused)).toEqual(['notes']);
     // A tab's own right click is its menu, not the empty area's.
     act(() => closeMenu(false));
     await act(async () =>
@@ -252,12 +255,12 @@ describe('the tab bar', () => {
     // and t4 to index 1, displacing t1 to index 2 and t2 to index 3.
     await act(async () => {
       hub.model.mutate('m', (l) => L.moveTab(l, 'wwwwwwww', 3, 0));
-      expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4', 't1', 't2']);
+      expect(hub.model.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4', 't1', 't2']);
       // Click t1's already-rendered close button: must close t1 (not pinned t3, which now sits at index 0).
       closeT1.click();
       await settle();
     });
-    expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4', 't2']);
+    expect(hub.model.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4', 't2']);
 
     // Now t2 is rendered at index 2 and t4 at index 1. Move t2 to index 1 (displacing t4 into index 2)
     // and middle-click t2's already-rendered tab element before React commits: must close t2, not t4.
@@ -265,10 +268,10 @@ describe('the tab bar', () => {
     expect(tabT2.dataset.tabPane).toBe('t2');
     await act(async () => {
       hub.model.mutate('m', (l) => L.moveTab(l, 'wwwwwwww', 2, 1));
-      expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't2', 't4']);
+      expect(hub.model.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't2', 't4']);
       tabT2.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }));
       await settle();
     });
-    expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4']);
+    expect(hub.model.layout('m')!.workspaces[0].tabs.map((x) => x.focused)).toEqual(['t3', 't4']);
   });
 });

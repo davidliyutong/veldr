@@ -44,7 +44,6 @@ import { activeNamespace, hubScope, isSelected, samePushTarget } from '../state/
 import { useMobileStore } from '../state/mobileStore.ts';
 import { samePairing, type HubPairingRecord, type MobileNamespaceStore } from '../storage/index.ts';
 import { directoryPayload, QrPairingError } from '../../../backend/shared/cloud/clientPair.ts';
-import { LOCAL_ACCOUNT_ID } from '../storage/index.ts';
 import { customHubName, hubKeyFingerprint } from '../model/hubName.ts';
 import { canAttemptConnect, preferredPairing, writeLastChosenHubId } from './helpers.ts';
 import { useConnectionId } from './context.ts';
@@ -72,7 +71,7 @@ export interface UsePairingAndAuthDeps {
   readonly setNotifyPerm: (perm: LocalNotificationPermission) => void;
   readonly loadPairings: (accountId: string | null) => Promise<HubPairingRecord[]>;
   readonly disconnectActiveHub: (userInitiated?: boolean) => void;
-  readonly revokeCloudPairing: (pairing: HubPairingRecord) => Promise<boolean>;
+  readonly revokePairing: (pairing: HubPairingRecord) => Promise<boolean>;
   readonly connectToHub: (pairing: HubPairingRecord, opts?: { readonly isReconnect?: boolean }) => Promise<void>;
 }
 
@@ -348,8 +347,8 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
 
   const effectiveVapidPublicKey = vapidPublicKey ?? cloudInfo?.vapid_public_key ?? null;
 
-  /** Cloud removal must be acknowledged before purging local state, unless
-   * the user explicitly elects to forget the device here only. */
+  /** The Hub must confirm it revoked this phone before the local state goes,
+   * unless the user explicitly elects to forget the pairing here only. */
   const handleRemovePairing = async (pairing: HubPairingRecord, localOnly = false) => {
     const { hubId } = pairing;
     // The stored record: the Service Worker may have renewed its routing id.
@@ -361,10 +360,10 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     };
     const selected = () => listed() && isSelected(useMobileStore.getState(), pairing);
     if (!listed()) return;
-    const remote = pairing.accountId !== LOCAL_ACCOUNT_ID && !localOnly;
-    if (remote && !(await deps.revokeCloudPairing(stored))) return 'unconfirmed' as const;
+    if (!localOnly && !(await deps.revokePairing(stored))) return 'unconfirmed' as const;
     if (!listed()) return;
-    const hubTold = remote || (!!stored.pushRoutingId && selected() && connectedTo(hubId) && (await clearHubTarget(ops)));
+    // A revoked device's push target goes with it.
+    const hubTold = !localOnly || (!!stored.pushRoutingId && selected() && connectedTo(hubId) && (await clearHubTarget(ops)));
     const removed = await storage.purgeHubNamespace(pairing);
     if (!removed) return;
     if (selected()) {

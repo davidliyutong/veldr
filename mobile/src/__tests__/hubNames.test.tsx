@@ -368,7 +368,12 @@ describe('actions of unknown outcome', () => {
     client.attachLink(fake.link);
     const approval = client.call('chat.approve', { machineId: 'm1', chatId: 'c_9f2a', approvalId: 'toolu_01ABCDEF' });
     const answer = client.call('chat.answer', { machineId: 'm1', chatId: 'c_9f2a', questionId: 'q_77', answers: {} });
-    const choice = client.call('agents.choose', { machineId: 'm1', terminal: 't4', session: '0b7c6f1e-2f5a-4c1d-9e8b-1a2b3c4d5e6f' });
+    const choice = client.call('agents.choose', {
+      generation: 'g',
+      machineId: 'm1',
+      terminal: 't4',
+      session: '0b7c6f1e-2f5a-4c1d-9e8b-1a2b3c4d5e6f',
+    });
     for (const p of [approval, answer, choice]) p.promise.catch(() => {});
     fake.disconnect();
     await Promise.resolve();

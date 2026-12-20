@@ -2,6 +2,7 @@
 // unified attachment phase transitions, timeout/detach late-response isolation,
 // re-attach generation isolation, and channel close cleanup.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FrameKind, deltaPayload, encodeFrame } from '@workspace/terminal/protocol';
 import { ACK_FRAME_MS, CHANNEL_CLOSED, COMMAND_SUB_IDLE_MS, ChatChannel, TermChannel, type HubChannelHost } from '../ops/hubChannels.ts';
 import { HubOpError, LinkLostError, type MobileOpEventName } from '../ops/hubTypes.ts';
 import type { HublinkChannel } from '../transport/bridge.ts';
@@ -69,6 +70,30 @@ describe('TermChannel attachment lifecycle & late responses', () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('binds the terminal epoch synchronously and preserves ordered frame payloads in the same read', async () => {
+    const { host, json, hub, events } = createChannelHarness();
+    const term = new TermChannel(host, 5_000, 1_000);
+    const sync = { epoch: 'epoch', seq: '9007199254740993' };
+    const display = { bg: '#152839', cell: [9, 16] as [number, number] };
+    const attached = term.attach('m1', 't1', 100, 25, 40, sync, display);
+    await vi.advanceTimersByTimeAsync(0);
+    hub({ t: 'backend', m: 'm1', state: 'ready' });
+    await vi.advanceTimersByTimeAsync(0);
+    const req = json().find((m) => m.t === 'attach')!;
+    expect(req.sync).toEqual(sync);
+    expect(req.display).toEqual(display);
+    const data = deltaPayload(BigInt(sync.seq) + 1n, { cols: 100, rows: 25 });
+    hub({ t: 'attached', rid: req.rid, s: 7, epoch: sync.epoch });
+    hub(encodeFrame(7, FrameKind.Grid, data));
+    expect(events.slice(-2)).toMatchObject([
+      { event: 'terminal.attached', data: { s: 7, epoch: sync.epoch } },
+      { event: 'terminal.output', data: { s: 7, kind: FrameKind.Grid, data } },
+    ]);
+    await expect(attached).resolves.toMatchObject({ stream: 7 });
+    await term.facts(7, { bg: '#ffffff' });
+    expect(json().at(-1)).toEqual({ t: 'facts', s: 7, display: { bg: '#ffffff' } });
   });
 
   it('ignores duplicate attached messages for a live stream without detaching it', async () => {

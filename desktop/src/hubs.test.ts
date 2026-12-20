@@ -1605,7 +1605,7 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   );
 
   // ui-owned routes MUST go to local built-in Hub (rewritten to APP_ORIGIN).
-  for (const path of ['/api/ui', '/api/ui/new', '/api/ui/settings', '/api/ui/config', '/api/ui/keybindings', '/api/ui/web-apps']) {
+  for (const path of ['/api/ui', '/api/ui/new', '/api/ui/settings', '/api/ui/config', '/api/ui/keybindings', '/api/ui/capabilities']) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(res.status, 200, `expected 200 for ${path}`);
     const body = (await res.json()) as { hub: string; path: string };

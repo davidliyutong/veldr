@@ -838,7 +838,7 @@ describe('command palette', () => {
 
 describe('settings tab', () => {
   let hub: FakeHub;
-  const tab = (t: string) => ({ root: { terminal: t }, focused: t });
+  const tab = (t: string) => ({ id: t, root: { terminal: t }, focused: t });
   const settingsTab = () => q('.tabbar [data-nav="settings"]');
   const shownTabs = () => qa('.tabbar .tab.active').map((e) => e.dataset.nav);
   const selected = () => useTerms.getState().machines.local?.layout?.workspaces[0].selected;
@@ -876,8 +876,8 @@ describe('settings tab', () => {
   it("is a tab of this browser after the layout's, shown in place of its selected tab, which stays mounted", async () => {
     expect(settingsTab()).toBeNull();
     await open({ page: 'terminal' });
-    // After the layout's tabs, last of the strip (New Tab follows it).
-    const bar = [...q('.tabbar .tabs')!.children] as HTMLElement[];
+    // After the layout's tabs, last of the list (New Tab follows it).
+    const bar = [...q('.tabbar [role="tablist"]')!.children] as HTMLElement[];
     expect(bar.map((e) => e.dataset.nav ?? e.className)).toEqual([expect.any(String), expect.any(String), 'settings']);
     expect(q('.tabbar .tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
     expect(settingsTab()!.textContent).toBe('Settings');

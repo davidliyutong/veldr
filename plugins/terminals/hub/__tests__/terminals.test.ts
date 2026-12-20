@@ -22,6 +22,34 @@ afterEach(async () => {
 const kind = (m: Record<string, unknown>) => errKind(m);
 
 describe('protocol', () => {
+  test('only shared structure can replace the layout, including when a stale client has the current revision', async () => {
+    const r = await start();
+    const c = await r.client();
+    await c.ready();
+    const view = { id: 'v', plugin: 'sample', kind: 'custom', focused: 'editor', selected: 3, ratio: 0.25 };
+    const root = { id: 'pair', split: 'horizontal', children: [{ terminal: 't1' }, { view }] };
+    const tab = { id: 'tab', root };
+    const ws = { id: 'ws', name: '', cwd: '', tabs: [tab] };
+    const shared = { version: 3, workspaces: [ws] };
+    const writes = () => r.sim.core!.calls.filter((call) => call.method === 'doc.set');
+    let rid = 0;
+    const set = (value: object) => c.call(++rid, 'doc.set', { name: 'layout', version: 0, value });
+    for (const value of [
+      { ...shared, version: 2 },
+      { ...shared, selected: 0 },
+      { ...shared, workspaces: [{ ...ws, selected: 0 }] },
+      ...[[tab, tab], [{ root }], [{ ...tab, focused: 't1' }], [{ ...tab, root: { ...root, ratio: 0.4 } }]].map((tabs) => ({
+        ...shared,
+        workspaces: [{ ...ws, tabs }],
+      })),
+    ])
+      expect(kind(await set(value))).toBe('usage');
+    expect(kind(await c.call(++rid, 'doc.set', { name: 'layout', value: shared }))).toBe('usage');
+    expect(writes()).toHaveLength(0);
+    await set(shared);
+    expect(writes().map((call) => call.params)).toEqual([{ name: 'layout', version: 0, value: shared }]);
+  });
+
   test('subscribe, calls, streams, credit, a lost core', async () => {
     const r = await start();
     const core = r.sim.core!;

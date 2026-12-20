@@ -1,5 +1,6 @@
 // A framed connection to a herdr-core. Calls run side by side; streams and
 // event subscriptions share the connection and end with it.
+import { isSyncKind, type SyncKind } from '../../../../packages/hub-contract/src/terminal.ts';
 import type { Duplex } from 'node:stream';
 import { EOFError, Reader } from '#shared/lib/streamio.ts';
 import {
@@ -105,9 +106,11 @@ export class Conn {
   private failure: Error | null = null;
   private doneWaiters: Array<(err: Error) => void> = [];
   private readonly rw: Duplex;
+  readonly snapshots: boolean;
   private readonly reader: Reader;
 
-  private constructor(rw: Duplex, reader: Reader) {
+  private constructor(rw: Duplex, reader: Reader, hello: Hello) {
+    this.snapshots = !!hello.features?.includes('vt_snapshot');
     this.rw = rw;
     this.reader = reader;
     rw.on('error', (e) => this.fail(e));
@@ -124,7 +127,7 @@ export class Conn {
       rw.destroy();
       throw e;
     }
-    return { conn: new Conn(rw, hs.reader), hello: hs.hello };
+    return { conn: new Conn(rw, hs.reader, hs.hello), hello: hs.hello };
   }
 
   /** Why the connection ended; null while it is open. */
@@ -177,24 +180,19 @@ export class Conn {
         const q = this.chans!.get(f.channel);
         if (!q) continue; // a stream closed here; the core had more on the way
         if (f.kind === Kind.Close) this.chans!.delete(f.channel);
-        switch (f.kind) {
-          case Kind.Data:
-          case Kind.Resize:
-            if (!q.push({ kind: f.kind, payload: f.payload })) {
-              this.fail(new Error(`hc: channel ${f.channel}: the core sent more than its credit`));
-              return;
-            }
-            break;
-          case Kind.Close: {
-            let exit: Exit | null = null;
-            try {
-              if (f.payload.length) exit = JSON.parse(f.payload.toString('utf8'));
-            } catch {
-              // empty when it answers our close
-            }
-            q.end(exit, null);
-            break;
+        if (f.kind === Kind.Data || f.kind === Kind.Resize || (this.snapshots && isSyncKind(f.kind))) {
+          if (!q.push({ kind: f.kind, payload: f.payload })) {
+            this.fail(new Error(`hc: channel ${f.channel}: the core sent more than its credit`));
+            return;
           }
+        } else if (f.kind === Kind.Close) {
+          let exit: Exit | null = null;
+          try {
+            if (f.payload.length) exit = JSON.parse(f.payload.toString('utf8'));
+          } catch {
+            // empty when it answers our close
+          }
+          q.end(exit, null);
         }
       }
     } catch (e) {
@@ -410,7 +408,7 @@ export class Queue {
 /** One message of a stream: output bytes, or the terminal's new grid
  * (cols and rows, for an attach with resize notifications), which applies
  * before the output that follows it. */
-export type Output = { data: Buffer } | { cols: number; rows: number };
+export type Output = { data: Buffer; kind?: SyncKind } | { cols: number; rows: number };
 
 /** An attached terminal: the first paint and then the program's raw output
  * one way, input the other. */
@@ -436,6 +434,7 @@ export class Stream {
       const it = await this.q.pop(signal);
       if (!it) return null;
       if (it.kind === Kind.Data) return { data: it.payload };
+      if (isSyncKind(it.kind)) return { data: it.payload, kind: it.kind };
       if (it.payload.length === 4) return { cols: it.payload.readUInt16LE(0), rows: it.payload.readUInt16LE(2) };
     }
   }

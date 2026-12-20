@@ -178,7 +178,7 @@ export function isValidProfileId(id: string): boolean {
 
 /** Returns `persist:profile-<id>` for a syntactically valid profile id, or
  * undefined otherwise. Callers must also verify whitelist membership against
- * the built-in Hub's `/api/ui/web-apps` before creating a view. */
+ * the Web Apps catalog (webApps.ts ProfileWhitelist) before creating a view. */
 export function profilePartition(id: string): string | undefined {
   return isValidProfileId(id) ? `${PROFILE_PARTITION_PREFIX}${id}` : undefined;
 }
@@ -245,8 +245,7 @@ const normalizeHost = (host: string) => host.toLowerCase().replace(/\.+$/, '');
  * or a name below it, under any scheme and port (including trailing-dot
  * spellings); a URL or origin that does not read counts as the app's, so that
  * nothing is taken for another page by mistake. The same rule as the UI's
- * (renderer/src/lib/webUrl.ts isOwnAddress) and the hub's
- * (plugins/webapps/hub/url.ts isHubAddress), run against
+ * (packages/client-core/src/webUrl.ts isOwnAddress), run against
  * spec/vectors/app-address.json. */
 export function leadsToHub(url: string, origin: string): boolean {
   try {

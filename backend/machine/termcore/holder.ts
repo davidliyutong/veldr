@@ -3,6 +3,8 @@
 // in `native/pty-holder/protocol.h` over `<run>/pty/<addr>.sock` (0600,
 // same-UID peer-checked) so a node restart or upgrade can hot-reattach to live
 // terminals with ring-buffer replay without killing user shells.
+import { Checkpoint, validGrid } from '../../../packages/hub-contract/src/terminal.ts';
+import type { Display } from '#shared/proto/hc/types.ts';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants, lstatSync, type BigIntStats } from 'node:fs';
 import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
@@ -34,11 +36,14 @@ export const PtyMsgKind = {
   Replay: 0x04,
   Status: 0x05,
   Stop: 0x06,
+  Display: 0x07,
   // Holder -> Client
   Hello: 0x81,
   Data: 0x82,
   Exited: 0x83,
   ReplayEnd: 0x84,
+  Checkpoint: 0x85,
+  Grid: 0x86,
 } as const;
 
 export const PTY_ALLOWED_SIGNALS = [
@@ -58,6 +63,7 @@ export type PtySignalName = (typeof PTY_ALLOWED_SIGNALS)[number];
 
 /** Snapshot metadata returned in HELLO (on connect and STATUS). */
 export interface PtyHolderInfo {
+  snapshot?: boolean;
   v: number;
   pid: number;
   pgid: number;
@@ -78,6 +84,8 @@ export interface PtyExit {
 
 /** Options for spawning a new detached `pty-holder` process. */
 export interface SpawnPtyHolderOptions {
+  /** Only managed terminals own an emulator. machine.exec is a raw pipe. */
+  terminal?: boolean;
   /** Unix domain socket path (`<run>/pty/<addr>.sock`). */
   sockPath: string;
   /** Child command and arguments executed inside the PTY (`argv[0]` required). */
@@ -197,6 +205,7 @@ function parseHelloPayload(payload: Uint8Array): PtyHolderInfo {
   }
   return {
     v: r.v,
+    snapshot: r.snapshot === true,
     pid: r.pid,
     pgid: r.pgid,
     cols: r.cols,
@@ -253,11 +262,16 @@ export class PtyHolderClient {
   private rxBytes = 0;
   private resumeRead?: ReturnType<typeof setImmediate>;
 
+  private checkpoint?: Checkpoint;
+  onCheckpoint?: (bytes: Uint8Array, seq: bigint) => void;
+  onGrid?: (cols: number, rows: number, seq: bigint) => void;
   private readonly dataListeners = new Set<(data: Uint8Array, seq: bigint) => void>();
   private readonly exitListeners = new Set<(exit: PtyExit) => void>();
   private readonly closeListeners = new Set<(err?: Error) => void>();
   private readonly statusWaiters: Array<PendingWaiter<PtyHolderInfo>> = [];
   private readonly replayWaiters: Array<PendingWaiter<bigint>> = [];
+  private delivered = 0n;
+  private readonly barriers: Array<PendingWaiter<void> & { target: bigint }> = [];
   private readonly closeWaiters: Array<() => void> = [];
 
   /** @internal Use `attachPtyHolder` or `spawnPtyHolder`. */
@@ -362,7 +376,25 @@ export class PtyHolderClient {
     payload.writeUInt16BE(cols, 0);
     payload.writeUInt16BE(rows, 2);
     await this.sendFrame(PtyMsgKind.Resize, payload);
-    this._info = { ...this._info, cols, rows };
+    if (!this._info.snapshot) this._info = { ...this._info, cols, rows };
+  }
+
+  async display(facts: Display) {
+    if (!this._info.snapshot) return;
+    const bytes = Buffer.alloc(14);
+    let flags = 0;
+    if (Array.isArray(facts.cell) && facts.cell.length === 2 && facts.cell.every((n) => Number.isInteger(n) && n > 0 && n <= 65535)) {
+      bytes.writeUInt16BE(facts.cell[0]!, 0);
+      bytes.writeUInt16BE(facts.cell[1]!, 2);
+      flags |= 8;
+    }
+    for (const [i, rgb] of [facts.fg, facts.bg, facts.cursor].entries()) {
+      if (typeof rgb !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(rgb)) continue;
+      bytes.writeUIntBE(Number.parseInt(rgb.slice(1), 16), 4 + 3 * i, 3);
+      flags |= 1 << i;
+    }
+    bytes[13] = flags;
+    await this.sendFrame(PtyMsgKind.Display, bytes);
   }
 
   /** Sends an allowlisted POSIX signal to the child process group (`-pgid`). */
@@ -381,7 +413,32 @@ export class PtyHolderClient {
     }
     const payload = Buffer.allocUnsafe(8);
     payload.writeBigUInt64BE(fromSeq, 0);
+    this.delivered = fromSeq;
     return this.request(this.replayWaiters, PtyMsgKind.Replay, payload);
+  }
+
+  /** A STATUS following a resize captures a fixed position. Its reply can
+   * overtake replay chunks. Wait for the actual grid and bytes through that
+   * position, never for the moving tail of a busy PTY. */
+  async synchronize(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<void> {
+    if (!this._info.snapshot) return;
+    // Responses are FIFO, without request IDs. A stalled peer must be
+    // reattached rather than letting a late STATUS satisfy the next viewer.
+    const timer = setTimeout(() => this.failProtocol(new Error('pty-holder: synchronization timed out')), timeoutMs);
+    timer.unref?.();
+    try {
+      const { ring_end_seq: target } = await this.status();
+      if (this._closed) throw new Error('pty-holder: client is closed');
+      if (this.delivered >= target) return;
+      await new Promise<void>((resolve, reject) => this.barriers.push({ target, resolve, reject }));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private applied(seq: bigint) {
+    this.delivered = seq;
+    while (this.barriers.length && this.barriers[0]!.target <= seq) this.barriers.shift()!.resolve();
   }
 
   /** Requests a fresh `HELLO` metadata snapshot from the holder. */
@@ -479,7 +536,12 @@ export class PtyHolderClient {
       if (buf.length < frameEnd) break;
       const payload = buf.subarray(off + PTY_HOLDER_HEADER_SIZE, frameEnd);
       off = frameEnd;
-      this.dispatchFrame(kind, payload);
+      try {
+        this.dispatchFrame(kind, payload);
+      } catch (e) {
+        this.failProtocol(e as Error);
+        return;
+      }
       this.rxBytes += PTY_HOLDER_HEADER_SIZE + len;
       if (!final && !this._closed && this.rxBytes >= RX_TURN_BYTES) {
         this.socket.pause();
@@ -502,7 +564,34 @@ export class PtyHolderClient {
   }
 
   private dispatchFrame(kind: number, payload: Buffer): void {
+    if (this.checkpoint && kind !== PtyMsgKind.Checkpoint && kind !== PtyMsgKind.Hello)
+      return this.failProtocol(new Error('pty-holder: interrupted checkpoint'));
     switch (kind) {
+      case PtyMsgKind.Checkpoint: {
+        if (!this._info.snapshot || !this.onCheckpoint) throw new Error('pty-holder: unexpected checkpoint');
+        const checkpoint = (this.checkpoint ??= new Checkpoint(payload, false));
+        checkpoint.append(payload);
+        if (checkpoint.complete) {
+          this.checkpoint = undefined;
+          this._lastSeq = checkpoint.seq;
+          this.onCheckpoint(checkpoint.bytes, checkpoint.seq);
+          this.applied(checkpoint.seq);
+        }
+        return;
+      }
+      case PtyMsgKind.Grid: {
+        if (!this._info.snapshot || payload.length !== 12 || !this.onGrid)
+          return this.failProtocol(new Error('pty-holder: unexpected grid'));
+        const seq = payload.readBigUInt64BE();
+        const cols = payload.readUInt16BE(8),
+          rows = payload.readUInt16BE(10);
+        if (!validGrid(cols, rows)) return this.failProtocol(new Error('pty-holder: invalid grid'));
+        this._info = { ...this._info, cols, rows, ring_end_seq: seq };
+        this._lastSeq = seq;
+        this.onGrid(cols, rows, seq);
+        this.applied(seq);
+        return;
+      }
       case PtyMsgKind.Hello: {
         let info: PtyHolderInfo;
         try {
@@ -533,6 +622,7 @@ export class PtyHolderClient {
         }
         const data = new Uint8Array(payload.subarray(8));
         for (const cb of [...this.dataListeners]) cb(data, seq);
+        this.applied(seq);
         return;
       }
 
@@ -581,10 +671,11 @@ export class PtyHolderClient {
   private failProtocol(err: Error): void {
     if (!this._closeErr) this._closeErr = err;
     this.finishClose(err);
-    this.socket.destroy(err);
+    this.socket.destroy();
   }
 
   private rejectWaiters(err: Error): void {
+    for (const w of this.barriers.splice(0)) w.reject(err);
     for (const w of this.statusWaiters.splice(0)) w.reject(err);
     for (const w of this.replayWaiters.splice(0)) w.reject(err);
   }
@@ -596,6 +687,7 @@ export class PtyHolderClient {
     this.resumeRead = undefined;
     this._closeErr = err;
     this.rxBuf = Buffer.alloc(0);
+    this.checkpoint = undefined;
     this.socket.off('data', this.handleData);
     this.socket.off('error', this.handleError);
     this.socket.off('close', this.handleClose);
@@ -796,6 +888,7 @@ export async function spawnPtyHolder(bin: string, opts: SpawnPtyHolderOptions): 
   if (holderPathOccupied(opts.sockPath)) throw new Error('pty-holder: socket path occupied');
 
   const args: string[] = ['--detach', '--sock', opts.sockPath, '--cols', String(cols), '--rows', String(rows)];
+  if (opts.terminal) args.push('--terminal');
   if (opts.cwd) args.push('--cwd', opts.cwd);
   if (opts.ringBytes !== undefined) args.push('--ring-bytes', String(Math.trunc(opts.ringBytes)));
   if (opts.exitGraceMs !== undefined) args.push('--exit-grace-ms', String(Math.trunc(opts.exitGraceMs)));

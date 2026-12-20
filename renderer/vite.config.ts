@@ -71,7 +71,10 @@ function bundledLicenses(): Plugin {
         const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8').trim();
         out.source =
           `${String(out.source).trimEnd()}\n\n## JetBrains Mono - 2.304 (OFL-1.1)\n\n${read('../packages/terminal/src/fonts/OFL.txt')}\n` +
-          `\n## libghostty-vt (Ghostty cf5519b22f91, MIT)\n\n${read('../packages/terminal/src/vt/LICENSE')}\n` +
+          `\n## libghostty-vt (Ghostty cf5519b22f91, MIT)\n\n${read('../licenses/ghostty/LICENSE')}\n` +
+          `\n## uucode (MIT)\n\n${read('../licenses/ghostty/uucode/LICENSE.md')}\n` +
+          `\n${read('../licenses/ghostty/uucode/licenses/LICENSE_Bjoern_Hoehrmann')}\n` +
+          `\n${read('../licenses/ghostty/uucode/licenses/LICENSE_unicode')}\n` +
           `\n## AI service marks (Lobe Icons, @lobehub/icons-static-svg 1.102.0, MIT)\n\n${read('../packages/session-views/src/assets/ai-logos/LICENSE')}\n` +
           `\n## Third-party notices of monaco-editor\n\n${read('./node_modules/monaco-editor/ThirdPartyNotices.txt')}\n` +
           `\n## Third-party notices of the code grammars (tm-grammars ${grammarsVersion()}, through Shiki)\n\n${read('../packages/session-views/node_modules/tm-grammars/NOTICE')}\n` +

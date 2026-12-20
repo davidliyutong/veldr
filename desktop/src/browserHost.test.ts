@@ -173,10 +173,19 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
   let popupCounter = 0;
 
   const profiles = new ProfileWhitelist({
-    hub: {
-      fetch: async () => ({
-        ok: true,
-        json: async () => ({ version: 1, apps: activeApps, profiles: activeProfiles.map((id) => ({ id, name: id, color: 'blue' })) }),
+    catalog: {
+      snapshot: () => ({
+        version: 1,
+        apps: activeApps.map((a) => ({
+          id: String(a.id),
+          name: String(a.name ?? a.id),
+          url: String(a.url),
+          ...(typeof a.profile === 'string' && { profile: a.profile }),
+          ...(a.userAgent === 'embedded' && { userAgent: 'embedded' as const }),
+        })),
+        profiles: activeProfiles.map((id) => ({ id, name: id, color: 'blue' })),
+        rev: 0,
+        digest: 'f'.repeat(64),
       }),
     },
     userDataDir: '',
@@ -207,7 +216,7 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
     nextPopupId: () => `popup-${++popupCounter}`,
   });
 
-  await profiles.sync();
+  profiles.sync();
 
   const advance = advanceFor(host);
   return {
@@ -802,13 +811,13 @@ test("an embedded Web App's profile has Electron's token (never the app's name) 
 
   // The option changes in the settings: the session and its live views take the new one.
   f.setApps([{ ...chat, userAgent: undefined }]);
-  await f.profiles.sync();
+  f.profiles.sync();
   assert.equal(work.ua, STANDARD_UA);
   assert.deepEqual(wc.userAgents, [STANDARD_UA]);
   assert.deepEqual(f.createdViews[1]!.webContents.userAgents, [], 'other partitions are left alone');
   assert.deepEqual(f.createdViews[2]!.webContents.userAgents, []);
   // A sync without a change sets nothing.
-  await f.profiles.sync();
+  f.profiles.sync();
   assert.deepEqual(work.userAgentsSet, [EMBEDDED_UA, STANDARD_UA]);
 });
 
@@ -1032,7 +1041,7 @@ test('clearPartitionData tracks sessions for later clearProfile, clearProfile pr
   assert.equal(workSes.getUserAgent(), f.host.userAgentFor('embedded'));
   assert.equal(await f.host.clearProfile('work'), true);
   f.setApps([]);
-  await f.profiles.sync();
+  f.profiles.sync();
   f.host.configureSession('persist:profile-work');
   assert.equal(workSes.getUserAgent(), f.host.userAgentFor('standard'));
 });
