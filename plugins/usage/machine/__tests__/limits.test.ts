@@ -407,6 +407,9 @@ describe('Grok', () => {
     const home = tempHome();
     script(join(home, '.grok/bin/grok'), 'exit 1');
     writeGrokAuth(home, 'k-1');
+    const auth = join(home, '.grok/auth.json');
+    const time = new Date(TEST_NOW);
+    utimesSync(auth, time, time);
     const grok = fakeGrokCli([]);
     grok.answers.push({ error: { code: -32000, message: 'Authentication required to fetch billing data' } });
     const e = testEnv(home, { talk: grok.talk, t: { ...testEnv(home).t, grokRetryMs: 0 } });
@@ -416,6 +419,7 @@ describe('Grok', () => {
     expect(grok.runs).toHaveLength(1);
     // Signed in again (still ended here): asked again; by hand, always.
     writeGrokAuth(home, 'k-2');
+    utimesSync(auth, time, time);
     await read(e, ['grok'], { watching: true });
     await read(e, ['grok'], { force: true });
     expect(grok.runs).toHaveLength(3);

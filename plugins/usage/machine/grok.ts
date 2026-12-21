@@ -20,7 +20,6 @@
 //     it, a period without a percentage is one nothing was used in yet,
 //     and the on-demand ratio is no share of the plan's pool. On-demand and
 //     prepaid credits are USD cents, counted only when there are any.
-import { stat } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { NAME } from '../../../backend/shared/lib/brand.ts';
 import { waitForResult } from '../../../backend/shared/lib/wait.ts';
@@ -36,6 +35,7 @@ import {
   findProgram,
   first,
   getenv,
+  hashId,
   isObj,
   nowSec,
   num,
@@ -91,7 +91,7 @@ export async function grokAccounts(e: UsageEnv, o: LimitsOptions): Promise<Accou
   const a: Account = { provider: 'grok', id: str(entry.user_id), email: str(entry.email), source: 'api', status: '' };
   if (skips(o, 'grok', a.id)) return [skipped(a)];
   const exp = timeOf(entry.expires_at);
-  if (exp > 0 && exp < nowSec(e)) return [await fromCli(e, o, a, file)];
+  if (exp > 0 && exp < nowSec(e)) return [await fromCli(e, o, a, file, hashId(t))];
   const headers = { Authorization: `Bearer ${str(entry.key)}`, 'X-XAI-Token-Auth': 'xai-grok-cli' };
   try {
     parseGrokBilling(a, await getJSON(e, 'grokBilling', headers));
@@ -107,25 +107,15 @@ export async function grokAccounts(e: UsageEnv, o: LimitsOptions): Promise<Accou
   return [{ ...a, status: 'ok', asOf: nowSec(e) }];
 }
 
-/** A file's size and time; "" when it is not there. */
-async function stampOf(p: string): Promise<string> {
-  try {
-    const st = await stat(p);
-    return `${st.size}:${Math.trunc(st.mtimeMs)}`;
-  } catch {
-    return '';
-  }
-}
-
 /** The credits and plan Grok's CLI tells for account a, whose token in
  * file ended; stale (token_expired) when it is not asked or tells none. */
-async function fromCli(e: UsageEnv, o: LimitsOptions, a: Account, file: string): Promise<Account> {
+async function fromCli(e: UsageEnv, o: LimitsOptions, a: Account, file: string, stamp: string): Promise<Account> {
   const ended: Account = { ...a, status: 'stale', code: 'token_expired' };
   if (!o.force && !o.watching) return ended;
   const bin = await findProgram(e, 'grok', posix.join(grokHome(e), 'bin'));
   if (!bin) return ended;
   const last = e.memo.grokFailed.get(file);
-  if (!o.force && last && e.now() - last.at < e.t.grokBackoffMs && last.stamp === (await stampOf(file))) return ended;
+  if (!o.force && last && e.now() - last.at < e.t.grokBackoffMs && last.stamp === stamp) return ended;
   let r: Record<string, unknown> | undefined;
   try {
     r = await (e.talk ?? talk)(
@@ -140,7 +130,7 @@ async function fromCli(e: UsageEnv, o: LimitsOptions, a: Account, file: string):
   // A run the poll cut short says nothing about the CLI.
   if (e.signal.aborted) return ended;
   if (!r) {
-    e.memo.grokFailed.set(file, { at: e.now(), stamp: await stampOf(file) });
+    e.memo.grokFailed.set(file, { at: e.now(), stamp });
     return ended;
   }
   e.memo.grokFailed.delete(file);
