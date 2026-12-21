@@ -295,9 +295,6 @@ test('two desktop clients: one draws while the other watches live, Draw Here han
     await expect.poll(async () => ofType(await shapes(instance, board.id), 'rectangle').length).toBe(3);
 
     // B moves its focus off the board: it lets go, and A draws directly.
-    // Both clients show the machine's one layout, so the new tab hides the
-    // board in A too; the focus stays away longer than a window waits for
-    // it to come back from another of its panes.
     await newTerminalTab(b);
     await b.waitForTimeout(500);
     await app.getByRole('tab', { name: /Two clients/ }).click();
@@ -308,10 +305,9 @@ test('two desktop clients: one draws while the other watches live, Draw Here han
 
     // A draws and B closes that pane at once: A's strokes stay on the board.
     await drawRectangle(app, 0.8);
-    await b
-      .getByRole('tab', { name: /Two clients/ })
-      .locator('button.tab-close')
-      .click();
+    const boardTab = b.getByRole('tab', { name: /Two clients/ });
+    await boardTab.hover();
+    await boardTab.locator('button.tab-close').click();
     await expect(app.getByRole('tab', { name: /Two clients/ })).toHaveCount(0, { timeout: 15_000 });
     await expect.poll(async () => ofType(await shapes(instance, board.id), 'rectangle').length, { timeout: 15_000 }).toBe(5);
     await expect(app.locator('.modal-backdrop')).toHaveCount(0);

@@ -950,9 +950,11 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
     return leaf ? [{ m, pane, rect, leaf }] : [];
   });
   const committed = useRef<readonly RecentPane[]>([]);
+  // A hidden pane can close on any machine without changing the visible tab.
+  const layouts = useTerms(useShallow((s) => new Map(Object.entries(s.machines).map(([id, machine]) => [id, machine.layout]))));
   const mounted = planMountedPanes(committed.current, shown, keptLimit, ({ m, pane }) => {
     if (isDetachedElsewhere(m, pane)) return null;
-    const layout = terms.presented(m);
+    const layout = layouts.get(m);
     return layout ? L.findLeaf(layout, pane) : null;
   });
   // A speculative render must not evict panes from the visible window.
