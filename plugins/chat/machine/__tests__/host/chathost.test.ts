@@ -1,3 +1,4 @@
+import { CLAUDE_SDK } from '../../../../../backend/shared/artifacts/pins/claude-sdk.ts';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -49,7 +50,7 @@ test('a Claude Code chat on a machine without the Agent SDK fails with sdk_unava
   const id = res.chat!.id;
   await eventually('failed', () => h.chat(id).r.chat.state === chat.State.Failed);
   expect(h.chat(id).r.chat.error?.code).toBe(chat.Code.SdkUnavailable);
-  expect(h.chat(id).r.chat.error?.message).toContain('@anthropic-ai/claude-agent-sdk 0.3.322 is not on this machine');
+  expect(h.chat(id).r.chat.error?.message).toContain(`${CLAUDE_SDK.name} ${CLAUDE_SDK.version} is not on this machine`);
   expect((await h.request({ op: chat.Op.Chats })).chats?.map((c) => c.id)).toEqual([id]);
 });
 

@@ -128,9 +128,12 @@ export async function unpackTarGzSafe(
         yield chunk;
       }
     },
-    async (input) =>
-      extract({
-        input,
+    async (chunks) => {
+      // tar stops at the end marker. Keep the pipeline open to check the
+      // remaining padding against the limit and verify the gzip trailer.
+      const it = chunks[Symbol.asyncIterator]();
+      await extract({
+        input: { [Symbol.asyncIterator]: () => ({ next: () => it.next() }) },
         cwd: dest,
         strip,
         strict: true,
@@ -145,7 +148,11 @@ export async function unpackTarGzSafe(
           if (typeof e.mode === 'number') e.mode = entryMode(e.mode, e.type === 'Directory');
           return true;
         },
-      }),
+      });
+      while (!(await it.next()).done) {
+        // Drain through the size check above.
+      }
+    },
   );
 }
 
