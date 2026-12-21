@@ -55,6 +55,10 @@ if [[ -z "${E2E_CODE_SERVER_SEED:-}" && "${IT_WITH_VSCODE:-}" == 1 ]]; then
 fi
 
 echo "==> terminal core integration tests: the node's own core"
+if [[ -z "${IT_SKIP_FETCH:-}" ]]; then
+  pnpm -C packages/terminal install --frozen-lockfile
+fi
+bun backend/scripts/fetch-deps.ts --only vt
 [[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release pty-holder
 (cd backend && IT_CORE=internal bun test hosts/bun/integration.test.ts)
 

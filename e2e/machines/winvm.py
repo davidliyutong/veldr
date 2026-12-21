@@ -701,15 +701,18 @@ step() {
 
     if suite in ('all', 'hub', 'web', 'desktop'):
         step('backend-deps', '', 'pnpm -C backend install --frozen-lockfile')
-    if suite in ('all', 'web', 'desktop'):
+    if suite in ('all', 'hub', 'web'):
+        step('vt', 'backend-deps', 'bun backend/scripts/fetch-deps.ts --only vt')
+    if suite == 'hub':
+        step('client-deps', '', 'pnpm -C packages/terminal install --frozen-lockfile')
+    elif suite in ('all', 'web', 'desktop'):
         step('client-deps', '', 'bash scripts/install-client-packages.sh' + (' desktop' if suite == 'desktop' else ''))
     if suite in ('all', 'hub'):
         # Keep the cold Go toolchain download outside the loopback deadline.
         step('rtc', '', 'rtc_arch=$(bun -p \'process.arch === "x64" ? "amd64" : process.arch\')\n'
              'bash native/build.sh host rtc "$PWD/dist/native/rtc-windows-$rtc_arch.exe"')
-        step('hub', 'backend-deps rtc', 'EXTENDED_TESTS=1 pnpm -C backend test:hub')
+        step('hub', 'client-deps vt rtc', 'EXTENDED_TESTS=1 pnpm -C backend test:hub')
     if suite in ('all', 'web'):
-        step('vt', 'backend-deps', 'bun backend/scripts/fetch-deps.ts --only vt')
         step('renderer-deps', 'client-deps', 'pnpm -C renderer install --frozen-lockfile')
         step('packages', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test:packages')
         step('renderer', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test')

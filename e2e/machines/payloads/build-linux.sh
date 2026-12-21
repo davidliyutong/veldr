@@ -17,7 +17,7 @@ for a in $archs; do
 done
 [ "$#" -gt 0 ] || { echo "no architectures selected" >&2; exit 1; }
 
-bun backend/scripts/fetch-deps.ts --only encoder
+bun backend/scripts/fetch-deps.ts --only encoder,vt
 [ -n "${SKIP_NATIVE:-}" ] || native/build.sh release pty-holder quic gui-helper gpupick
 rm -rf "$here/exe"
 mkdir -p "$here/exe"
@@ -31,7 +31,7 @@ else
   mkdir -p "$here/bin" "$here/enc"
   bun build e2e/fakes/xclient.ts --target=bun --outfile "$here/bin/xclient.js"
 fi
-bun build "$here/driver.ts" --target=bun --outfile "$here/driver.js"
+bun build "$here/driver.ts" --target=bun --outdir "$here" --asset-naming 'exe/[name].[ext]'
 slug=$(bun -e "import { SLUG } from './backend/shared/lib/brand.ts'; console.log(SLUG)")
 for platform do
   arch=${platform#linux/}

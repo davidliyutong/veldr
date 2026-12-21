@@ -12,7 +12,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/exe"
 cp "$here/run.sh" "$work/"
-bun build "$here/driver.ts" --target=bun --outfile "$work/driver.js"
+bun build "$here/driver.ts" --target=bun --outdir "$work"
 release=$PWD/dist/release
 cd "$work"
 verify_member() {
