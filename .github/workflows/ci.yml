@@ -13,9 +13,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Security updates target main. Only routine bot PRs to dev use this path.
+  dependencies:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.base_ref == 'dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: renderer/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: make deps-js
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+      - run: bun backend/scripts/external-sources.ts --check
+      - run: bun scripts/check-all.ts --only typecheck
+      - name: Verify changed Go modules and SSH fixture
+        run: |
+          if ! git diff --quiet HEAD^ HEAD -- native/go.mod native/go.sum; then
+            (cd native && go mod download && go mod verify && git diff --exit-code -- go.mod go.sum)
+          fi
+          if ! git diff --quiet HEAD^ HEAD -- e2e/sshd/Dockerfile; then
+            docker build --check e2e/sshd
+          fi
+
   # The helpers of native/ (native/README.md), built once with the pinned
   # toolchains and handed to every job that embeds, stages or tests them.
   native:
+    if: ${{ !(github.event.pull_request.user.login == 'dependabot[bot]' && github.base_ref == 'dev') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
