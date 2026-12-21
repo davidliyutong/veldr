@@ -6,6 +6,12 @@ import { newTerminalTab, mod } from '../harness/ui';
 async function exercise(desktop: Desktop, win: Page) {
   await newTerminalTab(win);
   const original = await win.locator('.tab.active').getAttribute('data-tab-pane');
+  const returnedTab = win.locator(`.tab[data-tab-pane="${original}"]`);
+  // A blocked navigation returns ownership without switching away from another main-window tab.
+  const selectReturnedTab = async () => {
+    await returnedTab.click();
+    await expect(returnedTab).toHaveAttribute('aria-selected', 'true');
+  };
   const child = await tearOff(desktop, win);
   await expect(child.locator('.term-input')).toBeVisible();
   const used = await child.evaluate(() => window.name);
@@ -50,7 +56,7 @@ async function exercise(desktop: Desktop, win: Page) {
   } finally {
     await native.dispose();
   }
-  await expect(win.locator('.tab.active')).toHaveAttribute('data-tab-pane', original!);
+  await selectReturnedTab();
   // Loading another blank document is a navigation too, even if
   // Electron reported the initial load before registration.
   const reopened = await tearOff(desktop, win);
@@ -63,7 +69,7 @@ async function exercise(desktop: Desktop, win: Page) {
   } finally {
     await blank.dispose();
   }
-  await expect(win.locator('.tab.active')).toHaveAttribute('data-tab-pane', original!);
+  await selectReturnedTab();
   const embedded = await tearOff(desktop, win);
   await embedded.evaluate(() => {
     // The CSP cannot block every blank frame. The shell must retire
@@ -75,7 +81,7 @@ async function exercise(desktop: Desktop, win: Page) {
     });
   });
   await expect.poll(() => embedded.isClosed()).toBe(true);
-  await expect(win.locator('.tab.active')).toHaveAttribute('data-tab-pane', original!);
+  await selectReturnedTab();
 
   // A normal program window in this same partition still receives a
   // MessagePort, with no access to the main window's shell bridge.

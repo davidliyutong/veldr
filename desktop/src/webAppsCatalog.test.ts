@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { extended } from './extended';
 import { hooks as userfileHooks } from '../../backend/shared/host/userfile';
 import { SLUG } from '../../backend/shared/lib/brand';
 import { MAX_WEB_APP_ICON_BYTES, MAX_WEB_APPS, MAX_WEB_PROFILES, WEB_APP_ICON_NAMES } from '../../plugins/webapps/shared/contract';
@@ -162,7 +163,7 @@ test(
   }),
 );
 
-test(
+extended(
   'watch follows hand edits as they happen and stops on abort',
   withTempDir(async (dir) => {
     const file = join(dir, 'web-apps.json');
@@ -176,14 +177,20 @@ test(
       });
     });
     const done = catalog.watch(ac.signal, 10);
-    writeFileSync(file, JSON.stringify({ version: 1, profiles: [], apps: [{ id: 'a1', name: 'A1', url: 'https://example.com/' }] }));
-    assert.equal(await changed, 1);
-    assert.deepEqual(
-      catalog.snapshot().apps.map((a) => a.id),
-      ['a1'],
-    );
-    ac.abort();
-    await done;
+    // The watcher itself intentionally does not keep Node alive.
+    const deadline = setTimeout(() => ac.abort(), 15_000);
+    try {
+      writeFileSync(file, JSON.stringify({ version: 1, profiles: [], apps: [{ id: 'a1', name: 'A1', url: 'https://example.com/' }] }));
+      assert.equal(await Promise.race([changed, done]), 1);
+      assert.deepEqual(
+        catalog.snapshot().apps.map((a) => a.id),
+        ['a1'],
+      );
+    } finally {
+      clearTimeout(deadline);
+      ac.abort();
+      await done;
+    }
   }),
 );
 

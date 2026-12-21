@@ -868,12 +868,17 @@ extendedDescribe('the bridge socket', () => {
       features: [vscodeMachine({ socketWatchMs: 50 })],
       socketWatchMs: 50,
     });
-    await until(() => inode(sock) !== first && inode(sock) !== null, 'the newer agent to take the socket');
-    const taken = inode(sock);
-    await new Promise((res) => setTimeout(res, 200));
-    expect(inode(sock)).toBe(taken);
-    await other.close();
-    await until(() => inode(sock) !== null && inode(sock) !== taken, 'the first agent to serve it again');
+    try {
+      await until(() => inode(sock) !== first && inode(sock) !== null, 'the newer agent to take the socket');
+      const taken = inode(sock);
+      await new Promise((res) => setTimeout(res, 200));
+      expect(inode(sock)).toBe(taken);
+    } finally {
+      await other.close();
+    }
+    bridgeHub(rr.session);
+    await until(() => existsSync(sock), 'the first agent to serve it again');
+    expect(await window(sock, { type: 'hello' })).toEqual({ echo: { type: 'hello' } });
   });
 });
 

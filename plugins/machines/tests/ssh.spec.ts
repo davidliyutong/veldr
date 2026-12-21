@@ -3,7 +3,7 @@
 // without Docker (failing instead with E2E_REQUIRE_DOCKER=1).
 
 import { test, expect, type Locator, type Page } from '../../../e2e/harness/fixtures';
-import { AGENT, chatPane, log, send } from '../../../e2e/harness/chat';
+import { AGENT, newChat, log, send } from '../../../e2e/harness/chat';
 import type { Instance } from '../../../e2e/harness/instance';
 import { ALIAS, HOME, USER, type SSHMachine } from '../../../e2e/harness/sshd';
 import { TermClient } from '../../../e2e/harness/term';
@@ -242,10 +242,7 @@ test('node upgrade keeps a live PTY and a busy chat until the host can yield', a
     });
     const initial = await term.waitScreen(rec.address, /original-\d+/);
     const pid = /original-(\d+)/.exec(initial)![1];
-    await app.locator('[data-new-tab-kinds]').first().click();
-    await app.getByRole('menuitem', { name: `${AGENT} Chat` }).click();
-    const pane = chatPane(app);
-    await expect(pane.locator('.chat-state')).toHaveText('Ready', { timeout: 30_000 });
+    const pane = await newChat(app);
     await send(pane, 'before takeover');
     await expect(log(pane)).toContainText('Echo #1: before takeover');
     await send(pane, 'hold');
@@ -306,11 +303,8 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   const id = await addMachine(instance);
   await showMachine(app);
   // A chat in a new tab on the machine shown.
-  await app.locator('[data-new-tab-kinds]').first().click();
-  await app.getByRole('menuitem', { name: `${AGENT} Chat` }).click();
-  const pane = chatPane(app);
+  const pane = await newChat(app);
   const state = pane.locator('.chat-state');
-  await expect(state).toHaveText('Ready', { timeout: 30_000 });
   await send(pane, 'hello remote');
   await expect(log(pane)).toContainText('Echo #1: hello remote');
   // The agent runs on the machine, its session in the machine's home.

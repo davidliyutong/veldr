@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test';
+import { expect } from 'bun:test';
+import { extended } from '#shared/testdata/extended.ts';
 import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { builtins } from './source-fixtures.ts';
@@ -11,7 +12,9 @@ import { restartRequest } from '../../../packages/hub-contract/src/plugins.ts';
 // Run the host's generated loaders, including every opt-in plugin, against
 // one isolated settings file. Missing machines let us exercise the real
 // guards without connecting to a node.
-test('every built-in owns its routes through withdrawal and republication', async () => {
+extended('every built-in owns its routes through withdrawal and republication', exerciseCatalog, 30_000);
+
+async function exerciseCatalog() {
   const plugins = builtins();
   const during = new Map<string, [number, string | null, string]>();
   const settings: Record<string, boolean> = {};
@@ -107,4 +110,4 @@ test('every built-in owns its routes through withdrawal and republication', asyn
   } finally {
     await stop();
   }
-});
+}

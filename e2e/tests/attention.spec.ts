@@ -250,7 +250,7 @@ test('a window in the background gets a desktop notification whose click shows t
   }
 });
 
-test('closing an auxiliary split returns a busy agent, closes the idle terminal with Undo, and keeps a waiting turn', async ({
+test('closing an auxiliary window returns the whole split with a working or waiting agent', async ({
   app,
   instance,
   term,
@@ -279,14 +279,11 @@ test('closing an auxiliary split returns a busy agent, closes the idle terminal 
     }
     await expect.poll(() => child.isClosed()).toBe(true);
     await expect(app.getByRole('dialog')).toHaveCount(0);
-    await expect(app.locator('.pane:not(.kept) .term-input')).toHaveCount(1);
-    await expect(app.locator('.pane:not(.kept)')).toHaveAttribute('data-pane', addr);
+    await expect(app.locator('.pane:not(.kept) .term-input')).toHaveCount(2);
+    for (const pane of [addr, idle]) await expect(app.locator(`.pane[data-pane="${pane}"] .term-input`)).toBeVisible();
   };
   await closeSplit();
   expect(term.agent(addr).agent_status).toBe('working');
-  await app.locator('.ui-toast', { hasText: 'Tab closed.' }).getByRole('button', { name: 'Undo' }).click();
-  await expect(app.locator('.pane:not(.kept) .term-input')).toHaveCount(2);
-  await expect(app.locator('.pane[data-pane="' + idle + '"] .term-input')).toBeVisible();
   writeFileSync(join(instance.work, 'block'), '');
   await waitFor(() => term.agent(addr).agent_status === 'blocked', { what: 'the agent waiting', timeout: 30_000 });
   await closeSplit();

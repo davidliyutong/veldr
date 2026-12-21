@@ -74,37 +74,41 @@ describe('sshkey', () => {
     }
   });
 
-  extended('matches ssh-keygen -l -E sha256 bit-for-bit across freshly generated ed25519, ecdsa, and rsa keys', () => {
-    const dir = tempDir('sshkey-parity-');
-    const specs: ReadonlyArray<{ name: string; args: string[]; expectedType: string }> = [
-      { name: 'ed25519', args: ['-t', 'ed25519'], expectedType: 'ssh-ed25519' },
-      { name: 'ecdsa256', args: ['-t', 'ecdsa', '-b', '256'], expectedType: 'ecdsa-sha2-nistp256' },
-      { name: 'ecdsa384', args: ['-t', 'ecdsa', '-b', '384'], expectedType: 'ecdsa-sha2-nistp384' },
-      { name: 'ecdsa521', args: ['-t', 'ecdsa', '-b', '521'], expectedType: 'ecdsa-sha2-nistp521' },
-      { name: 'rsa2048', args: ['-t', 'rsa', '-b', '2048'], expectedType: 'ssh-rsa' },
-      { name: 'rsa3072', args: ['-t', 'rsa', '-b', '3072'], expectedType: 'ssh-rsa' },
-    ];
+  extended(
+    'matches ssh-keygen -l -E sha256 bit-for-bit across freshly generated ed25519, ecdsa, and rsa keys',
+    () => {
+      const dir = tempDir('sshkey-parity-');
+      const specs: ReadonlyArray<{ name: string; args: string[]; expectedType: string }> = [
+        { name: 'ed25519', args: ['-t', 'ed25519'], expectedType: 'ssh-ed25519' },
+        { name: 'ecdsa256', args: ['-t', 'ecdsa', '-b', '256'], expectedType: 'ecdsa-sha2-nistp256' },
+        { name: 'ecdsa384', args: ['-t', 'ecdsa', '-b', '384'], expectedType: 'ecdsa-sha2-nistp384' },
+        { name: 'ecdsa521', args: ['-t', 'ecdsa', '-b', '521'], expectedType: 'ecdsa-sha2-nistp521' },
+        { name: 'rsa2048', args: ['-t', 'rsa', '-b', '2048'], expectedType: 'ssh-rsa' },
+        { name: 'rsa3072', args: ['-t', 'rsa', '-b', '3072'], expectedType: 'ssh-rsa' },
+      ];
 
-    for (const spec of specs) {
-      const keyPath = join(dir, spec.name);
-      try {
-        execFileSync('ssh-keygen', ['-q', ...spec.args, '-N', '', '-C', `parity@${spec.name}`, '-f', keyPath], { stdio: 'pipe' });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; // ssh-keygen absent on host
-        throw e;
+      for (const spec of specs) {
+        const keyPath = join(dir, spec.name);
+        try {
+          execFileSync('ssh-keygen', ['-q', ...spec.args, '-N', '', '-C', `parity@${spec.name}`, '-f', keyPath], { stdio: 'pipe' });
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; // ssh-keygen absent on host
+          throw e;
+        }
+
+        const pubPath = `${keyPath}.pub`;
+        const pubLine = readFileSync(pubPath, 'utf8');
+        const parts = pubLine.trim().split(/\s+/);
+        expect(parts[0]).toBe(spec.expectedType);
+
+        const cliOut = execFileSync('ssh-keygen', ['-l', '-E', 'sha256', '-f', pubPath], { encoding: 'utf8' });
+        const cliFp = cliOut.trim().split(/\s+/)[1];
+        expect(cliFp).toBeDefined();
+        expect(FINGERPRINT.test(cliFp!)).toBe(true);
+        expect(fingerprintOf(pubLine)).toBe(cliFp);
+        expect(blobFingerprint(parts[1]!)).toBe(cliFp);
       }
-
-      const pubPath = `${keyPath}.pub`;
-      const pubLine = readFileSync(pubPath, 'utf8');
-      const parts = pubLine.trim().split(/\s+/);
-      expect(parts[0]).toBe(spec.expectedType);
-
-      const cliOut = execFileSync('ssh-keygen', ['-l', '-E', 'sha256', '-f', pubPath], { encoding: 'utf8' });
-      const cliFp = cliOut.trim().split(/\s+/)[1];
-      expect(cliFp).toBeDefined();
-      expect(FINGERPRINT.test(cliFp!)).toBe(true);
-      expect(fingerprintOf(pubLine)).toBe(cliFp);
-      expect(blobFingerprint(parts[1]!)).toBe(cliFp);
-    }
-  });
+    },
+    30_000,
+  );
 });

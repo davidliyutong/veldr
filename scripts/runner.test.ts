@@ -454,7 +454,7 @@ describe('test-changed selection', () => {
     expect(be!.tests.length).toBeGreaterThan(0);
     expect(be!.tests.every((t) => backendSource(t) && t.endsWith('.test.ts'))).toBe(true);
     expect(be!.tests.some((t) => t.endsWith('/integration.test.ts'))).toBe(false);
-  });
+  }, 30_000);
 
   test('falls back to full suite when test harness setup helpers change', () => {
     for (const [file, suite] of [

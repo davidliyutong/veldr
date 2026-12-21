@@ -195,7 +195,17 @@ describe('the app-server and its requests', () => {
     sc.item(false, agentMessage('last', 'all told'));
     const { s, k } = await start(sc);
     await prompt(s, 'm1', 'go');
-    await k.wait('the last message', (k) => k.events.some((e) => JSON.stringify(e.update ?? '').includes('all told')), 30_000);
+    let seen = 0;
+    await k.wait(
+      'the last message',
+      (k) => {
+        while (seen < k.events.length) {
+          if (JSON.stringify(k.events[seen++]!.update ?? '').includes('all told')) return true;
+        }
+        return false;
+      },
+      30_000,
+    );
     const st = s as unknown as { items: Map<string, unknown>; children: Map<string, unknown> };
     expect(st.items.size).toBeLessThanOrEqual(MAX_TRACKED);
     expect(st.children.size).toBeLessThanOrEqual(MAX_TRACKED);

@@ -193,7 +193,7 @@ test('tab × closes only itself while keeping other selected tabs, and multi-sel
   // While the Markdown preview pane is active, clicking the non-editable statusbar and
   // pressing Cmd/Ctrl+A still stays strictly confined to the preview scope (never selects chrome).
   await app.evaluate(() => window.getSelection()?.removeAllRanges());
-  await app.locator('.statusbar').click();
+  await app.locator('.statusbar').click({ position: { x: 2, y: 10 } });
   await app.keyboard.press(`${mod}+a`);
   const previewFromChrome = await app.evaluate(() => {
     const sel = window.getSelection();
@@ -212,7 +212,7 @@ test('tab × closes only itself while keeping other selected tabs, and multi-sel
   // and press Cmd/Ctrl+A: the selection firewall cancels it so nothing in the document is selected.
   await tabs.nth(0).click();
   await app.evaluate(() => window.getSelection()?.removeAllRanges());
-  await app.locator('.statusbar').click();
+  await app.locator('.statusbar').click({ position: { x: 2, y: 10 } });
   await app.keyboard.press(`${mod}+a`);
   const chromeSel = await app.evaluate(() => window.getSelection()?.toString().trim() ?? '');
   expect(chromeSel).toBe('');

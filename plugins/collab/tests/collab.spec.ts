@@ -12,7 +12,7 @@ import { switchHot } from '../../../e2e/harness/settings.ts';
 //      to takeover session A2 with the routing envelope note.
 
 import { test, expect, type Locator, type Page } from '../../../e2e/harness/fixtures';
-import { chatPane, chats } from '../../../e2e/harness/chat';
+import { chatPane, chats, newChat } from '../../../e2e/harness/chat';
 import type { Instance } from '../../../e2e/harness/instance';
 import { waitFor } from '../../../e2e/harness/wait';
 
@@ -36,15 +36,12 @@ async function listChatsOrEmpty(instance: Instance) {
 async function openAgentChat(page: Page, instance: Instance, kind: AgentKind): Promise<{ pane: Locator; chatId: string }> {
   const beforeIds = new Set((await listChatsOrEmpty(instance)).map((c) => c.id));
   const prevTabs = await page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab').count();
-  await page.locator('[data-new-tab-kinds]').first().click();
-  await page.getByRole('menuitem', { name: `${LABEL[kind]} Chat`, exact: true }).click();
+  const pane = await newChat(page, LABEL[kind]);
   await expect(page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab')).toHaveCount(prevTabs + 1);
   const created = await waitFor(async () => (await listChatsOrEmpty(instance)).find((c) => !beforeIds.has(c.id)) ?? null, {
     what: `new ${kind} chat on host`,
     timeout: 15_000,
   });
-  const pane = chatPane(page);
-  await expect(pane.locator('.chat-state')).toHaveText('Ready', { timeout: 15_000 });
   return { pane, chatId: created.id };
 }
 

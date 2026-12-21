@@ -479,6 +479,7 @@ test('a rename on another device leaves the local draft at its old path until ex
   const tree = await explorer(other);
   await openDocument(app, { plugin: 'files', kind: 'editor', path: old, preview: false });
   await expect(lines(app)).toHaveText('disk');
+  await other.getByRole('tab', { name: /old\.txt/ }).click();
   await expect(lines(other)).toHaveText('disk');
   await edit(app, 'local');
   await tree.getByRole('treeitem', { name: 'old.txt' }).click({ button: 'right' });

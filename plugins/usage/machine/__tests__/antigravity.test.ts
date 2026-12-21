@@ -206,9 +206,12 @@ describe('the language server', () => {
       const e = testEnv(home, { platform: 'darwin', uid: 501 });
       e.programs.ps = script(
         join(home, 'bin/ps'),
-        `echo ps >> ${runs}.ps\nprintf '  501   345 /x/language_server_macos_arm --csrf_token %s antigravity\\n' "$(cut -d' ' -f1 ${state})"`,
+        `echo ps >> ${runs}.ps\nprintf '  501   345 /x/language_server_macos_arm --csrf_token %s antigravity\\n' "$(/usr/bin/cut -d' ' -f1 ${state})"`,
       );
-      e.programs.lsof = script(join(home, 'bin/lsof'), `echo lsof >> ${runs}.lsof\nprintf 'n127.0.0.1:%s\\n' "$(cut -d' ' -f2 ${state})"`);
+      e.programs.lsof = script(
+        join(home, 'bin/lsof'),
+        `echo lsof >> ${runs}.lsof\nprintf 'n127.0.0.1:%s\\n' "$(/usr/bin/cut -d' ' -f2 ${state})"`,
+      );
       const ls1 = languageServer('tok-1', lsBody('ag@example.com', [{ label: 'M', quotaInfo: { remainingFraction: 0.6 } }]));
       write(state, `tok-1 ${ls1.port}`);
       expect((await one(e)).windows?.[0]?.usedPct).toBe(40);
@@ -810,7 +813,7 @@ extendedDescribe('a program’s process group', () => {
   function leaver(wait: boolean) {
     const home = tempHome();
     const pidFile = join(home, 'sleep.pid');
-    const bin = script(join(home, 'agy'), `sleep 300 >/dev/null 2>&1 &\necho $! > ${pidFile}\n${wait ? 'wait' : 'echo done'}`);
+    const bin = script(join(home, 'agy'), `/bin/sleep 300 >/dev/null 2>&1 &\necho $! > ${pidFile}\n${wait ? 'wait' : 'echo done'}`);
     return { bin, pidFile };
   }
 

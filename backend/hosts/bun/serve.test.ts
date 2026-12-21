@@ -328,6 +328,23 @@ describe('serve', () => {
       if (process.platform === 'win32') return; // pairing goes through client.sock
       const inst = `e2e-remote-${process.pid}`;
       const home = serveHome('serve-remote-', inst);
+      const settingsClient = async (admin: Awaited<ReturnType<typeof openClientSession>>, host: string) => {
+        const url = `https://${host}`;
+        const current = await sendHublinkRequest(admin, { method: 'GET', url: url + '/api/backend/settings', headers: { Host: host } });
+        expect(current.status).toBe(200);
+        const { defsRev } = (await current.json()) as { defsRev: number };
+        return (method: string, path: string, body?: unknown) =>
+          sendHublinkRequest(admin, {
+            method,
+            url: url + path,
+            headers: {
+              Host: host,
+              'X-Settings-Defs-Rev': String(defsRev),
+              ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          });
+      };
       const hello = {
         proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
         api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
@@ -356,13 +373,7 @@ describe('serve', () => {
           serverStaticPubKey: Buffer.from(String(r.pubkey), 'hex'),
         });
         const host = `${String(r.hubId)}.hub.localhost`;
-        const call = (method: string, path: string, body?: unknown) =>
-          sendHublinkRequest(admin, {
-            method,
-            url: `https://${host}${path}`,
-            headers: { Host: host, 'X-Settings-Defs-Rev': '0', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-          });
+        const call = await settingsClient(admin, host);
         const status = async () => (await (await call('GET', '/api/remote')).json()) as RemoteStatus;
         try {
           expect((await status()).wss).toMatchObject({ listen: '', listening: false, locked: false });
@@ -406,12 +417,8 @@ describe('serve', () => {
         });
         try {
           const host = `${String(r.hubId)}.hub.localhost`;
-          const put = await sendHublinkRequest(admin, {
-            method: 'PUT',
-            url: `https://${host}/api/backend/settings`,
-            headers: { Host: host, 'X-Settings-Defs-Rev': '0', 'Content-Type': 'application/json' },
-            body: JSON.stringify({ key: RemoteKey.WssListen, value: '127.0.0.1:0' }),
-          });
+          const call = await settingsClient(admin, host);
+          const put = await call('PUT', '/api/backend/settings', { key: RemoteKey.WssListen, value: '127.0.0.1:0' });
           expect(put.status).toBe(409);
           expect(((await put.json()) as { error: string }).error).toBe('locked');
         } finally {

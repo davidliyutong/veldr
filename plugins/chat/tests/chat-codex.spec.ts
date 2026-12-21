@@ -2,19 +2,11 @@
 // `codex`) run by the machine's chat host through its Codex adapter.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test, expect, type Locator, type Page } from '../../../e2e/harness/fixtures';
-import { chatPane, chats, onlyChat } from '../../../e2e/harness/chat';
+import { test, expect, type Locator } from '../../../e2e/harness/fixtures';
+import { chatPane, chats, newChat, onlyChat } from '../../../e2e/harness/chat';
 import { waitFor } from '../../../e2e/harness/wait';
 
 const CODEX = 'Codex';
-
-async function newCodexChat(page: Page): Promise<Locator> {
-  await page.locator('[data-new-tab-kinds]').first().click();
-  await page.getByRole('menuitem', { name: `${CODEX} Chat` }).click();
-  const pane = chatPane(page);
-  await expect(pane.locator('.chat-state')).toHaveText('Ready');
-  return pane;
-}
 
 async function send(pane: Locator, text: string) {
   const box = pane.getByRole('textbox', { name: `Message to ${CODEX}` });
@@ -31,7 +23,7 @@ const log = (pane: Locator) => pane.getByRole('log', { name: `Conversation with 
 const violations = (home: string) => join(home, '.fakecodex', 'violations');
 
 test('a Codex chat streams answers and asks before it runs a command, its thread read-only', async ({ app, instance }) => {
-  const pane = await newCodexChat(app);
+  const pane = await newChat(app, CODEX);
   await send(pane, 'hello there');
   await expect(log(pane)).toContainText('Echo #1: hello there');
   await expect(pane.locator('[data-chat-title]')).toHaveText('hello there');
@@ -64,7 +56,7 @@ test('a Codex chat streams answers and asks before it runs a command, its thread
 });
 
 test('a Codex chat stops its turn, and resumes its thread after the chat host restarts', async ({ app, instance }) => {
-  const pane = await newCodexChat(app);
+  const pane = await newChat(app, CODEX);
   await send(pane, 'first');
   await expect(log(pane)).toContainText('Echo #1: first');
 
@@ -86,7 +78,7 @@ test('a Codex chat stops its turn, and resumes its thread after the chat host re
 });
 
 test('a Codex chat forks a /btw side chat while a turn runs without interrupting the parent', async ({ app, instance }) => {
-  const origin = await newCodexChat(app);
+  const origin = await newChat(app, CODEX);
   await send(origin, 'first');
   await expect(log(origin)).toContainText('Echo #1: first');
   await expect(origin.locator('.chat-state')).toHaveText('Ready');

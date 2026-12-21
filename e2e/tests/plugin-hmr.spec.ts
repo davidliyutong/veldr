@@ -5,7 +5,7 @@ import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writ
 import { createRequire } from 'node:module';
 import { createServer as tcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { clientBuildHelpers, rendererBuildFiles } from '../../scripts/lib/workspace.mts';
 import { ENV_PREFIX } from '../../backend/shared/lib/brand.ts';
@@ -106,7 +106,7 @@ test('Electron development window retains drafts and restores generated and cust
     mkdirSync(web);
     symlinkSync(join(repoRoot, 'packages'), join(root, 'packages'), 'junction');
     mkdirSync(join(root, 'scripts/lib'), { recursive: true });
-    cpSync(join(repoRoot, 'plugins'), join(root, 'plugins'), { recursive: true });
+    cpSync(join(repoRoot, 'plugins'), join(root, 'plugins'), { recursive: true, filter: (path) => basename(path) !== 'node_modules' });
     cpSync(join(repoRoot, 'spec'), join(root, 'spec'), { recursive: true });
     for (const file of [...clientBuildHelpers, ...rendererBuildFiles]) cpSync(join(repoRoot, file), join(root, file));
     for (const item of ['src', 'build', 'public', 'package.json', 'tsconfig.json']) {
@@ -134,6 +134,8 @@ test('Electron development window retains drafts and restores generated and cust
         host: '127.0.0.1',
         port,
         strictPort: true,
+        // Consecutive edits can otherwise land in the same watcher throttle window.
+        watch: { awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 20 } },
         fs: { allow: [root, join(source, 'node_modules'), join(repoRoot, 'packages'), join(repoRoot, 'spec')] },
       },
     });

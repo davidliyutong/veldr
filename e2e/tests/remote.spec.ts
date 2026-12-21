@@ -169,7 +169,7 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
 
     const remoteWin: Page = await nextWindowPromise;
     await remoteWin.waitForURL(`${expectedRemoteOrigin}/`, { timeout: 30_000 });
-    await remoteWin.getByRole('tablist', { name: 'Tabs' }).waitFor({ timeout: 30_000 });
+    await remoteWin.getByRole('button', { name: 'New tab menu' }).waitFor({ timeout: 30_000 });
 
     // Confirm remote window origin, mode, and local-only port gating.
     const envCheck = await remoteWin.evaluate(() => {

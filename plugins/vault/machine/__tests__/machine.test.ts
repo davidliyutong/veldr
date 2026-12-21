@@ -128,12 +128,17 @@ describe('the vault socket', () => {
       features: [vaultMachine({ socketWatchMs: 50 })],
       socketWatchMs: 50,
     });
-    await until(() => inode(sockOf(r!)) !== first && inode(sockOf(r!)) !== null, 'the newer agent to take the socket');
-    const taken = inode(sockOf(r));
-    await new Promise((res) => setTimeout(res, 200));
-    expect(inode(sockOf(r))).toBe(taken); // the first does not take it back while it is served
-    await other.close();
-    await until(() => inode(sockOf(r!)) !== null && inode(sockOf(r!)) !== taken, 'the first agent to serve it again');
+    try {
+      await until(() => inode(sockOf(r!)) !== first && inode(sockOf(r!)) !== null, 'the newer agent to take the socket');
+      const taken = inode(sockOf(r));
+      await new Promise((res) => setTimeout(res, 200));
+      expect(inode(sockOf(r))).toBe(taken); // the first does not take it back while it is served
+    } finally {
+      await other.close();
+    }
+    hub(r.session, () => ({ ok: true, values: { A: '1' } }));
+    await until(() => existsSync(sockOf(r!)), 'the first agent to serve it again');
+    expect(await ask(sockOf(r), { tool: 'get', names: ['A'] })).toEqual({ ok: true, values: { A: '1' } });
   });
 
   test('a connection whose peer is another user, or whose credentials cannot be read, is refused', async () => {
