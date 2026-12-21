@@ -1,7 +1,7 @@
 # GitHub Dependabot configuration (v2 schema).
-# All automated dependency PRs target `dev` so updates pass CI and soak on `dev`
-# before merging into `main`. Routine minor/patch bumps are grouped per package
-# to keep PR volume manageable while leaving major bumps isolated for review.
+# Monthly version updates target `dev`. Security updates follow alerts on
+# the default branch independently of this schedule.
+# Group minor and patch updates per package and review major bumps separately.
 version: 2
 updates:
   # GitHub Actions workflows (.github/workflows/*.yml)
@@ -9,8 +9,7 @@ updates:
     directory: "/"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     groups:
       github-actions-minor-and-patch:
@@ -27,8 +26,7 @@ updates:
     directory: "/backend"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     groups:
       backend-minor-and-patch:
@@ -43,8 +41,7 @@ updates:
     directory: "/renderer"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     groups:
       web-minor-and-patch:
@@ -59,8 +56,7 @@ updates:
     directory: "/desktop"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     groups:
       desktop-minor-and-patch:
@@ -75,8 +71,7 @@ updates:
     directory: "/mobile"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     groups:
       mobile-minor-and-patch:
@@ -91,8 +86,7 @@ updates:
     directory: "/cloud"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     groups:
       cloud-minor-and-patch:
@@ -107,8 +101,7 @@ updates:
     directory: "/cloud/web"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 5
     groups:
       cloud-web-minor-and-patch:
@@ -123,8 +116,7 @@ updates:
     directory: "/site"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 3
     groups:
       site-minor-and-patch:
@@ -139,8 +131,7 @@ updates:
     directory: "/e2e"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 3
     groups:
       e2e-minor-and-patch:
@@ -155,8 +146,7 @@ updates:
     directory: "/plugins/vscode/bridge"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 3
     groups:
       extension-minor-and-patch:
@@ -177,8 +167,7 @@ updates:
     directory: "/native"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 3
     groups:
       native-minor-and-patch:
@@ -195,8 +184,7 @@ updates:
     directory: "/e2e/sshd"
     target-branch: "dev"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
     open-pull-requests-limit: 3
     groups:
       docker-minor-and-patch:

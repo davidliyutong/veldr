@@ -212,6 +212,7 @@ Build a test from the fixtures of `e2e/harness/fixtures.ts`, find elements by ro
 
 - Keep each PR focused; describe the user-visible change and how you tested it (the template asks for this).
 - `make check test` must pass; CI (`.github/workflows/ci.yml`) runs them with the extended tests, `make it`, the end-to-end tests, the cross-compiled builds and the desktop app on Linux, macOS and Windows.
+- Monthly Dependabot version PRs to `dev` run lightweight dependency checks. Combine them in an integration PR for the full matrix before merging. Security updates target `main` and run the full matrix.
 - New npm packages of the hub: run `scripts/notices.sh` and commit `THIRD_PARTY_NOTICES.md` (checked by CI); the license must be compatible with MIT.
 - Add or update tests with behavior changes, in their group ([AGENTS.md](AGENTS.md#tests-standard-and-extended-by-group)).
 - Update the docs in the same PR (AGENTS.md rule 4). Leave [CHANGELOG.md](CHANGELOG.md) alone: it is written when a release is cut ([RELEASING.md](RELEASING.md)), from the pull requests' titles and descriptions, so describe user-visible changes there.
