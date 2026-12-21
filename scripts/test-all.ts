@@ -366,7 +366,8 @@ async function runAttempt(opts: {
 }
 
 function crashExcerpt(attempt: AttemptOutput): string {
-  const combined = [attempt.stderr.trim(), attempt.stdout.trim()].filter(Boolean).join('\n');
+  // A long list of passing tests on stdout must not crowd out Vitest's unhandled errors.
+  const combined = [attempt.stdout.trim(), attempt.stderr.trim()].filter(Boolean).join('\n');
   const lines = stripAnsi(combined).split(/\r?\n/);
   const tail = lines.slice(-45).join('\n');
   return truncateLines(tail || '(no output)', 45, 3500);

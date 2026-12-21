@@ -2,6 +2,7 @@
 
 import { expect, type Locator, type Page } from '@playwright/test';
 import type { Desktop } from './desktop';
+import { paths } from './paths';
 import type { TermClient } from './term';
 import { waitFor } from './wait';
 
@@ -23,6 +24,14 @@ export async function newTerminalTab(page: Page) {
   await page.locator('[data-new-tab]').first().click();
   await expect(tabs).toHaveCount(before + 1);
   await expect(focusedTerminal(page)).toBeFocused();
+  // The shell can show its prompt to TermClient before the renderer can send input.
+  await page.waitForFunction((slug) => {
+    const pane = document.activeElement?.closest<HTMLElement>('.pane');
+    const { m, pane: address } = pane?.dataset ?? {};
+    type Debug = { pane(machine: string, terminal: string): { canSend?(): boolean } | undefined };
+    const debug = (window as unknown as Record<string, Debug>)['__' + slug];
+    return m && address && debug?.pane(m, address)?.canSend?.();
+  }, paths.slug);
 }
 
 /** The input of the terminal in the focused pane. */

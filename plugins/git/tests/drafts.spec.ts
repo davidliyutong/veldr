@@ -125,7 +125,7 @@ test('discarding a tracked change keeps edits made in the other window after rev
   await child.keyboard.type('newer');
   await expect(editor).toHaveText('changedreviewednewer');
   await review.getByRole('button', { name: 'Don’t Save' }).click();
-  await expect.poll(() => readFileSync(path, 'utf8')).toBe('base');
+  await expect(() => expect(readFileSync(path, 'utf8')).toBe('base')).toPass({ timeout: 10_000 });
   await expect(editor).toHaveText('changedreviewednewer');
   await editor.click();
   await child.keyboard.press(mod + '+s');
