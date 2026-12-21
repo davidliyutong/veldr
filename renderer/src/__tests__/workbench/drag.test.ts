@@ -80,7 +80,7 @@ it.each(['x', 'y'] as const)('scrolls along %s and updates the marker until the 
   const parent = document.createElement('div');
   parent.className = 'tabbar';
   const list = parent.appendChild(document.createElement('div'));
-  list.className = horizontal ? 'tabs' : 'sidebar-scroll';
+  list.className = horizontal ? 'tabbar-tabs' : 'sidebar-scroll';
   list.getBoundingClientRect = () => rect;
   document.body.append(parent);
   const key = horizontal ? 'scrollLeft' : 'scrollTop';

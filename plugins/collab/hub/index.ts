@@ -867,7 +867,9 @@ export function collabPlugin(opts: CollabOptions = {}): CollabPlugin {
         ...(readInt('chat.autoCompactRatio', 0) > 0 ? { autoCompactRatio: readInt('chat.autoCompactRatio', 0) } : {}),
         ...(readStr('chat.globalInstructions').trim() ? { globalInstructions: readStr('chat.globalInstructions').trim() } : {}),
       };
-      const previewKinds = [...FIRST_WAVE_AGENT_KINDS, 'opencode', 'gemini'].filter((k, i, a) => a.indexOf(k) === i);
+      // Managed config reaches only the agents the chat host runs (their
+      // chat spec in kinds.ts): no other agent is listed.
+      const previewKinds = FIRST_WAVE_AGENT_KINDS;
       const previewModels: Record<string, string | undefined> = {};
       for (const k of previewKinds) {
         const raw = readStr(`purpose.chat.${k}`).trim();

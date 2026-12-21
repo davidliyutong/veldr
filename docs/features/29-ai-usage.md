@@ -10,17 +10,25 @@ A subscription can span machines. Each CLI owns its sign-in and may rewrite cred
 
 The machine can query a provider without copying secrets to the hub. Account and renewal requests have separate fixed destinations and follow no redirects. Tokens stay out of replies, logs and errors. Browser cookies and command hooks would expand the secrets or code the reader needs to trust.
 
+Every CLI the plugin runs runs in a private temporary directory where `open` and `xdg-open` fail, first on its `PATH` and named by `BROWSER`. A signed-out CLI therefore cannot start a sign-in in the browser during a poll; the read fails instead.
+
 Refreshing a CLI's credentials can race the CLI and sign it out. Kimi Code is the exception because its access token expires quickly and it renews only while running. With `usage.kimiRefresh`, the machine waits for Kimi's own lock and writes the replacement atomically. Once sent, a renewal must finish even if the poll is cancelled because the refresh token is single-use. The machine implements the lock protocol directly to avoid process-wide filesystem patches and signal handlers.
 
 ### Antigravity read only from a running app or IDE
 
-The app and IDE expose read-only status. The CLI's language server keeps its CSRF token in child environments. Running `agy -p /usage` can renew or switch the sign-in shared by every CLI session and may open a browser. Unattended polls therefore leave the numbers stale.
+The app and IDE expose read-only status. The CLI's language server keeps its CSRF token in child environments. Running `agy usage --json`, the report Google documents for scripts, can renew or switch the sign-in shared by every CLI session. Unattended polls therefore leave the numbers stale. The report names no account, so the account agy's log last signed in as decides, before agy runs, whether another machine already reads it.
 
 With local Antigravity state and no running language server, a user can authorize one CLI read or enable `usage.antigravityCli` for manual refreshes and visible panels. One-time consent belongs to the original caller and connection. Revocation, reconnection, machine removal or plugin retirement cancels queued consent permanently.
 
+### Grok asked through its own CLI once its token ends
+
+Grok's access token lasts six hours and the CLI renews it only while running. Renewing it here would spend the single-use refresh token under a lock and sign-in proof the CLI owns. An ended token is never sent. On a manual refresh or while the panel is visible, the machine instead runs `grok agent stdio` and asks the CLI's own `x.ai/billing` over ACP. The CLI renews its sign-in as it starts and answers the credits and plan. Over ACP the CLI signs in only when its client asks, so no browser opens; `grok models` was rejected because it may start a sign-in. A run that gives no billing is not repeated for 30 minutes while `auth.json` is unchanged, unless the user refreshes.
+
+The billing answer is proto3 JSON, which omits zero values. As Grok's CLI reads it, a current period without a percentage means nothing was used yet. The on-demand ratio is not a share of the plan's pool.
+
 ### Each account asked once
 
-Repeated queries consume provider rate limits for the same slow-changing numbers. The hub deduplicates accounts across machines and keeps all locations. A failed read preserves the last good observation and its age. Hubs sharing a [node](39-nodes.md) can reuse an answer unless a manual refresh forces another.
+Repeated queries consume provider rate limits for the same slow-changing numbers. The hub deduplicates accounts across machines and keeps all locations. Machines are asked concurrently and cannot see each other's answers, so an account the hub already knows on several machines is read on one of them, the first without an issue with it; the others skip it. A machine where it failed hands it to the next on the following poll. A failed read preserves the last good observation and its age. Hubs sharing a [node](39-nodes.md) can reuse an answer unless a manual refresh forces another.
 
 [Offline mode](09-air-gapped-installs.md) stops subscription and public status polls before credential access. Local logs remain available. Public status needs no credentials. Only the latest valid poll for enabled providers may replace an observation.
 

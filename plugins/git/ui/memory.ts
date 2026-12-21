@@ -29,6 +29,8 @@ export interface PanelMemory {
   /** The commit opened in the history, with its files once read. */
   opened?: string;
   openedFiles?: { hash: string; files: Change[] };
+  /** HEAD's files as last read for Amend. */
+  lastCommit?: { hash: string; files: Change[]; merge: boolean };
   historyScroll: number;
   stashes?: Stash[];
 }

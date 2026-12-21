@@ -64,6 +64,17 @@ export interface Unrestored {
   retrying: boolean;
 }
 
+/** A forward the hub (the desktop app, in remote Hub mode) keeps and the
+ * user disabled: listed, not made until enabled (set), on `local` then. */
+export interface Disabled {
+  hubId?: string;
+  m: string;
+  port: number;
+  local: number;
+  created: string;
+  label?: string;
+}
+
 export interface ListeningPort {
   port: number;
   process?: string;
@@ -98,6 +109,7 @@ const forwardsUrl = (m: string) => `/api/m/${encodeURIComponent(m)}/p/browser/fo
 interface ForwardList {
   forwards: Forward[];
   unrestored?: Unrestored[];
+  disabled?: Disabled[];
   available: boolean;
   rev?: number;
 }
@@ -106,7 +118,13 @@ export const browserApi = {
   forwards: async (signal?: AbortSignal): Promise<ForwardList> => {
     if (hostCaps().forwards) {
       const r = await host().forwards.list();
-      return { forwards: r.forwards ?? [], unrestored: r.unrestored ?? [], available: !!r.available, rev: r.rev };
+      return {
+        forwards: r.forwards ?? [],
+        unrestored: r.unrestored ?? [],
+        disabled: r.disabled ?? [],
+        available: !!r.available,
+        rev: r.rev,
+      };
     }
     return send<ForwardList>('/api/p/browser/forwards', {
       signal,
@@ -144,6 +162,14 @@ export const browserApi = {
     }
     return send<{ ok: boolean }>(`${forwardsUrl(m)}/${port}`, { method: 'DELETE' });
   },
+  /** Ends a forward and keeps it, disabled until `set` enables it. */
+  disable: async (m: string, port: number): Promise<{ ok: boolean }> => {
+    if (hostCaps().forwards) {
+      const ok = await host().forwards.disable({ m, port });
+      return { ok };
+    }
+    return send<{ ok: boolean }>(`${forwardsUrl(m)}/${port}/disable`, { method: 'POST' });
+  },
   /** Ends the program (process `pid`) that listens on `port` of machine `m`. */
   stopProcess: (m: string, port: number, pid: number) =>
     send<{ ok: boolean; pid: number; process?: string }>(
@@ -159,12 +185,19 @@ export const browserApi = {
     ).then((r) => r.ports ?? []),
 };
 
-/** The forwards the hub has, the kept ones it could not make again, and
- * whether this client can use them (it is on the hub's own computer);
- * `available` is unknown until the hub answers. */
-export const useForwards = create<{ forwards: Forward[]; unrestored: Unrestored[]; available?: boolean; rev: number }>(() => ({
+/** The forwards the hub has, the kept ones it could not make again, the
+ * disabled ones, and whether this client can use them (it is on the hub's
+ * own computer); `available` is unknown until the hub answers. */
+export const useForwards = create<{
+  forwards: Forward[];
+  unrestored: Unrestored[];
+  disabled: Disabled[];
+  available?: boolean;
+  rev: number;
+}>(() => ({
   forwards: [],
   unrestored: [],
+  disabled: [],
   rev: 0,
 }));
 
@@ -178,8 +211,8 @@ export function onListeningChanged(fn: (m: string) => void): () => void {
   };
 }
 
-function applyForwardList({ forwards = [], unrestored = [], available, rev }: ForwardList) {
-  useForwards.setState((s) => ({ forwards, unrestored, available: !!available, rev: rev ?? s.rev }));
+function applyForwardList({ forwards = [], unrestored = [], disabled = [], available, rev }: ForwardList) {
+  useForwards.setState((s) => ({ forwards, unrestored, disabled, available: !!available, rev: rev ?? s.rev }));
   for (const f of forwards) updateForwardLocal(f.m, f.port, f.local);
 }
 
@@ -192,7 +225,7 @@ const forwardList = listReader(
 export function bindForwardReads(signal: AbortSignal) {
   forwardList.bind(signal, () => {
     useFrames.setState({ forwardIntent: {} });
-    useForwards.setState({ forwards: [], unrestored: [], available: undefined, rev: 0 });
+    useForwards.setState({ forwards: [], unrestored: [], disabled: [], available: undefined, rev: 0 });
   });
   return onReconnect(() => {
     if (forwardList.reset() || useForwards.getState().available !== undefined) void loadForwards({ fresh: true });
@@ -217,6 +250,7 @@ export function noteForward(f: Forward) {
   useForwards.setState((s) => ({
     forwards: [...s.forwards.filter((x) => !(x.m === f.m && x.port === f.port)), f],
     unrestored: s.unrestored.filter(other),
+    disabled: s.disabled.filter(other),
   }));
   updateForwardLocal(f.m, f.port, f.local);
 }

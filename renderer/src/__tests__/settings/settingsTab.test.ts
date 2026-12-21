@@ -879,7 +879,7 @@ describe('settings tab', () => {
     // After the layout's tabs, last of the list (New Tab follows it).
     const bar = [...q('.tabbar [role="tablist"]')!.children] as HTMLElement[];
     expect(bar.map((e) => e.dataset.nav ?? e.className)).toEqual([expect.any(String), expect.any(String), 'settings']);
-    expect(q('.tabbar .tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
+    expect(q('.tabbar .tabbar-tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
     expect(settingsTab()!.textContent).toBe('Settings');
     expect(settingsTab()!.getAttribute('aria-selected')).toBe('true');
     expect(shownTabs()).toEqual(['settings']);
@@ -997,7 +997,7 @@ describe('settings tab', () => {
     // Closed, the bar is empty but for the sidebar's toggle.
     await act(async () => runCommand('tab.close'));
     expect(q('.tabbar')!.hasAttribute('data-empty')).toBe(true);
-    expect(q('.tabbar .tabs')).toBeNull();
+    expect(q('.tabbar .tabbar-tabs')).toBeNull();
   });
 
   it('is kept in this browser across a reload, and what it cannot read is no tab', async () => {

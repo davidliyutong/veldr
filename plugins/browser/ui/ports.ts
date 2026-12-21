@@ -7,11 +7,12 @@
 // stopped forward had (its local port, label and mode), so forwarding the
 // port again gives it back. The forwards kept across restarts are the
 // hub's (the desktop app's, in remote Hub mode), not the page's: one that
-// could not be made again is a row with what was kept and why.
+// could not be made again is a row with what was kept and why, one the user
+// disabled a row with what was kept.
 import { create } from 'zustand';
 import type { MessageKey } from '@host/i18n';
 import type { Status } from '@workspace/ui';
-import type { Forward, ForwardMode, ListeningPort, PortProtocol, Unrestored } from './api';
+import type { Disabled, Forward, ForwardMode, ListeningPort, PortProtocol, Unrestored } from './api';
 
 /** Forwarded: every forward of this window's Hubs, whatever machine the
  * panel shows; detected: what listens on the machine chosen in its head. */
@@ -56,6 +57,8 @@ export interface PortRow {
   failure?: ForwardFailure;
   /** A kept forward that could not be made again: what was kept, and why. */
   saved?: Unrestored;
+  /** A kept forward the user disabled: what was kept. */
+  disabled?: Disabled;
   /** Reached on this computer only through a forward. */
   needsForward: boolean;
 }
@@ -103,6 +106,8 @@ export interface PortRowsInput {
   forwards: readonly Forward[];
   /** The kept forwards that could not be made again. */
   unrestored?: readonly Unrestored[];
+  /** The kept forwards the user disabled. */
+  disabled?: readonly Disabled[];
   scans: Readonly<Record<string, PortScan>>;
   failures: Readonly<Record<string, ForwardFailure>>;
   /** Whether a machine's ports need a forward to be reached here. */
@@ -111,7 +116,8 @@ export interface PortRowsInput {
 
 /**
  * The rows by group. Forwarded: the forwards of every machine and Hub, those
- * kept that could not be made again, and those that could not be made, by
+ * kept that could not be made again or are disabled, and those that could
+ * not be made, by
  * Hub (this window's first), machine and port. Detected: the other ports the
  * programs of the machine listen on, web servers first. A port the hub
  * itself listens on for a forward (the local machine lists it too) is no
@@ -137,6 +143,12 @@ export function portRows(i: PortRowsInput): Record<PortGroupId, PortRow[]> {
     if (seen.has(id)) continue;
     seen.add(id);
     out.forwarded.push({ id, group: 'forwarded', hubId: u.hubId, m: u.m, port: u.port, saved: u, listening, needsForward: true });
+  }
+  for (const d of i.disabled ?? []) {
+    const { id, listening } = kept(d);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.forwarded.push({ id, group: 'forwarded', hubId: d.hubId, m: d.m, port: d.port, disabled: d, listening, needsForward: true });
   }
   const m = i.machineId;
   if (m) {
@@ -173,8 +185,13 @@ export function portRows(i: PortRowsInput): Record<PortGroupId, PortRow[]> {
  * answering while its machine or Hub is away), reached without a forward,
  * or not forwarded. A kept forward that is not made is being restored
  * while it is tried again (waiting for its Hub: reconnecting), else not
- * restored. */
+ * restored; one the user disabled is disabled until enabled. */
 export function portStatus(row: PortRow, o: { busy?: boolean; machineReady: boolean }): { status: Status; label: MessageKey } {
+  if (row.disabled && !row.forward) {
+    return o.busy
+      ? { status: 'busy', label: 'browser.forwardsPanel.state.forwarding' }
+      : { status: 'off', label: 'browser.forwardsPanel.state.disabled' };
+  }
   if (row.saved && !row.forward) {
     if (row.saved.error === 'disconnected') return { status: 'busy', label: 'browser.forwardsPanel.state.reconnecting' };
     if (o.busy || row.saved.retrying) return { status: 'busy', label: 'browser.forwardsPanel.state.restoring' };

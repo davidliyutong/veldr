@@ -15,10 +15,10 @@ import { isTag, useWindow } from '@workspace/ui/window';
 // where it answers on this computer. A press opens it in a browser pane (a
 // port that is no web server is forwarded instead); its actions, under the
 // pointer and in its menu: Open (with ⌘/Ctrl in the system browser),
-// Forward or Stop forwarding, Copy address. A double click on the label
-// renames it in place. Stopping a forward asks nothing: forwarding the port
-// again gives back its local port, label and mode. Ending the program on the
-// machine asks first.
+// Forward or Stop forwarding, Disable for a kept one, Copy address. A double
+// click on the label renames it in place. Stopping a forward asks nothing:
+// forwarding the port again gives back its local port, label and mode.
+// Ending the program on the machine asks first.
 //
 // Forwarding a port by its number is a new row at the top of the list (the
 // machine, the port there, the port here, a label; the machine is
@@ -31,13 +31,15 @@ import { isTag, useWindow } from '@workspace/ui/window';
 // The forwards kept until stopped come back after a restart: the hub (the
 // desktop app, in remote Hub mode) keeps them. One it could not make again
 // is a row of Forwarded with why, the local port it had, Retry (on that
-// port), Edit… and Remove, which forgets it.
+// port), Edit… and Remove, which forgets it. Disabling one ends it and keeps
+// it, a row of Forwarded with the local port it had, Enable (on that port,
+// once: why not stays in the row) and Remove.
 //
 // Rows are selected together as in every list of the kit (⌘/Ctrl, Shift, a
-// band, the header's Select), across both groups, and stopped or forwarded
-// together from the selection bar or the menu of one of them.
+// band, the header's Select), across both groups, and stopped, disabled or
+// forwarded together from the selection bar or the menu of one of them.
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { Check, ExternalLink, Globe, Lock, Network, Pencil, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
+import { Check, ExternalLink, Globe, Lock, Network, Pause, Pencil, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { commandItem, commandsFor } from '@host/commands';
 import { MachineScope } from '@host/machineScope';
@@ -224,6 +226,13 @@ function stopProcessErrorText(e: unknown, machine: string): string {
 }
 
 /** Why a kept forward was not made again. */
+/** What forwarding a row's port is called: Enable for a disabled forward,
+ * Retry after a failure or for a kept one not made, else Forward. */
+function forwardLabel(row: PortRow): MessageKey {
+  if (row.disabled) return 'browser.forwardsPanel.enable';
+  return row.failure || row.saved ? 'browser.forwardsPanel.retry' : 'browser.forwardsPanel.forward';
+}
+
 function unrestoredText(u: Unrestored, machine: string): string {
   const key = `browser.forwardsPanel.unrestored.${u.error}`;
   return t((hasMessage(key) ? key : 'browser.forwardsPanel.unrestored.other') as MessageKey, { machine, local: u.local, port: u.port });
@@ -262,6 +271,7 @@ export function ForwardsPanel() {
 
   const forwards = useForwards((s) => s.forwards);
   const unrestored = useForwards((s) => s.unrestored);
+  const disabled = useForwards((s) => s.disabled);
   const available = useForwards((s) => s.available);
   const scans = usePorts((s) => s.scans);
   const failures = usePorts((s) => s.failures);
@@ -469,9 +479,9 @@ export function ForwardsPanel() {
   );
 
   const groups = useMemo(
-    () => portRows({ machineId, activeHubId: hubs.active, forwards, unrestored, scans, failures, remote: isRemote }),
+    () => portRows({ machineId, activeHubId: hubs.active, forwards, unrestored, disabled, scans, failures, remote: isRemote }),
     // machines and remoteMode: whether a machine needs a forward follows them.
-    [machineId, hubs.active, forwards, unrestored, scans, failures, machines, remoteMode],
+    [machineId, hubs.active, forwards, unrestored, disabled, scans, failures, machines, remoteMode],
   );
 
   // ---- What a row can do ----
@@ -480,10 +490,13 @@ export function ForwardsPanel() {
   const foreign = (row: PortRow) => !!row.hubId && !!hubs.active && row.hubId !== hubs.active;
   const canForward = (row: PortRow) => !readOnly && !foreign(row) && row.needsForward && !row.forward;
   const canStop = (row: PortRow) => !readOnly && !foreign(row) && !!row.forward;
-  /** A kept forward that is not made: forgotten, not stopped. */
-  const canRemove = (row: PortRow) => !readOnly && !foreign(row) && !!row.saved && !row.forward;
-  /** Its local port and label change in place: a forward, or a kept one. */
-  const canEdit = (row: PortRow) => canStop(row) || canRemove(row);
+  /** A kept forward that is not made, disabled or not: forgotten, not stopped. */
+  const canRemove = (row: PortRow) => !readOnly && !foreign(row) && (!!row.saved || !!row.disabled) && !row.forward;
+  /** A kept forward, made or not, that is not disabled. */
+  const canDisable = (row: PortRow) => !readOnly && !foreign(row) && (row.forward ? row.forward.mode === 'manual' : !!row.saved);
+  /** Its local port and label change in place: a forward, or a kept one
+   * that is not disabled (a change would enable it). */
+  const canEdit = (row: PortRow) => canStop(row) || (canRemove(row) && !row.disabled);
   const canPane = (row: PortRow) => openable(row) && !foreign(row) && (!!row.forward || !row.needsForward || available !== false);
   const canExternal = (row: PortRow) => openable(row) && (localPort(row) !== undefined || canForward(row));
   const canStopProcess = (row: PortRow) => !readOnly && !foreign(row) && row.listening?.pid !== undefined;
@@ -507,7 +520,7 @@ export function ForwardsPanel() {
    * kept until stopped. A failure stays in the row. */
   const forward = async (row: PortRow, mode?: 'auto'): Promise<Forward | undefined> => {
     if (busy[row.id]) return undefined;
-    if (row.saved) return restore(row);
+    if (row.saved || row.disabled) return restore(row);
     const had = usePorts.getState().stopped[row.id];
     const first: ForwardChangeInput = {
       mode: mode ?? had?.mode ?? 'manual',
@@ -538,9 +551,10 @@ export function ForwardsPanel() {
     }
   };
 
-  /** Retry of a kept forward that was not made again: as the hub keeps it,
-   * so on the local port it had and no other. Why not stays in its row,
-   * which the hub's list gives. */
+  /** Retry of a kept forward that was not made again, or enabling a
+   * disabled one: as the hub keeps it, so on the local port it had and no
+   * other. Why not stays in its row: the hub's list gives it for a kept one;
+   * a disabled one stays disabled, with why. */
   const restore = async (row: PortRow): Promise<Forward | undefined> => {
     setBusyId(row.id, true);
     setNote(row.id, undefined);
@@ -549,7 +563,8 @@ export function ForwardsPanel() {
       requestForward(row.m, row.port);
       noteForward(f);
       return f;
-    } catch {
+    } catch (e) {
+      if (row.disabled) setNote(row.id, errorText(e, labelOf(row.m), row.port));
       await loadForwards();
       return undefined;
     } finally {
@@ -621,6 +636,30 @@ export function ForwardsPanel() {
     }
   };
 
+  /** Disables kept forwards, asking nothing: each ends and stays listed,
+   * disabled, until enabled. */
+  const disable = async (rows: PortRow[]) => {
+    const targets = rows.filter((r) => canDisable(r) && !busy[r.id]);
+    if (!targets.length) return;
+    for (const r of targets) setBusyId(r.id, true);
+    await Promise.all(
+      targets.map(async (r) => {
+        setNote(r.id, undefined);
+        transitionForward(r.m, r.port, 'stopped');
+        try {
+          await browserApi.disable(r.m, r.port);
+        } catch (e) {
+          setNote(r.id, errorText(e, labelOf(r.m), r.port));
+        } finally {
+          unloadForward(r.m, r.port);
+        }
+      }),
+    );
+    await loadForwards();
+    for (const r of targets) setBusyId(r.id, false);
+    setSelection({ selection: [] });
+  };
+
   const forwardAll = async (rows: PortRow[]) => {
     await Promise.all(rows.filter(canForward).map((r) => forward(r)));
     setSelection({ selection: [] });
@@ -662,8 +701,8 @@ export function ForwardsPanel() {
   /** What a press on the row does: the page in a pane; a port that is no
    * web server is forwarded. */
   const primary = (row: PortRow): (() => void) | undefined => {
-    // A kept forward that is not made: a press tries it again.
-    if (row.saved && !row.forward) return canForward(row) ? () => void forward(row) : undefined;
+    // A kept forward that is not made: a press tries it again, or enables it.
+    if ((row.saved || row.disabled) && !row.forward) return canForward(row) ? () => void forward(row) : undefined;
     if (canPane(row)) return () => void open(row, false);
     if (canForward(row)) return () => void forward(row);
     return undefined;
@@ -881,7 +920,7 @@ export function ForwardsPanel() {
       ...(canForward(row)
         ? [
             {
-              label: t(row.failure || row.saved ? 'browser.forwardsPanel.retry' : 'browser.forwardsPanel.forward'),
+              label: t(forwardLabel(row)),
               icon: <Play />,
               run: () => void forward(row),
             },
@@ -900,6 +939,7 @@ export function ForwardsPanel() {
         : []),
       { label: t('browser.forwardsPanel.copyDetails'), run: () => copy(detailsOf(row)) },
       'sep',
+      ...(canDisable(row) ? [{ label: t('browser.forwardsPanel.disable'), icon: <Pause />, run: () => void disable([row]) }] : []),
       ...(canStop(row) ? [{ label: t('browser.forwardsPanel.stop'), icon: <Square />, run: () => void stop([row]) }] : []),
       ...(row.failure && !f ? [{ label: t('browser.forwardsPanel.dismiss'), run: () => noteFailure(row.id, undefined) }] : []),
       ...(canRemove(row) ? [{ label: t('browser.forwardsPanel.remove'), icon: <X />, run: () => void remove([row]) }] : []),
@@ -919,10 +959,14 @@ export function ForwardsPanel() {
   const batchMenuOf = (rows: PortRow[]): MenuEntry[] => {
     const stoppable = rows.filter(canStop);
     const startable = rows.filter(canForward);
+    const disableable = rows.filter(canDisable);
     const addresses = rows.map(localAddress).filter((a): a is string => !!a);
     return [
       ...(startable.length
         ? [{ label: t('browser.forwardsPanel.forwardN', { n: startable.length }), icon: <Play />, run: () => void forwardAll(startable) }]
+        : []),
+      ...(disableable.length
+        ? [{ label: t('browser.forwardsPanel.disableN', { n: disableable.length }), icon: <Pause />, run: () => void disable(disableable) }]
         : []),
       ...(stoppable.length
         ? [{ label: t('browser.forwardsPanel.stopN', { n: stoppable.length }), icon: <Square />, run: () => void stop(stoppable) }]
@@ -1102,11 +1146,17 @@ export function ForwardsPanel() {
           const rows = portsOf(picked);
           const startable = rows.filter(canForward);
           const stoppable = rows.filter(canStop);
+          const disableable = rows.filter(canDisable);
           return (
             <>
               {startable.length > 0 && (
                 <button type="button" className="sm" data-batch="forward" onClick={() => void forwardAll(startable)}>
                   {t('browser.forwardsPanel.forwardN', { n: startable.length })}
+                </button>
+              )}
+              {disableable.length > 0 && (
+                <button type="button" className="sm" data-batch="disable" onClick={() => void disable(disableable)}>
+                  {t('browser.forwardsPanel.disableN', { n: disableable.length })}
                 </button>
               )}
               {stoppable.length > 0 && (
@@ -1200,11 +1250,21 @@ export function ForwardsPanel() {
               {canForward(row) && (
                 <IconButton
                   icon={Play}
-                  label={t('browser.forwardsPanel.forward')}
+                  label={t(row.disabled ? 'browser.forwardsPanel.enable' : 'browser.forwardsPanel.forward')}
                   tabIndex={-1}
                   disabledReason={reason}
                   data-action="forward"
                   onPress={() => void forward(row)}
+                />
+              )}
+              {canDisable(row) && row.forward && (
+                <IconButton
+                  icon={Pause}
+                  label={t('browser.forwardsPanel.disable')}
+                  tabIndex={-1}
+                  disabledReason={reason}
+                  data-action="disable"
+                  onPress={() => void disable([row])}
                 />
               )}
               {canStop(row) && (
@@ -1356,7 +1416,9 @@ function PortRowContent({
   const state = portStatus(row, { busy, machineReady });
   const address = localAddress(row);
   const remap = f ? remapOf(f) : undefined;
-  const kept = !f ? row.saved : undefined;
+  /** A kept forward that is not made: one that failed (unmade) or a disabled one. */
+  const unmade = !f ? row.saved : undefined;
+  const kept = unmade ?? (!f ? row.disabled : undefined);
   const name = f?.label ?? kept?.label ?? p?.process;
   const meta = [
     place,
@@ -1368,7 +1430,7 @@ function PortRowContent({
     f?.mode === 'auto' ? t('browser.forwardsPanel.modeAuto') : undefined,
     f && f.connections > 0 ? t('browser.forwardsPanel.connections', { n: f.connections }) : undefined,
   ].filter(Boolean);
-  const failed = kept ? savedText : row.failure && !f ? row.failure.text : undefined;
+  const failed = unmade ? savedText : row.failure && !f ? row.failure.text : undefined;
 
   const title = renaming ? (
     <span className="ports-rename">
@@ -1436,8 +1498,8 @@ function PortRowContent({
       )}
       {(failed || note) && (
         <span
-          className={`ports-row-note callout${kept?.retrying ? '' : ' error'}`}
-          role={kept?.retrying ? 'status' : 'alert'}
+          className={`ports-row-note callout${unmade?.retrying ? '' : ' error'}`}
+          role={unmade?.retrying ? 'status' : 'alert'}
           data-testid="port-error"
         >
           <span className="ports-row-note-text">{failed ?? note}</span>
@@ -1446,7 +1508,7 @@ function PortRowContent({
               {t('browser.forwardsPanel.retry')}
             </button>
           )}
-          {kept ? (
+          {unmade ? (
             onRemove && (
               <button type="button" className="sm" disabled={busy} onClick={onRemove}>
                 {t('browser.forwardsPanel.remove')}

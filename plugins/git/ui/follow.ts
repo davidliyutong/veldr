@@ -10,8 +10,7 @@
 // changes counted every so often instead (summaries.ts). Leases watch only
 // while the plugin is on.
 
-import { t } from '@host/i18n';
-import { baseName, parentOf, relativePath, within } from '@host/paths';
+import { parentOf, relativePath, within } from '@host/paths';
 import {
   FileDecorationsService,
   QuickDiffService,
@@ -50,10 +49,9 @@ const MAX_BELOW = 256;
 
 interface Below {
   repos: readonly string[];
-  truncated: boolean;
   at: number;
 }
-const NONE_BELOW: Below = { repos: [], truncated: false, at: 0 };
+const NONE_BELOW: Below = { repos: [], at: 0 };
 /** The repositories below directories in none, by machine, directory and
  * whether dot directories were searched. */
 const belowCache = new Map<string, Below>();
@@ -84,7 +82,7 @@ export async function reposBelow(m: string, dir: string, hidden: boolean, signal
   };
   try {
     const r = await limitGitRead(m, () => gitApi.repos(m, dir, { hidden, signal }), signal);
-    return remember({ repos: Array.isArray(r?.repos) ? r.repos : [], truncated: !!r?.truncated, at: Date.now() });
+    return remember({ repos: Array.isArray(r?.repos) ? r.repos : [], at: Date.now() });
   } catch (e) {
     if (isAbortError(e) || signal?.aborted) throw e;
     if (unknownAction(e)) {
@@ -97,12 +95,10 @@ export async function reposBelow(m: string, dir: string, hidden: boolean, signal
 }
 
 /** What a lease found: the repository its directory is in (watched) with
- * those nested in it, or those below it when it is in none; a search that
- * stopped at its bounds, where and with how many found. */
+ * those nested in it, or those below it when it is in none. */
 interface Found {
   root?: string;
   below: readonly string[];
-  truncated?: { at: string; n: number };
 }
 
 type Following =
@@ -137,8 +133,8 @@ function followDirectory(l: Lease) {
   const membership = discovery.membership(m, dir);
   if (!membership || !leases.has(l)) return;
   if (membership.kind === 'found') {
-    const { root, nested = [], nestedTruncated } = membership.info;
-    const found = { root, below: nested, truncated: nestedTruncated ? { at: root, n: nested.length } : undefined };
+    const { root, nested = [] } = membership.info;
+    const found = { root, below: nested };
     const stop = watchRepo(m, root);
     if (!leases.has(l) || membership !== discovery.membership(m, dir)) return stop();
     l.state = { kind: 'watching', stop, found };
@@ -150,7 +146,7 @@ function followDirectory(l: Lease) {
   l.state = { kind: 'searching', request };
   const wait = (result?: Below) => {
     if (request.signal.aborted) return;
-    const found = result && { below: result.repos, truncated: result.truncated ? { at: dir, n: result.repos.length } : undefined };
+    const found = result && { below: result.repos };
     const timer = setTimeout(() => discovery.recheck(m, dir), result ? NOT_REPO_MS : RETRY_MS);
     l.state = { kind: 'waiting', timer, found };
     replan();
@@ -198,8 +194,6 @@ function replan() {
  * nested repository, or one below a directory in none) that no shown
  * directory is in shows as a collapsed row or inside one: its changes are
  * counted (summaries.ts), or it is watched where the machine cannot count.
- * The shallowest search that stopped at its bounds is said under the
- * rows.
  */
 function plan() {
   const dec = serviceRegistry.peek(FileDecorationsService);
@@ -208,7 +202,6 @@ function plan() {
   const dirs = new Set<string>();
   const watched = new Set<string>();
   const found = new Set<string>();
-  let cut: Found['truncated'];
   for (const l of leases) {
     if (!l.explorer || l.m !== m) continue;
     dirs.add(l.dir);
@@ -216,8 +209,6 @@ function plan() {
     if (!result) continue;
     if (result.root) watched.add(result.root);
     for (const r of result.below) found.add(r);
-    const t = result.truncated;
-    if (t && (!cut || t.at.length < cut.at.length)) cut = t;
   }
   const collapsed: string[] = [];
   for (const r of found) {
@@ -236,7 +227,6 @@ function plan() {
   const standing = new Set(m && !count ? collapsed.map((r) => repoKey(m, r)) : []);
   for (const [k, stop] of stand) if (!standing.has(k)) (stop(), stand.delete(k));
   if (m && !count) for (const r of collapsed) if (!stand.has(repoKey(m, r))) stand.set(repoKey(m, r), watchRepo(m, r));
-  dec?.setTreeNote('git', m && cut ? t('git.explorer.reposTruncated', { n: cut.n, folder: baseName(cut.at) }) : undefined);
 }
 
 // The explorer's directories: a lease per directory shown.
@@ -267,7 +257,6 @@ function attachDecorationsService(dec: FileDecorationsApi, owned: DisposableStor
     followSummaries(undefined, []);
     for (const stop of stand.values()) stop();
     stand.clear();
-    dec.setTreeNote('git', undefined);
   });
   owned.addFn(dec.registerProvider((m, dir) => (owned.isDisposed ? {} : gitDecorations(m, dir))));
   owned.addFn(

@@ -73,6 +73,14 @@ export const ROUTE_OWNERSHIP = [
     machineParam: 'id',
   },
   { method: 'PUT', path: '/api/m/:id/p/browser/forwards/:port', kind: 'http', owner: 'backend', operation: 'forward', machineParam: 'id' },
+  {
+    method: 'POST',
+    path: '/api/m/:id/p/browser/forwards/:port/disable',
+    kind: 'http',
+    owner: 'backend',
+    operation: 'forward',
+    machineParam: 'id',
+  },
   { method: 'GET', path: '/api/m/:id/p/browser/listening', kind: 'http', owner: 'backend', operation: 'forward', machineParam: 'id' },
   {
     method: 'POST',

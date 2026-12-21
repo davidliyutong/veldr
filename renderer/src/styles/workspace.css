@@ -57,7 +57,7 @@
   -webkit-user-select: none;
   user-select: none;
 }
-.tabs {
+.tabbar-tabs {
   display: flex;
   align-items: center;
   gap: 2px;
@@ -68,7 +68,7 @@
   overflow-y: hidden;
   scrollbar-width: none;
 }
-.tabs::-webkit-scrollbar {
+.tabbar-tabs::-webkit-scrollbar {
   display: none;
 }
 /* The tab list draws no box: its tabs are the strip's items, so that New
@@ -86,7 +86,7 @@
   min-height: var(--h-header);
   align-items: flex-start;
 }
-.tabbar[data-wrap] .tabs {
+.tabbar[data-wrap] .tabbar-tabs {
   flex: 1 1 0;
   min-width: 0;
   height: auto;
@@ -106,7 +106,7 @@
   margin-left: auto;
 }
 /* In a wrapped strip, as far from the last tab as the bar's gap. */
-.tabs > .tabbar-new {
+.tabbar-tabs > .tabbar-new {
   margin-left: calc(8px - 2px);
 }
 .tabbar-selection {

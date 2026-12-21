@@ -39,6 +39,10 @@ const counter = integerSchema.check(z.gte(0));
 const identity = { ...target, hubId: hubIdSchema, local: target.port, mode, label: z.optional(label), created: text(64) };
 const forward = z.object({ ...identity, connections: counter, suspended: z.optional(z.boolean()) }).check(z.overwrite(omitUndefined));
 const unrestored = z.object({ ...identity, error, attempts: counter, retrying: z.boolean() }).check(z.overwrite(omitUndefined));
+// A kept forward the user disabled: not made until `forwards.set` enables it.
+const disabled = z
+  .object({ ...target, hubId: hubIdSchema, local: target.port, label: z.optional(label), created: text(64) })
+  .check(z.overwrite(omitUndefined));
 const remoteForwardResultSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), forward }),
   z.object({ ok: z.literal(false), error, message: clippedText(limits.maxHubErrorLen) }).check(z.overwrite(omitUndefined)),
@@ -47,6 +51,7 @@ const snapshot = {
   rev: counter,
   forwards: boundedList(forward, limits.maxForwards),
   unrestored: z.optional(boundedList(unrestored, limits.maxForwards)),
+  disabled: z.optional(boundedList(disabled, limits.maxForwards)),
 };
 const remoteForwardListSchema = z
   .object({
@@ -65,6 +70,7 @@ export type RemoteForwardMode = z.output<typeof mode>;
 export type RemoteForwardError = z.output<typeof error>;
 export type RemoteForward = z.output<typeof forward>;
 export type RemoteUnrestoredForward = z.output<typeof unrestored>;
+export type RemoteDisabledForward = z.output<typeof disabled>;
 export type RemoteForwardOpenArgs = z.output<typeof remoteForwardOpenSchema>;
 export type RemoteForwardSetArgs = z.output<typeof remoteForwardSetSchema>;
 export type RemoteForwardStopArgs = z.output<typeof remoteForwardStopSchema>;
@@ -96,6 +102,16 @@ export const FORWARD_ENDPOINTS = {
   'forwards.stop': {
     name: 'forwards.stop',
     channel: 'desktop:forwards-stop',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: REMOTE_ONLY,
+    params: remoteForwardStopSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'forwards.disable': {
+    name: 'forwards.disable',
+    channel: 'desktop:forwards-disable',
     kind: 'call',
     windows: ALL_WINDOWS,
     modes: REMOTE_ONLY,

@@ -1,4 +1,4 @@
-// @state port-forwards | Machine target and listening port | idle, stop, failure or target removal | restore matching manual registrations | close owned connections and retain manual intent until removed | Hub forward registrations and live listeners
+// @state port-forwards | Machine target and listening port | idle, stop, disable, failure or target removal | restore matching manual registrations | close owned connections and retain manual intent until removed | Hub forward registrations and live listeners
 // @state-input saved-forwards | Rebind only matching manual registrations and keep failed attempts available for retry
 // Port forwards: a service that listens on a machine's loopback, reachable
 // on the hub host's loopback as ssh -L makes it. A forward listens on a
@@ -25,6 +25,10 @@
 // number of times, and again when its machine connects (retry) or the user
 // asks. Its record goes when it is stopped, its machine removed, or it
 // becomes an auto forward, which is never kept: it ends when unused.
+//
+// A disabled forward is kept and ends: it is listed (disabled), never made
+// again by restore or retry, and made only when the user enables it (one
+// try: a failure leaves it disabled). Stopping it forgets it.
 import { Pending } from '../../../backend/plugin-api/async.ts';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import type { ForwardTargetStream as Dialed } from '../../../backend/plugin-api/channels.ts';
@@ -69,6 +73,8 @@ export interface SavedForward {
    * another machine behind the same target. Absent when they were not
    * known (a node of an earlier release, a forward kept before). */
   hostKeys?: string[];
+  /** Disabled by the user: not made until enabled. */
+  disabled?: true;
 }
 
 /** Where the manual forwards are kept (saved.ts: the hub's database). */
@@ -94,6 +100,15 @@ export interface Unrestored {
   detail?: string;
   attempts: number;
   retrying: boolean;
+}
+
+/** A kept forward the user disabled: not made until enabled. */
+export interface Disabled {
+  m: string;
+  port: number;
+  local: number;
+  label?: string;
+  created: string;
 }
 
 /** When a kept forward that could not be made is tried again, after each
@@ -334,6 +349,8 @@ export class Forwards {
   private readonly rebinding = new Map<string, PendingRebind>();
   /** Kept forwards that are not made, by key. */
   private readonly waiting = new Map<string, Waiting>();
+  /** Kept forwards the user disabled, by key: neither made nor waiting. */
+  private readonly off = new Map<string, SavedForward>();
   private _rev = 0;
   private closed = false;
   private readonly work = new Pending();
@@ -380,6 +397,8 @@ export class Forwards {
     }
     const kept = this.waiting.get(k);
     if (kept) return this.revive(k, kept, opts);
+    const off = this.off.get(k);
+    if (off) return this.enable(off, opts);
     return this.createNew(m, port, {
       local: opts.local,
       label: 'label' in opts ? sanitizeLabel(opts.label) : undefined,
@@ -408,6 +427,8 @@ export class Forwards {
     if (have) return this.updateExisting(k, have, opts);
     const kept = this.waiting.get(k);
     if (kept) return this.revive(k, kept, opts);
+    const off = this.off.get(k);
+    if (off) return this.enable(off, opts);
     return this.createNew(m, port, {
       local: opts.local,
       label: 'label' in opts ? sanitizeLabel(opts.label) : undefined,
@@ -426,20 +447,22 @@ export class Forwards {
     }
   }
 
+  /** What keeps forward f as it is now, for the machine it is for now. */
+  private record(f: Entry): SavedForward {
+    return {
+      m: f.m,
+      port: f.port,
+      local: f.local,
+      ...(f.label ? { label: f.label } : {}),
+      created: formatRFC3339(f.created),
+      target: this.o.identity?.(f.m) ?? '',
+      ...this.keysOf(f.m),
+    };
+  }
+
   /** Keeps a manual forward as it is now; an auto forward is not kept. */
   private save(f: Entry): void {
-    this.stored('keeping a forward', (s) => {
-      if (f.mode !== 'manual') return s.remove(f.m, f.port);
-      s.put({
-        m: f.m,
-        port: f.port,
-        local: f.local,
-        ...(f.label ? { label: f.label } : {}),
-        created: formatRFC3339(f.created),
-        target: this.o.identity?.(f.m) ?? '',
-        ...this.keysOf(f.m),
-      });
-    });
+    this.stored('keeping a forward', (s) => (f.mode === 'manual' ? s.put(this.record(f)) : s.remove(f.m, f.port)));
   }
 
   /** The host keys a record keeps of machine m, while they are known. */
@@ -456,19 +479,27 @@ export class Forwards {
     return true;
   }
 
-  /** Makes again the kept forwards that are neither made nor waiting. */
+  /** Makes again the kept forwards that are neither made, waiting nor
+   * disabled; lists the disabled ones. */
   restore(): void {
     if (this.closed || !this.o.store) return;
     let recs: SavedForward[] = [];
     this.stored('reading the kept forwards', (s) => {
       recs = s.list();
     });
+    let listed = false;
     for (const rec of recs) {
       const k = key(rec.m, rec.port);
-      if (this.entries.has(k) || this.making.has(k) || this.waiting.has(k)) continue;
+      if (this.entries.has(k) || this.making.has(k) || this.waiting.has(k) || this.off.has(k)) continue;
+      if (rec.disabled) {
+        this.off.set(k, rec);
+        listed = true;
+        continue;
+      }
       this.waiting.set(k, { rec, error: '', attempts: 0, busy: false });
       void this.work.track(this.attempt(k));
     }
+    if (listed) this.notify();
   }
 
   /** Tries the kept forwards of machine m that are not made once more,
@@ -497,6 +528,13 @@ export class Forwards {
         attempts: w.attempts,
         retrying: w.busy || w.timer !== undefined,
       }));
+  }
+
+  /** The kept forwards the user disabled, by machine and port. */
+  disabled(): Disabled[] {
+    return [...this.off.values()]
+      .sort((a, b) => (a.m !== b.m ? (a.m < b.m ? -1 : 1) : a.port - b.port))
+      .map((r) => ({ m: r.m, port: r.port, local: r.local, ...(r.label ? { label: r.label } : {}), created: r.created }));
   }
 
   /** Why a kept forward is not for the machine of its id as it is now. */
@@ -589,6 +627,19 @@ export class Forwards {
     }
   }
 
+  /** The user enables a disabled forward: one try, as it was kept unless
+   * opts say otherwise, so on the local port it had. A failure leaves it
+   * disabled. */
+  private enable(rec: SavedForward, opts: ForwardChangeOptions): Promise<Forward> {
+    const created = new Date(rec.created);
+    return this.createNew(rec.m, rec.port, {
+      local: opts.local ?? rec.local,
+      label: 'label' in opts ? sanitizeLabel(opts.label) : rec.label,
+      mode: opts.mode ?? 'manual',
+      ...(Number.isNaN(created.getTime()) ? {} : { created }),
+    });
+  }
+
   private async bind(pref: number, strict: boolean): Promise<Listening> {
     if (strict && (!Number.isInteger(pref) || pref < 1024 || pref > 65535)) {
       throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
@@ -617,20 +668,7 @@ export class Forwards {
         this.closeWhere((x) => x === f, { silent: kept });
         this.o.logger(`browser: the forward of port ${f.port} of ${f.m} ended: ${err.message}`);
         if (!kept) return;
-        const w: Waiting = {
-          rec: {
-            m: f.m,
-            port: f.port,
-            local: f.local,
-            ...(f.label ? { label: f.label } : {}),
-            created: formatRFC3339(f.created),
-            target: this.o.identity?.(f.m) ?? '',
-            ...this.keysOf(f.m),
-          },
-          error: '',
-          attempts: 0,
-          busy: false,
-        };
+        const w: Waiting = { rec: this.record(f), error: '', attempts: 0, busy: false };
         this.waiting.set(k, w);
         this.failed(w, k, new Fail('listen', 400, err.message), true);
       });
@@ -645,9 +683,12 @@ export class Forwards {
     const k = key(m, port);
     if (this.closed) throw new Fail('listen', 400, 'the hub is stopping');
     const max = this.o.maxForwards ?? MAX_FORWARDS;
-    // The kept forwards that are not made count: each has its place.
-    const others = this.waiting.size - (this.waiting.has(k) ? 1 : 0);
-    if (this.entries.size + this.making.size + others >= max) throw new Fail('too_many', 400, `at most ${max} forwards`);
+    // Each forward has one place, made, being made, or kept and not made
+    // (disabled or not), by its key: one being made again is in two of
+    // these, and this one's own place is the one it takes.
+    const held = new Set([...this.entries.keys(), ...this.making.keys(), ...this.waiting.keys(), ...this.off.keys()]);
+    held.delete(k);
+    if (held.size >= max) throw new Fail('too_many', 400, `at most ${max} forwards`);
     if (o.local !== undefined && (!Number.isInteger(o.local) || o.local < 1024 || o.local > 65535)) {
       throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
     }
@@ -678,6 +719,7 @@ export class Forwards {
     const f = new Entry(m, port, l, this.now(), { mode: o.mode, label: o.label, created: o.created });
     this.entries.set(key(m, port), f);
     this.dropWaiting(key(m, port));
+    this.off.delete(key(m, port));
     this.attach(f);
     this.save(f);
     this.notify();
@@ -734,9 +776,9 @@ export class Forwards {
     return [...this.entries.values()].sort((a, b) => (a.m !== b.m ? (a.m < b.m ? -1 : 1) : a.port - b.port)).map((f) => f.public());
   }
 
-  /** Ends the forwards match picks, the kept ones that are not made among
-   * them; how many. With forget their records go too: else a kept forward
-   * is made again by the next restore. */
+  /** Ends the forwards match picks, the kept ones that are not made
+   * (disabled or not) among them; how many. With forget their records go
+   * too: else a kept forward is listed again by the next restore. */
   closeWhere(
     match: (f: { m: string; port: number; mode?: ForwardMode; used?: number }) => boolean,
     opts?: { explicit?: boolean; silent?: boolean; forget?: boolean },
@@ -764,6 +806,11 @@ export class Forwards {
       this.dropWaiting(k);
       removed.set(k, { m: w.rec.m, port: w.rec.port });
     }
+    for (const [k, r] of [...this.off]) {
+      if (!match({ m: r.m, port: r.port, mode: 'manual' })) continue;
+      this.off.delete(k);
+      removed.set(k, { m: r.m, port: r.port });
+    }
     if (opts?.forget) {
       for (const f of removed.values()) this.stored('forgetting a forward', (s) => s.remove(f.m, f.port));
     }
@@ -774,9 +821,28 @@ export class Forwards {
     return total;
   }
 
-  /** Ends the forward of port on machine m; whether there was one. */
+  /** Ends the forward of port on machine m and forgets it, made, kept or
+   * disabled; whether there was one. */
   stop(m: string, port: number): boolean {
     return this.closeWhere((f) => f.m === m && f.port === port, { explicit: true, forget: true }) > 0;
+  }
+
+  /** Disables the forward of port on machine m, made or kept: it ends and
+   * stays kept, made again only when enabled (ensure, set). An auto forward
+   * disabled is kept from then on. Whether there was one. */
+  disable(m: string, port: number): boolean {
+    const k = key(m, port);
+    if (this.closed) return false;
+    const have = this.entries.get(k);
+    const rec = have ? this.record(have) : (this.waiting.get(k)?.rec ?? this.off.get(k));
+    if (!rec) return false;
+    // Ends what is made, being made (an enable too) or tried.
+    this.closeWhere((f) => f.m === m && f.port === port, { silent: true });
+    const off: SavedForward = { ...rec, disabled: true };
+    this.off.set(k, off);
+    this.stored('disabling a forward', (s) => s.put(off));
+    this.notify([{ m, port }]);
+    return true;
   }
 
   /** Ends the forwards of machine m, which was removed, and forgets the
@@ -788,7 +854,8 @@ export class Forwards {
   }
 
   /** Ends the auto forwards unused for idleMs (0: none), and all forwards
-   * (manual included) while off; the kept ones stay kept, for restore.
+   * (manual and disabled included) while off; the kept ones stay kept, for
+   * restore.
    * Manual forwards are exempt from idleMs.
    * A forward's open connections do not keep it: one that carried nothing
    * for that long ends with it, so a program that holds a connection open

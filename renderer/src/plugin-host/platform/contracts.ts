@@ -113,7 +113,6 @@ export interface FileDecorationsApi {
   registerProvider(provider: DecorationProvider): () => void;
   refresh(): void;
   onExplorerRefresh(fn: () => void): () => void;
-  setTreeNote(id: string, text: string | undefined): void;
   useShownDirs: ReadonlyServiceStore<ShownDirsState>;
   useDecorationVersion: ReadonlyServiceStore<DecorationVersionState>;
   isExcluded(patterns: readonly string[] | undefined, name: string): boolean;

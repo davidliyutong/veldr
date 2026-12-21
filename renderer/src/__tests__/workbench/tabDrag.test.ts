@@ -49,7 +49,7 @@ describe('dragging a tab onto a pane', () => {
     const layout = () => model.layout('m')!;
     const initial = layout();
     const strip = document.createElement('div');
-    strip.className = 'tabs';
+    strip.className = 'tabbar-tabs';
     strip.innerHTML = ids.map((id, i) => `<div class="tab" data-m="m" data-ws="w" data-tab="${i}" data-nav="${id}"></div>`).join('');
     document.body.append(strip);
     const previous = document.elementFromPoint;

@@ -4,7 +4,7 @@
 // followed, the proxy of the environment, no token in a reply, skipped
 // accounts unasked.
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
-import { renameSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
 import * as net from 'node:net';
 import { join } from 'node:path';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
@@ -21,7 +21,8 @@ import {
 } from '../../tests/fixtures/testdata/machine.ts';
 import { hashId, type Account, type UsageEnv } from '../env.ts';
 import { getJSON, postForm, MAX_BODY, localPost, retryAfter } from '../http.ts';
-import { isDeepSeekURL, limits, parseGrokBilling, setDeepseekKey, BadKey } from '../limits.ts';
+import { isDeepSeekURL, limits, setDeepseekKey, BadKey } from '../limits.ts';
+import { parseGrokBilling } from '../grok.ts';
 import { parseKimiUsage } from '../kimi.ts';
 
 const apis: FakeAPI[] = [];
@@ -328,7 +329,8 @@ describe('Grok', () => {
       { kind: 'weekly', usedPct: 33.3, resetsAt: end, windowSec: 7 * 86400 },
       { kind: 'model', label: 'grok-code', usedPct: 12, resetsAt: end, windowSec: 7 * 86400 },
     ]);
-    expect(a.credits).toEqual({ used: 3, limit: 10, unit: 'credits' });
+    // On-demand credits are USD cents.
+    expect(a.credits).toEqual({ used: 0.03, limit: 0.1 });
     write(
       join(home, '.grok/auth.json'),
       `{"https://auth.x.ai::old": {"expires_at": "2020-01-01T00:00:00Z", "email": "old@example.com", "user_id": "u-old"},
@@ -340,10 +342,30 @@ describe('Grok', () => {
     expect(b.email).toBeUndefined();
   });
 
-  test('the percentage from on-demand use; the window’s kind by its period', () => {
+  // The answer of a subscription with nothing used this week, as x.ai gives
+  // it: the zero percentage left out, no on-demand credits.
+  test('a period without a percentage is one nothing was used in; no on-demand credits are none', () => {
+    const a: Account = { provider: 'grok', status: '' };
+    parseGrokBilling(a, {
+      config: {
+        currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', start: '2026-12-17T05:37:00Z', end: '2026-12-24T05:37:00Z' },
+        onDemandCap: { val: 0 },
+        onDemandUsed: { val: 0 },
+        isUnifiedBillingUser: true,
+        prepaidBalance: { val: 0 },
+      },
+    });
+    expect(a.windows).toEqual([{ kind: 'weekly', usedPct: 0, resetsAt: Date.UTC(2026, 11, 24, 5, 37) / 1000, windowSec: 7 * 86400 }]);
+    expect(a.credits).toBeUndefined();
+  });
+
+  test('the deprecated used over monthlyLimit, no share from on-demand use; the window’s kind by its period', () => {
     const b: Account = { provider: 'grok', status: '' };
-    parseGrokBilling(b, { config: { onDemandUsed: { val: 5 }, onDemandCap: { val: 20 } } });
+    parseGrokBilling(b, { config: { monthlyLimit: { val: 200 }, used: { val: 50 }, onDemandUsed: { val: 5 }, onDemandCap: { val: 20 } } });
     expect(b.windows).toEqual([{ kind: 'weekly', usedPct: 25 }]);
+    const d: Account = { provider: 'grok', status: '' };
+    parseGrokBilling(d, { config: { onDemandUsed: { val: 5 }, onDemandCap: { val: 20 } } });
+    expect(d.windows).toEqual([]);
     for (const [start, end, kind] of [
       ['2026-11-14T00:00:00Z', '2026-11-21T00:00:00Z', 'weekly'],
       ['2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z', 'monthly'],
@@ -355,7 +377,138 @@ describe('Grok', () => {
       expect(c.windows?.map((w) => w.kind)).toEqual([kind!]);
     }
   });
+
+  // The token of auth.json ended: Grok's CLI is asked over ACP instead, only
+  // by hand or while the panel is watched, and asked again while it renews.
+  test('an ended token: the CLI’s billing by hand or while watched, asked again while it renews; never sent', async () => {
+    const api = fakeAPI();
+    const home = tempHome();
+    const bin = script(join(home, '.grok/bin/grok'), 'exit 1');
+    writeGrokAuth(home, 'k-1');
+    const grok = fakeGrokCli([
+      { error: { code: -32603, message: 'Billing service error: HTTP 401' } },
+      {
+        config: { creditUsagePercent: 12.5, currentPeriod: { start: '2026-11-14T00:00:00Z', end: '2026-11-21T00:00:00Z' } },
+        subscription_tier: 'SuperGrok Heavy',
+      },
+    ]);
+    const e = testEnv(home, { api, talk: grok.talk, t: { ...testEnv(home).t, grokRetryMs: 0 } });
+    expect(one(await read(e, ['grok']))).toMatchObject({ status: 'stale', code: 'token_expired', id: 'u-9' });
+    expect(grok.runs).toEqual([]);
+    const a = one(await read(e, ['grok'], { force: true }));
+    expect(a).toMatchObject({ status: 'ok', source: 'cli', id: 'u-9', plan: 'SuperGrok Heavy' });
+    expect(a.windows).toEqual([{ kind: 'weekly', usedPct: 12.5, resetsAt: Date.UTC(2026, 10, 21) / 1000, windowSec: 7 * 86400 }]);
+    expect(grok.runs).toEqual([[bin, 'agent', 'stdio']]);
+    expect(grok.asked).toEqual(['initialize', '_x.ai/billing', '_x.ai/billing']);
+    expect(api.hits.get('/v1/billing') ?? 0).toBe(0);
+  });
+
+  test('a CLI that needs a sign-in is asked once, and not again while watched until its sign-in changes', async () => {
+    const home = tempHome();
+    script(join(home, '.grok/bin/grok'), 'exit 1');
+    writeGrokAuth(home, 'k-1');
+    const grok = fakeGrokCli([]);
+    grok.answers.push({ error: { code: -32000, message: 'Authentication required to fetch billing data' } });
+    const e = testEnv(home, { talk: grok.talk, t: { ...testEnv(home).t, grokRetryMs: 0 } });
+    expect(one(await read(e, ['grok'], { watching: true }))).toMatchObject({ status: 'stale', code: 'token_expired' });
+    expect(grok.asked).toEqual(['initialize', '_x.ai/billing']);
+    expect(one(await read(e, ['grok'], { watching: true })).status).toBe('stale');
+    expect(grok.runs).toHaveLength(1);
+    // Signed in again (still ended here): asked again; by hand, always.
+    writeGrokAuth(home, 'k-2');
+    await read(e, ['grok'], { watching: true });
+    await read(e, ['grok'], { force: true });
+    expect(grok.runs).toHaveLength(3);
+  });
+
+  // The CLI as a program: what it left running ends with the run.
+  extended('the CLI’s process group ends with the run', async () => {
+    const home = tempHome();
+    const pidFile = join(home, 'bg.pid');
+    const agent = join(home, 'agent.ts');
+    write(
+      agent,
+      `import { spawn } from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(pidFile)}, String(spawn('sleep', ['30'], { stdio: 'ignore' }).pid));
+      let buf = '';
+      process.stdin.on('data', (d) => {
+        buf += d;
+        for (let i = buf.indexOf('\\n'); i >= 0; i = buf.indexOf('\\n')) {
+          const m = JSON.parse(buf.slice(0, i));
+          buf = buf.slice(i + 1);
+          if (!('id' in m)) continue;
+          const result = m.method === 'initialize'
+            ? { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
+            : { config: { creditUsagePercent: 7, currentPeriod: { start: '2026-11-14T00:00:00Z', end: '2026-11-21T00:00:00Z' } }, subscription_tier: 'SuperGrok' };
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
+        }
+      });`,
+    );
+    script(join(home, '.grok/bin/grok'), `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(agent)}`);
+    writeGrokAuth(home, 'k-1');
+    const e = testEnv(home, { env: { PATH: '/usr/bin:/bin' }, t: { ...testEnv(home).t, grokMs: 30_000 } });
+    const a = one(await read(e, ['grok'], { force: true }));
+    expect(a).toMatchObject({ status: 'ok', plan: 'SuperGrok', windows: [{ kind: 'weekly', usedPct: 7 }] });
+    const bg = Number(readFileSync(pidFile, 'utf8'));
+    const alive = () => {
+      try {
+        process.kill(bg, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (const until = Date.now() + 5000; alive() && Date.now() < until;) await Bun.sleep(50);
+    expect(alive()).toBe(false);
+  });
 });
+
+/** An ended Grok sign-in in home: the CLI renews it, nothing here. */
+function writeGrokAuth(home: string, key: string): void {
+  write(
+    join(home, '.grok/auth.json'),
+    JSON.stringify({ 'https://auth.x.ai::grok-cli': { key, expires_at: '2020-01-01T00:00:00Z', email: 'g@example.com', user_id: 'u-9' } }),
+  );
+}
+
+/** Grok's CLI over ACP, in memory: initialize answered, then each
+ * _x.ai/billing with the next of answers (a result, or {error}); the
+ * methods asked and the programs run. */
+function fakeGrokCli(answers: unknown[]) {
+  const asked: string[] = [];
+  const runs: string[][] = [];
+  const talk: NonNullable<UsageEnv['talk']> = async (file, args, o, f) => {
+    runs.push([file, ...args]);
+    const toCli = new TransformStream<Uint8Array, Uint8Array>();
+    const fromCli = new TransformStream<Uint8Array, Uint8Array>();
+    const cli = (async () => {
+      const out = fromCli.writable.getWriter();
+      const dec = new TextDecoder();
+      let buf = '';
+      for await (const chunk of toCli.readable) {
+        buf += dec.decode(chunk, { stream: true });
+        for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+          const m = JSON.parse(buf.slice(0, i)) as { id?: number; method: string };
+          buf = buf.slice(i + 1);
+          if (m.id === undefined) continue;
+          asked.push(m.method);
+          const reply =
+            m.method === 'initialize'
+              ? { result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } }
+              : ((x) => (isObject(x) && 'error' in x ? x : { result: x }))(answers.shift() ?? { error: { code: -32603, message: 'none' } });
+          await out.write(new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: m.id, ...reply }) + '\n'));
+        }
+      }
+    })();
+    // As a program would be killed with its run, the fake is left waiting.
+    void cli.catch(() => {});
+    return f({ stdin: toCli.writable, stdout: fromCli.readable }, AbortSignal.timeout(o.ms));
+  };
+  return { talk, asked, runs, answers };
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object';
 
 describe('Kimi Code', () => {
   test('numbers in strings; an expired token is stale', async () => {

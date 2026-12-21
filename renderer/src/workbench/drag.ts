@@ -62,7 +62,7 @@ type Axis = 'x' | 'y';
  * sideways. */
 const SCROLLERS: ReadonlyArray<{ selector: string; axis: Axis }> = [
   { selector: '.sidebar-scroll', axis: 'y' },
-  { selector: '.tabbar > .tabs', axis: 'x' },
+  { selector: '.tabbar > .tabbar-tabs', axis: 'x' },
 ];
 /** How near an end (pixels) the pointer scrolls a list. */
 const EDGE = 32;

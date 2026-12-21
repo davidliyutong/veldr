@@ -176,6 +176,8 @@ export const channels = {
   forwardsSet: HOST_ENDPOINTS['forwards.set'].channel,
   /** remote page → shell, answered: stop a local loopback port forward. */
   forwardsStop: HOST_ENDPOINTS['forwards.stop'].channel,
+  /** remote page → shell, answered: disable a local loopback port forward, keeping it. */
+  forwardsDisable: HOST_ENDPOINTS['forwards.disable'].channel,
   /** remote page → shell, answered: list local loopback port forwards for this remote hub. */
   forwardsList: HOST_ENDPOINTS['forwards.list'].channel,
   /** shell → remote page: live update when remote loopback forwards change. */

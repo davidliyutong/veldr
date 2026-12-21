@@ -39,6 +39,7 @@ import { dropdownRows, PANEL_VIEWS_KEY } from '@workspace/ui';
 import { storage } from '@workspace/client-core/brand';
 import { resetOverlays } from '@workspace/ui/overlay';
 import { createTag } from '../ops';
+import { actions } from '@host/workspace';
 import type { StatusFile } from '../api';
 import { FakeHub, readyMachine } from '@test/hub';
 import { flush, gitPanel, resetPanel, repoPick as picker, ROOT, shownRepo } from './gitPanelFixture';
@@ -774,6 +775,38 @@ describe('GitPanel', () => {
     expect(readPersistent('git.commitDraft', undefined, { scope: repoKey('m', ROOT) })).toBeUndefined();
   });
 
+  it("lists the last commit's files below the staged ones while Amend is checked, each opening the commit's diff", async () => {
+    showImpl = async (q) =>
+      Response.json({
+        base: 'h0',
+        target: q.get('rev'),
+        commit: commit('h1', 'h0', 'hx'),
+        files: [{ path: 'lib/b.ts', status: 'M', added: 1, deleted: 1 }],
+      });
+    const lastCommit = t('git.group.lastCommit');
+    const titles = () => [...host.querySelectorAll('.git-groups section[aria-label]')].map((s) => s.getAttribute('aria-label'));
+    expect(titles()).not.toContain(lastCommit);
+    await act(async () => amend().click());
+    await flush();
+    expect(titles()).toEqual([t('git.group.staged'), lastCommit, t('git.group.changes')]);
+    // Nothing to stage or discard there: its rows open the commit's diff (a merge's against its first parent).
+    const row = rowOf(lastCommit, 'b.ts');
+    expect([button(t('git.stage'), row), button(t('git.unstage'), row), button(t('git.discard'), row)]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    const open = vi.spyOn(actions, 'openView').mockResolvedValue('view:d');
+    try {
+      await act(async () => row.click());
+      expect(open.mock.calls[0][1]).toMatchObject({ plugin: 'git', kind: 'diff', path: 'lib/b.ts', mode: 'commit', rev: 'h1', parent: 1 });
+    } finally {
+      open.mockRestore();
+    }
+    await act(async () => amend().click());
+    expect(titles()).not.toContain(lastCommit);
+  });
+
   // The rows behave as the file explorer's: several selected with ⌘/Ctrl
   // and Shift clicks or the keys, every action on the selection.
   it('acts on the selected rows of a group', async () => {
@@ -1216,12 +1249,13 @@ describe('GitPanel', () => {
         files: [],
         commit: { ...commit(hash), committer: 'A', committerEmail: 'a@x', commitDate: 1, subject: message.split('\n')[0], message },
       });
+    /** HEAD's message asked for the prefill (its files are asked apart, for their group). */
+    const prefills = () => shows.filter((q) => q.get('noFiles') === '1');
 
     it('prefills HEAD’s full message when empty and restores the prior draft when unchecked untouched', async () => {
       const full = 'Fix parser\n\nHandle empty lines cleanly.';
       showImpl = async (q) => {
         expect(q.get('rev')).toBe('h1');
-        expect(q.get('noFiles')).toBe('1');
         return commitResp('h1', full);
       };
       await act(async () => amend().click());
@@ -1245,7 +1279,7 @@ describe('GitPanel', () => {
       head = 'h2';
       await act(async () => button(t('git.refresh'))!.click());
       await reload();
-      expect(shows).toHaveLength(1);
+      expect(prefills()).toHaveLength(1);
       await act(async () => amend().click());
       expect([box().value, amend().checked]).toEqual([original, false]);
     });
@@ -1256,7 +1290,7 @@ describe('GitPanel', () => {
       await act(async () => amend().click());
       await flush();
       expect(box().value).toBe('My unsaved draft');
-      expect(shows).toHaveLength(0);
+      expect(prefills()).toHaveLength(0);
       await act(async () => amend().click());
       expect(box().value).toBe('My unsaved draft');
     });
@@ -1309,7 +1343,8 @@ describe('GitPanel', () => {
 
     it('aborts in-flight amend prefill on uncheck/unmount, retries after remount, and avoids spurious show after commit', async () => {
       const signals: Array<AbortSignal | undefined> = [];
-      showImpl = (_q, signal) => {
+      showImpl = (q, signal) => {
+        if (q.get('noFiles') !== '1') return Promise.resolve(commitResp(q.get('rev')!, 'HEAD'));
         signals.push(signal);
         return new Promise<Response>((_res, rej) => {
           signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });

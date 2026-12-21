@@ -710,6 +710,7 @@ test('guards', async () => {
   expect(checked.sort()).toEqual([
     'DELETE /api/m/:id/p/browser/forwards/:port',
     'POST /api/m/:id/p/browser/forwards',
+    'POST /api/m/:id/p/browser/forwards/:port/disable',
     'POST /api/m/:id/p/browser/listening/:port/stop',
     'PUT /api/m/:id/p/browser/forwards/:port',
   ]);
@@ -1042,6 +1043,38 @@ test('kept forwards across a restart', async () => {
   // The machine removed: nothing of it is kept.
   b.forget('x');
   expect(recs.size).toBe(0);
+});
+
+// A disabled forward ends, stays kept and listed across a restart without
+// being made again, and is made on the local port it had when enabled.
+test('disabling a kept forward', async () => {
+  const store = new SavedForwards(join(tempDir('fwd-'), 'hub.db'), () => {});
+  const a = await setup({ store });
+  const port = await echo();
+  let r = await a.request('PUT', `/api/m/x/p/browser/forwards/${port}`, { body: JSON.stringify({ label: 'API' }) });
+  const local = r.body.local as number;
+  r = await a.request('POST', `/api/m/x/p/browser/forwards/${port}/disable`);
+  expect([r.status, r.body]).toEqual([200, { ok: true }]);
+  expect(a.audit.records().at(-1)).toMatchObject({ event: 'browser.forward_disable', machine: 'x', status: 200 });
+  const last = a.events.filter((e) => e.t === 'plugin' && e.plugin === 'browser').at(-1)!.data;
+  expect(last).toMatchObject({ t: 'forwards', stopped: [{ m: 'x', port }] });
+  expect(await refusedAt('127.0.0.1', local)).toBe(true);
+  r = await a.request('GET', '/api/p/browser/forwards');
+  expect([r.body.forwards, r.body.unrestored]).toEqual([[], []]);
+  expect(r.body.disabled).toMatchObject([{ m: 'x', port, local, label: 'API' }]);
+  r = await a.request('POST', `/api/m/x/p/browser/forwards/${port + 1}/disable`);
+  expect([r.status, r.body.error]).toEqual([404, 'not_found']);
+  await cleanups.shift()!(); // the hub stops
+
+  const b = await setup({ store });
+  await waitFor('listed', () => b.forwards.disabled().length === 1);
+  expect([b.forwards.list(), b.forwards.unrestored()]).toEqual([[], []]);
+  expect(await refusedAt('127.0.0.1', local)).toBe(true);
+  // Enabled: on the port it had, with its label, kept enabled.
+  r = await b.request('PUT', `/api/m/x/p/browser/forwards/${port}`, { body: '{}' });
+  expect(r.body).toMatchObject({ port, local, mode: 'manual', label: 'API' });
+  expect(await (await dial('127.0.0.1', local)).line('on')).toBe('echo: on');
+  expect([b.forwards.disabled(), store.list().map((f) => f.disabled)]).toEqual([[], [undefined]]);
 });
 
 // GET /listening?probe=1 caches probe results for 30 s and falls back to

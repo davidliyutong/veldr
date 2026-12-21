@@ -26,6 +26,8 @@ Automatic forwards expire with inactivity. An open connection carrying no traffi
 
 The built-in hub keeps manual forwards in its [host database](38-sqlite-state.md). A listener can exist while its machine is offline. Check the machine ID and SSH target before restoring. When both sets of host keys are known, require a match. Older records and nodes can supply only the target.
 
+Disabling a manual forward closes its listener and keeps its record, so the user can turn a forward off without losing its local port and label. A disabled forward is never restored at startup or reconnection. Enabling it makes one attempt on the recorded port. A failure leaves it disabled and reports why, because the user asked once and background retries would surprise them. Stopping still forgets the record. The panel offers Disable only for manual forwards: an automatic forward is temporary, so it is stopped instead.
+
 The paired desktop keeps its own records bound to hub, device, machine and port. A temporary disconnect closes active streams and suspends service on the reserved local port. Resume only for the same device on a connection supporting forwarding. Revocation or hub removal retires those records. See [resource lifetimes](../deployment.md#remote-resources).
 
 ### Listening ports and programs

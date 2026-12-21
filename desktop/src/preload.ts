@@ -332,6 +332,7 @@ function bridgeFor(id?: string) {
       open: (args: EndpointParams<'forwards.open'>) => invokeValidated('forwards.open', args),
       set: (args: EndpointParams<'forwards.set'>) => invokeValidated('forwards.set', args),
       stop: (args: EndpointParams<'forwards.stop'>) => invokeValidated('forwards.stop', args),
+      disable: (args: EndpointParams<'forwards.disable'>) => invokeValidated('forwards.disable', args),
       list: () => invokeVoid('forwards.list'),
       onChanged: (fn: (ev: EndpointParams<'forwards.changed'>) => void) => listenEndpoint('forwards.changed', fn),
     },

@@ -122,6 +122,7 @@ export interface DesktopForwards {
   open: CallMethod<'forwards.open'>;
   set: CallMethod<'forwards.set'>;
   stop: CallMethod<'forwards.stop'>;
+  disable: CallMethod<'forwards.disable'>;
   list: CallMethod<'forwards.list'>;
   onChanged: EventMethod<'forwards.changed'>;
 }

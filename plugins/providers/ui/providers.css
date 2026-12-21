@@ -1,3 +1,7 @@
+/* The tab's page keeps its distance from the tabs above it. */
+.providers-page > .tab-panel {
+  margin-top: 12px;
+}
 .providers-page-intro {
   margin: 0 0 10px;
 }

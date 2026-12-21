@@ -420,6 +420,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       stop(args) {
         return !isLocal() && shell.forwards ? shell.forwards.stop(args) : Promise.resolve(false);
       },
+      disable(args) {
+        return !isLocal() && shell.forwards ? shell.forwards.disable(args) : Promise.resolve(false);
+      },
       list() {
         return !isLocal() && shell.forwards ? shell.forwards.list() : Promise.resolve(UNAVAILABLE_FORWARD_LIST);
       },

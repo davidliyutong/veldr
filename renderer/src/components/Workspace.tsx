@@ -329,7 +329,7 @@ const TabBar = memo(function TabBar({
       {list && (
         // Tabs that wrap flow as content does (the kit's one wrapping rule),
         // New Tab after the last of them: the list draws no box of its own.
-        <div ref={tabsRef} className={wrap ? 'tabs ui-flow' : 'tabs'}>
+        <div ref={tabsRef} className={wrap ? 'tabbar-tabs ui-flow' : 'tabbar-tabs'}>
           <div
             className="tabs-list"
             role="tablist"

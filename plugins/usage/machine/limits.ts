@@ -4,7 +4,8 @@
 // sent only to their provider's fixed host, never returned, logged or
 // written (Kimi Code's renewal, kimi.ts, writes its own file back as Kimi
 // Code does; agy, which renews its own sign-in, runs only on a manual
-// refresh with antigravityCli, antigravity.ts); an expired token is not
+// refresh with antigravityCli, antigravity.ts; Grok's CLI, which renews its
+// own, is asked only for an ended token, grok.ts); an expired token is not
 // sent at all.
 //
 //   - Claude: ~/.claude/.credentials.json ($CLAUDE_CONFIG_DIR), or on macOS
@@ -12,11 +13,10 @@
 //   - Codex: auth.json of $CODEX_HOME or ~/.codex and of the homes the hub
 //     names; /backend-api/wham/usage, else the newest session log's
 //     rate limits.
-//   - Grok: ~/.grok/auth.json; /v1/billing and /v1/settings.
 //   - DeepSeek: the key file the panel writes, DEEPSEEK_API_KEY, or Claude
 //     Code's settings when they point at DeepSeek; /user/balance.
-//   - Kimi Code (kimi.ts) and Antigravity (antigravity.ts).
-import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
+//   - Grok (grok.ts), Kimi Code (kimi.ts) and Antigravity (antigravity.ts).
+import { chmod, lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import { antigravityAccounts } from './antigravity.ts';
@@ -42,6 +42,7 @@ import {
   skipped,
   skips,
   str,
+  text,
   timeOf,
   win,
   wire,
@@ -52,6 +53,7 @@ import {
   type Window,
 } from './env.ts';
 import { HttpError, failed, getJSON } from './http.ts';
+import { grokAccounts } from './grok.ts';
 import { kimiAccounts } from './kimi.ts';
 import { lastLineWith, logStamp, walk } from './logs.ts';
 import { run } from './run.ts';
@@ -80,15 +82,6 @@ export async function limits(e: UsageEnv, o: LimitsOptions): Promise<Account[]> 
     }
   });
   return (await Promise.all(runs)).flat().map(wire);
-}
-
-/** A file's text; null when it cannot be read. */
-async function text(p: string): Promise<string | null> {
-  try {
-    return await readFile(p, 'utf8');
-  } catch {
-    return null;
-  }
 }
 
 /** A file's JSON; undefined when it cannot be read or does not decode. */
@@ -414,90 +407,6 @@ async function codexFromLog(e: UsageEnv, home: string, force = false): Promise<A
   }
   e.memo.codexLog.set(home, { path: newest.path, stamp, a: a && copyAccount(a) });
   return a;
-}
-
-// --- Grok ----------------------------------------------------------------
-
-export function grokHome(e: UsageEnv): string {
-  const h = getenv(e, 'GROK_HOME');
-  return h ? expand(e.home, h) : posix.join(e.home, '.grok');
-}
-
-/** The Grok subscription's credits: ~/.grok/auth.json (an entry per
- * issuer scope; x.ai's own first), GET /v1/billing and /v1/settings for
- * the plan. */
-async function grokAccounts(e: UsageEnv, o: LimitsOptions): Promise<Account[]> {
-  const t = await text(posix.join(grokHome(e), 'auth.json'));
-  if (t === null) return [{ provider: 'grok', status: 'missing' }];
-  let entries: Record<string, unknown>;
-  try {
-    const v: unknown = JSON.parse(t);
-    if (!isObj(v)) throw new Error('not an object');
-    entries = v;
-  } catch {
-    return [{ provider: 'grok', status: 'missing', code: 'bad_credentials' }];
-  }
-  const xai = (k: string) => k.startsWith('https://auth.x.ai::');
-  const keys = Object.keys(entries).sort((a, b) => (xai(a) !== xai(b) ? (xai(a) ? -1 : 1) : a < b ? -1 : a > b ? 1 : 0));
-  // Each entry on its own: one without a key lends nothing to the next.
-  const k = keys.find((k) => str(obj(entries[k]).key) !== '');
-  if (k === undefined) return [{ provider: 'grok', status: 'missing', code: 'no_key' }];
-  const entry = obj(entries[k]);
-  const a: Account = { provider: 'grok', id: str(entry.user_id), email: str(entry.email), source: 'api', status: '' };
-  if (skips(o, 'grok', a.id)) return [skipped(a)];
-  const exp = timeOf(entry.expires_at);
-  if (exp > 0 && exp < nowSec(e)) return [{ ...a, status: 'stale', code: 'token_expired' }];
-  const headers = { Authorization: `Bearer ${str(entry.key)}`, 'X-XAI-Token-Auth': 'xai-grok-cli' };
-  try {
-    parseGrokBilling(a, await getJSON(e, 'grokBilling', headers));
-  } catch (err) {
-    return [failed(a, err)];
-  }
-  try {
-    const s = await getJSON(e, 'grokSettings', headers);
-    a.plan = str(first(s, 'subscription_tier_display', 'subscriptionTierDisplay'));
-  } catch {
-    // no plan
-  }
-  return [{ ...a, status: 'ok', asOf: nowSec(e) }];
-}
-
-/** The kind of the credits' window, told by its period's length: a week
- * for the subscriptions Grok's CLI has, also when the answer gives none. */
-function grokPeriodKind(sec: number): string {
-  if (sec <= 0) return WEEKLY;
-  if (sec <= 86400) return SESSION;
-  if (sec < 20 * 86400) return WEEKLY;
-  return MONTHLY;
-}
-
-/** Reads config.creditUsagePercent (else onDemandUsed over onDemandCap),
- * config.currentPeriod and config.productUsage. */
-export function parseGrokBilling(a: Account, m: Record<string, unknown>): void {
-  const c = isObj(m.config) ? m.config : m;
-  const windows = (a.windows ??= []);
-  const period = obj(c.currentPeriod);
-  const start = timeOf(period.start);
-  const end = timeOf(period.end);
-  const sec = start > 0 && end > start ? end - start : 0;
-  const used = num(obj(c.onDemandUsed).val);
-  const limit = num(obj(c.onDemandCap).val);
-  let pct = num(c.creditUsagePercent);
-  if (pct === undefined && used !== undefined && limit !== undefined && limit > 0) pct = (used / limit) * 100;
-  if (pct !== undefined) windows.push(win(grokPeriodKind(sec), clampPct(pct), end, sec));
-  for (const x of arr(c.productUsage)) {
-    const xo = obj(x);
-    const label = str(first(xo, 'product', 'name', 'label', 'model'));
-    const p = num(first(xo, 'usagePercent', 'creditUsagePercent', 'percent', 'usedPercent'));
-    if (!label || p === undefined) continue;
-    windows.push(win(MODEL, clampPct(p), end, sec, label));
-  }
-  if (used !== undefined || limit !== undefined) {
-    const cr: Credits = { unit: 'credits' };
-    if (used !== undefined) cr.used = used;
-    if (limit !== undefined) cr.limit = limit;
-    a.credits = cr;
-  }
 }
 
 // --- DeepSeek ------------------------------------------------------------

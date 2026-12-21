@@ -144,6 +144,65 @@ test('a poll asks an account once, and lists every machine it is on', async () =
   expect(a.windows[0]!.pace!.beforeReset).toBeUndefined();
 });
 
+// Machines asked at the same time cannot skip what the others answer: an
+// account the hub knows on several is read on one of them, where it was
+// last read well; a machine where its token ended hands it to another for
+// good, though skipped it shows no issue.
+test('an account on several machines is read on one of them, on another for good once that one fails', async () => {
+  const t = testUsage({ ready: ['local', 'a', 'b'] });
+  const reads: string[] = [];
+  let ended = '';
+  t.f.limits = (m, o) => {
+    if (m === 'local') return [];
+    if (o.skip?.includes('claude:acc-1')) return [acc({ provider: 'claude', id: 'acc-1', status: 'skipped' })];
+    reads.push(m);
+    if (m === ended) return [acc({ provider: 'claude', id: 'acc-1', status: 'stale', code: 'token_expired' })];
+    return [acc({ provider: 'claude', id: 'acc-1', status: 'ok', asOf: t.sec(), windows: [win('session', 40, t.sec() + 3600, 18000)] })];
+  };
+  await t.poll();
+  expect(find(t.snap(), 'claude:acc-1')!.machines.toSorted()).toEqual(['a', 'b']);
+  reads.length = 0;
+  await t.poll();
+  expect(reads).toHaveLength(1);
+  const [reader] = reads;
+  const other = reader === 'a' ? 'b' : 'a';
+  // Its token ends there: read there once more, then on the other only.
+  ended = reader!;
+  for (const want of [[reader], [other], [other], [other]]) {
+    reads.length = 0;
+    await t.poll();
+    expect(reads).toEqual(want);
+  }
+  const a = find(t.snap(), 'claude:acc-1')!;
+  expect([a.status, a.machines.toSorted()]).toEqual(['ok', ['a', 'b']]);
+});
+test('an account on several machines is read on one of them, on another once that one fails', async () => {
+  const t = testUsage({ ready: ['local', 'a', 'b'] });
+  const reads: string[] = [];
+  let down = '';
+  t.f.limits = (m, o) => {
+    if (m === 'local') return [];
+    if (m === down) throw offline();
+    if (o.skip?.includes('claude:acc-1')) return [acc({ provider: 'claude', id: 'acc-1', status: 'skipped' })];
+    reads.push(m);
+    return [acc({ provider: 'claude', id: 'acc-1', status: 'ok', asOf: t.sec(), windows: [win('session', 40, t.sec() + 3600, 18000)] })];
+  };
+  await t.poll();
+  expect(find(t.snap(), 'claude:acc-1')!.machines.toSorted()).toEqual(['a', 'b']);
+  reads.length = 0;
+  await t.poll();
+  expect(reads).toHaveLength(1);
+  const [reader] = reads;
+  const other = reader === 'a' ? 'b' : 'a';
+  // The reader fails: this poll reads it nowhere, the next on the other.
+  down = reader!;
+  reads.length = 0;
+  await t.poll();
+  expect(reads).toEqual([]);
+  await t.poll();
+  expect(reads).toEqual([other]);
+  expect(find(t.snap(), 'claude:acc-1')!.machines.toSorted()).toEqual(['a', 'b']);
+});
 test('an answer without numbers keeps the last good ones', async () => {
   let fail = false;
   const t = testUsage();

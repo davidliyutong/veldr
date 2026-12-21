@@ -299,6 +299,9 @@ export function registerMainIpc(
   ipc.handle('forwards.stop', (ctx, { m, port }) =>
     state.remoteForwards ? state.remoteForwards.stop(hubIdOf(state, ctx), m, port) : false,
   );
+  ipc.handle('forwards.disable', (ctx, { m, port }) =>
+    state.remoteForwards ? state.remoteForwards.disable(hubIdOf(state, ctx), m, port) : false,
+  );
   ipc.handle('forwards.list', (ctx) =>
     state.remoteForwards
       ? state.remoteForwards.list(hubIdOf(state, ctx))

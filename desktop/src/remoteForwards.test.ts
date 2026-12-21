@@ -310,6 +310,75 @@ test('stopping a kept forward that is not made forgets it', async () => {
   }
 });
 
+test('a disabled forward is kept, never made again by itself, and enabled once on the local port it had', async () => {
+  const store = memoryStore([saved(5000, { disabled: true })]);
+  const lo = loopback();
+  const { mgr, events, session } = manager({ store, lo });
+  const ports = () => store.recs.map((r) => [r.port, r.disabled]).sort(([a], [b]) => Number(a) - Number(b));
+  try {
+    assert.ok((await mgr.set('hub-1', { m: 'box', port: 4000, local: 4100, label: 'API' })).ok);
+    assert.equal(mgr.disable('hub-1', 'box', 4000), true);
+    assert.deepEqual(events.at(-1)?.stopped, [{ m: 'box', port: 4000 }]);
+    const list = mgr.list('hub-1');
+    assert.deepEqual([list.forwards, list.unrestored], [[], undefined]);
+    assert.deepEqual(
+      list.disabled?.map((d) => [d.port, d.local, d.label]),
+      [
+        [4000, 4100, 'API'],
+        [5000, 5000, undefined],
+      ],
+    );
+    assert.deepEqual(ports(), [
+      [4000, true],
+      [5000, true],
+    ]);
+    // The Hub's connection makes none of them.
+    const binds = lo.binds();
+    mgr.onHubReconnected('hub-1', session());
+    assert.equal(lo.binds(), binds);
+
+    // Enabling is one try on the port it had: taken, it stays disabled.
+    lo.taken.add(4100);
+    const refused = await mgr.set('hub-1', { m: 'box', port: 4000 });
+    assert.deepEqual(refused.ok ? undefined : refused.error, 'port_in_use');
+    assert.equal(mgr.list('hub-1').disabled?.length, 2);
+    lo.taken.delete(4100);
+    const made = await mgr.set('hub-1', { m: 'box', port: 4000 });
+    assert.deepEqual(made.ok ? [made.forward.local, made.forward.mode, made.forward.label] : made, [4100, 'manual', 'API']);
+    assert.deepEqual(
+      mgr.list('hub-1').disabled?.map((d) => d.port),
+      [5000],
+    );
+    assert.deepEqual(ports(), [
+      [4000, undefined],
+      [5000, true],
+    ]);
+
+    // Stopping a disabled one forgets it.
+    assert.equal(mgr.stop('hub-1', 'box', 5000), true);
+    assert.deepEqual(ports(), [[4000, undefined]]);
+  } finally {
+    mgr.closeAll();
+  }
+});
+
+test('the windows hear of a Hub’s disabled forwards going with its pairing', () => {
+  const store = memoryStore([saved(5000, { disabled: true })]);
+  const { mgr, events } = manager({ store, connected: () => false });
+  try {
+    assert.deepEqual(
+      mgr.list('hub-1').disabled?.map((d) => d.port),
+      [5000],
+    );
+    mgr.onHubRevoked('hub-1');
+    assert.deepEqual(store.recs, []);
+    assert.deepEqual(events.at(-1)?.stopped, [{ m: 'box', port: 5000 }]);
+    assert.equal(events.at(-1)?.disabled, undefined);
+  } finally {
+    mgr.closeAll();
+  }
+});
+
 test('kept forwards are for the same Hub and device identity only', async () => {
   // Another device identity: forgotten when the Hub connects, never made.
   let store = memoryStore([saved(4000, { deviceId: 'dev-old' }), saved(4001)]);
@@ -452,8 +521,8 @@ test('the file of the kept forwards: private, checked when read', () => {
     const file = join(dir, 'sub', 'remote-forwards.json');
     const store = fileRemoteForwardStore(file);
     assert.deepEqual(store.load(), []);
-    store.save([saved(4000, { label: 'API' }), saved(80, { local: 10080 })]);
-    assert.deepEqual(store.load(), [saved(4000, { label: 'API' }), saved(80, { local: 10080 })]);
+    store.save([saved(4000, { label: 'API' }), saved(80, { local: 10080, disabled: true })]);
+    assert.deepEqual(store.load(), [saved(4000, { label: 'API' }), saved(80, { local: 10080, disabled: true })]);
     if (process.platform !== 'win32') {
       assert.equal(statSync(file).mode & 0o777, 0o600);
       assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);

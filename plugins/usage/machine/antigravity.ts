@@ -5,22 +5,24 @@
 // are never truncated on Linux), and asked only on the loopback ports that
 // process listens on (/proc on Linux, lsof elsewhere), probed concurrently.
 //
-// `agy -p /usage --output-format json` is not a reader: every run loads
-// the one sign-in all agy processes share (the keychain item gemini /
-// antigravity on macOS), renews it and writes it back when it is about to
-// end (which can put back an account another agy session just signed out
-// of), and when it cannot confirm it (a network error) starts Google's
-// sign-in in the browser. So agy runs only with antigravityCli (the
-// usage.antigravityCli setting, off by default), only while actively
-// watching or on a manual refresh (never on unattended startup/background
-// polls), never while an Antigravity language server runs, and only when
-// local Antigravity state exists under e.home; watched polls reuse its last
-// answer within agyEveryMs (or agyBackoffMs on failure) while auth state is
-// unchanged. It takes seconds and a few hundred MB, in a process group of
-// its own killed after agyMs and once it exited (run.ts).
+// `agy usage --json`, the report Google documents for scripts (agy
+// 1.5.22 and later, the same as `agy -p /usage`), is not a reader: every
+// run loads the one sign-in all agy processes share (the keychain item
+// gemini / antigravity on macOS), renews it and writes it back when it is
+// about to end (which can put back an account another agy session just
+// signed out of); the sign-in in the browser it would start when it cannot
+// confirm one fails in run.ts's guarded directory. So agy runs only with
+// antigravityCli (the usage.antigravityCli setting, off by default), only
+// while actively watching or on a manual refresh (never on unattended
+// startup/background polls), never while an Antigravity language server
+// runs, only when local Antigravity state exists under e.home, and not for
+// an account the hub skips here: the account its log last signed in as is
+// known before agy runs. Watched polls reuse its last answer within
+// agyEveryMs (or agyBackoffMs on failure) while auth state is unchanged. It
+// takes seconds and a few hundred MB, in a process group of its own killed
+// after agyMs and once it exited (run.ts).
 import { lstat, readdir, readFile, readlink, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { lookPath as lookPathIn } from '../../../backend/shared/host/path.ts';
 import { mapLimit } from '../../../backend/shared/lib/wait.ts';
 import {
   MODEL,
@@ -30,6 +32,7 @@ import {
   arr,
   clampPct,
   copyAccount,
+  findProgram,
   first,
   hashId,
   isObj,
@@ -233,7 +236,7 @@ export async function antigravityAccounts(e: UsageEnv, o: LimitsOptions): Promis
   if (lsRes.error) return [{ provider: 'antigravity', status: 'error', code: 'no_answer' }];
   // Whether agy could read it here (its sign-in's state and agy itself),
   // which the UIs offer to do once.
-  const cli = !!stamp && !!(await lookPath(e, 'agy'));
+  const cli = !!stamp && !!(await agyPath(e));
   return [{ provider: 'antigravity', status: 'missing', code: 'not_running', ...(cli ? { cli: true } : {}) }];
 }
 
@@ -515,30 +518,28 @@ export function parseAntigravity(a: Account, m: Record<string, unknown>, now = 0
   return windows.length > 0 || !!a.email;
 }
 
-/** The PATH of the agent's environment, then where installers put
- * programs a login shell would add. */
-function lookPath(e: UsageEnv, name: string): Promise<string | null> {
-  return lookPathIn(name, e.env.PATH ?? '', {
-    extraDirs: [
-      posix.join(e.home, '.local/bin'),
-      posix.join(e.home, 'bin'),
-      posix.join(e.home, '.antigravity/bin'),
-      ...e.programs.extraPath,
-    ],
-  });
-}
+/** Where agy is. */
+const agyPath = (e: UsageEnv) => findProgram(e, 'agy', posix.join(e.home, '.antigravity/bin'));
 
 /** agy's answer: a manual refresh (force) runs agy immediately; an active
  * watched poll (watching) reuses the last answer within agyEveryMs (or
  * agyBackoffMs after a failure) while auth state is unchanged, and runs agy
  * once that interval expires; unattended polls (!force && !watching) never
- * spawn agy (only returning an already-cached fresh answer, else null).
- * Returns null when there is no agy or no Antigravity state under e.home
- * (agy in an uninitialized home starts a browser sign-in). */
+ * spawn agy (only returning an already-cached fresh answer, else null);
+ * agy does not run for the account its log names when the hub skips it
+ * here (another machine reads it). Returns null when there is no agy or no
+ * Antigravity state under e.home (agy in an uninitialized home starts a
+ * browser sign-in). */
 async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<Account | null> {
   if (!stamp) return null;
-  const bin = await lookPath(e, 'agy');
+  const bin = await agyPath(e);
   if (!bin) return null;
+  // agy's report names no account; its log does, as the language server's
+  // id is made: the email's hash.
+  const known: Account = { provider: 'antigravity', source: 'cli', status: '' };
+  const email = await agyEmail(e);
+  if (email) setAntigravityIdentity(known, email);
+  if (known.id && skips(o, 'antigravity', known.id)) return skipped(known);
   const now = e.now();
   const last = e.memo.agy.get(bin);
   if (!o.force) {
@@ -550,10 +551,11 @@ async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<A
   let out = '';
   let ok = false;
   try {
-    const r = await (e.run ?? run)(bin, ['-p', '/usage', '--output-format', 'json'], {
+    const r = await (e.run ?? run)(bin, ['usage', '--json'], {
       env: { ...e.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true', NO_COLOR: '1' },
       ms: e.t.agyMs,
       signal: e.signal,
+      signIn: true,
     });
     out = r.out;
     ok = r.ok;
@@ -566,10 +568,9 @@ async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<A
   } else {
     a.asOf = nowSec(e);
     if (!a.id) {
-      // agy 1.5 names no account; its log does, as the language server's
-      // id is made: the email's hash.
-      const email = await agyEmail(e);
-      if (email) setAntigravityIdentity(a, email);
+      // The run may have signed in again: its log says as whom.
+      const after = await agyEmail(e);
+      if (after) setAntigravityIdentity(a, after);
     }
   }
   // A run the poll cut short says nothing about agy. Re-read the auth stamp

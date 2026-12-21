@@ -7,7 +7,7 @@
 // have their changes counted in batches (summaries) and color their rows,
 // again every SUMMARY_MS and on the explorer's Refresh; one shown expanded
 // is watched instead; an agent of an earlier release, without these reads,
-// leaves the explorer as it was; a search cut short says so under the rows.
+// leaves the explorer as it was.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -16,7 +16,7 @@ vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}
 vi.mock('../../../../renderer/src/editor/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 
 import { withPlugins, withService } from '@test/plugins';
-import { explorerRefreshed, fileDecorationsApi, useShownDirs, useTreeNotes } from '../../../files/ui/decorations';
+import { explorerRefreshed, fileDecorationsApi, useShownDirs } from '../../../files/ui/decorations';
 import { FileDecorationsService } from '../../../../renderer/src/plugin-host/platform';
 import { useTree } from '../../../files/ui/tree';
 import { gitPlugin } from '..';
@@ -34,7 +34,7 @@ const show = (dirs: string[]) => act(async () => useShownDirs.setState({ m: 'm',
 
 describe('folders of repositories in the explorer', () => {
   /** The repositories below each folder in none, as repos answers. */
-  let below: Record<string, { repos: string[]; truncated?: boolean }>;
+  let below: Record<string, { repos: string[] }>;
   /** Each repository's counts, by name. */
   let counts: Record<string, Partial<Summary>>;
   /** Codes the reads fail with (an agent of an earlier release). */
@@ -102,7 +102,6 @@ describe('folders of repositories in the explorer', () => {
     expect(d.c).toMatchObject({ color: MARK_COLOR.untracked, badge: '•' });
     expect(d.group).toMatchObject({ color: MARK_COLOR.modified, badge: '•' });
     expect(d.clean).toBeUndefined();
-    expect(useTreeNotes.getState().notes.git).toBeUndefined();
 
     // Counted again every SUMMARY_MS, the search kept as long.
     counts.a = {};
@@ -154,17 +153,6 @@ describe('folders of repositories in the explorer', () => {
     await advance(100);
     expect(of('summaries')).toHaveLength(1);
     looks.mockRestore();
-  });
-
-  it('says under the rows that a search stopped at its bounds', async () => {
-    below['/p'] = { repos: ['/p/a', '/p/b'], truncated: true };
-    await show(['/p']);
-    await advance(100);
-    expect(useTreeNotes.getState().notes.git).toContain('2');
-    expect(useTreeNotes.getState().notes.git).toContain('p');
-    await show([]);
-    await advance(0);
-    expect(useTreeNotes.getState().notes.git).toBeUndefined();
   });
 
   it('keeps the explorer as it was with an agent of an earlier release', async () => {

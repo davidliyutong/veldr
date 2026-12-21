@@ -334,14 +334,14 @@ describe('AgentHarnessCompiler', () => {
       globalInstructions: 'Keep diffs small.',
     });
     const preview = compileHarnessPreview(
-      ['claude', 'codex', 'agy', 'kimi', 'grok', 'opencode', 'gemini'],
+      ['claude', 'codex', 'agy', 'kimi', 'grok', 'pi'],
       [{ path: 'rules/style.md', content: '# Style\n' }],
       core,
     );
-    expect(Object.keys(preview)).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok', 'opencode', 'gemini']);
+    expect(Object.keys(preview)).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok', 'pi']);
     expect(preview.claude!.find((i) => i.feature === 'mcp')?.status).toBe('native');
     expect(preview.agy!.find((i) => i.feature === 'rules')?.status).toBe('preamble_injected');
-    expect(preview.gemini!.find((i) => i.feature === 'mcp')?.status).toBe('unsupported');
+    expect(preview.pi!.find((i) => i.feature === 'rules')?.status).toBe('unsupported');
   });
 
   test('resolveClaudeModel never emits default[1m] or hijacks omitted default model to sonnet[1m]', () => {

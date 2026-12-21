@@ -566,6 +566,24 @@ export class Usage {
         }
         for (const m of ready) if (k === keyOf(a.account, m)) local.set(m, [...(local.get(m) ?? []), localSkip(a.account)]);
       }
+      // An account known on several of the machines asked is read on one of
+      // them: where it was last read well, else the first that had no issue
+      // with it (else the first); the others skip it. A machine skipped
+      // proves nothing about its issue, which the next ok answer elsewhere
+      // clears: hence where it was last read, not the first without an
+      // issue. One whose machine signed in to another account since is read
+      // where it is next poll, when that machine is no longer its.
+      const reads = new Map<string, Set<string>>();
+      const askable = new Set(ready.filter((m) => !this.d.disabled?.(m)));
+      for (const [k, a] of this.accounts) {
+        if (!a.account.id || skip.has(k)) continue;
+        const on = a.machines.filter((m) => askable.has(m));
+        if (on.length < 2) continue;
+        const troubled = new Set((a.issues ?? []).map((i) => i.machine));
+        const well = (m: string | undefined) => m !== undefined && on.includes(m) && !troubled.has(m);
+        const reader = (well(a.readOn) ? a.readOn : on.find(well)) ?? on[0]!;
+        for (const m of on) if (m !== reader) reads.set(m, new Set([...(reads.get(m) ?? []), k]));
+      }
       if (showStart) this.broadcast();
 
       const o = this.options();
@@ -586,14 +604,19 @@ export class Usage {
         const owner = new AbortController();
         active.set(m, { kind: 'started', owner });
         const request = AbortSignal.any([stop, owner.signal]);
+        // An agy read the user asked of this machine reads its Antigravity
+        // account whatever reads it elsewhere.
+        const consented = !!queued.consent?.current();
+        const others = [...(reads.get(m) ?? [])].filter((k) => !(consented && k.startsWith('antigravity:')));
+        const skips = [...new Set([...skip, ...others])];
         const params: LimitsParams = {
           providers: o.providers,
           codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
           claudeKeychain: allowClaudeKeychain || undefined,
-          skip: skip.size ? [...skip] : undefined,
+          skip: skips.length ? skips : undefined,
           skipLocal: local.get(m),
           kimiRefresh: o.kimiRefresh || undefined,
-          antigravityCli: allowAntigravityCli || queued.consent?.current() || undefined,
+          antigravityCli: allowAntigravityCli || consented || undefined,
           watching: watching || undefined,
           ...(force ? { force: true } : {}),
         };
@@ -702,11 +725,13 @@ export class Usage {
       }
       const read = new Set<string>();
       const prev = new Map<string, Window[]>();
-      for (const [k, [, a]] of best) {
+      for (const [k, [m, a]] of best) {
         const cur = this.accounts.get(k);
         if (cur) prev.set(k, cur.account.windows ?? []);
         this.merge(k, a, now);
-        this.accounts.get(k)!.issues = issues.get(k);
+        const kept = this.accounts.get(k)!;
+        kept.issues = issues.get(k);
+        if (a.status === 'ok') kept.readOn = m;
         read.add(k);
       }
       const upsertIssue = (a: Kept, issue: Issue) => {

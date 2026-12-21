@@ -50,7 +50,7 @@ A lost acknowledgement requires a fresh index read that the hub explicitly ident
 
 Batch review and the diff pane must choose both sides of a comparison the same way. A rename, a missing index entry or a merge commit can otherwise make a finding refer to different lines when opened.
 
-The [panel views](52-ui-components.md#panels) use tabs by default because stacked lists left too little space for each in a narrow sidebar. Users can split a view out when they want to compare history with changes. Commit message mentions insert plain text so the commit remains meaningful outside the app.
+The [panel views](52-ui-components.md#panels) use tabs by default because stacked lists left too little space for each in a narrow sidebar. Users can split a view out when they want to compare history with changes. Commit message mentions insert plain text so the commit remains meaningful outside the app. While Amend is checked, the last commit's files form a group below the staged changes, because the amended commit is made of both. Its rows open that commit's diff and offer no staging, since they are not changes of the index or the working tree.
 
 ### The diff pane's header
 

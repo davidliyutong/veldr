@@ -1,4 +1,4 @@
-// @state desktop-remote-forwards | Desktop profile, paired Hub, device, machine and remote port | pairing, manual edits or external file changes | restore known rows at their recorded local ports | forget on stop, automatic mode, revocation or unpair only from a complete unchanged file | Desktop manual port forwards
+// @state desktop-remote-forwards | Desktop profile, paired Hub, device, machine and remote port | pairing, manual edits, disabling or external file changes | restore known enabled rows at their recorded local ports | forget on stop, automatic mode, revocation or unpair only from a complete unchanged file | Desktop manual port forwards
 import { CONTRACT_LIMITS, SAFE_TAB_ID_RE } from '@workspace/desktop-contract/contract/schema';
 import { privateRecords, type RecordStore } from '../privateRecords';
 import { isValidHubId } from '../policy';
@@ -12,6 +12,8 @@ export interface SavedRemoteForward extends ForwardKey {
   local: number;
   label?: string;
   created: string;
+  /** Disabled by the user: not made until enabled. */
+  disabled?: true;
 }
 
 export type RemoteForwardStore = RecordStore<SavedRemoteForward>;
@@ -28,7 +30,7 @@ function forwards(value: unknown, limit: number = MAX_SAVED_REMOTE_FORWARDS): Sa
   for (const item of doc.forwards as Array<Record<string, unknown> | null>) {
     if (out.length >= limit) break;
     if (!item || typeof item !== 'object') continue;
-    const { hubId, deviceId, m, port, local, label, created } = item;
+    const { hubId, deviceId, m, port, local, label, created, disabled } = item;
     if (!isValidHubId(hubId)) continue;
     if (typeof deviceId !== 'string' || !DEVICE_ID_RE.test(deviceId)) continue;
     if (typeof m !== 'string' || !SAFE_TAB_ID_RE.test(m)) continue;
@@ -38,7 +40,7 @@ function forwards(value: unknown, limit: number = MAX_SAVED_REMOTE_FORWARDS): Sa
     if (seen.has(k)) continue;
     seen.add(k);
     const clean = sanitizeForwardLabel(typeof label === 'string' ? label : undefined);
-    out.push({ hubId, deviceId, m, port, local, ...(clean ? { label: clean } : {}), created });
+    out.push({ hubId, deviceId, m, port, local, ...(clean ? { label: clean } : {}), created, ...(disabled === true ? { disabled } : {}) });
   }
   return out;
 }

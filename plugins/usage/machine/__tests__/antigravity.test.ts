@@ -489,7 +489,7 @@ function agyHome(
         runCount++;
         lastEnv = env;
         if (typeof out === 'function') return out({ home, run: runCount, args, env });
-        expect(args).toEqual(['-p', '/usage', '--output-format', 'json']);
+        expect(args).toEqual(['usage', '--json']);
         return out === null ? { out: '', ok: false } : { out: `Loading…\n${out}\n`, ok: true };
       },
     }),
@@ -621,7 +621,7 @@ describe('agy', () => {
     expect(c.e.memo.agy.size).toBe(0);
   });
 
-  test('its account from its log; skipped by it', async () => {
+  test('its account from its log; skipped by it before agy runs', async () => {
     const h = agyHome(agyOut);
     write(
       join(h.home, '.gemini/antigravity-cli/cli.log'),
@@ -630,8 +630,10 @@ describe('agy', () => {
     );
     const a = await one(h.e, cli);
     expect(a).toMatchObject({ status: 'ok', email: 'AG@Example.com', id: hashId('ag@example.com') });
-    const b = await one(h.e, { ...poll, skip: [`antigravity:${hashId('ag@example.com')}`] });
+    // Another machine reads it: not even a manual refresh runs agy for it.
+    const b = await one(h.e, { ...cli, skip: [`antigravity:${hashId('ag@example.com')}`] });
     expect(b).toMatchObject({ status: 'skipped', id: a.id });
+    expect(h.runs()).toBe(1);
     expect((await one(agyHome(agyOut).e, cli)).id).toBeUndefined();
     // This machine's account without an id: nothing runs.
     const c = agyHome(agyOut);

@@ -317,7 +317,7 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       purpose: 'JWT claim namespace identifier (not a network fetch)',
     },
     {
-      file: 'plugins/usage/machine/limits.ts',
+      file: 'plugins/usage/machine/grok.ts',
       host: 'auth.x.ai',
       category: 'auth-claim',
       purpose: 'Local credential store namespace prefix (not a network fetch)',

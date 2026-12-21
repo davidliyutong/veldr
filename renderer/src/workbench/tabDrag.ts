@@ -77,7 +77,7 @@ function captureTabs(src: TabSource, element: EventTarget | null | undefined) {
   const live = captureLayoutWrite(src.m);
   const ws = workspace(src);
   if (!ws || !live() || !isHtmlElement(element) || tabAt(element, src, ws) !== src.index) return;
-  const strip = element.closest('.tabs');
+  const strip = element.closest('.tabbar-tabs');
   if (!strip) return;
   const panes = ws.tabs.map(L.tabPanes);
   const matches = ws.tabs.map(L.captureTabInstance);

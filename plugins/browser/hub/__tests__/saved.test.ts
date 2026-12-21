@@ -255,6 +255,42 @@ test('stopping one that is not made', async () => {
   expect(f.stop('x', 4000)).toBe(false);
 });
 
+// Disabling one that is not made ends its tries; enabling is one try, which
+// leaves it disabled when it fails; stopping forgets it. Disabled ones have
+// their place among the bound.
+test('disabled', async () => {
+  const store = memoryStore([rec(4000), rec(4001, { disabled: true })]);
+  const lo = loopback();
+  lo.taken.add(4000).add(4001);
+  const { f } = forwards({ store, listen: lo.listen, retryDelaysMs: [10_000], maxForwards: 3 });
+  f.restore();
+  await waitFor('the try', () => f.unrestored()[0]?.error === 'port_in_use');
+  expect(f.disabled().map((d) => d.port)).toEqual([4001]);
+  expect(f.disable('x', 4000)).toBe(true);
+  expect([f.unrestored(), f.disabled().map((d) => d.port)]).toEqual([[], [4000, 4001]]);
+  expect(store.recs.get('x\n4000')!.disabled).toBe(true);
+
+  await expect(f.set('x', 4001, {})).rejects.toMatchObject({ code: 'port_in_use' });
+  expect([f.list(), f.unrestored(), f.disabled().length]).toEqual([[], [], 2]);
+  await f.ensure('x', 5000);
+  await expect(f.ensure('x', 5001)).rejects.toMatchObject({ code: 'too_many' });
+
+  expect(f.stop('x', 4001)).toBe(true);
+  expect([f.disabled().map((d) => d.port), [...store.recs.keys()]]).toEqual([[4000], ['x\n4000']]);
+});
+
+// Disabled forwards filling the bound are enabled together: each keeps its
+// own place, also while another is being made.
+test('enabled together at the bound', async () => {
+  const store = memoryStore([rec(4000, { disabled: true }), rec(4001, { disabled: true }), rec(4002, { disabled: true })]);
+  const lo = loopback();
+  const { f } = forwards({ store, listen: lo.listen, maxForwards: 3 });
+  f.restore();
+  const made = await Promise.all([f.set('x', 4000, {}), f.set('x', 4001, {})]);
+  expect(made.map((x) => x.local)).toEqual([4000, 4001]);
+  expect([f.list().length, f.disabled().length]).toEqual([2, 1]);
+});
+
 // The kept forwards that are not made have their place among the bound.
 test('bound', async () => {
   const store = memoryStore([rec(4000), rec(4001)]);
@@ -352,6 +388,12 @@ test('the table of the hub’s database', () => {
   }
   expect(s.list().find((r) => r.port === 7000)!.hostKeys).toEqual([key]);
   expect(s.list().find((r) => r.port === 4000)!.hostKeys).toBeUndefined();
+
+  // Disabled, and enabled again.
+  s.put(rec(7000, { hostKeys: [key], disabled: true }));
+  expect(s.list().find((r) => r.port === 7000)!.disabled).toBe(true);
+  s.put(rec(7000, { hostKeys: [key] }));
+  expect(s.list().find((r) => r.port === 7000)!.disabled).toBeUndefined();
 
   // A hub without a settings file keeps nothing.
   const none = new SavedForwards('', () => {});

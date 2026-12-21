@@ -92,7 +92,8 @@ describe('the Git panel', () => {
       })),
     );
   };
-  const row = (text: string) => [...host.querySelectorAll<HTMLElement>('.git-row')].find((r) => r.textContent?.includes(text));
+  const row = (text: string) =>
+    [...host.querySelectorAll<HTMLElement>('.git-section-changes .git-row')].find((r) => r.textContent?.includes(text));
   beforeEach(async () => {
     vi.spyOn(actions, 'openView').mockResolvedValue('view:diff');
     hold = repoError = undefined;
@@ -230,6 +231,9 @@ describe('the Git panel', () => {
     expect(asked.filter((a) => a === 'show').length).toBe(shows);
     expect(list().scrollTop).toBe(20);
     await showTab('changes');
+    // Amend's last commit too, without asking for it again.
+    expect(host.querySelector('.git-section-lastCommit')?.textContent).toContain('a.ts');
+    expect(asked.filter((a) => a === 'show').length).toBe(shows);
     expect(row('src')!.classList.contains('selected')).toBe(true);
     expect(row('a.ts')).toBeUndefined();
     expect(row('top.txt')).toBeDefined();

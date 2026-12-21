@@ -1,9 +1,11 @@
-// @state desktop-forward-listeners | Paired hub, device, machine and remote port | reconnect, stop or expiry | resume the reserved listener or restore the saved port | retire pending binds, retries and streams, keep manual records on exit | Desktop loopback listeners
+// @state desktop-forward-listeners | Paired hub, device, machine and remote port | reconnect, stop, disable or expiry | resume the reserved listener or restore the saved port | retire pending binds, retries and streams, keep manual records on exit | Desktop loopback listeners
 // @state-input desktop-remote-forwards | Only a saved manual forward can be restored without a new request
 // @state-input hub-partitions | Replacing the paired device retires its listeners
 // A transient disconnect keeps loopback ports bound for the same device.
 // Restoring a saved forward must reuse its original port. A replacement
 // device or revoked pairing retires both the listener and its saved record.
+// A disabled forward keeps its record and is made only when the user
+// enables it (one try: a failure leaves it disabled).
 import type { Socket } from 'node:net';
 import { inUse } from '../../backend/shared/host/loopback';
 import { openHublinkForward } from '../../backend/shared/proto/hublink/bridge';
@@ -18,6 +20,7 @@ import type {
   RemoteForwardsChangedEvent,
   RemoteForwardError,
   RemoteUnrestoredForward,
+  RemoteDisabledForward,
 } from '@workspace/desktop-contract';
 import {
   forwardKey,
@@ -95,9 +98,9 @@ export class RemoteForwardsManager {
   private readonly maxConns: number;
   private readonly useEveryMs: number;
   private lifecycle: Lifecycle = { phase: 'open' };
-  /** The kept forwards, made or not, by forward key. */
+  /** The kept forwards, made or not, disabled or not, by forward key. */
   private readonly saved = new Map<string, SavedRemoteForward>();
-  /** Those of them that are not made. */
+  /** Those of them that are neither made nor disabled. */
   private readonly waiting = new Map<string, Waiting>();
 
   constructor(private readonly opts: RemoteForwardsOptions) {
@@ -115,7 +118,7 @@ export class RemoteForwardsManager {
     for (const rec of recs.slice(0, this.maxForwards)) {
       const k = forwardKey(rec);
       this.saved.set(k, rec);
-      this.waiting.set(k, { error: 'disconnected', attempts: 0, phase: 'idle' });
+      if (!rec.disabled) this.waiting.set(k, { error: 'disconnected', attempts: 0, phase: 'idle' });
     }
   }
 
@@ -130,14 +133,9 @@ export class RemoteForwardsManager {
     }
   }
 
-  /** Keeps a manual forward as it is now; an auto forward is not kept. */
-  private keep(k: string, e: RemoteForwardEntry): void {
-    if (!this.opts.store) return;
-    if (e.mode !== 'manual') {
-      if (this.saved.delete(k)) this.persist();
-      return;
-    }
-    const rec: SavedRemoteForward = {
+  /** What keeps forward e as it is now. */
+  private record(e: RemoteForwardEntry): SavedRemoteForward {
+    return {
       hubId: e.hubId,
       deviceId: e.deviceId,
       m: e.m,
@@ -146,8 +144,19 @@ export class RemoteForwardsManager {
       ...(e.label ? { label: e.label } : {}),
       created: e.created,
     };
+  }
+
+  /** Keeps a manual forward as it is now; an auto forward is not kept. */
+  private keep(k: string, e: RemoteForwardEntry): void {
+    // Without a store only a disabled forward is kept, until enabled.
+    if (!this.opts.store) return void this.saved.delete(k);
+    if (e.mode !== 'manual') {
+      if (this.saved.delete(k)) this.persist();
+      return;
+    }
+    const rec = this.record(e);
     const had = this.saved.get(k);
-    if (had && had.local === rec.local && had.label === rec.label && had.created === rec.created) return;
+    if (had && !had.disabled && had.local === rec.local && had.label === rec.label && had.created === rec.created) return;
     this.saved.set(k, rec);
     this.persist();
   }
@@ -172,14 +181,14 @@ export class RemoteForwardsManager {
   }
 
   /** Forgets the kept forwards `match` picks, made or not; those of them
-   * that were not made. */
+   * that were not made (waiting or disabled), whose rows go with them. */
   private forgetWhere(match: (rec: SavedRemoteForward) => boolean): Array<{ m: string; port: number }> {
     const gone: Array<{ m: string; port: number }> = [];
     const before = this.saved.size;
     for (const [k, rec] of this.saved) {
       if (!match(rec)) continue;
       this.saved.delete(k);
-      if (this.waiting.has(k)) gone.push({ m: rec.m, port: rec.port });
+      if (this.waiting.has(k) || rec.disabled) gone.push({ m: rec.m, port: rec.port });
       this.setWaiting(k);
     }
     if (before !== this.saved.size) this.persist();
@@ -209,7 +218,23 @@ export class RemoteForwardsManager {
         retrying: w.phase !== 'idle' || w.error === 'disconnected',
       });
     }
-    return { forwards: forwards.sort(byTarget), ...(unrestored.length ? { unrestored: unrestored.sort(byTarget) } : {}) };
+    const disabled: RemoteDisabledForward[] = [];
+    for (const rec of this.saved.values()) {
+      if (!rec.disabled || rec.hubId !== hubId || rec.deviceId !== deviceId) continue;
+      disabled.push({
+        hubId,
+        m: rec.m,
+        port: rec.port,
+        local: rec.local,
+        ...(rec.label ? { label: rec.label } : {}),
+        created: rec.created,
+      });
+    }
+    return {
+      forwards: forwards.sort(byTarget),
+      ...(unrestored.length ? { unrestored: unrestored.sort(byTarget) } : {}),
+      ...(disabled.length ? { disabled: disabled.sort(byTarget) } : {}),
+    };
   }
 
   private async attempt(k: string, reset = false): Promise<void> {
@@ -330,10 +355,11 @@ export class RemoteForwardsManager {
     const check = this.checkSessionForHub(hubId);
     if (!check.ok) return check;
     const prior = this.inFlight.get(k);
-    if (!prior && !this.entries.has(k) && !this.waiting.has(k)) {
+    if (!prior && !this.entries.has(k) && !this.saved.has(k)) {
       // Reserve a slot before starting the asynchronous bind. Rebinding an
-      // existing listener or restoring a saved port still uses just one slot.
-      const count = new Set([...this.entries.keys(), ...this.waiting.keys(), ...this.inFlight.keys()]).size;
+      // existing listener or restoring a saved port still uses just one slot;
+      // a disabled forward keeps its own.
+      const count = new Set([...this.entries.keys(), ...this.saved.keys(), ...this.inFlight.keys()]).size;
       if (count >= this.maxForwards) return { ok: false, error: 'too_many', message: `at most ${this.maxForwards} forwards allowed` };
     }
     const queue: ForwardQueue = prior?.session === check.session ? prior : { ...target, session: check.session };
@@ -493,6 +519,29 @@ export class RemoteForwardsManager {
       entry.end('stopped');
       this.scheduleReap();
     }
+    this.emitChanged(hubId, [{ m, port }]);
+    return true;
+  }
+
+  /** Disables one forward, made or kept: closes its loopback listener and
+   * keeps it, made again only when `set` or `open` enables it. */
+  disable(hubId: string, m: string, port: number): boolean {
+    if (this.lifecycle.phase === 'closed') return false;
+    const deviceId = this.opts.getDeviceId(hubId);
+    const k = forwardKey({ hubId, deviceId, m, port });
+    const entry = this.entries.get(k);
+    const rec = entry ? this.record(entry) : this.saved.get(k);
+    if (!rec) return false;
+    // Retires a pending bind (an enable too) and the tries.
+    this.inFlight.delete(k);
+    this.setWaiting(k);
+    if (entry) {
+      this.entries.delete(k);
+      entry.end('disabled');
+      this.scheduleReap();
+    }
+    this.saved.set(k, { ...rec, disabled: true });
+    this.persist();
     this.emitChanged(hubId, [{ m, port }]);
     return true;
   }

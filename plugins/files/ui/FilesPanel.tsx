@@ -51,7 +51,7 @@ import {
   useSelectionMode,
   type ActionBarItem,
 } from '@workspace/ui';
-import { decorationsOf, useDecorationVersion, useShownDirs, useTreeNotes } from './decorations';
+import { decorationsOf, useDecorationVersion, useShownDirs } from './decorations';
 import {
   baseName,
   clearSelection,
@@ -200,7 +200,6 @@ export function FilesPanel() {
     if (useUsedExplorer.getState().id !== instance) useUsedExplorer.setState({ id: instance });
   };
   useDecorationVersion((d) => d.v);
-  const treeNotes = useTreeNotes((n) => n.notes);
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
   // Rows are --h-row high, which scales with the UI font size.
@@ -983,11 +982,6 @@ export function FilesPanel() {
         {filterTruncated && (
           <div className="files-note muted small">{t('files.filterTruncated', { n: activeSearch!.matches!.length })}</div>
         )}
-        {Object.entries(treeNotes).map(([id, note]) => (
-          <div key={id} className="files-note muted small">
-            {note}
-          </div>
-        ))}
       </div>
       {!mode.on && shownSelection.length > 1 && (
         <div className="files-status small muted" role="status">

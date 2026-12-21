@@ -2,8 +2,9 @@
 // port forwards (forwards.ts) and the ports that listen on a machine.
 //
 //   - GET    /api/p/browser/forwards: the forwards, the kept ones that
-//     could not be made again, whether this client can use them, and the
-//     table revision ({forwards, unrestored, available, rev}): they listen
+//     could not be made again, the disabled ones, whether this client can
+//     use them, and the table revision ({forwards, unrestored, disabled,
+//     available, rev}): they listen
 //     on the hub host's loopback, which is the client's localhost only when
 //     the client is on that host;
 //   - POST   /api/m/:id/p/browser/forwards {port, local?, label?, mode?}:
@@ -19,6 +20,9 @@
 //   - DELETE /api/m/:id/p/browser/forwards/:port: ends it, or forgets a
 //     kept one that is not made, audited as browser.forward_stop, and
 //     broadcasts {t:'forwards', rev, stopped};
+//   - POST   /api/m/:id/p/browser/forwards/:port/disable: ends it and
+//     keeps it disabled until a PUT or POST enables it, audited as
+//     browser.forward_disable, and broadcasts {t:'forwards', rev, stopped};
 //   - GET    /api/m/:id/p/browser/listening[?probe=1]: the TCP ports the
 //     user's programs listen on, on the machine's loopback or every
 //     address ({ports}); with probe=1, includes detected protocol cached
@@ -262,7 +266,7 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
     });
 
     ctx.http.api.get('/forwards', (c) =>
-      json(c, { forwards: fw.list(), unrestored: fw.unrestored(), available: c.var.sameHost, rev: fw.rev }),
+      json(c, { forwards: fw.list(), unrestored: fw.unrestored(), disabled: fw.disabled(), available: c.var.sameHost, rev: fw.rev }),
     );
 
     ctx.http.machine.post('/forwards', async (c) => {
@@ -307,6 +311,12 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
     ctx.http.machine.delete('/forwards/:port', (c) => {
       const port = parsePortParam(c.req.param('port'));
       if (!fw.stop(c.var.machine.id, port)) throw new Fail('not_found', 404, 'no such forward');
+      return json(c, { ok: true });
+    });
+
+    ctx.http.machine.post('/forwards/:port/disable', (c) => {
+      const port = parsePortParam(c.req.param('port'));
+      if (!fw.disable(c.var.machine.id, port)) throw new Fail('not_found', 404, 'no such forward');
       return json(c, { ok: true });
     });
 

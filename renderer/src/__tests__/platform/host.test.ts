@@ -346,6 +346,7 @@ describe('host adapter layer', () => {
           forward: { hubId: 'lab', m: 'local', port: 3000, local: 3000, mode: 'manual', created: '2026-01-01T00:00:00Z', connections: 0 },
         }),
         stop: async () => true,
+        disable: async () => true,
         list: async () => ({ ok: true, available: true, rev: 1, forwards: [] }),
         onChanged: () => () => {},
       },

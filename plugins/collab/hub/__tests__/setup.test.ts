@@ -33,7 +33,7 @@ import { collabPlugin, type CollabOptions } from '../index.ts';
 import { askHub, relayToHubs, type Rpc } from '../../machine/relay.ts';
 import { ManagedConfigRepo } from '../../shared/managedConfig.ts';
 import { KNOWN_SESSION } from '../../protocol.ts';
-import { DESKTOP_PRINCIPAL, nodePrincipal, type ChatBridge, type TerminalBridge } from '../../shared/types.ts';
+import { DESKTOP_PRINCIPAL, FIRST_WAVE_AGENT_KINDS, nodePrincipal, type ChatBridge, type TerminalBridge } from '../../shared/types.ts';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -642,15 +642,14 @@ describe('managed config hub authority & harnessReports', () => {
       h.settings.set('purpose.chat.codex', '', 'codex/gpt-5.4');
       h.settings.set('purpose.chat.claude', '', 'claude/claude-opus-4-6');
 
-      // GET /config includes harnessReports for every agent kind.
+      // GET /config includes harnessReports for the agents the chat host
+      // runs, the only ones managed config reaches.
       const cfgRes = await h.req('GET', '/api/p/collab/config');
       expect(cfgRes.status).toBe(200);
       const cfgJson = (await cfgRes.json()) as {
         harnessReports: Record<string, Array<{ feature: string; status: string; detail?: string }>>;
       };
-      expect(Object.keys(cfgJson.harnessReports)).toEqual(
-        expect.arrayContaining(['claude', 'codex', 'agy', 'kimi', 'grok', 'opencode', 'gemini']),
-      );
+      expect(Object.keys(cfgJson.harnessReports)).toEqual([...FIRST_WAVE_AGENT_KINDS]);
       expect(cfgJson.harnessReports.claude!.find((i) => i.feature === 'rules')?.status).toBe('native');
       expect(cfgJson.harnessReports.claude!.find((i) => i.feature === 'context_window')).toEqual({
         feature: 'context_window',

@@ -400,15 +400,6 @@ export function compileHarnessPreview(
         { feature: 'context_window', status: wantWin ? 'unsupported' : 'native', detail: wantWin ? 'acp_no_config_option' : 'default' },
         { feature: 'auto_compact', status: wantRatio ? 'unsupported' : 'native', detail: wantRatio ? 'acp_no_config_option' : 'default' },
       ];
-    } else if (kind === 'opencode') {
-      out[kind] = [
-        { feature: 'mcp', status: 'native', detail: 'ephemeral_opencode_config' },
-        { feature: 'rules', status: 'native', detail: 'ephemeral_opencode_config' },
-        { feature: 'skills', status: 'unsupported', detail: 'terminal_no_session_flag' },
-        { feature: 'agents', status: 'unsupported', detail: 'terminal_no_session_flag' },
-        { feature: 'context_window', status: 'unsupported', detail: 'cli_unsupported' },
-        { feature: 'auto_compact', status: 'unsupported', detail: 'cli_unsupported' },
-      ];
     } else {
       out[kind] = [
         { feature: 'mcp', status: 'unsupported', detail: 'no_session_scoped_flag' },

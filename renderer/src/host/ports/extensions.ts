@@ -79,6 +79,8 @@ export interface ForwardsPort {
   open(args: RemoteForwardOpenArgs): Promise<RemoteForwardResult>;
   set(args: RemoteForwardSetArgs): Promise<RemoteForwardResult>;
   stop(args: RemoteForwardStopArgs): Promise<boolean>;
+  /** Ends a forward and keeps it, disabled until `set` enables it. */
+  disable(args: RemoteForwardStopArgs): Promise<boolean>;
   list(): Promise<RemoteForwardListResult>;
   onChanged(fn: (ev: RemoteForwardsChangedEvent) => void): () => void;
 }

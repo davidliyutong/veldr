@@ -5,11 +5,13 @@
 // readers of the providers' JSON (numbers that may be strings, times that
 // may be RFC 3339 or Unix seconds or milliseconds).
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { lookPath } from '../../../backend/shared/host/path.ts';
 import { sleep as waitSleep } from '../../../backend/shared/lib/wait.ts';
 import { PROVIDERS } from '../shared/providers.ts';
 import type { localPost } from './http.ts';
-import type { run } from './run.ts';
+import type { run, talk } from './run.ts';
 
 /** The providers, in the order the UIs list them (../providers.ts, from
  * the kinds of coding agents). OpenCode has spend only: it is a client of
@@ -56,6 +58,12 @@ export interface UsageTiming {
   agyMs: number;
   agyEveryMs: number;
   agyBackoffMs: number;
+  /** Grok's CLI asked for its billing (grok.ts): the whole run, the wait
+   * before its billing is asked again, and how long a run that gave none
+   * is not repeated while its sign-in stays as it was. */
+  grokMs: number;
+  grokRetryMs: number;
+  grokBackoffMs: number;
   /** Kimi Code's lock: how long a held one is waited for, how often it is
    * tried, how often the one held here is touched, when it is stale by
    * Kimi Code's rule and when it is taken over here. */
@@ -85,6 +93,9 @@ export const USAGE_TIMING: UsageTiming = {
   agyMs: 20_000,
   agyEveryMs: 10 * 60_000,
   agyBackoffMs: 30 * 60_000,
+  grokMs: 15_000,
+  grokRetryMs: 2000,
+  grokBackoffMs: 30 * 60_000,
   kimiLockWaitMs: 8000,
   kimiLockRetryMs: 500,
   kimiLockUpdateMs: 2500,
@@ -141,8 +152,9 @@ export interface UsageEnv {
   signal: AbortSignal;
   /** Optional non-fatal diagnostic logger (never receives credentials or paths). */
   log?: (line: string) => void;
-  /** Program runner (defaults to run.ts; tests may stub in memory). */
+  /** Program runners (default to run.ts; tests may stub them in memory). */
   run?: typeof run;
+  talk?: typeof talk;
   /** Loopback language-server POST helper (defaults to http.ts; tests may stub in memory). */
   localPost?: typeof localPost;
 }
@@ -151,10 +163,12 @@ export interface UsageEnv {
  * agy's answer (seconds of CPU and a few hundred MB per run), what each
  * Codex home's newest session log said, the Kimi Code credential files
  * whose refresh token the provider refused (not tried again until the file
- * changes), the last Antigravity language server that answered; and the
- * one Kimi Code renewal running at a time. */
+ * changes), the Grok sign-ins whose CLI gave no billing (by its file, with
+ * the file's stamp then), the last Antigravity language server that
+ * answered; and the one Kimi Code renewal running at a time. */
 export class Memo {
   readonly agy = new Map<string, { a: Account; at: number; stamp: string }>();
+  readonly grokFailed = new Map<string, { at: number; stamp: string }>();
   readonly codexLog = new Map<string, { path: string; stamp: string; a: Account | null }>();
   readonly kimiRefused = new Map<string, string>();
   antigravityLS: {
@@ -305,7 +319,7 @@ export interface LimitsOptions {
    * or provider:home for a Codex home other than the default. */
   skipLocal?: string[];
   kimiRefresh?: boolean;
-  /** Antigravity's quotas from `agy -p /usage` when no language server
+  /** Antigravity's quotas from `agy usage --json` when no language server
    * runs, only while actively watching or on a manual refresh (antigravity.ts). */
   antigravityCli?: boolean;
   /** True when a user is actively watching the Usage panel (enables throttled
@@ -422,6 +436,24 @@ export function jwtClaims(tok: string): JSONObject | null {
 
 /** The first non-empty of s. */
 export const firstNonEmpty = (...s: string[]): string => s.find((x) => x !== '') ?? '';
+
+/** A file's text; null when it cannot be read. */
+export async function text(p: string): Promise<string | null> {
+  try {
+    return await readFile(p, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** Where program name is: the PATH of the agent's environment, then where
+ * installers put programs a login shell would add (the home's bin
+ * directories, the agent's own, the system's). */
+export function findProgram(e: UsageEnv, name: string, ...ownDirs: string[]): Promise<string | null> {
+  return lookPath(name, e.env.PATH ?? '', {
+    extraDirs: [posix.join(e.home, '.local/bin'), posix.join(e.home, 'bin'), ...ownDirs, ...e.programs.extraPath],
+  });
+}
 
 /** Waits ms, or until signal ends. */
 export const sleep = async (ms: number, signal?: AbortSignal): Promise<void> => {

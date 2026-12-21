@@ -131,6 +131,7 @@ export type {
   RemoteForwardSetArgs,
   RemoteForwardStopArgs,
   RemoteUnrestoredForward,
+  RemoteDisabledForward,
 } from './contract/forwards';
 
 export {

@@ -26,7 +26,8 @@
 //   read-only view and remote Hub mode;
 // - the forwards kept across a restart: one the hub could not make again
 //   is a row with why and the local port it had, Retry (on that port),
-//   Edit… and Remove, on the hub and in remote Hub mode.
+//   Edit… and Remove, on the hub and in remote Hub mode; one disabled is a
+//   row with the local port it had, Enable (on that port, once) and Remove.
 
 import { dispatchInput } from '@workspace/ui/testing/input';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -51,6 +52,7 @@ import {
   pageView,
   useForwards,
   type Forward,
+  type Disabled,
   type ListeningPort,
   type Unrestored,
 } from '../api';
@@ -75,7 +77,7 @@ const rowOf = (el: HTMLElement, m: string, port: number) => el.querySelector<HTM
 /** The list's own row of a port's content (the kit's). */
 const kitRow = (row: Element | null | undefined) => row?.closest<HTMLElement>('[role="row"]') ?? null;
 const groupOf = (row: Element | null) => row?.getAttribute('data-group');
-const action = (row: Element | null, name: 'open' | 'forward' | 'stop') =>
+const action = (row: Element | null, name: 'open' | 'forward' | 'stop' | 'disable') =>
   kitRow(row)?.querySelector<HTMLButtonElement>(`.ports-actions [data-action="${name}"]`);
 const copyAction = (row: Element | null) =>
   kitRow(row)?.querySelector<HTMLButtonElement>(`.ports-actions [aria-label="${t('browser.forwardsPanel.copyAddress')}"]`);
@@ -138,7 +140,7 @@ beforeEach(() => {
   resetFrames();
   resetPorts();
   useMenu.setState({ menu: undefined });
-  useForwards.setState({ forwards: [], unrestored: [], available: undefined, rev: 0 });
+  useForwards.setState({ forwards: [], unrestored: [], disabled: [], available: undefined, rev: 0 });
   seedMachines([readyMachine('a', { label: 'Box A' }), machineState('b', { label: 'Box B', status: 'error' })], 'a');
 });
 
@@ -282,6 +284,7 @@ describe('Ports panel', () => {
       t('browser.forwardsPanel.copyAddress'),
       t('browser.forwardsPanel.copyUrl'),
       t('browser.forwardsPanel.copyDetails'),
+      t('browser.forwardsPanel.disable'),
       t('browser.forwardsPanel.stop'),
       SELECT,
     ]);
@@ -693,17 +696,20 @@ describe('Ports panel', () => {
     await mouse(main(4000), 'click', { ctrlKey: true });
     expect(picked()).toEqual(['port-row-a-3000', 'port-row-a-5000', 'port-row-a-8080']);
 
-    // The bar counts what each action takes: two forwards to stop, one port to forward.
+    // The bar counts what each action takes: two forwards to disable or
+    // stop, one port to forward.
     const bar = el.querySelector('.ui-selection-bar')!;
     expect(bar.textContent).toContain(t('ui.selection.count', { n: 3 }));
     expect([...bar.querySelectorAll('[data-batch]')].map((b) => b.textContent)).toEqual([
       t('browser.forwardsPanel.forwardN', { n: 1 }),
+      t('browser.forwardsPanel.disableN', { n: 2 }),
       t('browser.forwardsPanel.stopN', { n: 2 }),
     ]);
     // A right click on one of them acts on all of them.
     const items = await menuOn(rowOf(el, 'a', 5000));
     expect(items.map((i) => i.label)).toEqual([
       t('browser.forwardsPanel.forwardN', { n: 1 }),
+      t('browser.forwardsPanel.disableN', { n: 2 }),
       t('browser.forwardsPanel.stopN', { n: 2 }),
       t('browser.forwardsPanel.copyAddressN', { n: 2 }),
       t('browser.forwardsPanel.copyDetailsN', { n: 3 }),
@@ -1091,6 +1097,7 @@ describe('Ports panel', () => {
             stopCalls.push(args);
             return true;
           },
+          disable: async () => true,
           list: async () => ({ ok: true, available: true, rev: 1, forwards: [localFwd, sshFwd, gpuFwd] }),
           onChanged: (fn) => {
             onChangedCb = fn;
@@ -1221,6 +1228,63 @@ describe('Ports panel', () => {
     expect(stateOf(rowOf(el, 'a', 3000))).toBe(t('browser.forwardsPanel.state.forwarded'));
     expect(rowOf(el, 'a', 3000)!.querySelector('.ui-row-meta')?.textContent).toContain('localhost:41000');
     expect(forwardRequested('a', 3000)).toBe(true);
+  });
+
+  it('disables a kept forward: listed with the port it had until Enable makes it there again, once; why not stays in its row', async () => {
+    let forwards: Forward[] = [fwd('a', 3000, { local: 41000, label: 'Web UI' }), fwd('a', 4000, { mode: 'auto' })];
+    let disabled: Disabled[] = [];
+    let refuse = true;
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards, unrestored: [], disabled, available: true, rev: 1 }),
+      disable: (port) => {
+        const f = forwards.find((x) => x.port === port)!;
+        forwards = forwards.filter((x) => x.port !== port);
+        disabled = [{ m: 'a', port, local: f.local, label: f.label, created: '' }];
+        return json({ ok: true });
+      },
+      setForward: (port) => {
+        if (refuse) return json({ error: 'port_in_use', code: 'port_in_use' }, 409);
+        const f = fwd('a', port, { local: 41000, label: 'Web UI' });
+        forwards = [...forwards, f];
+        disabled = [];
+        return json(f);
+      },
+    });
+    const el = await mountPanel();
+
+    // Only a kept forward is disabled: an automatic one is stopped.
+    expect(action(rowOf(el, 'a', 4000), 'disable')).toBeFalsy();
+    expect(pick(await menuOn(rowOf(el, 'a', 4000)), t('browser.forwardsPanel.disable'))).toBeUndefined();
+    await click(action(rowOf(el, 'a', 3000), 'disable'));
+    await flush();
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual(['/api/m/a/p/browser/forwards/3000/disable']);
+    const row = rowOf(el, 'a', 3000)!;
+    expect([groupOf(row), stateOf(row), row.getAttribute('data-state')]).toEqual([
+      'forwarded',
+      t('browser.forwardsPanel.state.disabled'),
+      'off',
+    ]);
+    expect(row.querySelector('[data-testid="port-name"]')?.textContent).toBe('Web UI');
+    expect(row.querySelector('.ui-row-meta')?.textContent).toContain(t('browser.forwardsPanel.savedLocal', { local: 41000 }));
+    expect(copyAction(row)).toBeFalsy();
+    // Enable or Remove it; nothing that would change it while disabled.
+    const items = await menuOn(row);
+    expect(pick(items, t('browser.forwardsPanel.enable'))).toBeTruthy();
+    expect(pick(items, t('browser.forwardsPanel.remove'))).toBeTruthy();
+    for (const k of ['disable', 'stop', 'edit', 'rename'] as const) expect(pick(items, t(`browser.forwardsPanel.${k}`))).toBeUndefined();
+
+    // Enable is one try on the port it had: taken, it stays disabled, with why.
+    await click(action(rowOf(el, 'a', 3000), 'forward'));
+    await flush();
+    const puts = () => calls.filter((c) => c.method === 'PUT');
+    expect(puts().map((c) => [c.url.split('/').pop(), c.body])).toEqual([['3000', {}]]);
+    expect(stateOf(rowOf(el, 'a', 3000))).toBe(t('browser.forwardsPanel.state.disabled'));
+    expect(rowOf(el, 'a', 3000)!.querySelector('[data-testid="port-error"]')).not.toBeNull();
+    refuse = false;
+    await click(action(rowOf(el, 'a', 3000), 'forward'));
+    await flush();
+    expect(stateOf(rowOf(el, 'a', 3000))).toBe(t('browser.forwardsPanel.state.forwarded'));
+    expect(rowOf(el, 'a', 3000)!.querySelector('.ui-row-meta')?.textContent).toContain('localhost:41000');
   });
 
   it('removes a kept forward that was not restored, and changes its local port from its menu', async () => {
@@ -1359,6 +1423,7 @@ describe('Ports panel', () => {
             stopCalls.push(args);
             return true;
           },
+          disable: async () => true,
           list: async () => ({ ok: true, available: true, rev: 1, forwards: [], unrestored: stopCalls.length ? [] : [waiting] }),
           onChanged: (fn) => {
             onChangedCb = fn;

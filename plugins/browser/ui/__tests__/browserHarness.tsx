@@ -76,6 +76,7 @@ export interface Routes {
   stopProcess?: (port: number, body: Record<string, unknown>) => Response | Promise<Response>;
   forwards?: () => Response;
   stop?: (port: number) => Response;
+  disable?: (port: number) => Response;
 }
 
 export const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -108,6 +109,10 @@ export function fakeBrowserApi(routes: Routes = {}) {
     const delMatch = /\/p\/browser\/forwards\/(\d+)$/.exec(u);
     if (delMatch && method === 'DELETE') {
       return routes.stop ? routes.stop(Number(delMatch[1])) : json({ ok: true });
+    }
+    const disableMatch = /\/p\/browser\/forwards\/(\d+)\/disable$/.exec(u);
+    if (disableMatch && method === 'POST') {
+      return routes.disable ? routes.disable(Number(disableMatch[1])) : json({ ok: true });
     }
     const stopMatch = /\/p\/browser\/listening\/(\d+)\/stop$/.exec(u);
     if (stopMatch && method === 'POST') {

@@ -56,7 +56,7 @@ export const en = {
   'usage.agy.about': 'Open Antigravity there, or read with agy…',
   'usage.agy.title': 'Read Antigravity’s quota with agy?',
   'usage.agy.message':
-    'agy loads the Google sign-in every agy session shares and may renew it and write it back. When it cannot confirm the sign-in, it opens Google’s sign-in page in the browser, and the account picked there becomes the one Antigravity uses.',
+    'agy loads the Google sign-in every agy session shares and may renew it and write it back. When it cannot confirm the sign-in, the read fails without opening a browser: sign in with agy on that machine.',
   'usage.agy.confirm': 'Read with agy',
   'usage.agy.always': 'Also from now on while Antigravity is not open: on Refresh, and at most every 10 minutes while this panel is open',
   'usage.agy.unconfirmed': 'The hub did not confirm whether it queued the read. Check usage before requesting it again.',
@@ -302,7 +302,7 @@ export const en = {
     'Where Claude Code keeps its sign-in in the keychain, read it there (read only). macOS may ask to allow it on the local machine.',
   'settings.usage.antigravityCli': 'Read Antigravity’s quotas with agy when it is not open',
   'settings.usage.antigravityCli.desc':
-    'Antigravity’s quotas are read from its open app or IDE, which changes nothing. On: when neither is open, “agy -p /usage” runs instead, on Refresh and at most every 10 minutes while the AI Usage panel is open. agy is not read only: it renews the sign-in that every agy session shares and saves it back, and when it cannot confirm that sign-in it opens Google’s sign-in in the browser, so it can change the account Antigravity uses. Off: agy is never run.',
+    'Antigravity’s quotas are read from its open app or IDE, which changes nothing. On: when neither is open, “agy usage --json” runs instead, on Refresh and at most every 10 minutes while the AI Usage panel is open, on one machine per account. agy is not read only: it renews the sign-in that every agy session shares and saves it back. When it cannot confirm that sign-in, the read fails without opening a browser. Off: agy is never run.',
   'settings.usage.kimiRefresh': 'Renew Kimi Code’s sign-in',
   'settings.usage.kimiRefresh.desc':
     'Kimi Code’s sign-in lasts about 15 minutes and Kimi Code renews it only while it runs. When it has ended, renew it on that machine as Kimi Code does, under Kimi Code’s lock, writing the new tokens back to its credential file. Off: Kimi Code’s numbers come only from machines where it ran lately.',

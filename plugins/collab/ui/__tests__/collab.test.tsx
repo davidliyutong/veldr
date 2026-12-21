@@ -632,7 +632,7 @@ describe('collab web plugin', () => {
               { feature: 'mcp', status: 'native', detail: 'acp_mcp_servers' },
               { feature: 'rules', status: 'preamble_injected', detail: 'first_turn_preamble' },
             ],
-            gemini: [{ feature: 'mcp', status: 'unsupported', detail: 'no_session_scoped_flag' }],
+            pi: [{ feature: 'rules', status: 'unsupported', detail: 'no_session_scoped_flag' }],
           },
         });
       }
@@ -659,7 +659,7 @@ describe('collab web plugin', () => {
     expect(ui.host.querySelector('[data-harness-kind="agy"] [data-harness-feature="rules"]')?.getAttribute('data-harness-status')).toBe(
       'preamble_injected',
     );
-    expect(ui.host.querySelector('[data-harness-kind="gemini"] [data-harness-feature="mcp"]')?.getAttribute('data-harness-status')).toBe(
+    expect(ui.host.querySelector('[data-harness-kind="pi"] [data-harness-feature="rules"]')?.getAttribute('data-harness-status')).toBe(
       'unsupported',
     );
   });

@@ -102,7 +102,7 @@ export function AiPage({ visit }: CorePageProps) {
   }, [visit, row]);
 
   return (
-    <div>
+    <div className="providers-page">
       <h2 className="settings-page-title">{t('settings.section.aiproviders')}</h2>
       <Tabs<Tab>
         idBase="ai-page"

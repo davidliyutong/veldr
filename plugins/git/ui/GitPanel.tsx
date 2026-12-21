@@ -81,9 +81,9 @@ import { confirmForcePush, confirmSync, fetchFrom, pickBranch, pickBranchToDelet
 import { actions } from '@host/workspace';
 import { FileExplorerService, FileOpenerService, resolveService, serviceRegistry } from '@host/services';
 import { pluginMenuEntries } from '@host/registry';
-import { gitApi, type Stash, type StatusFile, type WorktreeInfo } from './api';
+import { gitApi, type Change, type Stash, type StatusFile, type WorktreeInfo } from './api';
 import { folderOf, leafName, letterColor, letterMark } from './shared';
-import { baseName, discard, join, openGraph, openStatusDiff, short } from './ops';
+import { baseName, discard, join, openDiff, openGraph, openStatusDiff, short } from './ops';
 import { onChangeAction, showRepo } from './shownRepo';
 import { fileEntries } from './fileMenu';
 import { History } from './History';
@@ -116,11 +116,15 @@ import {
 } from '@workspace/ui';
 import './git.css';
 
-export type Group = 'merge' | 'staged' | 'changes' | 'untracked';
+/** The groups of the status, and the last commit's files while Amend is
+ * checked (beside the staged ones: amending rewrites that commit with
+ * both). */
+export type StatusGroup = 'merge' | 'staged' | 'changes' | 'untracked';
+export type Group = StatusGroup | 'lastCommit';
 
 /** The setting that asks before a commit with nothing staged stages all. */
 const CONFIRM_COMMIT_ALL = 'git.confirmCommitAll';
-export const GROUPS: readonly Group[] = ['merge', 'staged', 'changes', 'untracked'];
+export const GROUPS: readonly Group[] = ['merge', 'staged', 'lastCommit', 'changes', 'untracked'];
 
 export interface GroupedFile {
   file: StatusFile;
@@ -136,8 +140,8 @@ export const AUTO_FETCH = 'git.autoFetch';
 /** The status's files in VS Code's groups: conflicts, the index's changes,
  * the working tree's changes (untracked files among them, or apart when
  * separate). */
-export function groupFiles(files: StatusFile[], separate = false): Record<Group, GroupedFile[]> {
-  const out: Record<Group, GroupedFile[]> = { merge: [], staged: [], changes: [], untracked: [] };
+export function groupFiles(files: StatusFile[], separate = false): Record<StatusGroup, GroupedFile[]> {
+  const out: Record<StatusGroup, GroupedFile[]> = { merge: [], staged: [], changes: [], untracked: [] };
   for (const f of files) {
     if (f.kind === 'ignored') continue;
     if (f.kind === 'unmerged') out.merge.push({ file: f, letter: '!' });
@@ -149,6 +153,18 @@ export function groupFiles(files: StatusFile[], separate = false): Record<Group,
   }
   for (const g of Object.values(out)) g.sort((a, b) => a.file.path.localeCompare(b.file.path));
   return out;
+}
+
+/** A commit's files as the status would show them staged after a soft
+ * reset to its parent, which is what amending rewrites: each with the
+ * commit's letter. */
+function commitFiles(changes: readonly Change[]): GroupedFile[] {
+  return changes
+    .map((c): GroupedFile => ({
+      file: { path: c.path, orig: c.orig, x: c.status, y: '.', kind: c.orig ? 'renamed' : 'changed', submodule: c.submodule },
+      letter: c.status,
+    }))
+    .sort((a, b) => a.file.path.localeCompare(b.file.path));
 }
 
 /** A row of a group: a folder of the tree, or a file. */
@@ -428,6 +444,7 @@ function GitState({ repoScope, children }: { repoScope: ReactNode; children: Rea
 const GROUP_TITLE: Record<Group, MessageKey> = {
   merge: 'git.group.merge',
   staged: 'git.group.staged',
+  lastCommit: 'git.group.lastCommit',
   changes: 'git.group.changes',
   untracked: 'git.group.untracked',
 };
@@ -436,7 +453,7 @@ const GROUP_TITLE: Record<Group, MessageKey> = {
  * working tree when the group is all of it (no paths to list, however
  * many; only tracked files while untracked ones are shown apart), else
  * the group's paths. */
-export function groupAction(group: Group, files: GroupedFile[], whole: boolean, separate = false): Record<string, unknown> {
+export function groupAction(group: StatusGroup, files: GroupedFile[], whole: boolean, separate = false): Record<string, unknown> {
   if (group === 'staged') return { all: true };
   if (whole && group === 'changes') return separate ? { all: true, tracked: true } : { all: true };
   return { paths: files.map((g) => g.file.path) };
@@ -775,6 +792,41 @@ function StashesView({ m, root, stashes, newStash }: { m: string; root: string; 
   );
 }
 
+/** The commit Amend rewrites: its files as rows, and whether it is a merge. */
+interface LastCommit {
+  hash: string;
+  files: GroupedFile[];
+  merge: boolean;
+}
+
+/** HEAD's files while Amend is checked (head is given only then). A commit
+ * never changes: those read are kept for its hash (memory.ts). Not while a
+ * commit is under way (pending): the HEAD it makes ends the Amend. */
+function useLastCommit(m: string, root: string, head: string | undefined, pending: boolean): LastCommit | undefined {
+  const [read, setRead] = useState(() => panelMemory(m, root).lastCommit);
+  useEffect(() => {
+    if (!head || pending) return;
+    const kept = panelMemory(m, root).lastCommit;
+    if (kept?.hash === head) return setRead(kept);
+    const ac = new AbortController();
+    gitApi.show(m, root, head, { signal: ac.signal }).then(
+      ({ commit, files }) => {
+        if (ac.signal.aborted) return;
+        const done = { hash: head, files, merge: (commit?.parents.length ?? 0) > 1 };
+        panelMemory(m, root).lastCommit = done;
+        setRead(done);
+      },
+      // Without its files there is no group; the commit still amends.
+      () => undefined,
+    );
+    return () => ac.abort();
+  }, [m, root, head, pending]);
+  return useMemo(
+    () => (head && read?.hash === head ? { hash: head, files: commitFiles(read.files), merge: read.merge } : undefined),
+    [head, read],
+  );
+}
+
 /** The Changes view: the commit box, then the groups of changes as a list
  * or a tree; its header has Select (its selection mode), Collapse All and
  * the list or the tree, also in its menu. */
@@ -791,7 +843,7 @@ function ChangesView({
   m: string;
   root: string;
   st?: RepoState;
-  groups: Record<Group, GroupedFile[]>;
+  groups: Record<StatusGroup, GroupedFile[]>;
   separate: boolean;
   allRoots?: readonly string[];
   onOpenRepo?(repo: string): void;
@@ -834,6 +886,8 @@ function ChangesView({
   const branch = status ? status.branch : info?.branch;
   const head = status ? status.head : info?.head;
   const { message, amend, edit, toggle, pending, submit } = useCommitDraft(m, root, head);
+  const last = useLastCommit(m, root, amend ? head : undefined, pending);
+  const lists = useMemo<Record<Group, GroupedFile[]>>(() => ({ ...groups, lastCommit: last?.files ?? [] }), [groups, last]);
   const busy = st?.busy || pending;
   const setDraft = (value: string) => {
     if (box.current) edit(value);
@@ -865,6 +919,7 @@ function ChangesView({
   const open: Record<Group, boolean> = {
     merge: useSectionOpen('git.merge')[0],
     staged: useSectionOpen('git.staged')[0],
+    lastCommit: useSectionOpen('git.lastCommit')[0],
     changes: useSectionOpen('git.changes')[0],
     untracked: useSectionOpen('git.untracked')[0],
   };
@@ -920,7 +975,22 @@ function ChangesView({
       }
     }
     prevLayoutRef.current = cur;
-  }, [m, root, status, tree, separate, collapsed, open.merge, open.staged, open.changes, open.untracked, rowH, view.top, view.height]);
+  }, [
+    m,
+    root,
+    status,
+    tree,
+    separate,
+    collapsed,
+    open.merge,
+    open.staged,
+    open.lastCommit,
+    open.changes,
+    open.untracked,
+    rowH,
+    view.top,
+    view.height,
+  ]);
 
   // `@` in the message names a file of the repository, a machine or a
   // terminal, as plain text (mentions/insert.ts): a commit is read long
@@ -937,12 +1007,12 @@ function ChangesView({
   });
   const typeahead = useMemo(() => new TypeAhead(), []);
 
-  const shown = (g: Group) => g === 'changes' || (g === 'untracked' ? separate && groups.untracked.length > 0 : groups[g].length > 0);
+  const shown = (g: Group) => g === 'changes' || (g === 'untracked' ? separate && lists.untracked.length > 0 : lists[g].length > 0);
   const rows = useMemo(() => {
     const out = {} as Record<Group, ChangeRow[]>;
-    for (const g of GROUPS) out[g] = groupRows(g, groups[g], tree, collapsed);
+    for (const g of GROUPS) out[g] = groupRows(g, lists[g], tree, collapsed);
     return out;
-  }, [groups, tree, collapsed]);
+  }, [lists, tree, collapsed]);
   const navigable = GROUPS.filter((g) => shown(g) && open[g]).flatMap((g) => rows[g]);
   const byId = new Map(navigable.map((r) => [r.id, r]));
   const selected = new Set(sel.selection);
@@ -1057,14 +1127,14 @@ function ChangesView({
       }),
     [m, root],
   );
-  const stage = (files: GroupedFile[], group: Group) => {
+  const stage = (files: GroupedFile[], group: StatusGroup) => {
     prepareListAction(group, true);
     runCommand(
       'git.stage',
       files.map((g) => changeRef(g, group)),
     );
   };
-  const unstage = (files: GroupedFile[], group: Group) => {
+  const unstage = (files: GroupedFile[], group: StatusGroup) => {
     prepareListAction(group, true);
     runCommand(
       'git.unstage',
@@ -1079,11 +1149,18 @@ function ChangesView({
       { onConfirmed: () => prepareListAction(group, true) },
     );
   };
+  /** Opens a file's diff: of the index, the working tree or the last
+   * commit (a merge's against its first parent, as amending keeps them). */
+  const openDiffOf = (g: GroupedFile, group: Group, own: boolean) => {
+    if (group !== 'lastCommit' || !last) return openStatusDiff(m, root, g.file, group === 'staged', { own });
+    const { path, orig } = g.file;
+    return openDiff(m, { repo: root, path, orig, mode: 'commit', rev: last.hash, parent: last.merge ? 1 : undefined }, undefined, { own });
+  };
   /** Opens the diffs of files: one reuses Source Control's diff pane,
    * several open each in its own. back: the keyboard stays in the list. */
   const openDiffs = async (files: GroupedFile[], group: Group, back = false) => {
     const own = files.length > 1;
-    for (const g of files) await openStatusDiff(m, root, g.file, group === 'staged', { own });
+    for (const g of files) await openDiffOf(g, group, own);
     if (back) list.current?.focus();
   };
   /** Opens files in the explorer's editors (deleted ones have none). */
@@ -1106,7 +1183,7 @@ function ChangesView({
     });
   function collapseAll() {
     const all = new Set<string>();
-    for (const g of GROUPS) for (const r of groupRows(g, groups[g], true)) if (r.kind === 'dir') all.add(r.id);
+    for (const g of GROUPS) for (const r of groupRows(g, lists[g], true)) if (r.kind === 'dir') all.add(r.id);
     setCollapsed(all);
   }
 
@@ -1248,7 +1325,7 @@ function ChangesView({
   const isDirFile = (f: StatusFile) => !!(f.submodule || f.path.endsWith('/'));
   const entryPathOf = (p: string) => join(root, p.replace(/\/+$/, ''));
   /** A change's reference (objects.ts), for commands and plugins' items. */
-  const changeRef = (g: GroupedFile, group: Group): ObjectRef => ({
+  const changeRef = (g: GroupedFile, group: StatusGroup): ObjectRef => ({
     kind: 'gitChange',
     m,
     repo: root,
@@ -1269,10 +1346,11 @@ function ChangesView({
       if (allRoots?.includes(subRoot)) git.push({ label: t('git.openRepo'), run: () => onOpenRepo(subRoot) });
     }
     // Commands and plugins' items for the changes (objects.ts gitChange).
-    const refs = files.map((g) => changeRef(g, group));
+    // The last commit's files are no changes to stage: they open their diffs.
+    const refs = group === 'lastCommit' ? [] : files.map((g) => changeRef(g, group));
     if (own.length) git.push({ label: t('git.openDiff'), hint: '↵', run: () => void openDiffs(own, group) });
     if (group === 'staged') git.push(commandItem('git.unstage', refs, { label: t('git.unstage') }));
-    else git.push(commandItem('git.stage', refs, { label: t('git.stage') }));
+    else if (group !== 'lastCommit') git.push(commandItem('git.stage', refs, { label: t('git.stage') }));
     if (group === 'changes' || group === 'untracked')
       git.push({ label: t('git.discard'), danger: true, run: () => discardFiles(files, group) });
     // Named as the changes', apart from the same commands on the files
@@ -1315,18 +1393,19 @@ function ChangesView({
       onContextMenu: (ev: React.MouseEvent) => rowMenu(ev, row),
     };
     const group = row.group;
-    const act = (files: () => GroupedFile[]) => (
-      <>
-        {(group === 'changes' || group === 'untracked') && (
-          <IconButton icon={Undo2} label={t('git.discard')} danger onPress={() => discardFiles(files(), group)} />
-        )}
-        {group === 'staged' ? (
-          <IconButton icon={Minus} label={t('git.unstage')} onPress={() => unstage(files(), group)} />
-        ) : (
-          <IconButton icon={Plus} label={t('git.stage')} onPress={() => stage(files(), group)} />
-        )}
-      </>
-    );
+    const act = (files: () => GroupedFile[]) =>
+      group === 'lastCommit' ? null : (
+        <>
+          {(group === 'changes' || group === 'untracked') && (
+            <IconButton icon={Undo2} label={t('git.discard')} danger onPress={() => discardFiles(files(), group)} />
+          )}
+          {group === 'staged' ? (
+            <IconButton icon={Minus} label={t('git.unstage')} onPress={() => unstage(files(), group)} />
+          ) : (
+            <IconButton icon={Plus} label={t('git.stage')} onPress={() => stage(files(), group)} />
+          )}
+        </>
+      );
     if (row.kind === 'dir') {
       return (
         <TreeRow
@@ -1379,6 +1458,7 @@ function ChangesView({
   };
 
   const groupActions = (group: Group): ReactNode => {
+    if (group === 'lastCommit') return undefined;
     const files = groups[group];
     if (!files.length) return undefined;
     const reviewableFiles =
@@ -1429,7 +1509,8 @@ function ChangesView({
   const toStage = byGroup(['merge', 'changes', 'untracked']);
   const toUnstage = byGroup(['staged']);
   const toDiscard = byGroup(['changes', 'untracked']);
-  const toOpen = rowFiles(checked.filter((r) => r.kind === 'file' && !isDirFile(r.g.file)));
+  // Each file its own group's diff (one checked in two groups opens both).
+  const toOpen = checked.filter((r): r is Extract<ChangeRow, { kind: 'file' }> => r.kind === 'file' && !isDirFile(r.g.file));
   const none: DisabledReason = { text: t('git.reason.none') };
   const batch: ActionBarItem[] = [
     {
@@ -1438,7 +1519,8 @@ function ChangesView({
       icon: FileDiff,
       priority: 10,
       disabledReason: toOpen.length ? undefined : none,
-      onPress: () => void openDiffs(toOpen, checked.find((r) => r.kind === 'file')?.group ?? 'changes'),
+      onPress: () =>
+        void toOpen.reduce((p, r) => p.then(() => openDiffOf(r.g, r.group, toOpen.length > 1)), Promise.resolve<unknown>(undefined)),
     },
     {
       id: 'git.batch.stage',
@@ -1581,7 +1663,7 @@ function ChangesView({
             <ChangeSection
               key={g}
               group={g}
-              count={groups[g].length}
+              count={lists[g].length}
               rows={rows[g]}
               actions={groupActions(g)}
               view={scrollView}

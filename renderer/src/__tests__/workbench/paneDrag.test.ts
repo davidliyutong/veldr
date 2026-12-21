@@ -17,7 +17,7 @@ function bar(m: string, withNewTab = true) {
   el.className = 'tabbar';
   el.innerHTML = `
     <button class="icon sidebar-toggle"></button>
-    <div class="tabs" data-m="${m}" data-ws="w1">
+    <div class="tabbar-tabs" data-m="${m}" data-ws="w1">
       <div class="tab" data-tab="0" data-tab-pane="s1" data-ws="w1" data-m="${m}"><span class="tab-label">1</span></div>
       <div class="tab" data-tab="1" data-tab-pane="s3" data-ws="w1" data-m="${m}"><span class="tab-label">2</span></div>
       ${withNewTab ? `<button class="icon new-tab" data-new-tab="w1" data-m="${m}"><svg></svg></button>` : ''}
@@ -63,7 +63,7 @@ describe('dropping a pane on the tab bar', () => {
   it('opens a new tab from anywhere on the bar but a tab, marked at the new-tab button', () => {
     const el = bar('a');
     const add = el.querySelector('[data-new-tab]')!;
-    for (const at of [el, el.querySelector('.tabs')!, el.querySelector('.sidebar-toggle')!, add, add.querySelector('svg')!]) {
+    for (const at of [el, el.querySelector('.tabbar-tabs')!, el.querySelector('.sidebar-toggle')!, add, add.querySelector('svg')!]) {
       const tg = dropOn(at);
       expect(tg?.kind).toBe('newTab');
       expect(tg?.kind === 'newTab' && tg.ws).toBe('w1');

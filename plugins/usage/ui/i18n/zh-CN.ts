@@ -55,7 +55,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'usage.agy.about': '在该机器上打开 Antigravity，或改用 agy 读取…',
   'usage.agy.title': '用 agy 读取 Antigravity 的额度？',
   'usage.agy.message':
-    'agy 会加载所有 agy 会话共用的 Google 登录，并可能续期后写回。无法确认登录时，它会在浏览器中打开 Google 登录页，届时选择的账号将成为 Antigravity 使用的账号。',
+    'agy 会加载所有 agy 会话共用的 Google 登录，并可能续期后写回。无法确认登录时读取会失败，不会打开浏览器：请在那台机器上用 agy 登录。',
   'usage.agy.confirm': '用 agy 读取',
   'usage.agy.always': '以后 Antigravity 未打开时也这样读取：点「刷新」时，以及此面板打开期间最多每 10 分钟一次',
   'usage.agy.unconfirmed': 'Hub 未确认是否已安排读取。请先核对用量再决定是否重新请求。',
@@ -291,7 +291,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.usage.claudeKeychain.desc': 'Claude Code 把登录信息存在钥匙串时，从那里读取（只读）。在本机上 macOS 可能会询问是否允许。',
   'settings.usage.antigravityCli': 'Antigravity 未打开时用 agy 读取其额度',
   'settings.usage.antigravityCli.desc':
-    'Antigravity 的额度从打开着的 Antigravity 应用或 IDE 读取，不会改动任何东西。打开后：两者都没有打开时，会改为运行“agy -p /usage”：点“刷新”时，以及 AI 用量面板打开期间最多每 10 分钟一次。agy 并非只读：它会续期所有 agy 会话共用的登录并写回；无法确认这份登录时，它会在浏览器里打开 Google 登录页，因此可能改变 Antigravity 使用的账号。关闭时：从不运行 agy。',
+    'Antigravity 的额度从打开着的 Antigravity 应用或 IDE 读取，不会改动任何东西。打开后：两者都没有打开时，会改为运行“agy usage --json”：点“刷新”时，以及 AI 用量面板打开期间最多每 10 分钟一次，同一账号只在一台机器上读取。agy 并非只读：它会续期所有 agy 会话共用的登录并写回。无法确认这份登录时读取会失败，不会打开浏览器。关闭时：从不运行 agy。',
   'settings.usage.kimiRefresh': '续期 Kimi Code 的登录',
   'settings.usage.kimiRefresh.desc':
     'Kimi Code 的登录约 15 分钟有效，它只在运行时续期。打开后，登录过期时在那台机器上按 Kimi Code 自己的方式、在它的锁下续期，并把新令牌写回它的凭据文件。关闭时，只有最近运行过 Kimi Code 的机器才能读到它的用量。',

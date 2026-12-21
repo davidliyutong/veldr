@@ -86,7 +86,7 @@ afterEach(async () => {
 });
 
 const $ = <T extends Element = HTMLElement>(sel: string) => ui.host.querySelector<T>(sel);
-const tabs = () => [...ui.host.querySelectorAll<HTMLElement>('.tabs .tab')];
+const tabs = () => [...ui.host.querySelectorAll<HTMLElement>('.tabbar-tabs .tab')];
 const menu = () => useMenu.getState().menu?.entries ?? [];
 const labels = (entries: MenuEntry[]) => entries.map((e) => (isItem(e) ? e.label : '-'));
 const item = (label: string) => menu().find((e): e is MenuItem => isItem(e) && e.label === label)!;
@@ -97,16 +97,16 @@ describe('the tab bar', () => {
     const rule = (sel: string) => new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, '\\$&')} \\{[^}]*\\}`).exec(css)?.[0] ?? '';
     expect(rule('.tabbar')).toContain('height: var(--h-header)');
     // Only the kit's ui-flow wraps, which the strip has with layout.wrapTabs alone.
-    expect(rule('.tabs')).not.toContain('flex-wrap');
-    expect($('.tabs')!.classList.contains('ui-flow')).toBe(false);
+    expect(rule('.tabbar-tabs')).not.toContain('flex-wrap');
+    expect($('.tabbar-tabs')!.classList.contains('ui-flow')).toBe(false);
     expect($('.tabbar')!.hasAttribute('data-wrap')).toBe(false);
-    expect(rule('.tabs')).toContain('overflow-x: auto');
+    expect(rule('.tabbar-tabs')).toContain('overflow-x: auto');
     // The tablist holds the tabs alone and draws no box: they are the strip's items.
     expect(rule('.tabs-list')).toContain('display: contents');
     expect(rule('.tabs-list > .tab')).toContain('flex: none');
     expect([...$('[role="tablist"]')!.children].every((c) => c.getAttribute('role') === 'tab')).toBe(true);
     // One line: New Tab and All Tabs follow the strip, in sight while it scrolls.
-    expect($('.tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
+    expect($('.tabbar-tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
     expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
   });
 
@@ -116,23 +116,23 @@ describe('the tab bar', () => {
     await act(async () => useSettings.setState({ values: { 'layout.wrapTabs': { value: true, source: 'global' } } }));
     try {
       expect($('.tabbar')!.hasAttribute('data-wrap')).toBe(true);
-      expect($('.tabs')!.classList.contains('ui-flow')).toBe(true);
+      expect($('.tabbar-tabs')!.classList.contains('ui-flow')).toBe(true);
       expect(rule('.tabbar[data-wrap]')).toContain('height: auto');
-      expect(rule('.tabbar[data-wrap] .tabs')).toContain('height: auto');
-      expect(rule('.tabbar[data-wrap] .tabs')).toContain('overflow: visible');
+      expect(rule('.tabbar[data-wrap] .tabbar-tabs')).toContain('height: auto');
+      expect(rule('.tabbar[data-wrap] .tabbar-tabs')).toContain('overflow: visible');
       // New Tab follows the last tab, in the strip's last row; All Tabs stays at the bar's end.
       expect(tabs()).toHaveLength(4);
-      expect($('.tabs > [role="tablist"] + .tabbar-new [data-new-tab]')).not.toBeNull();
-      expect($('.tabs + .tabbar-new')).toBeNull();
+      expect($('.tabbar-tabs > [role="tablist"] + .tabbar-new [data-new-tab]')).not.toBeNull();
+      expect($('.tabbar-tabs + .tabbar-new')).toBeNull();
       expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
     } finally {
       await act(async () => useSettings.setState({ values: {} }));
     }
-    expect($('.tabs')!.classList.contains('ui-flow')).toBe(false);
+    expect($('.tabbar-tabs')!.classList.contains('ui-flow')).toBe(false);
   });
 
   it('scrolls sideways with the wheel while its tabs do not fit, and leaves a modifier’s wheel alone', () => {
-    const strip = $('.tabs')!;
+    const strip = $('.tabbar-tabs')!;
     vi.spyOn(strip, 'scrollWidth', 'get').mockReturnValue(900);
     vi.spyOn(strip, 'clientWidth', 'get').mockReturnValue(300);
     const wheel = (init: WheelEventInit) => {

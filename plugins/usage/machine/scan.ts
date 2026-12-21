@@ -45,7 +45,8 @@ import { DB_LIMITS, DBError, dbFiles, readAntigravity, readOpenCode, type DBLimi
 import { SQLiteWorker } from './sqlworker.ts';
 import { expand, getenv, type UsageEnv } from './env.ts';
 import { piFileId } from '../../../backend/machine/agents/pi.ts';
-import { claudeDir, codexHomes, grokHome } from './limits.ts';
+import { grokHome } from './grok.ts';
+import { claudeDir, codexHomes } from './limits.ts';
 import { kimiHome } from './kimi.ts';
 import { logStamp, NotRegular, openRegular, readGzLines, readLines, walk } from './logs.ts';
 import {

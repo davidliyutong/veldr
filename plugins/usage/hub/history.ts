@@ -48,6 +48,9 @@ export interface Kept {
   seenAt: number;
   issues?: Issue[];
   notBefore: number;
+  /** The machine whose answer for it was last ok: it keeps reading it
+   * while it has no issue with it (the others skip it). */
+  readOn?: string;
 }
 
 /** A machine whose answer for an account was not ok. */

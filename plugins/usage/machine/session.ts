@@ -49,7 +49,7 @@ import {
 } from './databases.ts';
 import { isObj, obj, str, type UsageEnv } from './env.ts';
 import { kimiHome } from './kimi.ts';
-import { grokHome } from './limits.ts';
+import { grokHome } from './grok.ts';
 import { eachLineBackward, logStamp, openRegular } from './logs.ts';
 import { LOG, claudeUsage, kimiModelName, type Entry, type Rec } from './parsers.ts';
 import { RETENTION, antigravityDBs, dedupe, openCodeDBs, readLogLines, unchangedLog, type CostScanner } from './scan.ts';
