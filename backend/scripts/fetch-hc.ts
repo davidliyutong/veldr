@@ -16,7 +16,7 @@
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { Parser, type ReadEntry } from 'tar';
+import { entriesSync } from 'tar';
 import { pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
 import { EXECUTABLE, LICENSE, MAX_EXECUTABLE, MAX_NOTICE, NOTICES, VERSION, forPlatform, type Artifact } from './hcdist.ts';
 import { runScriptMain, sha256Hex, writeFileAtomic } from './script-utils.ts';
@@ -42,42 +42,20 @@ export function verify(a: Artifact, b: Uint8Array): void {
 export async function extract(a: Artifact, gz: Uint8Array, name: string, limit: number): Promise<Buffer> {
   verify(a, gz);
   const tarball = gunzipSync(gz, { maxOutputLength: MAX_TARBALL });
-  return new Promise((resolve, reject) => {
-    let refused: Error | null = null;
-    let seen = false;
-    let body: Buffer | null = null;
-    const refuse = (why: string) => (refused ??= new Error(`${a.name}: ${why}`));
-    const p = new Parser({
-      strict: true,
-      onReadEntry(e: ReadEntry) {
-        const path = e.path.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
-        if (path !== name) return e.resume();
-        if (seen) refuse(`more than one ${name}`);
-        seen = true;
-        if (e.type !== 'File' && e.type !== 'OldFile' && e.type !== 'ContiguousFile') {
-          refuse(`${name} is not a regular file`);
-          return e.resume();
-        }
-        if ((e.size ?? 0) > limit) {
-          refuse(`${name} is larger than ${limit} bytes`);
-          return e.resume();
-        }
-        const chunks: Buffer[] = [];
-        e.on('data', (c: Buffer) => chunks.push(c));
-        e.on('end', () => {
-          if (!refused) body = Buffer.concat(chunks);
-        });
-      },
-    });
-    p.on('error', (e: Error) => refuse(e.message));
-    p.on('end', () => {
-      if (refused) return reject(refused);
-      if (!seen || !body) return reject(new Error(`${a.name}: no ${name} at its root`));
-      if (body.length === 0) return reject(new Error(`${a.name}: ${name} is empty`));
-      resolve(body);
-    });
-    p.end(tarball);
-  });
+  let body: Buffer | undefined;
+  for (const e of entriesSync(tarball, { strict: true, maxDecompressionRatio: 1 })) {
+    const path = e.path.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+    if (path !== name) continue;
+    if (body) throw new Error(`${a.name}: more than one ${name}`);
+    if (e.type !== 'File' && e.type !== 'OldFile' && e.type !== 'ContiguousFile') {
+      throw new Error(`${a.name}: ${name} is not a regular file`);
+    }
+    if (e.size > limit) throw new Error(`${a.name}: ${name} is larger than ${limit} bytes`);
+    body = Buffer.from(e.bytes());
+  }
+  if (!body) throw new Error(`${a.name}: no ${name} at its root`);
+  if (!body.length) throw new Error(`${a.name}: ${name} is empty`);
+  return body;
 }
 
 /** Keep the same on-disk cache as earlier builds. */

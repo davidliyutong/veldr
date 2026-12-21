@@ -2,7 +2,7 @@
 // order must not become part of the executable's release digest.
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { create } from 'tar';
+import { createSync } from 'tar';
 
 export function writePayloadArchive(stage: string, entries: Readonly<Record<string, Uint8Array>>): string {
   const file = join(stage, 'payload.tar');
@@ -14,6 +14,6 @@ export function writePayloadArchive(stage: string, entries: Readonly<Record<stri
     writeFileSync(member, entries[path]!);
     chmodSync(member, 0o644);
   }
-  create({ file, cwd, sync: true, portable: true, mtime: new Date(0) }, paths);
+  createSync({ file, cwd, portable: true, mtime: new Date(0) }, paths);
   return file;
 }

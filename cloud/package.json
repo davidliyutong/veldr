@@ -18,13 +18,13 @@
     "format:check": "prettier --check ."
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "4.20250906.0",
+    "@cloudflare/workers-types": "5.20261208.1",
     "@types/bun": "1.4.5",
-    "prettier": "3.9.10",
-    "typescript": "7.0.2",
-    "wrangler": "4.87.0"
+    "prettier": "3.10.3",
+    "typescript": "7.1.2",
+    "wrangler": "4.176.0"
   },
   "dependencies": {
-    "hono": "^4.13.23"
+    "hono": "^5.0.0"
   }
 }
