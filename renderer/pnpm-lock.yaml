@@ -162,6 +162,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  vitest@5.1.2: 46b5d20f9c284fb0572f34f3e6b9867b3bba8f015cad24501d363199f9ca8a48
+
 importers:
 
   .:
@@ -265,7 +268,7 @@ importers:
         version: 8.4.4
       vitest:
         specifier: ^5.1.2
-        version: 5.1.2(jsdom@31.3.0(@napi-rs/canvas@1.2.1))(vite@8.4.4)
+        version: 5.1.2(patch_hash=46b5d20f9c284fb0572f34f3e6b9867b3bba8f015cad24501d363199f9ca8a48)(jsdom@31.3.0(@napi-rs/canvas@1.2.1))(vite@8.4.4)
 
 packages:
 
@@ -4039,7 +4042,7 @@ snapshots:
       fsevents: 2.3.3
       napi-windows-process-start-time: 0.1.0
 
-  vitest@5.1.2(jsdom@31.3.0(@napi-rs/canvas@1.2.1))(vite@8.4.4):
+  vitest@5.1.2(patch_hash=46b5d20f9c284fb0572f34f3e6b9867b3bba8f015cad24501d363199f9ca8a48)(jsdom@31.3.0(@napi-rs/canvas@1.2.1))(vite@8.4.4):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/mocker': 5.1.2(vite@8.4.4)

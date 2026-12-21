@@ -188,6 +188,12 @@ describe('the toolbar', () => {
 });
 
 describe('the virtual keyboard', () => {
+  beforeEach(() => {
+    // Dispatched events do not register active hardware pointers in jsdom.
+    const capture = vi.spyOn(Element.prototype, 'setPointerCapture').mockImplementation(() => {});
+    return () => capture.mockRestore();
+  });
+
   const key = (host: HTMLElement, code: string) => host.querySelector<HTMLButtonElement>(`[data-code="${code}"]`)!;
   const tap = (el: HTMLElement) =>
     act(() => {

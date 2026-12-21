@@ -59,7 +59,9 @@ describe('useThemeKind', () => {
   });
 
   it('applies separate UI and monospace English/CJK font stacks to root CSS and clears on reset', async () => {
-    onTestFinished(initAppearance());
+    act(() => {
+      onTestFinished(initAppearance());
+    });
     await act(async () => {
       usePrefs.getState().setPref('uiFontFamily', 'Inter');
       usePrefs.getState().setPref('uiCjkFontFamily', 'LXGW WenKai');
@@ -103,7 +105,9 @@ describe('useThemeKind', () => {
       value: { add: (f: FakeFace) => added.push({ family: f.family, ...f.desc }) },
     });
     try {
-      onTestFinished(initAppearance());
+      act(() => {
+        onTestFinished(initAppearance());
+      });
       await act(async () => usePrefs.getState().setPref('uiFontFamily', 'Inter'));
       expect(added).toEqual([]);
       await act(async () => usePrefs.getState().setPref('uiFontFamily', 'JetBrains Mono'));

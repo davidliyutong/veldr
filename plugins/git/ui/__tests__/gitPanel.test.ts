@@ -1155,8 +1155,9 @@ describe('GitPanel', () => {
 
       // Hide page: pauses autoFetch (and watch timers) cleanly -> zero fetches while hidden.
       await setVis(true);
-      expect(vi.getTimerCount()).toBe(0);
       await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000)));
+      // Let jsdom finish the pending render before checking for polling timers.
+      expect(vi.getTimerCount()).toBe(0);
       expect(posts).toHaveLength(1);
 
       // Show page: resumes autoFetch cleanly on its 1-minute cadence.
