@@ -6,7 +6,7 @@
 # fake programs the harness copies in are Bun's executables, whose runtime
 # needs libstdc++ and libgcc; nothing else but a POSIX userland, and Xvfb
 # for the program windows (feature 14), which the node uses as installed.
-FROM alpine:3.22
+FROM alpine:3.25
 RUN apk add --no-cache bash openssh-server xvfb libstdc++ libgcc \
   && adduser -D -s /bin/bash e2e \
   && sed -i 's/^e2e:!/e2e:*/' /etc/shadow \
