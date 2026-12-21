@@ -4,6 +4,7 @@ import {
   app,
   dialog,
   MessageChannelMain,
+  nativeImage,
   nativeTheme,
   net,
   powerMonitor,
@@ -17,9 +18,9 @@ import {
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { electronPort, type ElectronPort } from '../../../backend/hosts/desktop/bridge';
-import { NAME, SLUG } from '../../../backend/shared/lib/brand';
-import type { OpenedFolders } from '../../../web/src/host/contract';
+import { electronPort, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
+import { dataDir, NAME, SLUG } from '../../../backend/shared/lib/brand';
+import type { OpenedFolders } from '@workspace/desktop-contract';
 import { BrowserCdpController } from '../browserCdp';
 import { BrowserExtractor } from '../browserExtractor';
 import { BrowserHost, buildBrowserViewOptions } from '../browserHost';
@@ -29,6 +30,7 @@ import {
   resolveDevMode,
   viteAssets,
   watchBackendSources,
+  isPluginServerSource,
   type DebugPortDecision,
 } from '../devMode';
 import { DownloadRecords, fileDownloadsHost } from '../downloads';
@@ -54,6 +56,7 @@ import { formatRemoteAgentNotification, RemoteHubManager } from '../hubs';
 import { remoteHubPartition } from '../origin';
 import { foldersOf, hubResources, quitsWithLastWindow, uiDir } from '../platform';
 import { APP_PARTITION, blocksWebAuthn, BROWSER_PARTITION, hostResolver } from '../policy';
+import { DesktopPresenceMonitor } from '../presence';
 import { serveApp } from '../protocol';
 import { RemoteBrowserLinks } from '../remoteBrowser';
 import { RemoteForwardsManager } from '../remoteForwards';
@@ -66,6 +69,7 @@ import { verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, VscodeHost } from '../vscodeHost';
 import { electronIconFetcher, WebAppIcons } from '../webAppIcons';
 import { FaviconCache, ProfileWhitelist } from '../webApps';
+import { WebAppsCatalog } from '../webAppsCatalog';
 import { helloFor, helloKeysFor } from '../windowsHello';
 import { buildAppMenu } from './menu';
 import {
@@ -77,22 +81,30 @@ import {
   runPowerShell,
   translateFor,
   viewBackground,
+  windowBackground,
 } from './prefs';
 import { ensureRemoteHubRouter, installWindowPermissions, openExternal } from './protocol';
 import {
   broadcastAppIcon,
+  broadcastWebAppsCatalog,
+  broadcastDiagnostic,
   broadcastForwardsChanged,
   broadcastHubStatus,
   broadcastPairProgress,
-  hasOpenTrackedWindow,
+  broadcastPresence,
+  liveWindows,
+  advanceQuit,
   hubOfWindow,
   type MainState,
 } from './state';
-import { advanceQuit, type WindowController } from './windows';
+import type { WindowController } from './windows';
 
 function disposeRuntimeServices(state: MainState): void {
+  state.extensions?.dispose();
+  state.plugins?.dispose();
   state.stopDevWatch();
   state.stopFollowing();
+  state.presence?.dispose();
   state.remoteBrowserLinks?.dispose();
   state.desktopBrowserBridge?.dispose();
   state.browserCdp?.dispose();
@@ -129,14 +141,14 @@ export function registerAppLifecycle(state: MainState, windows: WindowController
   app.on('before-quit', (event) => {
     // Close tracked windows sequentially (dirty windows first) so cancelling quit
     // on any window with unsaved changes never destroys clean windows.
-    if (!state.stopped && !state.systemShutdown && hasOpenTrackedWindow(state)) {
+    if (!state.stopped && !state.systemShutdown && liveWindows(state).length) {
       event.preventDefault();
       if (state.quitAfterClose && state.quitTarget && !state.quitTarget.isDestroyed()) {
         state.quitTarget.close();
         return;
       }
       state.quitAfterClose = true;
-      advanceQuit(state);
+      advanceQuit(state, () => app.quit());
       return;
     }
     state.quitting = true;
@@ -221,15 +233,42 @@ export async function bootApp(
 
   // Before anything loads: names resolve as in the system's browser.
   app.configureHostResolver(hostResolver);
+  // Aggregate desktop human presence across main/detached windows, embedded
+  // VS Code/Browser views, OS lock/suspend events, and OS-wide idle time.
+  const presence = new DesktopPresenceMonitor({
+    getSystemIdleTime: () => powerMonitor.getSystemIdleTime(),
+    onChange: (payload, urgent) => {
+      broadcastPresence(state, {
+        idleMs: payload.idleMs,
+        focused: payload.focused,
+        screenLocked: payload.screenLocked,
+      });
+      state.remoteHubs?.sendPresence(payload, urgent);
+    },
+  });
+  state.presence = presence;
+  presence.start();
   // Linux and macOS report a logout, restart or shutdown here.
   powerMonitor.on('shutdown', () => {
     state.systemShutdown = true;
+  });
+  powerMonitor.on('lock-screen', () => {
+    state.plugins?.emitPowerEvent('lock-screen');
+    if (!state.quitting) state.presence?.onLockScreen();
+  });
+  powerMonitor.on('suspend', () => {
+    state.plugins?.emitPowerEvent('suspend');
+    if (!state.quitting) state.presence?.onSuspend();
+  });
+  powerMonitor.on('unlock-screen', () => {
+    if (!state.quitting) state.presence?.onUnlockScreen();
   });
   // Wake from OS sleep: probe live sessions immediately and wake retrying
   // SSH machines / remote hubs into a fresh recovery window (important for
   // VPN tunnels such as NetBird that need handshake time after wake).
   powerMonitor.on('resume', () => {
     if (state.quitting) return;
+    state.presence?.onResume();
     state.remoteHubs?.onSystemResume();
     if (state.serving && state.hub) {
       void state.hub.fetch('/api/machines/resume', { method: 'POST', signal: AbortSignal.timeout(5000) }).catch(() => {});
@@ -238,6 +277,12 @@ export async function bootApp(
   // The key of the system's prompts: to the hub in its start
   // message, and to nothing else.
   const key = verifyKey();
+  const stopDiagPush = state.diagnostics.subscribe((entry) => broadcastDiagnostic(state, entry));
+  const unregisterVerifyKey = state.diagnostics.registerSecret(key, 'desktop-verify-key');
+  app.once('will-quit', () => {
+    stopDiagPush();
+    unregisterVerifyKey();
+  });
   const home = userHome(process.env, app.getPath('home'), platform);
   const repoRoot = join(app.getAppPath(), '..');
   const resources = hubResources(app.isPackaged ? process.resourcesPath : undefined, repoRoot, platform, process.arch);
@@ -295,8 +340,21 @@ export async function bootApp(
       ...(rtcBin ? { rtcBin } : {}),
       seedDirs: seed ? [seed] : undefined,
     },
-    lost: (error) => void onFail(error),
-    log: (text) => process.stderr.write(text),
+    lost: (error) => {
+      state.diagnostics.flushChannel('shell:hub', 'error');
+      state.diagnostics.record({
+        channel: 'shell:hub',
+        level: 'error',
+        code: error.key,
+        message: `built-in hub lost (${error.key})`,
+        ...(error.detail ? { detail: error.detail } : {}),
+      });
+      void onFail(error);
+    },
+    log: (text) => {
+      state.diagnostics.recordLines('shell:hub', text);
+      process.stderr.write(text);
+    },
   });
   state.hub = host;
   (globalThis as { __hubPid?: () => number | undefined }).__hubPid = () => state.hub?.pid;
@@ -323,15 +381,35 @@ export async function bootApp(
   const hubsManager = new RemoteHubManager({
     userDataDir,
     safeStorage,
+    rtcBin,
+    localHub: (path, init) => host.fetch(path, init),
     appVersion: app.getVersion(),
     platform,
     prepareKeychain,
+    onPartitionDecision: ({ catalog, outcome, count }) =>
+      state.diagnostics.record({
+        channel: 'shell:hublink',
+        level: outcome === 'removed' || outcome === 'directory_unverified' ? 'info' : 'warn',
+        code: 'partition_' + outcome,
+        partition: { catalog, outcome, count },
+        message: `Hub partition ${outcome}, catalog ${catalog}, count ${count}`,
+      }),
     clearHubSession: async (part) => {
       const hubSes = session.fromPartition(part);
       await hubSes.clearStorageData();
       await hubSes.clearCache();
     },
-    onStatus: (ev) => broadcastHubStatus(state, ev),
+    onStatus: (ev) => {
+      if (ev.state === 'error' || ev.state === 'revoked' || ev.error) {
+        state.diagnostics.record({
+          channel: 'shell:hublink',
+          level: ev.state === 'revoked' ? 'warn' : 'error',
+          code: ev.state,
+          message: `remote hub ${ev.hubId}: ${ev.error || ev.state}`,
+        });
+      }
+      broadcastHubStatus(state, ev);
+    },
     onPairProgress: (p) => broadcastPairProgress(state, p),
     onConnected: (hubId, sess) => {
       state.remoteVault?.invalidate(hubId);
@@ -340,22 +418,25 @@ export async function bootApp(
       state.remoteBrowserLinks?.connect(hubId, sess);
     },
     onDisconnected: (hubId) => {
+      state.plugins?.emitRemoteHubEnd(hubId);
       state.remoteVault?.invalidate(hubId);
       state.remoteForwards?.onHubDisconnected(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
     },
     onRevoked: (hubId) => {
+      state.plugins?.emitRemoteHubEnd(hubId);
       state.remoteVault?.invalidate(hubId);
       state.remoteForwards?.onHubRevoked(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
     },
     onRemoved: async (hubId) => {
+      state.plugins?.emitRemoteHubEnd(hubId);
       state.remoteVault?.invalidate(hubId);
       state.downloads?.forgetHub(hubId);
       state.remoteForwards?.onHubRemoved(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
-      for (const entry of [...state.detachedWindows.values()]) {
-        if (entry.hubId === hubId && !entry.win.isDestroyed()) entry.win.destroy();
+      for (const entry of liveWindows(state)) {
+        if (entry.kind === 'detached' && entry.hubId === hubId) entry.win.destroy();
       }
       const switched = state.mainHubId === hubId && windows.switchMainWindowHub(DEFAULT_LOCAL_HUB_ID);
       if (switched) {
@@ -363,7 +444,9 @@ export async function bootApp(
         // finish before `removeHub()` clears and deletes `persist:hub-<hubId>`.
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      state.remoteRouters.delete(hubId);
+      // An unused pairing has no protocol to detach. Looking its session
+      // up would create a new partition during removal.
+      if (!state.remoteRouters.delete(hubId)) return;
       const hubSes = session.fromPartition(remoteHubPartition(hubId));
       if (state.configuredHubSessions.has(hubSes)) {
         try {
@@ -392,6 +475,7 @@ export async function bootApp(
     },
   });
   state.remoteHubs = hubsManager;
+  hubsManager.sendPresence(presence.payload(), false);
 
   const forwardsManager = new RemoteForwardsManager({
     sessions: hubsManager,
@@ -399,27 +483,61 @@ export async function bootApp(
     onChanged: (ev) => broadcastForwardsChanged(state, ev),
     // The manual forwards come back once their Hub is connected.
     store: fileRemoteForwardStore(join(userDataDir, REMOTE_FORWARDS_FILE)),
-    logger: (line) => console.warn(line),
+    logger: (line) => {
+      state.diagnostics.record({ channel: 'shell:forwards', level: 'warn', message: line });
+      console.warn(line);
+    },
   });
   forwardsManager.startReaper();
   state.remoteForwards = forwardsManager;
 
+  // This computer's Web Apps & Profiles, beside the built-in hub's settings
+  // (backend/kernel/config/paths.ts): every window's, whichever hub it shows.
+  const webApps = new WebAppsCatalog(join(home, dataDir(nodeInstance(instance)), 'web-apps.json'));
+  try {
+    webApps.load();
+  } catch (error) {
+    // Unavailable until the file is repaired, which the watch notices.
+    state.diagnostics.record({ channel: 'shell:browser', level: 'warn', code: 'web_apps_unavailable', message: String(error) });
+  }
+  state.webAppsCatalog = webApps;
   const profiles = new ProfileWhitelist({
-    hub: host,
+    catalog: webApps,
     userDataDir,
     platform,
+    onProfileDisabled: (id) => state.browserHost?.disableProfile(id),
     onProfileRemoved: (profileId) => state.browserHost?.clearProfile(profileId),
     onAppsSynced: (apps) => {
       state.browserHost?.applyUserAgentModes();
       state.webAppIcons?.sync(apps);
     },
+    onReclaimDecision: ({ outcome, count }) =>
+      state.diagnostics.record({
+        channel: 'shell:browser',
+        level: outcome === 'removed' || outcome === 'directory_missing' ? 'info' : 'warn',
+        code: 'profile_partition_' + outcome,
+        message: `Profile partition ${outcome}, count ${count}`,
+      }),
   });
   state.profileWhitelist = profiles;
+  webApps.onChange((rev) => {
+    profiles.sync();
+    broadcastWebAppsCatalog(state, rev);
+  });
+  const watching = new AbortController();
+  void webApps.watch(watching.signal);
+  app.once('will-quit', () => watching.abort());
 
   const favicons = new FaviconCache({ dir: join(userDataDir, 'browser-favicons') });
   state.webAppIcons = new WebAppIcons({
     origin,
     cache: new FaviconCache({ dir: join(userDataDir, 'web-app-icons'), iconsOnly: true }),
+    resize: (bytes, size) => {
+      const image = nativeImage.createFromBuffer(bytes);
+      if (image.isEmpty()) return;
+      const { width, height } = image.getSize();
+      return image.resize(width >= height ? { width: size } : { height: size }).toPNG();
+    },
     // Through the session of the app's own profile, once it is whitelisted.
     fetcherFor: (profile) => {
       const part = profiles.resolve(profile);
@@ -438,6 +556,11 @@ export async function bootApp(
     userAgents: state.browserAgents,
     blockWebAuthn: blocksWebAuthn(platform),
     onAppFavicon: (appId, dataUrl) => state.webAppIcons?.noteFavicon(appId, dataUrl),
+    onDiagnostic: (entry) => state.diagnostics.record(entry),
+    onUserActivity: (windowId, kind) => {
+      if (kind === 'focus') state.presence?.noteViewFocus(windowId);
+      else state.presence?.noteViewInput(windowId);
+    },
     profiles,
     favicons,
     getWindow: (windowId) => adapters.getHostWindow(state, windowId),
@@ -445,6 +568,7 @@ export async function bootApp(
     createView: (opts) => {
       const raw = new WebContentsView(buildBrowserViewOptions(opts) as WebContentsViewConstructorOptions);
       raw.setBackgroundColor(viewBackground());
+      if (platform === 'darwin') adapters.browserVibrancy.track(raw.webContents);
       return adapters.adaptBrowserView(raw);
     },
   });
@@ -479,9 +603,16 @@ export async function bootApp(
     },
     openExternal,
     getZoomFactor: () => state.zoomFactor,
+    onDiagnostic: (entry) => state.diagnostics.record(entry),
+    onUserActivity: (windowId, kind) => {
+      if (kind === 'focus') state.presence?.noteViewFocus(windowId);
+      else state.presence?.noteViewInput(windowId);
+    },
   });
 
   const syncViewBackgrounds = () => {
+    const frame = windowBackground(state);
+    for (const { win } of liveWindows(state)) win.setBackgroundColor(frame);
     const bg = viewBackground();
     state.browserHost?.applyBackgroundColor(bg);
     state.vscodeHost?.applyBackgroundColor(bg);
@@ -524,22 +655,17 @@ export async function bootApp(
     if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
   });
   state.bootGate = gate;
-  const syncWebApps = () => {
-    void profiles.sync();
-  };
   const followCallbacks = {
     bindings: (b: Parameters<typeof applyBindings>[1]) => applyBindings(state, b, rebuildMenu),
     settings: (s: Parameters<typeof applySettings>[1]) => applySettings(state, s, rebuildMenu),
-    webApps: syncWebApps,
   };
   state.stopFollowing = followHub(host, state.keys, followCallbacks);
   windows.createWindow();
   await starting;
   state.serving = true;
   if (state.quitting || state.reportingError) return;
-  // Sync whitelisted profile partitions from the built-in Hub and sweep
-  // orphaned `profile-*` and `hub-*` directories on startup.
-  void profiles.sync();
+  // Startup discovers registrations. Only explicit removals authorize cleanup.
+  profiles.sync();
   void hubsManager.start();
   if (debugPort.kind === 'enabled') {
     const endpoint = readDevToolsEndpoint(userDataDir);
@@ -548,10 +674,7 @@ export async function bootApp(
   if (devMode.watchBackendDir) {
     const restarter = createDevHubRestarter({
       hub: host,
-      getWindows: () => [
-        ...(state.mainWindow && !state.mainWindow.isDestroyed() ? [state.mainWindow] : []),
-        ...[...state.detachedWindows.values()].map((e) => e.win).filter((w) => !w.isDestroyed()),
-      ],
+      getWindows: () => liveWindows(state).map(({ win }) => win),
       onReattached: () => {
         state.stopFollowing();
         state.stopFollowing = followHub(host, state.keys, followCallbacks);
@@ -561,7 +684,16 @@ export async function bootApp(
     const unwatch = watchBackendSources(devMode.watchBackendDir, (file) => restarter.schedule(file), {
       log: (line) => process.stderr.write(line),
     });
+    const unwatchPackages = watchBackendSources(
+      join(devMode.watchBackendDir, '..', 'plugins'),
+      (file) => restarter.schedule('plugins/' + file),
+      {
+        accepts: isPluginServerSource,
+        log: (line) => process.stderr.write(line),
+      },
+    );
     state.stopDevWatch = () => {
+      unwatchPackages();
       unwatch();
       restarter.dispose();
     };

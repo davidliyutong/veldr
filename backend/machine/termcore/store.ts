@@ -1,9 +1,11 @@
+// @state terminal-records | Instance and host | holder exit or adoption | reconcile holder sockets and exit records | retain allocation watermark and recoverable records | Terminal database and live holders
 // Persistent SQLite WAL state for the in-node InternalTerminalCore:
 // documents (`doc.get` / `doc.set` with optimistic version CAS), persistent
 // terminal metadata / kept records / pty-holder socket paths across node
 // restarts, and core identity / monotonic address allocation.
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { layoutPlacements, LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';
 import * as hostid from '#shared/host/hostid.ts';
 import { open as openDB, type DB } from '#shared/store/index.ts';
 
@@ -42,6 +44,7 @@ const MIGRATIONS: readonly string[] = [
 
 /** Persistent metadata for one managed terminal. */
 export interface PersistedTerminal {
+  restored_shell?: true;
   address: string;
   name: string | null;
   sock_path: string | null;
@@ -70,7 +73,15 @@ export interface StoredDoc {
 
 export type SetDocResult = { ok: true; name: string; version: number } | { ok: false; conflict: true; version: number };
 
+// Keep the optional provenance beside the existing records so earlier
+// builds can still adopt live holders without a schema upgrade.
+const terminalQuery = `SELECT t.*, EXISTS(
+  SELECT 1 FROM meta WHERE key='restored_shell:'||t.address
+  AND value=t.pid||':'||t.created_ms
+) AS restored_shell FROM terminals t`;
+
 interface TerminalRow {
+  restored_shell: number;
   address: string;
   name: string | null;
   sock_path: string | null;
@@ -149,6 +160,7 @@ function parseLabels(raw: string | null): Record<string, string> {
 function rowToTerminal(r: TerminalRow): PersistedTerminal {
   return {
     address: r.address,
+    ...(r.restored_shell && r.state === 'live' ? { restored_shell: true as const } : {}),
     name: r.name ?? null,
     sock_path: r.sock_path ?? null,
     state: r.state,
@@ -201,12 +213,21 @@ export class TermcoreStore {
     });
   }
 
+  // Never guess a lower address from a damaged counter. A stale layout
+  // could otherwise attach to a different program under the same id.
+  private watermark(): number {
+    const row = this.db.get<{ value: string }>("SELECT value FROM meta WHERE key='next_addr'");
+    if (!row) return 0;
+    const n = Number(row.value);
+    if (!Number.isSafeInteger(n) || n < 0 || String(n) !== row.value) throw new Error('invalid address watermark');
+    return n;
+  }
+
   /** Allocates the next monotonic terminal address (`t1`, `t2`, ...). */
   nextAddress(): string {
     const n = this.db.update((db) => {
-      const row = db.get<{ value: string }>('SELECT value FROM meta WHERE key = ?', 'next_addr');
-      const cur = row ? Number.parseInt(row.value, 10) : 0;
-      const next = (Number.isFinite(cur) && cur > 0 ? cur : 0) + 1;
+      const next = this.watermark() + 1;
+      if (!Number.isSafeInteger(next)) throw new Error('terminal address space exhausted');
       db.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', 'next_addr', String(next));
       return next;
     });
@@ -220,12 +241,75 @@ export class TermcoreStore {
     const seen = Number.parseInt(m[1]!, 10);
     if (!Number.isSafeInteger(seen) || seen <= 0) return;
     this.db.update((db) => {
-      const row = db.get<{ value: string }>('SELECT value FROM meta WHERE key = ?', 'next_addr');
-      const cur = row ? Number.parseInt(row.value, 10) : 0;
-      if (!Number.isFinite(cur) || seen > cur) {
+      if (seen > this.watermark()) {
         db.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', 'next_addr', String(seen));
       }
     });
+  }
+
+  /** Preserve a legacy layout and allocation floor together. Closed
+   * terminals can still be named in a saved layout after disappearing
+   * from terminal.list. Importing the same bytes twice is a no-op. */
+  importLegacyLayout(layout: unknown, addresses: readonly string[], signal?: AbortSignal, transition?: string): number {
+    const placements = layoutPlacements(layout, 'migration');
+    if (!placements) throw new Error('invalid legacy layout');
+    let floor = 0;
+    const include = (addr: string) => {
+      const match = /^t(\d+)$/.exec(addr);
+      if (!match) return;
+      const n = Number(match[1]);
+      if (!Number.isSafeInteger(n) || n >= Number.MAX_SAFE_INTEGER) throw new Error('invalid terminal address');
+      floor = Math.max(floor, n);
+    };
+    for (const a of addresses) include(a);
+    for (const a of placements.terminals.keys()) include(a);
+    signal?.throwIfAborted();
+    return this.db.durable((db) => {
+      if (transition) {
+        if (db.get("SELECT 1 FROM terminals WHERE state='live' OR (keep=1 AND reason IN ('server_stop','holder_lost')) LIMIT 1"))
+          throw new Error('internal terminal recovery pending');
+        if (layout === null && this.getDoc(LAYOUT_DOCUMENT).version !== 0) throw new Error('legacy layout missing');
+      }
+      const expected = Math.max(this.watermark(), floor);
+      if (expected >= Number.MAX_SAFE_INTEGER) throw new Error('terminal address space exhausted');
+      this.ensureNextAddressAbove(`t${floor}`);
+      if (layout !== null) {
+        const current = this.getDoc(LAYOUT_DOCUMENT);
+        const bytes = JSON.stringify(layout);
+        if (JSON.stringify(current.value) !== bytes) {
+          const saved = this.setDoc(LAYOUT_DOCUMENT, layout, current.version);
+          const checked = this.getDoc(LAYOUT_DOCUMENT);
+          if (!saved.ok || checked.version !== saved.version || JSON.stringify(checked.value) !== bytes)
+            throw new Error('terminal layout verification failed');
+        }
+      }
+      if (transition) db.run("INSERT OR REPLACE INTO meta(key,value) VALUES ('legacy_import_v1',?)", transition);
+      if (this.watermark() !== expected) throw new Error('terminal address verification failed');
+      signal?.throwIfAborted();
+      return expected;
+    });
+  }
+
+  /** Recheck the committed snapshot after reopening, before stopping the old core. */
+  verifyLegacyImport(transition: string, layout: unknown, floor: number): void {
+    const doc = this.getDoc(LAYOUT_DOCUMENT);
+    if (
+      !transition ||
+      !Number.isSafeInteger(floor) ||
+      floor < 0 ||
+      floor >= Number.MAX_SAFE_INTEGER ||
+      this.legacyImport() !== transition ||
+      this.watermark() !== floor ||
+      (layout === null ? doc.version !== 0 : !Number.isSafeInteger(doc.version) || doc.version < 1) ||
+      JSON.stringify(doc.value) !== JSON.stringify(layout)
+    )
+      throw new Error('legacy import verification failed');
+  }
+
+  /** Fingerprint of the last verified import. It does not assert which
+   * server runs or authorize a later stop. */
+  legacyImport(): string | undefined {
+    return this.db.get<{ value: string }>("SELECT value FROM meta WHERE key='legacy_import_v1'")?.value;
   }
 
   /** Reads a document; returns `{ name, version: 0, value: null }` if absent. */
@@ -268,16 +352,48 @@ export class TermcoreStore {
     });
   }
 
+  /** An earlier build can remove a terminal without knowing its marker. */
+  pruneReplacementMarkers(): void {
+    this.db.run(`DELETE FROM meta WHERE key GLOB 'restored_shell:*' AND NOT EXISTS(
+      SELECT 1 FROM terminals t WHERE t.address=substr(meta.key,length('restored_shell:')+1)
+      AND t.state='live' AND meta.value=t.pid||':'||t.created_ms
+    )`);
+  }
+
   /** Returns all persisted terminal records ordered by creation time. */
   listTerminals(): PersistedTerminal[] {
-    const rows = this.db.all<TerminalRow>('SELECT * FROM terminals ORDER BY created_ms ASC, address ASC');
+    const rows = this.db.all<TerminalRow>(`${terminalQuery} ORDER BY created_ms ASC, address ASC`);
     return rows.map(rowToTerminal);
   }
 
   /** Returns one persisted terminal record by address, or null. */
   getTerminal(address: string): PersistedTerminal | null {
-    const row = this.db.get<TerminalRow>('SELECT * FROM terminals WHERE address = ?', address);
+    const row = this.db.get<TerminalRow>(`${terminalQuery} WHERE address = ?`, address);
     return row ? rowToTerminal(row) : null;
+  }
+
+  /** Record the operator's intent before contacting the holder. An old
+   * decision must never become the next program's exit reason. */
+  recordTermination(rec: PersistedTerminal, signal: number | null): void {
+    this.db.durable((db) => {
+      const result = db.run(
+        "UPDATE terminals SET reason=?,signal=? WHERE address=? AND state='live' AND pid=? AND created_ms=?",
+        signal === null ? 'stop_requested' : 'signal_requested',
+        signal,
+        rec.address,
+        rec.pid,
+        rec.created_ms,
+      );
+      if (Number(result.changes) !== 1) throw new Error('terminal identity changed');
+    });
+  }
+
+  /** Replace the provenance and program identity in the same transaction. */
+  saveReplacement(rec: PersistedTerminal): void {
+    this.db.update((db) => {
+      this.upsertTerminal(rec);
+      db.run('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)', 'restored_shell:' + rec.address, `${rec.pid}:${rec.created_ms}`);
+    });
   }
 
   /** Inserts or updates a terminal record. */
@@ -329,8 +445,11 @@ export class TermcoreStore {
 
   /** Removes a terminal record by address; returns whether a row was deleted. */
   deleteTerminal(address: string): boolean {
-    const res = this.db.run('DELETE FROM terminals WHERE address = ?', address);
-    return Number(res.changes) > 0;
+    return this.db.update((db) => {
+      const res = db.run('DELETE FROM terminals WHERE address = ?', address);
+      db.run('DELETE FROM meta WHERE key=?', 'restored_shell:' + address);
+      return Number(res.changes) > 0;
+    });
   }
 
   /** Closes the underlying SQLite connection. */

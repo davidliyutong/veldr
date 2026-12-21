@@ -2,24 +2,15 @@
 // place of its own (dead) ones, a full hub dropping others, and the liveness
 // probes ending sessions whose peer stopped answering.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair, type X25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROLOGUE, HUBLINK_PROTO_VERSION, encodeHello, type Hello } from '#shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair, type MemoryLinkController } from '#shared/proto/hublink/memory.ts';
 import { NoiseIKInitiator } from '#shared/proto/hublink/noise.ts';
 import { openClientSession, type HublinkSession } from '#shared/proto/hublink/session.ts';
-import { Access, type DeviceClass } from '../access/index.ts';
-import { auditLog } from '../audit.ts';
-import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
-import { Settings } from '../config/settings/index.ts';
-import { PairedDevices, ephemeralHubIdentity } from '../devices/index.ts';
-import { createHub } from '../hub.ts';
-import { Guard } from '../http/guard.ts';
-import { Machines } from '../machines/manager.ts';
-import { Registry } from '../machines/registry.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { HublinkCloseReason, HublinkServer, sendHublinkRequest, type HublinkServerOptions } from './index.ts';
+import type { DeviceClass } from '../access/index.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
+import { HublinkCloseReason, type HublinkServerOptions } from './index.ts';
+import { local, testHublink } from './testing.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -34,33 +25,9 @@ const hello: Hello = {
 };
 
 function rig(serverOpts: Partial<HublinkServerOptions> = {}) {
-  const records: Array<Record<string, unknown>> = [];
-  const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-  const access = new Access();
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const features = describedFeatures();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit,
-    access,
-    logger: discard,
-    machines: new Machines({
-      specs: [{ id: 'local', label: 'Local', kind: 'local', enabled: true }],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    }),
-    settings,
-    features,
-  });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
-  const server = new HublinkServer({ hub, identity, devices, access, audit, settings, logger: discard, ...serverOpts });
-  cleanups.push(async () => {
-    await server.close();
-    stopRoutes();
-  });
+  const fixture = testHublink({ specs: [local], serverOpts });
+  cleanups.push(fixture.mount());
+  const { identity, devices, server, records } = fixture;
 
   const device = (deviceClass: DeviceClass) => {
     const keyPair = generateX25519KeyPair();
@@ -134,11 +101,11 @@ describe('a phone taking the place of its own sessions', () => {
     const second = await r.open(phone.keyPair);
     expect(second.session.mode).toBe('normal');
     // Its slot is free at once; its transport ends a moment after the GOAWAY.
-    expect(closeOf(r.records, phone.id)).toEqual([HublinkCloseReason.SessionReplaced]);
+    expect(closeOf(r.records(), phone.id)).toEqual([HublinkCloseReason.SessionReplaced]);
     expect(r.server.activeSessionCount).toBe(2);
     expect((await request(r, second.session)).status).toBe(200);
     expect((await request(r, deskSession.session)).status).toBe(200);
-    expect(closeOf(r.records, phone.id)).toEqual([HublinkCloseReason.SessionReplaced]);
+    expect(closeOf(r.records(), phone.id)).toEqual([HublinkCloseReason.SessionReplaced]);
   });
 
   test('a live session that is replaced learns why from the GOAWAY', async () => {
@@ -172,7 +139,7 @@ describe('a phone taking the place of its own sessions', () => {
     expect(await dropped).toBe(HublinkCloseReason.PeerUnresponsive);
     expect(r.server.activeSessionCount).toBe(1);
     expect((await request(r, live.session)).status).toBe(200);
-    expect(closeOf(r.records, phone.id)).toEqual([]);
+    expect(closeOf(r.records(), phone.id)).toEqual([]);
   });
 
   test('a desktop key keeps its sessions, and a full hub drops another connection with max_sessions', async () => {
@@ -260,9 +227,12 @@ describe("a session's presence (whether its client shows its app)", () => {
     const locked = await r.open(phone.keyPair);
     const deskSession = await r.open(desk.keyPair);
     const refused = await presence(r, deskSession.session, false);
-    expect(refused.status).toBe(403);
-    expect(((await refused.json()) as { error: string }).error).toBe('device_class_denied');
-    expect(r.server.foregroundDeviceIds().sort()).toEqual([phone.id, desk.id].sort());
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: string }).error).toBe('push_unavailable');
+    // Only mobile devices count in foregroundDeviceIds(); paired desktop sessions stay online
+    // and report desktop presence via /ws into PresenceArbitrator instead.
+    expect(r.server.foregroundDeviceIds()).toEqual([phone.id]);
+    expect(r.server.onlineDeviceIds().sort()).toEqual([phone.id, desk.id].sort());
 
     // The phone locked before it could say so: the probes end its session.
     cut(locked.link);
@@ -272,7 +242,8 @@ describe("a session's presence (whether its client shows its app)", () => {
       [phone.id, true],
       [phone.id, false],
     ]);
-    expect(r.server.foregroundDeviceIds()).toEqual([desk.id]);
+    expect(r.server.foregroundDeviceIds()).toEqual([]);
+    expect(r.server.onlineDeviceIds()).toEqual([desk.id]);
   });
 });
 
@@ -286,7 +257,7 @@ describe('liveness probes', () => {
 
     cut(dead.link);
     expect(await dead.hubClosed).toBe(HublinkCloseReason.PeerUnresponsive);
-    expect(closeOf(r.records, gone.id)).toEqual([HublinkCloseReason.PeerUnresponsive]);
+    expect(closeOf(r.records(), gone.id)).toEqual([HublinkCloseReason.PeerUnresponsive]);
     // The live one answered every probe meanwhile.
     expect(live.session.mux.closed).toBe(false);
     expect(r.server.activeSessionCount).toBe(1);

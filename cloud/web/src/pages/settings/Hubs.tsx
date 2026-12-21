@@ -2,10 +2,11 @@
 // one the account's paired clients find; it is taken back by unpublishing,
 // so it runs at once. A Hub's id and key can be copied.
 import { useCallback, useMemo, useState } from 'react';
-import { Copy, Eye, EyeOff } from 'lucide-react';
-import { Badge } from '../../../../../web/src/ui/Badge.tsx';
-import { copyWithFeedback } from '../../../../../web/src/ui/toast.ts';
+import { Copy, Eye, EyeOff, ShieldOff } from 'lucide-react';
+import { Badge } from '@workspace/ui/Badge';
+import { copyWithFeedback } from '@workspace/ui/toast';
 import { api, type CloudHub } from '../../api/index.ts';
+import { ConfirmDialog, type ConfirmRequest } from '../../components/dialogs.tsx';
 import { RefreshAction } from '../../components/fields.tsx';
 import { FilterField, matchesFilter } from '../../components/Filter.tsx';
 import { Page } from '../../components/Page.tsx';
@@ -19,11 +20,12 @@ import { notify } from '../../lib/toast.tsx';
 export function HubsPage() {
   const { t, locale, errMsg } = useI18n();
   const hubs = useResource(useCallback(() => api.hubs.list().then((r) => r.hubs), []));
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [filter, setFilter] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
 
   const shown = useMemo(() => hubs.data?.filter((h) => matchesFilter(`${h.name} ${h.hubId}`, filter)) ?? null, [hubs.data, filter]);
-  const onlineLabel = (h: CloudHub) => t(h.online ? 'status.online' : 'status.offline');
+  const onlineLabel = (h: CloudHub) => t(h.online ? 'ui.status.online' : 'ui.status.offline');
   const publishedLabel = (h: CloudHub) => t(h.published ? 'status.published' : 'status.private');
 
   const togglePublish = async (hub: CloudHub) => {
@@ -31,7 +33,7 @@ export function HubsPage() {
     try {
       const next = !hub.published;
       const res = await api.hubs.setPublished(hub.hubId, next);
-      hubs.set((prev) => (prev ? prev.map((h) => (h.hubId === hub.hubId ? res.hub : h)) : prev));
+      hubs.set((prev) => (prev ? prev.map((h) => (h.hubId === hub.hubId ? { ...h, ...res.hub } : h)) : prev));
       notify.success(t(next ? 'hubs.publishedToast' : 'hubs.unpublishedToast', { name: hub.name }));
     } catch (err) {
       notify.error(errMsg(err));
@@ -48,8 +50,27 @@ export function HubsPage() {
     disabledReason: busy === h.hubId ? 'running' : undefined,
     run: () => togglePublish(h),
   });
+  const unregisterCommand = (hub: CloudHub, id: string): Command => ({
+    id: 'unregister',
+    label: t('hubs.unregister'),
+    icon: <ShieldOff aria-hidden />,
+    danger: true,
+    disabledReason: busy === hub.hubId ? 'running' : undefined,
+    run: () =>
+      setConfirm({
+        title: t('hubs.unregisterTitle', { name: hub.name }),
+        message: t('hubs.unregisterDetail'),
+        confirm: t('hubs.unregister'),
+        run: async () => {
+          await api.hubs.unregister(hub.hubId, id);
+          notify.success(t('hubs.unregistered'));
+          await hubs.reload();
+        },
+      }),
+  });
   const commands = (h: CloudHub): CommandEntry[] => [
     publishCommand(h),
+    ...(h.registrationId ? [unregisterCommand(h, h.registrationId)] : []),
     'sep',
     { id: 'copy-id', label: t('hubs.copyId'), icon: <Copy aria-hidden />, run: () => copyWithFeedback(h.hubId) },
     { id: 'copy-key', label: t('hubs.copyKey'), icon: <Copy aria-hidden />, run: () => copyWithFeedback(h.hubPubkey) },
@@ -118,6 +139,7 @@ export function HubsPage() {
         commands={commands}
         primary={publishCommand}
       />
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />
     </Page>
   );
 }

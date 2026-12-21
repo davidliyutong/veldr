@@ -16,6 +16,7 @@ import {
   deleteUserSession,
   disableUserTotp,
   enableUserTotp,
+  extractBearerToken,
   extractSessionToken,
   formatClearSessionCookie,
   formatSessionCookie,
@@ -38,10 +39,27 @@ import {
   verifyMfaStep,
 } from './core/auth';
 import { listDevices, registerDevice, revokeDevice } from './core/devices';
-import { getHubById, heartbeatHub, listOwnedHubs, listPublishedDirectoryHubs, registerHub, setHubPublished } from './core/directory';
+import { heartbeatHub, listOwnedHubs, listPublishedDirectoryHubs, registerHub, requireOwnedHub, setHubPublished } from './core/directory';
 import { issueSessionLease, renewSessionLease, revokeSessionLease, verifySessionLease } from './core/leases';
 import { completeOidcBrowserCallback, formatClearOidcStateCookie, formatOidcStateCookie, startOidcBrowserFlow } from './core/oidc';
-import { claimPairingSession, confirmPairingSession, createPairingSession, getPairingSession } from './core/pairing';
+import {
+  authenticatePublisher,
+  enrollPublisher,
+  issuePublisherSession,
+  unregisterPublisher,
+  openPairingWindow,
+  closePairingWindow,
+  HUB_SESSION_PREFIX,
+} from './core/registrations';
+import {
+  cancelPairing,
+  listDirectoryClaims,
+  revokePairing,
+  claimPairingSession,
+  confirmPairingSession,
+  createPairingSession,
+  getPairingSession,
+} from './core/pairing';
 import { enqueuePushRelay, listPushSubscriptions, registerPushSubscription, unregisterPushSubscription } from './core/push';
 import { getSettings, oidcReady } from './core/settings';
 import { issueSignalingTicket, issueTurnCredentialsForAccount } from './core/signaling';
@@ -165,17 +183,22 @@ function asOptionalString(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim().length > 0 ? v : undefined;
 }
 
+function hubMetadata(body: Record<string, unknown>) {
+  const { endpoints, version } = body;
+  if (version != null && typeof version !== 'string') throw new CloudError(400, 'invalid_version', 'Invalid hub version');
+  return { endpoints: endpoints as EndpointCandidate[] | undefined, version };
+}
+
 function asOptionalNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-function extractBearerToken(request: Request): string | null {
-  const auth = request.headers.get('authorization');
-  if (auth && /^Bearer\s+/i.test(auth)) {
-    const token = auth.replace(/^Bearer\s+/i, '').trim();
-    if (token) return token;
+function requireLeaseToken(body: Record<string, unknown>, request: Request): string {
+  const leaseToken = asOptionalString(body.leaseToken) ?? extractBearerToken(request);
+  if (!leaseToken) {
+    throw new CloudError(401, 'missing_lease_token', 'leaseToken is required');
   }
-  return null;
+  return leaseToken;
 }
 
 function normalizeOrigin(raw: string): string {
@@ -233,6 +256,30 @@ function requireAuth(c: AppCtx, opts?: { allowMfaPending?: boolean }): Promise<A
     allowMfaPending: opts?.allowMfaPending,
     waitUntil: c.env.waitUntil,
   });
+}
+
+// A publisher credential is accepted only by operations on its own hub.
+// User/account handlers continue to use requireAuth exclusively.
+async function publisherFor(c: AppCtx, hubId?: string) {
+  const pub = await authenticatePublisher(c.env.ctx, extractBearerToken(c.req.raw) ?? '');
+  if (hubId !== undefined && pub.hubId !== hubId) throw new CloudError(403, 'hub_forbidden', 'Wrong Hub');
+  return pub;
+}
+async function hubActor(c: AppCtx, hubId?: string) {
+  if (!extractBearerToken(c.req.raw)?.startsWith(HUB_SESSION_PREFIX)) return { user: (await requireAuth(c)).user, publisher: undefined };
+  const publisher = await publisherFor(c, hubId);
+  return { user: { id: publisher.accountId, username: publisher.hubId, email: null }, publisher };
+}
+async function pairingActor(c: AppCtx, confirm = false) {
+  const auth = await hubActor(c);
+  if (auth.publisher || confirm) {
+    const session = await getPairingSession(c.env.ctx, { accountId: auth.user.id, sessionId: c.req.param('id')! });
+    if (confirm && session.directoryWindow && !auth.publisher)
+      throw new CloudError(403, 'hub_forbidden', 'Approval requires this publisher');
+    if (auth.publisher && (session.hubId !== auth.publisher.hubId || session.hubPubkey !== auth.publisher.hubPubkey))
+      throw new CloudError(403, 'hub_forbidden', 'Wrong pairing target');
+  }
+  return auth;
 }
 
 async function requireAdmin(c: AppCtx): Promise<AuthenticatedSession> {
@@ -510,25 +557,13 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
     return c.json(info);
   });
 
-  app.post('/api/device-code/:code/approve', async (c) => {
+  const handleDeviceCodeResolve = async (c: AppCtx, userCode: string, approve: boolean) => {
     const auth = await requireAuth(c);
-    await resolveDeviceCodeLogin(c.env.ctx, {
-      userCode: c.req.param('code'),
-      userId: auth.user.id,
-      approve: true,
-    });
+    await resolveDeviceCodeLogin(c.env.ctx, { userCode, userId: auth.user.id, approve });
     return c.body(null, 204);
-  });
-
-  app.post('/api/device-code/:code/deny', async (c) => {
-    const auth = await requireAuth(c);
-    await resolveDeviceCodeLogin(c.env.ctx, {
-      userCode: c.req.param('code'),
-      userId: auth.user.id,
-      approve: false,
-    });
-    return c.body(null, 204);
-  });
+  };
+  app.post('/api/device-code/:code/approve', (c) => handleDeviceCodeResolve(c, c.req.param('code'), true));
+  app.post('/api/device-code/:code/deny', (c) => handleDeviceCodeResolve(c, c.req.param('code'), false));
 
   // ---- Admin Routes (/api/admin/*) ----
   app.get('/api/admin/users', async (c) => {
@@ -627,22 +662,57 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
     return c.json({ devices });
   });
 
-  app.post('/v1/devices/:id/revoke', async (c) => {
+  const handleRevokeDevice = async (c: AppCtx, deviceId: string) => {
     const auth = await requireAuth(c);
-    const result = await revokeDevice(c.env.ctx, {
-      accountId: auth.user.id,
-      deviceId: c.req.param('id'),
-    });
+    const result = await revokeDevice(c.env.ctx, { accountId: auth.user.id, deviceId });
     return c.json(result);
-  });
+  };
+  app.post('/v1/devices/:id/revoke', (c) => handleRevokeDevice(c, c.req.param('id')));
+  app.delete('/v1/devices/:id', (c) => handleRevokeDevice(c, c.req.param('id')));
 
-  app.delete('/v1/devices/:id', async (c) => {
+  app.post('/v1/hubs/:hubId/registration', async (c) => {
     const auth = await requireAuth(c);
-    const result = await revokeDevice(c.env.ctx, {
-      accountId: auth.user.id,
-      deviceId: c.req.param('id'),
-    });
-    return c.json(result);
+    const body = await readJsonObject(c.req.raw);
+    return c.json(
+      await enrollPublisher(c.env.ctx, {
+        accountId: auth.user.id,
+        hubId: c.req.param('hubId'),
+        name: asString(body.name, 'name'),
+        hubPubkey: asString(body.hubPubkey, 'hubPubkey'),
+      }),
+      201,
+    );
+  });
+  app.post('/v1/hubs/:hubId/session', async (c) => {
+    return c.json(await issuePublisherSession(c.env.ctx, c.req.param('hubId'), extractBearerToken(c.req.raw) ?? ''));
+  });
+  app.delete('/v1/hubs/:hubId/registration/:id', async (c) => {
+    const auth = await hubActor(c, c.req.param('hubId'));
+    if (auth.publisher && auth.publisher.registrationId !== c.req.param('id'))
+      throw new CloudError(403, 'hub_forbidden', 'Wrong registration');
+    await unregisterPublisher(c.env.ctx, auth.user.id, c.req.param('hubId'), c.req.param('id'));
+    return c.json({ ok: true });
+  });
+  app.post('/v1/hubs/:hubId/pairing-window', async (c) => {
+    return c.json(await openPairingWindow(c.env.ctx, await publisherFor(c, c.req.param('hubId'))));
+  });
+  app.get('/v1/hubs/:hubId/pairing-window/:id', async (c) => {
+    const pub = await publisherFor(c, c.req.param('hubId'));
+    return c.json({ sessions: await listDirectoryClaims(c.env.ctx, pub.accountId, pub.hubId, c.req.param('id')) });
+  });
+  app.delete('/v1/hubs/:hubId/pairing-window/:id', async (c) => {
+    await closePairingWindow(c.env.ctx, await publisherFor(c, c.req.param('hubId')), c.req.param('id'));
+    return c.json({ ok: true });
+  });
+  app.delete('/v1/pairing/sessions/:id', async (c) => {
+    const auth = await pairingActor(c);
+    await cancelPairing(c.env.ctx, auth.user.id, c.req.param('id'));
+    return c.json({ ok: true });
+  });
+  app.delete('/v1/hubs/:hubId/pairings/:deviceId/:sessionId', async (c) => {
+    const pub = await publisherFor(c, c.req.param('hubId'));
+    await revokePairing(c.env.ctx, pub.accountId, pub.hubId, c.req.param('deviceId'), c.req.param('sessionId'));
+    return c.json({ ok: true });
   });
 
   // ---- /v1/* Hub Directory ----
@@ -655,23 +725,23 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
       name: asString(body.name, 'name'),
       hubPubkey: asString(body.hubPubkey, 'hubPubkey'),
       published: typeof body.published === 'boolean' ? body.published : undefined,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: asOptionalString(body.version) ?? null,
+      ...hubMetadata(body),
     });
     return c.json({ hub }, 201);
   });
 
   app.put('/v1/hubs/:hubId', async (c) => {
-    const auth = await requireAuth(c);
+    const auth = await hubActor(c, c.req.param('hubId'));
     const body = await readJsonObject(c.req.raw);
+    if (auth.publisher && body.hubPubkey !== auth.publisher.hubPubkey) throw new CloudError(403, 'hub_forbidden', 'Wrong Hub key');
     const hub = await registerHub(c.env.ctx, {
       accountId: auth.user.id,
+      registrationId: auth.publisher?.registrationId,
       hubId: c.req.param('hubId'),
       name: asString(body.name, 'name'),
       hubPubkey: asString(body.hubPubkey, 'hubPubkey'),
       published: typeof body.published === 'boolean' ? body.published : undefined,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: asOptionalString(body.version) ?? null,
+      ...hubMetadata(body),
     });
     return c.json({ hub });
   });
@@ -683,17 +753,17 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   });
 
   app.post('/v1/hubs/:hubId/publish', async (c) => {
-    const auth = await requireAuth(c);
+    const auth = await hubActor(c, c.req.param('hubId'));
     const body = await readJsonObject(c.req.raw);
     if (typeof body.published !== 'boolean') {
       throw new CloudError(400, 'invalid_published', 'published boolean is required');
     }
     const hub = await setHubPublished(c.env.ctx, {
       accountId: auth.user.id,
+      registrationId: auth.publisher?.registrationId,
       hubId: c.req.param('hubId'),
       published: body.published,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: body.version === undefined ? undefined : (asOptionalString(body.version) ?? null),
+      ...hubMetadata(body),
     });
     return c.json({ hub });
   });
@@ -705,8 +775,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
       accountId: auth.user.id,
       hubId: c.req.param('hubId'),
       online: typeof body.online === 'boolean' ? body.online : undefined,
-      endpoints: body.endpoints as EndpointCandidate[] | undefined,
-      version: body.version === undefined ? undefined : (asOptionalString(body.version) ?? null),
+      ...hubMetadata(body),
     });
     return c.json({ hub });
   });
@@ -714,10 +783,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   app.get('/v1/hubs/:hubId/status', async (c) => {
     const auth = await requireAuth(c);
     const ctx = c.env.ctx;
-    const hub = await getHubById(ctx.db, c.req.param('hubId'));
-    if (!hub || hub.accountId !== auth.user.id) {
-      throw new CloudError(404, 'hub_not_found', 'Hub not found');
-    }
+    const hub = await requireOwnedHub(ctx.db, auth.user.id, c.req.param('hubId'));
     const signaling = ctx.signalingNotifier?.getHubStatus
       ? await ctx.signalingNotifier.getHubStatus(hub.hubId)
       : { hubOnline: hub.online, clientCount: 0 };
@@ -732,11 +798,12 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   // ---- /v1/* QR Pairing ----
   app.post('/v1/pairing/sessions', async (c) => {
-    const auth = await requireAuth(c);
     const body = await readJsonObject(c.req.raw);
+    const auth = await hubActor(c, asString(body.hubId, 'hubId'));
     const created = await createPairingSession(c.env.ctx, {
       accountId: auth.user.id,
       hubId: asString(body.hubId, 'hubId'),
+      directory: body.directory === true,
       ttlMs: asOptionalNumber(body.ttlMs),
       directEndpoints: body.directEndpoints as EndpointCandidate[] | undefined,
     });
@@ -744,7 +811,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   });
 
   app.get('/v1/pairing/sessions/:id', async (c) => {
-    const auth = await requireAuth(c);
+    const auth = await pairingActor(c);
     const session = await getPairingSession(c.env.ctx, {
       sessionId: c.req.param('id'),
       accountId: auth.user.id,
@@ -772,7 +839,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   });
 
   app.post('/v1/pairing/sessions/:id/confirm', async (c) => {
-    const auth = await requireAuth(c);
+    const auth = await pairingActor(c, true);
     const body = await readJsonObject(c.req.raw);
     const confirmed = await confirmPairingSession(c.env.ctx, {
       sessionId: c.req.param('id'),
@@ -799,10 +866,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   app.post('/v1/leases/:id/renew', async (c) => {
     const body = await readJsonObject(c.req.raw);
-    const leaseToken = asOptionalString(body.leaseToken) ?? extractBearerToken(c.req.raw);
-    if (!leaseToken) {
-      throw new CloudError(401, 'missing_lease_token', 'leaseToken is required');
-    }
+    const leaseToken = requireLeaseToken(body, c.req.raw);
     const renewed = await renewSessionLease(c.env.ctx, {
       leaseId: c.req.param('id'),
       leaseToken,
@@ -813,10 +877,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   app.post('/v1/leases/:id/verify', async (c) => {
     const body = await readJsonObject(c.req.raw);
-    const leaseToken = asOptionalString(body.leaseToken) ?? extractBearerToken(c.req.raw);
-    if (!leaseToken) {
-      throw new CloudError(401, 'missing_lease_token', 'leaseToken is required');
-    }
+    const leaseToken = requireLeaseToken(body, c.req.raw);
     const lease = await verifySessionLease(c.env.ctx, {
       leaseId: c.req.param('id'),
       leaseToken,
@@ -835,10 +896,12 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   // ---- /v1/* Signaling Tickets & TURN Credentials ----
   app.post('/v1/signal/tickets', async (c) => {
-    const auth = await requireAuth(c);
     const body = await readJsonObject(c.req.raw);
+    const auth = await hubActor(c, asString(body.hubId, 'hubId'));
+    if (auth.publisher && body.role !== 'hub') throw new CloudError(403, 'hub_forbidden', 'Wrong signaling role');
     const issued = await issueSignalingTicket(c.env.ctx, {
       accountId: auth.user.id,
+      registrationId: auth.publisher?.registrationId,
       hubId: asString(body.hubId, 'hubId'),
       role: asString(body.role, 'role') as SignalingRole,
       deviceId: asOptionalString(body.deviceId) ?? null,
@@ -849,8 +912,9 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   });
 
   app.post('/v1/turn/credentials', async (c) => {
-    const auth = await requireAuth(c);
     const body = await readJsonObject(c.req.raw);
+    const auth = await hubActor(c, asString(body.hubId, 'hubId'));
+    if (auth.publisher && body.deviceId) throw new CloudError(403, 'hub_forbidden', 'Wrong TURN subject');
     const turn = await issueTurnCredentialsForAccount(c.env.ctx, {
       accountId: auth.user.id,
       hubId: asString(body.hubId, 'hubId'),
@@ -898,10 +962,11 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   });
 
   app.post('/v1/push/relay', async (c) => {
-    const auth = await requireAuth(c);
+    const auth = await hubActor(c);
     const body = await readJsonObject(c.req.raw);
     const result = await enqueuePushRelay(c.env.ctx, {
       accountId: auth.user.id,
+      hubId: auth.publisher?.hubId,
       rawPayload: body,
     });
     return c.json(result, 202);
@@ -909,9 +974,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
 
   // ---- Uniform 404 & Error Handler ----
   app.notFound((c) => {
-    const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
-    applySecurityAndCorsHeaders(c.req.raw, c.env.ctx, headers);
-    return new Response(JSON.stringify({ error: 'not_found', message: 'Route not found' }), { status: 404, headers });
+    return errorResponse(c.req.raw, c.env.ctx, new CloudError(404, 'not_found', 'Route not found'));
   });
 
   app.onError((err, c) => {

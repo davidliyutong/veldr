@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <!-- veldr: the machines' terminals and agents (the nodes) converge in one
-       place (the point), as a V. web/public/icon.svg is the flat version
+       place (the point), as a V. renderer/public/icon.svg is the flat version
        for 32 px and below; scripts/icons.sh renders both. -->
   <defs>
     <linearGradient id="bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">

@@ -12,50 +12,146 @@
 
 ## 功能
 
-- **终端**：编译成 WebAssembly 的 Ghostty 终端库模拟每个终端，并用 WebGL 绘制；支持 kitty 键盘协议、鼠标、输入法、滚动回看、查找和 OSC 52 复制（[26](docs/features/26-web-terminals.md)）。
-- **工作区、标签页和分屏**：每台机器一份布局，所有窗口和客户端共享；可以拖动、分屏、固定，把标签页移到独立窗口；面板可以放在右侧栏，也可以放在窗格下方的底部面板里（[04](docs/features/04-layout-and-keyboard.md)）。
+- **终端**使用 Ghostty 和 WebGL，支持 kitty 键盘协议、鼠标、输入法、滚动回看、查找和 OSC 52 复制（[26](docs/features/26-web-terminals.md)）。
+  在桌面或手机上重新连接内置终端服务时，即使程序一直没有新输出，也能恢复正在运行的终端画面和输入模式。
+- **工作区、标签页和分屏**：各设备共享工作区、标签页和分屏结构。
+  每台电脑分别记住上次选中的机器、工作区、标签页、窗格和分屏比例。
+  可以拖动、分屏、固定标签页，也可以把标签页移到独立窗口。
+  面板可以放在右侧栏或窗格下方的底部面板里（[04](docs/features/04-layout-and-keyboard.md)）。
   面板的标签（Git 的历史、变量库的预设）可以拖出来，作为单独的一节上下排列（[52](docs/features/52-ui-components.md#panels)）。
+  独立窗口只是标签页的查看器：关闭它会把整个标签页送回主窗口，不会关闭任何内容。
+  不同窗口的编辑器和工作树差异共享修改和撤销历史。
+  其他设备关闭了你正在编辑的文件，你仍能在本机继续编辑和保存。
 - **键盘**：默认快捷键很少，几乎所有按键都留给终端；每个快捷键都可以重新绑定或取消。
-  按住 ⌘（Ctrl）时，每个可点的控件旁会出现一个字母，按这个字母就是点它；按下组合键的第一个键后，会列出可以接着按的键（[04](docs/features/04-layout-and-keyboard.md)）。
+  按下组合键的第一个键后，会列出可以接着按的键（[04](docs/features/04-layout-and-keyboard.md)）。
+  在面板按钮上滚动时，按工具滑动方向切换同组面板。
 - **撤销**：关闭窗格、标签页和工作区，移动标签页，把文件移到废纸篓，归档对话，都会立即生效并可以撤销；还能撤销时，关闭的终端里的程序仍在运行。
   在终端、编辑器和输入框之外按 ⌘Z（Ctrl+Z）撤销最近的一项，“撤销历史”列出其余各项（[04](docs/features/04-layout-and-keyboard.md)）。
 - **通知历史**：toast 和请求消失后仍留在状态栏的铃铛里，铃铛显示你没看到的条数；还能撤销的操作也可以从那里撤销（[52](docs/features/52-ui-components.md#feedback)）。
 - **终端比应用活得久**：每个终端由所在机器上的一个小进程托管，应用、Hub 或机器上的节点停止或升级时，程序都继续运行（[21](docs/features/21-terminal-core.md)）。
-  机器重启后，标签页恢复为各自目录里的 shell，Claude Code、Codex 和 Antigravity 回到各自的会话（[33](docs/features/33-workspace-restore.md)）。
+  机器重启后，标签页恢复为各自目录里的 shell，你可以继续上次确认的智能体会话，也可以另选会话（[33](docs/features/33-workspace-restore.md)）。
+  “重新启动程序”在结束旧进程前会核对终端。
+  如果重启中断，请先检查机器菜单中的“其他终端”，再决定是否重试。
+  用新 Shell 恢复的窗格会显示提示。
+  内置服务会先记录用户对保留终端的关闭请求，再结束程序，避免节点中断后重新打开已关闭的终端。
+  可以在**设置 › 机器**中检查终端和聊天宿主的占用情况。
+  旧版外部终端服务会继续运行，等程序全部结束后可[切换到内置服务](docs/deployment.md#switching-an-idle-legacy-terminal-service)。
 - **多机器**：可以添加 `~/.ssh/config` 里的任意主机或任意 ssh 目标：每台机器一条 ssh 连接，无需预先安装任何东西，也不在机器上开放网络端口（[02](docs/features/02-multi-machine-transport.md)）。
+  SSH 登录对话框切换机器时会清空之前输入的内容。
   共用同一个主目录的集群节点仍是各自独立的机器（[40](docs/features/40-shared-homes.md)）。
-- **为智能体而设计**：汇总所有机器上等待你或已完成的智能体，并发出通知；能在终端里识别 Claude Code、Codex、Antigravity、Gemini、OpenCode 等，并显示其会话的上下文用量（[07](docs/features/07-agent-native-workflow.md)、[35](docs/features/35-agent-native-view.md)）。
+- **为智能体而设计**：汇总所有机器上等待你或已完成的智能体，并发出通知；能在终端里识别 Claude Code、Codex、Antigravity、Gemini、OpenCode、Pi 等，并显示其会话的上下文用量（[07](docs/features/07-agent-native-workflow.md)、[35](docs/features/35-agent-native-view.md)）。
 - **对话**：标签页可以是与 Claude Code、Codex、Antigravity、Kimi Code 或 Grok 的对话，智能体在任意机器上不经终端运行：含公式和图表的 Markdown、在卡片里回答的权限请求和提问、图片和文件、排队消息、旁聊、分叉、回退和切换智能体。
+  独立对话移交后，其他窗口和手机上的原对话也会转为只读。
   会话可以在终端和对话之间双向切换（[37](docs/features/37-agent-chats.md)）。
+  批量导出对话时，ZIP 保留中文文件名，重名文件会自动编号。
+  Pi 文字对话需要在目标机器上允许完全访问，并将对话权限设为完全访问。
+  Pi 对话与终端会话独立保存。
+  所有对话空闲后，节点会自动重试待处理的对话宿主升级。
+  消息送达情况未确认时，在同一窗口重新打开对话，内存中未修改的草稿会保留提示。
+  重试前请先核对对话记录和队列。
 - **交给智能体**：右键文件、文件夹、终端、Git 改动、提交、进程或选中的文字，即可把它交给某个对话或终端里的编程智能体，内容停在输入框里，由你发送。
   也可以先从各个面板把这些东西收进上下文篮，再一起交出去（[07](docs/features/07-agent-native-workflow.md#handing-work-to-agents)）。
 - **@ 提及**：在对话或提交信息里输入 `@`，即可提及文件、机器或终端，终端会把屏幕上的文字带进来（[52](docs/features/52-ui-components.md#lists-dropdowns-and-fields)）。
 - **终端历史**：为某台机器开启后，终端服务重启后，每个终端会在新 shell 上方显示之前的输出（[36](docs/features/36-terminal-history.md)）。
-- **VS Code**：可选插件：每台机器一个 code-server，作为窗格显示在终端旁边，由 Hub 所在主机安装，机器无需外网（[05](docs/features/05-vscode-panes.md)）。
+- **VS Code**：启用这个可选插件后，可以在终端旁打开 [VS Code](docs/features/05-vscode-panes.md)。
+  Hub 可以在每台机器上安装 code-server，机器无需连接外网。
+  关闭 VS Code 或重启插件会释放 code-server。
+  如果同一节点上没有其他 Hub 保持 VS Code 连接，code-server 会停止，VS Code 内置终端里的进程也会结束。
 - **程序窗口**：远端 Linux 机器上程序的窗口（matplotlib、MuJoCo、Isaac Sim）在应用窗口中打开；机器有 GPU 时用 GPU 绘制，只在你看着时传输（[14](docs/features/14-gui-windows.md)）。
 - **快速预览**：在终端里 ⌘/Ctrl+点击路径，即可在旁边预览图片、视频、音频、PDF、代码或 Markdown；构建重新写出文件后，预览随之更新（[06](docs/features/06-quick-look-and-files.md)）。
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传；把一台机器的文件拖到另一台机器的终端或文件资源管理器（或剪切后到那里粘贴），就会复制过去；任何路径都可以下载，文件夹打包成 zip；所有传输都可以在状态栏里查看（[06](docs/features/06-quick-look-and-files.md)、[52](docs/features/52-ui-components.md#drops-and-cut-and-paste)）。
+  上传前若选中的项目同名，可以选择其中一个或保留两份。
+  剪切粘贴后，跳过或未完成的项目仍留在文件资源管理器的剪贴板中，可以再次粘贴。
 - **每个终端里都有 `veldr`**：在应用启动的终端里运行 `veldr FILE`，就会在你的窗口的编辑器里打开该文件，就像 VS Code 的 `code FILE`（[49](docs/features/49-terminal-command.md)）。
 - **公式**：鼠标停在智能体输出的 LaTeX 公式上，即可看到排版后的公式并复制源码（[19](docs/features/19-formulas-in-panes.md)）。
-- **文件资源管理器**：跟随当前终端的机器文件树，以及保存时绝不覆盖机器上修改的编辑器（[28](docs/features/28-file-explorer.md)）。
+- **文件资源管理器**：跟随当前终端的机器文件树，以及保存前检查文件变化的编辑器（[28](docs/features/28-file-explorer.md)）。
+  在本应用内改名或移动文件，未保存的修改会跟着文件走。
+  如果其他设备移走或删除了文件，可以在原路径重新创建，也可以另存为新文件。
+  双击文件夹进入目录，点击地址栏的当前文件夹可输入路径，用后退和前进重访目录。
+  右键点击终端可以打开当前目录，或在这里新建工作区。
+文件树和文件名搜索共用 `files.exclude` 排除规则。
+  在插件页或文件设置中开关 Markdown 预览，编辑器都会保留未保存的修改。
+  如果桌面提示已配对的 Hub 无法核对更改，请升级 Hub 并重新连接后再保存。
+  如果旧节点无法核对文件内容或暂存文件权限，请重新连接机器后再保存。
+  如果保存结果未确认，请保持编辑器打开并重新连接。
+  编辑器会核对文件内容，保留提交之后的修改。
 - **Git**：不用 VS Code 也有 VS Code 的源代码管理和 Git Graph，作用于任意机器上当前窗格所在的仓库（[31](docs/features/31-git.md)）。
+  如果编辑器在保存回执丢失后确认了暂存内容，请先检查工作区，再提交或取消暂存。
 - **项目搜索**：像 VS Code 的搜索视图一样，在任意机器上的文件夹中查找文本（[41](docs/features/41-project-search.md)）。
+- **项目统计**。选择主机和文件夹，按语言统计已保存的文件和行数，桌面端只接收汇总数据（[54](docs/features/54-project-statistics.md)）。
+- **LaTeX Studio**。打开 TeX 或 BibTeX 文件时，若只有 LaTeX Studio 匹配，就会自动打开面板。
+  若有多个匹配项，可以选择面板或仅使用编辑器。
+  面板可用于查看章节、预览公式和从多个文献库插入引用，也可以选择包含未保存的文献编辑。
+  文件菜单中可以按扩展名设置这台设备上的默认打开方式。
+在 BibTeX 文件中可以按 DOI 或 arXiv 编号查询，核对条目后再追加。
+使用 `\includegraphics{figures/plot.png}` 等明确的相对路径，可加入项目中已保存的 PNG、JPEG 或 PDF 插图。
+主机支持隔离运行系统 pdfTeX 时，可确认单次编译未保存的源码，在源码行与 PDF 之间双向跳转（[55](docs/features/55-latex-studio.md)）。
+编辑章节时，可以选择编译原主文件，把未保存的修改一并纳入，也可以单独编译该章节。
+检测到被引用的 TeX 文件有修改或被替换后，需要重新编译才能继续在源码和 PDF 之间跳转。
+窄窗中可用“显示源码”和“显示 LaTeX Studio”来回切换，编辑时保留 PDF 和缩放。
 - **浏览器与端口转发**：浏览器标签页通过打开时才建立的端口转发显示机器 `localhost` 上的服务，还有固定在侧栏的 Web Apps 和相互隔离的身份（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
 - **系统监控与任务管理器**：每台机器的 CPU、内存、GPU、网络、磁盘和进程树（[34](docs/features/34-system-monitor.md)）。
-- **白板**：标签页中的 Excalidraw 白板，由 Hub 保存（[51](docs/features/51-whiteboard.md)）。
-- **数据库查看器**：可选插件：查看 PostgreSQL、MySQL 和 MongoDB 连接以及任意机器上 SQLite 文件中的表和数据行，开启编辑前保持只读（[50](docs/features/50-database-viewer.md)）。
+- **白板**：标签页中的 Excalidraw 白板，边画边由 Hub 保存（[51](docs/features/51-whiteboard.md)）。
+  所有窗口实时显示同一块板，同一时间只有一个窗口能画：同一个应用的其他窗口直接画就接管；正在画的窗口里这块板失去焦点后，另一台设备可以直接画，否则点**在这里画**接管。
+  关闭窗格、窗口或退出应用都不会询问白板，除非 Hub 连不上或存不上时还有笔画没存好；这期间白板只能查看。
+  如果其他窗口修改了绑定的工作区，请核对刷新后的列表再试。
+- **数据库查看器**：可选插件：查看 PostgreSQL、MySQL 和 MongoDB 连接以及任意机器上 SQLite 文件中的表和数据行，开启编辑前保持只读。MySQL 仅允许编辑支持事务的表（[50](docs/features/50-database-viewer.md)）。
+  切换 SQLite 文件后恢复只读。
+  刷新数据页或关闭编辑后，需要重新确认删除。
+  四种数据库均能识别仅改变字母大小写的并发修改，SQL 生成列保持只读。
+  MongoDB 副本集在事务内批量删除，独立服务器遇到并发修改时可能仅删除部分文档，界面会显示实际数量。
 - **变量库**：API 密钥用你的主口令加密，保存在 Hub 所在电脑上，编程智能体经你批准后通过 MCP 服务器读取，也可以注入新建的终端和对话（[30](docs/features/30-variable-vault.md)）。
   它还能记住 SSH 机器的密码（[02](docs/features/02-multi-machine-transport.md)）。
-- **AI 用量**：各机器上已登录的 AI 订阅还剩多少，以及你的会话按 API 价格折算的费用（[29](docs/features/29-ai-usage.md)）。
+- **AI 用量**：各机器上已登录的 AI 订阅还剩多少，以及你的会话按 API 价格折算的费用。
+  Hub 每天从 LiteLLM 更新价表。
+  “设置 › 模型定价”显示价表的拉取时间和上次检查结果，可以立即拉取，也可以按模型 ID 补充单价。
+  离线或首次下载成功前，费用显示为未知。
+  缺价的用量可在有价格后补算，调价不会改变已存费用，聊天状态栏也一样。
+  停用定价也会停用价表提供的上下文窗口（[29](docs/features/29-ai-usage.md)、[57](docs/features/57-model-pricing.md)）。
+- **布局检查**。可信的启动程序可以申请[查看布局](docs/reference.md#local-layout-inspection)，最多共享一分钟，随时可以停止。
+  共享前请核对工作区和 Hub。
+  查看插件状态、采样帧间隔和单次截图分别需要你的同意。
+  批准截图前请检查整个窗口的内容。
+  使用内置 Hub 时，还可以共享可见终端和对话的状态，以及编辑器是否有未保存的改动。
+  你可以单独批准展开一次侧栏，或更改一次指定插件的应用级或当前机器设置。
+- **诊断**。在输出面板预览筛选后的报告，确认后可复制或保存压缩包，默认不含日志正文。
+  还可以查看匿名事件顺序、编译和扫描耗时，以及价表版本差异（[56](docs/features/56-diagnostic-evidence.md)）。
 - **AI 提供方**：应用调用模型的所有方式（API 端点、各机器上已登录的编程智能体、本地模型）集中在一个列表里，按用途选择（[44](docs/features/44-ai-providers.md)）。
+  更换端点或 API 密钥后，刷新模型列表即可查看新来源的模型。
+  若其他窗口已修改同一提供方，请核对刷新后的设置再保存。
 - **AI 助手**：可选插件：提交说明、差异审查、解释和翻译选中的文字、行内补全和语音听写；除听写外，每项都可以另选一个备用模型，在所选模型用不了或请求失败时使用（[43](docs/features/43-ai-assistant.md)）。
-- **智能体协作**：按工作区开启：在该工作区开始的对话会获得一个 MCP 服务器，可以互相发消息，并在你控制的权限和审批下使用该工作区的终端和桌面应用的浏览器标签页；还有用 Git 管理版本、不修改 `$HOME` 的共享智能体配置（[47](docs/features/47-agent-collab.md)、[48](docs/features/48-agent-browser-cdp.md)）。
-- **插件**：以插件形式提供的功能都可以在「设置 › 插件」中单独关闭（[27](docs/features/27-plugins.md)）。
+- **智能体协作**：按工作区开启：在该工作区开始的对话会获得一个 MCP 服务器，可以互相发消息，并在你确认后使用该工作区的终端和桌面应用的浏览器标签页；还有用 Git 管理版本、不修改 `$HOME` 的共享智能体配置（[47](docs/features/47-agent-collab.md)、[48](docs/features/48-agent-browser-cdp.md)）。
+- **插件**：在「设置 › 插件」中，大多数开关立即生效。
+  可以[从 ZIP 安装插件](docs/deployment.md#installing-plugins)，也可以在「本地源」中浏览随应用分发的插件和自己添加的多个目录。
+  安装前可核对并一并安装缺少的依赖。
+  如果停用或卸载会影响其他插件，Hub 会阻止操作并列出原因。
+  打开「详情」可更新或卸载插件，查看版本、签名密钥、所在进程和各 Node 的同步状态。
+  安装未签名包需要二次确认。
+  随应用分发的 12 个 ZIP 插件都能导出，也可以[独立开发替换版本](CONTRIBUTING.md#developing-a-shipped-plugin)。
+  在 Hub 安装一次即可，已连接和后来重连的 Node 都会自动接收已启用插件所需的机器端代码。
+  需要重启的插件会保持当前状态，直到你确认「重启插件」。
+  待处理的移除和更新也会在这时生效。
+  确认框会说明重启的是本地还是远端 Hub 上的插件。
+  如果要关闭或移除插件，还会显示当前窗口有多少个窗格会因此无法使用。
+  连接这台 Hub 的所有设备都会短暂断开并重新连接插件，普通终端里的程序继续运行。
 - **设置**：一个可搜索的设置标签页（界面语言、主题、密度、对比度与动态效果、终端字体和配色、通知、所有快捷键），每台机器可以有自己的值；保存在 Hub 所在主机上的 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
-- **远程访问与多用户**：在常开的 Linux 或 macOS 主机上运行无头 Hub，或发布桌面应用的内置 Hub，让已配对的桌面应用和手机连接。
-  已配对的客户端共享终端、布局和对话，每个用户能看到和做什么由授权决定（[46](docs/features/46-remote-mode.md)、[08](docs/features/08-web-access-and-security.md)）。
+  保存机器设置前会检查其他窗口的修改。
+  输入期间如果文本设置发生变化，可以保存自己的修改或采用最新值。
+  “机器差异”中的批量操作遇到冲突会停下，之前已保存的项目仍然生效。
+  可以在“机器差异”中清除已移除机器遗留的设置。
+- **远程访问**。用电脑或手机连接[已发布的 Hub](docs/features/46-remote-mode.md)。
+  所有已配对设备都能完全控制 Hub 和连接的机器。
+  对于不再信任的设备，可以[撤销配对](docs/deployment.md#remote-mode-hublink)。
 - **Mobile PWA**：在手机上，需要处理的事项排在最前，对话与桌面应用中一样，终端里的智能体 CLI 读成对话，桌面的终端带快捷键栏。
+  检测到对话更新缺失时，手机会提示收件箱可能已过期，并提供刷新入口。
   经你的 Cloud 配对的手机会在智能体等待或完成时收到端到端加密的锁屏通知（[53](docs/features/53-mobile-pwa.md)）。
+  重连后手机会重新核对待审批请求。
+  断线后可在手机上核对结果未知的操作。
+  手机会丢弃尚未发出的请求，收到对话宿主的接收凭据后会从待核对列表中移除对应消息。
+  共享同一浏览器数据库的页面会协调重发，重发中断时请先在 Hub 上核对结果。
+  断线满七天后无法重发，手机下次访问这条记录时会清除已保存的重发内容。
+  终端输入不会自动重发，重新加载后也不保留输入内容。
+  如果云端配对中断，请先核对 Hub 和云端的设备列表，再重新配对。
 - **云端管理面板**：你自建的 Cloud 带有一个管理面板，用来管理你的账户、会话、已配对设备和 Hub，以及 Cloud 的用户和系统设置。
   宽窗口里的排法和桌面应用的设置页一样，窄窗口里和 Mobile PWA 一样（[52](docs/features/52-ui-components.md#the-cloud-portal)）。
 
@@ -106,8 +202,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/images/security.zh-CN.png"><img src="docs/images/security.zh-CN.png" width="100%" alt="远程访问设置：用户与按标签授权"></a>
-      <br><b>远程访问：</b>在设置中通过 SSH、WSS 或你自建的 Cloud 发布 Hub、配对设备，并管理设备、用户和授权。
+      <a href="docs/images/security.zh-CN.png"><img src="docs/images/security.zh-CN.png" width="100%" alt="远程访问设置和已配对设备"></a>
+      <br><b>远程访问：</b>在设置中通过 SSH、WSS 或你自建的 Cloud 发布 Hub、配对设备或撤销配对。
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/browser.zh-CN.png"><img src="docs/images/browser.zh-CN.png" width="100%" alt="浏览器窗格里的远端训练仪表盘和端口转发列表"></a>
@@ -136,12 +232,28 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
+      <a href="docs/images/latex.zh-CN.png"><img src="docs/images/latex.zh-CN.png" width="100%" alt="当前文档的公式预览、目录和文献库入口"></a>
+      <br><b>LaTeX Studio</b>。选中公式即可预览，并可从大纲跳转到源文件中的对应行。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/statistics.zh-CN.png"><img src="docs/images/statistics.zh-CN.png" width="100%" alt="Python 训练项目的文件数、代码行数和语言分布"></a>
+      <br><b>项目统计</b>。在所选主机上统计文件，查看各语言的代码、注释和空行数。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <a href="docs/images/formula.zh-CN.png"><img src="docs/images/formula.zh-CN.png" width="100%" alt="终端里的学习率公式和 KaTeX 弹出预览"></a>
       <br><b>公式：</b>鼠标停在终端里的 LaTeX 公式上，即可查看排版并复制源码。
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/desktop.zh-CN.png"><img src="docs/images/desktop.zh-CN.png" width="100%" alt="隔离的桌面应用，显示终端、文件资源管理器和 train.py"></a>
       <br><b>桌面应用：</b>同一套工作区和功能在 Electron 外壳中运行，Hub 在应用内运行。
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <a href="docs/images/diagnostics.zh-CN.png"><img src="docs/images/diagnostics.zh-CN.png" width="70%" alt="默认不含日志正文的诊断预览"></a>
+      <br>诊断预览。复制前核对报告，需要时再勾选日志正文。
     </td>
   </tr>
 </table>
@@ -222,9 +334,17 @@ tar -xzf "$name.tar.gz"
 - 要安装指定版本，把 `latest/download` 换成 `download/<tag>`。
 - 在 macOS 上，用浏览器下载的压缩包里的程序会被 Gatekeeper 拒绝运行：请像上面一样用 `curl` 下载，或在解压前运行 `xattr -d com.apple.quarantine "$name.tar.gz"`。
 - musl 版本需要 `libstdc++` 和 `libgcc`（Alpine：`apk add libstdc++ libgcc`）。
-- 升级时把新版本安装到旧版本上即可；Hub 下次连接各台机器时会把它们换成相同的版本，不会关闭任何终端。
+- 请[同时升级 Hub 和客户端](docs/deployment.md#upgrading)。
+  下次连接时，Hub 会更新各台机器上的程序，普通终端会话会保留。
 
 ## 桌面应用
+
+桌面应用无法读取配对或 Web Apps 配置时，会保留本地会话数据。
+升级和恢复时请同时更新桌面应用及其内置 Hub。
+刷新失败时，设置页保留上次读取的列表和当前草稿，重新加载成功后才能保存。
+若其他窗口在编辑期间更改了 Web Apps，请重新加载并核对后再保存。
+清理身份时若发生中断，本地登录数据可能保留。
+桌面应用不会用旧删除请求重试清理后来重建的目录。
 
 桌面应用基于 Electron，支持 macOS、Windows 和 Linux；内置的 Hub 在「设置 › 远程访问」中发布之前不开放任何端口，应用也能连接远端 Hub。
 内置 Hub 的状态保存在 `~/.veldr/`，与不带 `--instance` 运行的 `veldr` 相同，所以同一台电脑上两者只能运行其一。
@@ -250,19 +370,27 @@ make desktop-install             # macOS：.app，并复制到 /Applications
 
 ## 远程访问
 
-Hub 默认不开放任何 TCP 端口，不内置任何 Cloud 地址，也不向浏览器提供网页界面。
-管理员在「设置 › 远程访问」中发布 Hub，`veldr serve` 与桌面应用的内置 Hub 方式相同：通过 SSH（Linux 和 macOS 主机）、直连 WSS 端点（手机需要其浏览器信任的证书），或你在 Cloudflare 上自建的 Cloud（[部署说明](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare)），后者经 WebRTC 穿透 NAT 连接手机。
-无论经由哪种方式，每个会话都用 Noise IK 端到端加密和认证。
+在「设置 › 远程访问」中通过 SSH、WSS 或[自建 Cloud](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare) 发布 Hub。
+Hub 默认不开启 TCP 监听。
+可以用配对码直连，也可以从 Cloud 目录选择已发布的 Hub。
+手机还可以扫描 Cloud 二维码。
 
-设备用一次性配对码或 Cloud 二维码配对，管理员核对两端显示的密钥指纹后批准。
-每个用户能做什么由 Hub 数据库中的标签授权决定，从不由命令行参数决定；新数据库默认给所有用户完全权限，手机仅限于需要处理的事项、对话和终端。
-`--audit-log` 记录安全相关事件（内置 Hub 记在 `~/.veldr/audit.log`）。
-详见 [docs/deployment.md](docs/deployment.md#remote-mode-hublink)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。
+对于[无法通过 SSH 访问或没有显示器的服务器](docs/deployment.md#pair-a-headless-hub-through-cloud)，部署时在控制台登录并发布 Hub，再运行 `veldr pair --cloud`。
+桌面端在 Hub 切换器选择「+ › Cloud」，手机在「Hub」中选择目标。
+在两个屏幕上核对 Hub 和设备的指纹，均一致后在两端确认。
+Cloud 条目优先尝试受信任的 WSS，再尝试 WebRTC。
+直连条目保持独立。
+
+**升级前**，请撤销不应继续控制 Hub 的设备。
+所有保留配对的设备都会获得完整权限，包括手机和原来只能查看的设备。
+请同步更新 Hub 和客户端，已有配对会保留。
+详见[升级说明](docs/deployment.md#upgrading)和[安全模型](SECURITY.md)。
 
 ## 离线（air-gap）环境
 
 各台机器不需要联网：机器自己下载不了的东西（它的程序、code-server 及其扩展、Claude Code 对话所需的 Agent SDK），由 Hub 经 ssh 送过去，每个下载都会校验摘要。
-AI 用量插件从各机器上访问 AI 提供方，因此需要这些机器能联网。
+AI 用量插件通过能联网的机器查询订阅额度。
+启用 `--offline` 后，Hub 会停用机器安装包下载，跳过额度和服务状态查询，标明缓存的额度已过期，仍可根据会话日志统计费用。
 如果 Hub 所在主机也不能联网：
 
 1. 在一台能联网的电脑上运行 `veldr fetch-assets DIR`；
@@ -282,6 +410,10 @@ AI 用量插件从各机器上访问 AI 提供方，因此需要这些机器能�
 - [SECURITY.md](SECURITY.md)：威胁模型与漏洞报告
 
 ## 开发
+
+用 `make guide` 查看本地改动影响的测试。
+`make playground` 在本机回环地址启动合成界面样例，`make playground PLAYGROUND_ARGS=--check` 用 Chromium 检查布局。
+[Playground 检查工具](docs/reference.md#synthetic-command-inspection)可在独立浏览器中聚焦、展开合成命令并截图。
 
 ```bash
 make dev-desktop   # 源码模式桌面应用（前端热更新，dev Hub 自动重启）

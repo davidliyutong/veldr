@@ -4,69 +4,50 @@
 // records, a hub over machines that do not connect, and the walk over a
 // hub's routes that checks the guards of those that change state.
 import { posix } from 'node:path';
-import { duplexPair } from 'node:stream';
+import { duplexPair, type Duplex } from 'node:stream';
 import { SLUG } from '#shared/lib/brand.ts';
-import { discard, type Logger } from '#shared/lib/log.ts';
+import { discard } from '#shared/lib/log.ts';
+import { waitForResult } from '#shared/lib/wait.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#shared/proto/agentproto/index.ts';
-import { Session as Yamux, type Stream } from '#shared/proto/yamux.ts';
+import type { MuxStream, StreamMux } from '#shared/proto/mux.ts';
+import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { Access, VIEW_OPERATIONS, type DeviceClass, type Grant, type Level } from './access/index.ts';
-import { requestTarget } from './access/target.ts';
-import { auditLog } from './audit.ts';
-import type { Change, Store as Settings } from './config/settings/index.ts';
-import { createHub, type Hub } from './hub.ts';
-import type { FeatureDef } from './feature.ts';
+import { extensionHost } from '#hosts/common/testdata/sources.ts';
+import type { ExtensionPlugin } from './plugins/extensions/api.ts';
+import { testExtensionHost } from './plugins/extensions/testing.ts';
+import { builtins } from '#hosts/common/source-fixtures.ts';
+import type { DeviceClass } from './access/types.ts';
+import { catalogModules } from './config/registry.ts';
+import { Settings } from './config/settings/index.ts';
+import { createHub, type Hub, type HubOptions } from './hub.ts';
+import type { CatalogEntry } from './plugins/catalog.ts';
 import type { Peer } from './http/env.ts';
 import { Guard, type GuardOptions } from './http/guard.ts';
 import type { Dialer } from './machines/machine.ts';
-import { Machines } from './machines/manager.ts';
-import { Registry } from './machines/registry.ts';
-import { LOCAL_ID, type Spec } from './machines/spec.ts';
+import type { Machines } from './machines/manager.ts';
 import { closeStream, Session, type AgentStream } from './machines/transport/session.ts';
+import { localSpec, memoryAudit, testMachines } from './testingMachines.ts';
+export { localSpec, memoryAudit, noDial, sshSpec, testMachines } from './testingMachines.ts';
 
-/** Polls until ok() holds; fails after timeoutMs. */
-export async function waitFor(what: string, ok: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!ok()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 5));
+// Evaluate probes serially. A slow read shares the original timeout
+// budget so a pending request cannot turn into a second polling loop.
+export async function waitFor(what: string, ok: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`timed out waiting for ${what}`)), timeoutMs);
+  try {
+    for (;;) {
+      controller.signal.throwIfAborted();
+      const result = ok();
+      if (typeof result === 'boolean' ? result : await waitForResult(result, controller.signal)) return;
+      await sleep(5);
+    }
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-/** Settings whose booleans are the members of values (false when absent);
- * a test changes values to switch features. Only bool is served. */
-export function fakeSettings(values: Record<string, boolean> = {}, moved: [from: string, to: string][] = []): Settings {
-  const subs = new Set<(changes: Change[]) => void>();
-  return {
-    // A machine's own values given to the machine that replaces it: recorded.
-    moveMachine: (from: string, to: string) => void moved.push([from, to]),
-    bool: (key: string) => values[key] ?? false,
-    onChange: (fn: (changes: Change[]) => void) => {
-      subs.add(fn);
-      return () => subs.delete(fn);
-    },
-    set: (key: string, machine: string, value: boolean) => {
-      if (values[key] === value) return;
-      values[key] = value;
-      for (const fn of subs) fn([{ key, machine }]);
-    },
-  } as unknown as Settings;
-}
-
-/** An audit log in memory: its records parsed, and their lines. */
-export function memoryAudit() {
-  const lines: string[] = [];
-  const audit = auditLog((l) => void lines.push(l));
-  return {
-    audit,
-    lines,
-    records: () => lines.map((l) => JSON.parse(l) as Record<string, unknown>),
-    text: () => lines.join(''),
-  };
-}
 
 // Local file guards resolve these paths on disk. A temporary home avoids
 // macOS's automounted /home. Windows hubs use POSIX paths for remote nodes.
@@ -86,6 +67,7 @@ export const TEST_INFO: Info = {
 
 export interface FakeAgentOptions {
   info?: Info;
+  lost?: () => void;
   /** The ssh session the agent reports in its hello. */
   ssh?: string;
   /** Serves a stream the hub opened, after its header; hello is answered
@@ -104,13 +86,19 @@ export interface FakeAgent {
   kill(): void;
 }
 
-/** An agent in memory with a hub session to it. */
-export function fakeAgent(o: FakeAgentOptions = {}): FakeAgent {
-  const [a, b] = duplexPair();
-  const session = new Session(a);
-  const ys = new Yamux(b, false);
+function yamuxPair() {
+  const [client, peer] = duplexPair();
+  return { client, server: new Yamux(peer, false), kill: () => peer.destroy() };
+}
+
+/** Both transports serve the same agent protocol. */
+export function fakeAgent(
+  o: FakeAgentOptions = {},
+  pair: { client: Duplex | StreamMux; server: StreamMux; kill: () => void } = yamuxPair(),
+): FakeAgent {
+  const session = new Session(pair.client, undefined, o.lost);
   const headers: Header[] = [];
-  const serve = async (st: Stream) => {
+  const serve = async (st: MuxStream) => {
     const reader = new Reader(st);
     let h: Header;
     try {
@@ -137,7 +125,7 @@ export function fakeAgent(o: FakeAgentOptions = {}): FakeAgent {
   };
   void (async () => {
     for (;;) {
-      const st = await ys.accept().catch(() => null);
+      const st = await pair.server.accept().catch(() => null);
       if (!st) return;
       void serve(st);
     }
@@ -146,11 +134,11 @@ export function fakeAgent(o: FakeAgentOptions = {}): FakeAgent {
     session,
     headers,
     async open(h) {
-      const stream = await ys.open();
+      const stream = await pair.server.open();
       if (h) await writeLine(stream, h);
       return { stream, reader: new Reader(stream) };
     },
-    kill: () => b.destroy(),
+    kill: pair.kill,
   };
 }
 
@@ -166,11 +154,6 @@ export function agentDialer(o: FakeAgentOptions = {}): Dialer & { agents: FakeAg
   return Object.assign(dial, { agents });
 }
 
-/** A Dialer that fails at once; machines it serves never connect. */
-export const noDial: Dialer = async () => {
-  throw new Error('no dial in this test');
-};
-
 /** Runs something with a run(signal) until the returned stop is awaited. */
 export function running(r: { run(signal: AbortSignal): Promise<void> }): () => Promise<void> {
   const ac = new AbortController();
@@ -181,40 +164,16 @@ export function running(r: { run(signal: AbortSignal): Promise<void> }): () => P
   };
 }
 
-export const sshSpec = (id: string, target = id, label = id, enabled = true): Spec => ({ id, label, kind: 'ssh', target, enabled });
-export const localSpec = (label = 'local', enabled = true): Spec => ({ id: LOCAL_ID, label, kind: 'local', enabled });
-
-/** Machines over specs and a registry (in memory by default). */
-export function testMachines(
-  specs: readonly Spec[],
-  o: {
-    registry?: Registry;
-    dial?: Dialer;
-    logger?: Logger;
-    localSupported?: boolean;
-  } = {},
-): Machines {
-  return new Machines({
-    specs,
-    registry: o.registry ?? Registry.memory(),
-    dial: o.dial ?? noDial,
-    logger: o.logger ?? discard,
-    localSupported: o.localSupported ?? true,
-    timing: { backoffMinMs: 20, backoffMaxMs: 100, sessionRetryMs: 20, authRetryMs: 100, helloTimeoutMs: 2000 },
-    removeWaitMs: 2000,
-  });
-}
-
 export interface TestHubOptions {
-  features: readonly FeatureDef[];
+  host?: HubOptions['host'];
+  catalog: readonly (CatalogEntry | ExtensionPlugin)[];
+  extensionHost?: HubOptions['extensionHost'];
+  packages?: HubOptions['packages'];
   machines?: Machines;
-  /** Every user's level (admin by default). Ignored when grants is given. */
-  level?: Level;
-  /** Explicit grants table (overrides level). */
-  grants?: readonly Grant[];
   guard?: GuardOptions;
-  /** The booleans of the settings (fakeSettings). */
-  settings?: Record<string, boolean>;
+  /** Opt in to real feature stores beside an isolated settings file. */
+  storage?: { hubId: string; settingsPath: string };
+  settings?: Record<string, unknown>;
 }
 
 /** The Host and Origin of a remote desktop window's requests over hublink
@@ -224,9 +183,9 @@ export const TEST_HOST = `${SLUG}.localhost`;
 export const TEST_ORIGIN = `https://${TEST_HOST}`;
 
 /** How a test request reaches the hub: by default as a paired device over an
- * authenticated hublink session (deviceId, its address, its user's grants;
+ * authenticated hublink session (deviceId and address;
  * never on the hub's host), or, with desktop, as the desktop app's built-in
- * hub window (in process, always admin, on the hub's host). */
+ * hub window (in process, on the hub's host). */
 export interface RequestOptions {
   body?: string;
   origin?: string;
@@ -259,43 +218,71 @@ export function testPeer(r: RequestOptions = {}): Peer {
 }
 
 export interface TestHub {
+  readonly subjects?: ReadonlySet<string>;
   readonly hub: Hub;
-  readonly settings: Record<string, boolean>;
+  readonly settings: Settings;
   readonly audit: ReturnType<typeof memoryAudit>;
   /** Sends a request to the hub. */
   request(method: string, path: string, o?: RequestOptions): Promise<Response>;
 }
 
-/** A hub of features over machines that do not connect (the local
- * machine only by default), with its grants (access), which a test changes
- * while channels are open. */
+export function withDependencies(subjects: readonly CatalogEntry[]): CatalogEntry[] {
+  const selected = new Map<string, CatalogEntry>();
+  for (const subject of subjects) {
+    const { id } = subject.manifest;
+    if (selected.has(id)) throw Error('duplicate hub plugin: ' + id);
+    selected.set(id, subject);
+  }
+  let catalog: CatalogEntry[] | undefined;
+  for (const f of selected.values()) {
+    const { requires = [], uses = [] } = f.manifest.hub;
+    for (const id of [...requires, ...uses]) {
+      if (selected.has(id)) continue;
+      const provider = (catalog ??= builtins()).find((p) => p.manifest.id === id);
+      if (!provider) throw Error('missing plugin: ' + id);
+      selected.set(id, provider);
+    }
+  }
+  return [...selected.values()];
+}
+
 export function testHub(o: TestHubOptions): TestHub & {
-  access: Access;
-  setSetting(key: string, value: boolean): void;
-  /** The machines whose own settings moved to another id, as [from, to]. */
-  moved: [from: string, to: string][];
+  setSetting(key: string, value: unknown): Promise<void>;
 } {
   const audit = memoryAudit();
-  const settings = o.settings ?? {};
-  const moved: [string, string][] = [];
-  const store = fakeSettings(settings, moved);
-  const access = new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]);
+  const modules = new Map<string, { id: string; load(): Promise<ExtensionPlugin> }>();
+  const features = withDependencies(
+    o.catalog.map((subject) => {
+      if (!('activate' in subject)) return subject;
+      const { id } = subject.manifest;
+      modules.set(id, { id, load: async () => subject });
+      return { manifest: subject.manifest, declarations: () => subject.declarations(), extension: id };
+    }),
+  );
+  const store = new Settings(o.storage?.settingsPath, { catalog: catalogModules(features) });
+  store.load();
+  for (const [key, value] of Object.entries(o.settings ?? {})) store.set(key, '', value);
   const hub = createHub({
     guard: new Guard(o.guard),
     audit: audit.audit,
-    access,
     logger: discard,
     machines: o.machines ?? testMachines([localSpec()]),
     settings: store,
-    features: o.features,
+    hubId: o.storage?.hubId,
+    host: o.host,
+    catalog: features,
+    packages: o.packages,
+    extensionHost: o.extensionHost ?? (modules.size ? testExtensionHost(modules) : extensionHost),
   });
   return {
     hub,
-    access,
-    settings,
+    subjects: new Set(o.catalog.map((f) => f.manifest.id)),
+    settings: store,
     audit,
-    moved,
-    setSetting: (key, value) => store.set(key, '', value),
+    setSetting: (key, value) => {
+      store.set(key, '', value);
+      return hub.plugins.idle();
+    },
     request(method, path, r = {}) {
       const host = r.host ?? TEST_HOST;
       const headers = new Headers(r.headers);
@@ -321,18 +308,10 @@ export function mutatingRoutes(hub: Hub, writableGET: readonly string[] = []): s
   return [...out];
 }
 
-/** Checks each route that changes state (mutatingRoutes) of two hubs
- * built alike, one of them giving every user view only: a request from
- * another site is refused by the guard, and so is any request of a viewer,
- * with 403 forbidden, unless viewAllowed names the route. A viewer's read
- * (GET) of a route whose operation category is not one a viewer may use
- * (VIEW_OPERATIONS) is refused too. Path parameters are filled in with
- * machine, a machine both hubs have. Returns what is wrong, and the routes
- * that change state checked. */
+/** Cross-origin requests must never reach a state-changing route. */
 export async function checkGuarded(
   rw: TestHub,
-  viewer: TestHub,
-  o: { machine: string; writableGET?: readonly string[]; viewAllowed?: readonly string[] },
+  o: { machine: string; writableGET?: readonly string[] },
 ): Promise<{ problems: string[]; checked: string[] }> {
   const problems: string[] = [];
   const fill = (pattern: string) =>
@@ -340,9 +319,14 @@ export async function checkGuarded(
       .replace(/:id\b/g, o.machine)
       .replace(/:[A-Za-z_]+/g, 'x')
       .replace(/\*/g, 'x');
-  const checked = mutatingRoutes(rw.hub, o.writableGET);
-  for (const route of checked) {
+  await rw.hub.ready;
+  const checked: string[] = [];
+  const routes = mutatingRoutes(rw.hub, o.writableGET);
+  for (const route of routes) {
     const [m, pattern] = route.split(' ');
+    // Exercise every guard. A plugin's inventory includes only its own mounts.
+    const owner = rw.hub.http.routeOwners.get(route);
+    if (rw.subjects?.size === 0 || (owner && (!rw.subjects || rw.subjects.has(owner)))) checked.push(route);
     const method = m === 'ALL' ? 'POST' : m;
     const path = fill(pattern);
     const body = method === 'GET' || method === 'HEAD' ? undefined : '{}';
@@ -351,19 +335,6 @@ export async function checkGuarded(
       const text = await res.text();
       if (res.status !== 403 || !text.includes('origin not allowed')) problems.push(`${route} from ${origin}: ${res.status} ${text}`);
     }
-    if (o.viewAllowed?.includes(route)) continue;
-    const res = await viewer.request(method, path, { origin: TEST_ORIGIN, body });
-    const text = await res.text();
-    if (res.status !== 403 || !text.includes('"error":"forbidden"')) problems.push(`${route} for a viewer: ${res.status} ${text}`);
-  }
-  for (const r of viewer.hub.http.app.routes) {
-    if (r.method !== 'GET' || checked.includes(`GET ${r.path}`) || r.path.endsWith('*')) continue;
-    const path = fill(r.path);
-    const op = requestTarget('GET', path, viewer.hub.http.options.access).operation;
-    if (op !== undefined && VIEW_OPERATIONS.has(op)) continue;
-    const res = await viewer.request('GET', path, { origin: TEST_ORIGIN });
-    const text = await res.text();
-    if (res.status !== 403) problems.push(`GET ${r.path} (${op ?? 'no category'}) read by a viewer: ${res.status} ${text.slice(0, 200)}`);
   }
   return { problems, checked };
 }

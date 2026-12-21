@@ -23,6 +23,7 @@ export {
   MemoryIndexedDbDriver,
   MobileNamespaceStore,
   encodeNamespaceKey,
+  samePairing,
   type DirectEndpointRecord,
   type HubPairingRecord,
   type IsolatedSessionRecord,

@@ -1,0 +1,55 @@
+/* Settings › Dependencies (DependenciesPanel.tsx): a kit Card each for the
+   channel (its actions an ActionBar beside its title), the dependencies
+   and the doctor, the lists in the kit's Table, scrolled sideways as a
+   whole when the page is narrow. */
+.deps-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.deps-card {
+  gap: 10px;
+}
+.deps-card .settings-group,
+.deps-card .setting-desc {
+  margin: 0;
+}
+.deps-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.deps-card-head > .settings-group {
+  flex: none;
+}
+.deps-table {
+  overflow-x: auto;
+}
+.deps-table > .ui-collection {
+  min-width: 36rem;
+}
+/* A cell of two lines (a version and where else one comes from). */
+.deps-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 3px 0;
+}
+.deps-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+/* The hub's providers flow as text does, a badge after another. */
+.deps-providers > * {
+  margin-inline-end: 6px;
+}
+.deps-providers {
+  line-height: 2;
+}
+.deps-done {
+  color: var(--done);
+}

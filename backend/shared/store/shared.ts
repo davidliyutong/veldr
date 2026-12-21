@@ -1,3 +1,5 @@
+// @state shared-database | Owner process and database file identity | file replacement or schema migration | borrow a handle against the current file and version | release the connection after its last handle closes | SQLite schema and owner process
+// @state-input sqlite-connection | Borrowers share the layout of the underlying connection
 // Shared databases. The hub's database (hub.db, beside its settings
 // file) and a machine's (machine-<host>.db, hostFile, in the agent's data
 // directory) hold the state of several features of one owner. Such a
@@ -16,8 +18,9 @@
 // open connection.
 import * as fs from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { MODE_BITS, owned, sameFile } from './owner.ts';
-import { closeConn, DB, NewerError, open, type Conn } from './store.ts';
+import { sameFile } from '#shared/host/regular.ts';
+import { MODE_BITS, owned } from './owner.ts';
+import { closeConn, DB, NewerError, open, userVersion, type Conn } from './store.ts';
 
 /** The name of a machine's shared database in its agent's data directory,
  * which is kept per host (hostFile: ~/.<slug>[-<instance>]/machine-<host>.db).
@@ -96,11 +99,80 @@ export function openShared(path: string): DB {
   return handle(pool);
 }
 
-/** A new handle of p; read-only with newer when p's layout is newer. */
+/** Borrow one connection for a synchronous operation, including all the
+ * namespaces of a transaction. */
+export function withShared<T>(path: string, run: (db: DB) => T): T {
+  const db = openShared(path);
+  try {
+    return run(db);
+  } finally {
+    db.close();
+  }
+}
+
+/** A reader can opt into an older table shape it still understands. A
+ * newer layout may lack even the migrations that reader requires. */
+export function featureAccess(db: DB, feature: string, steps: readonly string[], minReadable = steps.length) {
+  try {
+    const version = db.migrate(feature, steps);
+    return { db, version, writable: true as const };
+  } catch (error) {
+    if (!(error instanceof NewerError) || error.version < minReadable) throw error;
+    return { db, version: error.version, writable: false as const, newer: error };
+  }
+}
+
+/** Long-lived callers own the returned handle. */
+export function openSharedFeature(path: string, feature: string, steps: readonly string[]) {
+  const db = openShared(path);
+  try {
+    return featureAccess(db, feature, steps);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** A synchronous operation borrows a handle. Report a newer schema once
+ * per owner, but check the current file and migration on every use. */
+export function sharedFeature(path: string, feature: string, steps: readonly string[], onNewer: (error: NewerError) => void) {
+  let warned = false;
+  return <T>(run: (db: DB, writable: boolean) => T): T =>
+    withShared(path, (db) => {
+      const handle = featureAccess(db, feature, steps);
+      if (!handle.writable && !warned) {
+        warned = true;
+        onNewer(handle.newer);
+      }
+      return run(db, handle.writable);
+    });
+}
+
+function newerLayout(version: number) {
+  return new NewerError(`layout ${version}, the code knows ${LAYOUT.length}`, version);
+}
+
+/** A connection can outlive another writer's layout upgrade. Once observed
+ * outside a transaction, protect all its handles, including existing ones.
+ * An uncommitted change inside a transaction could still be rolled back. */
+function writableLayout(conn: Conn): boolean {
+  if (conn.newer) return false;
+  const version = userVersion(conn.sqlite);
+  if (version === LAYOUT.length) return true;
+  if (version < LAYOUT.length) throw new Error('store: shared layout regressed while open');
+  if (!conn.depth) {
+    conn.sqlite.exec('PRAGMA query_only = 1');
+    conn.version = version;
+    conn.newer = newerLayout(version);
+  }
+  return false;
+}
+
 function handle(p: Pool): DB {
+  if (p.refs) writableLayout(p.conn);
+  else if (p.conn.newer) p.conn.newer = newerLayout(p.conn.version);
   p.refs++;
-  const newer = p.conn.readOnly ? new NewerError(`layout ${p.conn.version}, the code knows ${LAYOUT.length}`, p.conn.version) : undefined;
-  return new DB(p.conn, p, newer);
+  return new DB(p.conn, p);
 }
 
 /** Releases a handle of p, and closes p with its last handle. */
@@ -139,15 +211,17 @@ const VALID_FEATURE = /^[a-z][a-z0-9_]{0,31}$/;
 export function migrateFeature(db: DB, feature: string, steps: readonly string[]): number {
   if (!VALID_FEATURE.test(feature)) throw new Error(`store: bad feature name ${JSON.stringify(feature)}`);
   const n = steps.length;
-  const newer = (v: number) => new NewerError(`${feature} ${v}, the code knows ${n}`, v);
-  let version = featureVersion(db, feature);
-  if (version > n) throw newer(version);
-  if (db.readOnly) throw new NewerError('the database is read-only', version);
+  const current = () => {
+    const version = featureVersion(db, feature);
+    if (version > n) throw new NewerError(`${feature} ${version}, the code knows ${n}`, version);
+    if (!writableLayout(db.conn)) throw new NewerError('the database is read-only', version);
+    return version;
+  };
+  let version = current();
   if (version === n) return version;
   return db.update(() => {
     // Another connection may have migrated since the first look.
-    version = featureVersion(db, feature);
-    if (version > n) throw newer(version);
+    version = current();
     if (version === n) return version;
     for (let i = version; i < n; i++) {
       try {
@@ -168,5 +242,7 @@ export function migrateFeature(db: DB, feature: string, steps: readonly string[]
 
 function featureVersion(db: DB, feature: string): number {
   const row = db.get<{ version: number }>('SELECT version FROM store_features WHERE feature = ?', feature);
-  return row ? Number(row.version) : 0;
+  if (!row) return 0;
+  if (!Number.isSafeInteger(row.version) || row.version < 0) throw new Error(`store: invalid version for ${feature}`);
+  return row.version;
 }

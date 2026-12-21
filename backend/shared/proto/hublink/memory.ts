@@ -5,7 +5,7 @@
 //     deterministic stepping or per-lane async delays).
 //   - `bufferedAmount`-based backpressure with high/low watermarks & onDrain.
 //   - Optional `singlePipe` mode for testing the L1 single-pipe scheduler.
-import { LANE_CLASSES, MIN_MAX_MESSAGE, type Lane, type LaneClass, type Transport } from './transport';
+import { LaneReceiver, LANE_CLASSES, MIN_MAX_MESSAGE, type Lane, type LaneClass, type Transport } from './transport';
 
 export type MemorySide = 'client' | 'server';
 
@@ -66,19 +66,18 @@ interface LaneState {
   needsDrain: boolean;
   paused: boolean;
   scheduled: boolean;
-  messageHandler?: (msg: Uint8Array) => void;
-  readonly preHandler: Uint8Array[];
+  readonly inbox: LaneReceiver;
   readonly drainListeners: Set<() => void>;
 }
 
-function makeLaneState(): LaneState {
+function makeLaneState(overflow: () => void): LaneState {
   return {
     queue: [],
     buffered: 0,
     needsDrain: false,
     paused: false,
     scheduled: false,
-    preHandler: [],
+    inbox: new LaneReceiver(overflow),
     drainListeners: new Set(),
   };
 }
@@ -104,21 +103,12 @@ export function createMemoryTransportPair(opts: MemoryTransportOptions = {}): Me
     server: new Set(),
   };
 
-  // In singlePipe mode, all three lane keys share the 'control' state on each side.
-  const states: Record<MemorySide, Record<LaneClass, LaneState>> = {
-    client: singlePipe
-      ? (() => {
-          const shared = makeLaneState();
-          return { control: shared, events: shared, bulk: shared };
-        })()
-      : { control: makeLaneState(), events: makeLaneState(), bulk: makeLaneState() },
-    server: singlePipe
-      ? (() => {
-          const shared = makeLaneState();
-          return { control: shared, events: shared, bulk: shared };
-        })()
-      : { control: makeLaneState(), events: makeLaneState(), bulk: makeLaneState() },
+  const makeLanes = (): Record<LaneClass, LaneState> => {
+    const create = () => makeLaneState(() => closeBoth('pre_handler_overflow'));
+    const control = create();
+    return singlePipe ? { control, events: control, bulk: control } : { control, events: create(), bulk: create() };
   };
+  const states = { client: makeLanes(), server: makeLanes() };
 
   const otherSide = (side: MemorySide): MemorySide => (side === 'client' ? 'server' : 'client');
 
@@ -133,7 +123,7 @@ export function createMemoryTransportPair(opts: MemoryTransportOptions = {}): Me
         if (seen.has(st)) continue;
         seen.add(st);
         st.queue.length = 0;
-        st.preHandler.length = 0;
+        st.inbox.close();
         st.buffered = 0;
         st.drainListeners.clear();
       }
@@ -166,12 +156,7 @@ export function createMemoryTransportPair(opts: MemoryTransportOptions = {}): Me
     }
     if (msg === null || closed) return true;
 
-    const receiver = states[otherSide(from)][lane];
-    if (receiver.messageHandler) {
-      receiver.messageHandler(msg);
-    } else {
-      receiver.preHandler.push(msg);
-    }
+    states[otherSide(from)][lane].inbox.push(msg);
     return true;
   };
 
@@ -218,13 +203,7 @@ export function createMemoryTransportPair(opts: MemoryTransportOptions = {}): Me
         if (closed) return;
         st.drainListeners.add(fn);
       },
-      onMessage(fn: (msg: Uint8Array) => void): void {
-        st.messageHandler = fn;
-        if (closed) return;
-        while (st.preHandler.length > 0 && !closed && st.messageHandler) {
-          st.messageHandler(st.preHandler.shift()!);
-        }
-      },
+      onMessage: st.inbox.onMessage,
     };
   };
 

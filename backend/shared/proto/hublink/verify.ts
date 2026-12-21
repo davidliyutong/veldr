@@ -4,7 +4,7 @@
 // verify key from the 32-byte Noise IK handshake hash `h` using HKDF-SHA256.
 // The derived key is formatted as 64 lowercase hex characters — identical to
 // built-in mode's random verify key — so it feeds directly into
-// `backend/features/vault/desktop.ts` (`desktopOf`) and `desktop/src/relay.ts`.
+// `plugins/vault/hub/desktop.ts` (`desktopOf`) and `desktop/src/relay.ts`.
 import { hkdfSync } from 'node:crypto';
 import { HASH_LEN } from './crypto';
 

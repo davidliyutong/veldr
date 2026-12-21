@@ -11,6 +11,7 @@
 //     only when the user allows it. "permission <name> when <flag>" asks
 //     once the file $HOME/<flag> exists, so a test decides when.
 //   - "hold": a turn that keeps working until session/cancel.
+//   - "demo command": display the Playground's long command without running it.
 //   - "demo review": the fixed, rich conversation used by the screenshot generator.
 //   - anything else: "Echo #<n>: <text>", n counting the session's turns,
 //     which the session keeps across processes (session/resume), so a test
@@ -23,6 +24,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { type Json, type Message, type Obj, Requests, Signal, hasID, paramsOf, send, serve, str } from './lib';
+import { extractCollabMessageId, McpPool, parseAcpMcpServers, parseMcpDirective } from './mcp';
+import { sampleCommand } from '../../scripts/lib/playgroundSample.mjs';
 
 interface Session {
   sessionId: string;
@@ -30,6 +33,7 @@ interface Session {
   title?: string;
   turns: number;
   updatedAt: string;
+  lastCollabMsgId?: string;
 }
 
 if (process.argv[2] !== 'acp') {
@@ -48,6 +52,8 @@ try {
 const requests = new Requests(1);
 /** A session's running turn. */
 const cancels = new Map<string, Signal>();
+/** Spawned stdio MCP clients per session. */
+const mcpPool = new McpPool();
 
 const msg = (m: Record<string, unknown>) => send({ jsonrpc: '2.0', ...m });
 const reply = (id: Json | undefined, result: unknown) => msg({ id, result });
@@ -63,71 +69,78 @@ function newSessionID(): string {
   return `fake-${n}`;
 }
 
-serve((m: Message) => {
-  if (!m.method) {
-    // A response to one of ours.
-    requests.answer(m);
-    return;
-  }
-  const p = paramsOf(m);
-  switch (m.method) {
-    case 'initialize':
-      reply(m.id, {
-        protocolVersion: 1,
-        agentCapabilities: {
-          loadSession: true,
-          promptCapabilities: { image: false, audio: false, embeddedContext: true },
-          sessionCapabilities: { list: {}, resume: {} },
-        },
-        authMethods: [],
-        agentInfo: { name: 'Fake ACP agent', version: '1.0.0' },
-      });
-      break;
-    case 'session/new': {
-      const s: Session = { sessionId: newSessionID(), cwd: str(p, 'cwd'), turns: 0, updatedAt: '' };
-      save(s);
-      reply(m.id, { sessionId: s.sessionId, configOptions: configOptions('default') });
-      break;
+serve(
+  (m: Message) => {
+    if (!m.method) {
+      // A response to one of ours.
+      requests.answer(m);
+      return;
     }
-    case 'session/resume':
-    case 'session/load':
-      if (!load(str(p, 'sessionId'))) {
-        fail(m.id, -32002, 'session not found');
-        return;
+    const p = paramsOf(m);
+    switch (m.method) {
+      case 'initialize':
+        reply(m.id, {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: { image: false, audio: false, embeddedContext: true },
+            sessionCapabilities: { list: {}, resume: {} },
+          },
+          authMethods: [],
+          agentInfo: { name: 'Fake ACP agent', version: '1.0.0' },
+        });
+        break;
+      case 'session/new': {
+        const s: Session = { sessionId: newSessionID(), cwd: str(p, 'cwd'), turns: 0, updatedAt: '' };
+        save(s);
+        mcpPool.attach(s.sessionId, parseAcpMcpServers(p.mcpServers));
+        reply(m.id, { sessionId: s.sessionId, configOptions: configOptions('default') });
+        break;
       }
-      reply(m.id, { configOptions: configOptions('default') });
-      break;
-    case 'session/list':
-      reply(m.id, { sessions: list(str(p, 'cwd')) });
-      break;
-    case 'session/set_config_option':
-      reply(m.id, { configOptions: configOptions(str(p, 'configId') === 'mode' ? str(p, 'value') : 'default') });
-      break;
-    case 'session/cancel': {
-      const id = str(p, 'sessionId');
-      cancels.get(id)?.fire();
-      cancels.delete(id);
-      break;
+      case 'session/resume':
+      case 'session/load': {
+        const sid = str(p, 'sessionId');
+        if (!load(sid)) {
+          fail(m.id, -32002, 'session not found');
+          return;
+        }
+        mcpPool.attach(sid, parseAcpMcpServers(p.mcpServers));
+        reply(m.id, { configOptions: configOptions('default') });
+        break;
+      }
+      case 'session/list':
+        reply(m.id, { sessions: list(str(p, 'cwd')) });
+        break;
+      case 'session/set_config_option':
+        reply(m.id, { configOptions: configOptions(str(p, 'configId') === 'mode' ? str(p, 'value') : 'default') });
+        break;
+      case 'session/cancel': {
+        const id = str(p, 'sessionId');
+        cancels.get(id)?.fire();
+        cancels.delete(id);
+        break;
+      }
+      case 'session/prompt': {
+        const s = load(str(p, 'sessionId'));
+        if (!s) {
+          fail(m.id, -32002, 'session not found');
+          return;
+        }
+        let text = '';
+        for (const b of Array.isArray(p.prompt) ? p.prompt : []) {
+          if (b && typeof b === 'object' && !Array.isArray(b) && b.type === 'text' && typeof b.text === 'string') text += b.text;
+        }
+        const c = new Signal();
+        cancels.set(s.sessionId, c);
+        void turn(m.id, s, text.trim(), c);
+        break;
+      }
+      default:
+        if (hasID(m)) fail(m.id, -32601, 'method not found');
     }
-    case 'session/prompt': {
-      const s = load(str(p, 'sessionId'));
-      if (!s) {
-        fail(m.id, -32002, 'session not found');
-        return;
-      }
-      let text = '';
-      for (const b of Array.isArray(p.prompt) ? p.prompt : []) {
-        if (b && typeof b === 'object' && !Array.isArray(b) && b.type === 'text' && typeof b.text === 'string') text += b.text;
-      }
-      const c = new Signal();
-      cancels.set(s.sessionId, c);
-      void turn(m.id, s, text.trim(), c);
-      break;
-    }
-    default:
-      if (hasID(m)) fail(m.id, -32601, 'method not found');
-  }
-});
+  },
+  () => mcpPool.closeAll(),
+);
 
 const permissionPrompt = /^permission ([A-Za-z0-9._-]+)(?: when ([A-Za-z0-9._-]+))?$/;
 
@@ -140,8 +153,23 @@ async function turn(id: Json | undefined, s: Session, text: string, cancel: Sign
       s.title = text === 'demo review' ? 'Review training stability' : text;
       update(s.sessionId, { sessionUpdate: 'session_info_update', title: s.title });
     }
+    const incomingMsgId = extractCollabMessageId(text);
+    if (incomingMsgId) s.lastCollabMsgId = incomingMsgId;
+    const directive = parseMcpDirective(text, s.lastCollabMsgId);
     const mt = permissionPrompt.exec(text);
-    if (mt) {
+    if (directive) {
+      const client = mcpPool.get(s.sessionId, directive.server);
+      if (!client) {
+        say(`MCP[${directive.tool}] error: server "${directive.server}" not attached`);
+      } else {
+        const res = await client.callTool(directive.tool, directive.args, cancel);
+        if (res === undefined) {
+          stop = 'cancelled';
+          return;
+        }
+        say(`MCP[${directive.tool}]: ${res}`);
+      }
+    } else if (mt) {
       const name = mt[1];
       const flag = mt[2];
       if (flag && !(await waitFile(join(dirname(dir), flag), cancel))) {
@@ -201,10 +229,19 @@ async function turn(id: Json | undefined, s: Session, text: string, cancel: Sign
         await Promise.race([cancel.wait, new Promise((r) => setTimeout(r, 20))]);
       }
       if (cancel.fired) stop = 'cancelled';
-    } else if (text === 'hold') {
+    } else if (text === 'hold' || text.includes('[hold]')) {
       say('Holding until cancelled.');
       await cancel.wait;
       stop = 'cancelled';
+    } else if (text === 'demo command') {
+      update(s.sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: `call-${s.turns + 1}`,
+        title: 'Shell',
+        kind: 'execute',
+        status: 'completed',
+        rawInput: { command: sampleCommand() },
+      });
     } else if (text === 'demo review') {
       update(s.sessionId, {
         sessionUpdate: 'tool_call',
@@ -287,6 +324,7 @@ function save(s: Session): void {
   s.updatedAt = new Date().toISOString();
   const out: Record<string, unknown> = { sessionId: s.sessionId, cwd: s.cwd };
   if (s.title) out.title = s.title;
+  if (s.lastCollabMsgId) out.lastCollabMsgId = s.lastCollabMsgId;
   out.turns = s.turns;
   out.updatedAt = s.updatedAt;
   try {
@@ -307,6 +345,7 @@ function parse(text: string): Session | undefined {
       title: typeof v.title === 'string' && v.title ? v.title : undefined,
       turns: typeof v.turns === 'number' ? v.turns : 0,
       updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : '',
+      lastCollabMsgId: typeof v.lastCollabMsgId === 'string' && v.lastCollabMsgId ? v.lastCollabMsgId : undefined,
     };
   } catch {
     return undefined;

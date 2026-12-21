@@ -1,4 +1,4 @@
-// A terminal's page body: the desktop app's terminal emulator (web/src/vt:
+// A terminal's page body: the desktop app's terminal emulator (packages/terminal/src/vt:
 // Ghostty's libghostty-vt as WebAssembly, drawn with WebGL2, else Canvas 2D)
 // on the phone's stream of the terminal (terminal/link.ts), edge to edge in
 // the terminal palette, over the key bar (KeyBar.tsx). It is a chunk of its
@@ -17,19 +17,21 @@
 // its output itself: nothing of the app is drawn again for it. A view laid
 // over it (the coding agent's preview, ui/terminalPreview.tsx) may take the
 // whole screen, and the key bar with it.
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { hasMessage, t as webT } from '../../../web/src/i18n/index.ts';
-import { registerPane } from '../../../web/src/state/panes.ts';
-import { whenTermFont } from '../../../web/src/terminal/fonts.ts';
-import { ErrorState } from '../../../web/src/ui/States.tsx';
-import { loadVt } from '../../../web/src/vt/module.ts';
-import { TermPane } from '../../../web/src/vt/pane.ts';
-import { resetSharedWebGLHost } from '../../../web/src/vt/sharedCanvas.ts';
-import type { ThemeKind } from '../../../web/src/vt/appearance.ts';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { terminalClosedText } from '@workspace/session-i18n';
+import { registerPane } from '@workspace/terminal/panes';
+import { whenTermFont } from '@workspace/terminal/fonts';
+import { ErrorState } from '@workspace/ui/States';
+import { loadVt } from '@workspace/terminal/vt/module';
+import { TermPane } from '@workspace/terminal/vt/pane';
+import { resetSharedWebGLHost } from '@workspace/terminal/vt/sharedCanvas';
+import type { ThemeKind } from '@workspace/terminal/vt/appearance';
+import { useConnectionId } from '../app/context.ts';
 import { resolveTheme, useAppearance } from '../app/appearance.ts';
 import { t } from '../i18n/index.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { observesOnly, sessionKey, useMobileStore } from '../state/mobileStore.ts';
+import { clientScopeSignal } from '@workspace/client-core/clientScope';
+import { useMobileStore } from '../state/mobileStore.ts';
 import { phoneAppearance, SCROLLBACK_LINES, TERMINAL_FONT_PX } from '../terminal/appearance.ts';
 import { attachHistoryLines, clampFont, fitWidthFont, MAX_ZOOM, maxZoomFont, moreHistory, READABLE_FONT_PX } from '../terminal/fit.ts';
 import { installGestures } from '../terminal/gestures.ts';
@@ -37,7 +39,7 @@ import type { BarSendKey } from '../terminal/keybar.ts';
 import { barKeyInput, StickyModifiers } from '../terminal/keys.ts';
 import { PhoneTermLink } from '../terminal/link.ts';
 import { installSoftKeyboard } from '../terminal/softKeyboard.ts';
-import { getRememberedTerminalFont, setFitted, setRememberedTerminalFont, useTerminalView } from '../terminal/view.ts';
+import { getRememberedTerminalFont, setFitted, terminalViewKey, setRememberedTerminalFont, useTerminalView } from '../terminal/view.ts';
 import { errorText } from './errorText.ts';
 import { KeyBar } from './KeyBar.tsx';
 import { GestureHint, hintSeen } from './GestureHint.tsx';
@@ -152,7 +154,6 @@ class PhoneTerminal {
             fn(now);
           });
         },
-        viewOnly: () => observesOnly(useMobileStore.getState().levels, m),
         appKey: () => false,
         activate: () => {},
         linkContext: () => ({ m, pane: terminal }),
@@ -338,14 +339,16 @@ class PhoneTerminal {
     if (!prev || !this.o.ops.connected) return;
     this.expected = { ...prev, until: Date.now() + EXPECT_MS };
     try {
-      void this.o.ops.resizeTerminal(this.o.m, this.o.terminal, prev.cols, prev.rows).promise.then(
-        (r) => {
-          if (interactive && !this.disposed && !r.ok) this.o.onError(errorText(r.error));
-        },
-        (err: unknown) => {
-          if (interactive && !this.disposed) this.o.onError(errorText(err));
-        },
-      );
+      void this.o.ops
+        .call('terminal.resize', { machineId: this.o.m, terminal: this.o.terminal, cols: prev.cols, rows: prev.rows })
+        .promise.then(
+          (r) => {
+            if (interactive && !this.disposed && !r.ok) this.o.onError(errorText(r.error));
+          },
+          (err: unknown) => {
+            if (interactive && !this.disposed) this.o.onError(errorText(err));
+          },
+        );
     } catch (err) {
       if (interactive && !this.disposed) this.o.onError(errorText(err));
     }
@@ -476,13 +479,6 @@ class PhoneTerminal {
   }
 }
 
-/** How a program's terminal ended, in words (the web UI's). */
-function closedText(closed: { reason: string; code?: number }): string {
-  if (closed.code !== undefined) return webT('term.exitedCode', { code: closed.code });
-  const key = `term.closed.${closed.reason}`;
-  return hasMessage(key) ? webT(key) : webT('term.closed.other', { reason: closed.reason });
-}
-
 export interface TerminalScreenProps {
   readonly ops: MobileOpsClient;
   readonly machineId: string;
@@ -525,7 +521,8 @@ export function TerminalScreen({
   const mods = useMemo(() => new StickyModifiers(), []);
   const theme = useAppearance((s) => resolveTheme(s.appearance.theme, s.systemDark));
   const fontPx = useAppearance((s) => TERMINAL_FONT_PX[s.appearance.terminalFont]);
-  const key = sessionKey(machineId, terminal);
+  const visit = useMobileStore(() => clientScopeSignal());
+  const key = terminalViewKey(machineId, terminal);
   const fitted = useTerminalView((s) => !!s.fitted[key]);
   const [closed, setClosed] = useState<{ reason: string; code?: number }>();
   const [selection, setSelection] = useState<'shown' | 'copied' | 'failed'>();
@@ -535,6 +532,7 @@ export function TerminalScreen({
   live.current = { theme, fontPx, onError, onOverflow, onTyped };
 
   useEffect(() => {
+    if (visit.aborted) return;
     const ctl = new PhoneTerminal({
       ops,
       m: machineId,
@@ -566,14 +564,17 @@ export function TerminalScreen({
       openFind: () => {},
       screenText: () => pane.screenText(),
     });
-    return () => {
+    const close = () => {
+      visit.removeEventListener('abort', close);
       off();
       ctl.dispose();
       ctlRef.current = undefined;
       mods.reset();
-      setFitted(sessionKey(machineId, terminal), false);
+      setFitted(key, false);
     };
-  }, [ops, machineId, terminal, mods, attempt]);
+    visit.addEventListener('abort', close, { once: true });
+    return close;
+  }, [ops, machineId, terminal, mods, attempt, key, visit]);
 
   // Covered by a view that takes the whole screen (the agent's preview):
   // the terminal gives the keyboard up, so nothing typed goes to it unseen.
@@ -584,13 +585,27 @@ export function TerminalScreen({
   useEffect(() => ctlRef.current?.setFontPx(fontPx), [fontPx]);
   useEffect(() => ctlRef.current?.setSizing(fitted), [fitted, attempt]);
 
+  // A held key belongs to the original terminal and connection, even
+  // when a replacement link arrives before React paints a disabled bar.
+  const connection = useConnectionId(ops);
+  const press = useCallback(
+    (k: BarSendKey, repeat: boolean) => {
+      if (connection && ops.connectionId === connection && !visit.aborted) ctlRef.current?.key(k, repeat);
+    },
+    [ops, connection, visit, key, attempt],
+  );
+
   const paste = () => {
     if (!navigator.clipboard?.readText) {
       onError(t('terminal.pasteFailed'));
       return;
     }
+    const id = ops.connectionId;
+    const ctl = ctlRef.current;
     navigator.clipboard.readText().then(
-      (text) => text && ctlRef.current?.paste(text),
+      (text) => {
+        if (text && id && id === ops.connectionId && ctl === ctlRef.current) ctl?.paste(text);
+      },
       () => onError(t('terminal.pasteFailed')),
     );
   };
@@ -637,13 +652,11 @@ export function TerminalScreen({
         )}
         {selection && (
           <div className="m-term-selection" role="status">
-            <span>
-              {selection === 'copied' ? t('session.copied') : selection === 'failed' ? t('session.copyFailed') : t('terminal.selected')}
-            </span>
+            <span>{selection === 'copied' ? t('ui.copied') : selection === 'failed' ? t('ui.copyFailed') : t('terminal.selected')}</span>
             {selection !== 'copied' && (
               <>
                 <button type="button" className="sm" onClick={copySelection}>
-                  {t('terminal.copy')}
+                  {t('ui.copy')}
                 </button>
                 <button
                   type="button"
@@ -653,7 +666,7 @@ export function TerminalScreen({
                     setSelection(undefined);
                   }}
                 >
-                  {t('terminal.clearSelection')}
+                  {t('dialog.cancel')}
                 </button>
               </>
             )}
@@ -661,7 +674,7 @@ export function TerminalScreen({
         )}
         {closed && (
           <div className="m-term-ended" role="status">
-            {closedText(closed)}
+            {terminalClosedText(closed)}
           </div>
         )}
         {failed && (
@@ -680,8 +693,8 @@ export function TerminalScreen({
       {keys && (
         <KeyBar
           mods={mods}
-          disabled={!connected}
-          onKey={(k, repeat) => ctlRef.current?.key(k, repeat)}
+          disabled={!connected || !connection}
+          onKey={press}
           onAction={(action) => (action === 'paste' ? paste() : taRef.current?.blur())}
         />
       )}

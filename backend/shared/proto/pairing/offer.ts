@@ -9,7 +9,7 @@
 // parseQrPairingPayload); this is version 2. Fields a version 2 parser does
 // not know are dropped, so later additions stay optional.
 import { SLUG, validInstance } from '../../lib/brand';
-import { PAIR_DEVICE_CLASSES, normalizePairingCode, type PairDeviceClass } from '../hublink/pairing';
+import { isDeviceClass, normalizePairingCode, type DeviceClass } from '../../../../packages/hub-contract/src/pairing';
 
 export const PAIRING_OFFER_VERSION = 2;
 export const PAIRING_OFFER_TYPE = 'hublink-pair';
@@ -53,7 +53,7 @@ export interface PairingOffer {
   /** Epoch ms when the code stops pairing. */
   readonly exp: number;
   /** The device class the code pairs. */
-  readonly cls: PairDeviceClass;
+  readonly cls: DeviceClass;
   readonly wss?: readonly PairingOfferWss[];
   readonly ssh?: PairingOfferSsh;
 }
@@ -200,7 +200,7 @@ function checkOffer(raw: unknown): PairingOffer {
     throw invalid(`name must be 1 to ${MAX_OFFER_NAME} printable characters`);
   if (typeof raw.code !== 'string' || normalizePairingCode(raw.code) !== raw.code) throw invalid('code is not a normalized pairing code');
   if (typeof raw.exp !== 'number' || !Number.isSafeInteger(raw.exp) || raw.exp <= 0) throw invalid('exp must be epoch milliseconds');
-  if (!(PAIR_DEVICE_CLASSES as readonly unknown[]).includes(raw.cls)) throw invalid('cls must be desktop or mobile');
+  if (!isDeviceClass(raw.cls)) throw invalid('cls must be desktop or mobile');
   return {
     v: PAIRING_OFFER_VERSION,
     t: PAIRING_OFFER_TYPE,
@@ -209,7 +209,7 @@ function checkOffer(raw: unknown): PairingOffer {
     ...(raw.name !== undefined ? { name: raw.name } : {}),
     code: raw.code,
     exp: raw.exp,
-    cls: raw.cls as PairDeviceClass,
+    cls: raw.cls,
     ...(raw.wss !== undefined ? { wss: checkWss(raw.wss) } : {}),
     ...(raw.ssh !== undefined ? { ssh: checkSsh(raw.ssh) } : {}),
   };

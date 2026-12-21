@@ -1,3 +1,4 @@
+// @state cloud-directory | Account and registered hub | endpoint changes or a new generation | reread the directory record | preserve concurrent endpoint writes | Cloud directory database
 import type { SqlDatabase } from '../db/adapter';
 import { CloudError, type CloudServiceContext, type EndpointCandidate, type HubDirectoryRecord } from '../types';
 import { randomId } from './crypto';
@@ -7,6 +8,7 @@ export const MAX_HUBS_PER_ACCOUNT = 32;
 export const MAX_ENDPOINTS_PER_HUB = 16;
 
 interface HubRow {
+  registration_id?: string | null;
   hub_id: string;
   account_id: string;
   name: string;
@@ -15,6 +17,7 @@ interface HubRow {
   endpoints_json: string;
   version: string | null;
   online: number;
+  generation: number;
   last_seen_at: number;
   created_at: number;
   updated_at: number;
@@ -30,6 +33,7 @@ export function mapHubRow(row: HubRow): HubDirectoryRecord {
   }
   return {
     hubId: row.hub_id,
+    ...(row.registration_id ? { registrationId: row.registration_id } : {}),
     accountId: row.account_id,
     name: row.name,
     hubPubkey: row.hub_pubkey,
@@ -60,7 +64,7 @@ function validateHubId(raw: string): string {
 }
 
 export function validateEndpoints(endpoints: EndpointCandidate[] | undefined): EndpointCandidate[] {
-  if (!endpoints) return [];
+  if (endpoints == null) return [];
   if (!Array.isArray(endpoints) || endpoints.length > MAX_ENDPOINTS_PER_HUB) {
     throw new CloudError(400, 'invalid_endpoints', `Endpoints must be an array of at most ${MAX_ENDPOINTS_PER_HUB} candidates`);
   }
@@ -116,141 +120,175 @@ export async function getHubById(db: SqlDatabase, hubId: string): Promise<HubDir
   return row ? mapHubRow(row) : null;
 }
 
-/**
- * Registers or updates a Hub in the account's directory.
- * Publishing is strictly opt-in (defaults to false unless explicitly enabled).
- */
+export async function requireOwnedHub(db: SqlDatabase, accountId: string, hubId: string): Promise<HubDirectoryRecord> {
+  const hub = await getHubById(db, hubId);
+  if (!hub || hub.accountId !== accountId) {
+    throw new CloudError(404, 'hub_not_found', 'Hub not found');
+  }
+  return hub;
+}
+
+interface HubMetadata {
+  registrationId?: string;
+  accountId: string;
+  hubId: string;
+  endpoints?: EndpointCandidate[];
+  version?: string | null;
+}
+
+interface Registration {
+  name: string;
+  hubPubkey: string;
+}
+
+/** Only registration can create or retarget a row. Other changes must still
+ * match the registration read before the write. Omitted fields are resolved
+ * inside the statement, so concurrent edits of different columns compose. */
+async function writeHub(
+  ctx: CloudServiceContext,
+  input: HubMetadata,
+  published?: boolean,
+  registration?: Registration,
+): Promise<HubDirectoryRecord> {
+  const { db } = ctx;
+  const { accountId, hubId } = input;
+  const now = ctx.now();
+  const previous = await db.first<Pick<HubRow, 'account_id' | 'hub_pubkey' | 'created_at'>>(
+    'SELECT account_id, hub_pubkey, created_at FROM hub_directory WHERE hub_id = ?',
+    [hubId],
+  );
+  if (previous && previous.account_id !== accountId) throw new CloudError(403, 'hub_forbidden', 'Hub belongs to another account');
+
+  const endpoints = input.endpoints === undefined ? null : JSON.stringify(validateEndpoints(input.endpoints));
+  const version = input.version?.trim().slice(0, 64) || null;
+  const visible = published === undefined ? null : Number(published);
+  if (previous) {
+    const updated = await db.first<HubRow>(
+      `UPDATE hub_directory SET
+         name = COALESCE(?, name), hub_pubkey = COALESCE(?, hub_pubkey),
+         published = COALESCE(?, published), endpoints_json = COALESCE(?, endpoints_json),
+         version = CASE WHEN ? THEN ? ELSE version END,
+         last_seen_at = MAX(last_seen_at, ?), updated_at = MAX(updated_at, ?)
+       WHERE hub_id = ? AND account_id = ? AND hub_pubkey = ? AND created_at = ?
+         AND EXISTS (SELECT 1 FROM users WHERE id = hub_directory.account_id AND status = 'active')
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM hub_registrations r WHERE r.hub_id=hub_directory.hub_id AND r.id=?))
+         AND (? = hub_pubkey OR NOT EXISTS (SELECT 1 FROM hub_registrations r WHERE r.hub_id=hub_directory.hub_id))
+       RETURNING *`,
+      [
+        registration?.name ?? null,
+        registration?.hubPubkey ?? null,
+        visible,
+        endpoints,
+        Number(input.version !== undefined),
+        version,
+        now,
+        now,
+        hubId,
+        accountId,
+        previous.hub_pubkey,
+        previous.created_at,
+        input.registrationId ?? null,
+        input.registrationId ?? null,
+        registration?.hubPubkey ?? previous.hub_pubkey,
+      ],
+    );
+    if (!updated) throw new CloudError(404, 'hub_not_found', 'Hub not found');
+    return mapHubRow(updated);
+  }
+
+  if (!registration || input.registrationId) throw new CloudError(404, 'hub_not_found', 'Hub not found');
+  // The last free slot can be taken between two first registrations.
+  const inserted = await db.first<HubRow>(
+    `INSERT INTO hub_directory (
+       hub_id, account_id, name, hub_pubkey, published, endpoints_json, version, online, last_seen_at, created_at, updated_at
+     )
+     SELECT ?, id, ?, ?, ?, ?, ?, 0, ?, ?, ? FROM users
+     WHERE id = ? AND status = 'active'
+       AND (SELECT COUNT(*) FROM hub_directory WHERE account_id = ?) < ?
+     ON CONFLICT(hub_id) DO NOTHING
+     RETURNING *`,
+    [
+      hubId,
+      registration.name,
+      registration.hubPubkey,
+      visible ?? 0,
+      endpoints ?? '[]',
+      version,
+      now,
+      now,
+      now,
+      accountId,
+      accountId,
+      MAX_HUBS_PER_ACCOUNT,
+    ],
+  );
+  if (inserted) return mapHubRow(inserted);
+  const account = await db.first<{ count: number }>(
+    `SELECT (SELECT COUNT(*) FROM hub_directory WHERE account_id = users.id) AS count FROM users WHERE id = ? AND status = 'active'`,
+    [accountId],
+  );
+  if (!account) throw new CloudError(403, 'account_disabled', 'Account is disabled');
+  if (account.count >= MAX_HUBS_PER_ACCOUNT) throw new CloudError(429, 'hub_limit_reached', 'Maximum Hubs reached for account');
+  throw new CloudError(409, 'hub_changed', 'Hub registration changed');
+}
+
 export async function registerHub(
   ctx: CloudServiceContext,
-  input: {
-    accountId: string;
-    hubId?: string;
-    name: string;
-    hubPubkey: string;
-    published?: boolean;
-    endpoints?: EndpointCandidate[];
-    version?: string | null;
-  },
+  input: Omit<HubMetadata, 'hubId'> & Registration & { hubId?: string; published?: boolean },
 ): Promise<HubDirectoryRecord> {
-  const now = ctx.now();
   const hubId = input.hubId ? validateHubId(input.hubId) : randomId('hub');
   const name = sanitizeHubName(input.name);
   const hubPubkey = validatePublicKey(input.hubPubkey, 'hub_pubkey');
-  const endpoints = validateEndpoints(input.endpoints);
-  const version = input.version ? input.version.trim().slice(0, 64) : null;
+  return writeHub(ctx, { ...input, hubId }, input.published, { name, hubPubkey });
+}
 
-  const existing = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [hubId]);
-  if (existing) {
-    if (existing.account_id !== input.accountId) {
-      throw new CloudError(403, 'hub_forbidden', 'Hub belongs to another account');
-    }
-    const published = input.published !== undefined ? (input.published ? 1 : 0) : existing.published;
-    await ctx.db.run(
-      `UPDATE hub_directory
-       SET name = ?, hub_pubkey = ?, published = ?, endpoints_json = ?,
-           version = COALESCE(?, version), last_seen_at = ?, updated_at = ?
-       WHERE hub_id = ?`,
-      [name, hubPubkey, published, JSON.stringify(endpoints), version, now, now, hubId],
-    );
-    const updated = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [hubId]);
-    return mapHubRow(updated!);
-  }
+export function setHubPublished(ctx: CloudServiceContext, input: HubMetadata & { published: boolean }): Promise<HubDirectoryRecord> {
+  return writeHub(ctx, input, input.published);
+}
 
-  const countRow = await ctx.db.first<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM hub_directory WHERE account_id = ?', [input.accountId]);
-  if ((countRow?.cnt ?? 0) >= MAX_HUBS_PER_ACCOUNT) {
-    throw new CloudError(429, 'hub_limit_reached', 'Maximum Hubs reached for account');
-  }
+/** The legacy heartbeat cannot set online. Presence belongs to HubSignalingDO. */
+export function heartbeatHub(ctx: CloudServiceContext, input: HubMetadata & { online?: boolean }): Promise<HubDirectoryRecord> {
+  return writeHub(ctx, input);
+}
 
-  const published = input.published === true ? 1 : 0;
-  await ctx.db.run(
-    `INSERT INTO hub_directory (
-       hub_id, account_id, name, hub_pubkey, published, endpoints_json, version, online, last_seen_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-    [hubId, input.accountId, name, hubPubkey, published, JSON.stringify(endpoints), version, now, now, now],
+/** A restart can leave the DO and the directory at different generations.
+ * Allocate above both and recheck publication and ownership at admission. */
+export async function claimHubPresence(db: SqlDatabase, hubId: string, accountId: string, previous: number, now: number) {
+  const row = await db.first<{ generation: number }>(
+    `UPDATE hub_directory
+     SET online = 1, generation = MAX(generation, ?) + 1,
+         last_seen_at = MAX(last_seen_at, ?), updated_at = MAX(updated_at, ?)
+     WHERE hub_id = ? AND account_id = ? AND published = 1
+       AND EXISTS (SELECT 1 FROM users WHERE id = hub_directory.account_id AND status = 'active')
+     RETURNING generation`,
+    [previous, now, now, hubId, accountId],
   );
-  const inserted = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [hubId]);
-  return mapHubRow(inserted!);
+  return row?.generation;
 }
 
 /**
- * Enables or disables opt-in directory publication for a Hub.
+ * Conditionally marks a Hub offline only while `hub_directory.generation` still
+ * matches the disconnected connection's generation. Out-of-order closes after
+ * an immediate reconnect match zero rows and leave the newer connection online.
  */
-export async function setHubPublished(
-  ctx: CloudServiceContext,
-  input: {
-    accountId: string;
-    hubId: string;
-    published: boolean;
-    endpoints?: EndpointCandidate[];
-    version?: string | null;
-  },
-): Promise<HubDirectoryRecord> {
-  const now = ctx.now();
-  const existing = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [input.hubId]);
-  if (!existing) {
-    throw new CloudError(404, 'hub_not_found', 'Hub not found');
-  }
-  if (existing.account_id !== input.accountId) {
-    throw new CloudError(403, 'hub_forbidden', 'Hub belongs to another account');
-  }
-
-  const endpointsJson = input.endpoints !== undefined ? JSON.stringify(validateEndpoints(input.endpoints)) : existing.endpoints_json;
-  const version = input.version !== undefined ? (input.version ? input.version.trim().slice(0, 64) : null) : existing.version;
-
-  await ctx.db.run(
+export async function setHubOfflineIfGeneration(db: SqlDatabase, hubId: string, generation: number, now: number): Promise<boolean> {
+  const res = await db.run(
     `UPDATE hub_directory
-     SET published = ?, endpoints_json = ?, version = ?, last_seen_at = ?, updated_at = ?
-     WHERE hub_id = ?`,
-    [input.published ? 1 : 0, endpointsJson, version, now, now, input.hubId],
+     SET online = 0, updated_at = MAX(updated_at, ?)
+     WHERE hub_id = ? AND generation = ? AND online = 1`,
+    [now, hubId, generation],
   );
-  const updated = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [input.hubId]);
-  return mapHubRow(updated!);
-}
-
-/**
- * Updates Hub presence timestamp and optional endpoints/version.
- */
-export async function heartbeatHub(
-  ctx: CloudServiceContext,
-  input: {
-    accountId: string;
-    hubId: string;
-    online?: boolean;
-    endpoints?: EndpointCandidate[];
-    version?: string | null;
-  },
-): Promise<HubDirectoryRecord> {
-  const now = ctx.now();
-  const existing = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [input.hubId]);
-  if (!existing) {
-    throw new CloudError(404, 'hub_not_found', 'Hub not found');
-  }
-  if (existing.account_id !== input.accountId) {
-    throw new CloudError(403, 'hub_forbidden', 'Hub belongs to another account');
-  }
-  const endpointsJson = input.endpoints !== undefined ? JSON.stringify(validateEndpoints(input.endpoints)) : existing.endpoints_json;
-  const version = input.version !== undefined ? (input.version ? input.version.trim().slice(0, 64) : null) : existing.version;
-  const online = input.online !== undefined ? (input.online ? 1 : 0) : 1;
-
-  await ctx.db.run(
-    `UPDATE hub_directory
-     SET online = ?, endpoints_json = ?, version = ?, last_seen_at = ?, updated_at = ?
-     WHERE hub_id = ?`,
-    [online, endpointsJson, version, now, now, input.hubId],
-  );
-  const updated = await ctx.db.first<HubRow>('SELECT * FROM hub_directory WHERE hub_id = ?', [input.hubId]);
-  return mapHubRow(updated!);
-}
-
-export async function setHubOnlinePresence(db: SqlDatabase, hubId: string, online: boolean, now: number): Promise<void> {
-  await db.run('UPDATE hub_directory SET online = ?, last_seen_at = ?, updated_at = ? WHERE hub_id = ?', [online ? 1 : 0, now, now, hubId]);
+  return res.changes > 0;
 }
 
 /**
  * Lists all Hubs owned by the account (including unpublished ones for management).
  */
 export async function listOwnedHubs(ctx: CloudServiceContext, accountId: string): Promise<HubDirectoryRecord[]> {
-  const rows = await ctx.db.all<HubRow>('SELECT * FROM hub_directory WHERE account_id = ? ORDER BY updated_at DESC', [accountId]);
+  const rows = await ctx.db.all<HubRow>(
+    'SELECT h.*,r.id AS registration_id FROM hub_directory h LEFT JOIN hub_registrations r ON r.hub_id=h.hub_id WHERE h.account_id = ? ORDER BY h.updated_at DESC',
+    [accountId],
+  );
   return rows.map(mapHubRow);
 }
 

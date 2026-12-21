@@ -1,14 +1,24 @@
 // Shared types, constants, and key/address validation helpers for desktop remote Hubs.
-import type { ChannelClient } from '../../../backend/hosts/desktop/bridge';
-import { PAIRING_CODE_CAPABILITY, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
+import type { ChannelClient } from '../../../backend/shared/proto/hublink/bridge';
+import type { RemoteSessionSnapshot } from '../remoteRouter';
+import {
+  BROWSER_CONTROL_CAPABILITY,
+  FORWARD_CAPABILITY,
+  PAIRING_REQUEST_CAPABILITY,
+  VAULT_PROOF_CAPABILITY,
+  SAVE_PRECONDITIONS_CAPABILITY,
+  type HublinkSession,
+  type Transport,
+} from '../../../backend/shared/proto/hublink/index';
+import { PAIRING_CODE_CAPABILITY } from '../../../backend/shared/proto/pairing/request';
 import {
   CONTRACT_LIMITS,
   type HubAddress,
-  type HubConnectionState,
+  type PartitionEvidence,
   type HubPairProgress,
   type HubStatusEvent,
   type KnownHubAddress,
-} from '../../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 import type { OfferPairingDeps } from '../hubPairing';
 import type { Prepared, SafeStorage } from '../unlockStore';
 
@@ -16,11 +26,12 @@ export const DEVICE_KEY_FILE = 'device-key.json';
 export const HUBS_FILE = 'hubs.json';
 export const MAX_PAIRED_HUBS = CONTRACT_LIMITS.maxHubs;
 export const CLIENT_HUBLINK_CAPS = [
-  'forward.stream',
-  'pairing.request',
+  FORWARD_CAPABILITY,
+  PAIRING_REQUEST_CAPABILITY,
   PAIRING_CODE_CAPABILITY,
-  'vault.proof',
-  'browser.control',
+  VAULT_PROOF_CAPABILITY,
+  BROWSER_CONTROL_CAPABILITY,
+  SAVE_PRECONDITIONS_CAPABILITY,
 ] as const;
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
@@ -120,13 +131,21 @@ export type HubTransportDialer = (
 /** Timing of pairing by code (hubPairing.ts defaults; tests shorten them). */
 export type OfferPairingTiming = Pick<OfferPairingDeps, 'wssTimeoutMs' | 'submitTimeoutMs' | 'retryMinMs' | 'retryMaxMs' | 'now'>;
 
+export type { PartitionEvidence };
+export type CatalogStatus = PartitionEvidence['catalog'];
+export type PartitionOutcome = PartitionEvidence['outcome'];
+
 export interface RemoteHubManagerOptions {
+  readonly onPartitionDecision?: (decision: PartitionEvidence) => void;
   readonly userDataDir: string;
   readonly safeStorage: SafeStorage;
   readonly appVersion: string;
   readonly platform?: string;
   readonly controlDir?: string;
   readonly defaultDeviceName?: string;
+  readonly rtcBin?: string;
+  readonly cloudNetwork?: Parameters<typeof import('../../../backend/shared/cloud/http').cloudNetwork>[0];
+  readonly localHub?: (path: string, init?: RequestInit) => Promise<Response>;
   readonly prepareKeychain?: () => Promise<Prepared>;
   readonly runSshPair?: SshPairRunner;
   readonly dialTransport?: HubTransportDialer;
@@ -141,7 +160,7 @@ export interface RemoteHubManagerOptions {
   readonly onConnected?: (hubId: string, session: HublinkSession, deviceId?: string) => void;
   /** Called on transient disconnect (listeners for remote forwards stay open!). */
   readonly onDisconnected?: (hubId: string, reason: string) => void;
-  /** Called when device is revoked or user disabled (remote forwards MUST close immediately!). */
+  /** Called when a device is revoked (remote forwards MUST close immediately!). */
   readonly onRevoked?: (hubId: string, reason: string) => void;
   /** Called when a paired hub is deleted (close forwards, switch windows back to local, etc.).
    * Awaited before clearing and deleting the hub's session partition directory. */
@@ -159,17 +178,38 @@ export interface RemoteHubManagerOptions {
   readonly resumeProbeTimeoutMs?: number;
 }
 
-export interface HubRuntime {
-  state: HubConnectionState;
-  session?: HublinkSession;
-  connecting?: Promise<import('../remoteRouter').RemoteSessionSnapshot>;
-  wsChannel?: ChannelClient;
-  stopKeepAlive?: () => void;
-  reconnectTimer?: ReturnType<typeof setTimeout>;
-  backoffMs: number;
+export type HubOffline = (
+  | { readonly state: 'disconnected' | 'error'; retry?: ReturnType<typeof setTimeout> }
+  | { readonly state: 'pairing' | 'revoked' | 'upgrade_required' | 'key_mismatch' }
+) & {
   error?: string;
   errorCode?: string;
-  stderr: string;
+  stderr?: string;
+};
+
+export interface HubAttempt {
+  readonly state: 'connecting';
+  readonly controller: AbortController;
+  readonly task: Promise<RemoteSessionSnapshot>;
+  readonly finish: (result: RemoteSessionSnapshot) => void;
+  transport?: Transport;
+  stderr?: string;
+}
+
+export interface HubLink {
+  readonly state: 'connected';
+  readonly session: HublinkSession;
+  stderr?: string;
+  stopKeepAlive?: () => void;
+  channel?: ChannelClient;
+}
+
+export type HubConnection = HubOffline | HubAttempt | HubLink | { readonly state: 'removing'; readonly session?: HublinkSession };
+
+export interface HubRuntime {
+  readonly id: string;
+  connection: HubConnection;
+  backoffMs: number;
   /** Windows currently attached to this hub (keeps session connected even if notifications=false). */
-  attachedWindows: Set<string>;
+  readonly attachedWindows: Set<string>;
 }

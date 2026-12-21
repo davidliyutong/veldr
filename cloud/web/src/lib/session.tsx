@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { api, ApiError, onUnauthorized, type ServerInfo, type User } from '../api/index.ts';
 import { APP_NAME } from '../brand.ts';
 import { useI18n } from '../i18n/index.tsx';
-import { ErrorState, LoadingState } from '../../../../web/src/ui/States.tsx';
+import { ErrorState, LoadingState } from '@workspace/ui/States';
 
 export interface SessionContextValue {
   info: ServerInfo;
@@ -16,7 +16,7 @@ export interface SessionContextValue {
 const SessionContext = createContext<SessionContextValue | null>(null);
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const { t, errMsg } = useI18n();
+  const { errMsg } = useI18n();
   const [info, setInfo] = useState<ServerInfo | null>(null);
   const [user, setUserState] = useState<User | null>(null);
   const [mfaPending, setMfaPending] = useState(false);
@@ -86,7 +86,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             setBootError(null);
             refresh().catch(setBootError);
           }}
-          retryLabel={t('common.retry')}
         >
           {errMsg(bootError)}
         </ErrorState>
@@ -97,7 +96,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   if (!value) {
     return (
       <div className="portal-boot">
-        <LoadingState>{t('common.loading')}</LoadingState>
+        <LoadingState />
       </div>
     );
   }

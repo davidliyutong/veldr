@@ -9,7 +9,8 @@ import { NodeOp, Op, newer, readLine, writeLine, type Header, type NodeInfo } fr
 import { extended } from '#shared/testdata/extended.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
 import type { Agent } from './agent.ts';
-import { dialNodeSocket, nodeSocket, stopNodes } from './dial.ts';
+import { dialNodeSocket, nodeSocket } from '#shared/host/nodedial.ts';
+import { stopNodes } from './dial.ts';
 import { nodeWatchHooks, runNode, type NodeOptions } from './node.ts';
 import { until, withHome } from './testing.ts';
 

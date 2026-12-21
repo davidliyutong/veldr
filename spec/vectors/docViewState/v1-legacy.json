@@ -1,5 +1,5 @@
 {
-  "note": "Legacy v1 Tier 2 localStorage envelope written by the pre-refactor monolithic DocViewStateStore (web/src/lib/docViewState.ts before defineDocViewKind). Every valid entry across code, markdown, pdf, and preview must hydrate accurately; every corrupt or tampered entry must be rejected safely without affecting valid neighbors.",
+  "note": "Legacy v1 Tier 2 localStorage envelope written by the pre-refactor monolithic DocViewStateStore (renderer/src/lib/docViewState.ts before defineDocViewKind). Every valid entry across code, markdown, pdf, and preview must hydrate accurately; every corrupt or tampered entry must be rejected safely without affecting valid neighbors.",
   "namespace": "docViewState",
   "envelope": {
     "v": 1,

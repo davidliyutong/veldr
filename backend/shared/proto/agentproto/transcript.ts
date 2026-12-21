@@ -73,9 +73,6 @@ export const transcriptSeq = (offset: number, index: number): number => offset *
 /** Byte offset (or DB record index) part of a transcript cursor. */
 export const seqOffset = (seq: number): number => Math.floor(seq / TranscriptLimits.maxLineEvents);
 
-/** Event index within the line at seqOffset(seq). */
-export const seqIndex = (seq: number): number => seq % TranscriptLimits.maxLineEvents;
-
 /** One event of a transcript, made from its line alone. */
 export interface TranscriptEvent {
   /** Cursor of this event when returned by transcript tailing; omitted in standalone frames. */
@@ -123,11 +120,6 @@ export interface TranscriptTail {
   /** Error code when the transcript could not be read (never a path or prose). */
   code?: string;
   events: TranscriptEvent[];
-}
-
-export interface TailRequest {
-  refs: TranscriptRef[];
-  waitMs?: number;
 }
 
 export interface TailReply {

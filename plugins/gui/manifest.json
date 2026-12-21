@@ -1,0 +1,17 @@
+{
+  "id": "gui",
+  "order": 12,
+  "ui": "lazy",
+  "hub": {
+    "toggle": false,
+    "requires": [
+      "terminals"
+    ],
+    "uses": [
+      "chat"
+    ]
+  },
+  "operation": "gui",
+  "machine": "options",
+  "machineOrder": 180
+}

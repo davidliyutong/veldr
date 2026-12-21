@@ -11,6 +11,7 @@ import { AgentError, closeStream, replyTimeoutMs, type AgentStream } from './mac
  * transport 502, not_found 404, any other code 400. */
 export function statusOf(code: string): number {
   switch (code) {
+    case 'plugin_not_installed':
     case 'offline':
       return 409;
     case 'transport':
@@ -37,6 +38,7 @@ function failOf(e: unknown): Fail {
 }
 
 export interface CallOptions {
+  taskTrace?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -56,6 +58,8 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
 ): Promise<{ result: ResultOf<P['actions'][K]>; conn: AgentStream }> {
   const def: Action = proto.actions[action];
   const h: Header = { op: Op.Plugin, plugin: proto.id, action };
+  if (proto.packageDigest) h.digest = proto.packageDigest;
+  if (opts.taskTrace) h.task_trace = opts.taskTrace;
   let body: Uint8Array | undefined;
   const encoded = Buffer.from(JSON.stringify(def.params.parse(params)));
   if (encoded.length > MAX_BODY) throw new Fail('too_large', 400, `params of ${encoded.length} bytes`);
@@ -67,7 +71,14 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
   let conn: AgentStream;
   let raw: unknown;
   try {
-    const r = await m.open(h, { signal: opts.signal, timeoutMs: opts.timeoutMs ?? def.timeoutMs, body });
+    // Pin package admission and execution to one transport. A transparent
+    // reconnect or QUIC handoff must negotiate its own inventory.
+    const session = proto.packageDigest ? m.live() : undefined;
+    if (session) {
+      await session.packages.ready(proto.id, proto.packageDigest!, opts.signal);
+      if (session.retired.aborted || m.live() !== session) throw new Fail('offline', 409);
+    }
+    const r = await (session ?? m).open(h, { signal: opts.signal, timeoutMs: opts.timeoutMs ?? def.timeoutMs, body });
     conn = r.conn;
     raw = r.reply.plugin;
     // The stream ends with the caller's signal, also after the reply.
@@ -104,16 +115,18 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
   return { result: parsed.data as ResultOf<P['actions'][K]>, conn };
 }
 
-/** Runs a non-streaming action and returns its result. */
-export async function call<P extends Protocol, K extends keyof P['actions'] & string>(
-  m: Machine,
+export type MachineCall<M> = <P extends Protocol, K extends keyof P['actions'] & string>(
+  m: M,
   proto: P,
   action: K,
   params: z.input<P['actions'][K]['params']>,
-  opts: CallOptions = {},
-): Promise<ResultOf<P['actions'][K]>> {
+  opts?: CallOptions,
+) => Promise<ResultOf<P['actions'][K]>>;
+
+/** Runs a non-streaming action and returns its result. */
+export const call: MachineCall<Machine> = async (m, proto, action, params, opts = {}) => {
   const { result, conn } = await open(m, proto, action, params, opts);
   conn.reader.release();
   closeStream(conn.stream);
   return result;
-}
+};

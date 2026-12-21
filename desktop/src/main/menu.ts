@@ -5,7 +5,9 @@ import { channels } from '../bridge';
 import { DETACHED_COMMANDS, menuDisabledFor } from '../detached';
 import { menuCommands, menuTemplate } from '../menu';
 import { translateFor } from './prefs';
-import { detachedForWindow, type MainState } from './state';
+import { detachedForWindow, MAIN_WINDOW_ID, type MainState } from './state';
+
+const mainDisabled = (state: MainState) => state.windows.get(MAIN_WINDOW_ID)?.disabledCommands ?? new Set<string>();
 
 /** A command of the menu, for the focused app window's page. In a detached tab
  * window, pane/find/zoom/palette commands act on that window and tab.close
@@ -18,8 +20,9 @@ export function runMenuCommand(state: MainState, command: string, focused: BaseW
       det.win.close();
       return;
     }
+    if (menuDisabledFor([command], mainDisabled(state), true, det.disabledCommands).has(command)) return;
     if (DETACHED_COMMANDS.has(command)) {
-      det.win.webContents.send(channels.command, command);
+      state.mainWindow?.webContents.send(channels.command, command, det.id);
       return;
     }
   }
@@ -34,7 +37,8 @@ export function runMenuCommand(state: MainState, command: string, focused: BaseW
 
 export function effectiveDisabled(state: MainState): Set<string> {
   const focused = BrowserWindow.getFocusedWindow() ?? undefined;
-  return menuDisabledFor(menuCommands(), state.mainDisabled, !!detachedForWindow(state, focused));
+  const entry = detachedForWindow(state, focused);
+  return menuDisabledFor(menuCommands(), mainDisabled(state), !!entry, entry?.disabledCommands);
 }
 
 export function syncMenuEnabled(state: MainState): void {
@@ -57,10 +61,4 @@ export function buildAppMenu(state: MainState, showMain: () => void): void {
     effectiveDisabled(state),
   );
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
-}
-
-/** Disables the menu items of the commands the main page says cannot run now. */
-export function applyDisabled(state: MainState, next: Set<string>): void {
-  state.mainDisabled = next;
-  syncMenuEnabled(state);
 }

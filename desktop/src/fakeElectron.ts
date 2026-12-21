@@ -3,7 +3,7 @@
 // their path.
 
 export const exposed: Record<string, unknown> = {};
-export const sent: Array<{ channel: string; value: unknown }> = [];
+export const sent: Array<{ channel: string; value: unknown; extra?: unknown[] }> = [];
 
 /** Files the stand-in treats as on disk, with their paths. */
 export const onDisk = new Map<unknown, string>();
@@ -20,12 +20,12 @@ export const contextBridge = {
   },
 };
 
-type Listener = (event: unknown, value: unknown) => void;
+type Listener = (event: unknown, value: unknown, ...extra: unknown[]) => void;
 const listeners = new Map<string, Set<Listener>>();
 
 /** Delivers value on channel as the main process would, with ports. */
-export function receive(channel: string, value: unknown, ports: unknown[] = []) {
-  for (const l of listeners.get(channel) ?? []) l({ ports }, value);
+export function receive(channel: string, value: unknown, ports: unknown[] = [], ...extra: unknown[]) {
+  for (const l of listeners.get(channel) ?? []) l({ ports }, value, ...extra);
 }
 
 /** What the stand-in's invoke got, and the answers it gives by channel (an
@@ -40,8 +40,8 @@ export const ipcRenderer = {
     if (answer instanceof Error) throw answer;
     return answer;
   },
-  send(channel: string, value?: unknown) {
-    sent.push({ channel, value });
+  send(channel: string, value?: unknown, ...extra: unknown[]) {
+    sent.push({ channel, value, ...(extra.length ? { extra } : {}) });
   },
   on(channel: string, listener: Listener) {
     if (!listeners.has(channel)) listeners.set(channel, new Set());

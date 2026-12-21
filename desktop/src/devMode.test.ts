@@ -14,6 +14,7 @@ import {
   resolveDevMode,
   viteAssets,
   watchBackendSources,
+  isPluginServerSource,
   type CommandLineLike,
   type RestartableHub,
   type WindowRef,
@@ -209,8 +210,8 @@ test("viteAssets answers a window's static files from Vite with the dev CSP, at 
   const fakeFetch = async (req: Request): Promise<Response> => {
     fetched.push(req);
     const u = new URL(req.url);
-    if (u.pathname === '/not-modified') return new Response(null, { status: 304, headers: { ETag: '"v1"' } });
-    if (u.pathname === '/redir') return new Response(null, { status: 302, headers: { Location: `${viteOrigin}/next` } });
+    if (u.pathname === '/assets/not-modified') return new Response(null, { status: 304, headers: { ETag: '"v1"' } });
+    if (u.pathname === '/assets/redir') return new Response(null, { status: 302, headers: { Location: `${viteOrigin}/next` } });
     return new Response('<html>vite</html>', {
       status: 200,
       headers: { 'Content-Type': 'text/html', 'Content-Encoding': 'gzip', 'Content-Length': '999' },
@@ -233,16 +234,16 @@ test("viteAssets answers a window's static files from Vite with the dev CSP, at 
   assert.equal(indexRes.headers.get('Content-Length'), null);
 
   // 304 null-body status does not throw and preserves ETag.
-  const res304 = await proxy(makeReq('/not-modified', APP_ORIGIN), fakeFetch);
+  const res304 = await proxy(makeReq('/assets/not-modified', APP_ORIGIN), fakeFetch);
   assert.equal(res304?.status, 304);
   assert.equal(res304?.headers.get('ETag'), '"v1"');
 
   // Redirect Location pointing to Vite is rewritten to the window's origin.
-  const redir = await proxy(makeReq('/redir', APP_ORIGIN), fakeFetch);
+  const redir = await proxy(makeReq('/assets/redir', APP_ORIGIN), fakeFetch);
   assert.equal(redir?.status, 302);
   assert.equal(redir?.headers.get('Location'), `${APP_ORIGIN}/next`);
   const hubOrigin = remoteHubOrigin('h1');
-  const remoteRedir = await proxy(makeReq('/redir', hubOrigin, hubOrigin), fakeFetch, hubOrigin);
+  const remoteRedir = await proxy(makeReq('/assets/redir', hubOrigin, hubOrigin), fakeFetch, hubOrigin);
   assert.equal(remoteRedir.headers.get('Location'), `${hubOrigin}/next`);
 
   // Foreign or opaque initiator origins are rejected with 403 before contacting Vite.
@@ -258,6 +259,19 @@ test("viteAssets answers a window's static files from Vite with the dev CSP, at 
     throw new Error('ECONNREFUSED');
   });
   assert.equal(down?.status, 503);
+});
+
+test('server plugin sources restart the development hub and UI edits stay with Vite', () => {
+  for (const file of [
+    'chat/hub/index.ts',
+    'usage/shared/providers.ts',
+    'git/protocol.ts',
+    'gui\\machine\\index.ts',
+    'agents/machine/detect/manifests/pi.toml',
+  ])
+    assert.equal(isPluginServerSource(file), true, file);
+  for (const file of ['chat/ui/index.ts', 'ai/ui/manifest.ts', 'git/manifest.json', 'vault/hub/store.test.ts'])
+    assert.equal(isPluginServerSource(file), false, file);
 });
 
 test('isBackendSourceFile and watchBackendSources filter backend runtime sources', () => {

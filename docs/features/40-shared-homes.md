@@ -28,7 +28,7 @@ Releases before the id named per-host files and directories with the host's key,
 
 - The entries of this machine are the one named with its id and those named with a key it had under any name (the hash ends them all); another host's never match.
 - None: a new one, named with the id. One: that one, under the name it has; nothing is renamed, since a node, chat host or terminal core of an earlier release may hold it open (a renamed database would get a write-ahead log under the old name).
-- Several: the one written last. The others stay untouched and are logged when the hub starts: nothing merges them, since their rows contradict each other (grants, paired devices), and the user chooses by moving files ([deployment](../deployment.md#files)). Pruning skips them.
+- Several: the one written last. The others stay untouched and are logged when the hub starts: nothing merges them, since their rows contradict each other (for example, paired devices), and the user chooses by moving files ([deployment](../deployment.md#files)). Pruning skips them.
 - The hub takes the locks of all of this machine's names, so a hub of an earlier release and one of this build never run side by side on one host, whichever starts first.
 
 ## Invariants

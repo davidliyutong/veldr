@@ -4,7 +4,7 @@
 // Every yamux stream starts with one JSON header line written by the
 // opener, answered by one JSON reply line. After a successful reply the
 // stream carries op-specific raw bytes (a socket pipe, file contents…).
-import type { Readable, Writable } from 'node:stream';
+import type { Writable } from 'node:stream';
 import { EOFError, Reader, write, writeLine } from '#shared/lib/streamio.ts';
 import type { OpenProbe } from './open.ts';
 import type { VaultProcess } from './vault.ts';
@@ -96,6 +96,8 @@ export const Op = {
   Privacy: 'privacy',
   /** Runs action of the agent's side of plugin with params. */
   Plugin: 'plugin',
+  /** Hub-owned inventory and verified machine-only modules, scoped to this connection. */
+  PluginSync: 'plugin.sync',
   /** Opened by the agent towards the hub for each vault MCP connection. */
   Vault: 'vault',
   /** Stages or drops a one-time environment for a new terminal. */
@@ -104,13 +106,15 @@ export const Op = {
   NodeDrain: 'node.drain',
   /** Opened by the agent towards a hub for one MCP request of an agent's
    * collaboration session it relays: the hub takes the node's identity from
-   * the connection (backend/features/collab/hub.ts). */
+   * the connection (plugins/collab/hub/index.ts). */
   CollabMcp: 'collab.mcp',
   /** Opened by the agent towards a hub for `<slug> open` in a terminal:
    * probe, then open in the window that typed into it last (open.ts). */
   TermOpen: 'term.open',
   /** Negotiates an alternate multiplexed transport (e.g. QUIC) over an existing session. */
   TransportUpgrade: 'transport.upgrade',
+  /** Reads the redacted tail of an allowlisted machine log file (capped at 64 KiB). */
+  Logs: 'logs',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -132,26 +136,7 @@ export interface DetectEvent {
 export const SessionStatus = { Ambiguous: 'ambiguous', Declined: 'declined' } as const;
 export type SessionStatus = (typeof SessionStatus)[keyof typeof SessionStatus];
 
-/** How a DetectEvent's session was found: from the agent's own process
- * (argv, pid, fd, hook: exact), by the time the process started (start:
- * the only session of its directory made since), as the most recently
- * active of the sessions the process holds open (recent), chosen by the
- * user (user), or the newest of several (guess, which no page shows). */
-export const SessionFrom = {
-  Argv: 'argv',
-  PID: 'pid',
-  FD: 'fd',
-  Start: 'start',
-  Hook: 'hook',
-  Guess: 'guess',
-  Ambiguous: 'ambiguous',
-  Recent: 'recent',
-  User: 'user',
-} as const;
-
-/** The sources that come from the agent's own process, which a choice of
- * the user's never overrides and which need no confirmation. */
-export const EXACT_SESSION_SOURCES: ReadonlySet<string> = new Set([SessionFrom.Argv, SessionFrom.PID, SessionFrom.FD, SessionFrom.Hook]);
+export { SessionFrom, EXACT_SESSION_SOURCES } from '../../contracts/terminal.ts';
 
 /** The first line a client writes on a node's socket. */
 export interface NodeHello {
@@ -188,6 +173,8 @@ export interface Header {
   // fs
   path?: string;
   offset?: number;
+  /** fs.read / fs.write: hash the open file's first offset bytes before replying. */
+  verify_prefix?: boolean;
   length?: number;
   /** fs.read: refuse with code 'too_large' when the file exceeds this many bytes. */
   max_size?: number;
@@ -195,6 +182,14 @@ export interface Header {
   unique?: boolean;
   paths?: string[];
   chunked?: boolean;
+  /** fs.write: hub listens concurrently for an early error reply while sending chunks. */
+  early_reply?: boolean;
+  /** fs.write: resumable leased upload token, declared total bytes, source fingerprint, conflict mode, and mtime. */
+  upload_id?: string;
+  total_bytes?: number;
+  source_fingerprint?: string;
+  upload_mode?: 'overwrite' | 'rename' | 'skip' | 'fail';
+  mtime_ms?: number;
   // code-server, gui, hc
   action?: string;
   version?: string;
@@ -208,20 +203,28 @@ export interface Header {
    * none runs (terminals.core); a core that already answers is adopted
    * whatever it is. Absent (older hubs): auto. */
   core?: CoreChoice;
+  /** Opt-in read-only inventory for hc status. */
+  hc_inventory?: boolean;
   // plugin
   plugin?: string;
   params?: unknown;
   params_length?: number;
+  /** Opaque, optional task diagnostic correlation. */
+  task_trace?: string;
   // vault
   process?: VaultProcess[];
   // detect
   sessions?: boolean;
   // transport.upgrade
   transport_upgrade?: TransportUpgradeRequest;
+  // logs
+  log?: string;
+  max_bytes?: number;
 }
 
 /** The first line written back by the acceptor. */
 export interface Reply {
+  prefix_sha256?: string;
   ok: boolean;
   error?: string;
   code?: string;
@@ -250,6 +253,27 @@ export interface Reply {
   plugin_length?: number;
   entries_length?: number;
   transport_upgrade?: TransportUpgradeReply;
+  logs?: LogsReply;
+  /** fs.write / upload lease handshake or query reply. */
+  upload?: UploadLeaseReply;
+}
+
+export interface UploadLeaseReply {
+  upload_id: string;
+  offset: number;
+  total_bytes: number;
+  lease_expires_at: number;
+}
+
+export interface LogsReply {
+  /** Allowlisted log names on this machine (e.g. 'node.log', 'chat-host.log', 'code-server.log'). */
+  sources: string[];
+  /** Selected log source name. */
+  name: string;
+  /** Machine-side redacted UTF-8 tail (at most 64 KiB). */
+  text: string;
+  /** True when only the trailing bytes of a larger file were returned. */
+  truncated: boolean;
 }
 
 export interface TransportUpgradeRequest {
@@ -291,6 +315,7 @@ export interface PrivacyStatus {
 }
 
 export interface Info {
+  pid?: number;
   version: string;
   os: string;
   arch: string;
@@ -327,6 +352,10 @@ export interface Stat {
   mode: number;
   /** Unix milliseconds. */
   mtime: number;
+  /** Optional identity and change time stamp for single-file reads. */
+  stamp?: string;
+  /** File inode for strong HTTP ETag validation (absent from earlier releases). */
+  ino?: number;
   is_dir: boolean;
   is_link?: boolean;
 }
@@ -354,7 +383,48 @@ export type CoreKind = 'internal' | 'herdr-core';
 /** What the hub asks for when no core runs (terminals.core). */
 export type CoreChoice = 'auto' | CoreKind;
 
+/** Chat host activity as observed during a read-only core inventory check. */
+export type CoreChatActivity = 'busy' | 'idle' | 'unknown';
+
+/** Why a read-only core inventory observation could not establish occupancy. */
+export type CoreInventoryUnknownReason = 'offline' | 'stopped' | 'unreachable' | 'incomplete' | 'changed';
+
+/** A point-in-time observation. Even an empty list cannot authorize a switch. */
+export type CoreInventory =
+  | {
+      instance: string;
+      host: string;
+      state: 'unknown';
+      reason?: CoreInventoryUnknownReason;
+    }
+  | {
+      instance: string;
+      host: string;
+      state: 'internal';
+      live: number;
+      chatHosts: number;
+      chatActivity?: CoreChatActivity;
+      layoutVersion: number;
+    }
+  | {
+      instance: string;
+      host: string;
+      state: 'legacy-empty';
+      live: 0;
+      chatHosts: 0;
+      layoutVersion: number;
+    }
+  | {
+      instance: string;
+      host: string;
+      state: 'legacy-occupied';
+      live: number;
+      chatHosts: number;
+      chatActivity?: CoreChatActivity;
+      layoutVersion: number;
+    };
 export interface HCStatus {
+  inventory?: CoreInventory;
   /** The node can install and start or restart under one lock. */
   atomic_ensure?: boolean;
   /** herdr-core's executable, installed: set only when the core that runs,
@@ -426,11 +496,6 @@ export async function readBody(r: Reader, n: number): Promise<unknown> {
   return JSON.parse(b.toString('utf8'));
 }
 
-/** Writes a failed reply. */
-export function fail(w: Writable, err: Error | string): Promise<void> {
-  return writeLine(w, { ok: false, error: typeof err === 'string' ? err : err.message } satisfies Reply);
-}
-
 /** Frames a byte stream as [u32 big-endian length][data] chunks ended by a
  * zero-length chunk, so an upload can end its data and still read a reply. */
 export class ChunkWriter {
@@ -494,6 +559,3 @@ export class ChunkReader {
     for (let b = await this.read(); b !== null; b = await this.read()) yield b;
   }
 }
-
-/** A Reader over a stream, for the functions above. */
-export const reader = (s: Readable): Reader => new Reader(s);

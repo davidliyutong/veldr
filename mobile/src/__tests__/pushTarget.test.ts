@@ -183,6 +183,108 @@ describe('the push target a Hub keeps of the phone', () => {
     expect(invoked).toEqual([]);
   });
 
+  it.each(['rename', 'remove', 'replace', 'signout'] as const)(
+    'merges a delayed renewal with %s without reviving an old pairing',
+    async (change) => {
+      const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+      const cloud = fakeCloud();
+      const original = await store.savePairing(pairingOf({ accountId: 'acc_1', hubId: 'hub_a', pushRoutingId: 'old' }));
+      const count = await renewPushSubscription({
+        store,
+        cloud: cloud.api,
+        subscription: async () => {
+          if (change === 'rename') await store.renamePairing('acc_1', 'hub_a', { customName: 'New name' });
+          if (change === 'remove') await store.purgeHubNamespace(original);
+          if (change === 'replace') await store.savePairing({ ...original, hubName: 'Paired again' });
+          if (change === 'signout') await forgetAccountPush({ store, cloud: cloud.api, accountId: 'acc_1' });
+          return browserSub('https://push.example/new');
+        },
+      });
+      const saved = await store.getPairing('acc_1', 'hub_a');
+      if (change === 'rename') expect(saved).toMatchObject({ customName: 'New name', pushRoutingId: 'rt_1' });
+      if (change === 'remove') expect(saved).toBeUndefined();
+      if (change === 'replace') {
+        expect(saved).toMatchObject({ hubName: 'Paired again', pushRoutingId: 'old' });
+        expect(cloud.unregistered).not.toContain('old');
+      }
+      if (change === 'signout') expect(saved?.pushRoutingId).toBeNull();
+      expect(count).toBe(change === 'rename' ? 1 : 0);
+      if (change !== 'rename' && cloud.registered.length) expect(cloud.unregistered).toContain('rt_1');
+    },
+  );
+
+  it('does not enable notifications after sign-out while waiting for a first registration', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const initial = await store.savePairing(pairingOf({ accountId: 'a', hubId: 'h' }));
+    const sub = browserSub('https://push.example/new');
+    const requests: string[] = [];
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://api.example.test',
+      fetchImpl: async (_input, init) => {
+        requests.push(init?.method ?? 'GET');
+        if (init?.method === 'POST') {
+          await forgetAccountPush({ store, cloud: null, accountId: 'a' });
+          return Response.json({
+            subscription: {
+              routingId: 'late',
+              accountId: 'a',
+              deviceId: initial.deviceId,
+              hubId: 'h',
+              endpoint: sub.endpoint,
+              disabledAt: null,
+            },
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    await expect(
+      subscribeWebPush({
+        cloud,
+        store,
+        accountId: 'a',
+        hubId: 'h',
+        deviceId: initial.deviceId,
+        vapidPublicKey: 'unused',
+        requestPermission: async () => 'granted',
+        getRegistration: async () => ({ pushManager: { getSubscription: async () => sub, subscribe: async () => sub } }),
+      }),
+    ).rejects.toThrow('push_pairing_changed');
+    expect(requests).toEqual(['POST', 'DELETE']);
+    expect((await store.getPairing('a', 'h'))?.pushRoutingId).toBeNull();
+  });
+
+  it('keeps a new routing generation even if the routing id is reused and an old result arrives', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const initial = await store.savePairing(pairingOf({ accountId: 'a', hubId: 'h', pushRoutingId: 'old' }));
+    const first = await store.changePushRoute(initial, null);
+    const latest = await store.changePushRoute(first!, 'old');
+    expect(await store.changePushRoute(initial, 'stale')).toBeUndefined();
+    expect(await store.getPairing('a', 'h')).toEqual(latest);
+    await store.savePairing({ ...latest!, hubName: 'Another pairing' });
+    expect(await store.renamePairing('a', 'h', { customName: 'stale' }, latest)).toBeUndefined();
+  });
+
+  it('keeps independent name changes made by two readers', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    await store.savePairing(pairingOf({ accountId: 'a', hubId: 'h' }));
+    await Promise.all([store.renamePairing('a', 'h', { customName: 'Mine' }), store.renamePairing('a', 'h', { hubName: 'Current' })]);
+    expect(await store.getPairing('a', 'h')).toMatchObject({ customName: 'Mine', hubName: 'Current' });
+  });
+
+  it('keeps removals queued while a previous retry is waiting for the Cloud', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const gone = pairingOf({ accountId: 'a', hubId: 'h', pushRoutingId: 'first' }) as HubPairingRecord;
+    const defer = (id: string) => forgetPairingPush({ store, cloud: null, pairing: { ...gone, pushRoutingId: id }, hubTold: false });
+    await defer('first');
+    const cloud = fakeCloud();
+    cloud.api.unregisterPushSubscription = async () => {
+      await Promise.all([defer('second'), defer('third')]);
+    };
+    await retryPendingUnregistrations({ store, cloud: cloud.api, accountId: 'a' });
+    expect((await store.getPendingPushUnregistrations()).map((row) => row.routingId).sort()).toEqual(['second', 'third']);
+  });
+
   it('is renewed with the Cloud when the browser replaces the subscription, and dropped when it cannot', async () => {
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     await store.savePairing(
@@ -257,7 +359,7 @@ describe('a pairing forgotten on the phone (Remove, Sign out)', () => {
     expect(await clearHubTarget(ops)).toBe(true);
     expect(rig.devices.pushOf(device.id)).toMatchObject({ routingId: null, enabled: false });
 
-    await store.purgeHubNamespace('acc_1', rig.identity.hubId);
+    await store.purgeHubNamespace(pairing);
     const cloud = fakeCloud();
     let released = 0;
     const outcome = await forgetPairingPush({ store, cloud: cloud.api, pairing, hubTold: true, release: async () => void released++ });

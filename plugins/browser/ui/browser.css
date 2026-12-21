@@ -1,0 +1,433 @@
+/* The browser plugin's panes, the Ports popover, the Port Forwards panel,
+ * the Web Apps sidebar launcher, and the Web Apps & Profiles settings page. */
+.browser-layer {
+  grid-area: main;
+  position: relative;
+  overflow: hidden;
+  z-index: 2;
+  pointer-events: none;
+}
+.browser-pane {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+/* The address row (the pane's second and last row of controls): back,
+   forward, reload, where the page is, the address, the profile. One line
+   that never wraps: the address gives way down to its least width, then
+   the origin and the profile shorten (the profile to its dot). */
+.browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+  height: var(--h-toolbar);
+  padding: 0 4px;
+  border-bottom: 1px solid var(--line);
+  container-type: inline-size;
+}
+.browser-address {
+  flex: 1 1 0;
+  min-width: 6rem;
+  height: calc(var(--h-toolbar) - 8px);
+  font-size: var(--fs-md);
+}
+/* Where the page is (a machine's port) and the profile: compact dropdowns
+   as high as the address beside them. */
+.browser-origin-wrap {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.picker-button.browser-origin,
+.picker-button.browser-profile {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: calc(var(--h-toolbar) - 8px);
+  min-height: 0;
+  padding: 0 4px 0 6px;
+  font-size: var(--fs-sm);
+}
+.picker-button.browser-origin {
+  max-width: 14rem;
+}
+.picker-button.browser-profile {
+  max-width: 10rem;
+}
+.picker-button.browser-origin .picker-icon > svg {
+  color: var(--fg-dim);
+}
+@container (max-width: 30rem) {
+  .picker-button.browser-origin {
+    max-width: 8rem;
+  }
+}
+@container (max-width: 24rem) {
+  .picker-button.browser-profile > .ellipsis {
+    display: none;
+  }
+}
+.browser-slot-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.browser-find-strip {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
+.browser-slot {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: var(--bg);
+}
+/* What keeps the page from showing, over the slot (no native view there). */
+.browser-cover {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  overflow: auto;
+}
+.browser-cover > .empty-note,
+.browser-cover > .ui-error {
+  max-width: 30rem;
+}
+/* A profile to open the page with, and the button that does. */
+.browser-cover-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.browser-failure {
+  white-space: pre-wrap;
+}
+/* The Ports popover (the kit's Popover, under the header's button). */
+.browser-popover {
+  display: flex;
+  flex-direction: column;
+  width: min(340px, calc(100vw - 16px));
+  max-height: 60vh;
+  padding: 4px;
+}
+.browser-ports {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+}
+.browser-ports-head {
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: var(--h-row);
+  padding: 0 8px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  user-select: none;
+}
+.browser-ports-note {
+  display: flex;
+  align-items: center;
+  min-height: var(--h-row);
+  padding: 0 8px;
+  font-size: var(--fs-md);
+  color: var(--fg-dim);
+}
+/* A port: its number, its program, its protocol, and what pressing it does. */
+.browser-port {
+  display: grid;
+  grid-template-columns: 5ch minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 10px;
+  width: 100%;
+  height: var(--h-row);
+  min-height: 0;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-base);
+  line-height: normal;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.browser-port:hover {
+  background: var(--bg-3);
+}
+.browser-port-n {
+  font-variant-numeric: tabular-nums;
+}
+.browser-port-name {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.browser-port-action {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.browser-port[data-state='forward'] .browser-port-action {
+  color: var(--accent);
+}
+.browser-proto {
+  font-size: var(--fs-xs);
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  color: var(--fg-dim);
+}
+.browser-proto.proto-http,
+.browser-proto.proto-https {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.browser-ports-other {
+  display: flex;
+  flex-direction: column;
+  margin-top: 2px;
+}
+.browser-ports-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: var(--h-row);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.browser-ports-toggle:hover {
+  background: var(--bg-3);
+  color: var(--fg);
+}
+.browser-ports-toggle .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* The popover's last item: the Port Forwards panel. */
+.browser-popover-foot {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.browser-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--h-row);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-md);
+  text-align: left;
+  cursor: pointer;
+}
+.browser-menu-item:hover {
+  background: var(--bg-3);
+}
+.browser-menu-item .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+  color: var(--fg-dim);
+}
+
+/* ---------- The Port Forwards panel (ForwardsPanel.tsx) ---------- */
+.forwards-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+/* A group's head: its name, Listening's machine, how many ports, and when
+   they were read. */
+.ports-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.ports-group-title {
+  min-width: 0;
+}
+/* Listening's machine: a compact selector that gives way before the title. */
+.ports-group-scope {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  font-weight: 400;
+}
+/* What a group without ports says in their place. */
+.ports-note {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.ports-note.error {
+  color: var(--error);
+}
+.ports-group-count {
+  flex: none;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-mute);
+}
+.ports-group-time {
+  flex: none;
+  margin-left: auto;
+  font-weight: 400;
+  color: var(--fg-mute);
+  white-space: nowrap;
+}
+/* A port: its line, then what to know of it under it. */
+.ports-row {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+}
+.ports-row-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ports-port {
+  flex: none;
+  font-family: var(--mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ports-port::before {
+  content: ':';
+  color: var(--fg-mute);
+}
+.ports-name {
+  margin-left: 6px;
+}
+.ports-name.dim {
+  color: var(--fg-dim);
+  font-weight: 400;
+}
+.ports-state {
+  flex: none;
+}
+.ports-state > .ui-spinner {
+  width: 1em;
+  height: 1em;
+}
+/* The label being renamed, beside its port. */
+.ports-rename {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.ports-rename-input {
+  flex: 1;
+  min-width: 0;
+}
+/* Under a row: why it answers on another port here, or why it failed. */
+.ports-row-note {
+  margin-top: 2px;
+  font-size: var(--fs-sm);
+}
+.ports-row-note.callout {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 2px 8px;
+}
+.ports-row-note-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* A row's own buttons: under the pointer, on keyboard focus and while it
+   is selected; always on touch screens, which have no hover. */
+.ports-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+@media (hover: hover) {
+  .ports-actions {
+    opacity: 0;
+  }
+  .ports-list .ui-collection-row:hover .ports-actions,
+  .ports-list .ui-collection-row:focus-within .ports-actions,
+  .ports-list .ui-collection-row[aria-selected='true'] .ports-actions {
+    opacity: 1;
+  }
+}
+/* A new row above the ports (its machine, then its fields), and a forward
+   changed in its own row. */
+.ports-new {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 4px 4px 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.ports-new > .ports-form {
+  align-self: stretch;
+}
+.picker-button.ports-new-machine {
+  min-width: 0;
+  max-width: 100%;
+  height: var(--ctl-sm);
+  font-size: var(--fs-md);
+}
+.ports-edit {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+}
+.ports-edit > .ports-port {
+  line-height: var(--ds-size-control);
+}
+.ports-form {
+  flex: 1;
+  min-width: 0;
+}

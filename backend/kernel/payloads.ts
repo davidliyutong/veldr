@@ -21,6 +21,8 @@ export interface Files {
 }
 
 export interface Payloads {
+  /** One launch decision shared by release discovery and built-in provisioning. */
+  readonly offline: boolean;
   /** The machine build for a machine: the program for the machine's
    * platform and C library, from the release this build records. */
   machine: BuildSource;
@@ -94,6 +96,7 @@ interface ReleaseInfo {
 export function payloads(o: {
   files: Files;
   agentDir?: string;
+  offline?: boolean;
   /** The cache of machine executables the hub downloaded (default
    * ~/<DATA_DIR_NAME>/cache/machine). */
   machineCache?: string;
@@ -102,6 +105,7 @@ export function payloads(o: {
   /** The running executable, open (a compiled command line). */
   ownFd?: number;
 }): Payloads {
+  const offline = !!o.offline;
   const gzs = new Map<string, Promise<{ gz: Buffer; digest: string }>>();
   const cached = <T>(m: Map<string, Promise<T>>, key: string, f: () => Promise<T>): Promise<T> => {
     let p = m.get(key);
@@ -132,6 +136,7 @@ export function payloads(o: {
       const sums = await o.files.get(SUMS_PATH);
       return new Release({
         version: r.version,
+        offline,
         ...(sums ? { sums: Buffer.from(sums).toString('utf8') } : {}),
         ...(r.release ? { url: r.release } : {}),
         ...(o.agentDir ? { dir: o.agentDir } : {}),
@@ -141,6 +146,7 @@ export function payloads(o: {
       });
     })());
   return {
+    offline,
     async machine(t): Promise<MachineBuild> {
       const r = await releaseInfo();
       if (!r) throw new Unsupported(DeployCode.BuildUnavailable, `this build records no release (${RELEASE_PATH})`);

@@ -1,12 +1,8 @@
-// The hub-side guard of the hub's own state directory (hubstate.ts): what
-// it refuses by level and action, across tilde, relative and dot-dot
-// paths. The file routes that use it are tested in
-// features/files/guard.test.ts.
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { assertLocalHubPathAllowed, expandMachinePath, isLocalHubPathDenied, type HubFileAction } from './hubstate.ts';
+import { hubStateExcludes, isLocalHubPathDenied, localHubReadDenier, type HubFileAction } from './hubstate.ts';
 
 function makeLocalFixture() {
   const home = join(tempDir('hub-state-guard-'), 'home');
@@ -33,94 +29,81 @@ function makeLocalFixture() {
 }
 
 describe('guard path matching (cross-platform)', () => {
-  test('expands tilde, relative, and dot-dot paths and blocks non-admin access to hub state files', () => {
+  test('protects secret files through aliases without blocking ordinary files', () => {
     const fx = makeLocalFixture();
-    const fakeLocal = {
-      local: true,
-      state: () => ({ info: { home: fx.home, data_dir: fx.dataDir } }),
-    } as never;
-    const fakeRemote = {
-      local: false,
-      state: () => ({ info: { home: fx.home, data_dir: fx.dataDir } }),
-    } as never;
-
-    expect(expandMachinePath('~/.hubstate/ai-credentials.json', '/home/u')).toContain('.hubstate');
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'view',
-        action: 'read',
-        paths: [fx.credsPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    for (const level of ['view', 'operate', 'admin'] as const) {
-      for (const action of ['read', 'download', 'write', 'upload', 'mutate'] as const) {
-        expect(
-          isLocalHubPathDenied({
-            machine: fakeLocal,
-            level,
-            action,
-            paths: [fx.cloudPath],
-            settingsPath: fx.settingsPath,
-          }),
-        ).toBe(true);
-      }
+    const machine = { local: true, state: () => ({ info: { home: fx.home, data_dir: fx.dataDir } }) } as never;
+    const denied = (action: HubFileAction, path: string) =>
+      isLocalHubPathDenied({ machine, action, paths: [path], settingsPath: fx.settingsPath });
+    for (const path of ['~/.hubstate/ai-credentials.json', 'proj/../.hubstate/hub-identity.json', fx.cloudPath]) {
+      for (const action of ['read', 'download', 'write', 'upload', 'mutate'] as const) expect(denied(action, path)).toBe(true);
     }
+    expect(denied('download', fx.dataDir)).toBe(true);
+    expect(denied('write', fx.providersPath)).toBe(false);
+    expect(denied('read', fx.userFile)).toBe(false);
     expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'admin',
-        action: 'read',
-        paths: [fx.identityPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'admin',
-        action: 'write',
-        paths: [fx.identityPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'operate',
-        action: 'write',
-        paths: [fx.providersPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    expect(() =>
-      assertLocalHubPathAllowed({
-        machine: fakeLocal,
-        level: 'operate',
-        action: 'write',
-        paths: [join(fx.proj, '..', '.hubstate', 'ai-providers.json')],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toThrow();
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'operate',
-        action: 'write',
-        paths: [fx.userFile],
-        settingsPath: fx.settingsPath,
-      }),
+      isLocalHubPathDenied({ machine: { local: false } as never, action: 'read', paths: [fx.credsPath], settingsPath: fx.settingsPath }),
     ).toBe(false);
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeRemote,
-        level: 'view',
-        action: 'read',
-        paths: [fx.credsPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(false);
+  });
+
+  test('protects createTemp staged copies of hub secret files and excludes them from searches', () => {
+    const home = join(tempDir('hub-state-staged-'), 'home');
+    const dataDir = join(home, '.hubstate');
+    mkdirSync(dataDir, { recursive: true });
+    const settingsPath = join(dataDir, 'settings.json');
+    const stagedCreds = join(dataDir, '.ai-credentials.json-0123456789ab');
+    writeFileSync(settingsPath, '{}\n');
+    writeFileSync(stagedCreds, '{"version":1,"keys":{"openai":{"apiKey":"sk-secret"}}}\n');
+
+    const machine = { local: true, state: () => ({ info: { home, data_dir: dataDir } }) } as never;
+    const denied = (action: HubFileAction, path: string) => isLocalHubPathDenied({ machine, action, paths: [path], settingsPath });
+
+    for (const action of ['read', 'download', 'write', 'upload', 'mutate'] as const) {
+      expect(denied(action, stagedCreds)).toBe(true);
+    }
+    // Directory download is also blocked when only a staged secret copy exists.
+    expect(denied('download', dataDir)).toBe(true);
+    // Ordinary staged files (not in HUB_SECRET_FILES) remain unaffected for read/write.
+    expect(denied('read', join(dataDir, '.ai-providers.json-0123456789ab'))).toBe(false);
+
+    const excludesFromHome = hubStateExcludes({ machine, settingsPath, dir: home });
+    expect(excludesFromHome).toContain('/.hubstate/ai-credentials.json');
+    expect(excludesFromHome).toContain('/.hubstate/.ai-credentials.json-*');
+
+    const excludesFromData = hubStateExcludes({ machine, settingsPath, dir: dataDir });
+    expect(excludesFromData).toContain('/ai-credentials.json');
+    expect(excludesFromData).toContain('/.ai-credentials.json-*');
+
+    // Every canonical hub secret file's staged temp name is covered across file routes,
+    // search excludes, read deniers, symlinks, and external hard links.
+    const stagedSecrets = [
+      '.databases.key-0123456789ab',
+      '.databases-credentials.json-123456789abc',
+      '.hub-identity.json-23456789abcd',
+      '.hub-wss.json-3456789abcde',
+      '.hub-cloud.json-456789abcdef',
+    ];
+    const readDenier = localHubReadDenier({ machine, settingsPath })!;
+    for (const name of stagedSecrets) {
+      const stagedPath = join(dataDir, name);
+      writeFileSync(stagedPath, 'secret', { mode: 0o600 });
+      for (const action of ['read', 'download', 'write', 'upload', 'mutate'] as const) {
+        expect(denied(action, stagedPath)).toBe(true);
+      }
+      expect(readDenier(stagedPath)).toBe(true);
+    }
+    for (const base of ['databases.key', 'databases-credentials.json', 'hub-identity.json', 'hub-wss.json', 'hub-cloud.json']) {
+      expect(excludesFromData).toContain(`/.${base}-*`);
+    }
+    if (process.platform !== 'win32') {
+      const stagedKey = join(dataDir, '.databases.key-0123456789ab');
+      const hardAlias = join(home, 'alias.txt');
+      const symAlias = join(home, 'sym-alias.txt');
+      linkSync(stagedKey, hardAlias);
+      symlinkSync(stagedKey, symAlias);
+      expect(denied('read', hardAlias)).toBe(true);
+      expect(denied('read', symAlias)).toBe(true);
+      expect(localHubReadDenier({ machine, settingsPath })!(hardAlias)).toBe(true);
+    }
   });
 
   test.skipIf(process.platform === 'win32')('only a new file right in the upload directory of the state directory may be uploaded', () => {
@@ -131,7 +114,7 @@ describe('guard path matching (cross-platform)', () => {
     const local = (uploadDir: string) =>
       ({ local: true, state: () => ({ info: { home: fx.home, data_dir: fx.dataDir, upload_dir: uploadDir } }) }) as never;
     const denied = (uploadDir: string, action: HubFileAction, path: string) =>
-      isLocalHubPathDenied({ machine: local(uploadDir), level: 'operate', action, paths: [path], settingsPath: fx.settingsPath });
+      isLocalHubPathDenied({ machine: local(uploadDir), action, paths: [path], settingsPath: fx.settingsPath });
 
     expect(denied(uploads, 'upload', join(uploads, 'new.png'))).toBe(false);
     // Anything else there: an existing file, a subdirectory, another action,
@@ -140,8 +123,6 @@ describe('guard path matching (cross-platform)', () => {
     expect(denied(uploads, 'upload', join(uploads, 'old.png'))).toBe(true);
     expect(denied(uploads, 'upload', join(uploads, 'sub', 'new.png'))).toBe(true);
     expect(denied(uploads, 'upload', uploads)).toBe(true);
-    for (const action of ['read', 'write', 'mutate', 'download'] as const)
-      expect(denied(uploads, action, join(uploads, 'new.png'))).toBe(true);
     expect(denied(fx.dataDir, 'upload', join(fx.dataDir, 'new.png'))).toBe(true);
     const linked = join(fx.dataDir, 'linked-uploads');
     symlinkSync(join(fx.dataDir, 'gone'), linked);

@@ -1,3 +1,4 @@
+import { terminalEnv } from '../../../plugins/terminals/tests/fixtures/testing.ts';
 // From a client of /api/v1/term to programs in a real terminal core, through
 // the local machine's node of the machine build (AGENT_TEST_BIN, else built
 // here with backend/scripts/build.ts): herdr-core (HC_TEST_BIN), which the
@@ -23,13 +24,13 @@ import { dialNode, localPlatform } from '#kernel/machines/transport/local.ts';
 import { bareName, machineKey, type MachineBuild } from '#kernel/machines/transport/builds.ts';
 import { localSpec, running, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
-import { historyProtocol } from '#features/history/protocol.ts';
-import { loadCache } from '#features/usage/machine/cache.ts';
-import { usageProtocol } from '#features/usage/protocol.ts';
-import { terminalsFeature, type TerminalsFeature } from '#features/terminals/hub.ts';
-import { ensure, hcStatus } from '#features/terminals/lifecycle.ts';
-import { FrameKind } from '#features/terminals/messages.ts';
-import { errKind, TestClient } from '#features/terminals/testing.ts';
+import { historyProtocol } from '../../../plugins/history/protocol.ts';
+import { loadCache } from '../../../plugins/usage/machine/cache.ts';
+import { usageProtocol } from '../../../plugins/usage/protocol.ts';
+import { terminalsPlugin, type TerminalsPlugin } from '../../../plugins/terminals/hub/index.ts';
+import { ensure, hcStatus } from '../../../plugins/terminals/hub/lifecycle.ts';
+import { FrameKind } from '../../../packages/hub-contract/src/terminal.ts';
+import { errKind, TestClient } from '../../../plugins/terminals/tests/fixtures/testing.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { generateHpkeKeyPair } from '#shared/push/index.ts';
 import { Access } from '#kernel/access/index.ts';
@@ -50,7 +51,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
   let agentBin = '';
   const saved: Record<string, string | undefined> = {};
   let tc: TestHub;
-  let feature: TerminalsFeature;
+  let feature: TerminalsPlugin;
   let machines: Machines;
   let stop: () => Promise<void>;
   let workspaceEnvHook:
@@ -84,6 +85,10 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
     // The node and the terminal core it starts live in the temporary home.
     for (const [k, v] of Object.entries({
       HOME: home,
+      // A kept terminal recovers into the default shell, not its original argv.
+      SHELL: '/bin/sh',
+      ENV: undefined,
+      BASH_ENV: undefined,
       XDG_STATE_HOME: join(home, '.local/state'),
       XDG_CONFIG_HOME: join(home, '.config'),
       XDG_DATA_HOME: join(home, '.local/share'),
@@ -111,11 +116,14 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
         platform: `${os}/${arch}`,
       }),
     });
-    feature = terminalsFeature({
+    feature = terminalsPlugin({
       ...(hc ? { hc: async () => hc } : {}),
-      workspaceEnv: async (_m, ws) => workspaceEnvHook?.(ws),
     });
-    tc = testHub({ features: [feature], machines, settings: { 'terminal.sshEnv': true, 'plugins.agents.enabled': true } });
+    tc = testHub({
+      catalog: [feature, terminalEnv({ workspace: async (_m, ws) => workspaceEnvHook?.(ws) })],
+      machines,
+      settings: { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
+    });
     stop = running(tc.hub);
     await waitFor('the local machine', () => machines.get(M)!.ready, 30_000);
   }, 180_000);
@@ -197,7 +205,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
             hc,
           },
         );
-      expect(await Promise.all([request(), request()])).toEqual(['', '']);
+      expect(await Promise.all([request(), request()])).toEqual([{ code: '' }, { code: '' }]);
       const events = tc.audit.records().map((x) => x.event);
       expect(events.filter((x) => x === 'term.install')).toHaveLength(1);
       expect(events.filter((x) => x === 'term.start')).toHaveLength(1);
@@ -272,18 +280,24 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
     expect((await c.until('closed', 10_000)).reason).toBe('killed');
   }, 60_000);
 
+  async function foregroundShell(addr: string, previous?: number): Promise<number> {
+    const sh = feature.shells(M)!;
+    const signal = AbortSignal.timeout(10_000);
+    for (; !signal.aborted; await Bun.sleep(100)) {
+      const s = await sh.shell(addr, signal).catch(() => undefined);
+      if (s && s.pid > 1 && s.pid !== previous && s.idle) return s.pid;
+    }
+    throw new Error('the expected shell never reached the foreground');
+  }
+
   // Typing into a real shell the way program windows do: the record says
   // it waits at its prompt, and the text typed as a viewer of its size runs.
   test('shells', async () => {
     const c = await client();
     await c.ready(M);
     const addr = await run(c, 1, { argv: ['/bin/sh'], cwd: '/' });
+    await foregroundShell(addr);
     const sh = feature.shells(M)!;
-    for (const deadline = Date.now() + 10_000; ; await Bun.sleep(100)) {
-      const s = await sh.shell(addr).catch(() => ({ pid: 0, idle: false }));
-      if (s.pid > 0 && s.idle) break;
-      if (Date.now() > deadline) throw new Error('the shell never waited at its prompt');
-    }
     const conn = feature.existing(M)!.connection()!;
     const size = async () => {
       const r = await conn.call<{ cols: number; rows: number }>('terminal.get', { terminal: addr });
@@ -478,13 +492,12 @@ while :; do sleep 1; done
     const stop = phoneNotifications({
       hubId: 'hub_it',
       hubName: () => 'it',
-      devices,
-      access: new Access(),
+      access: new Access({ devices }),
       relay: () => ({ url: 'https://cloud.example.test/v1/push/relay', token: 't' }),
       inUse: () => [],
       online: () => [],
       machines,
-      terminals: feature,
+      plugins: tc.hub.plugins,
       logger: discard,
       fetchImpl: async (_url, init) => {
         relayed.push((JSON.parse(String(init?.body)) as { eventId: string }).eventId);
@@ -631,19 +644,39 @@ while :; do sleep 1; done
       const addr = createdRec.address;
       expect(createdRec.argv).toEqual(['/bin/sh']);
 
-      c.send({ t: 'attach', rid: 2, m: M, terminal: addr, cols: 80, rows: 24 });
-      const sid = (await c.until('attached', 10_000)).s as number;
-      c.bin(sid, FrameKind.Data, `printf 'init=%s|%s|%s|%s\\n' "$$" "$${SECRET_NAME}" "$CLIENT_PUBLIC" "$BUN_BE_BUN"\r`);
-      let out = '';
-      const initRe = /init=(\d+)\|sentinel-vault-9f8e7d6c-4b3a2918\|client-public-keep-check\|1/;
-      while (!initRe.test(out)) {
-        const m = await c.until('bin', 10_000);
-        if (m.kind === FrameKind.Data) {
-          out += m.data as string;
-          c.send({ t: 'ack', s: sid, n: Buffer.byteLength(m.data as string, 'latin1') });
+      // A first paint can include earlier output. Only a complete answer from
+      // this probe counts, and no failure diagnostic may dump the terminal.
+      const probe = async (rid: number, phase: 'init' | 'after_sigkill') => {
+        c.send({ t: 'attach', rid, m: M, terminal: addr, cols: 80, rows: 24 });
+        const attached = await c.until('attached', 10_000);
+        expect(attached.rid).toBe(rid);
+        const sid = attached.s as number;
+        const answer = new RegExp(`${phase}=(\\d+)\\|([^\\r\\n]*)[\\r\\n]`);
+        c.bin(sid, FrameKind.Data, `printf '${phase}=%s|%s|%s|%s\\n' "$$" "\${${SECRET_NAME}-MISSING}" "$CLIENT_PUBLIC" "$BUN_BE_BUN"\r`);
+        const deadline = Date.now() + 10_000;
+        let output = '';
+        let frames = 0;
+        while (Date.now() < deadline) {
+          const m = await c.next(deadline - Date.now()).catch(() => undefined);
+          if (!m) break;
+          if (m.t === 'closed' && m.s === sid) throw new Error(`${phase}: shell stream closed during probe`);
+          if (m.bin !== sid || m.kind !== FrameKind.Data) continue;
+          const bytes = m.data as string;
+          c.send({ t: 'ack', s: sid, n: bytes.length });
+          frames++;
+          output += bytes;
+          if (phase === 'after_sigkill' && output.includes(SECRET_VAL)) throw new Error('vault value reached the replacement shell');
+          const match = answer.exec(output);
+          if (!match) continue;
+          const [secret, publicValue, runtime] = match[2]!.split('|');
+          expect(publicValue === PUBLIC_VAL).toBe(true);
+          expect(secret === (phase === 'init' ? SECRET_VAL : 'MISSING')).toBe(true);
+          if (phase === 'init') expect(runtime === '1').toBe(true);
+          return Number(match[1]);
         }
-      }
-      const initialPid = Number(initRe.exec(out)![1]);
+        throw new Error(`${phase}: no shell answer (${frames} frames, ${output.length} bytes, echo=${output.includes('printf')})`);
+      };
+      const initialPid = await probe(2, 'init');
       expect(initialPid).toBeGreaterThan(1);
 
       // `execve` replaced `term-env` in place: the core's tracked PID is the shell itself.
@@ -712,25 +745,15 @@ while :; do sleep 1; done
       for (const deadline = Date.now() + 15_000; ;) {
         const ev = await c.until('event', Math.max(100, deadline - Date.now()));
         if (ev.terminal === addr && ev.type === 'restarted') {
-          expect(JSON.stringify(ev)).not.toContain(tokenMatch![1]);
+          expect(JSON.stringify(ev).includes(tokenMatch![1])).toBe(false);
           break;
         }
       }
 
-      // Attach to the replacement shell on the same kept terminal address:
-      // CLIENT_PUBLIC stays from restart_env, while the vault secret is MISSING.
-      c.send({ t: 'attach', rid: 4, m: M, terminal: addr, cols: 80, rows: 24 });
-      const sid2 = (await c.until('attached', 10_000)).s as number;
-      c.bin(sid2, FrameKind.Data, `printf 'after_sigkill=%s|%s\\n' "\${${SECRET_NAME}:-MISSING}" "\${CLIENT_PUBLIC:-MISSING}"\r`);
-      out = '';
-      while (!out.includes(`after_sigkill=MISSING|${PUBLIC_VAL}`)) {
-        const m = await c.until('bin', 10_000);
-        if (m.bin === sid2 && m.kind === FrameKind.Data) {
-          out += m.data as string;
-          c.send({ t: 'ack', s: sid2, n: Buffer.byteLength(m.data as string, 'latin1') });
-        }
-      }
-      expect(out).not.toContain(SECRET_VAL);
+      // The restart event and stream attachment do not tell us whether
+      // the replacement has taken the foreground yet. Type only once.
+      const replacementPid = await foregroundShell(addr, initialPid);
+      expect(await probe(4, 'after_sigkill')).toBe(replacementPid);
 
       // Also restart herdr-core via the hub route so state reloads from terminals.json
       // on disk, confirming nothing on disk reintroduces the secret.

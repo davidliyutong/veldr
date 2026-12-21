@@ -5,7 +5,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { LogOut, Monitor, Terminal } from 'lucide-react';
 import { useNavigate } from 'react-router';
-import { Badge } from '../../../../../web/src/ui/Badge.tsx';
+import { Badge } from '@workspace/ui/Badge';
 import { api, type SessionInfo } from '../../api/index.ts';
 import { ConfirmDialog, type ConfirmRequest } from '../../components/dialogs.tsx';
 import { ActionButton, RefreshAction } from '../../components/fields.tsx';

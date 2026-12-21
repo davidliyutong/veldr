@@ -10,10 +10,11 @@ import {
 } from '../types';
 import { requireAppSecret } from './auth';
 import { encryptSecret, hashPassword, randomId } from './crypto';
-import { clearOidcCaches, discoverOidc, oidcCallbackUri, type OidcDiscoveryDocument } from './oidc';
+import { assertSafeOidcIssuer, clearOidcCaches, discoverOidc, oidcCallbackUri, type OidcDiscoveryDocument } from './oidc';
 import { getSettings, putSetting } from './settings';
-import { assertSafeOutboundUrl } from './urlGuard';
 import {
+  assertEmailAvailable,
+  assertUsernameAvailable,
   collectUserSignalingTargets,
   getUserById,
   likeArg,
@@ -21,6 +22,7 @@ import {
   normalizeOptionalEmail,
   notifyUserSocketsRevoked,
   otherActiveAdmins,
+  requireUserById,
   toPublicUser,
   validatePassword,
   validateUsername,
@@ -33,6 +35,20 @@ function parseBoundedInt(raw: string | undefined, fallback: number, field: strin
     throw new CloudError(400, `invalid_${field}`, `${field} must be an integer in [${min}, ${max}]`);
   }
   return n;
+}
+
+function validateRole(raw: unknown, fallback: UserRole): UserRole {
+  const role: UserRole = raw === undefined ? fallback : (raw as UserRole);
+  if (role !== 'admin' && role !== 'user') {
+    throw new CloudError(400, 'invalid_role', 'role must be admin or user');
+  }
+  return role;
+}
+
+async function assertNotLastActiveAdmin(ctx: CloudServiceContext, existing: UserRow, message: string): Promise<void> {
+  if (existing.role === 'admin' && existing.status === 'active' && (await otherActiveAdmins(ctx.db, existing.id)) === 0) {
+    throw new CloudError(409, 'last_admin', message);
+  }
 }
 
 export async function adminListUsers(
@@ -70,20 +86,11 @@ export async function adminCreateUser(
   const pw = validatePassword(input.password);
   const email = normalizeOptionalEmail(input.email);
   const displayName = normalizeOptionalDisplayName(input.display_name);
-  const role: UserRole = input.role === undefined ? 'user' : (input.role as UserRole);
-  if (role !== 'admin' && role !== 'user') {
-    throw new CloudError(400, 'invalid_role', 'role must be admin or user');
-  }
+  const role = validateRole(input.role, 'user');
 
-  const dupName = await ctx.db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE username = ? COLLATE NOCASE', [username]);
-  if (dupName) {
-    throw new CloudError(409, 'name_taken', 'Username already exists');
-  }
+  await assertUsernameAvailable(ctx.db, username);
   if (email) {
-    const dupEmail = await ctx.db.first<{ x: number }>('SELECT 1 AS x FROM users WHERE email = ? COLLATE NOCASE', [email]);
-    if (dupEmail) {
-      throw new CloudError(409, 'email_taken', 'Email already exists');
-    }
+    await assertEmailAvailable(ctx.db, email);
   }
 
   const now = ctx.now();
@@ -109,15 +116,8 @@ export async function adminUpdateUser(
     email?: unknown;
   },
 ): Promise<PublicUser> {
-  const existing = await getUserById(ctx.db, input.userId);
-  if (!existing) {
-    throw new CloudError(404, 'user_not_found', 'User not found');
-  }
-
-  const role: UserRole = input.role === undefined ? existing.role : (input.role as UserRole);
-  if (role !== 'admin' && role !== 'user') {
-    throw new CloudError(400, 'invalid_role', 'role must be admin or user');
-  }
+  const existing = await requireUserById(ctx.db, input.userId);
+  const role = validateRole(input.role, existing.role);
 
   const status: UserStatus = input.status === undefined ? existing.status : (input.status as UserStatus);
   if (status !== 'active' && status !== 'disabled') {
@@ -128,18 +128,11 @@ export async function adminUpdateUser(
   const email = input.email === undefined ? existing.email : normalizeOptionalEmail(input.email);
 
   if (email && email.toLowerCase() !== existing.email?.toLowerCase()) {
-    const dupEmail = await ctx.db.first<{ id: string }>('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?', [
-      email,
-      existing.id,
-    ]);
-    if (dupEmail) {
-      throw new CloudError(409, 'email_taken', 'Email already exists');
-    }
+    await assertEmailAvailable(ctx.db, email, existing.id);
   }
 
-  const losesActiveAdmin = existing.role === 'admin' && existing.status === 'active' && (role !== 'admin' || status !== 'active');
-  if (losesActiveAdmin && (await otherActiveAdmins(ctx.db, existing.id)) === 0) {
-    throw new CloudError(409, 'last_admin', 'Cannot remove or disable the last active admin');
+  if (role !== 'admin' || status !== 'active') {
+    await assertNotLastActiveAdmin(ctx, existing, 'Cannot remove or disable the last active admin');
   }
 
   const now = ctx.now();
@@ -156,6 +149,7 @@ export async function adminUpdateUser(
   if (isDisabling) {
     statements.push(
       { sql: 'DELETE FROM sessions WHERE user_id = ?', params: [existing.id] },
+      { sql: 'DELETE FROM hub_registrations WHERE account_id = ?', params: [existing.id] },
       { sql: 'UPDATE devices SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ?', params: [now, existing.id] },
       {
         sql: 'UPDATE session_leases SET revoked_at = COALESCE(revoked_at, ?), updated_at = ? WHERE account_id = ?',
@@ -190,10 +184,7 @@ export async function adminUpdateUser(
 
 export async function adminResetUserMfa(ctx: CloudServiceContext, userId: string): Promise<void> {
   const now = ctx.now();
-  const existing = await getUserById(ctx.db, userId);
-  if (!existing) {
-    throw new CloudError(404, 'user_not_found', 'User not found');
-  }
+  await requireUserById(ctx.db, userId);
   await ctx.db.batch([
     {
       sql: 'UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL, updated_at = ? WHERE id = ?',
@@ -207,13 +198,8 @@ export async function adminDeleteUser(ctx: CloudServiceContext, input: { actorUs
   if (input.actorUserId === input.targetUserId) {
     throw new CloudError(400, 'cannot_delete_self', 'You cannot delete yourself');
   }
-  const existing = await getUserById(ctx.db, input.targetUserId);
-  if (!existing) {
-    throw new CloudError(404, 'user_not_found', 'User not found');
-  }
-  if (existing.role === 'admin' && existing.status === 'active' && (await otherActiveAdmins(ctx.db, existing.id)) === 0) {
-    throw new CloudError(409, 'last_admin', 'Cannot delete the last active admin');
-  }
+  const existing = await requireUserById(ctx.db, input.targetUserId);
+  await assertNotLastActiveAdmin(ctx, existing, 'Cannot delete the last active admin');
 
   const signalingTargets = await collectUserSignalingTargets(ctx.db, existing.id);
 
@@ -316,13 +302,7 @@ export async function adminUpdateSettings(
     }
 
     if (nextOidc.issuer) {
-      assertSafeOutboundUrl(nextOidc.issuer, {
-        allowLoopbackHttp: Boolean(ctx.config.allowLoopbackOidc),
-        rejectQueryOrFragment: true,
-        errorCode: 'invalid_oidc_issuer',
-        status: 400,
-        label: 'OIDC issuer',
-      });
+      assertSafeOidcIssuer(nextOidc.issuer, Boolean(ctx.config.allowLoopbackOidc));
     }
     if (!nextOidc.scopes.split(/\s+/).includes('openid')) {
       throw new CloudError(400, 'invalid_oidc_scopes', 'scopes must include openid');
@@ -348,13 +328,7 @@ export async function adminTestOidcDiscovery(
     throw new CloudError(400, 'invalid_issuer', 'issuer is required');
   }
   const allowLoopbackHttp = Boolean(ctx.config.allowLoopbackOidc);
-  assertSafeOutboundUrl(rawIssuer.trim(), {
-    allowLoopbackHttp,
-    rejectQueryOrFragment: true,
-    errorCode: 'invalid_oidc_issuer',
-    status: 400,
-    label: 'OIDC issuer',
-  });
+  assertSafeOidcIssuer(rawIssuer.trim(), allowLoopbackHttp);
   try {
     const discovery = await discoverOidc(rawIssuer.trim(), ctx.fetchImpl, ctx.now(), true, { allowLoopbackHttp });
     return { ok: true, discovery };

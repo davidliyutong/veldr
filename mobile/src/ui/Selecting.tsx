@@ -5,10 +5,10 @@
 // rows it applies to and guarded as the kit's guards say
 // (docs/features/52-ui-components.md#guards): run at once, held, or asked
 // first in a dialog that names them.
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Circle, CircleCheck } from 'lucide-react';
-import { Dialog } from '../../../web/src/ui/Dialog.tsx';
-import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
+import { HoldButton } from '@workspace/ui/HoldButton';
 import { useApp } from '../app/context.ts';
 import { batchTargets, endGuard, nameList, outcomeText, runOnRows, stopGuard, type BatchGuard, type SelectedRow } from '../app/batch.ts';
 import type { ListSelection } from '../app/selectMode.ts';
@@ -46,10 +46,10 @@ export function SelectingBar({
           {t('dialog.cancel')}
         </button>
       }
-      title={<span aria-live="polite">{count ? t('select.count', { count }) : t('select.title')}</span>}
+      title={<span aria-live="polite">{count ? t('ui.selection.count', { n: count }) : t('select.title')}</span>}
       actions={
         <button type="button" className="m-bar-text" disabled={total === 0} onClick={() => selection.all(!every)} data-select="all">
-          {every ? t('select.none') : t('select.all')}
+          {every ? t('select.none') : t('ui.selection.all')}
         </button>
       }
       below={below}
@@ -61,7 +61,7 @@ export function SelectingBar({
 export function SelectingFoot({ count, children }: { readonly count: number; readonly children?: ReactNode }) {
   const empty = !children || (Array.isArray(children) && children.every((c) => !c));
   return (
-    <div className="m-select-foot" role="toolbar" aria-label={t('select.actions')}>
+    <div className="m-select-foot" role="toolbar" aria-label={t('ui.selection.actions')}>
       {count === 0 ? (
         <span className="m-select-hint">{t('select.hint')}</span>
       ) : empty ? (
@@ -96,24 +96,18 @@ export function GuardedAction({
 }) {
   const [asking, setAsking] = useState(false);
   const dialog = asking && ask && (
-    <Dialog title={ask.title} onCancel={() => setAsking(false)} data-dialog={id}>
-      <div className="dialog-body">{ask.body}</div>
-      <div className="dialog-actions">
-        <button type="button" autoFocus onClick={() => setAsking(false)}>
-          {t('dialog.cancel')}
-        </button>
-        <button
-          type="button"
-          className="primary danger"
-          onClick={() => {
-            setAsking(false);
-            run();
-          }}
-        >
-          {ask.confirm}
-        </button>
-      </div>
-    </Dialog>
+    <ConfirmDialog
+      title={ask.title}
+      body={ask.body}
+      confirm={ask.confirm}
+      danger
+      onCancel={() => setAsking(false)}
+      onConfirm={() => {
+        setAsking(false);
+        run();
+      }}
+      data-dialog={id}
+    />
   );
   if (guard === 'hold') {
     return (
@@ -157,8 +151,23 @@ export function RowBatchActions({
   const chats = useMobileStore((s) => s.chatStates);
   const connected = useMobileStore((s) => s.connectionStatus === 'connected');
   const targets = useMemo(() => batchTargets(rows, chats, { archive }), [rows, chats, archive]);
-  const say = (text: string, undo?: () => void) => useMobileStore.getState().showUndo({ text, ...(undo ? { undo } : {}) });
-  const ops = () => hub.opsRef.current;
+  useEffect(
+    () =>
+      hub.ops.onConnection((up) => {
+        if (!up) onDone();
+      }),
+    [hub.ops, onDone],
+  );
+  const id = hub.ops.connectionId;
+  const current = () => id !== null && id === hub.ops.connectionId;
+  const say = (text: string, undo?: () => void) => {
+    if (!current()) return;
+    const restore = () => {
+      if (current()) undo?.();
+    };
+    useMobileStore.getState().showUndo({ text, ...(undo ? { undo: restore } : {}) });
+  };
+  const ops = () => (current() ? hub.ops : null);
 
   const markSeen = () => {
     for (const c of targets.seen) session.handleChatSeen(c.machineId, c.chatId, c.seq);
@@ -170,9 +179,9 @@ export function RowBatchActions({
     if (!o) return;
     const list = targets.archive;
     onDone();
-    const res = await runOnRows(o, list, (c) => o.archiveChat(c.machineId, c.chatId));
+    const res = await runOnRows(o, list, (c) => o.call('chat.archive', { machineId: c.machineId, chatId: c.chatId }));
     const restore = () =>
-      void runOnRows(o, res.done, (c) => o.archiveChat(c.machineId, c.chatId, false)).then((back) => {
+      void runOnRows(o, res.done, (c) => o.call('chat.unarchive', { machineId: c.machineId, chatId: c.chatId })).then((back) => {
         if (back.failed.length || back.skipped.length) say(outcomeText({ ...back, done: [] }, () => '', errorText));
       });
     say(
@@ -190,7 +199,7 @@ export function RowBatchActions({
     if (!o) return;
     const list = targets.stop;
     onDone();
-    const res = await runOnRows(o, list, (c) => o.closeChat(c.machineId, c.chatId));
+    const res = await runOnRows(o, list, (c) => o.call('chat.close', { machineId: c.machineId, chatId: c.chatId }));
     say(
       outcomeText(
         res,
@@ -205,7 +214,7 @@ export function RowBatchActions({
     if (!o) return;
     const list = targets.end;
     onDone();
-    const res = await runOnRows(o, list, (x) => o.killTerminal(x.machineId, x.terminal));
+    const res = await runOnRows(o, list, (x) => o.call('terminal.kill', { machineId: x.machineId, terminal: x.terminal }));
     say(
       outcomeText(
         res,

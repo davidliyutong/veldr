@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { duplexPair, PassThrough } from 'node:stream';
-import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
-import { Reader } from '#shared/lib/streamio.ts';
+import { Op, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import {
   QuicFrameDecoder,
   QuicFrameType,
@@ -13,8 +12,7 @@ import {
   type QuicHelperProcess,
   type QuicStdioFrame,
 } from '#shared/proto/quicmux.ts';
-import { Session as Yamux } from '#shared/proto/yamux.ts';
-import { localSpec, sshSpec, TEST_INFO, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
+import { fakeAgent, localSpec, sshSpec, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 import { Machine, type Dialer, type StreamHandler } from './machine.ts';
@@ -23,7 +21,7 @@ import { closeStream, Session } from './transport/session.ts';
 
 /** Creates an in-memory connected pair of QuicMux instances (client + server)
  * wired over two cross-connected PassThrough helpers for deterministic tests. */
-async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server: QuicMux; kill: () => void }> {
+async function quicMuxPair(): Promise<{ client: QuicMux; server: QuicMux; kill: () => void }> {
   const clientStdin = new PassThrough();
   const clientStdout = new PassThrough();
   const serverStdin = new PassThrough();
@@ -46,8 +44,8 @@ async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server:
           if (cmd.op === 'listen') {
             toOwnStdout.write(encodeQuicEvent({ event: 'listening', port: 40000, addr: '127.0.0.1:40000', spkiSha256: 'b'.repeat(64) }));
           } else if (cmd.op === 'dial') {
-            toOwnStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:40000', datagrams }));
-            toPeerStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:50000', datagrams }));
+            toOwnStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:40000' }));
+            toPeerStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:50000' }));
           } else if (cmd.op === 'openStream') {
             const streamId = allocStreamId();
             toOwnStdout.write(encodeQuicEvent({ event: 'streamOpened', reqId: cmd.reqId, streamId, initiator: 'local' }));
@@ -59,7 +57,7 @@ async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server:
             toPeerStdout.end();
           }
         } else {
-          // STREAM_DATA, STREAM_FIN, STREAM_RESET, DATAGRAM forward directly to peer
+          // STREAM_DATA, STREAM_FIN, STREAM_RESET, STREAM_CREDIT forward directly to peer
           toPeerStdout.write(encodeQuicFrame(frame));
         }
       });
@@ -114,73 +112,12 @@ async function quicMuxPair(datagrams = true): Promise<{ client: QuicMux; server:
   };
 }
 
-/** A fake agent running over either Yamux or QuicMux, with optional lost hook. */
-function makeAgent(kind: 'yamux' | 'quic', o: FakeAgentOptions & { lost?: () => void; closer?: () => void } = {}): Promise<FakeAgent> {
-  if (kind === 'yamux') {
-    const [a, b] = duplexPair();
-    const session = new Session(a, o.closer, o.lost);
-    const srv = new Yamux(b, false);
-    return Promise.resolve(wireFakeAgent(session, srv, () => b.destroy(), o));
-  }
-  return quicMuxPair(true).then(({ client, server, kill }) => {
-    const session = new Session(client, o.closer, o.lost);
-    return wireFakeAgent(session, server, kill, o);
-  });
-}
-
-function wireFakeAgent(
-  session: Session,
-  srv: { open: () => Promise<import('#shared/proto/mux.ts').MuxStream>; accept: () => Promise<import('#shared/proto/mux.ts').MuxStream> },
-  kill: () => void,
-  o: FakeAgentOptions,
-): FakeAgent {
-  const headers: Header[] = [];
-  const serve = async (st: import('#shared/proto/mux.ts').MuxStream) => {
-    const reader = new Reader(st);
-    let h: Header;
-    try {
-      h = await readLine<Header>(reader);
-    } catch {
-      closeStream(st);
-      return;
-    }
-    headers.push(h);
-    if (h.op === Op.Hello) {
-      await writeLine(st, { ok: true, info: o.info ?? TEST_INFO, ...(o.ssh ? { ssh: o.ssh } : {}) } satisfies Reply).catch(() => {});
-    } else if (o.serve) {
-      try {
-        await o.serve(h, { stream: st, reader });
-      } catch {
-        closeStream(st);
-      }
-      return;
-    } else {
-      await writeLine(st, { ok: false, error: 'unsupported' } satisfies Reply).catch(() => {});
-    }
-    reader.release();
-    closeStream(st);
-  };
-  void (async () => {
-    for (;;) {
-      const st = await srv.accept().catch(() => null);
-      if (!st) return;
-      void serve(st);
-    }
-  })();
-  return {
-    session,
-    headers,
-    async open(h) {
-      const stream = await srv.open();
-      if (h) await writeLine(stream, h);
-      return { stream, reader: new Reader(stream) };
-    },
-    kill,
-  };
+async function makeAgent(kind: 'yamux' | 'quic', o: FakeAgentOptions = {}): Promise<FakeAgent> {
+  return fakeAgent(o, kind === 'quic' ? await quicMuxPair() : undefined);
 }
 
 describe('Session with StreamMux', () => {
-  test('exposes transport kind, forwards datagrams for QUIC, and suppresses lost when marked superseded', async () => {
+  test('exposes transport kind and suppresses lost when marked superseded', async () => {
     // Yamux session over raw Duplex
     const [a, b] = duplexPair();
     let yamuxLost = 0;
@@ -191,36 +128,20 @@ describe('Session with StreamMux', () => {
       () => void yamuxLost++,
     );
     expect(ys.transport).toBe('yamux');
-    expect(ys.sendDatagram).toBeUndefined();
-    expect(ys.onDatagram).toBeUndefined();
+    expect(ys.retired.aborted).toBe(false);
     ys.suppressLost();
+    expect(ys.retired.aborted).toBe(true);
     b.destroy();
     await ys.done();
     expect(yamuxLost).toBe(0);
     expect(yamuxClosed).toBe(1);
 
     // QUIC session over StreamMux
-    const { client, server } = await quicMuxPair(true);
+    const { client } = await quicMuxPair();
     const qs = new Session(client);
     expect(qs.transport).toBe('quic');
-    expect(qs.sendDatagram).toBeDefined();
-    expect(qs.onDatagram).toBeDefined();
-
-    const gotOnServer: string[] = [];
-    const gotOnClient: string[] = [];
-    server.onDatagram((d) => gotOnServer.push(Buffer.from(d).toString('utf8')));
-    const unsub = qs.onDatagram!((d) => gotOnClient.push(Buffer.from(d).toString('utf8')));
-
-    expect(qs.sendDatagram!(Buffer.from('hub->node'))).toBe(true);
-    expect(server.sendDatagram(Buffer.from('node->hub'))).toBe(true);
-    await waitFor('datagrams exchanged', () => gotOnServer.length === 1 && gotOnClient.length === 1);
-    expect(gotOnServer).toEqual(['hub->node']);
-    expect(gotOnClient).toEqual(['node->hub']);
-
-    unsub();
     qs.close();
     await qs.done();
-    expect(qs.sendDatagram!(Buffer.from('after-close'))).toBe(false);
   });
 });
 
@@ -351,6 +272,8 @@ describe('Machine transport state & hitless upgradeSession', () => {
 
     // In-flight stream on the superseded Yamux session still finishes cleanly during drainGraceMs!
     expect(yamuxAgents[0]!.session.closed).toBe(false);
+    expect(yamuxAgents[0]!.session.retired.aborted).toBe(true);
+    expect(m.live().retired.aborted).toBe(false);
     releaseInflight();
     expect((await inflight.conn.reader.exactly(13)).toString()).toBe('INFLIGHT-DONE');
     inflight.conn.reader.release();

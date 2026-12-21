@@ -1,0 +1,28 @@
+{
+  "id": "files",
+  "exports": { "hub": ["protocol.ts"] },
+  "order": 24,
+  "ui": "startup",
+  "hub": { "reload": false, "uses": ["git"] },
+  "operation": "files",
+  "machine": true,
+  "machineOrder": 115,
+  "shortcuts": [
+    {
+      "id": "view.panel.files",
+      "section": "view",
+      "order": 10,
+      "before": "view.zoomIn",
+      "defaults": [
+        {
+          "key": "cmd+shift+e",
+          "platforms": ["mac"]
+        },
+        {
+          "key": "ctrl+shift+e",
+          "platforms": ["windows", "linux"]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,244 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/p/collab",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/approvals",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/approvals/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/browser/:viewId/reauthorize",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/browser/:viewId/status",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/browser/:viewId/takeover",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/config",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/activate",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/deactivate",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/file",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/folders",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/publish",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/collab/config/releases/:version",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/save",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/desktop",
+      "kind": "ws"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/mcp",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/messages/:id/withdraw",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/messages/:sessionId",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/openings/:id/done",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/questions",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/questions/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/sessions",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/sessions",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/collab/sessions/:sessionId",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/sessions/:sessionId/resume",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/collab/sessions/:sessionId/wake",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/workspaces",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/collab/workspaces/:node/:workspace",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/collab/workspaces/:node/:workspace",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/workspaces/:node/:workspace/stop",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "already_resolved",
+    "already_superseded",
+    "approval_already_used",
+    "approval_expired",
+    "approval_mismatch",
+    "approval_not_found",
+    "approval_not_granted",
+    "bad_regex",
+    "bad_request",
+    "cannot_end_self",
+    "chat_unavailable",
+    "checksum_mismatch",
+    "collab_mcp_disabled",
+    "config_bundle_too_large",
+    "config_file_exists",
+    "config_file_too_large",
+    "config_not_found",
+    "config_repo_unavailable",
+    "config_too_many_files",
+    "credentials_forbidden",
+    "duplicate_config_path",
+    "executable_mcp_confirmation_required",
+    "failed",
+    "forbidden",
+    "git_missing",
+    "invalid_config_encoding",
+    "invalid_config_path",
+    "invalid_key",
+    "invalid_mcp_json",
+    "invalid_node",
+    "invalid_opening",
+    "invalid_params",
+    "invalid_path",
+    "invalid_session",
+    "invalid_session_id",
+    "invalid_terminal",
+    "invalid_timeout",
+    "invalid_url",
+    "invalid_version",
+    "invalid_view",
+    "invalid_workspace",
+    "machine_offline",
+    "message_not_found",
+    "message_too_large",
+    "node_identity_refused",
+    "node_push_unavailable",
+    "non_transferable_data",
+    "not_found",
+    "not_stopped",
+    "not_withdrawable",
+    "notification_too_large",
+    "outdated",
+    "question_cancelled",
+    "question_too_large",
+    "recipient_not_found",
+    "release_in_use",
+    "reserved_mcp_name",
+    "session_exists",
+    "session_node_mismatch",
+    "session_not_found",
+    "session_principal_mismatch",
+    "supersession_cycle",
+    "terminal_node_mismatch",
+    "terminals_unavailable",
+    "text_too_large",
+    "timeout",
+    "too_many_approvals",
+    "too_many_questions",
+    "unauthenticated",
+    "unavailable",
+    "unknown_tool",
+    "unsupported",
+    "unsupported_agent_kind",
+    "upgrade_required",
+    "user_takeover",
+    "workspace_busy",
+    "workspace_disabled",
+    "workspace_hub_mismatch",
+    "workspace_unreachable"
+  ],
+  "capabilities": [
+    "browser.control"
+  ],
+  "protocols": {}
+}

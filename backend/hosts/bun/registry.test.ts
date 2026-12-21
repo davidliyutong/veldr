@@ -1,27 +1,16 @@
-// The registry of the hub serve composes (kernel/config/registry.ts):
-// what the clients read before a hub and the reference's tables are its,
-// byte for byte, and its settings follow the features' order.
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { buildRegistry, fillReference, registryInput, translationKeys } from '#kernel/config/registry.ts';
+import { registryInput, translationKeys } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
-import { describedFeatures } from '#hosts/common/compose.ts';
+import { builtins } from '#hosts/common/source-fixtures.ts';
 
 const read = (rel: string) => readFileSync(join(REPO_ROOT, rel), 'utf8');
-const input = registryInput(describedFeatures());
+const declarations = builtins().map((p) => p.declarations());
+const input = registryInput(declarations);
 
 describe("the composed hub's registry", () => {
-  test('spec/generated/registry.json', () => {
-    expect(buildRegistry(input)).toBe(read('spec/generated/registry.json'));
-  });
-
-  test("docs/reference.md's tables", () => {
-    const doc = read('docs/reference.md');
-    expect(fillReference(doc, input)).toBe(doc);
-  });
-
   test('translation keys', () => {
     const keys = translationKeys(input);
     for (const k of [
@@ -34,32 +23,22 @@ describe("the composed hub's registry", () => {
     expect(keys).not.toContain('settings.plugins.vscode.browser');
   });
 
-  // The switches in the order the UIs list them: the features' order.
-  test("the features' switches, in their order", () => {
-    const s = new Settings('', { modules: input.modules });
-    const switches = s
+  test('the catalog contains every hub manifest and preserves switch order', () => {
+    const settings = new Settings('', { modules: input.modules });
+    const switches = settings
       .defs()
       .filter((d) => d.section === 'plugins')
       .map((d) => d.key);
-    expect(switches).toEqual([
-      'plugins.vscode.enabled',
-      ...[
-        'browser',
-        'files',
-        'search',
-        'git',
-        'monitor',
-        'usage',
-        'vault',
-        'agents',
-        'chat',
-        'history',
-        'ai',
-        'whiteboard',
-        'databases',
-        'collab',
-      ].map((id) => `plugins.${id}.enabled`),
-    ]);
+    const manifests = readdirSync(join(REPO_ROOT, 'plugins'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map(
+        (entry) =>
+          JSON.parse(read('plugins/' + entry.name + '/manifest.json')) as { id: string; order: number; hub?: { toggle?: string | false } },
+      )
+      .filter((m) => m.hub)
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    expect(declarations.map((d) => d.id)).toEqual(manifests.map((m) => m.id));
+    expect(switches).toEqual(manifests.filter((m) => m.hub?.toggle === undefined).map((m) => 'plugins.' + m.id + '.enabled'));
   });
 
   // A feature's section names a feature of the hub (one with a switch),

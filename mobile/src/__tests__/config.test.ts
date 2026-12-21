@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MobileCloudClient } from '../auth/cloudClient.ts';
 import { loadMobileRuntimeConfig, validateCloudUrl } from '../config.ts';
 
@@ -131,6 +131,7 @@ describe('Mobile PWA Runtime Configuration & Same-Origin Cloud Client', () => {
       fetchImpl: async (input, init) => {
         requestedUrls.push(String(input));
         expect(init?.credentials).toBe('include');
+        expect(init?.redirect).toBe('error');
         return new Response(
           JSON.stringify({
             name: 'Self-Hosted Cloud',
@@ -167,4 +168,44 @@ describe('Mobile PWA Runtime Configuration & Same-Origin Cloud Client', () => {
     const loopbackClient = new MobileCloudClient({ baseUrl: 'http://127.0.0.1:8787' });
     expect(loopbackClient.signalingWebSocketUrl('hub_1', 'tkt_2')).toBe('ws://127.0.0.1:8787/v1/signal/hub_1?ticket=tkt_2');
   });
+});
+
+it('cancels redirected and oversized Cloud responses before EOF and never treats them as a successful write', async () => {
+  for (const status of [307, 200, 401]) {
+    const cancel = vi.fn();
+    const cloud = new MobileCloudClient({
+      baseUrl: '',
+      fetchImpl: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              if (status !== 307) controller.enqueue(new Uint8Array(2 * 1024 * 1024 + 1));
+            },
+            cancel,
+          }),
+          { status },
+        ),
+    });
+    await expect(cloud.logout()).rejects.toThrow('network');
+    expect(cancel).toHaveBeenCalledTimes(1);
+  }
+});
+
+it('ends startup on a stalled fetch and releases a response that arrives after cancellation', async () => {
+  vi.useFakeTimers();
+  try {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const config = loadMobileRuntimeConfig({ envUrl: '', isDev: false, fetchImpl: () => pending });
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(config).resolves.toEqual({ cloudUrl: null });
+    const cancel = vi.fn();
+    finish(new Response(new ReadableStream({ cancel })));
+    await Promise.resolve();
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });

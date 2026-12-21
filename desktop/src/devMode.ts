@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { SECURITY_HEADERS } from '../../backend/shared/lib/securityHeaders';
 import { devAppCSP } from './csp';
 import { ENV_PREFIX } from './hub';
+import { badPath, requestPath } from './paths';
 import type { ShellAssets } from './uiAssets';
 
 export const LOOPBACK_DEBUG_ADDRESS = '127.0.0.1';
@@ -276,6 +277,9 @@ export function viteAssets(viteOrigin: string): ShellAssets {
         { status: 403, headers: { 'Cache-Control': 'no-store', ...SECURITY_HEADERS } },
       );
     }
+    const destination = requestPath(req);
+    if (!destination) return badPath();
+    if (destination !== 'navigation' && destination !== 'file') return Response.json({ error: 'not_found' }, { status: 404 });
     const url = new URL(req.url);
     const target = new URL(url.pathname + url.search, normalizedVite);
     const reqHeaders = new Headers();
@@ -439,6 +443,15 @@ export function createDevHubRestarter<W extends WindowRef = WindowRef>(opts: Dev
   };
 }
 
+/** Only the server parts restart the development hub. Vite owns UI edits. */
+export function isPluginServerSource(path: string): boolean {
+  const rel = path.replaceAll('\\', '/');
+  return (
+    /^[a-z][a-z0-9]*\/(?:protocol\.ts$|(?:hub|machine|shared)\/)/.test(rel) &&
+    (isBackendSourceFile(rel) || (rel.endsWith('.toml') && isBackendSourceFile(rel + '.ts')))
+  );
+}
+
 export interface WatchFactory {
   (
     dir: string,
@@ -452,7 +465,7 @@ export interface WatchFactory {
 export function watchBackendSources(
   backendDir: string,
   onChange: (relativePath: string) => void,
-  opts: { watch?: WatchFactory; log?: (line: string) => void } = {},
+  opts: { watch?: WatchFactory; log?: (line: string) => void; accepts?: (path: string) => boolean } = {},
 ): () => void {
   const watchFn: WatchFactory = opts.watch ?? ((dir, o, fn) => fsWatch(dir, o, fn));
   let watcher: Pick<FSWatcher, 'close' | 'on'>;
@@ -460,7 +473,7 @@ export function watchBackendSources(
     watcher = watchFn(backendDir, { recursive: true }, (_event, filename) => {
       if (!filename) return;
       const rel = typeof filename === 'string' ? filename : filename.toString('utf8');
-      if (isBackendSourceFile(rel)) onChange(rel.replaceAll('\\', '/'));
+      if ((opts.accepts ?? isBackendSourceFile)(rel)) onChange(rel.replaceAll('\\', '/'));
     });
     watcher.on('error', (err) => {
       opts.log?.(`[dev] backend watcher error: ${err.message}\n`);

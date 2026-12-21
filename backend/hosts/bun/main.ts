@@ -1,7 +1,7 @@
 // The command line: one executable, the hub (`serve`, the default) and
 // the machine side's commands (`node`, `node dial`, `node stop`, `mcp`, the
 // vault's MCP server, which every build serves, also when started by the
-// name of its link in a data directory's bin, #features/vault/machine/link.ts; `open`,
+// name of its link in a data directory's bin, plugins/vault/machine/link.ts; `open`,
 // and any other word as a path to open, in the terminals the product
 // starts, #hosts/machine/open.ts). The
 // executable is the machine build itself, on every platform: its `node`
@@ -16,10 +16,10 @@
 import 'reflect-metadata';
 import { posix } from 'node:path';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
-import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
+import { dropForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 
-const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop] [flags] | mcp [flags] | version`;
+const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices|cloud [flags] | plugin [command] [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop|migrate-terminal-core] [flags] | mcp [flags] | version`;
 const MCP_LINK_NAME = `${SLUG}-mcp`;
 
 function isMcpLink(argv0: string): boolean {
@@ -27,12 +27,7 @@ function isMcpLink(argv0: string): boolean {
   return b === MCP_LINK_NAME || b.startsWith(`${MCP_LINK_NAME}-`);
 }
 
-function dropForeignRuntimeVars(env: NodeJS.ProcessEnv = process.env): void {
-  for (const k of Object.keys(env)) if (isForeignRuntimeVar(k)) delete env[k];
-}
-
 async function main(argv: string[]): Promise<void> {
-  // Nothing this process starts gets them (machine/self.ts).
   dropForeignRuntimeVars();
   // Started by the stable link <data dir>/bin/<slug>-mcp (or a platform's
   // link beside it): the vault's MCP server. process.argv0 is the name the
@@ -57,6 +52,14 @@ async function main(argv: string[]): Promise<void> {
       const { serve } = await import('./serve.ts');
       return serve(argv);
     }
+    case 'plugin': {
+      const { pluginCommand } = await import('./plugin-cli.ts');
+      process.exit(await pluginCommand(argv));
+    }
+    case 'extension-host': {
+      await import('../common/extension-main.ts');
+      return;
+    }
     case 'desktop': {
       const { desktopServe } = await import('./desktop.ts');
       return desktopServe();
@@ -64,6 +67,10 @@ async function main(argv: string[]): Promise<void> {
     case 'dial': {
       const { dialCommand } = await import('./remote-cli.ts');
       process.exit(await dialCommand(argv));
+    }
+    case 'cloud': {
+      const { cloudCommand } = await import('./remote-cli.ts');
+      process.exit(await cloudCommand(argv));
     }
     case 'pair': {
       const { pairCommand } = await import('./remote-cli.ts');
@@ -101,7 +108,7 @@ async function main(argv: string[]): Promise<void> {
       process.exit(await askpassCommand(argv));
     }
     case 'fetch-assets': {
-      const { fetchAssets } = await import('#features/vscode/fetchassets.ts');
+      const { fetchAssets } = await import('../../../plugins/vscode/hub/fetchassets.ts');
       process.exit(await fetchAssets(argv, { logger: stderrLogger(`${HUB_BIN}: `) }));
     }
     case 'node': {

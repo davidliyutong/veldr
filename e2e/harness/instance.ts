@@ -1,3 +1,5 @@
+import { settingHeaders } from './settings.ts';
+import { isDeepStrictEqual } from 'node:util';
 // One isolated headless Hub backend instance for a test, listening ONLY on its
 // `client.sock` (no TCP listener, no `--listen`, no `--local-only`): a home of
 // its own (home.ts: instance name, settings, environment, nothing of the
@@ -26,7 +28,6 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TestHome } from './home';
 import {
-  findClientSocket,
   generateX25519KeyPair,
   HublinkClient,
   listDevicesOnSocket,
@@ -37,6 +38,7 @@ import {
   type X25519KeyPair,
 } from './hublink';
 import { paths } from './paths';
+import { restartRequest, type PluginsDocument } from '../../packages/hub-contract/src/plugins';
 import { waitFor } from './wait';
 
 export interface Machine {
@@ -71,7 +73,7 @@ export class Instance {
   hubId = '';
   /** Backend Hub's 64-char hex static X25519 public key. */
   pubkey = '';
-  /** Device id of the harness's internal admin hublink session. */
+  /** Device id of the harness's internal hublink session. */
   harnessDeviceId = '';
   /** The WSS endpoint of a hub started with `--wss-listen` (its ready line). */
   wss?: { url: string; spkiPin: string };
@@ -162,11 +164,18 @@ export class Instance {
 
   /** Starts a headless hub on a new instance and waits until its terminal core runs. */
   static async start(
-    options: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[] } = {},
+    options: {
+      settings?: Record<string, unknown>;
+      codeServerSeed?: string;
+      args?: readonly string[];
+      prepare?: (instance: Instance) => void;
+      executable?: string;
+    } = {},
   ): Promise<Instance> {
     const inst = new Instance(undefined, options);
     try {
-      await inst.launch();
+      options.prepare?.(inst);
+      await inst.launch(options.executable);
       await inst.ready();
     } catch (e) {
       await inst.stop();
@@ -213,7 +222,8 @@ export class Instance {
 
     // `serve.ts` binds `client.sock` under `nodeInstance` (`this.name`), even for
     // `peer()` hubs whose `--instance` (`this.instance`) differs from `this.name`.
-    this.socketPath = ready.socket || findClientSocket(this.home, this.name);
+    if (!ready.socket) throw new Error('Hub did not publish a client socket');
+    this.socketPath = ready.socket;
     if (ready.hubId) this.hubId = ready.hubId;
     if (ready.pubkey) this.pubkey = ready.pubkey;
     if (ready.wss) this.wss = ready.wss;
@@ -223,7 +233,6 @@ export class Instance {
     const paired = await pairOnSocket(this.socketPath, {
       pubkey: pubHex,
       name: 'e2e-harness',
-      user: 'owner',
       deviceClass: 'desktop',
     });
     this.hubId = paired.hubId;
@@ -237,10 +246,13 @@ export class Instance {
 
   private async ready() {
     // The instance's settings were read (home.ts): the keychain stays shut.
-    const st = await this.api<{ values?: Record<string, { value?: unknown }> }>('GET', '/api/settings');
+    const owners = await Promise.all(
+      ['ui', 'backend'].map((owner) => this.api<{ values: Record<string, { value?: unknown }> }>('GET', '/api/' + owner + '/settings')),
+    );
+
     for (const [k, v] of Object.entries(this.h.settings)) {
-      const got = st.values?.[k]?.value;
-      if (got !== v) throw new Error(`setting ${k} is ${JSON.stringify(got)}, not ${JSON.stringify(v)}`);
+      const got = owners.find(({ values }) => Object.hasOwn(values, k))?.values[k]?.value;
+      if (!isDeepStrictEqual(got, v)) throw new Error(`setting ${k} is ${JSON.stringify(got)}, not ${JSON.stringify(v)}`);
     }
     await waitFor(async () => (await this.machine()).status === 'ready', { what: 'the local machine to connect', timeout: 20_000 });
     await this.api('POST', '/api/m/local/hc/start');
@@ -266,14 +278,31 @@ export class Instance {
     return m;
   }
 
+  /** Restart one generation over the same hublink session. */
+  async restartPlugins() {
+    const plugins = () => this.api<PluginsDocument>('GET', '/api/plugins');
+    const before = await plugins();
+    const { restart } = await this.api<{ restart: string }>('POST', '/api/plugins/restart', restartRequest(before));
+    const after = await waitFor(
+      async () => {
+        const doc = await plugins();
+        return doc.restart?.phase === 'finished' && doc.restart.id === restart ? doc : undefined;
+      },
+      { what: 'plugins to restart', timeout: 25_000 },
+    );
+    if (after.bootId !== before.bootId || after.generation !== before.generation + 1 || after.hubRestartRequired)
+      throw Error('unexpected plugin restart result: ' + JSON.stringify(after));
+    return after;
+  }
+
   /** A request to the hub's API over hublink, its JSON answer; throws on an error status. */
-  api<T = unknown>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
-    return this.requireClient().api<T>(method, path, body, headers);
+  async api<T = unknown>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+    return this.requireClient().api<T>(method, path, body, { ...(await settingHeaders(this, method, path)), ...headers });
   }
 
   /** A request to the hub's API over hublink, its response as it came. */
-  fetch(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response> {
-    return this.requireClient().fetch(method, path, body, headers);
+  async fetch(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response> {
+    return this.requireClient().fetch(method, path, body, { ...(await settingHeaders(this, method, path)), ...headers });
   }
 
   /** Opens a WebSocket channel over this instance's hublink session (e.g. `/api/v1/term`). */
@@ -288,7 +317,7 @@ export class Instance {
   pairDevice(
     pubkeyHex: string,
     name: string,
-    opts?: { user?: string; deviceClass?: 'desktop' | 'mobile' },
+    opts?: { deviceClass?: 'desktop' | 'mobile' },
   ): Promise<{ hubId: string; pubkey: string; device: PairedDeviceInfo }> {
     return pairOnSocket(this.socketPath, { pubkey: pubkeyHex, name, ...opts });
   }

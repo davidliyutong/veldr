@@ -147,7 +147,7 @@ const trim = (s: string, chars: string) => s.replace(new RegExp(`^[${chars}]+|[$
 
 describe('chatproto', () => {
   // The names on the wire are the protocol: clients in other languages read
-  // them (web/src/plugins/chat/protocol.ts).
+  // them (packages/conversation/src/wire.ts).
   test('wire names', () => {
     const chat = testChat();
     const state = stateOf(chat);
@@ -355,11 +355,6 @@ describe('chatproto', () => {
       ],
       ['reset', { t: EventType.Reset, seq: 3 } satisfies Event, '{"t":"reset","seq":3}'],
       ['trust', { op: Op.Trust, cwd: '/w' } satisfies Request, '{"op":"trust","cwd":"/w"}'],
-      [
-        'attach without catch-up',
-        { op: Op.Attach, chat: 'c1', from: 3, noCatchUp: true } satisfies Request,
-        '{"op":"attach","chat":"c1","from":3,"noCatchUp":true}',
-      ],
       ['full value', { value: 'yolo', name: 'YOLO', full: true } satisfies ConfigValue, '{"value":"yolo","name":"YOLO","full":true}'],
 
       ['ack', { t: EventType.Ack, id: 'k1' } satisfies Event, '{"t":"ack","id":"k1"}'],
@@ -545,9 +540,9 @@ describe('chatproto', () => {
     expect(State.Deleted).toBe('deleted');
     expect(Object.values(Status).join(' ')).toBe('working blocked done idle');
     expect(Object.values(PermissionKind).join(' ')).toBe('tool command file plan mcp other');
-    expect(MODES.join(' ')).toBe('default acceptEdits plan full');
+    expect(MODES.join(' ')).toBe('default acceptEdits plan auto full');
     expect(Object.values(Op).join(' ')).toBe(
-      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events collab',
+      'agents chats new attach close close_managed delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events collab',
     );
     expect(Object.values(CommandOp).join(' ')).toBe(
       'prompt cancel permission answer set_config cancel_queued steer_queued compact rename handoff stop_task rewind',

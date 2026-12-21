@@ -101,8 +101,7 @@ describe("the phone's presence on its Hub", () => {
     ops.attachLink(old.link);
     page.show(false);
     expect(old.sent.map((s) => [s.op, s.params])).toEqual([['push.presence', { foreground: false }]]);
-    // A path of no category on a Hub of an earlier release.
-    old.sent[0]!.refuse('device_class_denied');
+    old.sent[0]!.refuse('push_unavailable');
     await waitUntil(() => ops.inFlightCount === 0);
     page.show(true);
     page.show(false);

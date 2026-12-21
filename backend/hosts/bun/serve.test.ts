@@ -14,13 +14,13 @@ import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublin
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { connectWssTransport } from '#shared/proto/hublink-transports/wss.ts';
 import { connectSocket } from '#shared/proto/hublink/socket.ts';
-import { hubModules } from '#kernel/config/registry.ts';
+import { catalogModules } from '#kernel/config/registry.ts';
 import { RemoteKey } from '#kernel/config/remote.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
-import { sendHublinkRequest } from '#kernel/hublink/bridge.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import type { RemoteStatus } from '#kernel/hublink/remote-types.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
-import { describedFeatures } from '#hosts/common/compose.ts';
+import { builtins } from '#hosts/common/builtins.ts';
 import { cloudFlagsRefusal, OPTIONS, urlFlagsRefusal, wssFlagsRefusal } from './serve.ts';
 
 /** A home for serve's instances; it and their runtime directories (outside
@@ -115,7 +115,7 @@ describe('serve', () => {
 
   test("the WSS flags are the remote.wss settings' (off by default): an address, a certificate with its key or neither", () => {
     // They set and lock their settings; serve's own flags do not hold them.
-    const flags = settingFlags(hubModules(describedFeatures()));
+    const flags = settingFlags(catalogModules(builtins()));
     for (const [name, key] of [
       ['wss-listen', RemoteKey.WssListen],
       ['wss-cert', RemoteKey.WssCert],
@@ -281,13 +281,14 @@ describe('serve', () => {
             headers: { Host: host },
           });
           expect(states.status).toBe(200);
+          // No device-class gate: under --machine none, mobile receives the same 404 unknown as desktop.
           const files = await sendHublinkRequest(session, {
             method: 'GET',
             url: `https://${host}/api/m/local/list?path=/`,
             headers: { Host: host },
           });
-          expect(files.status).toBe(403);
-          expect(((await files.json()) as { error: string }).error).toBe('device_class_denied');
+          expect(files.status).toBe(404);
+          expect(((await files.json()) as { error: string }).error).toBe('unknown');
         } finally {
           session.close();
         }
@@ -327,6 +328,23 @@ describe('serve', () => {
       if (process.platform === 'win32') return; // pairing goes through client.sock
       const inst = `e2e-remote-${process.pid}`;
       const home = serveHome('serve-remote-', inst);
+      const settingsClient = async (admin: Awaited<ReturnType<typeof openClientSession>>, host: string) => {
+        const url = `https://${host}`;
+        const current = await sendHublinkRequest(admin, { method: 'GET', url: url + '/api/backend/settings', headers: { Host: host } });
+        expect(current.status).toBe(200);
+        const { defsRev } = (await current.json()) as { defsRev: number };
+        return (method: string, path: string, body?: unknown) =>
+          sendHublinkRequest(admin, {
+            method,
+            url: url + path,
+            headers: {
+              Host: host,
+              'X-Settings-Defs-Rev': String(defsRev),
+              ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          });
+      };
       const hello = {
         proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
         api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
@@ -355,13 +373,7 @@ describe('serve', () => {
           serverStaticPubKey: Buffer.from(String(r.pubkey), 'hex'),
         });
         const host = `${String(r.hubId)}.hub.localhost`;
-        const call = (method: string, path: string, body?: unknown) =>
-          sendHublinkRequest(admin, {
-            method,
-            url: `https://${host}${path}`,
-            headers: { Host: host, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-          });
+        const call = await settingsClient(admin, host);
         const status = async () => (await (await call('GET', '/api/remote')).json()) as RemoteStatus;
         try {
           expect((await status()).wss).toMatchObject({ listen: '', listening: false, locked: false });
@@ -405,12 +417,8 @@ describe('serve', () => {
         });
         try {
           const host = `${String(r.hubId)}.hub.localhost`;
-          const put = await sendHublinkRequest(admin, {
-            method: 'PUT',
-            url: `https://${host}/api/backend/settings`,
-            headers: { Host: host, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ key: RemoteKey.WssListen, value: '127.0.0.1:0' }),
-          });
+          const call = await settingsClient(admin, host);
+          const put = await call('PUT', '/api/backend/settings', { key: RemoteKey.WssListen, value: '127.0.0.1:0' });
           expect(put.status).toBe(409);
           expect(((await put.json()) as { error: string }).error).toBe('locked');
         } finally {

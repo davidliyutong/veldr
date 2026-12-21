@@ -1,0 +1,19 @@
+[
+  { "machine": "legacy", "rev": 0, "full": true, "title": "stale", "visible": null },
+  { "machine": "legacy", "rev": 0, "full": false, "title": "late", "visible": null },
+  { "machine": "m", "rev": 10, "full": true, "title": "initial", "visible": "initial" },
+  { "machine": "n", "rev": 1, "full": true, "title": "other", "visible": "other" },
+  { "machine": "m", "rev": 11, "full": false, "deleted": true, "visible": null },
+  { "machine": "m", "rev": 10, "full": true, "title": "late", "visible": null },
+  { "machine": "m", "rev": 11, "full": false, "title": "duplicate", "visible": null },
+  { "machine": "m", "rev": 13, "full": false, "title": "gap", "visible": null },
+  { "machine": "n", "rev": 2, "full": false, "title": "next", "visible": "next" },
+  { "machine": "m", "rev": 13, "full": true, "title": "recovered", "visible": "recovered" },
+  { "machine": "m", "rev": 13.5, "full": true, "title": "invalid", "visible": "recovered" },
+  { "machine": "m", "rev": 16, "full": false, "title": "later", "deleted": false, "visible": "recovered" },
+  { "machine": "m", "rev": 16, "full": false, "title": "duplicate", "deleted": false, "visible": "recovered" },
+  { "machine": "m", "rev": 15, "full": false, "title": "middle", "deleted": false, "visible": "recovered" },
+  { "machine": "m", "rev": 14, "full": false, "title": "first", "deleted": false, "visible": "later" },
+  { "machine": "m", "rev": 18, "full": false, "title": "removed", "deleted": true, "visible": "later" },
+  { "machine": "m", "rev": 17, "full": false, "title": "stale", "deleted": false, "visible": null }
+]

@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
+import { dialNodeSocket } from '#shared/host/nodedial.ts';
+import { NodeOp } from '#shared/proto/agentproto/index.ts';
 import { Reader, writeLine } from '#shared/lib/streamio.ts';
 import { activeDirWatcherCount, dialUnix, servePeerSocket, serveSocket, socketWatchHooks } from './sockets.ts';
 import { until } from './testing.ts';
@@ -53,10 +55,16 @@ describe('dialUnix and servePeerSocket', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sock-dial-'));
     const sock = join(dir, 'echo.sock');
     const ac = new AbortController();
+    const handshake = new AbortController();
+    let withholdReply = false;
     const server = servePeerSocket(
       'echo',
       sock,
       (c, cred) => {
+        if (withholdReply) {
+          c.once('data', () => handshake.abort(new Error('dial withdrawn'))).resume();
+          return;
+        }
         void writeLine(c, { pid: cred.pid, uid: cred.uid }).finally(() => c.end());
       },
       { signal: ac.signal, logger: discard, everyMs: 50 },
@@ -82,6 +90,10 @@ describe('dialUnix and servePeerSocket', () => {
       } finally {
         c.destroy();
       }
+
+      // Once the peer has a request, cancellation must still end the hello wait.
+      withholdReply = true;
+      await expect(dialNodeSocket(sock, { op: NodeOp.Serve }, undefined, handshake.signal)).rejects.toThrow('dial withdrawn');
     } finally {
       ac.abort();
       await server;

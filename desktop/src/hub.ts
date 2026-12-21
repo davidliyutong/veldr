@@ -4,36 +4,33 @@
 // on TCP: the main process hands the hub the requests of the app's windows,
 // which it intercepts at the app's origin (protocol.ts), and the channels
 // (WebSockets) it brokers between a frame and the hub, over the binary
-// stdio multiplex (backend/hosts/desktop/mux.ts) and bridge
-// (backend/hosts/desktop/bridge.ts). The client is the desktop app because
-// the main process says so; the verify key of the system's prompts goes to
-// the hub in its start message only.
+// stdio multiplex (backend/hosts/desktop/mux.ts) and unified stream bridge
+// (backend/shared/proto/hublink/bridge.ts + backend/hosts/desktop/control.ts). The
+// client is the desktop app because the main process says so; the verify key
+// of the system's prompts goes to the hub in its start message only.
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { PassThrough } from 'node:stream';
+import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse, FromHub, HubStart, ToHub } from '../../backend/hosts/desktop/control';
+import { muxParent } from '../../backend/hosts/desktop/mux';
 import {
+  bridgeRequest,
   channelClient,
   pipePort,
   refuseChannel,
-  request,
   type ChannelClient,
   type ChannelHead,
-  type DesktopRpcEvent,
-  type DesktopRpcRequest,
-  type DesktopRpcResponse,
-  type HubStart,
-  type FromHub,
   type Port,
   type RequestHead,
-  type ToHub,
-} from '../../backend/hosts/desktop/bridge';
-import { muxParent } from '../../backend/hosts/desktop/mux';
+} from '../../backend/shared/proto/hublink/bridge';
 import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import { withoutForeignRuntimeVars } from '../../backend/shared/lib/bunenv';
 import { ENV_PREFIX, SLUG } from '../../backend/shared/lib/brand';
-import type { ShellKey } from '../../web/src/i18n/shell';
+import type { ShellKey } from '@workspace/desktop-contract/shell';
+import { windowChannelHead } from './protocol';
+import { uiPath } from '@workspace/hub-contract/path';
 import { APP_HOST, APP_ORIGIN } from './origin';
 import type { Platform } from './platform';
 
@@ -194,6 +191,10 @@ export function resolveRtcBin(opts: ResolveRtcBinOptions = {}): string | undefin
 export interface HubChild {
   readonly pid?: number;
   postMessage(message: ToHub, transfer?: unknown[]): void;
+  /** Opens a request stream directly on the child's stdio mux without a MessageChannel hop. */
+  openRequest?(head: RequestHead): Port;
+  /** Opens a channel stream directly on the child's stdio mux without a MessageChannel hop. */
+  openChannel?(head: ChannelHead): Port;
   on(event: 'message', fn: (message: unknown) => void): unknown;
   on(event: 'exit', fn: (code: number) => void): unknown;
   kill(): boolean;
@@ -243,6 +244,12 @@ export function stdioChild(proc: ChildProcess, portOf: (end: unknown) => Port): 
       return proc.pid;
     },
     stderr,
+    openRequest(head: RequestHead): Port {
+      return mux!.send({ t: 'request', head }, true)!;
+    },
+    openChannel(head: ChannelHead): Port {
+      return mux!.send({ t: 'channel', head }, true)!;
+    },
     postMessage(m: ToHub, transfer: unknown[] = []) {
       if (m.t === 'stop') stopping = true;
       if (m.t === 'request' || m.t === 'channel') {
@@ -291,29 +298,27 @@ export interface HubHostOptions {
 
 const isFromHub = (m: unknown): m is FromHub => typeof m === 'object' && m !== null && typeof (m as { t?: unknown }).t === 'string';
 
-/** The hub child process managed by the main process. */
+type BootReason = 'initial' | 'recovery' | 'development';
+type Gate = PromiseWithResolvers<void>;
+type HubPhase =
+  | { kind: 'new' | 'lost' }
+  | { kind: 'booting'; child: HubChild; reason: BootReason; gate: Gate; timer: NodeJS.Timeout }
+  | { kind: 'serving'; child: HubChild }
+  | { kind: 'failed'; reason: BootReason; child?: HubChild }
+  | { kind: 'backoff'; timer: NodeJS.Timeout; gate: Gate }
+  | { kind: 'replacing'; child: HubChild; gate: Gate; exit: Gate; timer: NodeJS.Timeout }
+  | { kind: 'stopping'; child: HubChild; exit: Gate; timer: NodeJS.Timeout }
+  | { kind: 'stopped'; done: Promise<void> };
+
+// @state desktop-hub-host | Desktop main process | Child startup, exit, restart or shutdown | Retry runtime crashes within budget | Await child exit before replacement | Desktop lifetime
 export class HubHost {
-  private child?: HubChild;
-  /** The processes that exited. */
-  private readonly ended = new WeakSet<HubChild>();
-  /** Children stopped deliberately for a dev-mode restart (never counted as crashes). */
-  private readonly replacing = new WeakSet<HubChild>();
-  /** Children starting for a dev-mode restart (startup failures never quit the app). */
-  private readonly bootingFromRestart = new WeakSet<HubChild>();
-  private ready: Promise<void> = Promise.reject(new DesktopError('desktop.hubExited'));
-  private started = false;
-  private stopping = false;
-  private gone = false;
-  private stopped?: Promise<void>;
-  private cancelRetry?: () => void;
+  private phase: HubPhase = { kind: 'new' };
   private restarting?: Promise<void>;
   private crashes: number[] = [];
   private stderr = '';
   private readonly rpcListeners = new Set<(req: DesktopRpcRequest) => void>();
 
-  constructor(private readonly o: HubHostOptions) {
-    this.ready.catch(() => {});
-  }
+  constructor(private readonly o: HubHostOptions) {}
 
   /** Subscribes to hub->desktop RPC requests arriving on the stdio control channel. */
   onRpc(fn: (req: DesktopRpcRequest) => void): () => void {
@@ -323,31 +328,27 @@ export class HubHost {
     };
   }
 
-  /** Sends an RPC reply back to the live hub child over the stdio control channel. */
+  private send(message: ToHub): boolean {
+    const phase = this.phase;
+    if (phase.kind !== 'serving' && phase.kind !== 'booting') return false;
+    try {
+      phase.child.postMessage(message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   sendRpcResponse(res: DesktopRpcResponse): boolean {
-    if (!this.child || this.ended.has(this.child) || this.stopping || this.gone) return false;
-    try {
-      this.child.postMessage({ t: 'rpc_res', res });
-      return true;
-    } catch {
-      return false;
-    }
+    return this.send({ t: 'rpc_res', res });
   }
 
-  /** Sends an unsolicited desktop event (e.g. browser user takeover) to the live hub child. */
   sendRpcEvent(event: DesktopRpcEvent): boolean {
-    if (!this.child || this.ended.has(this.child) || this.stopping || this.gone) return false;
-    try {
-      this.child.postMessage({ t: 'rpc_event', event });
-      return true;
-    } catch {
-      return false;
-    }
+    return this.send({ t: 'rpc_event', event });
   }
 
-  /** The running hub child's process id, when alive. */
   get pid(): number | undefined {
-    return this.child && !this.ended.has(this.child) ? this.child.pid : undefined;
+    return 'child' in this.phase ? this.phase.child?.pid : undefined;
   }
 
   /** The end of the hub's log, for the failure dialog. */
@@ -355,177 +356,157 @@ export class HubHost {
     return this.stderr;
   }
 
-  /** Starts the hub; resolves once it serves, rejects when it could not
-   * start (then it is not started again). */
   async start(): Promise<void> {
-    try {
-      await this.launch();
-      this.started = true;
-    } catch (e) {
-      this.gone = true;
-      throw e;
-    }
+    if (this.phase.kind !== 'new') throw new DesktopError('desktop.hubLost');
+    const gate = Promise.withResolvers<void>();
+    this.launch('initial', gate);
+    return gate.promise;
   }
 
-  private launch(fromRestart = false): Promise<void> {
-    const child = this.o.spawner.fork();
-    this.child = child;
-    if (fromRestart) this.bootingFromRestart.add(child);
+  private launch(reason: BootReason, gate: Gate) {
+    let child: HubChild;
+    try {
+      child = this.o.spawner.fork();
+    } catch (error) {
+      this.phase = { kind: 'failed', reason };
+      gate.reject(error);
+      return;
+    }
+    const fail = (error: unknown) => {
+      if (this.phase !== boot) return;
+      clearTimeout(boot.timer);
+      this.phase = { kind: 'failed', reason, child };
+      gate.reject(error);
+    };
+    const boot = {
+      kind: 'booting' as const,
+      child,
+      reason,
+      gate,
+      timer: setTimeout(() => {
+        fail(new DesktopError('desktop.hubTimeout'));
+        child.kill();
+      }, this.o.startMs ?? 30_000),
+    };
+    this.phase = boot;
     child.stderr?.on('data', (data: Buffer | string) => {
       const text = data.toString();
       this.stderr = (this.stderr + text).slice(-16_384);
       this.o.log?.(text);
     });
-    const ready = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new DesktopError('desktop.hubTimeout'));
-        // Its exit restarts it, or fails the first start.
-        child.kill();
-      }, this.o.startMs ?? 30_000);
-      child.on('message', (m) => {
-        if (!isFromHub(m)) return;
-        if (m.t === 'ready') {
-          clearTimeout(timer);
-          this.bootingFromRestart.delete(child);
-          if (fromRestart) this.crashes = [];
-          resolve();
-        } else if (m.t === 'failed') {
-          clearTimeout(timer);
-          reject(new DesktopError('desktop.hubFailed', m.message));
-        } else if (m.t === 'rpc') {
-          for (const fn of [...this.rpcListeners]) {
-            try {
-              fn(m.req);
-            } catch {
-              // listener errors never tear down hub host
-            }
+    child.on('exit', (code) => this.exited(child, code));
+    child.on('message', (m) => {
+      if (!isFromHub(m)) return;
+      if (m.t === 'ready' && this.phase === boot) {
+        clearTimeout(boot.timer);
+        if (reason === 'development') this.crashes = [];
+        this.phase = { kind: 'serving', child };
+        gate.resolve();
+      } else if (m.t === 'failed') fail(new DesktopError('desktop.hubFailed', m.message));
+      else if (m.t === 'rpc' && (this.phase === boot || (this.phase.kind === 'serving' && this.phase.child === child))) {
+        for (const fn of [...this.rpcListeners]) {
+          try {
+            fn(m.req);
+          } catch {
+            /* Isolate RPC listeners. */
           }
         }
-      });
-      child.on('exit', (code) => {
-        this.ended.add(child);
-        clearTimeout(timer);
-        reject(new DesktopError('desktop.hubExited', String(code)));
-        this.exited(child, code);
-      });
+      }
     });
-    ready.catch(() => {});
-    this.ready = ready;
-    child.postMessage({ t: 'start', start: this.o.start });
-    return ready;
+    try {
+      child.postMessage({ t: 'start', start: this.o.start });
+    } catch (error) {
+      fail(error);
+      child.kill();
+    }
   }
 
-  /** A crash after the hub served: started again, unless it crashed
-   * maxRestarts times within the window. */
-  private exited(child: HubChild, code: number): void {
-    if (child !== this.child || this.stopping || !this.started || this.replacing.has(child) || this.bootingFromRestart.has(child)) return;
+  private exited(child: HubChild, code: number) {
+    const phase = this.phase;
+    if (!('child' in phase) || phase.child !== child) return;
+    if ('timer' in phase) clearTimeout(phase.timer);
+    if (phase.kind === 'stopping' || phase.kind === 'replacing') {
+      phase.exit.resolve();
+      if (phase.kind === 'stopping') this.phase = { kind: 'stopped', done: phase.exit.promise };
+      else this.launch('development', phase.gate);
+      return;
+    }
+    if (phase.kind === 'booting') phase.gate.reject(new DesktopError('desktop.hubExited', String(code)));
+    if (phase.kind !== 'serving' && phase.reason !== 'recovery') {
+      this.phase = { kind: 'failed', reason: phase.reason };
+      return;
+    }
     const now = (this.o.now ?? Date.now)();
     const window = this.o.restartWindowMs ?? 60_000;
     this.crashes = this.crashes.filter((t) => now - t < window);
     this.crashes.push(now);
     if (this.crashes.length > (this.o.maxRestarts ?? 3)) {
-      this.gone = true;
-      this.child = undefined;
+      this.phase = { kind: 'lost' };
       this.o.lost(new DesktopError('desktop.hubLost', String(code)));
       return;
     }
     this.o.log?.(`hub exited (${code}); starting it again\n`);
-    this.child = undefined;
     const delay = Math.min(100 * 2 ** (this.crashes.length - 1), 2000) * (0.8 + Math.random() * 0.4);
-    let retryCancelled = false;
-    this.ready = new Promise<void>((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        this.cancelRetry = undefined;
-        resolve();
-      };
-      const timer = setTimeout(finish, delay);
-      this.cancelRetry = () => {
-        retryCancelled = true;
-        finish();
-      };
-    }).then(() => {
-      if (retryCancelled || this.stopping || this.gone) throw new DesktopError('desktop.hubLost');
-      return this.launch();
-    });
-    this.ready.catch(() => {});
+    const gate = Promise.withResolvers<void>();
+    gate.promise.catch(() => {});
+    this.phase = { kind: 'backoff', gate, timer: setTimeout(() => this.launch('recovery', gate), delay) };
   }
 
-  /** Deliberately restarts the hub child (used by dev mode when backend
-   * sources change): stops the current child first so it releases its lock,
-   * launches a fresh child without counting toward the crash budget, and keeps
-   * pending requests/channels waiting until the replacement is ready. */
+  /** Serialize development reloads. A replacement waits for the old process to release its lock. */
   restart(deadline = 5_000): Promise<void> {
-    if (this.stopping || this.gone || !this.started) return Promise.resolve();
-    const prev = this.restarting;
-    const run = (prev ? prev.catch(() => {}).then(() => this.performRestart(deadline)) : this.performRestart(deadline)).finally(() => {
+    const next = () => this.replace(deadline);
+    const run = (this.restarting?.then(next, next) ?? next()).finally(() => {
       if (this.restarting === run) this.restarting = undefined;
     });
     this.restarting = run;
     return run;
   }
 
-  private async performRestart(deadline: number): Promise<void> {
-    if (this.stopping || this.gone || !this.started) return;
-    this.cancelRetry?.();
-    const old = this.child;
-    if (old) this.replacing.add(old);
-    let finishGate!: () => void;
-    let failGate!: (err: unknown) => void;
-    const gate = new Promise<void>((resolve, reject) => {
-      finishGate = resolve;
-      failGate = reject;
-    });
-    gate.catch(() => {});
-    this.ready = gate;
-    try {
-      if (old && !this.ended.has(old)) {
-        await new Promise<void>((resolve) => {
-          let done = false;
-          const settle = () => {
-            if (done) return;
-            done = true;
-            clearTimeout(force);
-            resolve();
-          };
-          const force = setTimeout(() => {
-            old.kill();
-          }, deadline);
-          old.on('exit', settle);
-          try {
-            old.postMessage({ t: 'stop' });
-          } catch {
-            old.kill();
-          }
-        });
+  private replace(deadline: number): Promise<void> {
+    const phase = this.phase;
+    if (
+      phase.kind !== 'serving' &&
+      phase.kind !== 'backoff' &&
+      !((phase.kind === 'booting' || phase.kind === 'failed') && phase.reason !== 'initial')
+    )
+      return Promise.resolve();
+    const gate = Promise.withResolvers<void>();
+    if (phase.kind === 'backoff' || !phase.child) {
+      if (phase.kind === 'backoff') {
+        clearTimeout(phase.timer);
+        phase.gate.resolve();
       }
-      if (this.stopping || this.gone) {
-        const err = new DesktopError('desktop.hubLost');
-        failGate(err);
-        throw err;
-      }
-      const next = this.launch(true);
-      finishGate();
-      await next;
-    } catch (err) {
-      failGate(err);
-      throw err;
-    }
+      this.launch('development', gate);
+    } else this.retire(phase.child, deadline, gate);
+    return gate.promise;
   }
 
-  /** Waits until the hub serves (also through a restart). */
-  private async serving(): Promise<HubChild> {
+  private retire(child: HubChild, deadline: number, gate?: Gate) {
+    const phase = this.phase;
+    if (phase.kind === 'booting') {
+      clearTimeout(phase.timer);
+      phase.gate.reject(new DesktopError('desktop.hubLost'));
+    }
+    const exit = Promise.withResolvers<void>();
+    const timer = setTimeout(() => child.kill(), deadline);
+    this.phase = gate ? { kind: 'replacing', child, gate, exit, timer } : { kind: 'stopping', child, exit, timer };
+    try {
+      child.postMessage({ t: 'stop' });
+    } catch {
+      child.kill();
+    }
+    return exit.promise;
+  }
+
+  private async serving(url: string): Promise<HubChild> {
     for (;;) {
-      if (this.stopping || this.gone) throw new DesktopError('desktop.hubLost');
-      const r = this.ready;
-      try {
-        await r;
-      } catch (e) {
-        if (this.ready === r) throw e;
-      }
-      if (this.ready !== r) continue;
-      if (this.child && !this.ended.has(this.child)) return this.child;
-      throw new DesktopError('desktop.hubLost');
+      const phase = this.phase;
+      if (phase.kind === 'serving') return phase.child;
+      // A window's local settings and speech requests belong to this boot.
+      // Never replay them against a replacement hub.
+      if (uiPath(new URL(url).pathname) || !('gate' in phase)) throw new DesktopError('desktop.hubLost');
+      // A restart may supersede a failed boot while the caller is waiting.
+      await phase.gate.promise.catch(() => {});
     }
   }
 
@@ -537,7 +518,7 @@ export class HubHost {
   async request(req: Request, origin?: string): Promise<Response> {
     let child: HubChild;
     try {
-      child = await this.serving();
+      child = await this.serving(req.url);
     } catch {
       return Response.json({ error: 'unavailable', message: 'the hub is not running' }, { status: 503 });
     }
@@ -548,11 +529,21 @@ export class HubHost {
     if (origin !== undefined) headers.push(['origin', origin]);
     if (!req.headers.has('host')) headers.push(['host', new URL(req.url).host]);
     const head: RequestHead = { method: req.method, url: req.url, headers, body: req.body !== null };
+    if (child.openRequest) {
+      let port: Port | undefined;
+      try {
+        port = child.openRequest(head);
+        return await bridgeRequest(port, head, req.body, req.signal, { closeMessage: 'the hub is gone' });
+      } catch {
+        port?.close();
+        return Response.json({ error: 'unavailable', message: 'the hub went away' }, { status: 502 });
+      }
+    }
     const [ours, theirs] = this.o.spawner.pair();
     const ourPort = this.o.spawner.port(ours);
     try {
       child.postMessage({ t: 'request', head }, [theirs]);
-      return await request(ourPort, head, req.body, req.signal);
+      return await bridgeRequest(ourPort, head, req.body, req.signal, { closeMessage: 'the hub is gone' });
     } catch {
       ourPort.close();
       this.o.spawner.port(theirs).close();
@@ -570,7 +561,7 @@ export class HubHost {
   async connect(head: ChannelHead, end: unknown): Promise<void> {
     let child: HubChild;
     try {
-      child = await this.serving();
+      child = await this.serving(head.url);
     } catch {
       refuseChannel(this.o.spawner.port(end), 'the hub is not running');
       return;
@@ -604,24 +595,23 @@ export class HubHost {
    * this owned process is killed if it has not ended within deadline ms,
    * never the terminal cores. */
   stop(deadline = 20_000): Promise<void> {
-    if (this.stopped) return this.stopped;
-    this.stopping = true;
-    this.cancelRetry?.();
-    const child = this.child;
-    if (!child || this.ended.has(child)) return Promise.resolve();
-    this.stopped = new Promise<void>((resolve) => {
-      const force = setTimeout(() => child.kill(), deadline);
-      child.on('exit', () => {
-        clearTimeout(force);
-        resolve();
-      });
-      try {
-        child.postMessage({ t: 'stop' });
-      } catch {
-        child.kill();
-      }
-    });
-    return this.stopped;
+    const phase = this.phase;
+    if (phase.kind === 'stopped') return phase.done;
+    if (phase.kind === 'stopping') return phase.exit.promise;
+    if (phase.kind === 'replacing') {
+      const { child, exit, timer, gate } = phase;
+      this.phase = { kind: 'stopping', child, exit, timer };
+      void exit.promise.then(() => gate.reject(new DesktopError('desktop.hubLost')));
+      return exit.promise;
+    }
+    if (phase.kind === 'backoff') {
+      clearTimeout(phase.timer);
+      phase.gate.resolve();
+    }
+    if ('child' in phase && phase.child) return this.retire(phase.child, deadline);
+    const done = Promise.resolve();
+    this.phase = { kind: 'stopped', done };
+    return done;
   }
 }
 
@@ -630,29 +620,7 @@ export class HubHost {
  * The main process builds the head from what it knows of the frame (its
  * origin), not from what the page says. */
 export function channelHead(frameOrigin: string | undefined, path: unknown, protocols: unknown): ChannelHead | undefined {
-  if (frameOrigin !== APP_ORIGIN) return undefined;
-  if (typeof path !== 'string' || path.length > 8192 || !path.startsWith('/') || path.startsWith('//')) return undefined;
-  let url: URL;
-  try {
-    url = new URL(path, APP_ORIGIN);
-  } catch {
-    return undefined;
-  }
-  if (url.origin !== APP_ORIGIN) return undefined;
-  if (
-    !Array.isArray(protocols) ||
-    protocols.length > 16 ||
-    !protocols.every((p) => typeof p === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/.test(p))
-  )
-    return undefined;
-  const headers: [string, string][] = [
-    ['host', APP_HOST],
-    ['origin', APP_ORIGIN],
-    ['upgrade', 'websocket'],
-    ['connection', 'Upgrade'],
-  ];
-  if (protocols.length) headers.push(['sec-websocket-protocol', protocols.join(', ')]);
-  return { url: url.href, headers };
+  return windowChannelHead(frameOrigin, APP_ORIGIN, path, protocols);
 }
 
 /** A channel's id as the preload makes it. */

@@ -1,20 +1,25 @@
 // Electron desktop shell entrypoint: configures sandbox/switches/userData,
 // initializes main-process state and adapters, wires IPC/protocol/lifecycle
 // modules under `./main/`, and boots the built-in HubHost once ready.
-import { app, Notification } from 'electron';
+import { app, dialog, Notification } from 'electron';
 import { join } from 'node:path';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import { enforceDebugPort } from './devMode';
 import { FolderQueue } from './folders';
 import { DesktopError, ENV_PREFIX, hubInstance } from './hub';
 import { ElectronAdapters } from './main/adapters';
+import { captureWindow } from './main/capture';
 import { registerMainIpc } from './main/ipc';
 import { bootApp, failApp, registerAppLifecycle } from './main/lifecycle';
+import { localeFor } from './main/prefs';
 import { installWebContentsGuard, registerOpenChannelIpc } from './main/protocol';
 import { createMainState } from './main/state';
 import { createWindowController } from './main/windows';
 import { createNotifications } from './notifications';
+import { sweepReclaimStagingDirs } from './partition';
 import { APP_ID, type Platform } from './platform';
+import { bindRemoteSession, createDesktopPluginHost } from './pluginHost';
+import { builtinDesktopPlugins } from './plugins';
 import { applyBrowserSwitches, browserUserAgents, DEFAULT_BROWSER_USER_AGENT_MODE } from './policy';
 import { applyScreenshotSwitches, resolveScreenshotMode } from './screenshotMode';
 
@@ -98,7 +103,7 @@ const windows = createWindowController(state, onFail);
 showMainRef = windows.showMain;
 
 installWebContentsGuard(state);
-registerMainIpc(state, windows);
+const ipc = registerMainIpc(state, windows);
 registerOpenChannelIpc(state);
 registerAppLifecycle(state, windows);
 
@@ -107,8 +112,28 @@ if (debugPort.kind === 'rejected') {
 } else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  const plugins = createDesktopPluginHost({
+    args: process.argv.slice(leadingArgs),
+    ipcForPlugin: (id) => ipc.plugin(id),
+    audit: (channel, message) => state.diagnostics.record({ channel, level: 'info', message }),
+    mainWindow: () => state.mainWindow,
+    mainHubId: () => state.mainHubId,
+    isSwitchingMainWindow: () => state.switchingMainWindow,
+    isQuitting: () => state.quitting,
+    locale: () => localeFor(state),
+    captureWindow: (win, plan) => captureWindow(win, plan),
+    showMessageBox: (win, options) => dialog.showMessageBox(win, options),
+    remoteSessionAlive: (hubId) => (state.remoteHubs ? bindRemoteSession(hubId, state.remoteHubs) : undefined),
+  });
+  state.plugins = plugins;
+  plugins.installAll(builtinDesktopPlugins);
+  const unwiredIpc = ipc.missingEndpoints();
+  if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
   void app
     .whenReady()
-    .then(() => bootApp(state, windows, debugPort, onFail))
+    .then(() => {
+      sweepReclaimStagingDirs(app.getPath('userData'));
+      return bootApp(state, windows, debugPort, onFail);
+    })
     .catch(onFail);
 }

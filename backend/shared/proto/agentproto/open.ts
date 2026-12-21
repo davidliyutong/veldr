@@ -9,17 +9,22 @@
 // the user may write to any of the core's terminals anyway; the window
 // reads the files with its own access.
 
+import {
+  isTerminalAddress as validTerminal,
+  validOpenPath,
+  openFile,
+  isOpenPosition,
+  MAX_OPEN_FILES,
+  type OpenRequest,
+} from '../../../../packages/hub-contract/src/terminal.ts';
+export { validTerminal, validOpenPath, openFile, MAX_OPEN_FILES, type OpenRequest };
+export { MAX_OPEN_PATH, MAX_OPEN_POSITION, type OpenFile } from '../../../../packages/hub-contract/src/terminal.ts';
+
 /** The node's socket for the command, in the namespace's runtime
  * directory: the directory of HC_TERMINAL_SOCKET, the core's socket, in
  * the terminals of the instance's core. */
 export const OPEN_SOCK = 'open.sock';
 
-/** The most files one request opens. */
-export const MAX_OPEN_FILES = 16;
-/** The longest path, in bytes (Linux's PATH_MAX). */
-export const MAX_OPEN_PATH = 4096;
-/** The largest line or column. */
-export const MAX_OPEN_POSITION = 10_000_000;
 /** The longest request line on the socket. */
 export const MAX_OPEN_LINE = 96 << 10;
 
@@ -46,25 +51,6 @@ export const OpenCode = {
   Unsupported: 'unsupported',
 } as const;
 
-/** One file or folder to show, and where in a file. */
-export interface OpenFile {
-  /** Absolute and normalized, as the command resolved it against its
-   * working directory. */
-  path: string;
-  /** A folder, which the file explorer reveals. */
-  dir?: boolean;
-  /** 1-based; col only with line. */
-  line?: number;
-  col?: number;
-}
-
-/** What the command asks of the node, and the node of a hub (Header.params). */
-export interface OpenRequest {
-  /** The terminal the command runs in (HC_TERMINAL_ID): its address. */
-  terminal: string;
-  files: OpenFile[];
-}
-
 /** The node's answer on open.sock. */
 export interface OpenResponse {
   ok: boolean;
@@ -77,35 +63,6 @@ export interface OpenResponse {
 export interface OpenProbe {
   typed_ms?: number;
 }
-
-// A terminal core's addresses of its own terminals (web/src/term/layout.ts
-// isAddress): letters, digits, "_" and "-", at most 64, starting with a
-// letter or digit; never another machine's ("box/t7").
-const ADDRESS = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-
-/** Whether s is a terminal's address as the core names its own. */
-export const validTerminal = (s: unknown): s is string => typeof s === 'string' && ADDRESS.test(s);
-
-// Control characters, which no shown path needs and a terminal-borne
-// request could use to disguise one.
-const CONTROL = /[\x00-\x1f\x7f]/;
-
-/** Whether p is a path a request may name: absolute, normalized (no ".",
- * "..", "//" or trailing "/" but the root's), without control characters,
- * at most MAX_OPEN_PATH bytes. */
-export function validOpenPath(p: unknown): p is string {
-  if (typeof p !== 'string' || !p.startsWith('/') || CONTROL.test(p)) return false;
-  if (Buffer.byteLength(p) > MAX_OPEN_PATH) return false;
-  if (p === '/') return true;
-  if (p.endsWith('/')) return false;
-  return p
-    .slice(1)
-    .split('/')
-    .every((s) => s !== '' && s !== '.' && s !== '..');
-}
-
-const position = (v: unknown): boolean =>
-  v === undefined || (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= MAX_OPEN_POSITION);
 
 /** Whether v is a well-formed OpenRequest: a terminal's address and one
  * to MAX_OPEN_FILES files of valid paths (a column only with a line, no
@@ -122,10 +79,8 @@ export function validOpenRequest(v: unknown): v is OpenRequest {
     if (Object.keys(o).some((k) => k !== 'path' && k !== 'dir' && k !== 'line' && k !== 'col')) return false;
     if (!validOpenPath(o.path)) return false;
     if (o.dir !== undefined && typeof o.dir !== 'boolean') return false;
-    if (!position(o.line) || !position(o.col)) return false;
-    if (o.col !== undefined && o.line === undefined) return false;
-    if (o.dir && o.line !== undefined) return false;
-    return true;
+    if (o.line === undefined) return o.col === undefined;
+    return !o.dir && isOpenPosition(o.line) && (o.col === undefined || isOpenPosition(o.col));
   });
 }
 
@@ -133,11 +88,6 @@ export function validOpenRequest(v: unknown): v is OpenRequest {
 export function cleanOpenRequest(r: OpenRequest): OpenRequest {
   return {
     terminal: r.terminal,
-    files: r.files.map((f) => ({
-      path: f.path,
-      ...(f.dir ? { dir: true } : {}),
-      ...(f.line !== undefined ? { line: f.line } : {}),
-      ...(f.col !== undefined ? { col: f.col } : {}),
-    })),
+    files: r.files.map((f) => openFile(f.path, f.dir, f.line, f.col)),
   };
 }

@@ -2,15 +2,16 @@
 // tell: the active Hub's connection in trouble (with what to do), an agent
 // that waits or finished while the user looked elsewhere, and what was just
 // done (with its Undo where the app can put it back), for UNDO_MS.
+import { activeNamespace } from '../state/pairing.ts';
 import { useEffect } from 'react';
 import { X } from 'lucide-react';
-import { StatusDot } from '../../../web/src/ui/Badge.tsx';
-import { IconButton } from '../../../web/src/ui/IconButton.tsx';
+import { StatusDot } from '@workspace/ui/Badge';
+import { IconButton } from '@workspace/ui/IconButton';
 import { useApp } from '../app/context.ts';
 import { navigate } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { hubLabel } from '../model/hubName.ts';
-import { CONNECTION_STATUS } from '../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel } from '../model/status.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { AgentDot } from './rows.tsx';
 import './notices.css';
@@ -35,14 +36,25 @@ export function ConnectionNotice() {
   const { hub } = useApp();
   const status = useMobileStore((s) => s.connectionStatus);
   const message = useMobileStore((s) => s.statusMessage);
-  const pairing = useMobileStore((s) => s.pairings.find((p) => p.hubId === s.activeHubId) ?? null);
-  if (!pairing || status === 'connected') return null;
+  const pairing = useMobileStore(activeNamespace);
+  const pending = useMobileStore((s) => s.inboxPending);
+  const syncing = useMobileStore((s) => s.syncing);
+  if (!pairing) return null;
+  if (status === 'connected')
+    return pending ? (
+      <div className="m-notice" role="status">
+        <span className="m-notice-text">{t('connection.inboxPending')}</span>
+        <button type="button" className="sm" disabled={syncing} onClick={() => void hub.syncAllHubData(true)}>
+          {t('ui.refresh')}
+        </button>
+      </div>
+    ) : null;
   const text = status === 'revoked' ? t('connection.revoked') : (message ?? t(`connection.${status}`, { hub: hubLabel(pairing) }));
   // A failure connecting again cannot fix: what the user does about it.
   const fix = message ? fixOf(message) : null;
   return (
     <div className="m-notice" role="status" data-connection={status}>
-      <StatusDot status={CONNECTION_STATUS[status]} title={t(`status.${status}`)} />
+      <StatusDot status={CONNECTION_STATUS[status]} title={connectionStatusLabel(status)} />
       <span className="m-notice-text">{text}</span>
       {fix === 'signIn' && (
         <button type="button" className="sm" onClick={() => navigate({ page: 'menu', menu: 'hubs' })}>
@@ -50,7 +62,11 @@ export function ConnectionNotice() {
         </button>
       )}
       {fix === 'manage' && (
-        <button type="button" className="sm" onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId })}>
+        <button
+          type="button"
+          className="sm"
+          onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId, pairingKey: pairing.nsKey })}
+        >
           {t('connection.manage')}
         </button>
       )}
@@ -60,7 +76,11 @@ export function ConnectionNotice() {
         </button>
       )}
       {status === 'revoked' && (
-        <button type="button" className="sm" onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId })}>
+        <button
+          type="button"
+          className="sm"
+          onClick={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId, pairingKey: pairing.nsKey })}
+        >
           {t('connection.manage')}
         </button>
       )}
@@ -86,7 +106,7 @@ export function LiveBanner() {
         <span className="m-notice-title ellipsis">{banner.title}</span>
         <span className="m-notice-sub ellipsis">{banner.subtitle}</span>
       </button>
-      <IconButton icon={<X aria-hidden />} label={t('banner.dismiss')} onPress={() => setLiveBanner(null)} />
+      <IconButton icon={<X aria-hidden />} label={t('toast.dismiss')} onPress={() => setLiveBanner(null)} />
     </div>
   );
 }
@@ -119,7 +139,7 @@ export function UndoNotice() {
             undo();
           }}
         >
-          {t('uncertain.undo')}
+          {t('ui.undo')}
         </button>
       )}
     </div>

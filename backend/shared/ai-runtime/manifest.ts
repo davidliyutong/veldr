@@ -1,7 +1,7 @@
 // Single Node-clean source of truth for pinned Hub-only local AI runtime
 // releases (llama.cpp + sherpa-onnx workers), shared between build scripts
 // (backend/scripts/deps.ts) and the Hub's runtime download manager
-// (backend/features/ai/native/runtime-manager.ts).
+// (plugins/ai/shared/native/runtime-manager.ts).
 import { existsSync, readFileSync } from 'node:fs';
 
 export const AI_RUNTIME_OWNER = 'davidliyutong';

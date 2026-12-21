@@ -19,7 +19,7 @@ func TestFrameRoundtripAllTypes(t *testing.T) {
 		{Type: TypeStreamFin, StreamID: 42, Body: nil},
 		{Type: TypeStreamReset, StreamID: 43, Body: []byte("reset:1")},
 		{Type: TypeStreamReset, StreamID: 44, Body: nil},
-		{Type: TypeDatagram, StreamID: 0, Body: []byte("video-frame-payload")},
+		{Type: TypeStreamCredit, StreamID: 42, Body: EncodeStreamCredit(256 << 10)},
 	}
 
 	var buf bytes.Buffer
@@ -97,6 +97,16 @@ func TestReadFrameRejectsMalformed(t *testing.T) {
 			wantErr: ErrFrameTooLarge,
 		},
 		{
+			name: "unused_type_0x06",
+			wire: func() []byte {
+				b := make([]byte, 9)
+				binary.BigEndian.PutUint32(b[0:4], HeaderSize)
+				b[4] = 0x06
+				return b
+			}(),
+			wantErr: ErrUnknownType,
+		},
+		{
 			name: "unknown_type",
 			wire: func() []byte {
 				b := make([]byte, 9)
@@ -144,6 +154,9 @@ func TestWriteFrameRejectsOversizedAndUnknown(t *testing.T) {
 	if err := WriteFrame(&buf, Frame{Type: TypeStreamData, StreamID: 1, Body: make([]byte, MaxFramePayload+1)}); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("oversized write err = %v, want ErrFrameTooLarge", err)
 	}
+	if err := WriteFrame(&buf, Frame{Type: Type(0x06), StreamID: 0}); !errors.Is(err, ErrUnknownType) {
+		t.Fatalf("unused type 0x06 write err = %v, want ErrUnknownType", err)
+	}
 	if err := WriteFrame(&buf, Frame{Type: Type(0x99), StreamID: 0}); !errors.Is(err, ErrUnknownType) {
 		t.Fatalf("unknown type write err = %v, want ErrUnknownType", err)
 	}
@@ -153,11 +166,10 @@ func TestWriterChunkingAndEventJSON(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWriter(&buf)
 
-	// Verify datagrams: false is preserved in JSON (not dropped by omitempty).
+	// Verify connected event JSON marshaling.
 	if err := w.WriteEvent(Event{
 		Event:      "connected",
 		RemoteAddr: "127.0.0.1:4433",
-		Datagrams:  BoolPtr(false),
 	}); err != nil {
 		t.Fatalf("WriteEvent: %v", err)
 	}
@@ -169,9 +181,8 @@ func TestWriterChunkingAndEventJSON(t *testing.T) {
 	if err := json.Unmarshal(f.Body, &raw); err != nil {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
-	dg, ok := raw["datagrams"]
-	if !ok || dg != false {
-		t.Fatalf("expected datagrams:false in JSON, got %s", string(f.Body))
+	if raw["event"] != "connected" || raw["remoteAddr"] != "127.0.0.1:4433" {
+		t.Fatalf("unexpected connected JSON: %s", string(f.Body))
 	}
 
 	// Verify WriteStreamData splits > 64 KiB into <= 64 KiB chunks.
@@ -245,5 +256,47 @@ func TestWriterConcurrentSafety(t *testing.T) {
 	}
 	if count != goroutines*perG {
 		t.Fatalf("read %d frames, want %d", count, goroutines*perG)
+	}
+}
+
+func TestStreamCreditCodecAndCharge(t *testing.T) {
+	if got := StreamCreditCharge(0); got != 0 {
+		t.Fatalf("StreamCreditCharge(0) = %d, want 0", got)
+	}
+	if got := StreamCreditCharge(1); got != StreamCreditMinCharge {
+		t.Fatalf("StreamCreditCharge(1) = %d, want %d", got, StreamCreditMinCharge)
+	}
+	if got := StreamCreditCharge(512); got != StreamCreditMinCharge {
+		t.Fatalf("StreamCreditCharge(512) = %d, want %d", got, StreamCreditMinCharge)
+	}
+	if got := StreamCreditCharge(4096); got != 4096 {
+		t.Fatalf("StreamCreditCharge(4096) = %d, want 4096", got)
+	}
+
+	var buf bytes.Buffer
+	fw := NewWriter(&buf)
+	if err := fw.WriteStreamCredit(9, 262144); err != nil {
+		t.Fatalf("WriteStreamCredit: %v", err)
+	}
+	f, err := ReadFramePooled(&buf)
+	if err != nil {
+		t.Fatalf("ReadFramePooled: %v", err)
+	}
+	if !f.Pooled {
+		t.Fatalf("expected pooled body for 4-byte STREAM_CREDIT frame")
+	}
+	defer PutBodyBuf(f.Body)
+	if f.Type != TypeStreamCredit || f.StreamID != 9 {
+		t.Fatalf("unexpected header: %+v", f)
+	}
+	grant, err := DecodeStreamCredit(f.Body)
+	if err != nil || grant != 262144 {
+		t.Fatalf("DecodeStreamCredit = (%d, %v), want (262144, nil)", grant, err)
+	}
+	if _, err := DecodeStreamCredit([]byte{0, 0, 0, 0}); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("zero grant error = %v, want ErrInvalidCredit", err)
+	}
+	if _, err := DecodeStreamCredit([]byte{1, 2}); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("short grant error = %v, want ErrInvalidCredit", err)
 	}
 }

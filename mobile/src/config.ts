@@ -6,6 +6,8 @@
 // or omit Cloud entirely for direct WSS-only pairing.
 
 // The Service Worker loads it too: no DOM-only imports.
+import { cloudRequest } from '@workspace/client-core/cloudRequest';
+
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 export interface MobileRuntimeConfig {
@@ -97,9 +99,9 @@ export async function loadMobileRuntimeConfig(opts?: LoadMobileRuntimeConfigOpti
   // 2. Same-origin runtime `/config.json` (generated at deploy time for self-hosters).
   if (fetchImpl) {
     try {
-      const res = await fetchImpl(configPath, { cache: 'no-store', credentials: 'same-origin' });
+      const res = await cloudRequest({ purpose: 'config', path: configPath }, fetchImpl);
       if (res.ok) {
-        const parsed: unknown = await res.json();
+        const parsed = res.data;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const obj = parsed as Record<string, unknown>;
           if (obj.cloudUrl === null) {

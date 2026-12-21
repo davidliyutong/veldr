@@ -7,17 +7,23 @@ import {
   QUIC_FRAME_OVERHEAD,
   QUIC_MAX_FRAME_BODY,
   QUIC_MAX_WRITE_CHUNK,
+  QUIC_STREAM_CREDIT_MIN_CHARGE,
   QuicFrameDecoder,
   QuicFrameType,
   QuicFramingError,
   QuicMux,
   QuicMuxError,
+  decodeQuicStreamCredit,
   encodeQuicCommand,
   encodeQuicEvent,
   encodeQuicFrame,
+  encodeQuicStreamCredit,
+  quicStreamCreditCharge,
   type QuicCommand,
   type QuicEvent,
   type QuicHelperProcess,
+  type QuicMuxOptions,
+  type QuicStream,
   type QuicStdioFrame,
 } from './quicmux.ts';
 import { Session as Yamux, closeStream } from './yamux.ts';
@@ -26,22 +32,10 @@ import { Reader } from '#shared/lib/streamio.ts';
 const SPKI_A = 'a'.repeat(64);
 const SPKI_B = 'b'.repeat(64);
 
-interface FakeHelper {
-  readonly proc: QuicHelperProcess;
-  readonly receivedFrames: QuicStdioFrame[];
-  readonly receivedCommands: QuicCommand[];
-  readonly kills: Array<NodeJS.Signals | number | undefined>;
-  emitEvent(ev: QuicEvent): void;
-  emitFrame(frame: QuicStdioFrame): void;
-  emitRaw(buf: Uint8Array): void;
-  exit(code?: number | null, signal?: NodeJS.Signals | null): void;
-  endStdout(): void;
-  onFrame(fn: (frame: QuicStdioFrame) => void): void;
-  onCommand(fn: (cmd: QuicCommand) => void): void;
-}
+type FakeHelper = ReturnType<typeof makeFakeHelper>;
 
 /** In-process fake stdio pair mimicking the native/quic Go helper. */
-function makeFakeHelper(): FakeHelper {
+function makeFakeHelper() {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -50,13 +44,11 @@ function makeFakeHelper(): FakeHelper {
   const receivedFrames: QuicStdioFrame[] = [];
   const receivedCommands: QuicCommand[] = [];
   const kills: Array<NodeJS.Signals | number | undefined> = [];
-  const frameHooks: Array<(f: QuicStdioFrame) => void> = [];
   const cmdHooks: Array<(c: QuicCommand) => void> = [];
 
   stdin.on('data', (chunk: Buffer) => {
     decoder.push(chunk, (frame) => {
       receivedFrames.push(frame);
-      for (const fn of frameHooks) fn(frame);
       if (frame.type === QuicFrameType.Cmd) {
         const cmd = JSON.parse(Buffer.from(frame.body).toString('utf8')) as QuicCommand;
         receivedCommands.push(cmd);
@@ -81,32 +73,55 @@ function makeFakeHelper(): FakeHelper {
 
   return {
     proc,
-    receivedFrames,
+    frames(type: QuicStdioFrame['type'], streamId?: number) {
+      return receivedFrames.filter((f) => f.type === type && (streamId === undefined || f.streamId === streamId));
+    },
     receivedCommands,
     kills,
-    emitEvent(ev) {
+    emitEvent(ev: QuicEvent) {
       stdout.write(encodeQuicEvent(ev));
     },
-    emitFrame(frame) {
+    emitFrame(frame: QuicStdioFrame) {
       stdout.write(encodeQuicFrame(frame));
     },
-    emitRaw(buf) {
+    emitRaw(buf: Uint8Array) {
       stdout.write(buf);
     },
-    exit(code = 0, signal = null) {
-      stdout.end();
-      emitter.emit('exit', code, signal);
+    exit(last?: QuicEvent) {
+      emitter.emit('exit', 0, null);
+      stdout.end(last ? encodeQuicEvent(last) : undefined);
     },
-    endStdout() {
-      stdout.end();
-    },
-    onFrame(fn) {
-      frameHooks.push(fn);
-    },
-    onCommand(fn) {
+    onCommand(fn: (cmd: QuicCommand) => void) {
       cmdHooks.push(fn);
     },
   };
+}
+
+const auth = { peerSpkiSha256: SPKI_B, token: 'tok-abc' };
+const listening: QuicEvent = { event: 'listening', port: 41234, addr: '0.0.0.0:41234', spkiSha256: SPKI_A };
+
+async function ready(options: QuicMuxOptions = {}) {
+  const h = makeFakeHelper();
+  const mux = new QuicMux({ ...options, process: h.proc });
+  h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
+  await mux.start();
+  return { h, mux };
+}
+
+async function connected(options: QuicMuxOptions = {}) {
+  const { h, mux } = await ready(options);
+  h.onCommand((c) => c.op === 'dial' && h.emitEvent({ event: 'connected', remoteAddr: c.addr }));
+  const addr = '127.0.0.1:41234';
+  expect(await mux.dial({ ...auth, addr, timeoutMs: 3000 })).toEqual({ remoteAddr: addr });
+  return { h, mux };
+}
+
+function write(stream: QuicStream, data: Buffer, final = false) {
+  return new Promise<void>((resolve, reject) => {
+    const done = (err?: Error | null) => (err ? reject(err) : resolve());
+    if (final) stream.end(data, done);
+    else stream.write(data, done);
+  });
 }
 
 function readAll(s: NodeJS.ReadableStream): Promise<Buffer> {
@@ -204,7 +219,7 @@ describe('QuicMux binary framing', () => {
       { type: QuicFrameType.StreamData, streamId: 42, body: Buffer.from([1, 2, 3, 4, 5]) },
       { type: QuicFrameType.StreamFin, streamId: 42, body: Buffer.alloc(0) },
       { type: QuicFrameType.StreamReset, streamId: 99, body: Buffer.alloc(0) },
-      { type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('dgram') },
+      { type: QuicFrameType.StreamCredit, streamId: 42, body: Buffer.from([0, 0, 4, 0]) },
     ];
     const wire = Buffer.concat(frames.map((f) => encodeQuicFrame(f)));
 
@@ -240,8 +255,21 @@ describe('QuicMux binary framing', () => {
       QuicFramingError,
     );
 
-    // Unknown frame type encode rejected
-    expect(() => encodeQuicFrame({ type: 0x07 as typeof QuicFrameType.Cmd, streamId: 0, body: Buffer.alloc(0) })).toThrow(QuicFramingError);
+    // Unused (0x06) and unknown frame type encode rejected
+    expect(() => encodeQuicFrame({ type: 0x06 as typeof QuicFrameType.Cmd, streamId: 0, body: Buffer.alloc(0) })).toThrow(QuicFramingError);
+    expect(() => encodeQuicFrame({ type: 0x08 as typeof QuicFrameType.Cmd, streamId: 0, body: Buffer.alloc(0) })).toThrow(QuicFramingError);
+
+    // STREAM_CREDIT codec round-trip and min-charge accounting
+    const creditWire = encodeQuicStreamCredit(42, 256 << 10);
+    expect(creditWire.length).toBe(QUIC_FRAME_OVERHEAD + 4);
+    expect(creditWire[4]).toBe(QuicFrameType.StreamCredit);
+    expect(creditWire.readUInt32BE(5)).toBe(42);
+    expect(decodeQuicStreamCredit(creditWire.subarray(9))).toBe(256 << 10);
+    expect(decodeQuicStreamCredit(Buffer.alloc(4))).toBeNull();
+    expect(decodeQuicStreamCredit(Buffer.alloc(2))).toBeNull();
+    expect(quicStreamCreditCharge(0)).toBe(0);
+    expect(quicStreamCreditCharge(1)).toBe(QUIC_STREAM_CREDIT_MIN_CHARGE);
+    expect(quicStreamCreditCharge(4096)).toBe(4096);
 
     // Oversized decode rejected immediately on the 4-byte length prefix alone
     const decBig = new QuicFrameDecoder();
@@ -255,12 +283,14 @@ describe('QuicMux binary framing', () => {
     smallHdr.writeUInt32BE(4, 0);
     expect(() => decSmall.push(smallHdr, () => {})).toThrow(QuicFramingError);
 
-    // Unknown frame type decode rejected
-    const decUnknown = new QuicFrameDecoder();
-    const badType = Buffer.alloc(9);
-    badType.writeUInt32BE(5, 0);
-    badType[4] = 0x09;
-    expect(() => decUnknown.push(badType, () => {})).toThrow(QuicFramingError);
+    // Unused (0x06) and unknown frame type decode rejected
+    for (const bad of [0x06, 0x09]) {
+      const decUnknown = new QuicFrameDecoder();
+      const badType = Buffer.alloc(9);
+      badType.writeUInt32BE(5, 0);
+      badType[4] = bad;
+      expect(() => decUnknown.push(badType, () => {})).toThrow(QuicFramingError);
+    }
   });
 });
 
@@ -269,91 +299,59 @@ afterEach(() => {
 });
 
 describe('QuicMux lifecycle & streams', () => {
-  test('start captures localSpkiSha256 (both before and after start())', async () => {
-    // Ready emitted before start()
-    const h1 = makeFakeHelper();
-    const m1 = new QuicMux({ process: h1.proc });
-    h1.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    const info1 = await m1.start();
-    expect(info1).toEqual({ version: 1, spkiSha256: SPKI_A });
-    expect(m1.localSpkiSha256).toBe(SPKI_A);
-    m1.close();
+  test('start captures the identity before or after startup and shares an in-flight request', async () => {
+    const { mux } = await ready();
+    expect(await mux.start()).toEqual({ version: 1, spkiSha256: SPKI_A });
+    expect(mux.localSpkiSha256).toBe(SPKI_A);
+    mux.close();
 
-    // Ready emitted asynchronously after start()
-    const h2 = makeFakeHelper();
-    const m2 = new QuicMux({ process: h2.proc });
-    const starting = m2.start();
-    setTimeout(() => h2.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_B }), 0);
-    const info2 = await starting;
-    expect(info2).toEqual({ version: 1, spkiSha256: SPKI_B });
-    expect(m2.localSpkiSha256).toBe(SPKI_B);
-    m2.close();
+    const h = makeFakeHelper();
+    const next = new QuicMux({ process: h.proc });
+    const starting = next.start();
+    expect(next.start()).toBe(starting);
+    h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_B });
+    expect(await starting).toEqual({ version: 1, spkiSha256: SPKI_B });
+    expect(next.localSpkiSha256).toBe(SPKI_B);
+    next.close();
   });
 
-  test('listen emits listening + connected (even when coalesced) and accepts remote streams', async () => {
-    const h = makeFakeHelper();
-    const mux = new QuicMux({ process: h.proc });
-    h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await mux.start();
+  test('listening and connection share a read, with a bounded backlog and remote half-close', async () => {
+    const { h, mux } = await ready({ acceptBacklog: 1 });
+    const options = { ...auth, bind: '0.0.0.0:0', acceptTimeoutMs: 5000 };
+    const bound = mux.listen(options);
+    const info = { remoteAddr: '192.0.2.9:55555' };
+    h.emitRaw(Buffer.concat([encodeQuicEvent(listening), encodeQuicEvent({ event: 'connected', ...info })]));
+    const res = await bound;
+    expect(res).toMatchObject({ port: 41234, addr: '0.0.0.0:41234', spkiSha256: SPKI_A });
+    expect(await res.connected).toEqual(info);
+    expect(h.receivedCommands[0]).toEqual({ op: 'listen', ...options });
 
-    h.onCommand((cmd) => {
-      if (cmd.op === 'listen') {
-        // Coalesce listening + connected in a single pipe write to test race-safety
-        h.emitRaw(
-          Buffer.concat([
-            encodeQuicEvent({ event: 'listening', port: 41234, addr: '0.0.0.0:41234', spkiSha256: SPKI_A }),
-            encodeQuicEvent({ event: 'connected', remoteAddr: '192.0.2.9:55555', datagrams: true }),
-          ]),
-        );
-      }
-    });
-
-    const res = await mux.listen({
-      bind: '0.0.0.0:0',
-      peerSpkiSha256: SPKI_B,
-      token: 'secret-token',
-      acceptTimeoutMs: 5000,
-    });
-    expect(res.port).toBe(41234);
-    expect(res.addr).toBe('0.0.0.0:41234');
-    expect(res.spkiSha256).toBe(SPKI_A);
-    expect(await res.connected).toEqual({ remoteAddr: '192.0.2.9:55555', datagrams: true });
-    expect(h.receivedCommands[0]).toEqual({
-      op: 'listen',
-      bind: '0.0.0.0:0',
-      peerSpkiSha256: SPKI_B,
-      token: 'secret-token',
-      acceptTimeoutMs: 5000,
-    });
-
-    // Queued remote stream before accept() + awaited remote stream after accept()
     h.emitEvent({ event: 'streamOpened', streamId: 10, initiator: 'remote' });
     h.emitFrame({ type: QuicFrameType.StreamData, streamId: 10, body: Buffer.from('queued-msg') });
     h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 10, body: Buffer.alloc(0) });
+    h.emitEvent({ event: 'streamOpened', streamId: 12, initiator: 'remote' });
+    expect(h.frames(QuicFrameType.StreamReset, 12)).toHaveLength(1);
 
     const s1 = await mux.accept();
     expect(s1.id).toBe(10);
     expect((await readAll(s1)).toString()).toBe('queued-msg');
+    await write(s1, Buffer.from('reply'), true);
+    expect(h.frames(QuicFrameType.StreamData, 10).map((f) => Buffer.from(f.body).toString())).toEqual(['reply']);
+    expect(h.frames(QuicFrameType.StreamFin, 10)).toHaveLength(1);
+    expect(h.frames(QuicFrameType.StreamReset, 10)).toHaveLength(0);
+    expect(mux.numStreams).toBe(0);
 
     const awaiting = mux.accept();
     h.emitEvent({ event: 'streamOpened', streamId: 14, initiator: 'remote' });
-    const s2 = await awaiting;
-    expect(s2.id).toBe(14);
-
+    expect((await awaiting).id).toBe(14);
     mux.close();
   });
 
   test('dial, openStream, 64 KiB write chunking, half-close, and reset', async () => {
-    const h = makeFakeHelper();
-    const mux = new QuicMux({ process: h.proc });
-    h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await mux.start();
-
+    const { h, mux } = await connected();
     let nextStreamId = 4;
     h.onCommand((cmd) => {
-      if (cmd.op === 'dial') {
-        h.emitEvent({ event: 'connected', remoteAddr: cmd.addr, datagrams: true });
-      } else if (cmd.op === 'openStream') {
+      if (cmd.op === 'openStream') {
         if (cmd.reqId === 2) {
           // Per-stream error must NOT kill the session
           h.emitEvent({ event: 'error', reqId: cmd.reqId, code: 'stream_limit', message: 'too many streams' });
@@ -365,26 +363,18 @@ describe('QuicMux lifecycle & streams', () => {
       }
     });
 
-    const conn = await mux.dial({
-      addr: '127.0.0.1:41234',
-      peerSpkiSha256: SPKI_B,
-      token: 'tok-abc',
-      timeoutMs: 3000,
-    });
-    expect(conn).toEqual({ remoteAddr: '127.0.0.1:41234', datagrams: true });
-
     // (1) Open stream 1, write 150 KiB -> verify <=64 KiB chunking + half-close FIN + read reply
     const s1 = await mux.open();
     expect(s1.id).toBe(4);
     const big = Buffer.alloc(150 * 1024);
     for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
-    await new Promise<void>((resolve, reject) => s1.end(big, (e?: Error | null) => (e ? reject(e) : resolve())));
+    await write(s1, big, true);
 
-    const dataFrames = h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === 4);
+    const dataFrames = h.frames(QuicFrameType.StreamData, 4);
     expect(dataFrames.length).toBe(3); // 64K + 64K + 22K
     expect(dataFrames.every((f) => f.body.byteLength <= QUIC_MAX_WRITE_CHUNK)).toBe(true);
     expect(Buffer.concat(dataFrames.map((f) => f.body)).equals(big)).toBe(true);
-    const finFrames = h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamFin && f.streamId === 4);
+    const finFrames = h.frames(QuicFrameType.StreamFin, 4);
     expect(finFrames.length).toBe(1);
 
     // Half-close: after local end(), remote can still send reply data + FIN
@@ -393,7 +383,7 @@ describe('QuicMux lifecycle & streams', () => {
     h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 4, body: Buffer.alloc(0) });
     expect((await reading).toString()).toBe('reply-after-fin');
     // Cleanly finished in both directions -> NO spurious STREAM_RESET
-    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamReset && f.streamId === 4).length).toBe(0);
+    expect(h.frames(QuicFrameType.StreamReset, 4).length).toBe(0);
 
     // (2) Per-stream error on reqId=2 rejects open() only; session stays alive
     const err = await mux.open().catch((e) => e);
@@ -406,7 +396,7 @@ describe('QuicMux lifecycle & streams', () => {
     expect(s3.id).toBe(8);
     s3.on('error', () => {});
     s3.destroy(new Error('aborted'));
-    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamReset && f.streamId === 8).length).toBe(1);
+    expect(h.frames(QuicFrameType.StreamReset, 8).length).toBe(1);
 
     // (4) Remote STREAM_RESET destroys accepted stream with ECONNRESET and discards unaccepted cleanly
     const s4 = await mux.open();
@@ -423,206 +413,249 @@ describe('QuicMux lifecycle & streams', () => {
 
     // closeStream() compatibility check
     const s5 = await mux.open();
+    const closed = new Promise<void>((resolve) => s5.once('close', resolve));
     closeStream(s5);
     h.emitFrame({ type: QuicFrameType.StreamFin, streamId: s5.id, body: Buffer.alloc(0) });
-    await new Promise((r) => setTimeout(r, 0));
+    await closed;
     expect(mux.numStreams).toBe(0);
 
     mux.close();
   });
 
-  test('incoming STREAM_DATA applies backpressure to helper stdout and resumes when drained', async () => {
-    const h = makeFakeHelper();
-    const mux = new QuicMux({
-      process: h.proc,
-      recvHighWaterMark: 1024,
-      recvLowWaterMark: 512,
-    });
-    h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await mux.start();
-    h.onCommand((c) => c.op === 'dial' && h.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: false }));
-    await mux.dial({ addr: '127.0.0.1:4444', peerSpkiSha256: SPKI_B, token: 't' });
+  test('per-stream receive credit isolates paused Stream A from Stream B and StreamReset without pausing stdout', async () => {
+    const { h, mux } = await connected({ streamCreditWindow: 8192, streamCreditBatch: 2048 });
 
     h.emitEvent({ event: 'streamOpened', streamId: 20, initiator: 'remote' });
-    const stream = await mux.accept();
-    stream.pause();
+    h.emitEvent({ event: 'streamOpened', streamId: 24, initiator: 'remote' });
+    const streamA = await mux.accept();
+    const streamB = await mux.accept();
+    streamA.pause();
 
-    // Push 1600 bytes (> 1024 highWaterMark) without reading -> stdout pauses
-    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 20, body: Buffer.alloc(800, 1) });
-    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 20, body: Buffer.alloc(800, 2) });
-    expect(h.proc.stdout.isPaused()).toBe(true);
+    // Push 8 KiB onto paused Stream A -> stdout MUST NEVER pause.
+    for (let i = 0; i < 4; i++) {
+      h.emitFrame({ type: QuicFrameType.StreamData, streamId: 20, body: Buffer.alloc(2048, i + 1) });
+    }
+    expect(h.proc.stdout.isPaused()).toBe(false);
+    // Zero credit granted for Stream A while paused.
+    expect(h.frames(QuicFrameType.StreamCredit, 20).length).toBe(0);
 
-    // Reading drains queue and resumes stdout
-    const got = readAll(stream);
+    // Sibling Stream B remains completely unblocked.
+    const bRead = readAll(streamB);
+    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 24, body: Buffer.from('sibling-ok') });
+    h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 24, body: Buffer.alloc(0) });
+    expect((await bRead).toString()).toBe('sibling-ok');
+
+    // Consuming Stream A while open emits batched STREAM_CREDIT frames totaling the charged bytes.
+    const aChunks: Buffer[] = [];
+    let aBytes = 0;
+    const aDrained = new Promise<void>((resolve) => {
+      streamA.on('data', (c: Buffer) => {
+        aChunks.push(c);
+        aBytes += c.length;
+        if (aBytes >= 8192) resolve();
+      });
+    });
+    streamA.resume();
+    await aDrained;
+    const credits = h.frames(QuicFrameType.StreamCredit, 20).map((f) => decodeQuicStreamCredit(f.body)!);
+    expect(credits.reduce((a, b) => a + b, 0)).toBe(8192);
+
+    const aEnded = new Promise<void>((resolve) => streamA.once('end', resolve));
     h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 20, body: Buffer.alloc(0) });
-    const buf = await got;
-    expect(buf.length).toBe(1600);
-    expect(buf.subarray(0, 800).every((b) => b === 1)).toBe(true);
-    expect(buf.subarray(800).every((b) => b === 2)).toBe(true);
+    await aEnded;
+    expect(Buffer.concat(aChunks).length).toBe(8192);
+
+    // Destroying a paused Stream C sends STREAM_RESET immediately with no deadlock.
+    h.emitEvent({ event: 'streamOpened', streamId: 28, initiator: 'remote' });
+    const streamC = await mux.accept();
+    streamC.pause();
+    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 28, body: Buffer.alloc(4096, 9) });
+    streamC.on('error', () => {});
+    streamC.destroy(new Error('cancel_paused'));
+    expect(h.frames(QuicFrameType.StreamReset, 28).length).toBe(1);
     expect(h.proc.stdout.isPaused()).toBe(false);
 
     mux.close();
   });
 
-  test('RFC 9221 datagrams send, receive, unsubscribe, and respect datagrams capability', async () => {
-    const h = makeFakeHelper();
-    const mux = new QuicMux({ process: h.proc });
-    h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await mux.start();
-    h.onCommand((c) => c.op === 'dial' && h.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: true }));
-    await mux.dial({ addr: '127.0.0.1:5000', peerSpkiSha256: SPKI_B, token: 't' });
+  test('small windows charge each frame, split larger writes and release blocked writers on reset', async () => {
+    const { h, mux } = await connected({ streamCreditWindow: 4096, streamCreditBatch: 1024 });
+    h.onCommand((c) => {
+      if (c.op === 'openStream') h.emitEvent({ event: 'streamOpened', reqId: c.reqId, streamId: 4 * c.reqId, initiator: 'local' });
+    });
+    const a = await mux.open();
+    const b = await mux.open();
+    const sizes = (stream: QuicStream) => h.frames(QuicFrameType.StreamData, stream.id).map((f) => f.body.byteLength);
+    for (let i = 0; i < 4; i++) await write(a, Buffer.from([i]));
+    const fifth = write(a, Buffer.from([99]));
+    expect(sizes(a)).toEqual([1, 1, 1, 1]);
 
-    const received: string[] = [];
-    const off = mux.onDatagram((d) => received.push(Buffer.from(d).toString('utf8')));
+    // B still moves while A waits for credit. A large first
+    // write must send the part that fits before it can earn more credit.
+    const large = write(b, Buffer.alloc(4097));
+    expect(sizes(b)).toEqual([4096]);
+    h.emitRaw(encodeQuicStreamCredit(b.id, 1024));
+    await large;
+    expect(sizes(b)).toEqual([4096, 1]);
+    expect(await Promise.race([fifth, Promise.resolve('pending')])).toBe('pending');
 
-    expect(mux.sendDatagram(Buffer.from('ping-1'))).toBe(true);
-    const sentDgrams = h.receivedFrames.filter((f) => f.type === QuicFrameType.Datagram);
-    expect(sentDgrams.length).toBe(1);
-    expect(sentDgrams[0]!.streamId).toBe(0);
-    expect(Buffer.from(sentDgrams[0]!.body).toString('utf8')).toBe('ping-1');
+    h.emitRaw(encodeQuicStreamCredit(a.id, 1024));
+    await fifth;
+    expect(sizes(a)).toEqual([1, 1, 1, 1, 1]);
+    a.on('error', () => {});
+    const sixth = write(a, Buffer.from([100]));
+    a.destroy(new Error('cancel_write_blocked'));
+    await expect(sixth).rejects.toBeInstanceOf(Error);
+    expect(sizes(a)).toHaveLength(5);
+    expect(h.frames(QuicFrameType.StreamReset, a.id)).toHaveLength(1);
 
-    h.emitFrame({ type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('pong-1') });
-    off();
-    h.emitFrame({ type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('pong-2') });
-    expect(received).toEqual(['pong-1']);
-
-    // Oversized datagram rejected
-    expect(mux.sendDatagram(Buffer.alloc(QUIC_MAX_FRAME_BODY + 1))).toBe(false);
-
+    h.emitRaw(encodeQuicStreamCredit(b.id, 1024));
+    await write(b, Buffer.from('b-after-reset'));
+    expect(sizes(b)).toHaveLength(3);
     mux.close();
-    expect(mux.sendDatagram(Buffer.from('after-close'))).toBe(false);
-
-    // When helper reports datagrams: false, sendDatagram returns false
-    const h2 = makeFakeHelper();
-    const mux2 = new QuicMux({ process: h2.proc });
-    h2.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await mux2.start();
-    h2.onCommand((c) => c.op === 'dial' && h2.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: false }));
-    await mux2.dial({ addr: '127.0.0.1:5000', peerSpkiSha256: SPKI_B, token: 't' });
-    expect(mux2.sendDatagram(Buffer.from('nope'))).toBe(false);
-    mux2.close();
   });
 
-  test('dial/listen/start error and timeout kill helper cleanly', async () => {
-    // (1) start() timeout kills helper
-    const h1 = makeFakeHelper();
-    const m1 = new QuicMux({ process: h1.proc, readyTimeoutMs: 30 });
-    await expect(m1.start()).rejects.toThrow('ready timed out');
-    expect(h1.kills.length).toBe(1);
-    expect(m1.closed).toBe(true);
+  test('a pipe drain cannot revive a cancelled write or strand its sibling', async () => {
+    const { h, mux } = await connected();
+    for (const streamId of [4, 8, 12]) h.emitEvent({ event: 'streamOpened', streamId, initiator: 'remote' });
+    const a = await mux.accept();
+    const b = await mux.accept();
+    const filler = await mux.accept();
+    filler.on('error', () => {});
+    const pipe = h.proc.stdin;
+    function fillPipe() {
+      pipe.cork();
+      filler.write(Buffer.alloc(pipe.writableHighWaterMark));
+    }
+    fillPipe();
+    a.on('error', () => {});
+    const cancelled = write(a, Buffer.from('stale'));
+    const sibling = write(b, Buffer.from('live'));
+    h.emitFrame({ type: QuicFrameType.StreamReset, streamId: a.id, body: Buffer.alloc(0) });
+    await expect(cancelled).rejects.toMatchObject({ code: 'ECONNRESET' });
+    pipe.uncork();
+    await sibling;
+    expect(h.frames(QuicFrameType.StreamData).map((f) => f.streamId)).toEqual([filler.id, b.id]);
+    expect(h.frames(QuicFrameType.StreamReset)).toHaveLength(0);
 
-    // (2) dial() timeout kills helper
-    const h2 = makeFakeHelper();
-    const m2 = new QuicMux({ process: h2.proc });
-    h2.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await m2.start();
-    await expect(m2.dial({ addr: '127.0.0.1:9', peerSpkiSha256: SPKI_B, token: 't', timeoutMs: 30 })).rejects.toThrow('dial timed out');
-    expect(h2.kills.length).toBe(1);
-    expect(m2.closed).toBe(true);
-
-    // (3) dial() error event kills helper
-    const h3 = makeFakeHelper();
-    const m3 = new QuicMux({ process: h3.proc });
-    h3.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await m3.start();
-    h3.onCommand((c) => {
-      if (c.op === 'dial') h3.emitEvent({ event: 'error', code: 'auth_failed', message: 'bad token' });
-    });
-    const err = await m3.dial({ addr: '127.0.0.1:9', peerSpkiSha256: SPKI_B, token: 'bad' }).catch((e) => e);
-    expect(err).toBeInstanceOf(QuicMuxError);
-    expect((err as QuicMuxError).code).toBe('auth_failed');
-    expect(h3.kills.length).toBe(1);
-
-    // (4) listen() error before listening kills helper without unhandled rejection
-    const h4 = makeFakeHelper();
-    const m4 = new QuicMux({ process: h4.proc });
-    h4.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await m4.start();
-    h4.onCommand((c) => {
-      if (c.op === 'listen') h4.emitEvent({ event: 'error', code: 'bind_failed', message: 'port in use' });
-    });
-    await expect(m4.listen({ peerSpkiSha256: SPKI_B, token: 't' })).rejects.toThrow('port in use');
-    expect(h4.kills.length).toBe(1);
-
-    // (5) listen() acceptTimeoutMs expiry rejects connected and kills helper
-    const h5 = makeFakeHelper();
-    const m5 = new QuicMux({ process: h5.proc });
-    h5.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await m5.start();
-    h5.onCommand((c) => {
-      if (c.op === 'listen') h5.emitEvent({ event: 'listening', port: 4444, addr: '0.0.0.0:4444', spkiSha256: SPKI_A });
-    });
-    const listenRes = await m5.listen({ peerSpkiSha256: SPKI_B, token: 't', acceptTimeoutMs: 30 });
-    await expect(listenRes.connected).rejects.toThrow('accept timed out');
-    expect(h5.kills.length).toBe(1);
+    fillPipe();
+    b.on('error', () => {});
+    const broken = write(b, Buffer.from('lost'));
+    pipe.destroy();
+    await expect(broken).rejects.toBeInstanceOf(Error);
+    expect(mux.closed).toBe(true);
   });
 
-  test('close() sends shutdown, rejects waiters, destroys streams, fires onClose once, and kills only if helper hangs', async () => {
-    // Graceful helper exits when it receives shutdown -> no kill needed
-    const h1 = makeFakeHelper();
-    const m1 = new QuicMux({ process: h1.proc, shutdownGraceMs: 50 });
-    h1.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await m1.start();
-    h1.onCommand((c) => {
-      if (c.op === 'dial') h1.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: true });
-      if (c.op === 'openStream' && c.reqId === 1) h1.emitEvent({ event: 'streamOpened', reqId: 1, streamId: 4, initiator: 'local' });
-      if (c.op === 'shutdown') h1.exit(0);
+  test('startup, bind and connection failures settle the current request and stop the helper', async () => {
+    jest.useFakeTimers();
+    async function timeout(promise: Promise<unknown>, stage: string, h: FakeHelper) {
+      jest.advanceTimersByTime(30);
+      await expect(promise).rejects.toThrow(`${stage} timed out`);
+      expect(h.kills).toHaveLength(1);
+    }
+
+    const h = makeFakeHelper();
+    const mux = new QuicMux({ process: h.proc, readyTimeoutMs: 30 });
+    await timeout(mux.start(), 'ready', h);
+    expect(mux.closed).toBe(true);
+
+    const dial = await ready();
+    await timeout(dial.mux.dial({ ...auth, addr: '127.0.0.1:9', timeoutMs: 30 }), 'dial', dial.h);
+    expect(dial.mux.closed).toBe(true);
+
+    const bind = await ready();
+    await timeout(bind.mux.listen({ ...auth, listenTimeoutMs: 30 }), 'listen', bind.h);
+
+    const accept = await ready();
+    const bound = accept.mux.listen({ ...auth, acceptTimeoutMs: 30 });
+    accept.h.emitEvent(listening);
+    await timeout((await bound).connected, 'accept', accept.h);
+
+    const denied = await ready();
+    const dialing = denied.mux.dial({ ...auth, addr: '127.0.0.1:9' });
+    denied.h.emitEvent({ event: 'error', code: 'auth_failed', message: 'bad token' });
+    await expect(dialing).rejects.toMatchObject({ code: 'auth_failed' });
+    expect(denied.h.kills).toHaveLength(1);
+
+    const failed = await ready();
+    const starting = failed.mux.listen(auth);
+    failed.h.emitEvent({ event: 'error', code: 'bind_failed', message: 'port in use' });
+    await expect(starting).rejects.toThrow('port in use');
+    expect(failed.h.kills).toHaveLength(1);
+  });
+
+  test('a failed accept in the same read as listening rejects the published connection', async () => {
+    const { h, mux } = await ready();
+    const bound = mux.listen(auth);
+    h.emitRaw(Buffer.concat([encodeQuicEvent(listening), encodeQuicEvent({ event: 'error', code: 'auth_failed', message: 'bad token' })]));
+    await expect((await bound).connected).rejects.toMatchObject({ code: 'auth_failed' });
+    expect(mux.closed).toBe(true);
+    expect(h.kills).toHaveLength(1);
+  });
+
+  test('late stream opens reset only their own stream and an immediate reset reaches the waiting accept', async () => {
+    jest.useFakeTimers();
+    const { h, mux } = await connected({ openTimeoutMs: 30 });
+    const opening = mux.open();
+    jest.advanceTimersByTime(30);
+    await expect(opening).rejects.toThrow('openStream 1 timed out');
+    h.emitEvent({ event: 'streamOpened', streamId: 4, initiator: 'local', reqId: 1 });
+    expect(h.frames(QuicFrameType.StreamReset, 4)).toHaveLength(1);
+
+    const accepted = mux.accept().then((stream) => new Promise<Error>((resolve) => stream.once('error', resolve)));
+    h.emitRaw(
+      Buffer.concat([
+        encodeQuicEvent({ event: 'streamOpened', streamId: 8, initiator: 'remote' }),
+        encodeQuicFrame({ type: QuicFrameType.StreamReset, streamId: 8, body: Buffer.alloc(0) }),
+      ]),
+    );
+    expect(await accepted).toMatchObject({ code: 'ECONNRESET' });
+    expect(mux.numStreams).toBe(0);
+    expect(mux.closed).toBe(false);
+    mux.close();
+  });
+
+  test('close releases pending work once and kills only a helper past its grace period', async () => {
+    const { h, mux } = await connected({ shutdownGraceMs: 50 });
+    h.onCommand((c) => {
+      if (c.op === 'openStream' && c.reqId === 1) h.emitEvent({ event: 'streamOpened', reqId: 1, streamId: 4, initiator: 'local' });
+      if (c.op === 'shutdown') h.exit();
     });
-    await m1.dial({ addr: '127.0.0.1:5000', peerSpkiSha256: SPKI_B, token: 't' });
-
-    const openStream = await m1.open();
-    const pendingOpen = m1.open(); // reqId=2 never answered
-    const pendingAccept = m1.accept();
-
-    let closeCalls = 0;
-    m1.onClose(() => closeCalls++);
+    const stream = await mux.open();
+    const opening = mux.open();
+    const accepting = mux.accept();
+    let calls = 0;
+    mux.onClose(() => calls++);
 
     jest.useFakeTimers();
-    m1.close();
-    m1.close(); // idempotent
-
-    await expect(pendingOpen).rejects.toThrow('quic session closed');
-    await expect(pendingAccept).rejects.toThrow('quic session closed');
-    expect(openStream.destroyed).toBe(true);
-    expect(closeCalls).toBe(1);
-    expect(h1.receivedCommands.at(-1)).toEqual({ op: 'shutdown' });
-
-    // Late onClose callback fires immediately
-    let lateCalls = 0;
-    m1.onClose(() => lateCalls++);
-    expect(lateCalls).toBe(1);
-
+    mux.close();
+    mux.close();
+    await expect(opening).rejects.toThrow('quic session closed');
+    await expect(accepting).rejects.toThrow('quic session closed');
+    expect(stream.destroyed).toBe(true);
+    expect(calls).toBe(1);
+    expect(h.receivedCommands.at(-1)).toEqual({ op: 'shutdown' });
+    mux.onClose(() => calls++);
+    expect(calls).toBe(2);
     jest.advanceTimersByTime(80);
-    expect(h1.kills.length).toBe(0);
-    jest.useRealTimers();
+    expect(h.kills).toHaveLength(0);
 
-    // Unresponsive helper ignores shutdown -> killed after shutdownGraceMs
-    const h2 = makeFakeHelper();
-    const m2 = new QuicMux({ process: h2.proc, shutdownGraceMs: 25 });
-    h2.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await m2.start();
-    jest.useFakeTimers();
-    m2.close();
-    expect(h2.kills.length).toBe(0);
+    const stalled = await ready({ shutdownGraceMs: 25 });
+    stalled.mux.close();
+    expect(stalled.h.kills).toHaveLength(0);
     jest.advanceTimersByTime(60);
-    expect(h2.kills.length).toBe(1);
-    jest.useRealTimers();
+    expect(stalled.h.kills).toHaveLength(1);
 
-    // Helper-initiated closed event tears down cleanly
-    const h3 = makeFakeHelper();
-    const m3 = new QuicMux({ process: h3.proc });
-    h3.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
-    await m3.start();
-    h3.onCommand((c) => c.op === 'dial' && h3.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: false }));
-    await m3.dial({ addr: '127.0.0.1:5000', peerSpkiSha256: SPKI_B, token: 't' });
+    // A final buffered helper event can carry the actual reason after exit.
+    const remote = await connected();
     let closedErr: Error | undefined;
-    m3.onClose((e) => {
-      closedErr = e;
-    });
-    const waiting = m3.accept();
-    h3.emitEvent({ event: 'closed', reason: 'idle_timeout' });
+    remote.mux.onClose((err) => (closedErr = err));
+    const waiting = remote.mux.accept();
+    remote.h.exit({ event: 'closed', reason: 'idle_timeout' });
     await expect(waiting).rejects.toThrow('idle_timeout');
-    expect(m3.closed).toBe(true);
+    expect(remote.mux.closed).toBe(true);
     expect(closedErr?.message).toContain('idle_timeout');
+    jest.advanceTimersByTime(60);
+    expect(remote.h.kills).toHaveLength(0);
   });
 });

@@ -18,12 +18,15 @@ import { access } from 'node:fs/promises';
 import type { Server, Socket } from 'node:net';
 import { posix } from 'node:path';
 import { dirsFor, makeDirs } from '#shared/host/hostdirs.ts';
+import { takeNodeReadyFd, writeNodeReady, writeNodeReadyError } from '#shared/host/nodestart.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { NodeOp, readLine, writeLine, type NodeHello, type NodeInfo, type Reply } from '#shared/proto/agentproto/index.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import { Agent } from './agent.ts';
-import { askTakeover, nodeSocket } from './dial.ts';
+import { holdNodeLease } from './corelease.ts';
+import { nodeSocket } from '#shared/host/nodedial.ts';
+import { askTakeover } from './dial.ts';
 import type { MachineSide } from './feature.ts';
 import { selfInfo } from './self.ts';
 import { inode, listenUnix } from './sockets.ts';
@@ -78,6 +81,8 @@ export interface NodeOptions {
   exe?: string;
   /** Gets the node's agent once it serves (tests). */
   onAgent?: (agent: Agent) => void;
+  /** Optional readiness pipe fd (defaults to `${ENV_PREFIX}NODE_READY_FD`). */
+  readyFd?: number;
 }
 
 /** Serves the instance's node until it has had no client for idleMs, a
@@ -85,24 +90,42 @@ export interface NodeOptions {
  * signal ends. Returns at once when another node serves the instance,
  * unless takeover, which asks that node to give way. */
 export async function runNode(o: NodeOptions): Promise<void> {
+  let readyFd: number | undefined = o.readyFd ?? takeNodeReadyFd();
+  const signalReady = () => {
+    const fd = readyFd;
+    readyFd = undefined;
+    writeNodeReady(fd);
+  };
+  const signalError = (e: unknown) => {
+    const fd = readyFd;
+    readyFd = undefined;
+    writeNodeReadyError(fd, e);
+  };
   const t = { ...NODE_TIMING, ...o.timing };
   const log = o.logger;
-  const dirs = dirsFor(o.instance);
-  makeDirs(dirs);
-  const me = o.me ?? selfInfo();
-  const sock = nodeSocket(dirs.run);
-  let lock: number | null = openSync(posix.join(dirs.run, 'node.lock'), 'a+', 0o600);
+  let dirs;
+  let sock: string;
+  let lock: number | null = null;
   const releaseLock = () => {
     if (lock !== null) closeSync(lock);
     lock = null;
   };
+  const me = o.me ?? selfInfo();
   try {
+    dirs = dirsFor(o.instance);
+    makeDirs(dirs);
+    sock = nodeSocket(dirs.run);
+    lock = openSync(posix.join(dirs.run, 'node.lock'), 'a+', 0o600);
     if (!tryLock(lock)) {
-      if (!o.takeover) return;
+      if (!o.takeover) {
+        releaseLock();
+        signalReady();
+        return;
+      }
       try {
         await askTakeover(sock, me);
       } catch (e) {
-        throw new Error(`take over: ${(e as Error).message}`);
+        throw new Error(`take over: ${(e as Error).message}`, { cause: e });
       }
       const deadline = Date.now() + t.takeoverWaitMs;
       while (!tryLock(lock)) {
@@ -112,6 +135,7 @@ export async function runNode(o: NodeOptions): Promise<void> {
     }
   } catch (e) {
     releaseLock();
+    signalError(e);
     throw e;
   }
 
@@ -233,9 +257,11 @@ export async function runNode(o: NodeOptions): Promise<void> {
     setTimeout(stop, t.drainMaxMs).unref();
   };
 
+  let lease: number | undefined;
   let stopBuildWatch: () => void = () => {};
 
   try {
+    lease = holdNodeLease(dirs.run);
     // Holding the lock, what is at the path is a dead node's or the one a
     // node taking leave left for this one.
     ({ server, ino } = await listenUnix(sock, accept));
@@ -250,6 +276,7 @@ export async function runNode(o: NodeOptions): Promise<void> {
       onSessionEnd: left,
     });
     o.onAgent?.(agent);
+    signalReady();
     idleFrom();
     const build = o.build;
     // Watch the build file's directory for removal/rename so the node retires
@@ -345,12 +372,19 @@ export async function runNode(o: NodeOptions): Promise<void> {
     await new Promise<void>((r) => (stopped.signal.aborted ? r() : stopped.signal.addEventListener('abort', () => r(), { once: true })));
     stopBuildWatch();
     clearTimeout(idle);
+  } catch (e) {
+    signalError(e);
+    throw e;
   } finally {
     stopBuildWatch();
     leave(true);
     o.signal?.removeEventListener('abort', stop);
-    await agent?.close();
-    await Promise.race([Promise.allSettled([...serving]), new Promise((r) => setTimeout(r, 5000))]);
+    try {
+      await agent?.close();
+      await Promise.race([Promise.allSettled([...serving]), new Promise((r) => setTimeout(r, 5000))]);
+    } finally {
+      if (lease !== undefined) closeSync(lease);
+    }
     log('stopped');
   }
 }

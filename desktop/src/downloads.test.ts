@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,8 +11,7 @@ import {
   fileDownloadsHost,
   isProgramName,
   MAX_RECORDS,
-  parseRecords,
-  type DownloadItemLike,
+  type DownloadRecord,
   type DownloadsHost,
 } from './downloads';
 
@@ -20,22 +20,31 @@ const REMOTE = 'https://h1.hub.example.localhost';
 const ID = 'AbCdEfGhIjKlMnOpQrStUv';
 const ID2 = 'ZyXwVuTsRqPoNmLkJiHgFe';
 
-/** A download item that finishes when told. */
-function item(url: string, savePath: string) {
-  let done: ((ev: unknown, state: 'completed' | 'cancelled' | 'interrupted') => void) | undefined;
-  const it: DownloadItemLike = {
+/** A download item that finishes when told, with optional resume support. */
+function item(url: string, savePath: string, opts: { resumable?: boolean } = {}) {
+  const events = new EventEmitter();
+  let canResume = opts.resumable ?? false;
+  let resumed = 0;
+  const it = Object.assign(events, {
     getURL: () => url,
     getSavePath: () => savePath,
-    once: (_event, fn) => {
-      done = fn;
-      return it;
+    canResume: () => canResume,
+    resume: () => {
+      resumed++;
     },
-  };
+  });
   return {
     it,
-    finish: (state: 'completed' | 'cancelled' | 'interrupted') => done?.({}, state),
+    update: (state: 'progressing' | 'interrupted') => events.emit('updated', {}, state),
+    finish: (state: 'completed' | 'cancelled' | 'interrupted') => events.emit('done', {}, state),
+    setResumable: (v: boolean) => {
+      canResume = v;
+    },
+    get resumed() {
+      return resumed;
+    },
     get followed() {
-      return done !== undefined;
+      return events.listenerCount('done') > 0;
     },
   };
 }
@@ -44,7 +53,7 @@ function item(url: string, savePath: string) {
 function fakeHost(files: Record<string, boolean>) {
   const shown: string[] = [];
   const opened: string[] = [];
-  let text: string | undefined;
+  let rows: DownloadRecord[] = [];
   const host: DownloadsHost = {
     stat: (p) => (p in files ? { file: true, executable: files[p]! } : undefined),
     showItemInFolder: (p) => void shown.push(p),
@@ -52,13 +61,13 @@ function fakeHost(files: Record<string, boolean>) {
       opened.push(p);
       return '';
     },
-    read: () => text,
-    write: (t) => {
-      text = t;
+    load: () => rows,
+    save: (next) => {
+      rows = next;
     },
     now: () => 1000,
   };
-  return { host, shown, opened, text: () => text };
+  return { host, shown, opened };
 }
 
 const dl = (id: string, origin = ORIGIN) => `${origin}/api/m/box/download?path=%2Fhome%2Fa.txt&dl=${id}`;
@@ -139,7 +148,7 @@ test('records are bounded, survive a restart, and go with their hub', () => {
     records.track('h1', REMOTE, x.it);
     x.finish('completed');
   }
-  const saved = parseRecords(f.text());
+  const saved = f.host.load();
   assert.deepEqual(
     saved.map((r) => r.path),
     ['/d/2', '/d/3', '/d/4'],
@@ -147,24 +156,71 @@ test('records are bounded, survive a restart, and go with their hub', () => {
   const again = new DownloadRecords(f.host, 3);
   assert.equal(again.reveal('h1', `${'x'.repeat(20)}04`), 'missing', 'known after a restart, its file gone');
   again.forgetHub('h1');
-  assert.deepEqual(parseRecords(f.text()), []);
+  assert.deepEqual(f.host.load(), []);
   assert.equal(again.reveal('h1', `${'x'.repeat(20)}04`), 'unknown');
   assert.equal(MAX_RECORDS, 200);
-  assert.deepEqual(
-    parseRecords('{"records":[{"hub":"local","id":"../x","path":"/p","at":1},{"hub":"local","id":"' + ID + '","path":"","at":1}]}'),
-    [],
-  );
-  assert.deepEqual(parseRecords('not json'), []);
+});
+
+test('a damaged download list protects the file while the session can still remember downloads', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'downloads-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'downloads.json');
+  const kept = { hub: 'local', id: ID, path: join(dir, 'kept'), at: 1 };
+  writeFileSync(kept.path, 'x');
+  for (const [source, expected] of [
+    ['not json', 'unknown'],
+    [JSON.stringify({ v: 2, records: [kept] }), 'unknown'],
+    [JSON.stringify({ v: 1, records: [kept, { ...kept, id: '../x' }, { ...kept, path: '' }] }), 'shown'],
+  ] as const) {
+    writeFileSync(file, source);
+    const records = new DownloadRecords(fileDownloadsHost(file, fakeHost({}).host));
+    assert.equal(records.reveal('local', ID), expected);
+    const fresh = item(dl(ID2), kept.path);
+    records.track('local', ORIGIN, fresh.it);
+    fresh.finish('completed');
+    assert.equal(records.reveal('local', ID2), 'shown');
+    records.forgetHub('local');
+    assert.equal(readFileSync(file, 'utf8'), source);
+  }
+});
+
+test('late notifications from replaced and finished items cannot resurrect a download', () => {
+  const f = fakeHost({ '/old': false, '/new': false });
+  const records = new DownloadRecords(f.host);
+  const old = item(dl(ID), '/old', { resumable: true });
+  const current = item(dl(ID), '/new', { resumable: true });
+  for (const entry of [old, current]) records.track('local', ORIGIN, entry.it);
+  current.finish('completed');
+  old.finish('completed');
+  old.update('interrupted');
+  current.update('interrupted');
+  assert.equal(records.resume('local', ID), 'unknown');
+  assert.deepEqual(records.saved('local', [ID]), [{ id: ID, path: '/new', open: true }]);
+});
+
+test('retiring a resume handle still permits the original item to report completion', () => {
+  const records = new DownloadRecords(fakeHost({ '/first': false }).host);
+  const first = item(dl(ID), '/first', { resumable: true });
+  records.track('local', ORIGIN, first.it);
+  for (let i = 0; i < 64; i++) records.track('local', ORIGIN, item(dl(ID2 + i), '/other').it);
+  first.update('interrupted');
+  assert.equal(records.resume('local', ID), 'unknown');
+  first.finish('completed');
+  assert.deepEqual(records.saved('local', [ID]), [{ id: ID, path: '/first', open: true }]);
 });
 
 test('the records file is private and tells executables apart', { skip: process.platform === 'win32' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'downloads-test-'));
   try {
     const host = fileDownloadsHost(join(dir, 'sub', 'downloads.json'), { showItemInFolder: () => {}, openPath: async () => '' });
-    host.write('{"v":1,"records":[]}');
-    assert.equal(statSync(join(dir, 'sub', 'downloads.json')).mode & 0o777, 0o600);
+    assert.deepEqual(host.load(), []);
+    host.save([{ hub: 'local', id: ID, path: '/d/test.txt', at: 100 }]);
     assert.equal(statSync(join(dir, 'sub')).mode & 0o777, 0o700);
-    assert.equal(readFileSync(join(dir, 'sub', 'downloads.json'), 'utf8'), host.read());
+    chmodSync(join(dir, 'sub'), 0o750);
+    host.save([]);
+    assert.equal(statSync(join(dir, 'sub', 'downloads.json')).mode & 0o777, 0o600);
+    assert.equal(statSync(join(dir, 'sub')).mode & 0o777, 0o750);
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'sub', 'downloads.json'), 'utf8')), { v: 1, records: [] });
     writeFileSync(join(dir, 'plain'), 'x');
     writeFileSync(join(dir, 'prog'), 'x');
     chmodSync(join(dir, 'prog'), 0o755);
@@ -187,7 +243,7 @@ test('the IPC endpoints take an id, never a path, from the main or a detached wi
   const router = createIpcRouter(fakeIpc, {
     origin: ORIGIN,
     platform: 'darwin',
-    resolveWindow: (s) => (s === main ? { window: 'main', mode: 'local' } : undefined),
+    mainMode: (s) => (s === main ? 'local' : undefined),
   });
   const asked: string[] = [];
   router.handle('downloads.reveal', (_ctx, id) => {
@@ -214,4 +270,46 @@ test('the IPC endpoints take an id, never a path, from the main or a detached wi
   const tooMany = Array.from({ length: 201 }, () => ID);
   assert.equal((await router.dispatch('desktop:downloads-saved', 'call', ev, tooMany)).allowed, false);
   assert.equal((await router.dispatch('desktop:downloads-saved', 'call', ev, [ID, '/etc/passwd'])).allowed, false);
+});
+
+test('interrupted downloads resume in place via DownloadItem.resume() and record once completed', async () => {
+  const f = fakeHost({ '/d/big.txt': false });
+  const records = new DownloadRecords(f.host);
+  const dlItem = item(dl(ID), '/d/big.txt', { resumable: true });
+  records.track('local', ORIGIN, dlItem.it);
+
+  // Interrupted mid-download (done fires with interrupted while canResume() is true).
+  dlItem.update('interrupted');
+  dlItem.finish('interrupted');
+  assert.deepEqual(records.saved('local', [ID]), []);
+
+  // Another hub cannot resume this hub's download.
+  assert.equal(records.resume('h1', ID), 'unknown');
+
+  // Same hub resumes in place -> re-attaches done listener -> completes and records path.
+  assert.equal(records.resume('local', ID), 'resumed');
+  assert.equal(dlItem.resumed, 1);
+  dlItem.finish('completed');
+  assert.deepEqual(records.saved('local', [ID]), [{ id: ID, path: '/d/big.txt', open: true }]);
+  // Once completed, no longer tracked as resumable.
+  assert.equal(records.resume('local', ID), 'unknown');
+
+  // When Electron reports canResume() === false, returns not_resumable.
+  const dl2 = item(dl(ID2), '/d/other.bin', { resumable: true });
+  records.track('local', ORIGIN, dl2.it);
+  dl2.update('interrupted');
+  dl2.setResumable(false);
+  assert.equal(records.resume('local', ID2), 'not_resumable');
+  assert.equal(dl2.resumed, 0);
+
+  // forgetHub clears tracked resumable handles too.
+  const dl3 = item(dl(ID, REMOTE), '/d/remote.bin', { resumable: true });
+  records.track('h1', REMOTE, dl3.it);
+  dl3.update('interrupted');
+  records.forgetHub('h1');
+  dl3.update('interrupted');
+  assert.equal(records.resume('h1', ID), 'unknown');
+  dl3.finish('completed');
+  assert.deepEqual(records.saved('h1', [ID]), []);
+  assert.equal(records.resume('h1', ID), 'unknown');
 });

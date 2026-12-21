@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { MenuItemConstructorOptions } from 'electron';
 import registry from '../../spec/generated/registry.json';
-import { translateShell, type ShellKey } from '../../web/src/i18n/shell';
-import { shellEn as en } from '../../web/src/i18n/shell.en';
-import { shellZhCN as zhCN } from '../../web/src/i18n/shell.zh-CN';
+import { translateShell, type ShellKey } from '@workspace/desktop-contract/shell';
+import { shellEn as en } from '@workspace/desktop-contract/shell.en';
+import { shellZhCN as zhCN } from '@workspace/desktop-contract/shell.zh-CN';
 import { accelerator, menuCommands, menus, menusFor, menuTemplate, parseDisabled, type Binding } from './menu';
 import type { Platform } from './platform';
 

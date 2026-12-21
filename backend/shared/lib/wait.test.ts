@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
-import { Pending, retryDelay, sleep, waitForResult, waitMs } from './wait.ts';
+import { SerialQueue, Pending, retryDelay, sleep, waitForResult, waitMs, Wake } from './wait.ts';
 
-describe('sleep', () => {
+describe('interruptible timers', () => {
   beforeEach(() => {
     jest.useFakeTimers();
   });
@@ -9,98 +9,33 @@ describe('sleep', () => {
     jest.useRealTimers();
   });
 
-  test('resolves true when elapsed', async () => {
+  test.each([false, true])('interruptible waits release their timers (unref=%s)', async (unref) => {
     const ac = new AbortController();
-    const p1 = sleep(500, ac.signal);
-    const p2 = sleep(500);
-    expect(jest.getTimerCount()).toBe(2);
+    const wake = new Wake();
+    const waits = [
+      sleep(500),
+      sleep(500, ac.signal, { unref }),
+      waitMs(500),
+      waitMs(500, ac.signal, { unref }),
+      wake.until(500, ac.signal, { unref }),
+    ];
+    expect(jest.getTimerCount()).toBe(5);
     jest.advanceTimersByTime(500);
-    expect(await p1).toBe(true);
-    expect(await p2).toBe(true);
+    expect(await Promise.all(waits)).toEqual([true, true, undefined, undefined, 'timeout']);
     expect(jest.getTimerCount()).toBe(0);
-  });
 
-  test('resolves false immediately without scheduling a timer when already aborted', async () => {
-    const ac = new AbortController();
-    ac.abort(new Error('already'));
-    const p = sleep(60_000, ac.signal);
-    expect(jest.getTimerCount()).toBe(0);
-    expect(await p).toBe(false);
-  });
-
-  test('resolves false and clears its timer when aborted mid-wait', async () => {
-    const ac = new AbortController();
-    const p = sleep(60_000, ac.signal);
-    expect(jest.getTimerCount()).toBe(1);
-    ac.abort();
-    expect(jest.getTimerCount()).toBe(0);
-    expect(await p).toBe(false);
-  });
-
-  test('supports unref option for both elapsed and aborted waits', async () => {
-    const p1 = sleep(250, undefined, { unref: true });
-    jest.advanceTimersByTime(250);
-    expect(await p1).toBe(true);
-
-    const ac = new AbortController();
-    const p2 = sleep(60_000, ac.signal, { unref: true });
-    expect(jest.getTimerCount()).toBe(1);
-    ac.abort();
-    expect(jest.getTimerCount()).toBe(0);
-    expect(await p2).toBe(false);
-  });
-});
-
-describe('waitMs', () => {
-  beforeEach(() => {
-    jest.useFakeTimers();
-  });
-  afterEach(() => {
-    jest.useRealTimers();
-  });
-
-  test('resolves when elapsed', async () => {
-    const ac = new AbortController();
-    const p1 = waitMs(500, ac.signal);
-    const p2 = waitMs(500);
-    expect(jest.getTimerCount()).toBe(2);
-    jest.advanceTimersByTime(500);
-    await expect(p1).resolves.toBeUndefined();
-    await expect(p2).resolves.toBeUndefined();
-    expect(jest.getTimerCount()).toBe(0);
-  });
-
-  test('rejects immediately with signal.reason without scheduling a timer when already aborted', async () => {
-    const ac = new AbortController();
-    const reason = new Error('pre-aborted');
-    ac.abort(reason);
-    const p = waitMs(60_000, ac.signal);
-    expect(jest.getTimerCount()).toBe(0);
-    await expect(p).rejects.toBe(reason);
-  });
-
-  test('rejects with signal.reason and clears its timer when aborted mid-wait', async () => {
-    const ac = new AbortController();
-    const reason = new Error('cancelled mid-wait');
-    const p = waitMs(60_000, ac.signal);
-    expect(jest.getTimerCount()).toBe(1);
-    ac.abort(reason);
-    expect(jest.getTimerCount()).toBe(0);
-    await expect(p).rejects.toBe(reason);
-  });
-
-  test('supports unref option', async () => {
-    const p1 = waitMs(250, undefined, { unref: true });
-    jest.advanceTimersByTime(250);
-    await expect(p1).resolves.toBeUndefined();
-
-    const ac = new AbortController();
-    const reason = new Error('unref abort');
-    const p2 = waitMs(60_000, ac.signal, { unref: true });
-    expect(jest.getTimerCount()).toBe(1);
-    ac.abort(reason);
-    expect(jest.getTimerCount()).toBe(0);
-    await expect(p2).rejects.toBe(reason);
+    const reason = new Error('cancelled');
+    for (const alreadyCancelled of [false, true]) {
+      const result = sleep(60_000, ac.signal, { unref });
+      const rejection = waitMs(60_000, ac.signal, { unref }).catch((e) => e);
+      const stopped = wake.until(60_000, ac.signal, { unref });
+      expect(jest.getTimerCount()).toBe(alreadyCancelled ? 0 : 3);
+      ac.abort(reason);
+      expect(jest.getTimerCount()).toBe(0);
+      expect(await stopped).toBe('aborted');
+      expect(await result).toBe(false);
+      expect(await rejection).toBe(reason);
+    }
   });
 });
 
@@ -145,4 +80,24 @@ describe('waitForResult, Pending, retryDelay', () => {
       expect(d).toBeLessThanOrEqual(1200);
     }
   });
+});
+
+test('a cancelled middle waiter never releases the running operation or blocks the next one after failure', async () => {
+  const queue = new SerialQueue();
+  const active = Promise.withResolvers<void>();
+  const aborted = new AbortController();
+  const calls: string[] = [];
+  const first = queue.run(() => {
+    calls.push('first');
+    return active.promise;
+  });
+  const middle = queue.run(() => calls.push('cancelled'), aborted.signal);
+  const last = queue.run(() => calls.push('last'));
+  aborted.abort(new Error('left'));
+  await expect(middle).rejects.toThrow('left');
+  expect(calls).toEqual(['first']);
+  active.reject(new Error('failed'));
+  await expect(first).rejects.toThrow('failed');
+  await last;
+  expect(calls).toEqual(['first', 'last']);
 });

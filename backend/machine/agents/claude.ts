@@ -7,7 +7,7 @@ import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { parseRFC3339 } from '#shared/lib/times.ts';
 import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
-import type { FileId } from './files.ts';
+import type { FileId } from '#shared/host/regular.ts';
 import {
   LIMITS,
   Search,
@@ -18,27 +18,37 @@ import {
   uniq,
   type Candidate,
   type Found,
+  type ResolvedSession,
+  type ResolutionResult,
   type Info,
   type Location,
   type Proc,
 } from './common.ts';
+import { matchArgvFlag, withoutMatch } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 /** The longest project directory name Claude Code makes from a directory
  * as it is; a longer one is cut there and followed by a hash. */
 export const CLAUDE_MAX_NAME = 200;
 
-/** The command line first, then Claude Code's record of the program or of
- * a descendant (which wins when it names another session than the command
- * line: /clear starts a new one), then a guess. */
-export async function resolveClaude(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
+type ClaudeMatch = ResolvedSession | { id: string; source: typeof SessionFrom.Guess };
+
+export async function resolveClaudeStatus(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult> {
+  const match = await claudeMatch(r, kind, p, signal);
+  if (!match) return withoutMatch(r, kind, p);
+  if (match.source === SessionFrom.Guess) return { status: 'ambiguous', found: null, reason: 'multiple_sessions' };
+  return { status: 'resolved', found: match };
+}
+
+/** A live PID record follows /clear. An argument names only the launch session. */
+export async function claudeMatch(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ClaudeMatch | null> {
   const initial = claudeArgv(p.argv);
-  const fromArgv = initial ? { id: initial, source: SessionFrom.Argv } : null;
+  const fromArgv: ResolvedSession | null = initial ? { id: initial, source: SessionFrom.Argv } : null;
   if (p.pid <= 0) return fromArgv;
   const { rec, cands, child } = await claudeRecord(r, p, signal);
   if (rec) {
     r.remember(p.pid, rec.file);
-    return rec.id === initial ? fromArgv : { id: rec.id, source: SessionFrom.PID };
+    return { id: rec.id, source: SessionFrom.PID };
   }
   r.remember(p.pid, '');
   if (fromArgv) return fromArgv;
@@ -55,14 +65,15 @@ export function claudeArgv(argv: readonly string[]): string {
   let resumed = '';
   let fork = false;
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
+    const a = argv[i]!;
     if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    if (a === '--session-id') sid = next;
-    else if (a.startsWith('--session-id=')) sid = a.slice('--session-id='.length);
-    else if (a === '--resume' || a === '-r') resumed = next;
-    else if (a.startsWith('--resume=')) resumed = a.slice('--resume='.length);
-    else if (a === '--fork-session') fork = true;
+    const s = matchArgvFlag(argv, i, { long: ['--session-id'] });
+    if (s !== undefined) sid = s;
+    else {
+      const r = matchArgvFlag(argv, i, { long: ['--resume'], short: ['-r'] });
+      if (r !== undefined) resumed = r;
+      else if (a === '--fork-session') fork = true;
+    }
   }
   if (validSessionId(sid)) return sid;
   if (!fork && validSessionId(resumed)) return resumed;
@@ -82,6 +93,7 @@ async function claudeRecord(
   const attempt = async (pid: number) => {
     const { dirs, child: c } = await claudeDirsOf(r, pid, p.cwd);
     child ||= c;
+    if (c) return null;
     for (const d of dirs) {
       const file = posix.join(d, 'sessions', `${pid}.json`);
       const id = await r.readRecord(file, pid);
@@ -94,9 +106,12 @@ async function claudeRecord(
   const cands = await r.candidates(p.pid);
   for (const c of cands.slice(1)) {
     if (signal.aborted) break;
-    if ((rec = await attempt(c))) return { rec, cands, child };
+    const next = await attempt(c);
+    if (!next) continue;
+    if (rec && rec.id !== next.id) return { rec: null, cands, child: true };
+    rec = next;
   }
-  return { rec: null, cands, child };
+  return { rec, cands, child };
 }
 
 /** The configuration directories a process of Claude Code may keep its
@@ -140,7 +155,7 @@ async function claimed(r: Resolver, dirs: string[], cands: number[], signal: Abo
  * program started, which no other running process's record claims and
  * whose first conversation line names the directory; only when no other
  * terminal runs Claude Code there. */
-async function claudeGuess(r: Resolver, kind: string, p: Proc, cands: number[], signal: AbortSignal): Promise<Found | null> {
+async function claudeGuess(r: Resolver, kind: string, p: Proc, cands: number[], signal: AbortSignal): Promise<ClaudeMatch | null> {
   if (p.cwd === '' || r.peers(kind, p.cwd) > 0) return null;
   const start = await r.startOf(p.pid);
   if (start === null) return null;
@@ -323,7 +338,7 @@ export async function claudeStamp(r: Resolver, p: Proc, last: Found, out: string
     const rec = r.remembered(p.pid);
     if (rec) await r.stampFile(out, rec);
   }
-  if ((last.id === '' || last.source === SessionFrom.Guess) && p.cwd !== '')
+  if (last.source !== SessionFrom.PID && p.cwd !== '')
     for (const d of uniq(...dirs, ...r.claudeDirs())) {
       const projects = posix.join(d, 'projects');
       await r.stampFile(out, projects);

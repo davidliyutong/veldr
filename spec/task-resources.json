@@ -1,0 +1,17 @@
+{
+  "counters": {
+    "capacity": 1,
+    "running": 0,
+    "draining": 0,
+    "oldestMs": 0,
+    "completed": 0,
+    "cancelled": 0,
+    "timedOut": 0,
+    "failed": 0,
+    "busy": 0
+  },
+  "cancellation": {
+    "workMs": 0,
+    "cleanupMs": 0
+  }
+}

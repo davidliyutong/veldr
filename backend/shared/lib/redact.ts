@@ -1,32 +1,49 @@
-// Text from outside the hub made fit to show: what a provider, a CLI, git,
-// ssh or the system said, without a terminal's escape sequences, control
-// characters, keys, tokens or a URL's credentials, on one line and bounded.
+export * from '../../../packages/redaction/src/index.ts';
 
-/** The most characters of such a text kept. */
-export const MAX_EXTERNAL_TEXT = 500;
+function indexAny(s: string, chars: string): number {
+  for (let i = 0; i < s.length; i++) if (chars.includes(s[i]!)) return i;
+  return -1;
+}
 
-/** text without escape sequences, control characters, keys, bearer
- * tokens or a URL's credentials (nor key, a secret the caller knows), on
- * one line of at most max characters. */
-export function sanitize(text: string, o: { key?: string; max?: number } = {}): string {
-  const max = o.max ?? MAX_EXTERNAL_TEXT;
-  let s = text;
-  if (o.key && o.key.length >= 4) s = s.split(o.key).join('[key]');
-  s = s
-    // A terminal's escape sequences (colors, cursor moves) say nothing.
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
-    .replace(/\b(sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, '[key]')
-    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, '[key]')
-    .replace(
-      /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g,
-      '[key]',
-    )
-    .replace(/\bBearer\s+\S+/gi, 'Bearer [key]')
-    .replace(/\bx-(?:api|goog-api)-key:\s*\S+/gi, 'x-api-key: [key]')
-    .replace(/\b(key|api_key|apikey|token|access_token|password)=[^\s&]+/gi, '$1=[key]')
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[key]@')
-    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+/** Whether s reads as a URL host with optional port (empty included, as in file:///). */
+export function isHostPort(s: string): boolean {
+  if (s.startsWith('[')) {
+    const j = s.indexOf(']');
+    if (j < 0) return false;
+    s = 'h' + s.slice(j + 1);
+  }
+  const colon = s.indexOf(':');
+  if (colon >= 0 && !/^[0-9]*$/.test(s.slice(colon + 1))) return false;
+  for (const c of colon >= 0 ? s.slice(0, colon) : s) {
+    if (!(c === '-' || c === '.' || c === '%' || /[0-9a-zA-Z]/.test(c) || c.codePointAt(0)! > 0x7f)) return false;
+  }
+  return true;
+}
+
+/** Strips userinfo credentials, query and fragment from a URL (including git
+ * remote URLs with raw '/', '?', '#' or '@' in passwords, and scp-like
+ * user:pass@host:path). */
+export function redactRemoteURL(s: string): string {
+  const i = s.indexOf('://');
+  if (i > 0) {
+    const head = s.slice(0, i + 3);
+    let rest = s.slice(i + 3);
+    const at = rest.indexOf('@');
+    if (at >= 0) {
+      const j = indexAny(rest, '/?#');
+      const auth = j >= 0 ? rest.slice(0, j) : rest;
+      if (at < auth.length || !isHostPort(auth)) {
+        const k = indexAny(rest.slice(at), '/?#');
+        const end = k >= 0 ? at + k : rest.length;
+        rest = rest.slice(rest.slice(0, end).lastIndexOf('@') + 1);
+      }
+    }
+    const q = indexAny(rest, '?#');
+    return head + (q >= 0 ? rest.slice(0, q) : rest);
+  }
+  const slash = s.indexOf('/');
+  const host = slash >= 0 ? s.slice(0, slash) : s;
+  const at = host.lastIndexOf('@');
+  if (at > 0 && s.slice(0, at).includes(':')) return s.slice(at + 1);
+  return s;
 }

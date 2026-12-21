@@ -1,4 +1,4 @@
-//! The window manager's messages with its node (backend/features/gui/
+//! The window manager's messages with its node (plugins/gui/
 //! machine/helper.ts speaks the same): over the helper's stdin and stdout,
 //! each [u32 little-endian n][u8 type][n-1 bytes], numbers little-endian.
 //! Everything the node sends is checked here before it is used: a message

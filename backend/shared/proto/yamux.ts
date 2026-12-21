@@ -36,6 +36,8 @@ export interface Config {
   streamOpenTimeoutMs: number;
   /** A half-closed stream is forgotten after this long; 0 disables. */
   streamCloseTimeoutMs: number;
+  /** Optional monotonic clock in milliseconds (defaults to performance.now; injectable for tests). */
+  now?: () => number;
 }
 
 /** The configuration both ends use (agentproto.YamuxConfig). */
@@ -350,6 +352,8 @@ export class Session implements StreamMux {
   private pings = new Map<number, { ok: () => void; fail: (err: Error) => void }>();
   private pingId = 0;
   private keepAliveTimer?: NodeJS.Timeout;
+  private readonly now: () => number;
+  private lastFrameRecvAt: number;
   private closeErr?: Error;
   private closeListeners: Array<(err?: Error) => void> = [];
 
@@ -360,6 +364,8 @@ export class Session implements StreamMux {
     this.conn = conn;
     this.client = client;
     this.config = { ...defaultConfig, ...config };
+    this.now = config.now ?? (() => performance.now());
+    this.lastFrameRecvAt = this.now();
     if (this.config.maxStreamWindow < INITIAL_WINDOW) throw new Error('maxStreamWindow below 256 KiB');
     this.nextId = client ? 1 : 2;
     conn.on('data', (chunk: Buffer) => this.onData(chunk));
@@ -480,7 +486,7 @@ export class Session implements StreamMux {
   async ping(timeoutMs = this.config.writeTimeoutMs): Promise<number> {
     if (this.closed) throw errSessionShutdown();
     const id = this.pingId++ >>> 0;
-    const start = performance.now();
+    const start = this.now();
     return new Promise((res, rej) => {
       const t = setTimeout(() => {
         this.pings.delete(id);
@@ -490,7 +496,7 @@ export class Session implements StreamMux {
       this.pings.set(id, {
         ok: () => {
           clearTimeout(t);
-          res(performance.now() - start);
+          res(Math.max(0, this.now() - start));
         },
         fail: (err) => {
           clearTimeout(t);
@@ -501,13 +507,30 @@ export class Session implements StreamMux {
     });
   }
 
-  private scheduleKeepAlive(): void {
+  private scheduleKeepAlive(delayMs = this.config.keepAliveMs): void {
+    clearTimeout(this.keepAliveTimer);
     this.keepAliveTimer = setTimeout(() => {
+      if (this.closed) return;
+      const idleMs = this.now() - this.lastFrameRecvAt;
+      if (idleMs < this.config.keepAliveMs) {
+        this.scheduleKeepAlive(Math.max(1, this.config.keepAliveMs - idleMs));
+        return;
+      }
+      const probeSentAt = this.now();
       this.ping().then(
         () => !this.closed && this.scheduleKeepAlive(),
-        () => this.shutdown(new YamuxError('keepalive timeout', 'ETIMEDOUT')),
+        () => {
+          if (this.closed) return;
+          const recentIdleMs = this.now() - this.lastFrameRecvAt;
+          if (this.lastFrameRecvAt > probeSentAt || recentIdleMs < this.config.writeTimeoutMs) {
+            this.scheduleKeepAlive(Math.max(1, this.config.keepAliveMs - Math.min(this.config.keepAliveMs, Math.max(0, recentIdleMs))));
+            return;
+          }
+          this.shutdown(new YamuxError('keepalive timeout', 'ETIMEDOUT'));
+        },
       );
-    }, this.config.keepAliveMs);
+    }, delayMs);
+    this.keepAliveTimer.unref?.();
   }
 
   close(): void {
@@ -571,9 +594,11 @@ export class Session implements StreamMux {
         switch (type) {
           case T_DATA:
           case T_WINDOW:
+            this.lastFrameRecvAt = this.now();
             this.handleStream(type, flags, id, length, body);
             break;
           case T_PING:
+            this.lastFrameRecvAt = this.now();
             if (flags & SYN) this.sendControl(header(T_PING, ACK, 0, length));
             else {
               const p = this.pings.get(length);

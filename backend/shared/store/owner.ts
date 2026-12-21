@@ -18,8 +18,3 @@ export function owned(st: Stats | BigIntStats): boolean {
   if (windows) return !st.isSymbolicLink();
   return Number(st.uid) === process.getuid!();
 }
-
-/** Whether a and b are of the same file (os.SameFile). */
-export function sameFile(a: Stats | BigIntStats, b: Stats | BigIntStats): boolean {
-  return BigInt(a.dev) === BigInt(b.dev) && BigInt(a.ino) === BigInt(b.ino);
-}

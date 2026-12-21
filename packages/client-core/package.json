@@ -1,0 +1,31 @@
+{
+  "name": "@workspace/client-core",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./window": "./src/window.ts",
+    "./bytes": "./src/bytes.ts",
+    "./cloudRequest": "./src/cloudRequest.ts",
+    "./apiError": "./src/apiError.ts",
+    "./clientScope": "./src/clientScope.ts",
+    "./focusTargets": "./src/focusTargets.ts",
+    "./viewHistory": "./src/viewHistory.ts",
+    "./preferences": "./src/preferences.ts",
+    "./retry": "./src/retry.ts",
+    "./sessionId": "./src/sessionId.ts",
+    "./clientCode": "./src/clientCode.ts",
+    "./brand": "./src/brand.ts",
+    "./webUrl": "./src/webUrl.ts",
+    "./paths": "./src/paths.ts",
+    "./fileUrl": "./src/fileUrl.ts",
+    "./textFind": "./src/textFind.ts",
+    "./domFind": "./src/domFind.ts",
+    "./agents": "./src/agents.ts",
+    "./plugins": "./src/plugins.ts"
+  },
+  "dependencies": {
+    "@workspace/hub-contract": "link:../hub-contract",
+    "zod": "4.6.7"
+  },
+  "packageManager": "pnpm@12.8.1"
+}

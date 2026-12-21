@@ -13,9 +13,8 @@
 //   - Only while a session is up: never queued for the next one, where it
 //     would be stale; each session hears the page's state when it starts.
 //   - Its outcome is not tracked (it is a state reported again at every
-//     change, not an action kept in doubt), and a Hub that refuses it (one of
-//     an earlier release has no such route: `device_class_denied`) is not
-//     asked again on that session.
+//     change, not an action kept in doubt), and a Hub that refuses it is
+//     not asked again on that session.
 
 /** Carries the presence to the connected Hub (MobileOpsClient). */
 export interface PresenceOps {

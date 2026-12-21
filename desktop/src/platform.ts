@@ -5,7 +5,7 @@ import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DOMAIN, SLUG } from '../../backend/shared/lib/brand';
-import type { OpenedFolders } from '../../web/src/host/contract';
+import type { OpenedFolders } from '@workspace/desktop-contract';
 
 export type Platform = 'darwin' | 'win32' | 'linux';
 
@@ -20,7 +20,7 @@ export function reverseDomain(domain: string): string {
   return domain.split('.').reverse().join('.');
 }
 
-/** The keybindings' platform: macOS, Windows or Linux (web/src/keybindings.ts
+/** The keybindings' platform: macOS, Windows or Linux (renderer/src/keybindings.ts
  * picks the same). */
 export function keyPlatform(p: Platform): 'mac' | 'windows' | 'linux' {
   return p === 'darwin' ? 'mac' : p === 'win32' ? 'windows' : 'linux';
@@ -55,12 +55,12 @@ export function hubResources(
   };
 }
 
-/** Where the UI's built files (web/dist) are, which the shell serves its
+/** Where the UI's built files (renderer/dist) are, which the shell serves its
  * windows (uiAssets.ts): app.asar/ui inside the packaged app (appPath is
- * app.getAppPath()), and the repository's web/dist when the app runs
+ * app.getAppPath()), and the repository's renderer/dist when the app runs
  * unpackaged from desktop/. */
 export function uiDir(appPath: string, packaged: boolean): string {
-  return packaged ? join(appPath, 'ui') : join(appPath, '..', 'web', 'dist');
+  return packaged ? join(appPath, 'ui') : join(appPath, '..', 'renderer', 'dist');
 }
 
 /** Whether closing the main window quits: everywhere but macOS, where the

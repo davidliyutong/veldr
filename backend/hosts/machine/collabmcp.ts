@@ -6,15 +6,17 @@
 // (docs/features/47-agent-collab.md): the chat host gives the agent this
 // build's command for its agent session (collabMcpServer), which asks the
 // node through PATH, the instance's run directory's collab.sock
-// (#features/collab/machine/mcp.ts). It ends when its standard input closes
+// (plugins/collab/machine/mcp.ts). It ends when its standard input closes
 // or on SIGTERM, SIGINT or SIGHUP. Status 2: a wrong command line; 1: a
 // line longer than the server takes.
 import { posix } from 'node:path';
 import { parseArgs } from 'node:util';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { selfCommand } from '#machine/self.ts';
-import { SERVER_NAME, SOCKET_NAME, dialSocket, serveCollabMcp } from '#features/collab/machine/mcp.ts';
-import type { McpServer } from '#features/chat/machine/adapter.ts';
+import { dialMcpSocket } from '#machine/mcp.ts';
+import { SERVER_NAME, SOCKET_NAME, serveCollabMcp } from '../../../plugins/collab/machine/mcp.ts';
+import type { McpServer } from '../../../plugins/chat/machine/adapter.ts';
+import { runMcp } from './mcpStdio.ts';
 
 const USAGE = `usage: ${HUB_BIN} collab-mcp --session ID --socket PATH
 
@@ -70,13 +72,5 @@ export async function collabMcpCommand(argv: string[]): Promise<number> {
     process.stderr.write(USAGE);
     return 2;
   }
-  const ac = new AbortController();
-  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(sig, () => ac.abort());
-  try {
-    await serveCollabMcp({ dial: dialSocket(socket), session }, process.stdin, process.stdout, ac.signal);
-    return 0;
-  } catch (e) {
-    process.stderr.write(`${(e as Error).message}\n`);
-    return 1;
-  }
+  return runMcp(serveCollabMcp, { dial: dialMcpSocket(socket), session });
 }

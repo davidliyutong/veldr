@@ -232,23 +232,6 @@ export function buildCheckSelectorScript(selector: string, requireVisible: boole
   })()`;
 }
 
-export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(t);
-      reject(signal.reason ?? new Error('aborted'));
-    };
-    // Keep the sleep timer ref'd until resolved or aborted so awaited waits
-    // cannot let the event loop exit while the Promise is still pending.
-    const t = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 export function decodedBase64Bytes(b64: string): number {
   const clean = b64.replace(/\s+/g, '');
   if (!clean) return 0;

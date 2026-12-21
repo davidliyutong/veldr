@@ -12,6 +12,7 @@ import type { CoreKind, Header, NodeInfo, Reply } from '#shared/proto/agentproto
 import type { Action, Protocol } from '#shared/proto/protocol.ts';
 import type { MuxStream } from '#shared/proto/mux.ts';
 import type { Conn } from './stream.ts';
+import type { LeasedUploadStore } from './uploads.ts';
 
 /** One hub's session of the agent, as the machine sides of features see
  * it. */
@@ -43,6 +44,8 @@ export interface MachineEnv {
   readonly host: string;
   /** This host's private run directory of the instance, 0700. */
   readonly run: string;
+  /** Private per Hub, plugin and version for distributed machine code. */
+  readonly cachePath?: string;
   /** This build's compiled executable when running compiled; undefined when
    * running from sources. Features that install stable commands in
    * `<base>/bin` link them to this path. */
@@ -68,10 +71,13 @@ export interface MachineEnv {
   sessions(): MachineSession[];
   /** Ends with the agent. */
   readonly signal: AbortSignal;
+  /** Shared leased upload store for resumable uploads on this node. */
+  readonly uploads?: LeasedUploadStore;
 }
 
 /** What one action gets besides its params. */
 export interface ActionContext extends Omit<MachineEnv, 'signal'> {
+  readonly taskTrace?: string;
   /** Names the hub that asked (its process; "" when unknown): the hubs a
    * node serves share work that concerns the machine and tell each other
    * apart by it. */

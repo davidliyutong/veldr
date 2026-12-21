@@ -6,7 +6,6 @@
 // development) is the entry module run by bun.
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import { VERSION, type NodeInfo } from '#shared/proto/agentproto/index.ts';
 
 /** Whether this process is a compiled executable. */
@@ -35,13 +34,3 @@ export function selfInfo(): NodeInfo {
  * execArgv would be what BUN_OPTIONS gave, which the executable reads as
  * its own arguments), or bun with its flags and the entry module. */
 export const selfCommand = (): string[] => (compiled() ? [process.execPath] : [process.execPath, ...process.execArgv, buildFile()]);
-
-/** Removes the variables that would make a compiled Bun executable run
- * other code or be another program (#shared/lib/bunenv.ts) from env: the
- * processes this one starts (another node, the terminal core, helpers)
- * never get them. A compiled executable reads no .env and no bunfig.toml
- * (compiled without their autoloading), ignores NODE_OPTIONS and
- * transpiles nothing at run time, so it writes no transpiler cache. */
-export function dropForeignRuntimeVars(env: NodeJS.ProcessEnv = process.env): void {
-  for (const k of Object.keys(env)) if (isForeignRuntimeVar(k)) delete env[k];
-}

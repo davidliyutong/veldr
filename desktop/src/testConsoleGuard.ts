@@ -8,26 +8,13 @@
 import { after, afterEach, before } from 'node:test';
 import { formatWithOptions } from 'node:util';
 
-export type ConsoleMethod = 'log' | 'info' | 'warn' | 'error' | 'debug';
-
-export const CONSOLE_GUARD_METHODS: readonly ConsoleMethod[] = ['log', 'info', 'warn', 'error', 'debug'];
+import { captureConsole, consoleMethods, scoped, type ConsoleMethod } from '../../scripts/__tests__/consoleGuard.ts';
+export { consoleMethods as CONSOLE_GUARD_METHODS, type ConsoleMethod } from '../../scripts/__tests__/consoleGuard.ts';
 
 export interface CapturedConsoleCall {
   readonly method: ConsoleMethod;
   readonly args: readonly unknown[];
   readonly formatted: string;
-}
-
-interface GuardScope {
-  readonly methods: ReadonlySet<ConsoleMethod>;
-  readonly calls: CapturedConsoleCall[];
-}
-
-interface GuardState {
-  installed: boolean;
-  readonly originals: Record<ConsoleMethod, (...args: unknown[]) => void>;
-  readonly scopes: GuardScope[];
-  readonly unexpected: CapturedConsoleCall[];
 }
 
 const GUARD_KEY = Symbol.for('desktop.testConsoleGuard');
@@ -56,25 +43,19 @@ export function isKnownRuntimeWarning(method: ConsoleMethod, args: readonly unkn
   return true;
 }
 
-function getGuardState(): GuardState {
-  const g = globalThis as Record<PropertyKey, unknown>;
-  let state = g[GUARD_KEY] as GuardState | undefined;
-  if (!state) {
-    state = {
-      installed: false,
-      originals: {
-        log: console.log.bind(console),
-        info: console.info.bind(console),
-        warn: console.warn.bind(console),
-        error: console.error.bind(console),
-        debug: console.debug.bind(console),
-      },
-      scopes: [],
-      unexpected: [],
-    };
-    g[GUARD_KEY] = state;
-  }
-  return state;
+function createGuard() {
+  const unexpected: CapturedConsoleCall[] = [];
+  const capture = captureConsole<CapturedConsoleCall>(
+    (method, args) =>
+      isKnownRuntimeWarning(method, args) ? undefined : { method, args, formatted: formatWithOptions({ colors: false }, ...args) },
+    (call) => unexpected.push(call),
+  );
+  return { capture, unexpected, installed: false };
+}
+
+function getGuardState() {
+  const g = globalThis as typeof globalThis & { [GUARD_KEY]?: ReturnType<typeof createGuard> };
+  return (g[GUARD_KEY] ??= createGuard());
 }
 
 function flushUnexpected(phase: string): void {
@@ -91,21 +72,7 @@ export function installConsoleGuard(): void {
   if (state.installed) return;
   state.installed = true;
 
-  for (const method of CONSOLE_GUARD_METHODS) {
-    console[method] = (...args: unknown[]) => {
-      if (isKnownRuntimeWarning(method, args)) return;
-      const formatted = formatWithOptions({ colors: false }, ...args);
-      const entry: CapturedConsoleCall = { method, args, formatted };
-      for (let i = state.scopes.length - 1; i >= 0; i--) {
-        const scope = state.scopes[i]!;
-        if (scope.methods.has(method)) {
-          scope.calls.push(entry);
-          return;
-        }
-      }
-      state.unexpected.push(entry);
-    };
-  }
+  state.capture.install();
 
   before(() => {
     flushUnexpected('during test module setup');
@@ -120,10 +87,6 @@ export function installConsoleGuard(): void {
   });
 }
 
-function isPromiseLike<T>(v: unknown): v is PromiseLike<T> {
-  return (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
-}
-
 /** Runs `fn` while allowing and capturing console calls for `methods`
  * (defaults to all guarded methods). Supports both sync and async callbacks. */
 export function withExpectedConsole<T>(
@@ -133,26 +96,10 @@ export function withExpectedConsole<T>(
 export function withExpectedConsole<T>(fn: (calls: readonly CapturedConsoleCall[]) => T, methods?: readonly ConsoleMethod[]): T;
 export function withExpectedConsole<T>(
   fn: (calls: readonly CapturedConsoleCall[]) => T | Promise<T>,
-  methods: readonly ConsoleMethod[] = CONSOLE_GUARD_METHODS,
+  methods: readonly ConsoleMethod[] = consoleMethods,
 ): T | Promise<T> {
-  const state = getGuardState();
-  const scope: GuardScope = { methods: new Set(methods), calls: [] };
-  state.scopes.push(scope);
-  const pop = () => {
-    const idx = state.scopes.lastIndexOf(scope);
-    if (idx >= 0) state.scopes.splice(idx, 1);
-  };
-  try {
-    const out = fn(scope.calls);
-    if (isPromiseLike<T>(out)) {
-      return Promise.resolve(out).finally(pop);
-    }
-    pop();
-    return out;
-  } catch (err) {
-    pop();
-    throw err;
-  }
+  const { calls, restore } = getGuardState().capture.expect(methods);
+  return scoped(() => fn(calls), restore);
 }
 
 /** Alias of `withExpectedConsole` for tests that want to suppress expected console noise. */

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the program windows' integration test (backend/features/gui/
+# Runs the program windows' integration test (plugins/gui/tests/integration/
 # integration.test.ts: the machine side and the GUI helper
 # against a real Xvfb) in a Linux container, from any host with Docker:
 # Bun's image with Xvfb, the repository mounted, the X program
@@ -7,9 +7,9 @@
 # as a user without privileges. `make it` runs the same test directly on a
 # Linux host with Xvfb.
 #
-#   scripts/gui-it.sh [test file...]       (default features/gui/integration.test.ts)
+#   scripts/gui-it.sh [test file...]       (default ../plugins/gui/tests/integration/integration.test.ts)
 #   GUI_TEST_HELPER=/absolute/path/to/gui-helper-linux-arm64 scripts/gui-it.sh
-#   EXTENDED_TESTS=1 GUI_LATENCY_REPORT=1 scripts/gui-it.sh features/gui/latency.test.ts
+#   EXTENDED_TESTS=1 GUI_LATENCY_REPORT=1 scripts/gui-it.sh ../plugins/gui/hub/__tests__/latency.test.ts
 #
 # GUI_TEST_ENCODER names a gzip-compressed video encoder for the
 # container's architecture (dist/deps/encoder/encoder-linux-<arch>.gz) for
@@ -30,7 +30,7 @@ if [[ ! -d backend/node_modules ]]; then
   exit 1
 fi
 tests=("$@")
-[[ ${#tests[@]} -gt 0 ]] || tests=(features/gui/integration.test.ts)
+[[ ${#tests[@]} -gt 0 ]] || tests=(../plugins/gui/tests/integration/integration.test.ts)
 helper_args=()
 if [[ -n "${GUI_TEST_HELPER:-}" ]]; then
   helper_dir=$(cd "$(dirname "$GUI_TEST_HELPER")" && pwd)

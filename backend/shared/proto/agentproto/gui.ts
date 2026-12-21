@@ -4,6 +4,8 @@
 import type { Writable } from 'node:stream';
 import type { Reader } from '#shared/lib/streamio.ts';
 import { write } from '#shared/lib/streamio.ts';
+import type { GUIStats } from '../../../../packages/hub-contract/src/gui';
+export type { GUIStats };
 
 /** Kinds of virtual display, and what action start is asked for (args[0]). */
 export const GUIDisplay = {
@@ -70,6 +72,8 @@ export interface GUIStatus {
   vgl_preload?: string;
   error?: string;
   error_detail?: GUIErrorDetail;
+  /** Redacted error explaining why the GPU display fell back to CPU Xvfb. */
+  gpu_fallback_error?: string;
   procs?: GUIProc[];
   video?: boolean;
   video_encoders?: string[];
@@ -146,28 +150,6 @@ export interface GUIVideo {
   encoder: string;
   w: number;
   h: number;
-}
-
-export interface GUIStats {
-  window: number;
-  interval_us: number;
-  updates: number;
-  frames: number;
-  jpeg: number;
-  png: number;
-  pixels: number;
-  bytes: number;
-  capture_us: number;
-  convert_us: number;
-  encode_us: number;
-  waits: number;
-  budget?: number;
-  rtt_us?: number;
-  latency_us: number;
-  acked: number;
-  video?: number;
-  encoder?: string;
-  fallback?: string;
 }
 
 /** Clipboard update from the machine's X11 CLIPBOARD selection (XFIXES). */

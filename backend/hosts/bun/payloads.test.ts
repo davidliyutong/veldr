@@ -1,7 +1,24 @@
 // Embedded archive lazy reader (hosts/bun/payloads.ts): reads each entry on
 // demand and rejects glob/traversal paths without touching the archive.
 import { describe, expect, test } from 'bun:test';
-import { archiveFiles } from './payloads.ts';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import { archiveFiles, openPayloads } from './payloads.ts';
+
+test('the host binds its offline decision before exposing machine sources', async () => {
+  const payloadDir = tempDir('offline-build-');
+  mkdirSync(join(payloadDir, 'machine'));
+  const release = 'https://releases.example/v1';
+  writeFileSync(join(payloadDir, 'machine', 'release.json'), JSON.stringify({ version: 'v1', release }));
+  for (const offline of [false, true]) {
+    const source = await openPayloads({ payloadDir, agentDir: '', extDir: '', offline });
+    const build = await source.machine({ os: 'linux', arch: 'amd64' });
+    expect(source.offline).toBe(offline);
+    if (offline) expect(build.url).toBeUndefined();
+    else expect(build.url).toStartWith(release + '/');
+  }
+});
 
 function fakeArchive(entries: Record<string, string>) {
   const calls: string[] = [];

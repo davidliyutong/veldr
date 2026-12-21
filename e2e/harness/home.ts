@@ -20,7 +20,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { paths } from './paths';
+import { paths } from './paths.ts';
 
 /** The marker that makes a directory below /tmp one of ours, and its owner. */
 export const MARKER = 'e2e-instance.json';
@@ -127,6 +127,10 @@ export class TestHome {
       await new Promise((r) => setTimeout(r, 200));
       left = processesOf(this.dir);
     }
+    const details = left.map(({ pid, command }) => {
+      const age = spawnSync('ps', ['-p', String(pid), '-o', 'etime='], { encoding: 'utf8' }).stdout?.trim();
+      return `${pid} elapsed=${age || 'unknown'} ${command}`;
+    });
     for (const p of left) {
       try {
         process.kill(p.pid, 'SIGKILL');
@@ -136,10 +140,7 @@ export class TestHome {
     }
     rmSync(this.dir, RM);
     rmSync(controlDir(this.instance), RM);
-    if (left.length)
-      throw new Error(
-        `processes of instance ${this.name} outlived it by ${LINGER / 1000} s:\n${left.map((p) => `${p.pid} ${p.command}`).join('\n')}`,
-      );
+    if (left.length) throw new Error(`processes of instance ${this.name} outlived it by ${LINGER / 1000} s:\n${details.join('\n')}`);
   }
 }
 

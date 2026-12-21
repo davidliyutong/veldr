@@ -1,45 +1,21 @@
-import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { describe, expect, test } from 'bun:test';
+import { chmodSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import { hooks } from '#shared/host/userfile.ts';
+import { testHublink } from '../hublink/testing.ts';
+import { memoryAudit } from '../testingMachines.ts';
 import { Access } from '../access/index.ts';
-import { auditLog } from '../audit.ts';
-import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
-import { Settings } from '../config/settings/index.ts';
-import { createHub } from '../hub.ts';
-import { Guard } from '../http/guard.ts';
-import { Machines } from '../machines/manager.ts';
-import { Registry } from '../machines/registry.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { openShared } from '#shared/store/index.ts';
-import {
-  MAX_PAIRED_DEVICES,
-  MIGRATIONS,
-  PairedDevices,
-  ensureOwnerRecovery,
-  ephemeralHubIdentity,
-  loadOrCreateHubIdentity,
-  normalizeX25519Pubkey,
-} from './index.ts';
-
-const dirs: string[] = [];
-const tempDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'veldr-dev-test-'));
-  dirs.push(d);
-  return d;
-};
-afterAll(() => {
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
-});
+import { MIGRATIONS as ACCESS_MIGRATIONS } from '../access/store.ts';
+import { withShared, type DB } from '#shared/store/index.ts';
+import { MAX_PAIRED_DEVICES, MIGRATIONS, PairedDevices, loadOrCreateHubIdentity, normalizeX25519Pubkey } from './index.ts';
 
 const randPubHex = () => Buffer.from(generateX25519KeyPair().publicKey).toString('hex');
 
 describe('HubIdentity', () => {
   test('generates, persists with 0600 permissions, and reloads identically', () => {
-    const dir = tempDir();
+    const dir = tempDir('dev-test-');
     const path = join(dir, 'hub-identity.json');
     const a = loadOrCreateHubIdentity(path);
     expect(a.hubId).toMatch(/^[0-9a-f]{32}$/);
@@ -50,10 +26,23 @@ describe('HubIdentity', () => {
     expect(b.hubId).toBe(a.hubId);
     expect(b.publicKeyHex).toBe(a.publicKeyHex);
     expect(Buffer.from(b.staticKeyPair.privateKey).equals(Buffer.from(a.staticKeyPair.privateKey))).toBe(true);
+
+    const shared = join(dir, 'shared.json');
+    const { syncFile } = hooks;
+    try {
+      hooks.syncFile = (fd, temp) => {
+        syncFile(fd, temp);
+        writeFileSync(shared, readFileSync(path), { flag: 'wx', mode: 0o600 });
+      };
+      expect(loadOrCreateHubIdentity(shared).publicKeyHex).toBe(a.publicKeyHex);
+    } finally {
+      hooks.syncFile = syncFile;
+    }
+    expect(readFileSync(shared)).toEqual(readFileSync(path));
   });
 
   test('tightens loose permissions, rejects symlinks and corrupted keypairs', () => {
-    const dir = tempDir();
+    const dir = tempDir('dev-test-');
     const path = join(dir, 'hub-identity.json');
     const id = loadOrCreateHubIdentity(path);
     if (process.platform !== 'win32') {
@@ -72,6 +61,11 @@ describe('HubIdentity', () => {
     const badPath = join(dir, 'bad.json');
     writeFileSync(badPath, JSON.stringify(bad), { mode: 0o600 });
     expect(() => loadOrCreateHubIdentity(badPath)).toThrow(/does not match/);
+    // A decoding failure is not an absent identity. Keep the file and never echo its contents.
+    const broken = Buffer.from([0x22, 0xff, 0x22]);
+    writeFileSync(badPath, broken);
+    expect(() => loadOrCreateHubIdentity(badPath)).toThrow(new Error(`${badPath}: invalid JSON`));
+    expect(readFileSync(badPath)).toEqual(broken);
   });
 
   test('normalizeX25519Pubkey accepts bytes, hex, base64, base64url and rejects invalid inputs', () => {
@@ -90,7 +84,7 @@ describe('HubIdentity', () => {
 
 describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring', () => {
   test('persists across restarts, enforces 32-device cap, and deletes immediately on revoke', () => {
-    const dir = tempDir();
+    const dir = tempDir('dev-test-');
     const db = join(dir, 'hub.db');
     let now = 1_700_000_000_000;
     const devices = PairedDevices.open(db, { now: () => now });
@@ -101,7 +95,7 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
       now += 1000;
       const pk = randPubHex();
       if (i === 0) firstPub = pk;
-      const d = devices.register({ pubkey: pk, name: `laptop-${i}`, user: 'owner', deviceClass: 'desktop' });
+      const d = devices.register({ pubkey: pk, name: `laptop-${i}`, user: 'legacy' });
       ids.push(d.id);
     }
     expect(devices.size).toBe(MAX_PAIRED_DEVICES);
@@ -111,8 +105,8 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
 
     // Updating an existing pubkey at cap succeeds without consuming a new slot.
     const updated = devices.register({ pubkey: firstPub, name: 'laptop-0-renamed', user: 'owner' });
-    expect(updated.id).toBe(ids[0]);
-    expect(updated.name).toBe('laptop-0-renamed');
+    expect(updated).toMatchObject({ id: ids[0], name: 'laptop-0-renamed', user: 'legacy' });
+    expect(PairedDevices.open(db).findByPubkey(firstPub)).toEqual(updated);
     expect(devices.size).toBe(MAX_PAIRED_DEVICES);
 
     // Revoking deletes immediately, marks pubkey revoked in-memory, and invokes revoke listeners.
@@ -137,30 +131,27 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
     // Free slot allows registering a new device; re-pairing clears revoked marker.
     const repaired = devices.register({ pubkey: firstPub, name: 'laptop-0-back', user: 'owner' });
     expect(devices.isRevoked(firstPub)).toBe(false);
-    expect(repaired.pubkey).toBe(firstPub);
+    expect(repaired).toMatchObject({ pubkey: firstPub, user: 'owner' });
+    expect(repaired.id).not.toBe(updated.id);
   });
 
-  test('wires Access.setOnPairApproved atomically and preserves pending request on cap failure', async () => {
-    const dir = tempDir();
+  test('approval keeps the paired identity and leaves requests pending on registration failure', () => {
+    const dir = tempDir('dev-test-');
     const db = join(dir, 'hub.db');
-    const access = Access.open(db);
-    const devices = PairedDevices.open(db);
-    const records: Array<Record<string, unknown>> = [];
-    const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-    devices.wireAccessApproval(access, audit);
+    const { audit, records } = memoryAudit();
+    const access = Access.open(db, { audit });
+    const { devices } = access;
 
-    access.createUser({ id: 'alice', name: 'Alice', defaultLevel: 'operate' });
     const pubA = randPubHex();
     const pending = access.submitPairRequest({ pubkey: pubA, deviceName: 'Alice MacBook', deviceClass: 'desktop' });
 
-    const approved = await access.approvePairRequest(pending.id, 'alice');
+    const historical = devices.register({ pubkey: pubA, name: 'Old laptop', user: 'alice' });
+    const approved = access.approvePairRequest(pending.id);
     expect(approved.userId).toBe('alice');
     expect(access.listPendingPairRequests()).toHaveLength(0);
     const paired = devices.findByPubkey(pubA);
-    expect(paired).toBeDefined();
-    expect(paired!.user).toBe('alice');
-    expect(paired!.deviceClass).toBe('desktop');
-    expect(records.some((r) => r.event === 'device.pair' && r.subject === 'alice' && r.device === paired!.id)).toBe(true);
+    expect(paired).toMatchObject({ id: historical.id, user: 'alice', deviceClass: 'desktop' });
+    expect(records().find((r) => r.event === 'device.pair')).toMatchObject({ subject: 'alice', device: historical.id });
 
     // Fill to 32 devices and verify failed approval keeps pending request intact.
     for (let i = devices.size; i < MAX_PAIRED_DEVICES; i++) {
@@ -168,79 +159,44 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
     }
     const pubB = randPubHex();
     const pendingB = access.submitPairRequest({ pubkey: pubB, deviceName: 'Alice iPhone', deviceClass: 'mobile' });
-    await expect(access.approvePairRequest(pendingB.id, 'alice')).rejects.toThrow(/at most 32/);
+    expect(() => access.approvePairRequest(pendingB.id)).toThrow(/at most 32/);
     expect(access.listPendingPairRequests().some((r) => r.id === pendingB.id)).toBe(true);
     expect(devices.findByPubkey(pubB)).toBeUndefined();
   });
 
-  test('ensureOwnerRecovery restores disabled owner and missing global admin grant', () => {
-    const access = new Access([]);
-    access.createUser({ id: 'owner', name: 'Owner', disabled: true });
-    expect(access.levelOf({ user: 'owner' }, 'remote', [])).toBeUndefined();
-
-    ensureOwnerRecovery(access);
-    expect(access.getUser('owner')?.disabled).toBe(false);
-    expect(access.levelOf({ user: 'owner' }, 'remote', [])).toBe('admin');
-  });
-
-  test('GET /api/devices and DELETE /api/devices/:did enforce admin & device class and audit', async () => {
-    const records: Array<Record<string, unknown>> = [];
-    const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-    const access = new Access([
-      { subject: 'admin1', tag: '*', level: 'admin' },
-      { subject: 'op1', tag: '*', level: 'operate' },
-      { subject: 'viewer1', tag: '*', level: 'view' },
-    ]);
-    const identity = ephemeralHubIdentity();
-    const devices = new PairedDevices();
+  test('GET /api/devices and DELETE /api/devices/:did allow a paired phone to manage devices and audit revocation', async () => {
+    const rig = testHublink();
+    const { hub, devices, identity, records } = rig;
     const dev = devices.register({ pubkey: randPubHex(), name: 'Studio', user: 'op1', deviceClass: 'desktop' });
 
-    const features = describedFeatures();
-    const settings = new Settings('', { modules: hubModules(features) });
-    const hub = createHub({
-      guard: new Guard({ allowedOrigins: [], logger: discard }),
-      audit,
-      access,
-      logger: discard,
-      machines: new Machines({
-        specs: [],
-        registry: Registry.memory(),
-        logger: discard,
-        dial: () => Promise.reject(new Error('no machines')),
-      }),
-      settings,
-      features,
-    });
-    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
+    const stop = rig.mount();
     try {
-      const call = (method: string, path: string, peer: { user: string; deviceClass?: 'desktop' | 'mobile' }) =>
+      const call = (method: string, path: string) =>
         hub.fetch(new Request(`http://localhost:7780${path}`, { method, headers: { Host: 'localhost:7780' } }), {
           desktop: false,
           remote: '127.0.0.1',
-          user: peer.user,
-          deviceClass: peer.deviceClass ?? 'desktop',
+          user: 'viewer1',
+          deviceId: 'phone',
+          deviceClass: 'mobile',
         });
 
-      expect((await call('GET', '/api/devices', { user: 'viewer1' })).status).toBe(403);
-      expect((await call('GET', '/api/devices', { user: 'op1' })).status).toBe(403);
-      expect((await call('GET', '/api/devices', { user: 'admin1', deviceClass: 'mobile' })).status).toBe(403);
-
-      const listRes = await call('GET', '/api/devices', { user: 'admin1' });
+      const listRes = await call('GET', '/api/devices');
       expect(listRes.status).toBe(200);
       const listed = (await listRes.json()) as { hubId: string; pubkey: string; devices: Array<{ id: string }> };
       expect(listed.hubId).toBe(identity.hubId);
       expect(listed.pubkey).toBe(identity.publicKeyHex);
       expect(listed.devices.map((d) => d.id)).toEqual([dev.id]);
 
-      expect((await call('DELETE', `/api/devices/${dev.id}`, { user: 'op1' })).status).toBe(403);
-      const delRes = await call('DELETE', `/api/devices/${dev.id}`, { user: 'admin1' });
+      const delRes = await call('DELETE', `/api/devices/${dev.id}`);
       expect(delRes.status).toBe(200);
       const delBody = (await delRes.json()) as { revoked: string; disconnected: number };
       expect(delBody.revoked).toBe(dev.id);
       expect(devices.list()).toHaveLength(0);
-      expect(records.some((r) => r.event === 'device.revoke' && r.device === dev.id && r.subject === 'op1' && r.via === 'http')).toBe(true);
+      expect(records().some((r) => r.event === 'device.revoke' && r.device === dev.id && r.subject === 'op1' && r.via === 'http')).toBe(
+        true,
+      );
     } finally {
-      stop();
+      await stop();
     }
   });
 });
@@ -248,16 +204,67 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
 const randPushB64 = () => Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
 
 describe('push targets of Cloud-paired phones', () => {
+  function firstReleaseDevice(db: DB) {
+    const pubkey = randPubHex();
+    db.migrate('devices', MIGRATIONS.slice(0, 1));
+    db.run("INSERT INTO paired_devices VALUES ('d1', ?, 'iPhone', 'owner', 'mobile', 1, 1)", pubkey);
+    return pubkey;
+  }
+
+  test('a replacement with a newer layout keeps the first device and access schemas readable', () => {
+    const dir = tempDir('pair-swap-');
+    const path = join(dir, 'hub.db');
+    const original = join(dir, 'original.db');
+    const live = Access.open(path);
+    const first = live.devices.register({ pubkey: randPubHex(), name: 'First' });
+    renameSync(path, original);
+    const pubkey = withShared(path, (db) => {
+      db.migrate('access', ACCESS_MIGRATIONS.slice(0, 1));
+      const key = firstReleaseDevice(db);
+      db.exec('PRAGMA user_version = 99');
+      return key;
+    });
+    expect(live.readOnly).toBe(true);
+    expect(live.listPendingPairRequests()).toEqual([]);
+    live.devices.reload();
+    expect(live.devices.get('d1')?.pubkey).toBe(pubkey);
+    expect(live.devices.get(first.id)).toBeUndefined();
+    expect(live.devices.pushTargets()).toEqual([]);
+    expect(() => live.devices.setPushKey('d1', randPushB64())).toThrow('read-only');
+    expect(() => live.devices.revoke('d1')).toThrow('read-only');
+
+    renameSync(path, join(dir, 'newer.db'));
+    renameSync(original, path);
+    live.devices.reload();
+    expect(live.readOnly).toBe(false);
+    expect(live.devices.revoke(first.id).device).toEqual(first);
+  });
+
+  test('a live device upgrade blocks metadata writes and a failed reload leaves the registry intact', () => {
+    const path = join(tempDir('pair-schema-'), 'hub.db');
+    let now = 1_700_000_000_000;
+    const devices = PairedDevices.open(path, { now: () => now });
+    const d = devices.register({ pubkey: randPubHex(), name: 'Phone', deviceClass: 'mobile' });
+    const push = devices.setPushKey(d.id, randPushB64());
+    withShared(path, (db) => {
+      db.run("UPDATE store_features SET version = 9 WHERE feature = 'devices'");
+      expect(devices.readOnly).toBe(true);
+      expect(() => devices.setPushRoute(d.id, 'new')).toThrow('read-only');
+      now += 120_000;
+      devices.touchLastSeen(d.id);
+      expect(db.get('SELECT last_seen, routing_id FROM paired_devices')).toEqual({ last_seen: d.lastSeen, routing_id: null });
+      const rev = devices.rev;
+      db.exec('ALTER TABLE paired_devices RENAME COLUMN push_pubkey TO new_push_key');
+      expect(() => devices.reload()).toThrow();
+      expect(devices.rev).toBe(rev);
+      expect(devices.findByPubkey(d.pubkey)?.id).toBe(d.id);
+      expect(devices.pushOf(d.id)).toEqual(push);
+    });
+  });
+
   test('a database of the first release migrates its devices, and push targets persist and go with a revoked device', () => {
-    const dir = tempDir();
-    const db = join(dir, 'hub.db');
-    const old = openShared(db);
-    old.migrate('devices', MIGRATIONS.slice(0, 1));
-    old.run(
-      "INSERT INTO paired_devices (id, pubkey, name, user, device_class, created_at, last_seen) VALUES ('d1', ?, 'iPhone', 'owner', 'mobile', 1, 1)",
-      randPubHex(),
-    );
-    old.close();
+    const db = join(tempDir('dev-test-'), 'hub.db');
+    withShared(db, firstReleaseDevice);
 
     const devices = PairedDevices.open(db);
     expect(devices.get('d1')?.name).toBe('iPhone');
@@ -308,14 +315,8 @@ describe('push targets of Cloud-paired phones', () => {
   });
 
   test("PUT and DELETE /api/push/target write only the calling phone's own record", async () => {
-    const access = new Access([
-      { subject: 'op1', tag: '*', level: 'operate' },
-      { subject: 'viewer1', tag: '*', level: 'view' },
-      // A user with a grant on one machine only sets its phone's target too.
-      { subject: 'tagged', tag: 'machine:m1', level: 'view' },
-    ]);
-    const identity = ephemeralHubIdentity();
-    const devices = new PairedDevices();
+    const rig = testHublink();
+    const { hub, devices, records } = rig;
     const phoneA = devices.register({ pubkey: randPubHex(), name: 'A', user: 'op1', deviceClass: 'mobile' });
     const phoneB = devices.register({ pubkey: randPubHex(), name: 'B', user: 'viewer1', deviceClass: 'mobile' });
     const phoneT = devices.register({ pubkey: randPubHex(), name: 'T', user: 'tagged', deviceClass: 'mobile' });
@@ -328,24 +329,7 @@ describe('push targets of Cloud-paired phones', () => {
     devices.setPushKey(phoneB.id, keyB);
     devices.setPushKey(phoneT.id, keyT);
 
-    const records: Array<Record<string, unknown>> = [];
-    const features = describedFeatures();
-    const settings = new Settings('', { modules: hubModules(features) });
-    const hub = createHub({
-      guard: new Guard({ allowedOrigins: [], logger: discard }),
-      audit: auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>)),
-      access,
-      logger: discard,
-      machines: new Machines({
-        specs: [],
-        registry: Registry.memory(),
-        logger: discard,
-        dial: () => Promise.reject(new Error('no machines')),
-      }),
-      settings,
-      features,
-    });
-    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
+    const stop = rig.mount();
     try {
       const call = (
         method: string,
@@ -366,13 +350,15 @@ describe('push targets of Cloud-paired phones', () => {
       expect(ok.status).toBe(200);
       expect(await ok.json()).toEqual({ enabled: true });
       expect(devices.pushOf(phoneA.id)?.routingId).toBe('rt_A');
-      expect(records.some((r) => r.event === 'device.push' && r.device === phoneA.id && r.state === 'set' && r.status === 200)).toBe(true);
-      expect(JSON.stringify(records)).not.toContain('rt_A');
+      expect(records().some((r) => r.event === 'device.push' && r.device === phoneA.id && r.state === 'set' && r.status === 200)).toBe(
+        true,
+      );
+      expect(JSON.stringify(records())).not.toContain('rt_A');
 
       // The phone reports its target again on every connection: the same
       // one is answered and not audited again; a target the Cloud disabled
       // and the phone reports again is enabled again, and audited.
-      const auditedA = () => records.filter((r) => r.event === 'device.push' && r.device === phoneA.id).length;
+      const auditedA = () => records().filter((r) => r.event === 'device.push' && r.device === phoneA.id).length;
       const once = auditedA();
       const again = await call('PUT', { routingId: 'rt_A', pushPubkey: keyA }, asA);
       expect(again.status).toBe(200);
@@ -389,13 +375,15 @@ describe('push targets of Cloud-paired phones', () => {
       const mismatch = await call('PUT', { routingId: 'rt_X', pushPubkey: keyB }, asA);
       expect(mismatch.status).toBe(409);
       expect(((await mismatch.json()) as { error: string }).error).toBe('push_key_mismatch');
-      expect(records.filter((r) => r.event === 'device.push' && r.device === phoneA.id).slice(refused)).toEqual([
-        expect.objectContaining({ status: 409, error: 'push_key_mismatch' }),
-      ]);
+      expect(
+        records()
+          .filter((r) => r.event === 'device.push' && r.device === phoneA.id)
+          .slice(refused),
+      ).toEqual([expect.objectContaining({ status: 409, error: 'push_key_mismatch' })]);
       expect(devices.pushOf(phoneB.id)?.routingId).toBeNull();
       expect(devices.pushOf(phoneA.id)?.routingId).toBe('rt_A');
 
-      // A view user's phone and a tag-scoped user's phone set their own.
+      // Other phones set their own targets.
       expect(
         (await call('PUT', { routingId: 'rt_B', pushPubkey: keyB }, { deviceId: phoneB.id, user: 'viewer1', deviceClass: 'mobile' }))
           .status,
@@ -417,7 +405,7 @@ describe('push targets of Cloud-paired phones', () => {
       expect(noKey.status).toBe(409);
       expect(((await noKey.json()) as { error: string }).error).toBe('push_unavailable');
       const desk = await call('PUT', { routingId: 'rt_L', pushPubkey: keyA }, { deviceId: laptop.id, user: 'op1', deviceClass: 'desktop' });
-      expect(desk.status).toBe(403);
+      expect(desk.status).toBe(409);
       expect((await call('PUT', { routingId: 'rt_W', pushPubkey: keyA }, { desktop: true })).status).toBe(403);
       expect(
         (await call('PUT', { routingId: 'rt_U', pushPubkey: keyA }, { deviceId: 'unknown', user: 'op1', deviceClass: 'mobile' })).status,
@@ -428,49 +416,23 @@ describe('push targets of Cloud-paired phones', () => {
       expect((await call('DELETE', undefined, asA)).status).toBe(200);
       expect(devices.pushOf(phoneA.id)).toEqual({ pushPubkey: keyA, routingId: null, enabled: false });
       const cleared = auditedA();
-      expect(records.at(-1)).toMatchObject({ event: 'device.push', device: phoneA.id, state: 'cleared', status: 200 });
+      expect(records().at(-1)).toMatchObject({ event: 'device.push', device: phoneA.id, state: 'cleared', status: 200 });
       expect((await call('DELETE', undefined, asA)).status).toBe(200);
       expect(auditedA()).toBe(cleared);
       expect(devices.pushOf(phoneB.id)?.routingId).toBe('rt_B');
-      expect((await call('DELETE', undefined, { deviceId: laptop.id, user: 'op1', deviceClass: 'desktop' })).status).toBe(403);
+      expect((await call('DELETE', undefined, { deviceId: laptop.id, user: 'op1', deviceClass: 'desktop' })).status).toBe(409);
     } finally {
-      stop();
+      await stop();
     }
   });
 
   test("PUT /api/push/presence sets the calling phone's own session's presence, and is not audited", async () => {
-    const access = new Access([
-      { subject: 'op1', tag: '*', level: 'operate' },
-      { subject: 'tagged', tag: 'machine:m1', level: 'view' },
-    ]);
-    const devices = new PairedDevices();
+    const rig = testHublink();
+    const { hub, devices, records } = rig;
     const phone = devices.register({ pubkey: randPubHex(), name: 'A', user: 'op1', deviceClass: 'mobile' });
     const phoneT = devices.register({ pubkey: randPubHex(), name: 'T', user: 'tagged', deviceClass: 'mobile' });
     const laptop = devices.register({ pubkey: randPubHex(), name: 'Laptop', user: 'op1', deviceClass: 'desktop' });
-    const records: Array<Record<string, unknown>> = [];
-    const features = describedFeatures();
-    const settings = new Settings('', { modules: hubModules(features) });
-    const hub = createHub({
-      guard: new Guard({ allowedOrigins: [], logger: discard }),
-      audit: auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>)),
-      access,
-      logger: discard,
-      machines: new Machines({
-        specs: [],
-        registry: Registry.memory(),
-        logger: discard,
-        dial: () => Promise.reject(new Error('no machines')),
-      }),
-      settings,
-      features,
-    });
-    const stop = hostRoutes(hub, {
-      settings,
-      keybindings: new Keybindings(''),
-      identity: ephemeralHubIdentity(),
-      devices,
-      sshLogin: false,
-    });
+    const stop = rig.mount();
     try {
       // What each session was told, as the hublink server keeps it (Peer.presence).
       const told: Array<[string, boolean]> = [];
@@ -499,7 +461,6 @@ describe('push targets of Cloud-paired phones', () => {
       expect(hidden.status).toBe(200);
       expect(await hidden.json()).toEqual({ foreground: false });
       expect((await call({ foreground: true }, asPhone)).status).toBe(200);
-      // A tag-scoped user's phone too.
       expect((await call({ foreground: false }, { deviceId: phoneT.id, user: 'tagged', deviceClass: 'mobile' })).status).toBe(200);
       expect(told).toEqual([
         [phone.id, false],
@@ -512,17 +473,17 @@ describe('push targets of Cloud-paired phones', () => {
       expect((await call({ foreground: 'no' }, asPhone)).status).toBe(400);
       // Desktop devices, the desktop app's windows, unknown devices and requests of no session are refused.
       const desk = await call({ foreground: false }, { deviceId: laptop.id, user: 'op1', deviceClass: 'desktop' });
-      expect(desk.status).toBe(403);
-      expect(((await desk.json()) as { error: string }).error).toBe('device_class_denied');
+      expect(desk.status).toBe(409);
+      expect(((await desk.json()) as { error: string }).error).toBe('push_unavailable');
       expect((await call({ foreground: false }, { desktop: true })).status).toBe(403);
       expect((await call({ foreground: false }, { deviceId: 'unknown', user: 'op1', deviceClass: 'mobile' })).status).toBe(403);
       expect((await call({ foreground: false }, { ...asPhone, session: false })).status).toBe(403);
       expect(told).toHaveLength(3);
 
       // Reported at every change of the page, it is never audited.
-      expect(records.filter((r) => String(r.path ?? '').includes('presence') || String(r.event).startsWith('device.'))).toEqual([]);
+      expect(records().filter((r) => String(r.path ?? '').includes('presence') || String(r.event).startsWith('device.'))).toEqual([]);
     } finally {
-      stop();
+      await stop();
     }
   });
 });

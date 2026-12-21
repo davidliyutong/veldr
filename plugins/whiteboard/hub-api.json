@@ -1,0 +1,69 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/p/whiteboard/boards",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/whiteboard/boards",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/whiteboard/boards/:boardId",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/whiteboard/boards/:boardId",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/whiteboard/boards/:boardId/files/:fileId",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/whiteboard/boards/:boardId/files/:fileId",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/whiteboard/boards/:boardId/title",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/whiteboard/boards/:boardId/workspaces",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [
+      "whiteboard.claim",
+      "whiteboard.close",
+      "whiteboard.open",
+      "whiteboard.release",
+      "whiteboard.stroke",
+      "whiteboard.take"
+    ],
+    "out": []
+  },
+  "errorCodes": [
+    "bad_request",
+    "bindings_conflict",
+    "io",
+    "limit_exceeded",
+    "not_found",
+    "not_open",
+    "payload_too_large",
+    "read_only",
+    "timeout"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

@@ -1,4 +1,5 @@
 // Pure helper functions and constants for the Mobile PWA shell.
+import { localPreferences, parsePreference } from '@workspace/client-core/preferences';
 import { CloudApiError, type CloudUser, type MobileCloudClient } from '../auth/index.ts';
 import { APP_SLUG } from '../brand.ts';
 import { t } from '../i18n/index.ts';
@@ -8,25 +9,20 @@ import { CLOUD_REVOCATION_CODES, MobileNoiseError, MobileTransportError } from '
 /** Where the Hub the user last chose on this phone is kept (localStorage). */
 export const LAST_CHOSEN_HUB_KEY = `${APP_SLUG}.mobile.lastChosenHubId`;
 
-/** The Hub id the user last explicitly chose, or null. */
-export function readLastChosenHubId(): string | null {
-  try {
-    const v = typeof localStorage === 'undefined' ? null : localStorage.getItem(LAST_CHOSEN_HUB_KEY);
-    return v && v.trim() ? v.trim() : null;
-  } catch {
-    return null;
-  }
+// Older clients stored only a hub id. A direct and a Cloud pairing can
+// identify the same hub, so new selections retain the chosen route too.
+export function preferredPairing(pairings: readonly HubPairingRecord[], requireRoute = false) {
+  const raw = localPreferences.get(LAST_CHOSEN_HUB_KEY);
+  if (!raw) return;
+  if (!raw.startsWith('[')) return requireRoute ? undefined : pairings.find((p) => p.hubId === raw);
+  const value = parsePreference(raw);
+  if (Array.isArray(value) && value.length === 2) return pairings.find((p) => p.hubId === value[0] && p.nsKey === value[1]);
 }
 
-/** Remembers (or clears) the Hub id the user explicitly chose. */
-export function writeLastChosenHubId(hubId: string | null): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    if (hubId && hubId.trim()) localStorage.setItem(LAST_CHOSEN_HUB_KEY, hubId.trim());
-    else localStorage.removeItem(LAST_CHOSEN_HUB_KEY);
-  } catch {
-    // private window without storage
-  }
+export function writeLastChosenHubId(hubId: string | null, pairingKey?: string): void {
+  if (!hubId?.trim()) localPreferences.remove(LAST_CHOSEN_HUB_KEY);
+  else if (pairingKey) localPreferences.write(LAST_CHOSEN_HUB_KEY, [hubId, pairingKey]);
+  else localPreferences.set(LAST_CHOSEN_HUB_KEY, hubId.trim());
 }
 
 export interface PendingDeepLink {
@@ -119,8 +115,8 @@ export function classifyConnectFailure(err: unknown, closesBefore: number): Conn
   return { kind: 'retry', message: code ? t('status.connectFailed', { message: code }) : t('status.connectFailedUnknown') };
 }
 
-/** Whether a session's close reason says the Hub revoked this phone or disabled its user. */
-export const closedAsRevoked = (reason: string): boolean => /(?:^|[\s:(])(?:device_revoked|user_disabled)(?:$|[\s)])/.test(reason.trim());
+/** Whether a session's close reason says the Hub revoked this phone. */
+export const closedAsRevoked = (reason: string): boolean => /(?:^|[\s:(])device_revoked(?:$|[\s)])/.test(reason.trim());
 
 /** Whether a newer session of this pairing (another tab or window) took this one's place. */
 export const closedAsReplaced = (reason: string): boolean => reason.includes('session_replaced');
@@ -135,19 +131,6 @@ export function readInitialDeepLink(): PendingDeepLink | null {
   const terminal = params.get('terminal')?.trim() || undefined;
   if (!hubId && !machineId && !chatId && !terminal) return null;
   return { hubId, machineId, chatId, terminal };
-}
-
-/** The isolated `(accountId, hubId)` namespace of the active Hub: the account
- * of its pairing (a cloud account, or LOCAL_ACCOUNT_ID for a Hub paired
- * directly), else the signed-in account. */
-export function activeNamespace(s: {
-  readonly pairings: readonly HubPairingRecord[];
-  readonly activeHubId: string | null;
-  readonly account: CloudUser | null;
-}): { readonly accountId: string; readonly hubId: string } | null {
-  if (!s.activeHubId) return null;
-  const accountId = s.pairings.find((p) => p.hubId === s.activeHubId)?.accountId ?? s.account?.id;
-  return accountId ? { accountId, hubId: s.activeHubId } : null;
 }
 
 export function canAttemptConnect(
@@ -167,25 +150,15 @@ export function canAttemptConnect(
 /** Persists updated uncertain actions into the active `(accountId, hubId)` session record. */
 export function persistUncertainActions(
   storage: MobileNamespaceStore,
-  accountId: string,
-  hubId: string,
+  pairing: HubPairingRecord,
   items: readonly UncertainActionRecord[],
-): void {
-  void storage
-    .getSession(accountId, hubId)
-    .then((existing) =>
-      storage.saveSession({
-        accountId,
-        hubId,
-        leaseId: existing?.leaseId ?? null,
-        leaseToken: existing?.leaseToken ?? null,
-        leaseExpiresAt: existing?.leaseExpiresAt ?? null,
-        lastTransportKind: existing?.lastTransportKind ?? null,
-        lastConnectedAt: existing?.lastConnectedAt ?? null,
-        uncertainActions: items,
-      }),
-    )
-    .catch(() => {});
+  previous: readonly UncertainActionRecord[],
+): Promise<ReadonlySet<string>> {
+  const before = new Set(previous.map((item) => item.id));
+  const after = new Set(items.map((item) => item.id));
+  const added = items.filter((item) => !before.has(item.id));
+  const removed = [...before].filter((id) => !after.has(id));
+  return storage.updateSession(pairing, { added, removed });
 }
 
 /** Persists `lastConnectedAt`, transport kind, and lease metadata for auto-reconnect on next open. */
@@ -194,21 +167,13 @@ export function persistConnectedSession(
   pairing: HubPairingRecord,
   transportKind: 'wss' | 'rtc',
   leaseExpiresAt: number | null,
-  fallbackUncertain: readonly UncertainActionRecord[],
-): void {
-  void storage
-    .getSession(pairing.accountId, pairing.hubId)
-    .then((existing) =>
-      storage.saveSession({
-        accountId: pairing.accountId,
-        hubId: pairing.hubId,
-        leaseId: existing?.leaseId ?? null,
-        leaseToken: existing?.leaseToken ?? null,
-        leaseExpiresAt: leaseExpiresAt ?? existing?.leaseExpiresAt ?? null,
-        lastTransportKind: transportKind,
-        lastConnectedAt: Date.now(),
-        uncertainActions: existing?.uncertainActions ?? fallbackUncertain,
-      }),
-    )
+): Promise<void> {
+  return storage
+    .updateSession(pairing, {
+      transport: transportKind,
+      connectedAt: Date.now(),
+      leaseExpiresAt,
+    })
+    .then(() => {})
     .catch(() => {});
 }

@@ -1,11 +1,11 @@
 // The design tokens' generator: parsing, the generated CSS, its
 // determinism, what it refuses, and the check make check runs; and the
 // contrast the repository's high-contrast colors reach.
-import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { expect, test } from 'bun:test';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CSS_OUT, HEADER, SOURCE, generate, parse, run, type Color } from './tokens.ts';
+import { createTestRepo } from './test-repo.ts';
 
 const sample = `{
   "color": {
@@ -42,9 +42,6 @@ const sample = `{
   "density": { "roomy": { "toolbar": 39 } },
   "contrast": { "high": { "color": { "borderStrong": { "light": "#6b6b6b", "dark": "#8a8a8a" } } } }
 }`;
-
-const dirs: string[] = [];
-afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
 test('parse', () => {
   const t = parse(sample);
@@ -184,31 +181,24 @@ test('refuses', () => {
 });
 
 test('check', () => {
-  const root = mkdtempSync(join(tmpdir(), 'tokens-'));
-  dirs.push(root);
-  for (const name of [SOURCE, CSS_OUT]) mkdirSync(dirname(join(root, name)), { recursive: true });
-  writeFileSync(join(root, SOURCE), sample);
-  const css = join(root, CSS_OUT);
+  const repo = createTestRepo({ [SOURCE]: sample }, { prefix: 'tokens-', dirs: [dirname(CSS_OUT)] });
+  const css = repo.path(CSS_OUT);
   // Nothing generated yet: stale, and the check writes nothing.
-  expect(() => run(root, true)).toThrow(CSS_OUT);
+  expect(() => run(repo.root, true)).toThrow(CSS_OUT);
   expect(existsSync(css)).toBe(false);
-  run(root, false);
-  run(root, true);
+  run(repo.root, false);
+  run(repo.root, true);
   // An edited generated file is stale, and so is one behind the tokens.
-  const fresh = readFileSync(css, 'utf8');
-  writeFileSync(css, fresh + '\n');
-  expect(() => run(root, true)).toThrow(CSS_OUT);
-  expect(readFileSync(css, 'utf8')).toBe(fresh + '\n');
-  run(root, false);
-  writeFileSync(join(root, SOURCE), sample.replace('"radius": 6', '"radius": 8'));
-  expect(() => run(root, true)).toThrow();
+  const fresh = repo.read(CSS_OUT);
+  repo.write(CSS_OUT, fresh + '\n');
+  expect(() => run(repo.root, true)).toThrow(CSS_OUT);
+  expect(repo.read(CSS_OUT)).toBe(fresh + '\n');
+  run(repo.root, false);
+  repo.write(SOURCE, sample.replace('"radius": 6', '"radius": 8'));
+  expect(() => run(repo.root, true)).toThrow();
 });
 
 // The repository's tokens parse and its generated files are current.
-test('the repository', () => {
-  run(join(import.meta.dir, '..', '..'), true);
-});
-
 /** c drawn over the opaque bg. */
 const over = (c: Color, bg: Color): number =>
   [16, 8, 0].reduce((rgb, s) => rgb | (Math.round(((c.rgb >> s) & 0xff) * c.alpha + ((bg.rgb >> s) & 0xff) * (1 - c.alpha)) << s), 0);

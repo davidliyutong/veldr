@@ -1,15 +1,25 @@
 # 10 · Remote resource lifecycle
 
-The rules behind the ownership and reclamation of every process and file the product creates on machines. What each resource is, its limits and what reclaims it are listed in [deployment](../deployment.md#remote-resources) (AGENTS.md rule 6).
-
 ## Context
 
-The hub and its nodes start processes and write files on shared machines. Several hubs reach one machine, nodes can be killed abruptly, and code-server holds hundreds of megabytes; left alone, this exhausts memory and disk the user shares with others. Quotas and the user's own programs are non-goals.
+Several hubs can share a machine. A connection can disappear, a [node](39-nodes.md) can crash, and two node generations can overlap during takeover. Every process needs an owner and an end condition that survives an unclean shutdown. Every file needs a retention policy. [Deployment](../deployment.md#remote-resources) lists the owners, limits and cleanup rules.
 
 ## Decisions
 
-- **Every process has an owner that ends it, and nothing depends on a clean hub shutdown**: a node ends shortly after its last client ([39](39-nodes.md)), and what it starts ends with its own clients or an idle timeout, not with the hub.
-- **What the user's programs depend on outlives the node.** The terminal core and its programs belong to the user's account and run until the user stops the core ([21](21-terminal-core.md)). Rejected: a terminal core owned by the node, where a network drop or a hub restart would end the user's programs. The chat host is a hidden terminal of the core that ends by itself once idle ([37](37-agent-chats.md)). A terminal core nobody uses any more therefore runs until the user stops it, from the machine's menu or with `node stop --terminal-core`.
-- **code-server has one owner and an idle timeout.** Its pid file names the process, when it started and the node that owns it, which stops only its own and hands it over on takeover; a starting node ends one whose owner is gone. A pid alone may name another program by then, so a process is signalled only while its start time matches the record. The hub releases code-server after `--code-server-idle` without a connection, unless another hub uses it. Rejected: keeping it until the node exits, since nodes live as long as a hub is connected, often days.
-- **Logs are bounded while their writers run**, not only when they start, since a node runs for weeks: past the bound, the end is copied to an old file and the log emptied in place, where its writers, which append, go on (`backend/machine/logbound.ts`).
-- **Files are retained by age** (`backend/machine/housekeeping.ts`), and shared versioned directories (builds, code-server, encoders) go only once unused, touched while in use. Rejected: deleting other versions at once, where two hubs of different builds would delete each other's files.
+### Process ownership
+
+The node can exit after its last client leaves. Terminal programs must survive that exit and the next upgrade. The [terminal core](21-terminal-core.md#every-pty-holder-has-an-owner-and-ends-without-one) keeps ownership through detached holders or a running herdr-core. The [chat host](37-agent-chats.md#the-chat-host) runs in a hidden terminal and exits when idle.
+
+[VS Code](05-vscode-panes.md) can consume substantial memory for days if its lifetime follows the node. A hub releases the server when idle or when its editor plugin retires. The node checks for open VS Code connections from other hubs before stopping the process. Transfer ownership during node takeover. Before stopping a recorded process, verify its start identity or, for older records, its relationship to the listening socket. A PID can be reused.
+
+### Work in progress
+
+[Project scans](54-project-statistics.md) and [LaTeX builds](55-latex-studio.md) each have a node-wide concurrency limit. Cancellation can end the caller's wait while a filesystem operation still holds a descriptor. Keep the slot occupied until pending cleanup settles. A reconnect starts fresh session counters without releasing the previous session's work.
+
+### Safe cleanup
+
+An old LaTeX staging directory can belong to a live build on a draining node. Clocks can jump. Cleanup requires a matching directory and marker plus an exclusive lock. Leave replacements and unverified directories alone.
+
+Keep versions in use on [shared homes](40-shared-homes.md). Installing a new build cannot establish that an older one is idle. Refresh usage records while running and expire unused versions by age.
+
+Bound logs during operation because writers can run for weeks. Preserve the tail and truncate in place so existing appenders keep writing to the same file. A concurrent write can be lost during rotation.

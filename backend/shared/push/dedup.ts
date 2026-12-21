@@ -1,11 +1,11 @@
 // Hub-side agent notification deduplication reusing existing Hub & UI semantics:
-//   - Chat events are the hub's chat watch notes (`backend/features/chat/watch.ts`):
+//   - Chat events are the hub's chat watch notes (`plugins/chat/hub/watch.ts`):
 //       * Only `blocked` / `done` (plus explicit `approval` / `mention`) notify.
 //       * Keyed by `${status}@${seq}`; never emits the same status@seq twice.
 //       * Initial snapshot notifies `blocked` only (not pre-existing `done`).
 //       * The watch tells only transitions, so the same status at a later
 //         sequence number is a later turn and notifies again.
-//   - Terminal agent semantics (`backend/features/terminals/agents.ts` & `web/src/notify.ts`):
+//   - Terminal agent semantics (`plugins/terminals/hub/agents.ts` & `renderer/src/attention/notify.ts`):
 //       * Focused or already-seen `done` turns are treated as `idle` (quiet).
 //       * Redetected agent after session switch with unchanged status is quiet.
 //       * Repeated `blocked` alerts on the same pane/chat are throttled for
@@ -26,7 +26,7 @@ export function eventIdKeyOf(secret: Uint8Array): Uint8Array {
   return new Uint8Array(hkdfSync('sha256', secret, new Uint8Array(0), 'push event id', 32));
 }
 
-/** Re-alert throttle for repeated blocked notifications on the same target (matches web/src/notify.ts). */
+/** Re-alert throttle for repeated blocked notifications on the same target (matches renderer/src/attention/notify.ts). */
 export const REALERT_MS = 10 * 60_000;
 
 /** Event ID deduplication window (matches cloud/src/core/push.ts PUSH_DEDUP_RETENTION_MS). */

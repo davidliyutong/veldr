@@ -6,9 +6,8 @@
 // silenceConsole(), expectConsole(), allowConsole(), or silenceWarnings().
 import { format } from 'node:util';
 
-export type ConsoleMethod = 'log' | 'info' | 'warn' | 'error' | 'debug';
-
-const METHODS: readonly ConsoleMethod[] = ['log', 'info', 'warn', 'error', 'debug'];
+import { captureConsole, consoleMethods, scoped, type ConsoleMethod } from '../../../scripts/__tests__/consoleGuard.ts';
+export type { ConsoleMethod } from '../../../scripts/__tests__/consoleGuard.ts';
 
 export interface ConsoleCall {
   method: ConsoleMethod;
@@ -16,30 +15,14 @@ export interface ConsoleCall {
   text: string;
 }
 
-interface CaptureScope {
-  methods: ReadonlySet<ConsoleMethod>;
-  calls: ConsoleCall[];
-  passthrough: boolean;
-}
-
-const originals: Record<ConsoleMethod, (...args: unknown[]) => void> = {
-  log: console.log.bind(console),
-  info: console.info.bind(console),
-  warn: console.warn.bind(console),
-  error: console.error.bind(console),
-  debug: console.debug.bind(console),
-};
-
 const origEmitWarning = process.emitWarning.bind(process);
-
-let installed = false;
-const consoleScopes: CaptureScope[] = [];
 const warningMatchers: Array<string | RegExp> = [];
 const violations: string[] = [];
-
-function formatArgs(args: unknown[]): string {
-  return format(...args);
-}
+const guard = captureConsole<ConsoleCall>(
+  (method, args) => ({ method, args, text: format(...args) }),
+  (call) => violations.push(`console.${call.method}: ${call.text}`),
+);
+let installed = false;
 
 function warningCodeOf(warning: string | Error, typeOrOpts?: unknown, code?: string): string {
   if (typeof code === 'string') return code;
@@ -64,19 +47,7 @@ export function installConsoleGuard(): void {
   if (installed) return;
   installed = true;
 
-  for (const method of METHODS) {
-    console[method] = (...args: unknown[]) => {
-      for (let i = consoleScopes.length - 1; i >= 0; i--) {
-        const scope = consoleScopes[i]!;
-        if (scope.methods.has(method)) {
-          scope.calls.push({ method, args, text: formatArgs(args) });
-          if (scope.passthrough) originals[method](...args);
-          return;
-        }
-      }
-      violations.push(`console.${method}: ${formatArgs(args)}`);
-    };
-  }
+  guard.install();
 
   process.emitWarning = ((warning: string | Error, typeOrOpts?: unknown, code?: string, ctor?: unknown) => {
     const c = warningCodeOf(warning, typeOrOpts, code);
@@ -113,45 +84,21 @@ export function assertNoUnexpectedConsole(): void {
 /** Restores the original console and emitWarning implementations (for guard self-tests). */
 export function uninstallConsoleGuard(): void {
   if (!installed) return;
-  for (const method of METHODS) console[method] = originals[method];
+  guard.restore();
   process.emitWarning = origEmitWarning;
   installed = false;
   violations.length = 0;
-  consoleScopes.length = 0;
   warningMatchers.length = 0;
 }
 
-function isPromiseLike<T>(v: unknown): v is PromiseLike<T> {
-  return typeof v === 'object' && v !== null && 'then' in v && typeof (v as { then?: unknown }).then === 'function';
-}
-
-function withScope<T>(scope: CaptureScope, fn: () => T): T {
-  consoleScopes.push(scope);
-  const pop = () => {
-    const idx = consoleScopes.lastIndexOf(scope);
-    if (idx >= 0) consoleScopes.splice(idx, 1);
-  };
-  try {
-    const res = fn();
-    if (isPromiseLike(res)) {
-      return Promise.resolve(res).finally(pop) as T;
-    }
-    pop();
-    return res;
-  } catch (err) {
-    pop();
-    throw err;
-  }
-}
-
 /** Suppresses expected console output during fn (sync or async). */
-export function silenceConsole<T>(fn: () => T, methods: readonly ConsoleMethod[] = METHODS): T {
-  return withScope({ methods: new Set(methods), calls: [], passthrough: false }, fn);
+export function silenceConsole<T>(fn: () => T, methods: readonly ConsoleMethod[] = consoleMethods): T {
+  return scoped(fn, guard.expect(methods).restore);
 }
 
 /** Allows console output to print through to the real console during fn (for opt-in diagnostic reports). */
-export function allowConsole<T>(fn: () => T, methods: readonly ConsoleMethod[] = METHODS): T {
-  return withScope({ methods: new Set(methods), calls: [], passthrough: true }, fn);
+export function allowConsole<T>(fn: () => T, methods: readonly ConsoleMethod[] = consoleMethods): T {
+  return scoped(fn, guard.expect(methods, true).restore);
 }
 
 /** Captures expected console output during fn and returns the result with all captured calls. */
@@ -159,34 +106,10 @@ export function expectConsole<T>(fn: () => Promise<T>, methods?: readonly Consol
 export function expectConsole<T>(fn: () => T, methods?: readonly ConsoleMethod[]): { result: T; calls: ConsoleCall[] };
 export function expectConsole<T>(
   fn: () => T | Promise<T>,
-  methods: readonly ConsoleMethod[] = METHODS,
+  methods: readonly ConsoleMethod[] = consoleMethods,
 ): { result: T; calls: ConsoleCall[] } | Promise<{ result: T; calls: ConsoleCall[] }> {
-  const scope: CaptureScope = { methods: new Set(methods), calls: [], passthrough: false };
-  consoleScopes.push(scope);
-  const pop = () => {
-    const idx = consoleScopes.lastIndexOf(scope);
-    if (idx >= 0) consoleScopes.splice(idx, 1);
-  };
-  try {
-    const res = fn();
-    if (isPromiseLike<T>(res)) {
-      return Promise.resolve(res).then(
-        (result) => {
-          pop();
-          return { result, calls: scope.calls };
-        },
-        (err) => {
-          pop();
-          throw err;
-        },
-      );
-    }
-    pop();
-    return { result: res, calls: scope.calls };
-  } catch (err) {
-    pop();
-    throw err;
-  }
+  const { calls, restore } = guard.expect(methods);
+  return scoped(fn, restore, (result) => ({ result, calls }));
 }
 
 /** Suppresses expected process.emitWarning calls matching code/pattern until
@@ -207,18 +130,7 @@ export function allowWarning(matchers: string | RegExp | ReadonlyArray<string | 
 
 /** Suppresses expected process.emitWarning calls matching code/pattern during fn (sync or async). */
 export function silenceWarnings<T>(matchers: string | RegExp | ReadonlyArray<string | RegExp>, fn: () => T): T {
-  const dispose = allowWarning(matchers);
-  try {
-    const res = fn();
-    if (isPromiseLike(res)) {
-      return Promise.resolve(res).finally(dispose) as T;
-    }
-    dispose();
-    return res;
-  } catch (err) {
-    dispose();
-    throw err;
-  }
+  return scoped(fn, allowWarning(matchers));
 }
 
 /** Captures direct process.stderr.write calls during fn (for CLI command tests). */
@@ -233,27 +145,11 @@ export function captureStderr<T>(fn: () => T | Promise<T>): { result: T; stderr:
     if (done) (done as () => void)();
     return true;
   }) as typeof process.stderr.write;
-  const restore = () => {
-    process.stderr.write = prev;
-  };
-  try {
-    const res = fn();
-    if (isPromiseLike<T>(res)) {
-      return Promise.resolve(res).then(
-        (result) => {
-          restore();
-          return { result, stderr: chunks.join('') };
-        },
-        (err) => {
-          restore();
-          throw err;
-        },
-      );
-    }
-    restore();
-    return { result: res, stderr: chunks.join('') };
-  } catch (err) {
-    restore();
-    throw err;
-  }
+  return scoped(
+    fn,
+    () => {
+      process.stderr.write = prev;
+    },
+    (result) => ({ result, stderr: chunks.join('') }),
+  );
 }

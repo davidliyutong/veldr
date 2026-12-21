@@ -1,0 +1,6 @@
+{
+  "id": "inspection",
+  "order": 10,
+  "ui": "resident",
+  "desktop": true
+}

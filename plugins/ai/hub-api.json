@@ -1,0 +1,136 @@
+{
+  "routes": [
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/cache",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/cache",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/complete/warm",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/dictation/habits",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/dictation/habits",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/dictation/habits",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/dictation/habits/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/events",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/models",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/models/:id",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/models/:id/install",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/models/:id/install",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/run",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/runtime",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/runtime/install",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/runtime/install",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/stats",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/status",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/usage",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "already_downloading",
+    "bad_request",
+    "busy",
+    "cancelled",
+    "conflict",
+    "engine_unavailable",
+    "internal",
+    "io",
+    "isolation_unverified",
+    "model_not_installed",
+    "model_unavailable",
+    "not_configured",
+    "not_found",
+    "nothing_staged",
+    "offline",
+    "opt_in_required",
+    "provider_disabled",
+    "provider_error",
+    "provider_missing",
+    "provider_unavailable",
+    "read_only",
+    "service_unavailable",
+    "timeout",
+    "too_large",
+    "unsupported",
+    "upgrade_required",
+    "version_unsupported",
+    "warming"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

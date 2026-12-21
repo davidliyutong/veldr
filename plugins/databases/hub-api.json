@@ -1,0 +1,143 @@
+{
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/cell",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/databases/sqlite/rows",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/m/:id/p/databases/sqlite/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/rows/delete",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/rows/delete-many",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/databases/sqlite/schema",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/databases/sqlite/session",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/databases/connections",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/databases/connections/:connId",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/p/databases/connections/:connId",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/cell",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/databases/connections/:connId/rows",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/p/databases/connections/:connId/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/rows/delete",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/rows/delete-many",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/databases/connections/:connId/schema",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/databases/connections/:connId/session",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/test",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "ambiguous_row",
+    "auth_failed",
+    "bad_request",
+    "busy",
+    "conflict",
+    "connect_failed",
+    "constraint",
+    "corrupt",
+    "credential_corrupt",
+    "credential_key_invalid",
+    "credential_key_unsafe",
+    "denied",
+    "fs_unsupported",
+    "no_primary_key",
+    "not_a_file",
+    "not_found",
+    "not_sqlite",
+    "outdated",
+    "query_failed",
+    "read_only",
+    "session_closed",
+    "stale",
+    "too_large",
+    "too_many",
+    "too_many_sessions"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

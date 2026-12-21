@@ -1,3 +1,5 @@
+// @state machine-catalog | Hub namespace and machines file | machine edit or external file change | reopen an externally changed catalog on restart | preserve unknown entries when removing a machine | Saved machine configurations
+// @state-input host-file-versions | A hand edit prevents the running hub from overwriting the catalog
 // The hub's list of machines, in the machines file beside its settings:
 // the ssh machines added from the UI and, once it was enabled, disabled or
 // renamed, a record of the local machine. Machines given with --ssh are not
@@ -11,12 +13,13 @@
 // file it does not know, and machines whose target validTarget refuses
 // (they are listed, in error, and never dialed).
 import { z } from 'zod';
-import { read, sameSig, stat, write, type Sig } from '#shared/host/userfile.ts';
+import { changedOnDisk, missing, read, write, type Sig } from '#shared/host/userfile.ts';
 import { Fail } from '../fail.ts';
 import { LOCAL_ID, validTarget, type Spec } from './spec.ts';
 
 /** The version of the machines file this hub writes. */
 const VERSION = 1;
+const machinesChanged = () => new Fail('machines_changed', 409, 'the machines file changed on disk: restart the hub to take it');
 
 type Json = Record<string, unknown>;
 
@@ -48,12 +51,11 @@ export class Registry {
   private readonly path: string;
   private entries: Entry[] = [];
   private order: string[] = [];
+  private forgetting = new Set<string>();
   private version = VERSION;
   private extra: Json = {};
   /** The version of the file last read or written. */
-  private sig: Sig | undefined;
-  /** Why the file read is no machines file ("" when it is one). */
-  private broken = '';
+  private sig: Sig = missing;
 
   private constructor(path: string) {
     this.path = path;
@@ -68,22 +70,10 @@ export class Registry {
    * file that is not a machines file fails, and the hub then keeps its
    * machines in memory only. */
   static open(path: string): Registry {
-    const r = Registry.read(path);
-    if (r.broken) throw new Error(r.broken);
-    return r;
-  }
-
-  /** The machines file at path as it is now, broken when it is no
-   * machines file. */
-  private static read(path: string): Registry {
     const { data, sig } = read(path);
     const r = new Registry(path);
     r.sig = sig;
-    try {
-      r.parseFile(data);
-    } catch (e) {
-      r.broken = (e as Error).message;
-    }
+    r.parseFile(data);
     return r;
   }
 
@@ -98,7 +88,7 @@ export class Registry {
     }
     if (typeof top !== 'object' || top === null || Array.isArray(top) || !('version' in top || 'machines' in top))
       throw new Error(`${path}: not a machines file (no version or machines)`);
-    const { version, machines, order, ...extra } = top as Json;
+    const { version, machines, order, forgetting, ...extra } = top as Json;
     if (version !== undefined) {
       if (typeof version !== 'number') throw new Error(`${path}: version is not a number`);
       this.version = version;
@@ -106,16 +96,14 @@ export class Registry {
     if (machines !== undefined && machines !== null && !Array.isArray(machines)) throw new Error(`${path}: machines is not a list`);
     if (order !== undefined && order !== null && !(Array.isArray(order) && order.every((x) => typeof x === 'string')))
       throw new Error(`${path}: order is not a list of ids`);
+    if (forgetting !== undefined) {
+      if (!Array.isArray(forgetting) || !forgetting.every((id) => typeof id === 'string' && id && id !== LOCAL_ID))
+        throw new Error(`${path}: invalid machine cleanup list`);
+      this.forgetting = new Set(forgetting);
+    }
     this.order = (order as string[] | null) ?? [];
     this.extra = extra;
     for (const e of (machines as unknown[] | null) ?? []) this.entries.push(this.parse(e));
-  }
-
-  /** Whether the file changed since it was last read or written. */
-  private changed(): boolean {
-    if (!this.path) return false;
-    const now = stat(this.path);
-    return this.sig ? !sameSig(now, this.sig) : now.exists;
   }
 
   private parse(e: unknown): Entry {
@@ -146,11 +134,36 @@ export class Registry {
     return i >= 0 ? { ...(this.entries[i] as { spec: Spec }).spec } : undefined;
   }
 
+  get persistent(): boolean {
+    return Boolean(this.path);
+  }
+
+  pending(): string[] {
+    return [...this.forgetting];
+  }
+
+  pendingCleanup(id: string) {
+    return this.forgetting.has(id);
+  }
+
+  private checkNew(id: string) {
+    if (this.forgetting.has(id)) throw new Fail('machine_cleanup_pending', 409);
+  }
+
+  /** Only called after all owners have acknowledged this removal. */
+  cleaned(id: string): void {
+    if (this.forgetting.has(id))
+      this.change(() => {
+        this.forgetting.delete(id);
+      });
+  }
+
   /** Adds or replaces the record of s.id and writes the file. A target
    * validTarget refuses is taken only when the record had it already. */
   put(s: Spec): void {
     const spec = normalize({ ...s, target: s.target });
     if (!spec) throw new Error('machine record without an id');
+    this.checkNew(spec.id);
     this.change(() => {
       const i = this.index(spec.id);
       const prev = i >= 0 ? (this.entries[i] as { spec: Spec; extra: Json }) : undefined;
@@ -162,16 +175,19 @@ export class Registry {
   }
 
   /** Replaces the stored record of oldId with next (a new id) and swaps oldId
-   * for next.id in the stored order, atomically in one write. Does nothing and
-   * returns false when oldId is not stored (e.g. an --ssh machine). */
+   * for next.id in the stored order, atomically in one write. An ephemeral
+   * machine (e.g. --ssh) only needs the tombstone and returns false. */
   replace(oldId: string, next: Spec): boolean {
     const spec = normalize({ ...next, target: next.target });
     if (!spec) throw new Error('machine record without an id');
     if (spec.kind === 'ssh' && !validTarget(spec.target ?? '')) throw new Fail('invalid_target', 400, 'invalid ssh target');
+    if (oldId === next.id) throw new Fail('machine_exists', 409);
+    this.checkNew(next.id);
     let replaced = false;
     this.change(() => {
+      this.mark(oldId);
       const i = this.index(oldId);
-      if (i < 0) return false;
+      if (i < 0) return;
       replaced = true;
       this.entries.splice(i, 1, { spec, extra: {} });
       const oi = this.order.indexOf(oldId);
@@ -180,8 +196,15 @@ export class Registry {
     return replaced;
   }
 
+  private mark(id: string) {
+    if (!id || id === LOCAL_ID) throw new Fail('invalid', 400);
+    this.checkNew(id);
+    this.forgetting.add(id);
+  }
+
   delete(id: string): void {
     this.change(() => {
+      this.mark(id);
       const i = this.index(id);
       if (i >= 0) this.entries.splice(i, 1);
     });
@@ -198,19 +221,19 @@ export class Registry {
   }
 
   /** Applies a change and writes the file, unless the file changed since
-   * the hub read or wrote it (machines_changed); a change that returns
-   * false skips writing, and one that throws or a failed write leaves the
-   * list as it was. */
-  private change(fn: () => boolean | void): void {
-    if (this.changed()) throw new Fail('machines_changed', 409, 'the machines file changed on disk: restart the hub to take it');
+   * the hub read or wrote it (machines_changed). */
+  private change(fn: () => void): void {
+    if (changedOnDisk(this.path, this.sig)) throw machinesChanged();
     const entries = [...this.entries];
     const order = [...this.order];
+    const forgetting = new Set(this.forgetting);
     try {
-      if (fn() === false) return;
+      fn();
       this.save();
     } catch (e) {
       this.entries = entries;
       this.order = order;
+      this.forgetting = forgetting;
       throw e;
     }
   }
@@ -224,7 +247,11 @@ export class Registry {
     });
     const top: Json = { version: Math.max(this.version, VERSION), machines };
     if (this.order.length) top.order = this.order;
-    this.sig = write(this.path, JSON.stringify({ ...top, ...sorted(this.extra) }, null, 2) + '\n');
+    if (this.forgetting.size) top.forgetting = this.pending();
+    this.sig = write(this.path, JSON.stringify({ ...top, ...sorted(this.extra) }, null, 2) + '\n', {
+      expected: this.sig,
+      changed: machinesChanged,
+    });
   }
 }
 

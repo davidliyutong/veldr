@@ -1,7 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
-import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type HostMode, type HostPlatform } from '../../web/src/host/contract';
+import {
+  CONTRACT_LIMITS,
+  HOST_ENDPOINT_LIST,
+  HOST_ENDPOINTS,
+  type EndpointSpec,
+  type HostMode,
+  type HostPlatform,
+} from '@workspace/desktop-contract';
+import {
+  ALL_MODES,
+  LOCAL_ONLY,
+  MAC_ONLY,
+  MAIN_ONLY,
+  booleanSchema,
+  intRangeSchema,
+  voidSchema,
+} from '@workspace/desktop-contract/contract/schema';
 import { channels } from './bridge';
 import {
   createIpcRouter,
@@ -27,7 +43,6 @@ import {
   browserUserAgents,
   browserViewPreferences,
   DEFAULT_BROWSER_USER_AGENT_MODE,
-  detachedWindowPreferences,
   disabledBrowserFeatures,
   GUEST_PERMISSIONS,
   hostResolver,
@@ -48,7 +63,6 @@ import {
   withWebAuthnDenied,
 } from './policy';
 import * as policy from './policy';
-import { WEB_APP_USER_AGENTS } from '../../backend/kernel/webapps/icons';
 import appAddress from '../../spec/vectors/app-address.json';
 
 const origin = APP_ORIGIN;
@@ -135,10 +149,6 @@ test('permissions require both the requesting frame and top window to belong to 
   assert.equal(webPreferences.webviewTag, false);
   assert.equal(main.autoplayPolicy, 'no-user-gesture-required');
   assert.equal('autoplayPolicy' in webPreferences, false);
-  const det = detachedWindowPreferences('/app/preload.cjs');
-  assert.deepEqual(det, appWindowPreferences('/app/preload.cjs'));
-  assert.equal(det.webviewTag, false);
-  assert.equal('autoplayPolicy' in det, false);
   assert.notEqual(APP_PARTITION, BROWSER_PARTITION);
 });
 
@@ -209,7 +219,7 @@ test('browserUserAgent: standard strips Electron/ and the app name, embedded kee
   );
   assert.deepEqual(browserUserAgents(base, NAME, SLUG), { standard, embedded });
   assert.equal(DEFAULT_BROWSER_USER_AGENT_MODE, 'standard');
-  assert.deepEqual([...BROWSER_USER_AGENT_MODES], [...WEB_APP_USER_AGENTS], 'the modes are the Web App definition’s');
+  assert.deepEqual([...BROWSER_USER_AGENT_MODES], ['standard', 'embedded']);
   assert.equal(isBrowserUserAgentMode('embedded'), true);
   assert.equal(isBrowserUserAgentMode('google'), false);
   // There is no rule per address any more (the accounts.google.com exception is gone).
@@ -387,10 +397,10 @@ test('isTrustedTopFrame requires the top-level frame with exact document origin 
   assert.equal(isTrustedTopFrame(top, undefined, origin), false);
 });
 
-function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform; detachedMode?: HostMode } = {}) {
+function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform } = {}) {
   const mainFrame = { origin, url: `${origin}/` };
   const mainContents: IpcWebContentsLike = { mainFrame };
-  const detachedFrame = { origin, url: `${origin}/window/tab?m=local&pane=t1` };
+  const detachedFrame = { origin, url: 'about:blank' };
   const detachedContents: IpcWebContentsLike = { mainFrame: detachedFrame };
   const untrackedFrame = { origin, url: `${origin}/m/local/code/` };
   const untrackedContents: IpcWebContentsLike = { mainFrame: untrackedFrame };
@@ -398,15 +408,13 @@ function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform; detachedMo
   const policy: IpcSenderPolicy<string> = {
     origin,
     platform: opts.platform ?? 'darwin',
-    resolveWindow(sender) {
-      if (sender === mainContents) return { window: 'main', mode: opts.mode ?? 'local' };
-      if (sender === detachedContents) return { window: 'detached', mode: opts.detachedMode ?? opts.mode ?? 'local', detached: 'det-1' };
-      return undefined;
-    },
+    mainMode: (sender) => (sender === mainContents ? (opts.mode ?? 'local') : undefined),
+    resolveTarget: (id) => (id === 'det-1' ? id : undefined),
   };
 
   return {
     policy,
+    forChild: (payload?: unknown) => [payload, { id: 'det-1' }],
     mainEvent: { sender: mainContents, senderFrame: mainFrame } satisfies IpcEventLike,
     mainSubframeEvent: { sender: mainContents, senderFrame: { origin, url: `${origin}/m/local/code/` } } satisfies IpcEventLike,
     detachedEvent: { sender: detachedContents, senderFrame: detachedFrame } satisfies IpcEventLike,
@@ -417,7 +425,7 @@ function ipcFixture(opts: { mode?: HostMode; platform?: HostPlatform; detachedMo
       const c: IpcWebContentsLike = { mainFrame: f };
       const p: IpcSenderPolicy<string> = {
         ...policy,
-        resolveWindow: (s) => (s === c ? { window: 'main', mode: 'local' } : undefined),
+        mainMode: (s) => (s === c ? 'local' : undefined),
       };
       return { event: { sender: c, senderFrame: f } satisfies IpcEventLike, policy: p };
     })(),
@@ -454,13 +462,9 @@ test('IPC endpoint table defines valid window, mode, platform, and schema rules 
 test('IPC validation checks sender top-level frame, window allowlist, mode, and platform in order', () => {
   const f = ipcFixture({ mode: 'local', platform: 'darwin' });
 
-  // Valid main & detached top-level senders resolve cleanly.
-  assert.equal(validateIpcSender(f.mainEvent, f.policy)?.window, 'main');
-  assert.equal(validateIpcSender(f.detachedEvent, f.policy)?.window, 'detached');
-  assert.equal(validateIpcSender(f.detachedEvent, f.policy)?.detached, 'det-1');
-
-  // Subframes, untracked windows (VS Code/GUI/guests), and sandboxed opaque documents are denied.
-  for (const badEvent of [f.mainSubframeEvent, f.detachedSubframeEvent, f.untrackedEvent]) {
+  assert.equal(validateIpcSender(f.mainEvent, f.policy)?.sender, f.mainEvent.sender);
+  // An inherited origin does not make a child a sender.
+  for (const badEvent of [f.mainSubframeEvent, f.detachedEvent, f.detachedSubframeEvent, f.untrackedEvent]) {
     assert.equal(validateIpcSender(badEvent, f.policy), undefined);
     const res = validateIpcCall(channels.unsaved, 'send', badEvent, [1], f.policy);
     assert.deepEqual(res, { ok: false, code: 'invalid_sender' });
@@ -470,9 +474,12 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
     code: 'invalid_sender',
   });
 
+  // The opener reports the menu state for each child separately.
+  assert.equal(validateIpcCall(channels.menuState, 'send', f.mainEvent, f.forChild(['pane.zoom']), f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.menuState, 'send', f.mainEvent, f.forChild(['not valid']), f.policy).ok, false);
+
   // Main-only endpoints reject detached windows.
   for (const [ch, kind, args] of [
-    [channels.menuState, 'send', [['tab.close']]],
     [channels.foldersWanted, 'send', [true]],
     [channels.openFullDiskAccess, 'send', []],
     [channels.haptic, 'send', []],
@@ -482,15 +489,15 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
     [channels.verifyAvailable, 'call', []],
     [channels.verifyProve, 'call', ['n'.repeat(43)]],
   ] as const) {
-    assert.deepEqual(validateIpcCall(ch, kind, f.detachedEvent, [...args], f.policy), { ok: false, code: 'window_not_allowed' }, ch);
+    assert.deepEqual(validateIpcCall(ch, kind, f.mainEvent, f.forChild(args[0]), f.policy), { ok: false, code: 'window_not_allowed' }, ch);
   }
 
-  // Detached-only endpoint rejects main window and allows detached window.
+  // Only a request targeting a registered child can ask about its position.
   assert.deepEqual(validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, [{ x: 10, y: 20 }], f.policy), {
     ok: false,
     code: 'window_not_allowed',
   });
-  const okOver = validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: 10, y: 20 }], f.policy);
+  const okOver = validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: 10, y: 20 }), f.policy);
   assert.equal(okOver.ok, true);
 
   // Remote mode denies local-only endpoints while permitting remote-capable endpoints.
@@ -625,10 +632,19 @@ test('IPC validation enforces parameter limits and rejects extra arguments and u
   );
 
   assert.equal(
-    validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: CONTRACT_LIMITS.maxScreenCoord + 1, y: 0 }], f.policy).ok,
+    validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: CONTRACT_LIMITS.maxScreenCoord + 1, y: 0 }), f.policy)
+      .ok,
     false,
   );
-  assert.equal(validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: 1, y: 2, z: 3 }], f.policy).ok, false);
+  assert.equal(validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: 1, y: 2, z: 3 }), f.policy).ok, false);
+
+  const viewId = 'local|v1';
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.mainEvent, [], f.policy).ok, false);
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.mainEvent, f.forChild(), f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowDock, 'call', f.mainEvent, f.forChild({ viewId }), f.policy).ok, false);
+  const page = { viewId, url: 'https://example.org', adopt: true };
+  assert.equal(validateIpcCall(channels.browserCreate, 'call', f.mainEvent, [page], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.browserCreate, 'call', f.mainEvent, [{ ...page, adopt: 'true' }], f.policy).ok, false);
 
   // Step 2 endpoints: shortcuts cap (64), view placement bounds, profiles.deletePartition main-only, vscode.open validation.
   assert.equal(validateIpcCall(channels.browserSetShortcuts, 'send', f.mainEvent, [Array(64).fill('cmd+l')], f.policy).ok, true);
@@ -655,11 +671,21 @@ test('IPC validation enforces parameter limits and rejects extra arguments and u
     ).ok,
     false,
   );
-  assert.deepEqual(validateIpcCall(channels.profilesDeletePartition, 'call', f.detachedEvent, ['work'], f.policy), {
+  const clear = { profileId: 'work', digest: 'a'.repeat(64), rev: 0 };
+  for (const target of ['', clear]) {
+    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, [target], f.policy).ok, true);
+    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, f.forChild(target), f.policy).ok, false);
+  }
+  for (const target of ['work', { ...clear, digest: 'bad' }, { ...clear, rev: -1 }])
+    assert.equal(validateIpcCall(channels.profilesClearData, 'call', f.mainEvent, [target], f.policy).ok, false);
+  const removal = { profileId: 'work', removalId: 'a'.repeat(64) };
+  assert.deepEqual(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, f.forChild(removal), f.policy), {
     ok: false,
     code: 'window_not_allowed',
   });
-  assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, ['work'], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, [removal], f.policy).ok, true);
+  for (const invalid of ['work', { ...removal, removalId: 'bad' }, { ...removal, profileId: '../work' }, { ...removal, extra: true }])
+    assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, [invalid], f.policy).ok, false);
   assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, ['../escape'], f.policy).ok, false);
   assert.equal(
     validateIpcCall(channels.vscodeOpen, 'call', f.mainEvent, [{ viewId: 'local|c1', machineId: 'local', folder: '/tmp' }], f.policy).ok,
@@ -714,7 +740,7 @@ test('createIpcRouter guards ipcMain listeners, rejects unlisted/duplicate regis
   // Guarded ipcMain.handle returns endpoint fallback on denial without invoking handler.
   assert.equal(await handles.get(channels.windowIsOverMain)!(f.mainEvent, { x: 10, y: 20 }), false);
   assert.equal(overMainCalls, 0);
-  assert.equal(await handles.get(channels.windowIsOverMain)!(f.detachedEvent, { x: 10, y: 20 }), true);
+  assert.equal(await handles.get(channels.windowIsOverMain)!(f.mainEvent, ...f.forChild({ x: 10, y: 20 })), true);
   assert.equal(overMainCalls, 1);
 
   // Direct dispatch rejects unlisted channels even from a valid main window.
@@ -731,4 +757,106 @@ test('createIpcRouter guards ipcMain listeners, rejects unlisted/duplicate regis
     else if (ep.kind === 'send') router.on(ep.name as never, () => {});
   }
   assert.deepEqual(router.missingEndpoints(), []);
+});
+
+test('plugin IPC endpoints share main-process validation, scope registration per plugin, and track installed plugins only', async () => {
+  const sampleEndpoints = {
+    ping: {
+      name: 'sample.ping',
+      channel: 'desktop:plugin:sample:ping',
+      kind: 'call',
+      windows: MAIN_ONLY,
+      modes: LOCAL_ONLY,
+      platforms: MAC_ONLY,
+      params: intRangeSchema(1, 10),
+      result: booleanSchema,
+      fallback: false,
+    },
+    stop: {
+      name: 'sample.stop',
+      channel: 'desktop:plugin:sample:stop',
+      kind: 'send',
+      windows: MAIN_ONLY,
+      modes: ALL_MODES,
+      params: voidSchema,
+    },
+  } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;
+
+  const makeRouter = (
+    opts: { mode?: HostMode; platform?: HostPlatform } = {},
+    plugins: Record<string, Record<string, EndpointSpec<unknown, unknown>>> = { sample: sampleEndpoints },
+  ) => {
+    const f = ipcFixture(opts);
+    const handles = new Map<string, (event: IpcEventLike, ...args: unknown[]) => unknown>();
+    const ons = new Map<string, (event: IpcEventLike, ...args: unknown[]) => void>();
+    const fakeIpc: IpcMainLike = {
+      handle(channel, listener) {
+        handles.set(channel, listener);
+      },
+      on(channel, listener) {
+        ons.set(channel, listener);
+      },
+    };
+    return { f, handles, ons, router: createIpcRouter(fakeIpc, f.policy, plugins) };
+  };
+
+  // Without sample installed, missingEndpoints() covers core endpoints only (no absent plugin errors).
+  const withoutPlugin = makeRouter({}, {});
+  assert.equal(withoutPlugin.router.missingEndpoints().includes('sample.ping'), false);
+  assert.throws(() => withoutPlugin.router.plugin('sample').handle('ping', () => true), /unlisted IPC call endpoint/);
+
+  // With sample installed, missingEndpoints() includes sample's endpoints until registered.
+  const { f, handles, router } = makeRouter({ mode: 'local', platform: 'darwin' });
+  assert.ok(router.missingEndpoints().includes('sample.ping'));
+  assert.ok(router.missingEndpoints().includes('sample.stop'));
+
+  // Plugin registrar cannot register undeclared endpoints, core endpoints, or another plugin's endpoints.
+  const sampleIpc = router.plugin<typeof sampleEndpoints>('sample');
+  assert.throws(() => sampleIpc.handle('undeclared' as never, () => true as never), /unlisted IPC call endpoint/);
+  assert.throws(() => sampleIpc.handle('metrics.sample' as never, () => [] as never), /unlisted IPC call endpoint/);
+  assert.throws(() => router.plugin('other').handle('ping', () => true), /unlisted IPC call endpoint/);
+
+  let pingCalls = 0;
+  sampleIpc.handle('ping', (_ctx, n) => {
+    pingCalls++;
+    return n > 5;
+  });
+  let stops = 0;
+  sampleIpc.on('stop', () => {
+    stops++;
+  });
+  assert.equal(router.missingEndpoints().includes('sample.ping'), false);
+  assert.equal(router.missingEndpoints().includes('sample.stop'), false);
+
+  // Guarded plugin handle enforces sender, window, params, and returns fallback on denial.
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, ...f.forChild(7)), false);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainSubframeEvent, 7), false);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 99), false);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 7, 'extra'), false);
+  assert.equal(pingCalls, 0);
+  assert.equal(await handles.get('desktop:plugin:sample:ping')!(f.mainEvent, 7), true);
+  assert.equal(pingCalls, 1);
+
+  // Undeclared plugin channels are rejected.
+  assert.deepEqual(await router.dispatch('desktop:plugin:sample:undeclared', 'call', f.mainEvent), {
+    allowed: false,
+    code: 'unlisted_channel',
+  });
+  assert.deepEqual(await router.dispatch('desktop:plugin:sample:stop', 'send', f.mainEvent), { allowed: true });
+  assert.equal(stops, 1);
+
+  // Remote mode and non-macOS platforms are rejected via the same validation path.
+  const remote = makeRouter({ mode: 'remote', platform: 'darwin' });
+  remote.router.plugin<typeof sampleEndpoints>('sample').handle('ping', () => true);
+  assert.deepEqual(await remote.router.dispatch('desktop:plugin:sample:ping', 'call', remote.f.mainEvent, 7), {
+    allowed: false,
+    code: 'mode_not_allowed',
+  });
+
+  const linux = makeRouter({ mode: 'local', platform: 'linux' });
+  linux.router.plugin<typeof sampleEndpoints>('sample').handle('ping', () => true);
+  assert.deepEqual(await linux.router.dispatch('desktop:plugin:sample:ping', 'call', linux.f.mainEvent, 7), {
+    allowed: false,
+    code: 'platform_not_allowed',
+  });
 });

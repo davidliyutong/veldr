@@ -1,0 +1,15 @@
+{
+  "id": "subscription-gates",
+  "maintainer": "Agent and AI subscription maintainers",
+  "authority": "Reviewed one-shot CLI capabilities and isolation contract for each agent",
+  "comparison": "Agent kind, isolation tier, minimum CLI version and verification status",
+  "freshness": "Review on CLI or adapter changes and on each authorized dependency check",
+  "delivery": "Isolation tiers require a code release. Existing verified dependency manifests or administrator overrides may adjust version gates.",
+  "fallback": "Use the compiled gate without a valid update. Refuse unsupported or unverified execution.",
+  "inputs": ["backend/shared/artifacts/descriptors.ts", "plugins/ai/hub/providers/subscription-runner.ts"],
+  "replay": [
+    "backend/shared/agents/kinds.test.ts",
+    "backend/shared/artifacts/descriptors.test.ts",
+    "plugins/ai/hub/__tests__/providers/subscription-runner.test.ts"
+  ]
+}

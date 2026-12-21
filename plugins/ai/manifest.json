@@ -1,0 +1,44 @@
+{
+  "id": "ai",
+  "order": 60,
+  "ui": "lazy",
+  "providerOrder": 20,
+  "hub": {
+    "machineState": true,
+    "uiCapabilities": {
+      "speech": "purpose.ai.speech"
+    },
+    "reload": false,
+    "defaultOff": true,
+    "stateWorker": true,
+    "requires": [
+      "providers",
+      "deps"
+    ],
+    "uses": [
+      "pricing"
+    ]
+  },
+  "operation": "ai",
+  "shortcuts": [
+    {
+      "id": "ai.pushToTalk",
+      "section": "app",
+      "order": 10,
+      "before": "app.undo",
+      "when": "always",
+      "defaults": [
+        {
+          "key": "alt",
+          "platforms": []
+        }
+      ],
+      "gestures": true
+    }
+  ],
+  "contracts": {
+    "hub": [
+      "git"
+    ]
+  }
+}

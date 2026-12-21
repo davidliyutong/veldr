@@ -1,0 +1,41 @@
+{
+  "name": "@workspace/desktop-contract",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./shellPaths": "./src/shellPaths.ts",
+    ".": "./src/contract.ts",
+    "./detachedMenu": "./src/detachedMenu.ts",
+    "./portSocket": "./src/portSocket.ts",
+    "./shell": "./src/shell.ts",
+    "./shell.en": "./src/shell.en.ts",
+    "./shell.zh-CN": "./src/shell.zh-CN.ts",
+    "./contract/channels": "./src/contract/channels.ts",
+    "./contract/schema": "./src/contract/schema.ts",
+    "./contract/endpoints": "./src/contract/endpoints.ts",
+    "./contract/forwards": "./src/contract/forwards.ts",
+    "./contract/notifications": "./src/contract/notifications.ts",
+    "./contract/hubPairing": "./src/contract/hubPairing.ts",
+    "./contract/browserEvents": "./src/contract/browserEvents.ts",
+    "./contract/inspection": "./src/contract/inspection.ts",
+    "./contract/browser": "./src/contract/browser.ts",
+    "./contract/hubs": "./src/contract/hubs.ts",
+    "./contract/vscode": "./src/contract/vscode.ts",
+    "./contract/downloads": "./src/contract/downloads.ts",
+    "./contract/shell": "./src/contract/shell.ts",
+    "./contract/diagnostics": "./src/contract/diagnostics.ts",
+    "./contract/window": "./src/contract/window.ts",
+    "./contract/inspectionRpc": "./src/contract/inspectionRpc.ts",
+    "./contract/auth": "./src/contract/auth.ts"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  },
+  "packageManager": "pnpm@12.8.1"
+}

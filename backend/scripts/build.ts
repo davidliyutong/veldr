@@ -24,21 +24,30 @@
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
 // it embeds is staged beside it).
-import { createHash } from 'node:crypto';
+import { openSigningKey } from '../hosts/bun/plugin-build.ts';
+import { iconFile, iconSource } from '../hosts/bun/workbench-icons.ts';
+import { archiveName, shippedArchive } from '../hosts/bun/distributions.ts';
+import { distributedIds } from '../hosts/common/distributions.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { keyOfTarget } from '../kernel/machines/transport/builds.ts';
+import { writePayloadArchive } from './payload-archive.ts';
+import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENCODER_PLATFORMS } from './deps.ts';
-import { nativeFile, readNativeSums, verified } from './native.ts';
+import { missingEmbeddedHelper, nativeFile, readNativeSums, verified } from './native.ts';
+import { sha256Hex } from './script-utils.ts';
 
 const { values: o } = parseArgs({
   options: {
     out: { type: 'string' },
+    main: { type: 'string' },
     target: { type: 'string', default: '' },
     version: { type: 'string', default: 'dev' },
     'release-url': { type: 'string', default: '' },
+    'plugins-out': { type: 'string' },
+    'plugin-key': { type: 'string' },
     'payload-out': { type: 'string', default: '' },
     hc: { type: 'string', default: '' },
     ext: { type: 'string', default: '' },
@@ -56,13 +65,14 @@ function ownKey(target: string): string {
   return `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 }
 
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 /** A string of the Agent SDK's code (sdk.mjs), in no source of ours. */
 const SDK_MARKER = 'CLAUDE_SDK_CAN_USE_TOOL' + '_SHADOWED';
 const entries: Record<string, Uint8Array> = {};
 /** Files embedded beside the payload archive (Bun.embeddedFiles). */
 const extra: Record<string, Uint8Array> = {};
 const key = ownKey(o.target);
+if (o.native && !key && !(o.target ? o.target.startsWith('bun-windows-') : process.platform === 'win32'))
+  throw new Error('No machine platform for native helpers');
 // The platform, os-arch, of the herdr-core this build carries.
 const ownPlatform = key.replace(/-musl$/, '');
 entries['machine/release.json'] = Buffer.from(
@@ -70,14 +80,17 @@ entries['machine/release.json'] = Buffer.from(
 );
 const hcs: Record<string, string> = {};
 if (o.hc)
-  for (const name of readdirSync(o.hc)) {
+  for (const name of readdirSync(o.hc).sort()) {
     const m = /^hc-([a-z0-9]+-[a-z0-9]+)\.gz$/.exec(name);
-    if (m) hcs[m[1]!] = sha256(gunzipSync(readFileSync(join(o.hc, name))));
+    if (!m) continue;
+    const compressed = readFileSync(join(o.hc, name));
+    const executable = gunzipSync(compressed, { maxOutputLength: MAX_EXECUTABLE });
+    if (!executable.length) throw new Error(`Empty herdr-core in ${name}`);
+    hcs[m[1]!] = sha256Hex(executable);
+    if (m[1] === ownPlatform) extra['herdr-core.gz'] = compressed;
   }
 entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
-// Without one (tests), its node installs none and runs the machine's.
-if (key && hcs[ownPlatform]) extra['herdr-core.gz'] = readFileSync(join(o.hc, `hc-${ownPlatform}.gz`));
-else if (key) console.warn(`${o.out}: no herdr-core for ${ownPlatform} (--hc)`);
+if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
 if (key && o.native) {
   const sums = readNativeSums(o.native);
   // musl builds get the static musl pty-holder; Go's QUIC helper is static
@@ -101,6 +114,21 @@ if (o.encoder) {
   }
 }
 
+extra['plugin-rpc.bin'] = readFileSync(join(import.meta.dir, '../../packages/services/src/rpc.ts'));
+extra[iconFile] = gzipSync(await iconSource(), { level: 9 });
+const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
+const sums: string[] = [];
+if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
+for (const id of distributedIds) {
+  const bytes = await shippedArchive(id, signingKey);
+  extra[archiveName(id)] = bytes;
+  if (o['plugins-out']) {
+    const name = id + '.zip';
+    writeFileSync(join(o['plugins-out'], name), bytes);
+    sums.push(sha256Hex(bytes) + '  ' + name);
+  }
+}
+if (o['plugins-out']) writeFileSync(join(o['plugins-out'], 'SHA256SUMS'), sums.join('\n') + '\n');
 if (o['payload-out'])
   for (const [path, b] of Object.entries(entries)) {
     const f = join(o['payload-out'], path);
@@ -116,8 +144,7 @@ const stage = resolve(`${o.out}.files`);
 rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 try {
-  const payload = join(stage, 'payload.tar');
-  await Bun.Archive.write(payload, entries);
+  const payload = writePayloadArchive(stage, entries);
   const files = [payload];
   for (const [name, b] of Object.entries(extra)) {
     writeFileSync(join(stage, name), b);
@@ -136,7 +163,7 @@ try {
   if (o.target) args.push(`--target=${o.target}`);
   const hosts = join(import.meta.dir, '..', 'hosts', 'bun');
   args.push(
-    join(hosts, 'main.ts'),
+    o.main ? resolve(o.main) : join(hosts, 'main.ts'),
     join(hosts, 'state-worker.ts'),
     join(hosts, '..', 'common', 'hub-state-worker.ts'),
     ...files,
@@ -148,7 +175,15 @@ try {
   // Anthropic's Agent SDK is fetched by the machines that use it, never
   // shipped (features/chat/claudesdk.ts): an executable with its code in it
   // is not one to release.
-  if (readFileSync(o.out).includes(SDK_MARKER)) {
+  const image = readFileSync(o.out);
+  if (key && o.native) {
+    const missing = missingEmbeddedHelper(image, key, extra);
+    if (missing) {
+      rmSync(o.out, { force: true });
+      throw new Error(`Compiled ${key} executable lacks the staged ${missing}`);
+    }
+  }
+  if (image.includes(SDK_MARKER)) {
     rmSync(o.out, { force: true });
     console.error(`${o.out}: it holds @anthropic-ai/claude-agent-sdk's code (a value import of it outside the tests?); removed`);
     process.exit(1);

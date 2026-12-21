@@ -1,11 +1,11 @@
 // About: the app's name and version.
 import { Info } from 'lucide-react';
-import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
+import { ListRow } from '@workspace/ui/ListRow';
 import pkg from '../../../package.json';
 import { APP_NAME } from '../../brand.ts';
 import { t } from '../../i18n/index.ts';
 import { Group, Rows } from '../Page.tsx';
-import { MenuFrame } from './MenuLayer.tsx';
+import { MenuFrame } from './MenuFrame.tsx';
 
 export function AboutPage() {
   return (

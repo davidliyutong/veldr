@@ -8,8 +8,24 @@
 // from the page's start, else the first such line after it in the page.
 import { posix } from 'node:path';
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
-import { exitCode } from './claude.ts';
-import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
+import {
+  LineOut,
+  MAX_ITEMS,
+  MAX_TITLE,
+  asArr,
+  asObj,
+  cutText,
+  exitCode,
+  first,
+  imageBlock,
+  isObj,
+  planEntries,
+  runLineFrame,
+  setMeta,
+  sval,
+  type Limits,
+  type Obj,
+} from './events.ts';
 import { elements, member, memberString, present, valid } from './json.ts';
 
 /** The forms of a Codex rollout. */
@@ -23,17 +39,6 @@ export type CodexForm = (typeof CodexForm)[keyof typeof CodexForm];
 /** Bounds for looking back from a page offset to infer Codex rollout form & model. */
 export const CODEX_BACK_BYTES = 1 << 20;
 export const CODEX_BACK_LINES = 2000;
-
-const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
-const asObj = (v: unknown): Obj | null => (isObj(v) ? v : null);
-const asArr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-const sval = (v: unknown): string => (typeof v === 'string' ? v : '');
-
-function first(m: Obj | null, ...keys: string[]): unknown {
-  if (!m) return undefined;
-  for (const k of keys) if (Object.hasOwn(m, k) && m[k] !== null && m[k] !== undefined) return m[k];
-  return undefined;
-}
 
 function num(v: unknown): [number, boolean] {
   if (typeof v === 'number' && Number.isFinite(v)) return [v, true];
@@ -254,11 +259,7 @@ export class CodexRun {
 
 /** Parses one Codex rollout line standalone (or with an optional CodexRun). */
 export function codexFrame(line: string, run: CodexRun = new CodexRun(), off = 0, lim?: Limits) {
-  const o = new LineOut(bounds(lim));
-  const trimmed = line.trim();
-  if (trimmed.length > 0) run.parse(trimmed, off, o);
-  if (o.over) o.unknown++;
-  return { events: o.made.map((m) => m.ev), unknown: o.unknown };
+  return runLineFrame(line, lim, (trimmed, o) => run.parse(trimmed, off, o));
 }
 
 function countStrings(raw: string | null): [number, boolean] {
@@ -300,14 +301,6 @@ function failedStatus(s: string): boolean {
   }
 }
 
-function chunk(o: LineOut, kind: string, text: string, messageId: string): Obj {
-  const [s, cut] = o.text(text);
-  const u: Obj = { sessionUpdate: kind, content: { type: 'text', text: s } };
-  if (messageId !== '') u.messageId = messageId;
-  if (cut) setMeta(u, 'truncated', true);
-  return u;
-}
-
 function execCall(o: LineOut, id: string, cmd: string, cwd: string, status: string): Obj {
   const [title] = cutText(cmd, MAX_TITLE);
   const u: Obj = { sessionUpdate: 'tool_call', toolCallId: id, kind: 'execute', title, status };
@@ -331,22 +324,6 @@ function pathCall(id: string, p: string, kind: string): Obj {
   return u;
 }
 
-function planEntries(items: unknown[], key: string, o: LineOut): Obj[] | undefined {
-  if (!Array.isArray(items)) return undefined;
-  const entries: Obj[] = [];
-  for (const it of items.slice(0, MAX_ITEMS)) {
-    const m = asObj(it);
-    if (!m) continue;
-    let status = sval(m.status);
-    if (!['pending', 'in_progress', 'completed'].includes(status)) status = 'pending';
-    if (m.completed === true) status = 'completed';
-    let priority = sval(m.priority);
-    if (!['high', 'medium', 'low'].includes(priority)) priority = 'medium';
-    entries.push({ content: o.text(sval(m[key]))[0], status, priority });
-  }
-  return entries;
-}
-
 function codexItem(it: Obj, o: LineOut): void {
   const id = sval(it.id);
   switch (normType(sval(it.type))) {
@@ -355,7 +332,7 @@ function codexItem(it: Obj, o: LineOut): void {
       break;
     case 'agentmessage': {
       const text = asArr(it.content).map((b) => sval(asObj(b)?.text));
-      const u = chunk(o, 'agent_message_chunk', text.join(''), id);
+      const u = o.chunk('agent_message_chunk', text.join(''), id);
       const ph = sval(it.phase);
       if (ph !== '') setMeta(u, 'phase', ph);
       o.update(u);
@@ -363,7 +340,7 @@ function codexItem(it: Obj, o: LineOut): void {
     }
     case 'reasoning': {
       const summary = stringsOf(first(it, 'summary_text', 'summary')) ?? [];
-      o.update(chunk(o, 'agent_thought_chunk', summary.join('\n\n'), id));
+      o.update(o.chunk('agent_thought_chunk', summary.join('\n\n'), id));
       break;
     }
     case 'commandexecution': {
@@ -408,7 +385,7 @@ function codexItem(it: Obj, o: LineOut): void {
       break;
     }
     case 'todolist': {
-      const entries = planEntries(asArr(it.items), 'text', o);
+      const entries = planEntries(asArr(it.items), 'text', o, { acceptCompletedBool: true });
       if (entries) o.update({ sessionUpdate: 'plan', entries });
       break;
     }
@@ -566,10 +543,7 @@ function codexMCPCall(it: Obj, id: string, o: LineOut): void {
     text.push(s !== '' ? s : sval(asObj(it.error)?.message));
   }
   u.status = status;
-  let content = o.output(u, text.join('\n'));
-  for (let i = 0; i < Math.min(images, MAX_ITEMS); i++) {
-    (content ??= []).push({ type: 'content', content: imageBlock() });
-  }
+  const content = o.output(u, text.join('\n'), images);
   if (content) u.content = content;
   o.update(u);
 }
@@ -588,7 +562,7 @@ function codexResponse(it: Obj, off: number, o: LineOut): void {
         if (t === 'output_text' || t === 'text') text.push(sval(m?.text));
       }
       if (text.length === 0) return;
-      const u = chunk(o, 'agent_message_chunk', text.join(''), sval(it.id));
+      const u = o.chunk('agent_message_chunk', text.join(''), sval(it.id));
       const ph = sval(it.phase);
       if (ph !== '') setMeta(u, 'phase', ph);
       o.update(u);
@@ -596,7 +570,7 @@ function codexResponse(it: Obj, off: number, o: LineOut): void {
     }
     case 'reasoning': {
       const text = asArr(it.summary).map((b) => sval(asObj(b)?.text));
-      o.update(chunk(o, 'agent_thought_chunk', text.join('\n\n'), sval(it.id)));
+      o.update(o.chunk('agent_thought_chunk', text.join('\n\n'), sval(it.id)));
       break;
     }
     case 'function_call': {
@@ -652,7 +626,7 @@ function codexCall(name: string, id: string, a: Obj | null, args: string, o: Lin
       break;
     }
     case 'update_plan': {
-      const entries = planEntries(asArr(a?.plan), 'step', o);
+      const entries = planEntries(asArr(a?.plan), 'step', o, { acceptCompletedBool: true });
       if (entries) o.update({ sessionUpdate: 'plan', entries });
       break;
     }
@@ -762,10 +736,7 @@ function codexCallOutput(it: Obj, o: LineOut): void {
   if (hasCode && code !== 0) status = 'failed';
   const u: Obj = { sessionUpdate: 'tool_call_update', toolCallId: sval(it.call_id), status };
   if (hasCode) setMeta(u, 'exitCode', code);
-  let content = o.output(u, out);
-  for (let i = 0; i < Math.min(images, MAX_ITEMS); i++) {
-    (content ??= []).push({ type: 'content', content: imageBlock() });
-  }
+  const content = o.output(u, out, images);
   if (content) u.content = content;
   o.update(u);
 }

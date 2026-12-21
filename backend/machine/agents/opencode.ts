@@ -5,10 +5,23 @@
 // the event loop).
 import { posix } from 'node:path';
 import { validSessionIdFor } from '#shared/agents/kinds.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
-import { LIMITS, Search, TIMING, clean, sameDir, uniq, type Found, type Info, type Proc, type ResolutionResult } from './common.ts';
+import {
+  LIMITS,
+  Search,
+  TIMING,
+  clean,
+  sameDir,
+  uniq,
+  type Candidate,
+  type Found,
+  type Info,
+  type Proc,
+  type ResolutionResult,
+} from './common.ts';
 import { safeDbTarget, tableColumns, type SQLValue } from './sqlworker.ts';
+import { byStartTime, firstArgvSession, hasArgvFlag } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 const MAX_RECENT_SESSIONS = 64;
@@ -23,25 +36,13 @@ const normMs = (v: number): number => (v > 0 && v < 1e12 ? v * 1000 : v);
 
 /** The session id named on OpenCode's command line (--session, -s); "" for none. */
 export function openCodeArgv(argv: readonly string[]): string {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    let cand = '';
-    if (a === '--session' || a === '-s') cand = next;
-    else if (a.startsWith('--session=')) cand = a.slice('--session='.length);
-    if (validSessionIdFor('opencode', cand)) return cand;
-  }
-  return '';
+  if (hasArgvFlag(argv, ['--fork'])) return '';
+  return firstArgvSession(argv, { long: ['--session'], short: ['-s'] }, (c) => (validSessionIdFor('opencode', c) ? c : ''));
 }
 
 /** Whether OpenCode's command line continues a previous session without naming its id. */
 export function openCodeResumedArgv(argv: readonly string[]): boolean {
-  for (const a of argv) {
-    if (a === '--') break;
-    if (a === '--continue' || a === '-c') return true;
-  }
-  return false;
+  return hasArgvFlag(argv, ['--continue', '-c']);
 }
 
 /** Candidate OpenCode SQLite database paths for a process (process env if trusted,
@@ -140,43 +141,44 @@ export async function resolveOpenCodeStatus(r: Resolver, kind: string, p: Proc, 
   if (start === null) return { status: 'none', found: null };
   if (r.peers(kind, p.cwd) > 0) return { status: 'ambiguous', found: null, reason: 'peers' };
 
-  const since = start - TIMING.startSlackMs;
+  const resumed = openCodeResumedArgv(p.argv);
+  const rows = await openCodeCandidates(r, p, signal, start);
+  return byStartTime(rows, resumed);
+}
+
+export async function openCodeCandidates(r: Resolver, p: Proc, signal: AbortSignal, started?: number): Promise<Candidate[]> {
+  if (!p.cwd) return [];
+  const start = started ?? (await r.startOf(p.pid));
+  const since = start === null ? Infinity : start - TIMING.startSlackMs;
+
   const dbs = await openCodeDbPaths(r, p.pid, p.cwd);
   const seen = new Set<string>();
-  const fresh: Array<{ id: string; mod: number }> = [];
-  const allMatches: Array<{ id: string; mod: number }> = [];
+  const out: Candidate[] = [];
 
   for (const dbPath of dbs) {
-    if (signal.aborted) return { status: 'none', found: null };
+    if (signal.aborted) return [];
     const rows = await queryOpenCodeSessions(r, dbPath, p.cwd, signal);
     for (const row of rows) {
       if (seen.has(row.id)) continue;
       seen.add(row.id);
       const mod = Math.max(row.updatedMs, row.createdMs);
-      allMatches.push({ id: row.id, mod });
-      if (mod >= since) fresh.push({ id: row.id, mod });
+      out.push({
+        id: row.id,
+        reason: mod >= since ? CandidateReason.Active : CandidateReason.Recent,
+        cwd: p.cwd,
+        started: row.createdMs || null,
+        modified: mod,
+      });
     }
   }
 
-  if (fresh.length === 1) return { status: 'resolved', found: { id: fresh[0]!.id, source: SessionFrom.Start } };
-  if (fresh.length > 1) return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: fresh.length };
-  if (openCodeResumedArgv(p.argv) && allMatches.length > 0) {
-    return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: allMatches.length };
-  }
-  return { status: 'none', found: null };
-}
-
-export async function resolveOpenCode(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
-  const res = await resolveOpenCodeStatus(r, kind, p, signal);
-  return res.status === 'resolved' ? res.found : null;
+  return out;
 }
 
 /** Cheap fingerprint of OpenCode's DB files (+ WAL). */
-export async function openCodeStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
-  if (last.source === SessionFrom.Argv) return;
+export async function openCodeStamp(r: Resolver, p: Proc, _last: Found, out: string[]): Promise<void> {
   for (const dbPath of await openCodeDbPaths(r, p.pid, p.cwd)) {
-    await r.stampFile(out, dbPath);
-    await r.stampFile(out, dbPath + '-wal');
+    await r.stampSqlite(out, dbPath);
   }
 }
 

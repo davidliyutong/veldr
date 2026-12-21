@@ -1,0 +1,167 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/p/vault",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/authenticators",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/authenticators/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/export",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/groups",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/groups/:id",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/groups/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/groups/assign",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/import",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/import/preview",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/lock",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/vault/log",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/passphrase",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/presets",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/presets/:id",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/presets/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/proof",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/vault/proof/:nonce",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/unlock",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/vars/:name",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/vars/:name",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/vars/:name/reveal",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/vars/delete",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/workspaces/:machine/:workspace",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "bad_file",
+    "bad_request",
+    "busy",
+    "corrupt",
+    "exists",
+    "failed",
+    "file_passphrase",
+    "file_version",
+    "full",
+    "has_passphrase",
+    "invalid",
+    "invalid_name",
+    "log_failed",
+    "no_passphrase",
+    "not_found",
+    "passphrase_due",
+    "plugin_disabled",
+    "prf_required",
+    "too_large",
+    "unavailable",
+    "unknown_machine",
+    "unlock_stale",
+    "value_required",
+    "vault_changed",
+    "vault_locked",
+    "vault_proof",
+    "version",
+    "wait",
+    "weak_export_passphrase",
+    "weak_passphrase",
+    "webauthn_origin",
+    "wrong_passphrase"
+  ],
+  "capabilities": [
+    "vault.proof"
+  ],
+  "protocols": {}
+}

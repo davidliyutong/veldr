@@ -83,6 +83,22 @@ export async function getDeviceById(db: SqlDatabase, deviceId: string): Promise<
   return row ? mapDeviceRow(row) : null;
 }
 
+export async function requireActiveOwnedDevice(
+  db: SqlDatabase,
+  accountId: string,
+  deviceId: string,
+  opts?: { notFoundMessage?: string; revokedMessage?: string },
+): Promise<DeviceRecord> {
+  const device = await getDeviceById(db, deviceId);
+  if (!device || device.accountId !== accountId) {
+    throw new CloudError(404, 'device_not_found', opts?.notFoundMessage ?? 'Device not found');
+  }
+  if (device.revokedAt !== null) {
+    throw new CloudError(403, 'device_revoked', opts?.revokedMessage ?? 'Device has been revoked');
+  }
+  return device;
+}
+
 /** A device's registration, validated. */
 export interface DeviceRegistration {
   accountId: string;

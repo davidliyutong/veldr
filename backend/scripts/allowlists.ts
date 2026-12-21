@@ -21,6 +21,7 @@
 // Usage:
 //   bun backend/scripts/allowlists.ts --check
 //   bun backend/scripts/allowlists.ts --check --root <repo-root>
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -234,12 +235,33 @@ export function formatAllowlistSummary(rows: readonly AllowlistAuditRow[]): stri
   return lines.join('\n');
 }
 
+// The baseline comes from Git independently of the working tree. Only
+// compare keys within the same list, including when counts are equal.
+export function addedExceptions(root: string, base: string): string[] {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const commit = git('rev-parse', '--verify', '--end-of-options', base + '^{commit}');
+  const paths = new Set(git('ls-tree', '-r', '--name-only', commit, '--', ALLOWLISTS_REL_DIR).split('\n'));
+  const added: string[] = [];
+  for (const row of auditAllAllowlists(root)) {
+    const current = loadAllowlist(root, row.name);
+    const previous: string[] = [];
+    if (paths.has(row.path)) {
+      const old = validateAllowlistObject(JSON.parse(git('show', commit + ':' + row.path)), row.name);
+      if (!old.ok) throw new Error('Invalid baseline: ' + row.path);
+      previous.push(...old.data.entries.map((e) => e.key));
+    }
+    for (const key of reconcileAllowlist(previous, current.keys).unexpected) added.push(row.path + ': ' + key);
+  }
+  return added;
+}
+
 if (import.meta.main) {
   const { values } = parseArgs({
     args: Bun.argv.slice(2),
     options: {
       check: { type: 'boolean', default: false },
       root: { type: 'string' },
+      base: { type: 'string' },
     },
     strict: true,
     allowPositionals: false,
@@ -258,6 +280,21 @@ if (import.meta.main) {
     }
   }
   console.log(formatAllowlistSummary(rows));
+  const base = values.base || process.env.ALLOWLIST_BASE;
+  if (values.check && !bad) {
+    if (!base) console.warn('allowlists: history not verified (no --base or ALLOWLIST_BASE)');
+    else {
+      try {
+        for (const entry of addedExceptions(root, base)) {
+          console.error('Added exception: ' + entry);
+          bad++;
+        }
+      } catch (e) {
+        console.error('allowlists: cannot verify baseline', base, e);
+        bad++;
+      }
+    }
+  }
   if (bad > 0) {
     console.error(`allowlists: ${bad} schema/integrity error(s)`);
     process.exit(1);

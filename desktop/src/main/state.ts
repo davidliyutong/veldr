@@ -1,22 +1,34 @@
 // Shared runtime state and window/hub lookup helpers for the desktop main process.
+import { AuxiliaryWindows } from './auxiliary';
 import type { DownloadRecords } from '../downloads';
 import type { BaseWindow, BrowserWindow, Session, WebContents } from 'electron';
 import registry from '../../../spec/generated/registry.json';
 import tokens from '../../../spec/tokens.json';
-import { isWebAppIcon, type HubPairProgress, type ReparentTarget, type WebAppIconUpdate } from '../../../web/src/host/contract';
+import {
+  isWebAppIcon,
+  type DesktopPresenceState,
+  type HubPairProgress,
+  type ShellDiagnosticEntry,
+  type WebAppIconUpdate,
+} from '@workspace/desktop-contract';
 import { channels } from '../bridge';
+import { ShellDiagnostics } from '../diagnostics';
 import type { BrowserCdpController } from '../browserCdp';
 import type { BrowserHost } from '../browserHost';
 import type { CloseGuard } from '../closeGuard';
-import type { QuitWindow } from '../detached';
+
+import { hubSwitch } from '../hubSwitch';
 import type { FolderQueue } from '../folders';
 import type { DesktopError, HubHost } from '../hub';
 import type { DesktopBrowserBridge } from '../hubBridge';
 import type { RemoteHubManager } from '../hubs';
 import type { ResolvedIpcSender } from '../ipcContract';
+import type { LocalExtensions } from './extensions';
+import type { DesktopPluginController } from '../pluginHost';
 import { DEFAULT_MATERIAL } from '../material';
 import type { Binding } from '../menu';
 import type { createNotifications } from '../notifications';
+import type { DesktopPresenceMonitor } from '../presence';
 import { APP_ORIGIN, remoteHubOrigin, remoteHubPartition } from '../origin';
 import { keyPlatform, type Platform } from '../platform';
 import { APP_PARTITION, type BrowserUserAgents } from '../policy';
@@ -31,19 +43,26 @@ import type { Verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, type VscodeHost } from '../vscodeHost';
 import type { WebAppIcons } from '../webAppIcons';
 import type { ProfileWhitelist } from '../webApps';
+import type { WebAppsCatalog } from '../webAppsCatalog';
 import type { ElectronAdapters } from './adapters';
 
 export const MAIN_WINDOW_ID = 'main';
 export const detachedWindowId = (key: string) => `detached:${key}`;
 
-export interface DetachedEntry {
-  key: string;
-  hubId: string;
-  win: BrowserWindow;
-  guard: CloseGuard;
-  docking: boolean;
-  dockTimer?: ReturnType<typeof setTimeout>;
+interface WindowEntry {
+  readonly id: string;
+  readonly hubId: string;
+  readonly win: BrowserWindow;
+  disabledCommands: Set<string>;
 }
+
+export interface DetachedEntry extends WindowEntry {
+  readonly kind: 'detached';
+  closeRequest?: string;
+  transferred?: boolean;
+}
+
+export type TrackedWindow = (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard }) | DetachedEntry;
 
 export interface MainState {
   readonly platform: Platform;
@@ -60,12 +79,18 @@ export interface MainState {
   readonly adapters: ElectronAdapters;
   readonly folders: FolderQueue;
   readonly notifications: ReturnType<typeof createNotifications>;
+  readonly diagnostics: ShellDiagnostics;
   readonly remoteRouters: Map<string, RemoteWindowRouter>;
   readonly configuredHubSessions: WeakSet<Session>;
   readonly sessionOrigins: WeakMap<Session, { origin: string; partition: string }>;
-  readonly detachedWindows: Map<string, DetachedEntry>;
+  readonly auxiliary: AuxiliaryWindows;
+  readonly programs: WeakMap<WebContents, string>;
+  readonly windows: Map<string, TrackedWindow>;
 
+  plugins?: DesktopPluginController;
+  extensions?: LocalExtensions;
   hub?: HubHost;
+  webAppsCatalog?: WebAppsCatalog;
   profileWhitelist?: ProfileWhitelist;
   webAppIcons?: WebAppIcons;
   browserHost?: BrowserHost;
@@ -76,6 +101,7 @@ export interface MainState {
   remoteHubs?: RemoteHubManager;
   remoteForwards?: RemoteForwardsManager;
   remoteVault?: RemoteVaultRouter;
+  presence?: DesktopPresenceMonitor;
   verify?: Verifier;
   /** Where the app's windows saved their downloads (downloads.ts). */
   downloads?: DownloadRecords;
@@ -83,10 +109,9 @@ export interface MainState {
    * the Vite proxy in development). */
   assets?: ShellAssets;
 
-  mainWindow?: BrowserWindow;
+  readonly mainWindow?: BrowserWindow;
   mainHubId: string;
   switchingMainWindow: boolean;
-  guard?: CloseGuard;
   serving: boolean;
   bootGate?: StartupGate;
   quitting: boolean;
@@ -103,7 +128,6 @@ export interface MainState {
   zoomFactor: number;
   uiFontSize: number;
   material: string;
-  mainDisabled: Set<string>;
 }
 
 export function createMainState(init: {
@@ -136,10 +160,16 @@ export function createMainState(init: {
     adapters: init.adapters,
     folders: init.folders,
     notifications: init.notifications,
+    diagnostics: new ShellDiagnostics(),
     remoteRouters: new Map(),
     configuredHubSessions: new WeakSet(),
     sessionOrigins: new WeakMap(),
-    detachedWindows: new Map(),
+    auxiliary: new AuxiliaryWindows(),
+    programs: new WeakMap(),
+    windows: new Map(),
+    get mainWindow() {
+      return this.windows.get(MAIN_WINDOW_ID)?.win;
+    },
     mainHubId: DEFAULT_LOCAL_HUB_ID,
     switchingMainWindow: false,
     serving: false,
@@ -155,7 +185,6 @@ export function createMainState(init: {
     zoomFactor: 1,
     uiFontSize: tokens.font.root,
     material: DEFAULT_MATERIAL,
-    mainDisabled: new Set(),
   };
 }
 
@@ -173,53 +202,110 @@ export function windowModeFor(hubId: string): 'local' | 'remote' {
 
 /** The hub whose window windowId is (the views in it are that hub's). */
 export function hubOfWindow(state: MainState, windowId: string): string | undefined {
-  if (windowId === MAIN_WINDOW_ID) return state.mainHubId;
-  if (windowId.startsWith('detached:')) return state.detachedWindows.get(windowId.slice('detached:'.length))?.hubId;
-  return undefined;
+  return state.windows.get(windowId)?.hubId;
 }
 
 export function hubIdOf(state: MainState, ctx: ResolvedIpcSender<DetachedEntry>): string {
-  return ctx.window === 'detached' && ctx.detached ? ctx.detached.hubId : state.mainHubId;
+  return ctx.window === 'detached' ? ctx.detached.hubId : state.mainHubId;
 }
 
 export function windowIdOf(ctx: ResolvedIpcSender<DetachedEntry>): string {
-  return ctx.window === 'detached' && ctx.detached ? detachedWindowId(ctx.detached.key) : MAIN_WINDOW_ID;
+  return ctx.detached?.id ?? MAIN_WINDOW_ID;
 }
 
-export function resolveTargetWindowId(callerWindowId: string, target: ReparentTarget): string {
-  if (target.window === 'main') return MAIN_WINDOW_ID;
-  if (target.window === 'self') return callerWindowId;
-  return detachedWindowId(`${target.m}\n${target.pane}`);
-}
-
-export function detachedForContents(state: MainState, contents: WebContents): DetachedEntry | undefined {
-  for (const entry of state.detachedWindows.values()) {
+export function windowForContents(state: MainState, contents: WebContents): TrackedWindow | undefined {
+  for (const entry of state.windows.values()) {
     if (!entry.win.isDestroyed() && entry.win.webContents === contents) return entry;
   }
-  return undefined;
+}
+
+/** Inherited origins do not grant access. A frame belongs to a registered
+ * top-level sender and may use only that sender's own hub partition. */
+export function channelSender(state: MainState, sender: WebContents, frame: Electron.WebFrameMain) {
+  if (sender.isDestroyed() || frame.top !== sender.mainFrame) return;
+  if (state.adapters.isVscodeView(sender)) return 'vscode';
+  const expected = sender === state.mainWindow?.webContents ? windowOriginFor(state, state.mainHubId) : state.programs.get(sender);
+  if (expected && expected === frame.origin && sender.mainFrame.origin === expected) return 'app';
+}
+
+export function auxiliaryTarget(state: MainState, id: string, request: unknown, channel: string) {
+  const entry = state.windows.get(id);
+  if (entry?.kind !== 'detached' || entry.hubId !== state.mainHubId || entry.win.isDestroyed()) return;
+  if ((channel === channels.closeAnswer || channel === channels.windowDock) && entry.closeRequest !== request) return;
+  return entry;
 }
 
 export function detachedForWindow(state: MainState, win: BaseWindow | undefined): DetachedEntry | undefined {
-  if (!win) return undefined;
-  for (const entry of state.detachedWindows.values()) {
-    if (!entry.win.isDestroyed() && entry.win === win) return entry;
-  }
-  return undefined;
+  if (!win || win.isDestroyed()) return undefined;
+  for (const entry of state.windows.values()) if (entry.kind === 'detached' && entry.win === win) return entry;
 }
 
-export function trackedQuitWindows(state: MainState): QuitWindow<BrowserWindow>[] {
-  const out: QuitWindow<BrowserWindow>[] = [];
-  for (const entry of state.detachedWindows.values()) {
-    if (!entry.win.isDestroyed()) out.push({ window: entry.win, kind: 'detached', unsaved: entry.guard.hasUnsaved() });
-  }
-  if (state.mainWindow && !state.mainWindow.isDestroyed()) {
-    out.push({ window: state.mainWindow, kind: 'main', unsaved: state.guard?.hasUnsaved() ?? false });
-  }
-  return out;
+export function liveWindows(state: MainState): TrackedWindow[] {
+  return [...state.windows.values()].filter(({ win }) => !win.isDestroyed());
 }
 
-export function hasOpenTrackedWindow(state: MainState): boolean {
-  return trackedQuitWindows(state).length > 0;
+export function advanceQuit(state: MainState, finish: () => void): void {
+  // An unrelated close must not send a second close to the window whose
+  // page is deciding. A repeated explicit Quit still does (lifecycle.ts).
+  if (!state.quitAfterClose || state.reportingError || (state.quitTarget && !state.quitTarget.isDestroyed())) return;
+  const main = state.mainWindow;
+  if (main && !main.isDestroyed()) {
+    state.quitTarget = main;
+    main.close();
+  } else finish();
+}
+
+export function canShowHub(state: MainState, hubId: string): boolean {
+  if (!state.serving || state.quitting || state.reportingError) return false;
+  return hubId === DEFAULT_LOCAL_HUB_ID || !!state.remoteHubs?.store.connectionRecord(hubId);
+}
+
+export function windowHubSwitch(state: MainState, replace: (hubId: string) => boolean) {
+  // A new or reopened tab did not participate in the pending question.
+  let participants: WeakSet<TrackedWindow>;
+  return hubSwitch({
+    canSwitch: (hubId) => !state.quitAfterClose && canShowHub(state, hubId),
+    current: () => (state.mainWindow && !state.mainWindow.isDestroyed() ? state.mainHubId : undefined),
+    guard() {
+      const entries = liveWindows(state);
+      participants = new WeakSet(entries);
+      return entries.find((e) => e.kind === 'main')?.guard;
+    },
+    replace: (hubId) => liveWindows(state).every((entry) => participants.has(entry)) && replace(hubId),
+  });
+}
+
+export function forgetMainPage(state: MainState): void {
+  state.folders.takenBy(undefined);
+  state.notifications.takenBy(undefined);
+  state.notifications.setBadgeCount(0);
+}
+
+export function resetWindowPage(entry: TrackedWindow): void {
+  if (entry.kind === 'main') entry.guard.reset();
+  entry.disabledCommands.clear();
+  if (entry.kind === 'detached') {
+    entry.closeRequest = undefined;
+  }
+}
+
+/** Both a normal close and a hub switch retire the exact same resources.
+ * Native views still look up their owning hub while reporting destruction. */
+export function retireWindow(state: MainState, entry: TrackedWindow): boolean {
+  const { id, win } = entry;
+  if (state.windows.get(id) !== entry) return false;
+  state.browserHost?.destroyWindow(id);
+  state.vscodeHost?.destroyWindow(id);
+  state.presence?.removeWindow(id);
+  state.remoteHubs?.detachWindow(id);
+  if (entry.kind === 'main') {
+    state.plugins?.emitMainWindowClosing(win);
+    forgetMainPage(state);
+  }
+  resetWindowPage(entry);
+  state.windows.delete(id);
+  if (state.quitTarget === win) state.quitTarget = undefined;
+  return true;
 }
 
 export function broadcastHubStatus(
@@ -237,25 +323,34 @@ export function broadcastPairProgress(state: MainState, p: HubPairProgress): voi
   }
 }
 
+function broadcast(state: MainState, channel: string, payload: unknown, hubId?: string): void {
+  for (const { win, hubId: owner, kind } of state.windows.values()) {
+    if (kind !== 'main') continue;
+    if (hubId !== undefined && owner !== hubId) continue;
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+  }
+}
+
 export function broadcastForwardsChanged(
   state: MainState,
   ev: Parameters<NonNullable<ConstructorParameters<typeof RemoteForwardsManager>[0]['onChanged']>>[0],
 ): void {
-  if (state.mainWindow && !state.mainWindow.isDestroyed() && !state.mainWindow.webContents.isDestroyed() && state.mainHubId === ev.hubId) {
-    state.mainWindow.webContents.send(channels.forwardsChanged, ev);
-  }
-  for (const entry of state.detachedWindows.values()) {
-    if (!entry.win.isDestroyed() && !entry.win.webContents.isDestroyed() && entry.hubId === ev.hubId) {
-      entry.win.webContents.send(channels.forwardsChanged, ev);
-    }
-  }
+  broadcast(state, channels.forwardsChanged, ev, ev.hubId);
 }
 
-/** Tells every window of the app that a Web App's detected icon changed. */
+/** Every window of every hub reloads the Web Apps catalog at revision rev. */
+export function broadcastWebAppsCatalog(state: MainState, rev: number): void {
+  broadcast(state, channels.profilesCatalogChanged, rev);
+}
+
 export function broadcastAppIcon(state: MainState, update: WebAppIconUpdate): void {
-  if (!isWebAppIcon(update.icon)) return;
-  const wins = [state.mainWindow, ...[...state.detachedWindows.values()].map((e) => e.win)];
-  for (const win of wins) {
-    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channels.profilesAppIcon, update);
-  }
+  if (isWebAppIcon(update.icon)) broadcast(state, channels.profilesAppIcon, update);
+}
+
+export function broadcastDiagnostic(state: MainState, entry: ShellDiagnosticEntry | number): void {
+  broadcast(state, typeof entry === 'number' ? channels.diagnosticsCleared : channels.diagnosticsEntry, entry);
+}
+
+export function broadcastPresence(state: MainState, snap: DesktopPresenceState): void {
+  broadcast(state, channels.presenceState, snap);
 }

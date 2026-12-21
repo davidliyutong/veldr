@@ -1,17 +1,24 @@
+// @state mobile-projection | Account, hub and connection | reconnect, revoke or account switch | reload the current hub snapshot | retain unresolved actions separately | Authenticated hub feeds
+// @state-input mobile-sync | Current connection and machine reads supply visible terminal layouts
+// @state-input mobile-actions | The active link owns pending confirmations and response delivery
+// @state-input mobile-sessions | Changing pairing replaces the active account and hub scope
+import { acceptPlugins, type PluginsDocument } from '@workspace/client-core/plugins';
 import { create } from 'zustand';
-import { setClientScope } from '../../../web/src/lib/clientScope.ts';
-import { basePage, HOME_STACK, type NavStack } from '../app/nav.ts';
+import { setClientScope } from '@workspace/client-core/clientScope';
+import { HOME_STACK, type NavStack } from '../app/nav.ts';
 import type { CloudUser } from '../auth/cloudClient.ts';
 import { getLocale, setLocale, type Locale } from '../i18n/index.ts';
 import {
   applyTerminalProtocolMessage,
+  chatStatus,
   type HubChatState,
   type HubMachineState,
   type HubTerminalRecord,
   type ParsedLayoutWorkspace,
   type PendingApprovalHint,
 } from '../model/workspaces.ts';
-import type { HubPairingRecord, UncertainActionRecord } from '../storage/idb.ts';
+import { activeNamespace, hubScope, samePushTarget } from './pairing.ts';
+import { LOCAL_ACCOUNT_ID, samePairing, type HubPairingRecord, type UncertainActionRecord } from '../storage/idb.ts';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'revoked';
 
@@ -30,7 +37,7 @@ export interface AttentionInboxItem {
    * the Hub the chat was seen up to it. */
   readonly seq?: number;
   readonly terminal?: string;
-  readonly approvalId?: string;
+  readonly approval?: PendingApprovalHint;
   readonly seen: boolean;
   readonly timestamp: number;
 }
@@ -67,15 +74,18 @@ export interface MobileAppState {
   account: CloudUser | null;
   pairings: readonly HubPairingRecord[];
   activeHubId: string | null;
+  activePairingKey: string | null;
   connectionStatus: ConnectionStatus;
   transportKind: 'rtc' | 'wss' | null;
   noiseVerified: boolean;
   leaseExpiresAt: number | null;
   syncing: boolean;
+  inboxPending: boolean;
   /** Error text from the last hub sync read failure (cleared on retry/success or hub switch). */
   syncError: string | null;
 
   // Live Hub data (strictly cleared on Hub / Account switch)
+  plugins: PluginsDocument | undefined;
   machines: readonly HubMachineState[];
   layouts: Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>;
   /** The ready machines on which no terminal core runs, as the layout's
@@ -87,14 +97,6 @@ export interface MobileAppState {
   pendingApprovals: Readonly<Record<string, PendingApprovalHint>>;
   locallySeenIds: readonly string[];
 
-  // The chat and the terminal shown last (the page of the stack's).
-  selectedChatId: string | null;
-  selectedChatMachineId: string | null;
-  selectedTerminalId: string | null;
-  selectedTerminalMachineId: string | null;
-
-  // Legacy/override inbox list (merged with derived live inbox)
-  inbox: readonly AttentionInboxItem[];
   liveBanner: LiveNotificationBanner | null;
   /** What was just done that the app can put back, with its Undo
    * (ui/Notices.tsx `UndoNotice`); the active Hub's only. */
@@ -105,30 +107,26 @@ export interface MobileAppState {
    * named: its Hub is not paired here, or its Cloud account not signed in. */
   hubsNote: 'notPaired' | 'signIn' | null;
   /** The code with which each Hub refused this phone's push target (its
-   * notifications do not reach the phone), by Hub. */
+   * notifications do not reach the phone), by pairing namespace. */
   pushRefusals: Readonly<Record<string, string>>;
-  /** The user's levels on the active Hub as it told them when the phone
-   * connected (`hub.info`'s capabilities): the Hub's own and each
-   * machine's; null until told. Below operate the phone only observes. */
-  levels: HubLevels | null;
-
   /** The language: 'auto' follows the browser's. */
   setLocaleChoice: (choice: string) => void;
   setNav: (stack: NavStack) => void;
-  setAccount: (account: CloudUser | null) => void;
+  setAccount: (account: CloudUser | null, mode?: 'restore') => void;
   setPairings: (pairings: readonly HubPairingRecord[]) => void;
-  setActiveHub: (hubId: string | null) => void;
+  setActiveHub: (hubId: string | null, pairingKey?: string) => void;
   setConnection: (patch: {
     status: ConnectionStatus;
+    statusMessage?: string | null;
     transportKind?: 'rtc' | 'wss' | null;
     noiseVerified?: boolean;
     leaseExpiresAt?: number | null;
   }) => void;
   setSyncing: (syncing: boolean) => void;
   setSyncError: (err: string | null) => void;
+  applyPlugins: (raw: unknown) => void;
 
-  setMachines: (machines: readonly HubMachineState[]) => void;
-  upsertMachine: (machine: HubMachineState) => void;
+  setMachines: (machines: readonly HubMachineState[], retired: ReadonlySet<string>) => void;
   setMachineLayout: (machineId: string, workspaces: readonly ParsedLayoutWorkspace[]) => void;
   /** Records whether a terminal core runs on the machine (its layout read,
    * or `no_core`). */
@@ -149,27 +147,28 @@ export interface MobileAppState {
   applyMachineChatStates: (machineId: string, states: readonly HubChatState[], full: boolean) => void;
   setPendingApproval: (machineId: string, chatId: string, hint: PendingApprovalHint | null) => void;
 
-  setInbox: (items: readonly AttentionInboxItem[]) => void;
   markInboxSeenLocal: (id: string) => void;
   setLiveBanner: (banner: LiveNotificationBanner | null) => void;
   /** Says what was done, with its Undo; null takes it away. */
   showUndo: (notice: Omit<UndoNotice, 'id'> | null) => void;
 
-  selectChat: (chatId: string | null, machineId?: string | null) => void;
-
-  selectTerminal: (terminalId: string | null, machineId?: string | null) => void;
   setUncertainActions: (items: readonly UncertainActionRecord[]) => void;
   setStatusMessage: (msg: string | null) => void;
   setHubsNote: (note: 'notPaired' | 'signIn' | null) => void;
   /** A Hub refused the push target (code), or took it (null). */
-  setPushRefusal: (hubId: string, code: string | null) => void;
-  setLevels: (levels: HubLevels | null) => void;
+  setPushRefusal: (pairing: HubPairingRecord, code: string | null) => void;
   resetNamespaceData: () => void;
+}
+
+function disconnectedHub() {
+  return { ...emptyHubData(), connectionStatus: 'disconnected' as const, transportKind: null, noiseVerified: false, leaseExpiresAt: null };
 }
 
 function emptyHubData() {
   return {
+    plugins: undefined as PluginsDocument | undefined,
     syncing: false,
+    inboxPending: false,
     syncError: null as string | null,
     machines: [] as readonly HubMachineState[],
     layouts: {} as Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>,
@@ -178,46 +177,10 @@ function emptyHubData() {
     chatStates: {} as Readonly<Record<string, Readonly<Record<string, HubChatState>>>>,
     pendingApprovals: {} as Readonly<Record<string, PendingApprovalHint>>,
     locallySeenIds: [] as readonly string[],
-    inbox: [] as readonly AttentionInboxItem[],
     liveBanner: null as LiveNotificationBanner | null,
     undoNotice: null as UndoNotice | null,
-    selectedChatId: null as string | null,
-    selectedChatMachineId: null as string | null,
-    selectedTerminalId: null as string | null,
-    selectedTerminalMachineId: null as string | null,
     uncertainActions: [] as readonly UncertainActionRecord[],
-    levels: null as HubLevels | null,
   };
-}
-
-/** The user's level on the Hub and on each of its machines ("view",
- * "operate", "admin"; null: none). */
-export interface HubLevels {
-  readonly hub: string | null;
-  readonly machines: Readonly<Record<string, string | null>>;
-}
-
-/** Whether the user only observes machine m (its level, else the Hub's, is
- * view): nothing it sends there would be taken. Unknown levels do not. */
-export function observesOnly(levels: HubLevels | null, m: string): boolean {
-  if (!levels) return false;
-  const level = m in levels.machines ? levels.machines[m] : levels.hub;
-  return level === 'view';
-}
-
-/** The levels a Hub's config (`GET /api/backend/config`) tells. */
-export function levelsOfConfig(config: unknown): HubLevels | null {
-  if (!config || typeof config !== 'object') return null;
-  const c = config as { level?: unknown; capabilities?: { level?: unknown; machines?: unknown } };
-  const str = (v: unknown) => (typeof v === 'string' ? v : null);
-  const machines: Record<string, string | null> = {};
-  const raw = c.capabilities?.machines;
-  if (raw && typeof raw === 'object') {
-    for (const [id, cap] of Object.entries(raw as Record<string, unknown>)) {
-      if (cap && typeof cap === 'object') machines[id] = str((cap as { level?: unknown }).level);
-    }
-  }
-  return { hub: str(c.capabilities?.level ?? c.level), machines };
 }
 
 /** A terminal agent's session in its record (docs/features/35-agent-native-view.md). */
@@ -229,6 +192,7 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   account: null,
   pairings: [],
   activeHubId: null,
+  activePairingKey: null,
   connectionStatus: 'disconnected',
   transportKind: null,
   noiseVerified: false,
@@ -242,42 +206,43 @@ export const useMobileStore = create<MobileAppState>((set) => ({
     set({ locale: setLocale(choice) });
   },
   setNav(stack) {
-    const page = basePage(stack);
-    set({
-      nav: stack,
-      ...(page.page === 'chat' ? { selectedChatId: page.chatId, selectedChatMachineId: page.machineId } : {}),
-      ...(page.page === 'terminal' ? { selectedTerminalId: page.terminal, selectedTerminalMachineId: page.machineId } : {}),
-    });
+    set({ nav: stack });
   },
-  setAccount(account) {
-    set({
-      account,
-      pairings: [],
-      activeHubId: null,
-      connectionStatus: 'disconnected',
-      transportKind: null,
-      noiseVerified: false,
-      leaseExpiresAt: null,
-      ...emptyHubData(),
+  setAccount(account, mode) {
+    set((s) => {
+      // Restoring a Cloud cookie can finish after a direct Hub is already in
+      // use. Keep that local workspace and retire all previous Cloud routes.
+      if (mode === 'restore' && account && activeNamespace(s)?.accountId === LOCAL_ACCOUNT_ID) {
+        return { account, pushRefusals: {}, pairings: s.pairings.filter((p) => p.accountId === LOCAL_ACCOUNT_ID) };
+      }
+      return { account, pushRefusals: {}, pairings: [], activeHubId: null, activePairingKey: null, ...disconnectedHub() };
     });
   },
   setPairings(pairings) {
-    set({ pairings });
+    set((s) => {
+      const pushRefusals: Record<string, string> = {};
+      for (const p of pairings) {
+        const refusal = s.pushRefusals[p.nsKey];
+        if (refusal && s.pairings.some((old) => samePushTarget(old, p))) pushRefusals[p.nsKey] = refusal;
+      }
+      const before = activeNamespace(s);
+      const after = activeNamespace({ ...s, pairings });
+      // Never show an old session's workspace under a replacement's key.
+      if (before && (!after || !samePairing(before, after))) return { pairings, pushRefusals, ...disconnectedHub() };
+      return { pairings, pushRefusals, activePairingKey: after?.nsKey ?? s.activePairingKey };
+    });
   },
-  setActiveHub(hubId) {
-    set({
-      activeHubId: hubId,
-      // Strictly clear in-memory Hub workspace state when switching Hubs (PLAN.md §8.4).
-      ...emptyHubData(),
-      connectionStatus: 'disconnected',
-      transportKind: null,
-      noiseVerified: false,
-      leaseExpiresAt: null,
+  setActiveHub(hubId, pairingKey) {
+    set((s) => {
+      const selection = { activeHubId: hubId, activePairingKey: pairingKey ?? null };
+      const pairing = activeNamespace({ ...s, ...selection });
+      return { ...selection, activePairingKey: pairing?.nsKey ?? selection.activePairingKey, ...disconnectedHub() };
     });
   },
   setConnection(patch) {
     set((s) => ({
       connectionStatus: patch.status,
+      statusMessage: patch.statusMessage !== undefined ? patch.statusMessage : s.statusMessage,
       transportKind: patch.transportKind !== undefined ? patch.transportKind : s.transportKind,
       noiseVerified: patch.noiseVerified !== undefined ? patch.noiseVerified : s.noiseVerified,
       leaseExpiresAt: patch.leaseExpiresAt !== undefined ? patch.leaseExpiresAt : s.leaseExpiresAt,
@@ -289,18 +254,25 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   setSyncError(syncError) {
     set({ syncError });
   },
-
-  setMachines(machines) {
-    set({ machines });
-  },
-  upsertMachine(machine) {
+  applyPlugins(raw) {
     set((s) => {
-      const idx = s.machines.findIndex((m) => m.id === machine.id);
-      if (idx < 0) return { machines: [...s.machines, machine] };
-      const next = [...s.machines];
-      next[idx] = machine;
-      return { machines: next };
+      const plugins = acceptPlugins(s.plugins, raw, s.activeHubId ?? undefined);
+      return plugins === s.plugins ? s : { plugins };
     });
+  },
+
+  setMachines(machines, retired) {
+    if (!retired.size) return set({ machines });
+    const keep = <T>(rows: Readonly<Record<string, T>>) => Object.fromEntries(Object.entries(rows).filter(([id]) => !retired.has(id)));
+    set((s) => ({
+      machines,
+      layouts: keep(s.layouts),
+      coreless: keep(s.coreless),
+      chatStates: keep(s.chatStates),
+      terminalRecords: keep(s.terminalRecords),
+      pendingApprovals: Object.fromEntries(Object.entries(s.pendingApprovals).filter(([key]) => !retired.has(key.split(':', 1)[0]!))),
+      locallySeenIds: s.locallySeenIds.filter((key) => !retired.has(key.split(':', 2)[1] ?? '')),
+    }));
   },
   setMachineLayout(machineId, workspaces) {
     set((s) => ({ layouts: { ...s.layouts, [machineId]: workspaces } }));
@@ -377,6 +349,27 @@ export const useMobileStore = create<MobileAppState>((set) => ({
           nextMachine[st.id] = st;
         }
       }
+      // A snapshot can skip an entire transition. Drop the old permission
+      // in the same publication, preserving a newer live event already received.
+      let approvals: Record<string, PendingApprovalHint> | undefined;
+      const prefix = sessionKey(machineId, '');
+      const changed = full ? null : new Set(states.map((row) => row.id));
+      for (const [key, hint] of Object.entries(s.pendingApprovals)) {
+        if (!key.startsWith(prefix)) continue;
+        const id = key.slice(prefix.length);
+        const st = nextMachine[id];
+        if (changed && !changed.has(id)) continue;
+        const previous = s.chatStates[machineId]?.[id]?.seq;
+        if (
+          st &&
+          !st.archived &&
+          chatStatus(st) === 'blocked' &&
+          (!previous || previous === st.seq || !st.seq || (hint.seq ?? 0) >= st.seq)
+        )
+          continue;
+        approvals ??= { ...s.pendingApprovals };
+        delete approvals[key];
+      }
       // Clear local seen override if a chat transitioned back to unread/done with a newer seq.
       const nextSeen = s.locallySeenIds.filter((id) => {
         const prefix = `chat:${machineId}:`;
@@ -388,6 +381,7 @@ export const useMobileStore = create<MobileAppState>((set) => ({
       return {
         chatStates: { ...s.chatStates, [machineId]: nextMachine },
         locallySeenIds: nextSeen,
+        pendingApprovals: approvals ?? s.pendingApprovals,
       };
     });
   },
@@ -395,18 +389,14 @@ export const useMobileStore = create<MobileAppState>((set) => ({
     set((s) => {
       const key = sessionKey(machineId, chatId);
       const next = { ...s.pendingApprovals };
-      if (hint) next[key] = hint;
+      if (hint && !s.chatStates[machineId]?.[chatId]?.handedOverTo) next[key] = hint;
       else delete next[key];
       return { pendingApprovals: next };
     });
   },
 
-  setInbox(items) {
-    set({ inbox: items });
-  },
   markInboxSeenLocal(id) {
     set((s) => ({
-      inbox: s.inbox.map((item) => (item.id === id ? { ...item, seen: true } : item)),
       locallySeenIds: s.locallySeenIds.includes(id) ? s.locallySeenIds : [...s.locallySeenIds, id],
     }));
   },
@@ -417,60 +407,45 @@ export const useMobileStore = create<MobileAppState>((set) => ({
     set({ undoNotice: notice ? { ...notice, id: ++undoSeq } : null });
   },
 
-  selectChat(chatId, machineId) {
-    set((s) => ({
-      selectedChatId: chatId,
-      selectedChatMachineId: machineId !== undefined ? machineId : chatId ? s.selectedChatMachineId : null,
-    }));
-  },
-  selectTerminal(terminalId, machineId) {
-    set((s) => ({
-      selectedTerminalId: terminalId,
-      selectedTerminalMachineId: machineId !== undefined ? machineId : terminalId ? s.selectedTerminalMachineId : null,
-    }));
-  },
   setUncertainActions(items) {
     set({ uncertainActions: items });
   },
   setHubsNote(note) {
     set({ hubsNote: note });
   },
-  setPushRefusal(hubId, code) {
+  setPushRefusal(pairing, code) {
     set((s) => {
-      if ((s.pushRefusals[hubId] ?? null) === code) return {};
+      const active = activeNamespace(s);
+      const key = pairing.nsKey;
+      if (!active || !samePushTarget(active, pairing) || (s.pushRefusals[key] ?? null) === code) return s;
       const next = { ...s.pushRefusals };
-      if (code) next[hubId] = code;
-      else delete next[hubId];
+      if (code) next[key] = code;
+      else delete next[key];
       return { pushRefusals: next };
     });
-  },
-  setLevels(levels) {
-    set({ levels });
   },
   setStatusMessage(msg) {
     set({ statusMessage: msg });
   },
   resetNamespaceData() {
-    set(emptyHubData());
+    set({ ...emptyHubData(), pushRefusals: {} });
   },
 }));
 
-/** The scope of a hub's machines, terminals and chats (its account's and its
- * own id): what the web UI's modules keep on this phone by their ids (the
- * preview's forms, the composers' drafts and inputs, reading positions,
- * web/src/lib/clientScope.ts), since another hub may have the same ids. */
-export function hubScope(accountId: string, hubId: string): string {
-  return `${accountId}/${hubId}`;
-}
-
-/** The scope of the hub shown, '' for none. */
-function activeScope(s: MobileAppState): string {
-  if (!s.activeHubId) return '';
-  const accountId = s.pairings.find((p) => p.hubId === s.activeHubId)?.accountId ?? s.account?.id;
-  return accountId ? hubScope(accountId, s.activeHubId) : '';
+export function activeScope(s: MobileAppState) {
+  const pairing = activeNamespace(s);
+  return pairing ? hubScope(pairing) : '';
 }
 
 // Set before the pages of the hub switched to draw (a store's listeners run
 // as it changes, before React draws again).
 setClientScope(activeScope(useMobileStore.getState()));
-useMobileStore.subscribe((s) => setClientScope(activeScope(s)));
+useMobileStore.subscribe((next, previous) => {
+  if (
+    next.activeHubId !== previous.activeHubId ||
+    next.activePairingKey !== previous.activePairingKey ||
+    next.account !== previous.account ||
+    next.pairings !== previous.pairings
+  )
+    setClientScope(activeScope(next));
+});

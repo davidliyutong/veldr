@@ -1,0 +1,667 @@
+/* ---------- workspace ---------- */
+.workspace {
+  grid-area: main;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.workspace.empty,
+.workspace-body.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+/* A workspace without tabs: what it is and how to start. */
+.empty-state {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--fg-dim);
+}
+.empty-state button {
+  padding: 4px 14px;
+}
+/* Where the panes would be, nothing yet (the kit's EmptyState, centered):
+   no workspace, no open terminal, the machine not connected yet. */
+.workspace-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+}
+/* The tab bar is one line as tall as a header by default: the tabs that
+   do not fit scroll sideways in their strip (the wheel too), which gives
+   way before New Tab and All Tabs at its end; All Tabs lists them all. One
+   row is as tall as an icon button. With layout.wrapTabs (data-wrap) they
+   wrap onto rows of that height instead, the bar growing with them, and
+   New Tab follows the last tab in the strip. */
+.tabbar {
+  --tab-row: var(--ctl);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--h-header);
+  padding: calc((var(--h-header) - 1px - var(--tab-row)) / 2) 4px calc((var(--h-header) - 1px - var(--tab-row)) / 2) 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--ds-color-tab-bar);
+  flex: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.tabbar-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1000 auto;
+  min-width: min(6rem, 30%);
+  height: var(--tab-row);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.tabbar-tabs::-webkit-scrollbar {
+  display: none;
+}
+/* The tab list draws no box: its tabs are the strip's items, so that New
+   Tab can follow the last of them in a wrapped strip. */
+.tabs-list {
+  display: contents;
+}
+.tabs-list > .tab {
+  flex: none;
+}
+/* Wrapped (ui-flow): the strip takes the bar's width and as many rows as
+   its tabs need; the toggle and the buttons stay on the first row. */
+.tabbar[data-wrap] {
+  height: auto;
+  min-height: var(--h-header);
+  align-items: flex-start;
+}
+.tabbar[data-wrap] .tabbar-tabs {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+  row-gap: 2px;
+  overflow: visible;
+}
+/* New Tab and its kinds after the last tab (in the strip when it wraps);
+   All Tabs, or the bar of the tabs selected together, at the bar's end. */
+.tabbar-new,
+.tabbar-end {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+.tabbar-end {
+  margin-left: auto;
+}
+/* In a wrapped strip, as far from the last tab as the bar's gap. */
+.tabbar-tabs > .tabbar-new {
+  margin-left: calc(8px - 2px);
+}
+.tabbar-selection {
+  flex: 0 1 auto;
+  min-height: 0;
+  margin-left: auto;
+  padding: 0;
+}
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--tab-row);
+  max-width: 100%;
+  padding: 0 4px 0 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+/* A long label is cut so that one tab cannot take a whole row; the tooltip
+   has it in full. */
+.tab-label {
+  max-width: 16em;
+}
+/* A tab of terminals the user has not named: its position, a short number,
+   before the program in front. */
+.tab-num {
+  flex: none;
+  min-width: 1.4ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.tab:hover {
+  background: var(--bg-2);
+}
+/* The settings tab (Workspace.tsx SettingsTabItem): the page's own, after
+   the layout's; its short label is never cut. */
+.settings-tab {
+  flex: none;
+}
+/* The active tab: its own background, an outline and a bar under it, so
+   it stands out of the bar by more than its color. */
+.tab.active {
+  background: var(--ds-color-tab-active);
+  color: var(--fg);
+  box-shadow:
+    inset 0 0 0 1px var(--line-2),
+    inset 0 -2px 0 var(--accent);
+}
+.tab-close,
+.tab-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  min-height: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--fg-mute);
+  padding: 0;
+  visibility: hidden;
+}
+.tab-close .lucide,
+.tab-pin .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.tab-close:hover {
+  color: var(--fg);
+  background: var(--line);
+}
+/* A pinned tab shows its pin, a mark and not a button, where others have
+   ×, and a gap parts the pinned tabs from the others. */
+.tab-pin {
+  visibility: visible;
+}
+.tab.pinned + .tab:not(.pinned) {
+  margin-left: 6px;
+}
+.tab:hover .tab-close,
+.tab.active .tab-close,
+.tab.multi .tab-close,
+.tab:focus-visible .tab-close {
+  visibility: visible;
+}
+/* Tabs selected together (workbench/multiSelect.ts): the accent's tint and ring. */
+.tab.multi:not(.active) {
+  background: var(--accent-soft);
+  color: var(--fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.tab.multi.active {
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    inset 0 -2px 0 var(--accent);
+}
+/* The tab a swipe under way picked (swipe.ts), and the note under the bar. */
+.tab.swipe-pick {
+  color: var(--fg);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.tab.swipe-pick.active {
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    inset 0 -2px 0 var(--accent);
+}
+.tab-switcher-anchor {
+  position: relative;
+  height: 0;
+  z-index: var(--ds-layer-popover);
+}
+.tab-switcher {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100% - 24px);
+  padding: 6px 12px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 8px 24px var(--shadow);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateX(-50%);
+  animation: tab-switcher-in 90ms ease-out;
+}
+@keyframes tab-switcher-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+}
+.tab-switcher-at {
+  color: var(--fg-dim);
+}
+.tab-switcher-name {
+  min-width: 0;
+  max-width: 24em;
+  color: var(--fg);
+  font-weight: 600;
+}
+.tab-switcher-hint {
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+}
+:root[data-motion='reduced'] .tab-switcher {
+  animation: none;
+}
+/* A tab of VS Code, a chat, or a preview alone: its mark before its name. */
+.tab-kind.lucide,
+.tab-kind.ai-logo {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-right: -2px;
+}
+/* A plugin tab indicator dot (e.g. a Browser tab's identity profile color). */
+.tab-profile-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+/* A tab of several panes: a small split mark (the count is in its tooltip). */
+.tab-split.lucide {
+  width: 0.95rem;
+  height: 0.95rem;
+  color: var(--fg-mute);
+  margin: 0 -2px;
+}
+/* A muted tab or workspace: no sounds, notifications, or badges. */
+.tab-muted.lucide,
+.ws-muted.lucide {
+  width: 0.85rem;
+  height: 0.85rem;
+  color: var(--fg-mute);
+  flex: none;
+}
+/* Generic workspace indicators contributed by plugins (WorkspaceIndicatorDef). */
+.ws-indicator.lucide {
+  width: 0.85rem;
+  height: 0.85rem;
+  color: var(--accent);
+  flex: none;
+}
+.ws-indicator.lucide.accent {
+  color: var(--accent);
+}
+.ws-indicator.lucide.muted {
+  color: var(--fg-mute);
+}
+/* A preview pane's title (a file shown by a single click, replaced by the
+   next one), as VS Code's preview editors. */
+.is-preview {
+  font-style: italic;
+}
+/* The title of a pane whose file is gone (deleted or moved away), as VS
+   Code marks the editors of deleted files. */
+.is-gone {
+  text-decoration: line-through;
+}
+.tab .inline-edit {
+  width: 10em;
+  padding: 0 4px;
+}
+.pane-actions button:disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+.workspace-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+/* The selected tab's panes, each placed by its share of the split tree
+ * (Workspace.tsx): a header above a terminal. */
+.tab-panes {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+/* Opaque backdrop behind panes when neither a see-through window material nor
+   the shared WebGL2 canvas layer is active. */
+:root:not([data-material]):not([data-term-layer='shared']) .tab-panes {
+  background: var(--bg);
+}
+/* Under the settings tab: mounted, not shown (its slots take VS Code's and
+   the browser's windows off screen). */
+.tab-panes[hidden] {
+  display: none;
+}
+.pane {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  /* Style containment only. Layout or paint containment would make each
+     pane a stacking context and the containing block of fixed elements:
+     Monaco's hover and suggest widgets, fixed by window coordinates, would
+     land off by the pane's offset and be cut at the pane's edges (paint).
+     Panes not shown skip rendering (.pane.kept). */
+  contain: style;
+}
+/* A terminal or pane kept while another tab is shown (keptPanes.ts): mounted
+   and attached, skipped by layout/paint via content-visibility and out of the
+   pointer's way. Animations inside hidden/kept panes pause. */
+.pane.kept {
+  content-visibility: hidden;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pane.kept *,
+.tab-panes[hidden] * {
+  animation-play-state: paused !important;
+}
+.pane > .pane-header {
+  border-top: 2px solid transparent;
+}
+.pane.focused > .pane-header {
+  border-top-color: var(--accent);
+}
+/* Explicit 1px interior separator between split siblings (core/pixelLayout.ts). */
+.split-divider {
+  position: absolute;
+  z-index: 1;
+  background: var(--line);
+  pointer-events: none;
+}
+/* A split's handle: dragged, it sets the split's ratio. */
+.split-handle {
+  position: absolute;
+  z-index: 4;
+}
+.split-handle.h {
+  left: var(--split-pos);
+  width: 7px;
+  margin-left: -3px;
+  cursor: col-resize;
+}
+.split-handle.v {
+  top: var(--split-pos);
+  height: 7px;
+  margin-top: -3px;
+  cursor: row-resize;
+}
+.split-handle:hover,
+.split-handle.dragging {
+  background: var(--accent-soft);
+}
+/* Shared WebGL2 canvas layered behind pane DOM (one per window, vt/sharedCanvas.ts).
+ * Transparent terminal interiors expose the composited terminal FBOs below. */
+.term-shared-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-term-layer='shared'] #root {
+  position: relative;
+  background: transparent;
+}
+:root[data-term-layer='shared'] .tab-panes {
+  background: transparent;
+}
+:root[data-term-layer='shared'] .term-host[data-renderer='webgl'] {
+  background: transparent;
+}
+.term-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.term-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1em;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  z-index: -1;
+  caret-color: transparent;
+}
+/* An input method's text being composed, at the cursor (vt/pane.ts). */
+.term-compose {
+  position: absolute;
+  display: none;
+  white-space: pre;
+  pointer-events: none;
+  text-decoration: underline;
+  z-index: 3;
+}
+.pane-held {
+  flex: none;
+  background: var(--bg-1);
+  color: var(--fg-dim);
+  padding: 4px 10px;
+  font-size: var(--fs-md);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pane-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  /* A toolbar (.toolbar's height), its buttons icon buttons. */
+  height: var(--h-toolbar);
+  box-sizing: border-box;
+  padding: 0 4px 0 10px;
+  font-size: var(--fs-md);
+  line-height: 1;
+  background: var(--bg-1);
+  color: var(--fg-dim);
+  user-select: none;
+  z-index: 1;
+  container-type: inline-size;
+}
+/* The title gives way before the buttons fold (its shrink, weighed by its
+   width, against the toolbar's 1); the folder takes what is left and goes
+   first (its basis is 0). */
+.pane-header .pane-title {
+  flex: 0 6 auto;
+  min-width: 0;
+}
+.pane-header .pane-actions {
+  margin-left: auto;
+}
+.pane-header.draggable {
+  cursor: grab;
+}
+.pane-header.focused {
+  color: var(--fg);
+}
+/* What a pane other than a terminal is: VS Code's mark, a chat's agent logo, a preview's eye. */
+.pane-kind.lucide,
+.pane-kind.ai-logo {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-right: -2px;
+}
+.pane-title.editable {
+  cursor: text;
+  border-radius: var(--radius-sm);
+  padding: 1px 3px;
+  margin: 0 -3px;
+}
+.pane-title.editable:hover {
+  background: var(--bg-3);
+  color: var(--fg);
+}
+.pane-title-edit {
+  width: 14em;
+  max-width: 50%;
+  padding: 1px 4px;
+}
+.pane-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40%;
+}
+.pane-agent {
+  color: var(--accent);
+}
+.pane-header .chat-agent {
+  flex: none;
+  font-weight: 600;
+  color: var(--fg);
+}
+.pane-header .chat-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  padding: 0 4px;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+/* A side chat's pill (`/btw`): a button back to the chat it is of, without
+   a button's height and line height, so its badge is centered in the
+   header like the chat's state. */
+.pane-header .chat-side-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  line-height: 1;
+}
+.pane-header button.chat-side-pill {
+  cursor: pointer;
+}
+.pane-header .chat-side-pill > .ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pane-header .chat-side-pill .lucide {
+  width: 12px;
+  height: 12px;
+}
+.pane-header .chat-state ~ .pane-actions {
+  margin-left: 0;
+}
+.pane-cwd {
+  color: var(--fg-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+  min-width: 0;
+  flex: 1;
+}
+.pane-cwd > bdi {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+/* A terminal's plugin's buttons, an item of its header's toolbar
+   (PaneHeader.tsx terminalHeaderItems), as large as every toolbar's; not
+   the controls a pane's content puts in its toolbar (ui/PaneHeaderSlot.tsx),
+   which are drawn as they are. Nothing drawn when it has none. */
+.pane-plugin-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.ui-action-custom:has(> .pane-plugin-buttons:empty) {
+  display: none;
+}
+.pane-plugin-buttons button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl);
+  height: var(--ctl);
+  min-height: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--fg-dim);
+}
+.pane-plugin-buttons .lucide {
+  width: var(--ic);
+  height: var(--ic);
+}
+@media (hover: hover) {
+  .pane-plugin-buttons button:hover {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
+}
+/* With several panes, only the focused one and the one pointed at show
+   their buttons, the plugins' too, so the keyboard's pane stands out; a
+   program window that wants attention stays visible. */
+.tab-panes:not(.alone) .pane:not(.focused):not(:hover) .pane-actions :is(button:not(.attention), .sep) {
+  visibility: hidden;
+}
+.pane-actions .sep {
+  width: 1px;
+  height: 1.1rem;
+  background: var(--line-2);
+  margin: 0 3px;
+}
+/* The toolbar (PaneActions, the kit's ActionBar) folds its buttons by
+   priority as the header narrows (a chat's actions are its items too). The
+   texts beside it go by the header's width: the agent's name, then a chat's
+   state. */
+@container (max-width: 26rem) {
+  .pane-header .pane-agent,
+  .pane-header .chat-agent {
+    display: none;
+  }
+}
+@container (max-width: 18rem) {
+  .pane-header .chat-state {
+    display: none;
+  }
+  .pane-header .chat-state ~ .pane-actions {
+    margin-left: auto;
+  }
+}
+@container (max-width: 9rem) {
+  .pane-header .pane-title,
+  .pane-header .pane-title-edit,
+  .pane-header .pane-kind {
+    display: none;
+  }
+}

@@ -28,8 +28,8 @@ import {
 import { pairDuplex } from '../../../../backend/shared/proto/yamux.ts';
 import { Session } from '../../../../backend/kernel/machines/transport/session.ts';
 import { machineOf } from '../../../../backend/machine/testing.ts';
-import { pickEnv } from '../../../../backend/features/gui/state.ts';
-import { machineAgent } from '../../../../backend/features/gui/agent.ts';
+import { pickEnv } from '../../../../plugins/gui/hub/state.ts';
+import { machineAgent } from '../../../../plugins/gui/hub/agent.ts';
 import { withoutForeignRuntimeVars } from '../../../../backend/shared/lib/bunenv.ts';
 
 const home = process.env.HOME!;

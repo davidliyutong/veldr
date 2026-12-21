@@ -1,3 +1,5 @@
+// @state mobile-terminal-font | Client, machine and terminal | hub removal | use the default size | forget zoom for this hub | Local pinch gesture
+// @state-input client-scope | Forget only entries for the removed account and hub
 // How the terminal page shown draws its terminal, which its menu changes
 // (ui/SessionMenu.tsx) and its screen follows (ui/TerminalScreen.tsx): shown
 // whole at the size another client gave it (the default), or sized by the
@@ -5,7 +7,10 @@
 // Also remembers per-terminal pinch-zoom text size in memory (bounded LRU,
 // scoped per Hub and cleared on Hub removal).
 import { create } from 'zustand';
-import { inClientScope, onForgetClientScope, scopedKey } from '../../../web/src/lib/clientScope.ts';
+import { inClientScope, onForgetClientScope, scopedKey } from '@workspace/client-core/clientScope';
+import { sessionKey } from '../state/mobileStore.ts';
+
+export const terminalViewKey = (machineId: string, terminal: string) => scopedKey(sessionKey(machineId, terminal));
 
 export interface TerminalViewState {
   /** The terminals the phone sizes, by session key (machine and terminal). */
@@ -37,7 +42,7 @@ onForgetClientScope((scope) => {
 
 /** The pinch-zoom text size kept for a terminal in the active Hub's scope, or null. */
 export function getRememberedTerminalFont(machineId: string, terminal: string): number | null {
-  const k = scopedKey(`${machineId}:${terminal}`);
+  const k = terminalViewKey(machineId, terminal);
   const v = userFonts.get(k);
   if (v === undefined) return null;
   userFonts.delete(k);
@@ -47,7 +52,7 @@ export function getRememberedTerminalFont(machineId: string, terminal: string): 
 
 /** Keeps the pinch-zoom text size for a terminal in the active Hub's scope (bounded LRU). */
 export function setRememberedTerminalFont(machineId: string, terminal: string, font: number | null): void {
-  const k = scopedKey(`${machineId}:${terminal}`);
+  const k = terminalViewKey(machineId, terminal);
   userFonts.delete(k);
   if (font === null || !Number.isFinite(font) || font <= 0) return;
   userFonts.set(k, font);

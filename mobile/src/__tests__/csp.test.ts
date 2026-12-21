@@ -1,6 +1,6 @@
 // The Content-Security-Policy the static PWA is served with
 // (mobile/public/_headers, SECURITY.md): scripts of its own origin, and
-// compiling WebAssembly (the terminal emulator, web/src/vt) but no eval nor
+// compiling WebAssembly (the terminal emulator, packages/terminal/src/vt) but no eval nor
 // inline script; stylesheets of its own origin, and inline style attributes
 // (KaTeX's formulas lay out with them) but no inline style elements.
 import { readFileSync } from 'node:fs';

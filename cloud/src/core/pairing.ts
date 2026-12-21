@@ -1,4 +1,5 @@
-import { PAIR_POP_DOMAIN } from '../brand';
+import { buildPairingPopMessage } from '../../../backend/shared/cloud/pairing';
+export { buildPairingPopMessage };
 import type { SqlBatchStatement } from '../db/adapter';
 import {
   CloudError,
@@ -15,6 +16,7 @@ import {
   type DeviceRegistration,
   getDeviceById,
   registerDeviceStatement,
+  requireActiveOwnedDevice,
   sanitizeDeviceName,
   validateDeviceClass,
   validateDeviceRegistration,
@@ -27,6 +29,7 @@ import { getHubById, validateEndpoints } from './directory';
 export const MAX_PAIRING_TTL_MS = 5 * 60_000;
 
 interface PairingSessionRow {
+  directory_window: string | null;
   id: string;
   hub_id: string;
   account_id: string;
@@ -64,6 +67,7 @@ export interface QrPairingPayload {
 export function mapPairingRow(row: PairingSessionRow): PairingSessionRecord {
   return {
     id: row.id,
+    ...(row.directory_window ? { directoryWindow: row.directory_window } : {}),
     hubId: row.hub_id,
     accountId: row.account_id,
     hubPubkey: row.hub_pubkey,
@@ -87,20 +91,6 @@ export function mapPairingRow(row: PairingSessionRow): PairingSessionRecord {
 }
 
 /**
- * Canonical domain-separated Proof-of-Possession message signed by the scanning
- * device to prove possession of its private key and bind both peer public keys.
- */
-export function buildPairingPopMessage(input: {
-  sessionId: string;
-  hubId: string;
-  hubPubkey: string;
-  devicePubkey: string;
-  challenge: string;
-}): string {
-  return [PAIR_POP_DOMAIN, input.sessionId, input.hubId, input.hubPubkey, input.devicePubkey, input.challenge].join('\n');
-}
-
-/**
  * Creates a one-time QR pairing session for a Hub with a strict 5-minute max TTL.
  */
 export async function createPairingSession(
@@ -108,6 +98,7 @@ export async function createPairingSession(
   input: {
     accountId: string;
     hubId: string;
+    directory?: boolean;
     ttlMs?: number;
     directEndpoints?: EndpointCandidate[];
   },
@@ -125,8 +116,15 @@ export async function createPairingSession(
     throw new CloudError(400, 'invalid_ttl', 'ttlMs must be positive');
   }
   const effectiveTtlMs = Math.min(input.ttlMs ?? MAX_PAIRING_TTL_MS, MAX_PAIRING_TTL_MS);
-  const expiresAt = now + effectiveTtlMs;
-  const directEndpoints = input.directEndpoints ? validateEndpoints(input.directEndpoints) : undefined;
+  const window = input.directory
+    ? await ctx.db.first<{ window_id: string; window_expires: number }>(
+        'SELECT window_id,window_expires FROM hub_registrations WHERE hub_id=? AND account_id=? AND window_id IS NOT NULL AND window_expires>?',
+        [hub.hubId, input.accountId, now],
+      )
+    : null;
+  if (input.directory && (!hub.published || !window)) throw new CloudError(409, 'pairing_window_closed', 'Open pairing on the Hub first');
+  const expiresAt = Math.min(now + effectiveTtlMs, window?.window_expires ?? Infinity);
+  const directEndpoints = input.directory ? hub.endpoints : input.directEndpoints ? validateEndpoints(input.directEndpoints) : undefined;
 
   const id = randomId('pair');
   const credential = randomToken(32);
@@ -136,9 +134,9 @@ export async function createPairingSession(
   await ctx.db.run(
     `INSERT INTO pairing_sessions (
        id, hub_id, account_id, hub_pubkey, credential_hash, challenge, status,
-       claimed_pop_verified, expires_at, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)`,
-    [id, hub.hubId, input.accountId, hub.hubPubkey, credentialHash, challenge, expiresAt, now],
+       claimed_pop_verified, expires_at, created_at, directory_window
+     ) VALUES (?, ?, ?, ?, ?, ?, 'open', 0, ?, ?, ?)`,
+    [id, hub.hubId, input.accountId, hub.hubPubkey, credentialHash, challenge, expiresAt, now, window?.window_id ?? null],
   );
 
   const row = await ctx.db.first<PairingSessionRow>('SELECT * FROM pairing_sessions WHERE id = ?', [id]);
@@ -238,13 +236,9 @@ export async function claimPairingSession(
   let pushPubkey: string | null = input.pushPubkey ? validatePublicKey(input.pushPubkey, 'push_pubkey') : null;
 
   if (input.deviceId) {
-    const dev = await getDeviceById(ctx.db, input.deviceId);
-    if (!dev || dev.accountId !== input.accountId) {
-      throw new CloudError(404, 'device_not_found', 'Device not found');
-    }
-    if (dev.revokedAt !== null) {
-      throw new CloudError(403, 'device_revoked', 'Revoked devices cannot pair');
-    }
+    const dev = await requireActiveOwnedDevice(ctx.db, input.accountId, input.deviceId, {
+      revokedMessage: 'Revoked devices cannot pair',
+    });
     resolvedDeviceId = dev.id;
     devicePubkey = dev.pubkey;
     signingPubkey = dev.signingPubkey;
@@ -324,13 +318,10 @@ async function confirmableDevice(
   accountId: string,
 ): Promise<{ register?: DeviceRegistration; match: SqlBatchStatement }> {
   if (row.claimed_device_id) {
-    const dev = await getDeviceById(ctx.db, row.claimed_device_id);
-    if (!dev || dev.accountId !== accountId) {
-      throw new CloudError(404, 'device_not_found', 'Claimed device no longer exists');
-    }
-    if (dev.revokedAt !== null) {
-      throw new CloudError(403, 'device_revoked', 'Claimed device has been revoked');
-    }
+    const dev = await requireActiveOwnedDevice(ctx.db, accountId, row.claimed_device_id, {
+      notFoundMessage: 'Claimed device no longer exists',
+      revokedMessage: 'Claimed device has been revoked',
+    });
     return { match: { sql: 'SELECT id FROM devices WHERE id = ? AND account_id = ? AND revoked_at IS NULL', params: [dev.id, accountId] } };
   }
   if (!row.claimed_device_pubkey || !row.claimed_device_class) {
@@ -428,7 +419,10 @@ export async function confirmPairingSession(
   // last one is the only one that ends that, so of concurrent confirmations
   // exactly one transaction writes anything, and a failure anywhere leaves the
   // session claimed, for a retry to confirm it.
-  const claimed = `status = 'claimed' AND claimed_pop_verified = 1 AND confirmed_at IS NULL AND expires_at > ?`;
+  const claimed = `status = 'claimed' AND claimed_pop_verified = 1 AND confirmed_at IS NULL AND expires_at > ?
+    AND (directory_window IS NULL OR EXISTS (SELECT 1 FROM hub_registrations r
+      JOIN hub_directory h ON h.hub_id=r.hub_id
+      WHERE h.published=1 AND r.hub_id=pairing_sessions.hub_id AND r.window_id=pairing_sessions.directory_window))`;
   const stillClaimed: SqlBatchStatement = {
     sql: `EXISTS (SELECT 1 FROM pairing_sessions WHERE id = ? AND account_id = ? AND ${claimed})`,
     params: [row.id, input.accountId, now],
@@ -505,4 +499,49 @@ export async function confirmPairingSession(
       confirmedAt: now,
     },
   };
+}
+
+export async function listDirectoryClaims(ctx: CloudServiceContext, accountId: string, hubId: string, windowId: string) {
+  const rows = await ctx.db.all<PairingSessionRow>(
+    `SELECT p.* FROM pairing_sessions p JOIN hub_registrations r ON p.hub_id=r.hub_id AND p.directory_window=r.window_id
+     WHERE p.account_id=? AND p.hub_id=? AND p.status='claimed' AND p.claimed_pop_verified=1 AND p.expires_at>? AND p.directory_window=?
+     ORDER BY p.claimed_at LIMIT 32`,
+    [accountId, hubId, ctx.now(), windowId],
+  );
+  return rows.map(mapPairingRow);
+}
+
+export async function cancelPairing(ctx: CloudServiceContext, accountId: string, sessionId: string) {
+  const result = await ctx.db.run(
+    "UPDATE pairing_sessions SET status='cancelled' WHERE id=? AND account_id=? AND directory_window IS NOT NULL AND status IN ('open','claimed')",
+    [sessionId, accountId],
+  );
+  if (!result.changes) throw new CloudError(409, 'pairing_changed', 'Pairing already ended');
+}
+
+// Removing a single pairing must never revoke a phone at another hub.
+export async function revokePairing(ctx: CloudServiceContext, accountId: string, hubId: string, deviceId: string, sessionId: string) {
+  const now = ctx.now();
+  const bound = 'hub_id=? AND account_id=? AND device_id=?';
+  const guard = bound + ' AND EXISTS(SELECT 1 FROM hub_device_pairings WHERE ' + bound + ' AND pairing_session_id=?)';
+  const args = [hubId, accountId, deviceId, hubId, accountId, deviceId, sessionId];
+  const result = await ctx.db.batch([
+    { sql: `UPDATE session_leases SET revoked_at=?,updated_at=? WHERE revoked_at IS NULL AND ${guard}`, params: [now, now, ...args] },
+    { sql: `UPDATE signaling_tickets SET redeemed_at=? WHERE redeemed_at IS NULL AND ${guard}`, params: [now, ...args] },
+    { sql: `UPDATE push_subscriptions SET disabled_at=?,updated_at=? WHERE disabled_at IS NULL AND ${guard}`, params: [now, now, ...args] },
+    {
+      // A desktop creates a fresh device per directory pairing. Retire
+      // that key's quota slot only when no other live pairing uses it.
+      sql: `UPDATE devices SET revoked_at=? WHERE account_id=? AND id=? AND device_class='desktop' AND revoked_at IS NULL
+        AND EXISTS(SELECT 1 FROM hub_device_pairings p JOIN pairing_sessions s ON s.id=p.pairing_session_id
+          WHERE p.hub_id=? AND p.device_id=devices.id AND p.pairing_session_id=? AND s.directory_window IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM hub_device_pairings p WHERE p.device_id=devices.id AND p.hub_id<>? AND p.revoked_at IS NULL)`,
+      params: [now, accountId, deviceId, hubId, sessionId, hubId],
+    },
+    {
+      sql: `UPDATE hub_device_pairings SET revoked_at=COALESCE(revoked_at,?) WHERE ${bound} AND pairing_session_id=?`,
+      params: [now, hubId, accountId, deviceId, sessionId],
+    },
+  ]);
+  if (!result.at(-1)?.changes) throw new CloudError(409, 'pairing_changed', 'Pairing changed');
 }

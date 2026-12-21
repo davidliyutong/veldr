@@ -1,5 +1,5 @@
 import { defineConfig } from '@playwright/test';
-import base from './playwright.config';
+import { base } from './playwright.config';
 
 // Drives the real Electron desktop app in deterministic screenshot mode
 // (2000×1141 content area, opaque material, --force-device-scale-factor=1)

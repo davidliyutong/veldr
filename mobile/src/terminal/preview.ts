@@ -1,14 +1,14 @@
 // The coding agent's preview on a terminal's page (docs/features/35-agent-native-view.md,
 // 53-mobile-pwa.md#the-agents-preview): the web UI's terminal preview
-// (web/src/components/terminalPreview, its curtain over the terminal) on the
+// (packages/session-views/src/terminalPreview, its curtain over the terminal) on the
 // phone's answers to what it asks of its client (its host.ts):
 //
 //   - the terminal's record is the one the phone follows (state/mobileStore.ts:
 //     the machine of the page shown is followed, its agent events carry the
-//     session); the phone is never view-only;
+//     session);
 //   - the preview is on where the hub tells the agent's session in the record
 //     (a session, or a status: ambiguous, declined): the hub tells one only
-//     while its agents plugin is on, a setting the phone cannot read;
+//     while its agents plugin is on, so the phone needs no settings request;
 //   - the curtain starts full (the conversation, and the bar that types into
 //     the terminal) where there is something to read or choose (a session, a
 //     session to choose), else folded (cli: the terminal); split only where
@@ -27,23 +27,15 @@
 // phone's operations, set with the curtain (ui/TerminalPreview.tsx). A light
 // module: the page's bar reads the form here before the preview's chunk loads.
 import { useSyncExternalStore } from 'react';
-import registry from '../../../spec/generated/registry.json';
-import { useCurtainForm, pickCurtainForm, type CurtainForm } from '../../../web/src/components/terminalPreview/form.ts';
-import { setTerminalPreviewHost } from '../../../web/src/components/terminalPreview/host.ts';
-import { CurtainMode, useTerminalPreviewState } from '../../../web/src/components/terminalPreview/state.ts';
-import type { TerminalRecord } from '../../../web/src/term/protocol.ts';
+import { agentKind } from '@workspace/client-core/agents';
+import { useCurtainForm, pickCurtainForm, type CurtainForm } from '@workspace/session-views/terminalPreview/form';
+import { setTerminalPreviewHost } from '@workspace/session-views/terminalPreview/host';
+import { CurtainMode, useTerminalPreviewState } from '@workspace/session-views/terminalPreview/state';
+import type { TerminalRecord } from '@workspace/terminal/protocol';
 import { terminalDirectory, type HubTerminalRecord } from '../model/workspaces.ts';
-import { observesOnly, useMobileStore } from '../state/mobileStore.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
 
 export { CurtainMode, pickCurtainForm, type CurtainForm };
-
-/** The agent kinds whose transcript the preview reads (the registry's rows
- * with a transcript, backend/shared/agents/kinds.ts). */
-const TRANSCRIPT_KINDS: ReadonlySet<string> = new Set(
-  ((registry as { agents?: Array<{ id?: string; transcript?: string }> }).agents ?? [])
-    .filter((a) => typeof a.id === 'string' && typeof a.transcript === 'string' && a.transcript)
-    .map((a) => a.id as string),
-);
 
 /** Whether the hub tells the record's agent session (a session, or why there
  * is none it can name): it does only while its agents plugin is on. */
@@ -54,7 +46,7 @@ export function tellsSession(rec: { readonly [key: string]: unknown } | undefine
 /** Whether a terminal has the agent's preview: it runs, its agent's
  * transcript is one the preview reads, and the hub tells its session. */
 export function hasPreview(rec: HubTerminalRecord | undefined): boolean {
-  return !!rec && rec.state === 'live' && typeof rec.agent === 'string' && TRANSCRIPT_KINDS.has(rec.agent) && tellsSession(rec);
+  return !!rec && rec.state === 'live' && typeof rec.agent === 'string' && !!agentKind(rec.agent)?.transcript && tellsSession(rec);
 }
 
 /** Whether there is room for a split: the phone on its side, or a tablet. */
@@ -92,9 +84,6 @@ const asRecord = (rec: HubTerminalRecord | undefined) => rec as unknown as Termi
 setTerminalPreviewHost({
   useRecord: (m, terminal) => asRecord(useMobileStore((s) => s.terminalRecords[m]?.[terminal])),
   record: (m, terminal) => asRecord(useMobileStore.getState().terminalRecords[m]?.[terminal]),
-  // The Hub's own level: the curtain is not of one machine.
-  useViewOnly: () => useMobileStore((s) => observesOnly(s.levels, '')),
-  viewOnly: () => observesOnly(useMobileStore.getState().levels, ''),
   useEnabled: (rec) => tellsSession(rec as { readonly [key: string]: unknown } | undefined),
   useMinimap: () => false,
   useHome: (m) => useMobileStore((s) => s.machines.find((x) => x.id === m)?.info?.home),

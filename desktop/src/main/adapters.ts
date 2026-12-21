@@ -3,9 +3,11 @@
 import type { BrowserWindow, ContextMenuParams, Session, WebContents, WebContentsView } from 'electron';
 import type { BrowserHostWindowLike, BrowserSessionLike, BrowserWebContentsLike, BrowserWebContentsViewLike } from '../browserHost';
 import type { VscodeHostWindowLike, VscodeSessionLike, VscodeWebContentsLike, VscodeWebContentsViewLike } from '../vscodeHost';
-import { MAIN_WINDOW_ID, type MainState } from './state';
+import { BrowserVibrancy } from '../browser/vibrancy';
+import type { MainState } from './state';
 
 export class ElectronAdapters {
+  readonly browserVibrancy = new BrowserVibrancy();
   private readonly managedBrowserSessions = new WeakSet<Session>();
   private readonly managedVscodeSessions = new WeakSet<Session>();
   private readonly rawViews = new WeakMap<object, WebContentsView>();
@@ -21,7 +23,7 @@ export class ElectronAdapters {
     return this.managedBrowserSessions.has(ses) || this.managedVscodeSessions.has(ses);
   }
 
-  adaptHostWindow(id: string, win: BrowserWindow): BrowserHostWindowLike & VscodeHostWindowLike {
+  adaptHostWindow(id: string, win: BrowserWindow, opener?: BrowserWindow): BrowserHostWindowLike & VscodeHostWindowLike {
     let adapted = this.windowAdapters.get(win);
     if (!adapted) {
       const rawViews = this.rawViews;
@@ -41,7 +43,10 @@ export class ElectronAdapters {
           if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.focus();
         },
         send(channel, payload) {
-          if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+          if (win.isDestroyed()) return;
+          if (opener) {
+            if (!opener.isDestroyed()) opener.webContents.send(channel, payload, id);
+          } else if (!win.webContents.isDestroyed()) win.webContents.send(channel, payload);
         },
       };
       this.windowAdapters.set(win, adapted);
@@ -50,12 +55,10 @@ export class ElectronAdapters {
   }
 
   getHostWindow(state: MainState, windowId: string): (BrowserHostWindowLike & VscodeHostWindowLike) | undefined {
-    if (windowId === MAIN_WINDOW_ID) {
-      return state.mainWindow && !state.mainWindow.isDestroyed() ? this.adaptHostWindow(MAIN_WINDOW_ID, state.mainWindow) : undefined;
-    }
-    if (!windowId.startsWith('detached:')) return undefined;
-    const entry = state.detachedWindows.get(windowId.slice('detached:'.length));
-    return entry && !entry.win.isDestroyed() ? this.adaptHostWindow(windowId, entry.win) : undefined;
+    const win = state.windows.get(windowId)?.win;
+    return win && !win.isDestroyed()
+      ? this.adaptHostWindow(windowId, win, win === state.mainWindow ? undefined : state.mainWindow)
+      : undefined;
   }
 
   lookupBrowserContents(wc: WebContents): BrowserWebContentsLike | undefined {
@@ -207,7 +210,12 @@ export class ElectronAdapters {
     return adapted;
   }
 
+  private readonly codeViews = new WeakSet<WebContents>();
+  isVscodeView(wc: WebContents) {
+    return this.codeViews.has(wc);
+  }
   adaptVscodeView(raw: WebContentsView): VscodeWebContentsViewLike {
+    this.codeViews.add(raw.webContents);
     const wrapper: VscodeWebContentsViewLike = {
       webContents: this.adaptVscodeContents(raw.webContents),
       setBounds: (rect) => raw.setBounds(rect),

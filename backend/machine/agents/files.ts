@@ -9,20 +9,13 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
+import { sameFile, type FileId } from '#shared/host/regular.ts';
 import { folders, kindOf, type DirPool, type Kind } from '#machine/sys/dirnames.ts';
 import { openAtAsync, openNoLinksAsync } from '#machine/sys/fs.ts';
 
 /** How files are opened: read-only, without blocking, never as the
  * controlling terminal (Node's opens are close-on-exec). */
 const FILE_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY;
-
-/** A file as the system knows it: its device and inode. */
-export interface FileId {
-  dev: bigint;
-  ino: bigint;
-}
-
-export const sameFile = (a: FileId, b: FileId): boolean => a.dev === b.dev && a.ino === b.ino;
 
 /** An entry of a directory as readDir gives it. */
 export class DirEnt {
@@ -268,18 +261,6 @@ export async function readMax(fh: FileHandle, max: number): Promise<Buffer> {
     if (got > max) throw new FileRefused('too_large');
   }
   return Buffer.concat(parts, got);
-}
-
-/** At most n bytes of fh from its start. */
-export async function readHead(fh: FileHandle, n: number): Promise<Buffer> {
-  const b = Buffer.allocUnsafe(n);
-  let got = 0;
-  while (got < n) {
-    const { bytesRead } = await fh.read(b, got, n - got, got);
-    if (bytesRead === 0) break;
-    got += bytesRead;
-  }
-  return b.subarray(0, got);
 }
 
 /** Reads the first line in growing prefixes until its leading metadata is

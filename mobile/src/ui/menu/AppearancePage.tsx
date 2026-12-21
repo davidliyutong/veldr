@@ -2,9 +2,11 @@
 // system's), the color theme, the language and the terminals' text size,
 // each applied at once and kept on this phone.
 import { Check } from 'lucide-react';
-import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
-import { Segmented } from '../../../../web/src/ui/Segmented.tsx';
-import { colorThemes, DEFAULT_COLOR_THEME } from '../../../../web/src/themes.ts';
+import { themeChoiceLabel, themeOptions } from '@workspace/ui/appearance';
+import { ListRow } from '@workspace/ui/ListRow';
+import { locales } from '@workspace/ui/locale';
+import { Segmented } from '@workspace/ui/Segmented';
+import { colorThemeLabel, colorThemes, DEFAULT_COLOR_THEME } from '@workspace/ui/themes';
 import {
   resolveTheme,
   setAppearance,
@@ -17,12 +19,10 @@ import { chooseLanguage } from '../../app/language.ts';
 import { navigate } from '../../app/navigation.ts';
 import { t } from '../../i18n/index.ts';
 import { Group, Rows } from '../Page.tsx';
-import { MenuFrame, MenuRow } from './MenuLayer.tsx';
+import { MenuFrame, MenuRow } from './MenuFrame.tsx';
 
-export const themeChoiceName = (c: ThemeChoice): string => t(`appearance.theme.${c}`);
-
-/** A color theme's name (spec/tokens.json themes). */
-export const colorThemeName = (id: string): string => t(`appearance.colorTheme.${id}` as Parameters<typeof t>[0]);
+export const themeChoiceName = themeChoiceLabel;
+export const colorThemeName = colorThemeLabel;
 
 /** A color theme's accent, as the theme in use draws it (its token's value). */
 function Swatch({ id }: { readonly id: string }) {
@@ -38,36 +38,32 @@ export function AppearancePage() {
     <MenuFrame title={t('menu.appearance')}>
       <Group title={t('appearance.display')}>
         <div className="m-setting">
-          <span>{t('appearance.theme')}</span>
+          <span>{t('ui.theme')}</span>
           <Segmented<ThemeChoice>
-            aria-label={t('appearance.theme')}
+            aria-label={t('ui.theme')}
             value={appearance.theme}
             onChange={(theme) => setAppearance({ theme })}
-            options={(['system', 'light', 'dark'] as const).map((v) => ({ value: v, label: themeChoiceName(v) }))}
+            options={themeOptions()}
           />
         </div>
         <Rows>
           <MenuRow
             icon={<Swatch id={colorTheme} />}
-            title={t('appearance.colorTheme')}
+            title={t('ui.colorTheme')}
             meta={colorThemeName(colorTheme)}
             onOpen={() => navigate({ page: 'menu', menu: 'colorTheme' })}
             row="colorTheme"
           />
         </Rows>
       </Group>
-      <Group title={t('appearance.language')}>
+      <Group title={t('ui.language')}>
         <div className="m-setting">
-          <span>{t('appearance.language')}</span>
+          <span>{t('ui.language')}</span>
           <Segmented<LanguageChoice>
-            aria-label={t('appearance.language')}
+            aria-label={t('ui.language')}
             value={appearance.language}
             onChange={(language) => void chooseLanguage(language)}
-            options={[
-              { value: 'auto', label: t('appearance.language.auto') },
-              { value: 'en', label: 'English' },
-              { value: 'zh-CN', label: '中文' },
-            ]}
+            options={[{ value: 'auto', label: t('ui.theme.system') }, ...locales.map((l) => ({ value: l.id, label: l.label }))]}
           />
         </div>
       </Group>
@@ -91,9 +87,9 @@ export function AppearancePage() {
 export function ColorThemePage() {
   const chosen = useAppearance((s) => s.appearance.colorTheme) ?? DEFAULT_COLOR_THEME;
   return (
-    <MenuFrame title={t('appearance.colorTheme')}>
+    <MenuFrame title={t('ui.colorTheme')}>
       <p className="m-note">{t('appearance.colorThemeHint')}</p>
-      <Group title={t('appearance.colorTheme')}>
+      <Group title={t('ui.colorTheme')}>
         <Rows>
           {colorThemes.map((theme) => (
             <ListRow

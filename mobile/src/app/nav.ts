@@ -18,7 +18,7 @@ export type NavEntry =
   | { readonly page: 'chat'; readonly machineId: string; readonly chatId: string }
   | { readonly page: 'terminal'; readonly machineId: string; readonly terminal: string }
   /** The menu's page; `hubId` names the Hub of the page `hub`. */
-  | { readonly page: 'menu'; readonly menu: MenuPage; readonly hubId?: string }
+  | { readonly page: 'menu'; readonly menu: MenuPage; readonly hubId?: string; readonly pairingKey?: string }
   /** The paired Hubs, to switch to another. */
   | { readonly page: 'hubSwitcher' }
   /** The actions of the session page under it (a chat's, a terminal's), or
@@ -57,7 +57,7 @@ export function sameEntry(a: NavEntry, b: NavEntry): boolean {
     case 'terminal':
       return b.page === 'terminal' && a.machineId === b.machineId && a.terminal === b.terminal;
     case 'menu':
-      return b.page === 'menu' && a.menu === b.menu && a.hubId === b.hubId;
+      return b.page === 'menu' && a.menu === b.menu && a.hubId === b.hubId && a.pairingKey === b.pairingKey;
     case 'sessionMenu':
       return b.page === 'sessionMenu' && JSON.stringify(a.target ?? null) === JSON.stringify(b.target ?? null);
     default:
@@ -145,7 +145,12 @@ export function readEntry(v: unknown): NavEntry | null {
       return text(v.machineId) && text(v.terminal) ? { page: 'terminal', machineId: v.machineId, terminal: v.terminal } : null;
     case 'menu':
       if (typeof v.menu !== 'string' || !MENU_PAGES.has(v.menu)) return null;
-      return { page: 'menu', menu: v.menu as MenuPage, ...(text(v.hubId) ? { hubId: v.hubId } : {}) };
+      return {
+        page: 'menu',
+        menu: v.menu as MenuPage,
+        ...(text(v.hubId) ? { hubId: v.hubId } : {}),
+        ...(text(v.pairingKey) ? { pairingKey: v.pairingKey } : {}),
+      };
     default:
       return null;
   }
@@ -170,6 +175,7 @@ export const HISTORY_KEY = 'mobileNav';
 /** The key of an active row selection in a history entry's state. */
 export const SELECT_HISTORY_KEY = 'mobileSelect';
 
+const HISTORY_BRANCH = 'mobileBranch';
 const isSelectState = (state: unknown): boolean =>
   isObject(state) && typeof state[SELECT_HISTORY_KEY] === 'string' && state[SELECT_HISTORY_KEY] !== '';
 
@@ -190,28 +196,42 @@ export class NavHistory {
   private readonly get: () => NavStack;
   private readonly set: (stack: NavStack) => void;
   private readonly onSelectExit?: () => void;
-  /** The depth a traversal asked for (go) and not done yet: the history
-   * moves later, and leaving again meanwhile counts from there. */
-  private pending: number | null = null;
-  /** 1 while a selection-mode history entry sits on top of the current stack. */
+  // Browser traversals are asynchronous. Keep one in flight and apply
+  // newer navigation to its destination, never to the departing hub.
+  private pending?: { base: number; stack: NavStack; select?: string };
+  private branch?: string;
   private selectDepth = 0;
-  private pendingSelectPop = false;
-  private reenterSelect: string | null = null;
   private readonly onPop = (ev: Event) => {
-    this.pending = null;
-    const wasPoppingSelect = this.pendingSelectPop;
-    this.pendingSelectPop = false;
     const state = (ev as PopStateEvent).state as unknown;
     const stack = (isObject(state) && readStack(state[HISTORY_KEY])) || HOME_STACK;
-    if (wasPoppingSelect && this.reenterSelect) {
-      const nextList = this.reenterSelect;
-      this.reenterSelect = null;
-      this.selectDepth = 1;
-      this.history.pushState(this.entryState(null, stack, nextList), '');
-      this.set(stack);
+    const pending = this.pending;
+    const otherBranch = (isObject(state) ? state[HISTORY_BRANCH] : undefined) !== this.branch;
+    if (otherBranch && !pending) {
+      this.selectDepth = 0;
+      this.history.replaceState(this.entryState(state, HOME_STACK), '');
+      this.onSelectExit?.();
+      this.set(HOME_STACK);
       return;
     }
-    this.reenterSelect = null;
+    if (pending) {
+      const depth = stack.length - 1 + Number(isSelectState(state));
+      if (depth > pending.base) {
+        this.history.go(pending.base - depth);
+        return;
+      }
+      this.pending = undefined;
+      if (otherBranch) this.history.replaceState(this.entryState(state, HOME_STACK), '');
+      // The landing entry now exists. Record only the places entered
+      // since Back was requested, in order, so Back still leaves one.
+      for (let i = depth + 1; i < pending.stack.length; i++) {
+        this.history.pushState(this.entryState(null, popTo(pending.stack, i)), '');
+      }
+      if (pending.select) this.history.pushState(this.entryState(null, pending.stack, pending.select), '');
+      this.selectDepth = pending.select ? 1 : 0;
+      if (!pending.select) this.onSelectExit?.();
+      this.set(pending.stack);
+      return;
+    }
     const selecting = isSelectState(state);
     this.selectDepth = selecting ? 1 : 0;
     if (!selecting) this.onSelectExit?.();
@@ -240,10 +260,10 @@ export class NavHistory {
    * above it. url replaces the address shown (a deep link's, read). */
   start(initial: NavStack = HOME_STACK, url?: string): NavStack {
     const state = this.history.state;
+    this.branch = isObject(state) && typeof state[HISTORY_BRANCH] === 'string' ? state[HISTORY_BRANCH] : undefined;
     const kept = isObject(state) ? readStack(state[HISTORY_KEY]) : null;
     this.selectDepth = 0;
-    this.pendingSelectPop = false;
-    this.reenterSelect = null;
+    this.pending = undefined;
     this.target.addEventListener('popstate', this.onPop);
     if (kept && initial.length <= 1) {
       if (url !== undefined || isSelectState(state)) this.history.replaceState(this.entryState(state, kept), '', url);
@@ -264,11 +284,19 @@ export class NavHistory {
     this.target.removeEventListener('popstate', this.onPop);
   }
 
+  /** Forward must not attach an earlier hub's terminal on this hub, even
+   * if the two addresses are identical. Keep identifiers out of history. */
+  changeHub(): void {
+    this.branch = crypto.randomUUID();
+    this.backTo(0);
+    if (!this.pending) this.history.replaceState(this.entryState(this.history.state, HOME_STACK), '');
+  }
+
   /** Records entering row selection as a history entry over the current page
    * so Android's back exits selection instead of leaving the page or app. */
   pushSelect(list: string): void {
-    if (this.pendingSelectPop) {
-      this.reenterSelect = list;
+    if (this.pending) {
+      this.pending.select = list;
       return;
     }
     if (this.selectDepth > 0) {
@@ -282,25 +310,27 @@ export class NavHistory {
   /** Drops the selection history entry when selection ended without Back
    * (Cancel, or an action completed on the selected rows). */
   popSelect(): void {
-    if (this.reenterSelect) {
-      this.reenterSelect = null;
+    if (this.pending) {
+      this.pending.select = undefined;
       return;
     }
-    if (this.selectDepth === 0) return;
-    const from = this.depth();
-    const to = Math.max(0, from - 1);
-    this.selectDepth = 0;
-    if (to >= from) return;
-    this.pending = to;
-    this.pendingSelectPop = true;
-    this.history.go(to - from);
+    if (this.selectDepth > 0) this.back();
   }
 
   /** Enters entry: a history entry of its own. */
   push(entry: NavEntry): void {
-    const cur = this.get();
+    const cur = this.pending?.stack ?? this.get();
     const next = pushEntry(cur, entry);
     if (next === cur) return;
+    if (this.pending) {
+      this.pending.stack = next;
+      if (this.pending.select) {
+        this.pending.select = undefined;
+        this.onSelectExit?.();
+      }
+      this.set(next);
+      return;
+    }
     if (this.selectDepth > 0) {
       this.selectDepth = 0;
       this.onSelectExit?.();
@@ -321,18 +351,28 @@ export class NavHistory {
     const from = this.depth();
     const to = Math.max(0, depth);
     if (to >= from) return;
-    this.pending = to;
+    if (this.pending) {
+      this.pending.base = Math.min(this.pending.base, to);
+      this.pending.stack = popTo(this.pending.stack, to);
+      this.pending.select = undefined;
+      this.set(this.pending.stack);
+      return;
+    }
+    const stack = popTo(this.get(), to);
+    this.pending = { base: to, stack };
+    this.selectDepth = 0;
     this.history.go(to - from);
   }
 
   /** The depth shown, or the one a traversal under way leads to. */
   private depth(): number {
-    return this.pending ?? this.get().length - 1 + this.selectDepth;
+    return this.pending ? this.pending.stack.length - 1 + Number(!!this.pending.select) : this.get().length - 1 + this.selectDepth;
   }
 
   /** The history entry's state with the stack, keeping what others put there. */
   private entryState(state: unknown, stack: NavStack, select?: string): Record<string, unknown> {
     const out: Record<string, unknown> = { ...(isObject(state) ? state : {}), [HISTORY_KEY]: stack };
+    if (this.branch) out[HISTORY_BRANCH] = this.branch;
     if (select) out[SELECT_HISTORY_KEY] = select;
     else delete out[SELECT_HISTORY_KEY];
     return out;

@@ -24,6 +24,8 @@ import type { Instance } from './instance';
 import { paths } from './paths';
 import { waitFor } from './wait';
 
+type SshHome = Pick<Instance, 'home' | 'name' | 'bin'>;
+
 const run = promisify(execFile);
 export const IMAGE = `${paths.slug}-e2e-sshd`;
 const LABEL = `${paths.slug}.e2e`;
@@ -96,9 +98,10 @@ export class SSHMachine {
   private removed = false;
 
   private constructor(
-    private inst: Instance,
+    private inst: SshHome,
     private image = IMAGE,
     trusted = true,
+    readonly alias = ALIAS,
   ) {
     this.trusted = trusted;
     const id = randomBytes(4).toString('hex');
@@ -108,9 +111,9 @@ export class SSHMachine {
 
   /** Starts a container for the instance and writes the instance's ssh
    * setup for it; answers once ssh signs in. */
-  static async start(inst: Instance, options: { image?: string; trusted?: boolean } = {}): Promise<SSHMachine> {
+  static async start(inst: SshHome, options: { image?: string; trusted?: boolean; alias?: string } = {}): Promise<SSHMachine> {
     sshUnavailable();
-    const m = new SSHMachine(inst, options.image, options.trusted ?? true);
+    const m = new SSHMachine(inst, options.image, options.trusted ?? true, options.alias);
     try {
       await m.launch();
     } catch (e) {
@@ -124,7 +127,7 @@ export class SSHMachine {
     const dir = join(this.inst.home, '.ssh');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const key = join(dir, 'id_ed25519');
-    execFileSync(sshTool('ssh-keygen')!, ['-q', '-t', 'ed25519', '-N', '', '-C', 'e2e', '-f', key]);
+    if (!existsSync(key)) execFileSync(sshTool('ssh-keygen')!, ['-q', '-t', 'ed25519', '-N', '', '-C', 'e2e', '-f', key]);
     const pub = readFileSync(key + '.pub', 'utf8').trim();
 
     // Docker may give the port away between our check and its start: try another.
@@ -170,21 +173,21 @@ export class SSHMachine {
       .update(Buffer.from(hostKey.split(' ')[1]!, 'base64'))
       .digest('base64')
       .replace(/=+$/, '')}`;
-    writeFileSync(join(dir, 'known_hosts'), `${ALIAS} ${hostKey}\n`, { mode: 0o600 });
+    appendFileSync(join(dir, 'known_hosts'), `${this.alias} ${hostKey}\n`, { mode: 0o600 });
     // The hub's ssh trusts its own known hosts only (backend/kernel/
     // machines/transport/hubssh.ts), which the hub makes at its start: the
     // key goes there once it is, as after an administrator trusted it.
     if (this.trusted) {
       const hubKnown = join(this.inst.home, `.${paths.slug}-${this.inst.name}`, 'known_hosts');
       await waitFor(async () => existsSync(hubKnown), { what: "the hub's known hosts", timeout: 20_000 });
-      appendFileSync(hubKnown, `${ALIAS} ${hostKey}\n`);
+      appendFileSync(hubKnown, `${this.alias} ${hostKey}\n`);
     }
     const config = [
-      `Host ${ALIAS}`,
+      `Host ${this.alias}`,
       `  HostName 127.0.0.1`,
       `  Port ${this.port}`,
       `  User ${USER}`,
-      `  HostKeyAlias ${ALIAS}`,
+      `  HostKeyAlias ${this.alias}`,
       `Host *`,
       `  IdentityFile ${key}`,
       `  IdentitiesOnly yes`,
@@ -198,20 +201,20 @@ export class SSHMachine {
       `  LogLevel ERROR`,
       '',
     ].join('\n');
-    writeFileSync(join(dir, 'config'), config, { mode: 0o600 });
+    appendFileSync(join(dir, 'config'), config, { mode: 0o600 });
     const ssh = join(this.inst.bin, 'ssh');
     writeFileSync(ssh, `#!/bin/sh\nexec ${sshTool('ssh')} -F '${join(dir, 'config')}' "$@"\n`);
     chmodSync(ssh, 0o755);
     // Signed in once: Docker's port forwarding is up too.
     await waitFor(
       async () => {
-        await run(ssh, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', ALIAS, 'true'], {
+        await run(ssh, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', this.alias, 'true'], {
           timeout: 15_000,
           env: { PATH: '/usr/bin:/bin' },
         });
         return true;
       },
-      { what: `ssh ${ALIAS}`, timeout: 20_000 },
+      { what: `ssh ${this.alias}`, timeout: 20_000 },
     );
   }
 

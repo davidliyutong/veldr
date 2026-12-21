@@ -1,0 +1,42 @@
+{
+  "id": "browser",
+  "order": 20,
+  "ui": "lazy",
+  "hub": { "machineState": true, "reload": false },
+  "operation": "forward",
+  "machine": true,
+  "machineOrder": 130,
+  "shortcuts": [
+    {
+      "id": "browser.open",
+      "section": "tab",
+      "order": 10
+    },
+    {
+      "id": "browser.reload",
+      "section": "tab",
+      "order": 20
+    },
+    {
+      "id": "browser.focusAddress",
+      "section": "tab",
+      "order": 30,
+      "when": "editor",
+      "defaults": [
+        {
+          "key": "cmd+l",
+          "platforms": ["mac"]
+        },
+        {
+          "key": "ctrl+l",
+          "platforms": ["windows", "linux"]
+        }
+      ]
+    },
+    {
+      "id": "browser.forwards",
+      "section": "view",
+      "order": 160
+    }
+  ]
+}

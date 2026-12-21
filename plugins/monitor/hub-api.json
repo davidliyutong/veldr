@@ -1,0 +1,61 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/monitor/metrics",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/monitor/processes",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/signal",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/monitor/volumes",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/volumes/eject",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/volumes/mount",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/volumes/unmount",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "bad_request",
+    "fs_unsupported",
+    "invalid_pid",
+    "invalid_signal",
+    "not_found",
+    "not_removable",
+    "permission_denied",
+    "polkit_denied",
+    "signal_failed",
+    "udisks_missing",
+    "unsupported",
+    "volume_busy",
+    "volume_failed"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

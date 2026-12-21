@@ -1,17 +1,16 @@
 import { describe, expect, test } from 'bun:test';
-import type { Level } from './access/index.ts';
 import { CloseCode, channelPair, type Channel, type ChannelHandlers, type Message } from './channel.ts';
 import { Pages, type Page } from './pages.ts';
 import { memoryAudit, waitFor } from './testing.ts';
 
 /** A page connected over a channel pair: what it receives, and send. */
-function connect(pages: Pages, level: Level = 'admin') {
+function connect(pages: Pages) {
   const { a, b } = channelPair();
   const received: unknown[] = [];
   let closed: [number, string] | undefined;
   let page!: Page;
   pages.onOpen((p) => void (page ??= p));
-  a.adopt((ch) => pages.connect(ch, { client: 'remote', level, who: { remote: '127.0.0.1' } }));
+  a.adopt((ch) => pages.connect(ch, { client: 'remote', who: { remote: '127.0.0.1' } }));
   b.adopt(() => ({
     message: (m: Message) => void received.push(JSON.parse(m as string)),
     close: (code, reason) => void (closed = [code, reason]),
@@ -47,7 +46,7 @@ describe('pages', () => {
   test('sound page', () => {
     const pages = new Pages({ logger: () => {}, audit: memoryAudit().audit });
     expect(pages.soundPage()).toBeUndefined();
-    const info = { client: 'remote' as const, level: 'admin' as const, who: {} };
+    const info = { client: 'remote' as const, who: {} };
     let a!: Page;
     let b!: Page;
     pages.onOpen((p) => void (a ? (b = p) : (a = p)));
@@ -90,15 +89,17 @@ describe('pages', () => {
     const logs: string[] = [];
     const pages = new Pages({ logger: (l) => void logs.push(l), audit: memoryAudit().audit });
     const got: unknown[] = [];
-    pages.on('x', (p, m) => void got.push([p.level, m]));
+    pages.on('x', (p, m) => void got.push([p.client, m]));
     pages.on('bad', () => {
       throw new Error('broken');
     });
     expect(() => pages.on('x', () => {})).toThrow('pages: x is handled already');
-    const p = connect(pages, 'view');
+    const p = connect(pages);
+    pages.deviceSessionsChanged();
     for (const m of ['not json', '[]', '{"t":1}', '{"t":"none"}', '{"t":"bad"}', '{"t":"x","v":1}']) p.send(m);
     await waitFor('dispatched', () => got.length === 1);
-    expect(got).toEqual([['view', { t: 'x', v: 1 }]]);
+    expect(p.received).toEqual([{ t: 'device.sessions' }]);
+    expect(got).toEqual([['remote', { t: 'x', v: 1 }]]);
     expect(logs).toEqual(['ws: bad: broken']);
   });
 
@@ -118,8 +119,9 @@ describe('pages', () => {
     expect(p.received).toEqual([{ t: 'hello' }]);
     pages.broadcast({ t: 'all' });
     pages.broadcast({ t: 'none' }, () => false);
-    await waitFor('broadcast', () => p.received.length === 2);
-    expect(p.received).toEqual([{ t: 'hello' }, { t: 'all' }]);
+    pages.deviceSessionsChanged();
+    await waitFor('broadcast', () => p.received.length === 3);
+    expect(p.received).toEqual([{ t: 'hello' }, { t: 'all' }, { t: 'device.sessions' }]);
     p.close();
     await waitFor('closed', () => pages.size === 0);
     expect(events).toEqual(['open 1', 'gone']);
@@ -136,8 +138,8 @@ describe('pages', () => {
     const pages = new Pages({ logger: () => {}, audit: memoryAudit().audit, maxBuffered: 10 });
     const slow = heldChannel(11);
     const fast = heldChannel(0);
-    pages.connect(slow, { client: 'remote', level: 'admin', who: {} });
-    pages.connect(fast, { client: 'desktop', level: 'admin', who: {} });
+    pages.connect(slow, { client: 'remote', who: {} });
+    pages.connect(fast, { client: 'desktop', who: {} });
     pages.broadcast({ t: 'x' });
     pages.broadcast({ t: 'y' });
     expect([slow.sent, slow.closedWith]).toEqual([[], CloseCode.Overflow]);

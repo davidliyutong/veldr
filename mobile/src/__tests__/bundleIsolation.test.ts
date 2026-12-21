@@ -1,74 +1,51 @@
-// Transitive bundle isolation for the Mobile PWA (docs/architecture.md):
-// mobile/src may share pure UI kit, terminal emulation, conversation core, and
-// platform service tokens from web/src, but must never pull Electron desktop
-// IPC modules, web/src/host/**, lib/transport, lib/portSocket, detachedWindow,
-// state/terms, or plugins/registry into any chunk (static or dynamic).
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+// Keep the first offending import chain for diagnosis. Production builds
+// also check Vite's resolved graph after plugins and aliases are applied.
+import { readFileSync } from 'node:fs';
+import { posix, resolve } from 'node:path';
+import { expect, it } from 'vitest';
+import { extractImports, parseSource, resolveTsSpecifier } from '../../../backend/scripts/import-graph.ts';
+import { workspaceExports } from '../../../scripts/lib/workspace.mts';
+import { blockedClientModule } from '../../../scripts/client-boundaries.mts';
 
-const MOBILE = process.cwd();
-const REPO = resolve(MOBILE, '..');
-const ENTRY = resolve(MOBILE, 'src/main.tsx');
-
-const CANDIDATES = ['', '.ts', '.tsx', '/index.ts', '/index.tsx'];
-
-/** Strips line and block comments so commented-out imports are ignored. */
-function stripComments(code: string): string {
-  return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
-}
-
-/** Extracts runtime module specifiers (skipping `import type` / `export type`). */
-function runtimeImportSpecifiers(code: string): string[] {
-  const clean = stripComments(code);
-  const specs: string[] = [];
-  const staticRe = /(?:^|[;\n])\s*(import|export)\s+(?!type\b)(?:[^;'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
-  for (const m of clean.matchAll(staticRe)) {
-    const spec = m[2];
-    if (spec) specs.push(spec);
-  }
-  const dynamicRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
-  for (const m of clean.matchAll(dynamicRe)) {
-    const spec = m[1];
-    if (spec) specs.push(spec);
-  }
-  return specs;
-}
-
-function resolveImport(from: string, spec: string): string | undefined {
-  if (!spec.startsWith('.')) return undefined;
-  const base = resolve(dirname(from), spec.replace(/\?.*$/, ''));
-  return CANDIDATES.map((ext) => base + ext).find((p) => existsSync(p) && statSync(p).isFile());
-}
-
-function collectReachableModules(entry: string): string[] {
+it('resolves static and lazy imports without desktop state or plugin services', () => {
+  const root = resolve(process.cwd(), '..');
+  const forbidden = blockedClientModule('mobile');
+  const workspace = workspaceExports(root);
+  const known = new Set<string>();
   const seen = new Set<string>();
-  const walk = (file: string): void => {
+  const deferred = new Map<string, string[]>();
+  function visit(file: string, chain: string[]) {
     if (seen.has(file)) return;
     seen.add(file);
-    if (!/\.tsx?$/.test(file)) return;
-    for (const spec of runtimeImportSpecifiers(readFileSync(file, 'utf8'))) {
-      const next = resolveImport(file, spec);
-      if (next) walk(next);
+    if (file.startsWith('../') || forbidden(file)) throw Error([...chain, file].join(' -> '));
+    // Styles and data are dependencies too. Check their owner before stopping
+    // at a leaf. Vite follows imports introduced by loaders and stylesheets.
+    if (!/\.[cm]?[jt]sx?$/.test(file)) return;
+    const source = parseSource(readFileSync(resolve(root, file), 'utf8'), file);
+    for (const { specifier, typeOnly, dynamic } of extractImports(source)) {
+      if (typeOnly) continue;
+      const path = specifier.replace(/[?#].*$/, '');
+      const next =
+        workspace.get(path) ??
+        resolveTsSpecifier(file, path, known, undefined, root) ??
+        (/^\.\.?\//.test(path) ? posix.join(posix.dirname(file), path) : undefined);
+      if (!next) continue;
+      if (dynamic) {
+        if (!deferred.has(next)) deferred.set(next, [...chain, file]);
+      } else visit(next, [...chain, file]);
     }
-  };
-  walk(entry);
-  return [...seen].map((p) => relative(REPO, p).replace(/\\/g, '/')).sort();
-}
-
-describe('Mobile PWA transitive bundle isolation', () => {
-  it('never reaches desktop IPC, web/src/host, lib/transport, lib/portSocket, detachedWindow, or plugins/registry', () => {
-    const reachable = collectReachableModules(ENTRY);
-    const forbidden = [
-      /^desktop\//,
-      /^web\/src\/host\//,
-      /^web\/src\/lib\/transport\.ts$/,
-      /^web\/src\/lib\/portSocket\.ts$/,
-      /^web\/src\/detachedWindow\.ts$/,
-      /^web\/src\/plugins\/registry\.ts$/,
-      /^web\/src\/state\/terms\.ts$/,
-    ];
-    const violations = reachable.filter((p) => forbidden.some((re) => re.test(p)));
-    expect(violations).toEqual([]);
-  });
+  }
+  visit('mobile/src/main.tsx', []);
+  // A user can remove a pairing before opening either a chat or a terminal.
+  for (const owner of [
+    '@workspace/conversation/drafts',
+    '@workspace/conversation/scrollState',
+    '@workspace/session-views/terminalPreview/state',
+  ]) {
+    expect(seen.has(workspace.get(owner)!), owner).toBe(true);
+  }
+  for (const [entry, chain] of deferred) visit(entry, chain);
+  expect(seen.has('packages/terminal/src/panes.ts')).toBe(true);
+  expect(seen.has(workspace.get('@workspace/ui/tokens.css')!)).toBe(true);
+  expect(seen.has('spec/generated/session.json')).toBe(true);
 });

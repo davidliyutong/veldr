@@ -1,13 +1,24 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
+import { Socket } from 'node:net';
 import { posix } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { attachPtyHolder, discoverHolders, spawnPtyHolder, type PtyExit, type PtyHolderClient } from './holder.ts';
-
-const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
+import { extended } from '#shared/testdata/extended.ts';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
+import {
+  attachPtyHolder,
+  exitRecordPath,
+  exitReservationPath,
+  PtyHolderStartupError,
+  readExitRecord,
+  removeOrphanExitReservations,
+  spawnPtyHolder,
+  type PtyExit,
+  PtyHolderClient,
+  encodeFrame,
+  PtyMsgKind,
+} from './holder.ts';
 
 const decoder = new TextDecoder();
 
@@ -39,6 +50,80 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function socketClient(socket: Socket, snapshot = false) {
+  return new PtyHolderClient(
+    'unused',
+    socket,
+    { v: 1, snapshot, pid: 5, pgid: 5, cols: 80, rows: 24, exited: false, exit_code: -1, signal: 0, ring_start_seq: 0n, ring_end_seq: 0n },
+    Buffer.alloc(0),
+  );
+}
+
+extended('a stalled checkpoint releases every attach waiting on the holder', async () => {
+  const socket = new Socket();
+  socket.write = (...args: unknown[]) => {
+    const callback = args.at(-1);
+    if (typeof callback === 'function') callback();
+    return true;
+  };
+  const client = socketClient(socket, true);
+  try {
+    const pending = Promise.allSettled([client.synchronize(20), client.synchronize()]);
+    // STATUS has overtaken the checkpoint. A second STATUS is still pending.
+    socket.emit('data', encodeFrame(PtyMsgKind.Hello, Buffer.from(JSON.stringify({ ...client.info, ring_start_seq: 1, ring_end_seq: 1 }))));
+    for (const result of await pending) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(Error) });
+    expect(socket.destroyed).toBe(true);
+  } finally {
+    client.disconnect();
+    socket.destroy();
+  }
+});
+
+test('closing before write callbacks resolves stop and rejects queued replay and status requests', async () => {
+  const socket = new Socket();
+  socket.write = () => true;
+  const client = socketClient(socket);
+  try {
+    const pending = Promise.allSettled([client.replay(), client.status()]);
+    const stopped = client.stop();
+    socket.emit('close');
+    await stopped;
+    for (const result of await pending) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(Error) });
+  } finally {
+    client.disconnect();
+    socket.destroy();
+  }
+});
+
+test('a holder yields between complete frames and preserves the final output before exit', async () => {
+  for (const close of [false, true]) {
+    const socket = new Socket();
+    const client = socketClient(socket);
+    const events: string[] = [];
+    const data = (bytes: number, end: number) => {
+      const payload = Buffer.alloc(bytes + 8);
+      payload.writeBigUInt64BE(BigInt(end));
+      return encodeFrame(PtyMsgKind.Data, payload);
+    };
+    try {
+      client.onData((bytes, seq) => events.push(`${bytes.length}@${seq}`));
+      client.onExit((e) => events.push('exit ' + e.exit_code));
+      client.onClose(() => events.push('close'));
+      const end = encodeFrame(PtyMsgKind.Exited, Buffer.from(JSON.stringify({ exit_code: 9, signal: 0 })));
+      const first = 64 * 1024;
+      socket.emit('data', Buffer.concat([data(first, first), data(3, first + 3), end]));
+      expect(events).toEqual(['65536@65536']);
+      expect(socket.isPaused()).toBe(true);
+      if (close) socket.emit('close');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(events).toEqual(['65536@65536', '3@65539', 'exit 9', ...(close ? ['close'] : [])]);
+    } finally {
+      client.disconnect();
+      socket.destroy();
+    }
+  }
+});
+
 describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder', () => {
   let tmpDir = '';
   let binPath = '';
@@ -57,14 +142,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
   beforeAll(() => {
     // Keep socket paths short (macOS sun_path limit is 104 bytes).
     tmpDir = mkdtempSync('/tmp/ph-');
-    const explicit = process.env.PTY_HOLDER_BIN;
-    if (explicit && existsSync(explicit)) {
-      binPath = explicit;
-    } else {
-      binPath = posix.join(tmpDir, 'pty-holder');
-      execFileSync(BUILD_SH, ['host', 'pty-holder', binPath], { stdio: 'pipe' });
-    }
-  }, 60_000);
+    binPath = testHolder(tmpDir);
+  }, HOLDER_BUILD_TIMEOUT_MS);
 
   afterEach(async () => {
     for (const entry of activeHolders.splice(0)) {
@@ -272,50 +351,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
     expect(st.mode & 0o777).toBe(0o600);
   });
 
-  test('discoverHolders finds live holders, skips stale sockets, and prunes stale sockets on request', async () => {
-    const ptyDir = posix.join(tmpDir, 'pty');
-    await mkdir(ptyDir, { recursive: true, mode: 0o700 });
-
-    const { client: c1 } = await trackSpawn('disc-a', {
-      sockPath: posix.join(ptyDir, 'term-a.sock'),
-      argv: ['/bin/sh'],
-    });
-    const { client: c2 } = await trackSpawn('disc-b', {
-      sockPath: posix.join(ptyDir, 'term-b.sock'),
-      argv: ['/bin/sh'],
-    });
-
-    // Spawn a third holder and SIGKILL it to create a genuine stale unix socket.
-    const staleSock = posix.join(ptyDir, 'stale.sock');
-    const staleClient = await spawnPtyHolder(binPath, {
-      sockPath: staleSock,
-      argv: ['/bin/sh'],
-    });
-    expect(staleClient.holderPid).toBeDefined();
-    process.kill(staleClient.holderPid!, 'SIGKILL');
-    await waitFor(() => staleClient.closed, 3000, 'stale holder close');
-    expect(existsSync(staleSock)).toBe(true);
-
-    const pid1 = c1.info.pid;
-    const pid2 = c2.info.pid;
-    c1.disconnect();
-    c2.disconnect();
-
-    const found = await discoverHolders(ptyDir);
-    expect(found.map((h) => h.addr)).toEqual(['term-a', 'term-b']);
-    expect(found[0]!.info.pid).toBe(pid1);
-    expect(found[1]!.info.pid).toBe(pid2);
-    expect(existsSync(staleSock)).toBe(true);
-
-    // Live shells remain untouched by discovery.
-    expect(isProcessAlive(pid1)).toBe(true);
-    expect(isProcessAlive(pid2)).toBe(true);
-
-    const foundPruned = await discoverHolders(ptyDir, { pruneStale: true });
-    expect(foundPruned.map((h) => h.addr)).toEqual(['term-a', 'term-b']);
-    expect(existsSync(staleSock)).toBe(false);
-  });
-
   test('seamless client takeover supersedes older client and stop() cleans up child + socket', async () => {
     const { sockPath, client: client1 } = await trackSpawn('takeover', {
       argv: ['/bin/sh'],
@@ -408,5 +443,60 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
 
     await client2.stop();
     await waitFor(() => !existsSync(sockPath), 3000, 'socket unlink after late stop');
+  });
+
+  test('reports structured JSON startup errors on stdout distinguishing chdir vs execvp ENOENT', async () => {
+    const missingDir = posix.join(tmpDir, 'no-such-dir');
+    let chdirErr: unknown;
+    try {
+      await trackSpawn('bad-cwd', { argv: ['/bin/sh'], cwd: missingDir });
+    } catch (e) {
+      chdirErr = e;
+    }
+    expect(chdirErr).toBeInstanceOf(PtyHolderStartupError);
+    expect((chdirErr as PtyHolderStartupError).stage).toBe('chdir');
+    expect((chdirErr as PtyHolderStartupError).errno).toBe('ENOENT');
+    expect((chdirErr as PtyHolderStartupError).code).toBe('ENOENT');
+
+    let execErr: unknown;
+    try {
+      await trackSpawn('bad-exec', { argv: [posix.join(tmpDir, 'no-such-exe')], cwd: tmpDir });
+    } catch (e) {
+      execErr = e;
+    }
+    expect(execErr).toBeInstanceOf(PtyHolderStartupError);
+    expect((execErr as PtyHolderStartupError).stage).toBe('execvp');
+    expect((execErr as PtyHolderStartupError).errno).toBe('ENOENT');
+  });
+
+  test('pre-reserves 64-byte .exitres and renames it in place (same inode) to .exit on exit', async () => {
+    const { sockPath, client } = await trackSpawn('exitres', {
+      argv: ['/bin/sh', '-c', 'sleep 0.15; exit 0'],
+      exitGraceMs: 100,
+    });
+    const resPath = exitReservationPath(sockPath);
+    const exitPath = exitRecordPath(sockPath);
+    expect(existsSync(resPath)).toBe(true);
+    const resStat = statSync(resPath);
+    expect(resStat.size).toBe(64);
+    expect(resStat.mode & 0o777).toBe(0o600);
+
+    // An orphan .exitres without a live holder is removed while the live holder's .exitres stays.
+    const orphanPath = posix.join(tmpDir, 'orphan-dead.exitres');
+    writeFileSync(orphanPath, '0'.repeat(64));
+    const liveAddr = posix.basename(sockPath, '.sock');
+    await removeOrphanExitReservations(tmpDir, new Set([liveAddr]));
+    expect(existsSync(orphanPath)).toBe(false);
+    expect(existsSync(resPath)).toBe(true);
+
+    client.disconnect();
+    await waitFor(() => existsSync(exitPath), 3000, '.exit created via rename');
+    expect(existsSync(resPath)).toBe(false);
+    const exitStat = statSync(exitPath);
+    // Exact same inode proves in-place rename from the pre-allocated .exitres file.
+    expect(exitStat.ino).toBe(resStat.ino);
+    const parsed = await readExitRecord(sockPath);
+    expect(parsed?.exit_code).toBe(0);
+    expect(parsed?.signal).toBe(0);
   });
 });

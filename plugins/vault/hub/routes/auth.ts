@@ -1,0 +1,329 @@
+import type { manifest } from '../../manifest.gen.ts';
+type Context = PluginContext<typeof manifest>;
+// Unlock, passphrase, lock, proof, and authenticator routes under /api/p/vault.
+import { VaultCode, type ProofChallenge, type ProofPurpose } from '../../shared/contract.ts';
+import { randomBytes } from 'node:crypto';
+import { z } from '../../../../backend/shared/vendor/zod.ts';
+import type { PluginContext } from '../../../../backend/plugin-api/plugin.ts';
+import { Fail } from '../../../../backend/plugin-api/errors.ts';
+import type { Ctx } from '../../../../backend/plugin-api/http.ts';
+import { formatRFC3339 } from '../../../../backend/plugin-api/async.ts';
+import { b64url, isCode, Subject, unb64, unb64url } from '../crypto.ts';
+import { proofMessage } from '../desktop.ts';
+import { PROOF_TTL, type Purpose } from '../gate.ts';
+import { KIND_DESKTOP, KIND_WEBAUTHN, MODE_PASSPHRASE, type Authenticator, type Store } from '../store.ts';
+import { isDesktop, UNLOCK_PRF } from '../unlock.ts';
+import { assertionOf, For, ProofError, proofError, type UnlockBody, type UnlockResult, type Vault, type VaultOptions } from '../vault.ts';
+import { verifyAssertion, verifyRegistration } from '../webauthn.ts';
+import { bad, body, notFound, proof, str, type VaultGate } from './common.ts';
+
+export function authRoutes(ctx: Context, v: Vault, opts: VaultOptions, gate: VaultGate): void {
+  const { api } = ctx.http;
+  const { unlocked } = gate;
+  const open = () => v.open();
+
+  // Unlocks the hub's vault store directly with the master passphrase or a
+  // registered biometric unlock entry (desktop relay or WebAuthn PRF).
+  const unlockSchema = z.object({
+    nonce: z.string().default(''),
+    id: str,
+    relay: str,
+    prf: z.object({ credential: str, output: str }).nullish(),
+    assertion: proof.nullish(),
+  });
+  api.post('/unlock', async (c) => {
+    const s = open();
+    const b = await body(c, z.object({ passphrase: str, unlock: unlockSchema.nullish() }), 64 << 10);
+    if (s.status().mode !== MODE_PASSPHRASE) throw new Fail('no_passphrase', 409, 'the vault has no passphrase yet');
+    if (b.unlock) return unlockByEntry(c, s, b.unlock);
+    v.slowDown(c);
+    let err: unknown = null;
+    await v.keyMu.run(async () => {
+      await opts.keyStep?.();
+      const wasLocked = s.status().locked;
+      // The window seals this unlock's auto-lock: the setting's for a
+      // locked vault, else the current unlock's.
+      try {
+        await s.unlock(b.passphrase ?? '', v.window(wasLocked ? v.autoLockSetting() : v.autoLockAfter()));
+      } catch (e) {
+        err = e;
+      }
+      v.tried(err);
+      if (err) return;
+      if (wasLocked) v.unlocked(0);
+    });
+    v.audit(c, 'vault.unlocked', { ok: !err });
+    if (err) throw err;
+    v.touch();
+    v.changed();
+    return c.json({ status: s.status() });
+  });
+
+  // An unlock by an authenticator, slowed down with the passphrase's
+  // checks: a key that does not open or verify counts as a wrong
+  // passphrase; what guesses nothing does not count.
+  async function unlockByEntry(c: Ctx, s: Store, ub: UnlockBody) {
+    v.slowDown(c);
+    const res = await v.keyMu.run(async () => {
+      await opts.keyStep?.();
+      const wasLocked = s.status().locked;
+      const out = await v.unlockWith(c, s, ub).catch((err: unknown): UnlockResult => ({
+        id: '',
+        kind: '',
+        reason: '',
+        removed: '',
+        window: { days: 0, autoLockMs: 0 },
+        err,
+      }));
+      if (isCode(out.err, 'unlock_stale') && (out.err as { why?: string }).why === 'orphan' && !out.removed) out.removed = 'orphan';
+      v.tried(out.err, VaultCode.Proof);
+      if (!out.err && wasLocked) v.unlocked(out.window.autoLockMs);
+      return out;
+    });
+    if (res.removed) v.auditRemoved(c, res.id, res.kind, res.removed);
+    // The wrap opened: the authenticator's secret is right but its
+    // assertion is not, so the secret left the authenticator.
+    if (res.reason) v.audit(c, 'denied.vault_proof', { route: `${c.req.method} ${c.req.path}`, kind: res.kind, reason: res.reason });
+    v.audit(c, 'vault.unlocked', { ok: !res.err, ...(res.kind ? { kind: res.kind } : {}) });
+    if (res.err) {
+      if (isCode(res.err, 'unlock_stale')) v.changed(); // an entry went
+      if (res.err instanceof ProofError) throw new Fail(VaultCode.Proof, 401, "the unlock does not hold; the vault's passphrase works");
+      throw res.err;
+    }
+    v.touch();
+    v.changed();
+    return c.json({ status: s.status() });
+  }
+
+  // A new vault's passphrase ({passphrase}), or a change ({old, passphrase});
+  // either unlocks the vault directly.
+  api.post('/passphrase', async (c) => {
+    const s = open();
+    const b = await body(c, z.object({ old: z.string().nullish(), passphrase: z.string().default('') }), 64 << 10);
+    const change = typeof b.old === 'string';
+    if (change) v.slowDown(c);
+    const before = s.unlockEntries();
+    let err: unknown = null;
+    await v.keyMu.run(async () => {
+      const win = v.window(v.autoLockSetting());
+      try {
+        if (change) await s.changePassphrase(b.old!, b.passphrase, win);
+        else await s.setPassphrase(b.passphrase, win);
+      } catch (e) {
+        err = e;
+      }
+      if (change) v.tried(err);
+      if (err) return;
+      await opts.keyStep?.();
+      v.gate.clearNonces();
+      // A new key, set with the passphrase, unlocks as an unlock does.
+      v.unlocked(0);
+    });
+    v.audit(c, 'vault.passphrase_set', { ok: !err, change });
+    if (err) throw err;
+    // A new key ends every entry that wraps the old one.
+    v.auditRemovedSince(c, s, before, 'stale');
+    v.touch();
+    v.changed();
+    return c.json({ status: s.status() });
+  });
+
+  // Locks the vault (its key is forgotten and every nonce ends); with
+  // {forget: true} also ends the passphrase's window, also while locked.
+  api.post('/lock', async (c) => {
+    const s = open();
+    const b = await body(c, z.object({ forget: z.boolean().nullish() }), 1 << 10, true);
+    if (b.forget) c.var.audit.forget = true;
+    let err: unknown = null;
+    await v.keyMu.run(async () => {
+      await v.lockStore(s);
+      if (b.forget) await s.forgetPassphrase().catch((e) => (err = e));
+    });
+    v.changed();
+    if (err) throw err;
+    return c.json(s.status());
+  });
+
+  // A nonce for biometric unlock ({for: 'session'}, while locked) or
+  // authenticator enrollment ({for: 'register'}, while unlocked).
+  api.post('/proof', async (c) => {
+    const s = open();
+    const b = await body(c, z.object({ for: str }), 4 << 10);
+    let pu: ProofPurpose;
+    if (b.for === For.Session) {
+      pu = { for: For.Session };
+    } else if (b.for === For.Register) {
+      v.requireUnlocked(s);
+      pu = { for: For.Register };
+    } else {
+      throw bad('for is session or register');
+    }
+    const { origin, rpId } = v.originOf(c);
+    // The vault's state and the nonce come together.
+    const out: ProofChallenge = await v.keyMu.run(async () => {
+      const st = s.status();
+      const credentials: string[] = [];
+      if (pu.for === For.Session) {
+        if (st.mode !== MODE_PASSPHRASE) throw new Fail('no_passphrase', 409, 'the vault has no passphrase yet');
+        if (!st.locked) throw bad('the vault is already unlocked');
+        const prf: Record<string, string> = {};
+        let desktop = false;
+        for (const e of s.unlockEntries()) {
+          if (e.kind === UNLOCK_PRF && origin && e.prf?.origin === origin && e.prf.rpId === rpId) {
+            const id = b64url(unb64(e.prf.credential));
+            credentials.push(id);
+            prf[id] = b64url(unb64(e.prf.salt));
+          } else if (isDesktop(e)) desktop = v.desktopCan(c);
+        }
+        const [nonce] = v.gate.issue(pu, true, v.nonceSessionKey(c));
+        return { nonce, rpId, credentials, desktop, ttl: PROOF_TTL / 1000, prf };
+      }
+      const g = await s.guard();
+      let desktop = false;
+      for (const a of g.authenticators ?? []) {
+        if (a.kind === KIND_WEBAUTHN && origin && a.origin === origin) credentials.push(b64url(unb64(a.credential)));
+        else if (a.kind === KIND_DESKTOP) desktop = v.desktopCan(c);
+      }
+      const [nonce, n] = v.gate.issue(pu, false, v.nonceSessionKey(c));
+      return {
+        nonce,
+        rpId,
+        credentials,
+        desktop,
+        ttl: PROOF_TTL / 1000,
+        prfSalt: b64url(n.prfSalt!),
+      };
+    });
+    return c.json(out);
+  });
+
+  // What a nonce is for, for the desktop app's shell only: it shows that
+  // in the system's prompt, whatever the page said.
+  api.get('/proof/:nonce', async (c) => {
+    const n = v.gate.peek(c.req.param('nonce'));
+    if (!n || !v.desktopCan(c) || !v.nonceSessionMatches(c, n)) throw notFound('no such nonce');
+    const pu = n.purpose;
+    const out: Record<string, unknown> = { for: pu.for };
+    if (pu.for === For.Session && n.locked) out.unlock = v.desktopEntries(open());
+    if (pu.for === For.Register) out.register = { challenge: b64url(n.register!) };
+    return c.json(out);
+  });
+
+  // Adds an authenticator while unlocked: requires the passphrase to derive an
+  // extractable master key for cryptographic wrapping, plus a register proof.
+  const addSchema = z.object({
+    kind: z.string().default(''),
+    label: z.string().default(''),
+    passphrase: z.string().default(''),
+    nonce: z.string().default(''),
+    mac: z.string().default(''),
+    relay: z.string().default(''),
+    clientDataJSON: str,
+    authenticatorData: str,
+    publicKey: str,
+    alg: z.number().int().nullish(),
+    assertion: proof.nullish(),
+    prf: z.string().default(''),
+  });
+  api.post('/authenticators', unlocked, async (c) => {
+    const s = open();
+    const b = await body(c, addSchema, 64 << 10);
+    const label = b.label.trim();
+    if ([...label].length > 64 || (b.kind !== KIND_WEBAUTHN && b.kind !== KIND_DESKTOP))
+      throw bad('kind is webauthn or desktop, with a label of at most 64 characters');
+    c.var.audit.kind = b.kind;
+    let output: Buffer = Buffer.alloc(0);
+    if (b.kind === KIND_WEBAUTHN) {
+      if (!b.prf)
+        throw new Fail('prf_required', 400, "the credential's PRF output is needed: a credential without PRF cannot unlock the vault");
+      output = unb64url(b.prf);
+      if (output.length !== 32) throw bad('prf is 32 bytes, base64url');
+    }
+    try {
+      await v.passphraseChecked(c, s, b.passphrase);
+      const want: Purpose = { for: For.Register };
+      const n = v.gate.take(b.nonce, want, false);
+      if (!n) v.refuseProof(c, proofError(), want);
+      const a: Authenticator = { id: randomBytes(8).toString('hex'), kind: b.kind, label, created: formatRFC3339(v.now()) };
+      if (b.kind === KIND_DESKTOP) {
+        const mac = /^(?:[0-9a-fA-F]{2})*$/.test(b.mac) ? Buffer.from(b.mac, 'hex') : null;
+        const verifier = v.desktopVerifier(c);
+        if (!mac || !verifier || !v.nonceSessionMatches(c, n) || !verifier.proof(proofMessage(b.nonce, want), mac))
+          v.refuseProof(c, proofError(), want);
+        await v.addDesktop(c, s, a, b.nonce, b.relay, n, b.passphrase);
+      } else {
+        const { origin, rpId } = v.originOf(c);
+        if (!origin)
+          throw new Fail(
+            'webauthn_origin',
+            400,
+            "a WebAuthn credential is added from the UI's own address by name: http://localhost on the hub's port, or the reverse proxy's",
+          );
+        const e = { challenge: n.challenge, origin, rpId };
+        const spki = unb64url(b.publicKey);
+        let count: number;
+        let cred: Buffer;
+        try {
+          cred = verifyRegistration(unb64url(b.clientDataJSON), unb64url(b.authenticatorData), e);
+          if (!b.assertion || !unb64url(b.assertion.credential).equals(cred)) throw new Error('assertion of another credential');
+          count = await verifyAssertion(b.alg ?? 0, spki, assertionOf(b.assertion), e);
+        } catch {
+          return v.refuseProof(c, proofError(), want);
+        }
+        Object.assign(a, { origin, rpId, credential: cred.toString('base64'), alg: b.alg, publicKey: spki.toString('base64') });
+        if (count) a.signCount = count;
+        // The authenticator and its entry are one step for a lock.
+        const before = s.unlockEntries();
+        let err: unknown = null;
+        await v.keyMu.run(async () => {
+          try {
+            // A credential once: added again, it replaces itself.
+            await s.updateGuard((g) => {
+              g.authenticators = [
+                ...(g.authenticators ?? []).filter(
+                  (o) => !(o.kind === a.kind && o.origin === a.origin && unb64(o.credential).equals(cred)),
+                ),
+                a,
+              ];
+            });
+          } catch (x) {
+            err = x;
+            return;
+          }
+          try {
+            await opts.addStep?.();
+            await s.addPRF(a.id, origin, rpId, cred, n.prfSalt!, output, b.passphrase);
+          } catch (x) {
+            // Without its unlock entry it is not added.
+            err = x;
+            await v.dropAuthenticator(s, a.id);
+          }
+        });
+        // The entry of the credential it replaced went with it.
+        v.auditRemovedSince(c, s, before, 'orphan');
+        if (err) throw err;
+        c.var.audit.authenticator = a.id;
+      }
+    } finally {
+      output.fill(0);
+    }
+    v.changed();
+    return c.json({ guard: await v.guardState(c, s), unlock: v.unlockState(c, s) });
+  });
+
+  // Removes an authenticator; its unlock entries go in the same write.
+  api.delete('/authenticators/:id', unlocked, async (c) => {
+    const s = open();
+    const id = c.req.param('id');
+    let found = false;
+    const before = s.unlockEntries();
+    await s.updateGuard((g) => {
+      found = !!g.authenticators?.some((a) => a.id === id);
+      g.authenticators = g.authenticators?.filter((a) => a.id !== id);
+    });
+    if (!found) throw notFound('no such authenticator', Subject.Authenticator);
+    v.auditRemovedSince(c, s, before, 'orphan');
+    v.changed();
+    return c.json({ guard: await v.guardState(c, s), unlock: v.unlockState(c, s) });
+  });
+}

@@ -2,7 +2,9 @@
 // detached tab windows (secondary BrowserWindows showing a single tab's core
 // panes without sidebars).
 
-import { CONTRACT_LIMITS, decodeOpenTabOptions, type OpenTabWindowOptions } from '../../web/src/host/contract';
+import { DETACHED_COMMANDS } from '@workspace/desktop-contract/detachedMenu';
+export { DETACHED_COMMANDS };
+import { CONTRACT_LIMITS, type OpenTabWindowOptions } from '@workspace/desktop-contract';
 
 /** Maximum number of concurrent detached tab windows. */
 export const MAX_DETACHED_WINDOWS = 16;
@@ -17,17 +19,6 @@ export interface Rect {
   y: number;
   width: number;
   height: number;
-}
-
-/** Validates an open-tab-window request from the renderer; rejects malformed
- * ids and clamps dimensions. */
-export function parseOpenTabRequest(v: unknown): OpenTabWindowOptions | undefined {
-  return decodeOpenTabOptions(v, false);
-}
-
-/** Builds the app-origin URL for a detached tab window (never takes a URL from the page). */
-export function detachedWindowUrl(origin: string, m: string, pane: string): string {
-  return `${origin}/window/tab?m=${encodeURIComponent(m)}&pane=${encodeURIComponent(pane)}`;
 }
 
 /** Clamps requested window bounds onto a display workArea so the titlebar and
@@ -49,30 +40,6 @@ export function pointInBounds(px: number, py: number, rect: Rect): boolean {
   return px >= rect.x && px <= rect.x + rect.width && py >= rect.y && py <= rect.y + rect.height;
 }
 
-/** Commands handled directly by a detached tab window (tab.close closes the
- * detached window itself; app-level Settings / Shortcuts route to the main
- * window from the native application menu). */
-export const DETACHED_COMMANDS: ReadonlySet<string> = new Set([
-  'pane.splitRight',
-  'pane.splitDown',
-  'pane.zoom',
-  'pane.close',
-  'pane.leave',
-  'pane.focusLeft',
-  'pane.focusRight',
-  'pane.focusUp',
-  'pane.focusDown',
-  'pane.focusNext',
-  'pane.focusPrevious',
-  'find.open',
-  'find.next',
-  'find.previous',
-  'view.zoomIn',
-  'view.zoomOut',
-  'view.zoomReset',
-  'app.commandPalette',
-]);
-
 /** Application-level commands that stay enabled in the native menu while a
  * detached window is focused (unless disabled by the main window). */
 const DETACHED_APP_MENU_COMMANDS: ReadonlySet<string> = new Set(['app.settings', 'app.keyboardShortcuts']);
@@ -82,31 +49,21 @@ const DETACHED_APP_MENU_COMMANDS: ReadonlySet<string> = new Set(['app.settings',
  * Focusing a detached window enables detached-supported commands even when the
  * main window has no visible tabs, and disables main-only workspace/tab/panel
  * commands so native accelerators cannot mutate the main window. */
-export function menuDisabledFor(allCommands: readonly string[], mainDisabled: ReadonlySet<string>, detachedFocused: boolean): Set<string> {
+export function menuDisabledFor(
+  allCommands: readonly string[],
+  mainDisabled: ReadonlySet<string>,
+  detachedFocused: boolean,
+  detachedDisabled?: ReadonlySet<string>,
+): Set<string> {
   if (!detachedFocused) return new Set(mainDisabled);
   const next = new Set<string>();
   for (const id of allCommands) {
-    if (id === 'tab.close' || DETACHED_COMMANDS.has(id)) continue;
+    // Close Tab belongs to the shell's window guard. A detached page
+    // can only narrow the commands dispatched to that page.
+    if (id === 'tab.close') continue;
+    if (DETACHED_COMMANDS.has(id) && !detachedDisabled?.has(id)) continue;
     if (DETACHED_APP_MENU_COMMANDS.has(id) && !mainDisabled.has(id)) continue;
     next.add(id);
   }
   return next;
-}
-
-export interface QuitWindow<T = unknown> {
-  window: T;
-  kind: 'main' | 'detached';
-  unsaved: boolean;
-}
-
-/** Picks the next tracked window to close during app quit. Dirty windows are
- * prompted before any clean window closes so cancelling quit on an unsaved
- * editor never destroys clean windows (including the main window). */
-export function nextQuitTarget<T>(windows: readonly QuitWindow<T>[]): QuitWindow<T> | undefined {
-  return (
-    windows.find((w) => w.unsaved && w.kind === 'detached') ??
-    windows.find((w) => w.unsaved && w.kind === 'main') ??
-    windows.find((w) => !w.unsaved && w.kind === 'detached') ??
-    windows.find((w) => !w.unsaved && w.kind === 'main')
-  );
 }

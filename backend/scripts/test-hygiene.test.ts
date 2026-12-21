@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { describe, expect, it } from 'bun:test';
 import { analyzeTestFile, checkTestHygiene } from './test-hygiene.ts';
+import { makeTestRepo } from './test-repo.ts';
 
 describe('analyzeTestFile', () => {
   it('flags Bun.which, scripts/build, native/build.sh, subprocesses, sleeps, and real timers in standard tests', () => {
@@ -28,7 +26,7 @@ describe('analyzeTestFile', () => {
       '});',
     ].join('\n');
 
-    const findings = analyzeTestFile('backend/features/demo/bad.test.ts', src);
+    const findings = analyzeTestFile('plugins/demo/hub/__tests__/bad.test.ts', src);
     expect(findings.map((f) => `${f.line}:${f.rule}`)).toEqual([
       '5:no-build-script',
       '7:no-bun-which',
@@ -73,7 +71,7 @@ describe('analyzeTestFile', () => {
       '});',
     ].join('\n');
 
-    expect(analyzeTestFile('web/src/__tests__/clean.test.ts', src)).toEqual([]);
+    expect(analyzeTestFile('renderer/src/__tests__/clean.test.ts', src)).toEqual([]);
   });
 
   it('still flags setTimeout after useRealTimers() or when shouldAdvanceTime: true is set', () => {
@@ -91,7 +89,7 @@ describe('analyzeTestFile', () => {
       '});',
     ].join('\n');
 
-    const findings = analyzeTestFile('web/src/__tests__/mixed.test.ts', src);
+    const findings = analyzeTestFile('renderer/src/__tests__/mixed.test.ts', src);
     expect(findings.map((f) => `${f.line}:${f.rule}`)).toEqual(['6:no-real-settimeout', '10:no-real-settimeout']);
   });
 
@@ -117,7 +115,7 @@ describe('analyzeTestFile', () => {
       '});',
     ].join('\n');
 
-    const findings = analyzeTestFile('backend/features/demo/mixed.test.ts', src);
+    const findings = analyzeTestFile('plugins/demo/hub/__tests__/mixed.test.ts', src);
     expect(findings.map((f) => `${f.line}:${f.rule}`)).toEqual(['6:no-bun-sleep']);
   });
 
@@ -130,7 +128,9 @@ describe('analyzeTestFile', () => {
       "  test('runs', () => { spawnSync(bin, ['--version']); });",
       '});',
     ].join('\n');
-    expect(analyzeTestFile('backend/features/demo/integration.test.ts', gatedWithWhich).map((f) => f.rule)).toEqual(['no-bun-which']);
+    expect(analyzeTestFile('plugins/demo/tests/integration/integration.test.ts', gatedWithWhich).map((f) => f.rule)).toEqual([
+      'no-bun-which',
+    ]);
 
     const gatedClean = [
       "import { describe, test } from 'bun:test';",
@@ -140,14 +140,14 @@ describe('analyzeTestFile', () => {
       "  test('runs', async () => { await Bun.sleep(10); spawnSync(bin, ['--version']); });",
       '});',
     ].join('\n');
-    expect(analyzeTestFile('backend/features/demo/integration.test.ts', gatedClean)).toEqual([]);
+    expect(analyzeTestFile('plugins/demo/tests/integration/integration.test.ts', gatedClean)).toEqual([]);
 
     const unguarded = [
       "import { test } from 'bun:test';",
       "import { spawnSync } from 'node:child_process';",
       "test('runs always', () => { spawnSync('echo', ['hi']); });",
     ].join('\n');
-    expect(analyzeTestFile('backend/features/demo/integration.test.ts', unguarded).map((f) => f.rule)).toEqual([
+    expect(analyzeTestFile('plugins/demo/tests/integration/integration.test.ts', unguarded).map((f) => f.rule)).toEqual([
       'unguarded-integration-test',
       'no-subprocess',
     ]);
@@ -155,25 +155,12 @@ describe('analyzeTestFile', () => {
 });
 
 describe('checkTestHygiene shrink-only allowlist', () => {
-  const dirs: string[] = [];
-  const makeRepo = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), 'veldr-test-hygiene-'));
-    dirs.push(root);
-    for (const [rel, content] of Object.entries(files)) {
-      const abs = join(root, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
-    }
-    return root;
-  };
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
-
   it('allows listed file-rule pairs, rejects unlisted violations, and fails on stale entries', () => {
-    const root = makeRepo({
+    const root = makeTestRepo('veldr-test-hygiene-', {
       'backend/a.test.ts': "import { test } from 'bun:test';\ntest('a', async () => { await Bun.sleep(5); });\n",
-      'web/src/b.test.ts': "import { it } from 'vitest';\nit('b', async () => { await new Promise((r) => setTimeout(r, 15)); });\n",
+      'renderer/src/b.test.ts': "import { it } from 'vitest';\nit('b', async () => { await new Promise((r) => setTimeout(r, 15)); });\n",
+      'packages/ui/__tests__/c.test.ts':
+        "import { it } from 'vitest';\nit('c', async () => { await new Promise((r) => setTimeout(r, 20)); });\n",
       'spec/allowlists/test-hygiene.json': JSON.stringify({
         schema: 1,
         name: 'test-hygiene',
@@ -187,9 +174,12 @@ describe('checkTestHygiene shrink-only allowlist', () => {
     });
 
     const report = checkTestHygiene(root);
-    expect(report.files).toBe(2);
+    expect(report.files).toBe(3);
     expect(report.allowlistedCount).toBe(1);
-    expect(report.violations.map((v) => `${v.file} [${v.rule}]`)).toEqual(['web/src/b.test.ts [no-real-settimeout]']);
+    expect(report.violations.map((v) => `${v.file} [${v.rule}]`)).toEqual([
+      'packages/ui/__tests__/c.test.ts [no-real-settimeout]',
+      'renderer/src/b.test.ts [no-real-settimeout]',
+    ]);
     expect(report.stale).toEqual(['desktop/src/gone.test.ts [no-real-settimeout]']);
   });
 });

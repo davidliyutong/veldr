@@ -1,0 +1,71 @@
+.inbox {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-height: 0;
+  border-bottom: 1px solid var(--line);
+  max-height: 40%;
+  padding-bottom: 6px;
+}
+/* No agent waits: the section is its title alone, one line. */
+.inbox[data-idle] {
+  padding-bottom: 2px;
+}
+/* Its title, then Select and "⋯": one line, the counts cut. */
+.inbox-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 6px;
+}
+.inbox-head > :not(.inbox-head-label) {
+  flex: none;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.inbox-head-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* A row's content (the kit's List draws the row): the agent's state, its
+   name and where it is. */
+.inbox-item {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0 2px 6px;
+  cursor: pointer;
+}
+.inbox-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.inbox-title {
+  font-size: var(--fs-base);
+}
+/* Its ×, like its "⋯", while the row is pointed at, has the keyboard or is
+   selected. */
+.inbox [data-dismiss] {
+  opacity: 0;
+}
+.inbox .ui-collection-row:focus-within [data-dismiss],
+.inbox .ui-collection-row[aria-selected='true'] [data-dismiss] {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .inbox .ui-collection-row:hover [data-dismiss] {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .inbox [data-dismiss] {
+    opacity: 1;
+  }
+}

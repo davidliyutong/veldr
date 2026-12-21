@@ -6,13 +6,13 @@ tools: Read, Grep, Glob, Bash, Edit
 
 You prepare releases. Read `docs/features/09-air-gapped-installs.md` and `RELEASING.md` if present.
 
-Bumping pinned artifacts (`backend/features/vscode/artifacts.ts`):
+Bumping pinned artifacts (`plugins/vscode/hub/artifacts.ts`):
 1. Change `DEFAULT_VERSION` (code-server) or `DEFAULT_EXTENSIONS`.
 2. Get digests from the source of truth, never from a mirror:
    - code-server: `gh api repos/coder/code-server/releases/tags/v<ver> --jq '.assets[] | "\(.name) \(.digest)"'` for the four `linux|macos-amd64|arm64.tar.gz` assets;
    - extensions: download the VSIX from Open VSX and compute `shasum -a 256`; cross-check with a second download.
 3. Replace the entries in `PINNED`; remove entries of versions no longer referenced.
-4. `cd backend && bun test features/vscode` and, if possible, provision one machine (`--instance dev`) to confirm the release starts.
+4. `cd backend && bun run test --plugin vscode` and, if possible, provision one machine (`--instance dev`) to confirm the release starts.
 
 Cutting a release:
 1. `make check test` and `make it` (which fetches the pinned herdr-core itself and also runs the terminals' integration tests on the node's own core) pass on a clean tree.

@@ -23,7 +23,7 @@ export function send(m: Record<string, unknown>): void {
 
 /** Calls handle for each JSON object read from the standard input, one
  * per line; when the input closes the process ends, with whatever runs. */
-export function serve(handle: (m: Message) => void): void {
+export function serve(handle: (m: Message) => void, onClose?: () => void): void {
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   lines.on('line', (line) => {
     if (!line.trim()) return;
@@ -35,7 +35,14 @@ export function serve(handle: (m: Message) => void): void {
     }
     if (m && typeof m === 'object' && !Array.isArray(m)) handle(m as Message);
   });
-  lines.on('close', () => process.stdout.write('', () => process.exit(0)));
+  lines.on('close', () => {
+    try {
+      onClose?.();
+    } catch {
+      // ignore
+    }
+    process.stdout.write('', () => process.exit(0));
+  });
 }
 
 /** A signal a turn waits on: fired once (cancel, interrupt). */

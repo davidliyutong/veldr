@@ -87,6 +87,7 @@
           "default",
           "acceptEdits",
           "plan",
+          "auto",
           "full"
         ],
         "isolation": "opt_in"
@@ -140,6 +141,7 @@
         "modes": [
           "default",
           "plan",
+          "auto",
           "full"
         ],
         "isolation": "ephemeral_home"
@@ -239,7 +241,33 @@
     },
     {
       "id": "pi",
-      "title": "Pi"
+      "title": "Pi",
+      "usageProvider": "pi",
+      "start": [
+        "pi"
+      ],
+      "newSession": [
+        "--session-id",
+        "{id}"
+      ],
+      "continueLatest": [
+        "pi",
+        "--continue"
+      ],
+      "resumeById": [
+        "pi",
+        "--session",
+        "{id}"
+      ],
+      "transcript": "pi",
+      "chat": {
+        "adapter": "pi",
+        "modes": [
+          "full"
+        ],
+        "isolation": "strict",
+        "privateSessions": true
+      }
     },
     {
       "id": "qodercli",
@@ -292,12 +320,6 @@
       "id": "app.undoHistory",
       "section": "app",
       "when": "terminal"
-    },
-    {
-      "id": "app.keyHints",
-      "section": "app",
-      "when": "always",
-      "gestures": true
     },
     {
       "id": "workspace.switch",
@@ -640,6 +662,16 @@
       "when": "terminal"
     },
     {
+      "id": "view.panel.latex",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
+      "id": "view.panel.statistics",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
       "id": "view.panel.whiteboard",
       "section": "view",
       "when": "terminal"
@@ -651,6 +683,11 @@
     },
     {
       "id": "view.panel.basket",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
+      "id": "view.panel.output",
       "section": "view",
       "when": "terminal"
     },
@@ -773,7 +810,6 @@
     "command.app.agentAttention",
     "command.app.commandPalette",
     "command.app.fullDiskAccess",
-    "command.app.keyHints",
     "command.app.keyboardShortcuts",
     "command.app.settings",
     "command.app.undo",
@@ -855,10 +891,13 @@
     "command.view.panel.collab",
     "command.view.panel.files",
     "command.view.panel.git",
+    "command.view.panel.latex",
     "command.view.panel.monitor",
     "command.view.panel.next",
+    "command.view.panel.output",
     "command.view.panel.previous",
     "command.view.panel.search",
+    "command.view.panel.statistics",
     "command.view.panel.usage",
     "command.view.panel.vault",
     "command.view.panel.whiteboard",
@@ -934,7 +973,10 @@
     "settings.browser.openLinks.external",
     "settings.browser.openLinks.loopback",
     "settings.chat.allowFullAccess",
+    "settings.chat.autoCompactRatio",
     "settings.chat.compactOptions",
+    "settings.chat.contextWindowTokens",
+    "settings.chat.globalInstructions",
     "settings.chat.handoffMaxKB",
     "settings.chat.idleStopMinutes",
     "settings.chat.lastModel.agy",
@@ -942,6 +984,7 @@
     "settings.chat.lastModel.codex",
     "settings.chat.lastModel.grok",
     "settings.chat.lastModel.kimi",
+    "settings.chat.lastModel.pi",
     "settings.chat.maxChatMB",
     "settings.chat.maxChats",
     "settings.chat.maxLive",
@@ -971,6 +1014,7 @@
     "settings.files.confirmTrash",
     "settings.files.exclude",
     "settings.files.followFocus",
+    "settings.files.markdownPreview",
     "settings.files.openLinks",
     "settings.files.openLinks.editor",
     "settings.files.openLinks.vscode",
@@ -1007,6 +1051,7 @@
     "settings.group.aiTranslate",
     "settings.group.behavior",
     "settings.group.chatAgents",
+    "settings.group.chatHarness",
     "settings.group.chatLimits",
     "settings.group.chatPermissions",
     "settings.group.chatPurposes",
@@ -1014,6 +1059,7 @@
     "settings.group.clipboard",
     "settings.group.cursor",
     "settings.group.depsChannel",
+    "settings.group.pricingCustom",
     "settings.group.text",
     "settings.group.usageAlerts",
     "settings.group.usageAntigravity",
@@ -1023,10 +1069,9 @@
     "settings.group.usageGrok",
     "settings.group.usageKimi",
     "settings.group.usageOpencode",
+    "settings.group.usagePi",
     "settings.group.usageRefresh",
-    "settings.group.usageSpend",
     "settings.group.vaultRun",
-    "settings.group.vaultSessions",
     "settings.gui.display",
     "settings.gui.display.auto",
     "settings.gui.display.xvfb",
@@ -1057,7 +1102,6 @@
     "settings.machines.download",
     "settings.machines.terminalCore",
     "settings.machines.terminalCore.auto",
-    "settings.machines.terminalCore.herdr-core",
     "settings.machines.terminalCore.internal",
     "settings.machines.transport",
     "settings.machines.transport.auto",
@@ -1067,6 +1111,10 @@
     "settings.monitor.refreshSeconds",
     "settings.monitor.statusBar",
     "settings.notifications.badge",
+    "settings.notifications.mobileWhenDesktop",
+    "settings.notifications.mobileWhenDesktop.always",
+    "settings.notifications.mobileWhenDesktop.suppress_active",
+    "settings.notifications.mobileWhenDesktop.suppress_open",
     "settings.notifications.mutedAgents",
     "settings.notifications.sound",
     "settings.notifications.system",
@@ -1080,12 +1128,16 @@
     "settings.plugins.files.enabled",
     "settings.plugins.git.enabled",
     "settings.plugins.history.enabled",
+    "settings.plugins.latex.enabled",
     "settings.plugins.monitor.enabled",
+    "settings.plugins.pricing.enabled",
     "settings.plugins.search.enabled",
+    "settings.plugins.statistics.enabled",
     "settings.plugins.usage.enabled",
     "settings.plugins.vault.enabled",
     "settings.plugins.vscode.enabled",
     "settings.plugins.whiteboard.enabled",
+    "settings.pricing.prices",
     "settings.purpose.ai.commit",
     "settings.purpose.ai.commit.fallback",
     "settings.purpose.ai.complete",
@@ -1134,6 +1186,7 @@
     "settings.section.notifications",
     "settings.section.performance",
     "settings.section.plugins",
+    "settings.section.pricing",
     "settings.section.remote",
     "settings.section.search",
     "settings.section.terminal",
@@ -1206,7 +1259,6 @@
     "settings.usage.codexHomes",
     "settings.usage.costRefresh",
     "settings.usage.kimiRefresh",
-    "settings.usage.prices",
     "settings.usage.providers.$usageProvider",
     "settings.usage.refresh",
     "settings.usage.refresh.1",
@@ -1234,20 +1286,18 @@
     "settings.usage.statusBarWindow.auto",
     "settings.usage.statusBarWindow.both",
     "settings.usage.thresholds",
-    "settings.vault.approvalTimeout",
     "settings.vault.autoLock",
     "settings.vault.passphraseDays",
     "settings.vault.runMaxTimeout",
     "settings.vault.runOutput",
     "settings.vault.runTimeout",
-    "settings.vault.sessionIdle",
-    "settings.vault.sessionMax",
     "settings.window.material",
     "settings.window.material.glass",
     "settings.window.material.opaque",
     "settings.window.opacity",
     "settings.window.zoom",
     "vocab.chat.mode.acceptEdits",
+    "vocab.chat.mode.auto",
     "vocab.chat.mode.default",
     "vocab.chat.mode.full",
     "vocab.chat.mode.plan"
@@ -1283,11 +1333,6 @@
         "key": "ctrl+z",
         "command": "app.undo",
         "when": "editor"
-      },
-      {
-        "key": "ctrl",
-        "command": "app.keyHints",
-        "when": "always"
       },
       {
         "key": "ctrl+shift+k",
@@ -1530,11 +1575,6 @@
         "key": "cmd+z",
         "command": "app.undo",
         "when": "editor"
-      },
-      {
-        "key": "cmd",
-        "command": "app.keyHints",
-        "when": "always"
       },
       {
         "key": "cmd+p",
@@ -1797,11 +1837,6 @@
         "key": "ctrl+z",
         "command": "app.undo",
         "when": "editor"
-      },
-      {
-        "key": "ctrl",
-        "command": "app.keyHints",
-        "when": "always"
       },
       {
         "key": "ctrl+shift+k",
@@ -2086,6 +2121,10 @@
       "domain": "plugins",
       "order": 60
     },
+    "pricing": {
+      "domain": "ai",
+      "order": 79
+    },
     "remote": {
       "domain": "remote",
       "order": 80
@@ -2136,6 +2175,15 @@
     "appearance.uiFontFamily": {
       "growing": true
     },
+    "chat.autoCompactRatio": {
+      "effect": "newChats"
+    },
+    "chat.contextWindowTokens": {
+      "effect": "newChats"
+    },
+    "chat.globalInstructions": {
+      "effect": "newChats"
+    },
     "chat.handoffMaxKB": {
       "advanced": true
     },
@@ -2170,6 +2218,12 @@
       "entity": {
         "kind": "agent",
         "id": "kimi"
+      }
+    },
+    "chat.newTabMenu.pi": {
+      "entity": {
+        "kind": "agent",
+        "id": "pi"
       }
     },
     "chat.permissionMode": {
@@ -2272,6 +2326,26 @@
       "entity": {
         "kind": "agent",
         "id": "kimi"
+      },
+      "vocab": "chat.mode",
+      "growing": true,
+      "inheritsFrom": "chat.permissionMode",
+      "optionRequires": {
+        "full": [
+          {
+            "key": "chat.allowFullAccess",
+            "values": [
+              true
+            ]
+          }
+        ]
+      }
+    },
+    "chat.permissionMode.pi": {
+      "effect": "newChats",
+      "entity": {
+        "kind": "agent",
+        "id": "pi"
       },
       "vocab": "chat.mode",
       "growing": true,
@@ -2489,6 +2563,13 @@
       },
       "growing": true
     },
+    "purpose.chat.pi": {
+      "entity": {
+        "kind": "agent",
+        "id": "pi"
+      },
+      "growing": true
+    },
     "terminal.cjkFontFamily": {
       "growing": true
     },
@@ -2594,6 +2675,12 @@
         "id": "opencode"
       }
     },
+    "usage.providers.pi": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "pi"
+      }
+    },
     "usage.refreshIdle": {
       "requires": [
         {
@@ -2688,7 +2775,10 @@
     "browser.forwardIdle": "backend",
     "browser.openLinks": "ui",
     "chat.allowFullAccess": "backend",
+    "chat.autoCompactRatio": "backend",
     "chat.compactOptions": "ui",
+    "chat.contextWindowTokens": "backend",
+    "chat.globalInstructions": "backend",
     "chat.handoffMaxKB": "ui",
     "chat.idleStopMinutes": "backend",
     "chat.lastModel.agy": "backend",
@@ -2696,6 +2786,7 @@
     "chat.lastModel.codex": "backend",
     "chat.lastModel.grok": "backend",
     "chat.lastModel.kimi": "backend",
+    "chat.lastModel.pi": "backend",
     "chat.maxChatMB": "backend",
     "chat.maxChats": "backend",
     "chat.maxLive": "backend",
@@ -2706,12 +2797,14 @@
     "chat.newTabMenu.codex": "ui",
     "chat.newTabMenu.grok": "ui",
     "chat.newTabMenu.kimi": "ui",
+    "chat.newTabMenu.pi": "ui",
     "chat.permissionMode": "backend",
     "chat.permissionMode.agy": "backend",
     "chat.permissionMode.claude": "backend",
     "chat.permissionMode.codex": "backend",
     "chat.permissionMode.grok": "backend",
     "chat.permissionMode.kimi": "backend",
+    "chat.permissionMode.pi": "backend",
     "chat.retentionDays": "backend",
     "codeServer.install": "backend",
     "codeServer.path": "backend",
@@ -2727,6 +2820,7 @@
     "files.confirmTrash": "ui",
     "files.exclude": "ui",
     "files.followFocus": "ui",
+    "files.markdownPreview": "ui",
     "files.openLinks": "ui",
     "files.showHidden": "ui",
     "files.sortOrder": "ui",
@@ -2765,6 +2859,7 @@
     "monitor.refreshSeconds": "ui",
     "monitor.statusBar": "ui",
     "notifications.badge": "ui",
+    "notifications.mobileWhenDesktop": "ui",
     "notifications.mutedAgents": "ui",
     "notifications.sound": "ui",
     "notifications.system": "ui",
@@ -2778,12 +2873,16 @@
     "plugins.files.enabled": "backend",
     "plugins.git.enabled": "backend",
     "plugins.history.enabled": "backend",
+    "plugins.latex.enabled": "backend",
     "plugins.monitor.enabled": "backend",
+    "plugins.pricing.enabled": "backend",
     "plugins.search.enabled": "backend",
+    "plugins.statistics.enabled": "backend",
     "plugins.usage.enabled": "backend",
     "plugins.vault.enabled": "backend",
     "plugins.vscode.enabled": "backend",
     "plugins.whiteboard.enabled": "backend",
+    "pricing.prices": "backend",
     "purpose.ai.commit": "backend",
     "purpose.ai.commit.fallback": "backend",
     "purpose.ai.complete": "backend",
@@ -2802,6 +2901,7 @@
     "purpose.chat.codex": "backend",
     "purpose.chat.grok": "backend",
     "purpose.chat.kimi": "backend",
+    "purpose.chat.pi": "backend",
     "remote.cloud.publish": "backend",
     "remote.cloud.url": "backend",
     "remote.name": "backend",
@@ -2847,7 +2947,6 @@
     "usage.codexHomes": "backend",
     "usage.costRefresh": "ui",
     "usage.kimiRefresh": "backend",
-    "usage.prices": "backend",
     "usage.providers.antigravity": "backend",
     "usage.providers.claude": "backend",
     "usage.providers.codex": "backend",
@@ -2855,6 +2954,7 @@
     "usage.providers.grok": "backend",
     "usage.providers.kimi": "backend",
     "usage.providers.opencode": "backend",
+    "usage.providers.pi": "backend",
     "usage.refresh": "backend",
     "usage.refreshIdle": "backend",
     "usage.refreshOpen": "backend",
@@ -2863,14 +2963,11 @@
     "usage.statusBarProvider": "ui",
     "usage.statusBarWindow": "ui",
     "usage.thresholds": "backend",
-    "vault.approvalTimeout": "backend",
     "vault.autoLock": "backend",
     "vault.passphraseDays": "backend",
     "vault.runMaxTimeout": "backend",
     "vault.runOutput": "backend",
     "vault.runTimeout": "backend",
-    "vault.sessionIdle": "backend",
-    "vault.sessionMax": "backend",
     "window.material": "ui",
     "window.opacity": "ui",
     "window.zoom": "ui"
@@ -2901,7 +2998,10 @@
     "browser.forwardIdle": 30,
     "browser.openLinks": "loopback",
     "chat.allowFullAccess": false,
+    "chat.autoCompactRatio": 0,
     "chat.compactOptions": false,
+    "chat.contextWindowTokens": 0,
+    "chat.globalInstructions": "",
     "chat.handoffMaxKB": 96,
     "chat.idleStopMinutes": 30,
     "chat.lastModel.agy": "",
@@ -2909,6 +3009,7 @@
     "chat.lastModel.codex": "",
     "chat.lastModel.grok": "",
     "chat.lastModel.kimi": "",
+    "chat.lastModel.pi": "",
     "chat.maxChatMB": 64,
     "chat.maxChats": 500,
     "chat.maxLive": 8,
@@ -2919,12 +3020,14 @@
     "chat.newTabMenu.codex": true,
     "chat.newTabMenu.grok": true,
     "chat.newTabMenu.kimi": true,
+    "chat.newTabMenu.pi": true,
     "chat.permissionMode": "default",
     "chat.permissionMode.agy": "inherit",
     "chat.permissionMode.claude": "inherit",
     "chat.permissionMode.codex": "inherit",
     "chat.permissionMode.grok": "inherit",
     "chat.permissionMode.kimi": "inherit",
+    "chat.permissionMode.pi": "inherit",
     "chat.retentionDays": 30,
     "codeServer.install": "push",
     "codeServer.path": "",
@@ -2947,6 +3050,7 @@
       "Thumbs.db"
     ],
     "files.followFocus": true,
+    "files.markdownPreview": true,
     "files.openLinks": "editor",
     "files.showHidden": false,
     "files.sortOrder": "default",
@@ -2985,6 +3089,7 @@
     "monitor.refreshSeconds": 2,
     "monitor.statusBar": true,
     "notifications.badge": true,
+    "notifications.mobileWhenDesktop": "suppress_active",
     "notifications.mutedAgents": [
       "droid"
     ],
@@ -3000,12 +3105,16 @@
     "plugins.files.enabled": true,
     "plugins.git.enabled": true,
     "plugins.history.enabled": true,
+    "plugins.latex.enabled": true,
     "plugins.monitor.enabled": true,
+    "plugins.pricing.enabled": true,
     "plugins.search.enabled": true,
+    "plugins.statistics.enabled": true,
     "plugins.usage.enabled": true,
     "plugins.vault.enabled": true,
     "plugins.vscode.enabled": false,
     "plugins.whiteboard.enabled": true,
+    "pricing.prices": [],
     "purpose.ai.commit": "",
     "purpose.ai.commit.fallback": "",
     "purpose.ai.complete": "",
@@ -3024,6 +3133,7 @@
     "purpose.chat.codex": "codex/",
     "purpose.chat.grok": "grok/",
     "purpose.chat.kimi": "kimi/",
+    "purpose.chat.pi": "pi/",
     "remote.cloud.publish": false,
     "remote.cloud.url": "",
     "remote.name": "",
@@ -3103,7 +3213,6 @@
     "usage.codexHomes": [],
     "usage.costRefresh": 15,
     "usage.kimiRefresh": true,
-    "usage.prices": [],
     "usage.providers.antigravity": true,
     "usage.providers.claude": true,
     "usage.providers.codex": true,
@@ -3111,6 +3220,7 @@
     "usage.providers.grok": true,
     "usage.providers.kimi": true,
     "usage.providers.opencode": true,
+    "usage.providers.pi": true,
     "usage.refresh": "adaptive",
     "usage.refreshIdle": 30,
     "usage.refreshOpen": 5,
@@ -3122,14 +3232,11 @@
       "80",
       "95"
     ],
-    "vault.approvalTimeout": 60,
     "vault.autoLock": 60,
     "vault.passphraseDays": 14,
     "vault.runMaxTimeout": 600,
     "vault.runOutput": 64,
     "vault.runTimeout": 120,
-    "vault.sessionIdle": 30,
-    "vault.sessionMax": 12,
     "window.material": "opaque",
     "window.opacity": 80,
     "window.zoom": 100

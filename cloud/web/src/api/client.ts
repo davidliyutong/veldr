@@ -1,3 +1,5 @@
+import { cloudRequest } from '@workspace/client-core/cloudRequest';
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -19,14 +21,6 @@ export function onUnauthorized(fn: UnauthorizedListener): () => void {
   return () => {
     unauthorizedListeners.delete(fn);
   };
-}
-
-function safeJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
 }
 
 function extractError(data: unknown, fallbackMessage: string): { code: string; message: string } {
@@ -57,21 +51,10 @@ export async function request<T>(
   const headers: Record<string, string> = { Accept: 'application/json', ...init?.headers };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-  let res: Response;
-  try {
-    res = await fetch(path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      credentials: 'same-origin',
-    });
-  } catch (err) {
-    throw new ApiError(0, 'network', err instanceof Error ? err.message : 'Network error');
-  }
-
-  if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  const data = text ? safeJson(text) : undefined;
+  const res = await cloudRequest({ purpose: 'portal', path, method, headers, body }).catch(() => {
+    throw new ApiError(0, 'network', 'Network error');
+  });
+  const { data } = res;
 
   if (!res.ok) {
     const { code, message } = extractError(data, res.statusText);

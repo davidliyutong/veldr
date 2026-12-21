@@ -38,9 +38,9 @@ updates:
           - "minor"
           - "patch"
 
-  # Web UI renderer (web/package.json + pnpm-lock.yaml)
+  # Web UI renderer (renderer/package.json + pnpm-lock.yaml)
   - package-ecosystem: "npm"
-    directory: "/web"
+    directory: "/renderer"
     target-branch: "dev"
     schedule:
       interval: "weekly"
@@ -150,12 +150,9 @@ updates:
           - "minor"
           - "patch"
 
-  # VS Code bridge extension (extensions/<slug>-bridge).
-  # Uses `directories` glob instead of hardcoding the product slug so the rule
-  # survives `scripts/rename.sh` untouched.
+  # VS Code bridge extension.
   - package-ecosystem: "npm"
-    directories:
-      - "/extensions/*"
+    directory: "/plugins/vscode/bridge"
     target-branch: "dev"
     schedule:
       interval: "weekly"

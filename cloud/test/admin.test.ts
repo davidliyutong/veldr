@@ -1,13 +1,19 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { handleCloudHttpRequest } from '../src/app';
 import { base64UrlEncode, randomBytes } from '../src/core/crypto';
 import { registerDevice } from '../src/core/devices';
 import { registerHub } from '../src/core/directory';
 import { renewSessionLease } from '../src/core/leases';
-import { totpCode } from '../src/core/totp';
 import { handleWorkerFetch } from '../src/worker';
 import { createMockOidcIdp } from '../local/mock-oidc';
-import { createMockWorkerEnv, createTestAdmin, createTestHarness, createTestUser, type TestHarness } from './helpers';
+import {
+  buildCloudRequest,
+  createCloudClient,
+  createMockWorkerEnv,
+  createTestAdmin,
+  createTestHarness,
+  createTestUser,
+  type TestHarness,
+} from './helpers';
 
 let harness: TestHarness | null = null;
 
@@ -19,141 +25,69 @@ afterEach(() => {
 describe('Admin user management, last-admin guard, disabling/deleting cascade & settings', () => {
   test('enforces admin-only access, user CRUD, search/pagination, and last active admin protection', async () => {
     harness = await createTestHarness();
-    const { ctx } = harness;
+    const api = createCloudClient(harness.ctx);
     const admin = await createTestAdmin(harness, { username: 'boss', email: 'boss@example.com' });
     const regular = await createTestUser(harness, { username: 'member', email: 'member@example.com', role: 'user' });
 
     // Non-admin gets 403 on admin routes
-    const denied = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/users', {
-        headers: { Authorization: `Bearer ${regular.token}` },
-      }),
-      ctx,
-    );
+    const denied = await api.get('/api/admin/users', { token: regular.token });
     expect(denied.status).toBe(403);
     expect(await denied.json()).toMatchObject({ error: 'forbidden' });
 
     // Admin creates a second user
-    const createRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/users', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: 'carol',
-          password: 'carol-password-123',
-          email: 'carol@example.com',
-          display_name: 'Carol Engineer',
-          role: 'user',
-        }),
-      }),
-      ctx,
-    );
+    const createRes = await api.post('/api/admin/users', {
+      token: admin.token,
+      json: {
+        username: 'carol',
+        password: 'carol-password-123',
+        email: 'carol@example.com',
+        display_name: 'Carol Engineer',
+        role: 'user',
+      },
+    });
     expect(createRes.status).toBe(201);
     const created = (await createRes.json()) as { user: { id: string; username: string; display_name: string } };
     expect(created.user.display_name).toBe('Carol Engineer');
 
     // Duplicate username rejected
-    const dupRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/users', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'CAROL', password: 'another-password-123' }),
-      }),
-      ctx,
-    );
+    const dupRes = await api.post('/api/admin/users', {
+      token: admin.token,
+      json: { username: 'CAROL', password: 'another-password-123' },
+    });
     expect(dupRes.status).toBe(409);
     expect(await dupRes.json()).toMatchObject({ error: 'name_taken' });
 
     // Search & pagination
-    const searchRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/users?q=Engineer&limit=10&offset=0', {
-        headers: { Authorization: `Bearer ${admin.token}` },
-      }),
-      ctx,
-    );
+    const searchRes = await api.get('/api/admin/users?q=Engineer&limit=10&offset=0', { token: admin.token });
     expect(searchRes.status).toBe(200);
     const searchBody = (await searchRes.json()) as { users: Array<{ id: string }>; total: number };
     expect(searchBody.total).toBe(1);
     expect(searchBody.users[0]!.id).toBe(created.user.id);
 
     // Cannot demote or disable the last active admin
-    const demoteLast = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/admin/users/${admin.user.id}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role: 'user' }),
-      }),
-      ctx,
-    );
+    const demoteLast = await api.patch(`/api/admin/users/${admin.user.id}`, { token: admin.token, json: { role: 'user' } });
     expect(demoteLast.status).toBe(409);
     expect(await demoteLast.json()).toMatchObject({ error: 'last_admin' });
 
-    const disableLast = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/admin/users/${admin.user.id}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'disabled' }),
-      }),
-      ctx,
-    );
+    const disableLast = await api.patch(`/api/admin/users/${admin.user.id}`, { token: admin.token, json: { status: 'disabled' } });
     expect(disableLast.status).toBe(409);
     expect(await disableLast.json()).toMatchObject({ error: 'last_admin' });
 
     // Cannot delete self
-    const selfDel = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/admin/users/${admin.user.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${admin.token}` },
-      }),
-      ctx,
-    );
+    const selfDel = await api.delete(`/api/admin/users/${admin.user.id}`, { token: admin.token });
     expect(selfDel.status).toBe(400);
     expect(await selfDel.json()).toMatchObject({ error: 'cannot_delete_self' });
 
     // Promote Carol to admin -> now boss can be demoted
-    const promote = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/admin/users/${created.user.id}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role: 'admin' }),
-      }),
-      ctx,
-    );
+    const promote = await api.patch(`/api/admin/users/${created.user.id}`, { token: admin.token, json: { role: 'admin' } });
     expect(promote.status).toBe(200);
     expect(((await promote.json()) as { user: { role: string } }).user.role).toBe('admin');
 
     // Admin can reset another user's MFA
-    const setupTotp = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/setup', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${regular.token}` },
-      }),
-      ctx,
-    );
-    const { secret } = (await setupTotp.json()) as { secret: string };
-    const code = await totpCode(secret, Math.floor(harness.clock.now() / 30_000));
-    await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/auth/totp/enable', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${regular.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
-      }),
-      ctx,
-    );
-    const resetMfa = await handleCloudHttpRequest(
-      new Request(`https://cloud.example.test/api/admin/users/${regular.user.id}/reset-mfa`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${admin.token}` },
-      }),
-      ctx,
-    );
+    await api.enrollTotp({ token: regular.token }, harness.clock);
+    const resetMfa = await api.post(`/api/admin/users/${regular.user.id}/reset-mfa`, { token: admin.token });
     expect(resetMfa.status).toBe(204);
-    const meAfterReset = (await (
-      await handleCloudHttpRequest(
-        new Request('https://cloud.example.test/api/auth/me', { headers: { Authorization: `Bearer ${regular.token}` } }),
-        ctx,
-      )
-    ).json()) as { user: { totp_enabled: boolean } };
+    const meAfterReset = (await (await api.me({ token: regular.token })).json()) as { user: { totp_enabled: boolean } };
     expect(meAfterReset.user.totp_enabled).toBe(false);
   });
 
@@ -165,7 +99,8 @@ describe('Admin user management, last-admin guard, disabling/deleting cascade & 
     const doomed = await createTestUser(harness, { username: 'eve', email: 'eve@example.com' });
 
     const { env, dos } = createMockWorkerEnv({ sqlite: db, now: clock.now });
-    const overrides = { now: clock.now };
+    const workerFetch = (path: string, opts?: Parameters<typeof buildCloudRequest>[1]) =>
+      handleWorkerFetch(buildCloudRequest(path, opts), env, { now: clock.now });
 
     // Bob registers a published Hub & device, opens BOTH Hub and Client WebSockets via Worker DO!
     const hub = await registerHub(ctx, {
@@ -181,68 +116,39 @@ describe('Admin user management, last-admin guard, disabling/deleting cascade & 
       deviceClass: 'mobile',
     });
 
-    const hubTktRes = await handleWorkerFetch(
-      new Request('https://cloud.example.test/v1/signal/tickets', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${target.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hubId: hub.hubId, role: 'hub' }),
-      }),
-      env,
-      overrides,
-    );
+    const hubTktRes = await workerFetch('/v1/signal/tickets', {
+      method: 'POST',
+      token: target.token,
+      json: { hubId: hub.hubId, role: 'hub' },
+    });
     const { ticket: hubTicket } = (await hubTktRes.json()) as { ticket: string };
-    await handleWorkerFetch(
-      new Request(`https://cloud.example.test/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(hubTicket)}`, {
-        headers: { Upgrade: 'websocket' },
-      }),
-      env,
-      overrides,
-    );
+    await workerFetch(`/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(hubTicket)}`, { headers: { Upgrade: 'websocket' } });
 
-    const cliTktRes = await handleWorkerFetch(
-      new Request('https://cloud.example.test/v1/signal/tickets', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${target.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hubId: hub.hubId, role: 'client', deviceId: device.id }),
-      }),
-      env,
-      overrides,
-    );
+    const cliTktRes = await workerFetch('/v1/signal/tickets', {
+      method: 'POST',
+      token: target.token,
+      json: { hubId: hub.hubId, role: 'client', deviceId: device.id },
+    });
     const { ticket: clientTicket, lease } = (await cliTktRes.json()) as {
       ticket: string;
       lease: { lease: { id: string }; leaseToken: string };
     };
-    await handleWorkerFetch(
-      new Request(`https://cloud.example.test/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(clientTicket)}`, {
-        headers: { Upgrade: 'websocket' },
-      }),
-      env,
-      overrides,
-    );
+    await workerFetch(`/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(clientTicket)}`, { headers: { Upgrade: 'websocket' } });
 
     expect(dos.get(hub.hubId)?.state.getWebSockets('role:hub')).toHaveLength(1);
     expect(dos.get(hub.hubId)?.state.getWebSockets('role:client')).toHaveLength(1);
 
     // Admin disables Bob -> kicks BOTH Hub and Client sockets, revokes session & lease!
-    const disableRes = await handleWorkerFetch(
-      new Request(`https://cloud.example.test/api/admin/users/${target.user.id}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'disabled' }),
-      }),
-      env,
-      overrides,
-    );
+    const disableRes = await workerFetch(`/api/admin/users/${target.user.id}`, {
+      method: 'PATCH',
+      token: admin.token,
+      json: { status: 'disabled' },
+    });
     expect(disableRes.status).toBe(200);
     expect(dos.get(hub.hubId)?.state.getWebSockets()).toHaveLength(0);
 
     // Bob's session is dead
-    const bobMe = await handleWorkerFetch(
-      new Request('https://cloud.example.test/api/auth/me', { headers: { Authorization: `Bearer ${target.token}` } }),
-      env,
-      overrides,
-    );
-    expect(bobMe.status).toBe(401);
+    expect((await workerFetch('/api/auth/me', { token: target.token })).status).toBe(401);
 
     // Bob's lease renewal fails immediately
     await expect(renewSessionLease(ctx, { leaseId: lease.lease.id, leaseToken: lease.leaseToken })).rejects.toMatchObject({ status: 403 });
@@ -255,33 +161,16 @@ describe('Admin user management, last-admin guard, disabling/deleting cascade & 
       published: true,
     });
     const eveTkt = (await (
-      await handleWorkerFetch(
-        new Request('https://cloud.example.test/v1/signal/tickets', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${doomed.token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ hubId: eveHub.hubId, role: 'hub' }),
-        }),
-        env,
-        overrides,
-      )
+      await workerFetch('/v1/signal/tickets', {
+        method: 'POST',
+        token: doomed.token,
+        json: { hubId: eveHub.hubId, role: 'hub' },
+      })
     ).json()) as { ticket: string };
-    await handleWorkerFetch(
-      new Request(`https://cloud.example.test/v1/signal/${eveHub.hubId}?ticket=${encodeURIComponent(eveTkt.ticket)}`, {
-        headers: { Upgrade: 'websocket' },
-      }),
-      env,
-      overrides,
-    );
+    await workerFetch(`/v1/signal/${eveHub.hubId}?ticket=${encodeURIComponent(eveTkt.ticket)}`, { headers: { Upgrade: 'websocket' } });
     expect(dos.get(eveHub.hubId)?.state.getWebSockets('role:hub')).toHaveLength(1);
 
-    const delRes = await handleWorkerFetch(
-      new Request(`https://cloud.example.test/api/admin/users/${doomed.user.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${admin.token}` },
-      }),
-      env,
-      overrides,
-    );
+    const delRes = await workerFetch(`/api/admin/users/${doomed.user.id}`, { method: 'DELETE', token: admin.token });
     expect(delRes.status).toBe(204);
     expect(dos.get(eveHub.hubId)?.state.getWebSockets()).toHaveLength(0);
     expect(await db.first('SELECT 1 FROM hub_directory WHERE hub_id = ?', [eveHub.hubId])).toBeNull();
@@ -294,14 +183,10 @@ describe('Admin user management, last-admin guard, disabling/deleting cascade & 
       config: { publicUrl: 'https://cloud.example.test' },
     });
     const { ctx, db } = harness;
+    const api = createCloudClient(ctx);
     const admin = await createTestAdmin(harness);
 
-    const getBefore = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/settings', {
-        headers: { Authorization: `Bearer ${admin.token}` },
-      }),
-      ctx,
-    );
+    const getBefore = await api.get('/api/admin/settings', { token: admin.token });
     expect(getBefore.status).toBe(200);
     const before = (await getBefore.json()) as {
       site: { name: string };
@@ -312,26 +197,22 @@ describe('Admin user management, last-admin guard, disabling/deleting cascade & 
     expect(before.oidc.redirect_uri).toBe('https://cloud.example.test/api/auth/oidc/callback');
 
     // Update site name + OIDC settings with a secret
-    const putRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/settings', {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          site: { name: 'Acme Cloud' },
-          oidc: {
-            enabled: true,
-            issuer: idp.issuer,
-            client_id: idp.clientId,
-            client_secret: 'super-secret-oidc-key',
-            button_label: 'Sign in with Acme SSO',
-            admin_group: 'cloud-admins',
-            auto_register: true,
-            allow_email_link: true,
-          },
-        }),
-      }),
-      ctx,
-    );
+    const putRes = await api.put('/api/admin/settings', {
+      token: admin.token,
+      json: {
+        site: { name: 'Acme Cloud' },
+        oidc: {
+          enabled: true,
+          issuer: idp.issuer,
+          client_id: idp.clientId,
+          client_secret: 'super-secret-oidc-key',
+          button_label: 'Sign in with Acme SSO',
+          admin_group: 'cloud-admins',
+          auto_register: true,
+          allow_email_link: true,
+        },
+      },
+    });
     expect(putRes.status).toBe(200);
     const updated = (await putRes.json()) as {
       site: { name: string };
@@ -347,37 +228,22 @@ describe('Admin user management, last-admin guard, disabling/deleting cascade & 
     expect(JSON.parse(rawRow!.value).client_secret).toMatch(/^v1\./);
 
     // Clearing secret via null clears client_secret_set
-    const clearRes = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/settings', {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ oidc: { client_secret: null } }),
-      }),
-      ctx,
-    );
+    const clearRes = await api.put('/api/admin/settings', {
+      token: admin.token,
+      json: { oidc: { client_secret: null } },
+    });
     expect(clearRes.status).toBe(200);
     expect(((await clearRes.json()) as { oidc: { client_secret_set: boolean } }).oidc.client_secret_set).toBe(false);
 
     // Test OIDC discovery endpoint (valid & failing)
-    const testOk = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/oidc/test', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ issuer: idp.issuer }),
-      }),
-      ctx,
-    );
+    const testOk = await api.post('/api/admin/oidc/test', { token: admin.token, json: { issuer: idp.issuer } });
     expect(testOk.status).toBe(200);
     expect(await testOk.json()).toMatchObject({ ok: true, discovery: { issuer: idp.issuer } });
 
-    const testFail = await handleCloudHttpRequest(
-      new Request('https://cloud.example.test/api/admin/oidc/test', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${admin.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ issuer: 'https://unreachable.example.invalid' }),
-      }),
-      ctx,
-    );
+    const testFail = await api.post('/api/admin/oidc/test', {
+      token: admin.token,
+      json: { issuer: 'https://unreachable.example.invalid' },
+    });
     expect(testFail.status).toBe(200);
     expect(await testFail.json()).toMatchObject({ ok: false });
   });

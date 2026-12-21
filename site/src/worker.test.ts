@@ -3,33 +3,24 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { captureConsole } from '../../scripts/__tests__/consoleGuard';
 import { DOMAIN, SLUG } from '../../backend/shared/lib/brand';
 import { handleSiteRequest, renderInstallScript, type SiteEnv } from './worker';
 
 const extendedDescribe = describe.skipIf(!process.env.EXTENDED_TESTS);
 
-type ConsoleMethod = 'log' | 'info' | 'warn' | 'error' | 'debug';
-const CONSOLE_METHODS: readonly ConsoleMethod[] = ['log', 'info', 'warn', 'error', 'debug'];
-const origConsole: Partial<Record<ConsoleMethod, (...args: unknown[]) => void>> = {};
-let unexpectedConsole: string[] = [];
-
+const unexpectedConsole: string[] = [];
+const guard = captureConsole(
+  (method, args) => ({ method, text: args.map(String).join(' ') }),
+  (call) => unexpectedConsole.push(`console.${call.method}(${call.text})`),
+);
 beforeEach(() => {
-  unexpectedConsole = [];
-  for (const method of CONSOLE_METHODS) {
-    origConsole[method] = console[method];
-    console[method] = (...args: unknown[]) => {
-      unexpectedConsole.push(`console.${method}(${args.map((a) => String(a)).join(' ')})`);
-    };
-  }
+  unexpectedConsole.length = 0;
+  guard.install();
 });
-
 afterEach(() => {
-  for (const method of CONSOLE_METHODS) {
-    if (origConsole[method]) console[method] = origConsole[method]!;
-  }
-  if (unexpectedConsole.length > 0) {
-    throw new Error(`Unexpected console output during site test:\n${unexpectedConsole.join('\n')}`);
-  }
+  guard.restore();
+  if (unexpectedConsole.length) throw new Error(`Unexpected console output during site test:\n${unexpectedConsole.join('\n')}`);
 });
 
 const REPO_ROOT = join(import.meta.dir, '..', '..');

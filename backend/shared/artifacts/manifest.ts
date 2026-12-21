@@ -176,7 +176,7 @@ const semverSchema = z.string().refine(isValidSemver, 'must be a valid semver st
 const versionTagSchema = z.string().refine(isValidVersionTag, 'invalid version tag');
 const safeKeySchema = z.string().regex(SAFE_KEY_RE, 'invalid key');
 
-const npmTarballPinSchema = z.object({
+export const npmTarballPinSchema = z.object({
   name: z.string().regex(NPM_PKG_RE, 'invalid package name').optional(),
   version: semverSchema,
   file: safeFilenameSchema,
@@ -186,34 +186,36 @@ const npmTarballPinSchema = z.object({
   files: z.array(safeFilenameSchema).min(1).max(32).optional(),
 });
 
-const subscriptionGatePinSchema = z.object({
+export const subscriptionGatePinSchema = z.object({
   minVersion: semverSchema.optional(),
   verified: z.boolean().optional(),
 });
 
-const codeServerPinSchema = z.object({
+export const subscriptionGatesPinSchema = z.record(safeKeySchema, subscriptionGatePinSchema);
+
+export const codeServerPinSchema = z.object({
   version: semverSchema,
   sha256: z.record(safeFilenameSchema, sha256Schema).optional(),
 });
 
-const aiRuntimeArtifactPinSchema = z.object({
+export const aiRuntimeArtifactPinSchema = z.object({
   name: safeFilenameSchema,
   sha256: sha256Schema,
   sizeBytes: z.number().int().positive().max(MAX_MANIFEST_ARTIFACT_BYTES),
 });
 
-const aiRuntimePinSchema = z.object({
+export const aiRuntimePinSchema = z.object({
   version: semverSchema,
   artifacts: z.record(safeKeySchema, aiRuntimeArtifactPinSchema),
 });
 
-const modelCatalogPinSchema = z.object({
+export const modelCatalogPinSchema = z.object({
   version: versionTagSchema,
   sha256: sha256Schema,
   models: catalogModelsSchema.optional(),
 });
 
-const manifestV1Schema = z.object({
+export const manifestV1Schema = z.object({
   version: z.literal(MANIFEST_VERSION),
   seq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   channel: z.enum(MANIFEST_CHANNELS),
@@ -221,7 +223,7 @@ const manifestV1Schema = z.object({
   expiresAt: z.string().refine(isValidIsoTimestamp, 'expiresAt must be an ISO-8601 timestamp').optional(),
   artifacts: z.object({
     'claude-agent-sdk': npmTarballPinSchema.optional(),
-    'subscription-gates': z.record(safeKeySchema, subscriptionGatePinSchema).optional(),
+    'subscription-gates': subscriptionGatesPinSchema.optional(),
     'code-server': codeServerPinSchema.optional(),
     'ai-runtime': aiRuntimePinSchema.optional(),
     'model-catalog': modelCatalogPinSchema.optional(),
@@ -242,15 +244,13 @@ function decodeEd25519Signature(sigBase64: string): Buffer | null {
   return buf;
 }
 
-/** Verifies an Ed25519-signed dependency manifest JSON against pinned public keys,
- * enforcing size bounds, signature authenticity, strict schema, optional channel
- * matching, monotonic anti-downgrade `seq >= lastSeq`, and expiry. */
-export function verifySignedManifest(
+// Callers choose trust roots for their own purpose. Never read keys from
+// the candidate itself or accept an unsigned fallback.
+export function verifySignedJson(
   rawJson: string | Uint8Array,
   sigBase64: string,
-  pubkeys: readonly ManifestPublicKey[] = PINNED_MANIFEST_PUBKEYS,
-  opts: VerifyManifestOptions = {},
-): VerifyManifestResult {
+  pubkeys: readonly ManifestPublicKey[],
+): { ok: true; parsed: unknown; keyId: string; rawSha256: string } | Extract<VerifyManifestResult, { ok: false }> {
   const bytes =
     typeof rawJson === 'string' ? Buffer.from(rawJson, 'utf8') : Buffer.from(rawJson.buffer, rawJson.byteOffset, rawJson.byteLength);
 
@@ -301,7 +301,7 @@ export function verifySignedManifest(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(bytes.toString('utf8'));
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch (e) {
     return {
       ok: false,
@@ -310,6 +310,21 @@ export function verifySignedManifest(
     };
   }
 
+  return { ok: true, parsed, keyId: matchedKeyId, rawSha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+/** Verifies an Ed25519-signed dependency manifest JSON against pinned public keys,
+ * enforcing size bounds, signature authenticity, strict schema, optional channel
+ * matching, monotonic anti-downgrade `seq >= lastSeq`, and expiry. */
+export function verifySignedManifest(
+  rawJson: string | Uint8Array,
+  sigBase64: string,
+  pubkeys: readonly ManifestPublicKey[] = PINNED_MANIFEST_PUBKEYS,
+  opts: VerifyManifestOptions = {},
+): VerifyManifestResult {
+  const checked = verifySignedJson(rawJson, sigBase64, pubkeys);
+  if (!checked.ok) return checked;
+  const { parsed, keyId, rawSha256 } = checked;
   const validated = manifestV1Schema.safeParse(parsed);
   if (!validated.success) {
     const issue = validated.error.issues[0];
@@ -349,8 +364,7 @@ export function verifySignedManifest(
     };
   }
 
-  const rawSha256 = createHash('sha256').update(bytes).digest('hex');
-  return { ok: true, manifest, keyId: matchedKeyId, rawSha256 };
+  return { ok: true, manifest, keyId, rawSha256 };
 }
 
 /** Signs raw UTF-8 manifest JSON bytes with an Ed25519 private key PEM, returning base64 signature. */

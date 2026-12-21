@@ -2,8 +2,11 @@
 // stop (core.ts). The hub's choice (Header.core) applies only when no core
 // runs; a core that answers is adopted whatever it is.
 import { Fail } from '#shared/lib/fail.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import { HCCode, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { validDigest, type TerminalCore } from './core.ts';
+import { prepareCoreSocket } from './coresocket.ts';
 import type { Conn } from './stream.ts';
 
 type Failed = (code: string, e: unknown, extra?: Pick<Reply, 'hc_installed'>) => Promise<void>;
@@ -15,15 +18,24 @@ type Failed = (code: string, e: unknown, extra?: Pick<Reply, 'hc_installed'>) =>
 export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal: AbortSignal): Promise<void> {
   const st = conn.stream;
   const pref = h.core ?? 'auto';
-  const failed: Failed = async (code, e, extra = {}) =>
-    writeLine(st, {
+  const failed: Failed = async (code, e, extra = {}) => {
+    const raw = (e as Error)?.message ?? String(e);
+    const detail = e instanceof Fail ? (e.detail ?? defaultRedactor.redactLine(e.message)) : defaultRedactor.redactLine(raw);
+    return writeLine(st, {
       ok: false,
-      error: (e as Error)?.message ?? String(e),
+      error: detail || raw,
       code,
+      ...(detail ? { detail } : {}),
       hc: await core.status(signal, pref),
       ...extra,
     } satisfies Reply);
-  if (h.action === 'status') return writeLine(st, { ok: true, hc: await core.status(signal, pref) } satisfies Reply);
+  };
+  const codeOf = (e: unknown, fallback: string): string => {
+    if (e instanceof Fail) return e.code;
+    return classifySystemError(e)?.code ?? fallback;
+  };
+  if (h.action === 'status')
+    return writeLine(st, { ok: true, hc: await core.status(signal, pref, h.hc_inventory === true) } satisfies Reply);
   return core.serialized(async () => {
     signal.throwIfAborted();
     switch (h.action) {
@@ -31,16 +43,23 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         return ensure(conn, h, core, signal, failed);
       case 'start':
       case 'restart': {
-        const c = await core.choose(pref, signal);
-        if (c.kind === 'internal') {
+        const { decision } = await core.decide(pref, signal);
+        if (decision.action === 'refuse-occupied') {
+          return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`));
+        }
+        const kind = decision.kind;
+        const running = decision.action === 'adopt';
+        if (kind === 'internal') {
           try {
             if (h.action === 'restart') await core.internal.restart();
             else await core.internal.start();
           } catch (e) {
-            return failed(e instanceof Fail ? e.code : HCCode.StartFailed, e);
+            return failed(codeOf(e, HCCode.StartFailed), e);
           }
           break;
         }
+        // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): adopt running legacy core.
+        if (running && h.action === 'start') break;
         const herdr = core.herdr;
         if (h.digest) {
           const got = await herdr.digest(true);
@@ -51,12 +70,12 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         // herdr-core starts the core detached from the node (a user service
         // or launchd job); a restart's successor adopts the programs.
         try {
+          if (!running) await prepareCoreSocket(core.socket);
           await herdr.run(['server', h.action, '--json'], signal);
         } catch (e) {
-          return failed(HCCode.StartFailed, e);
+          return failed(codeOf(e, HCCode.StartFailed), e);
         }
         await herdr.privateSocket();
-        core.pendingRestart = '';
         break;
       }
       case 'stop':
@@ -66,29 +85,22 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         } catch (e) {
           return failed(e instanceof Fail && e.code === HCCode.NotInstalled ? e.code : HCCode.StopFailed, e);
         }
-        core.pendingRestart = '';
         break;
       case 'install': {
         // herdr-core's executable, uploaded by the hub.
-        const before = await core.herdr.digest();
-        const running = (await core.running(signal)) === 'herdr-core';
         await writeLine(st, { ok: true } satisfies Reply);
         try {
           await core.herdr.install(h.digest ?? '', conn.reader);
         } catch (e) {
-          return failed(HCCode.BadDigest, e);
+          return failed(codeOf(e, HCCode.BadDigest), e);
         }
-        if (running && h.digest && before !== h.digest) core.pendingRestart = h.digest;
         break;
       }
       case 'install-embedded':
         // The herdr-core this build carries, when it is the one the hub
         // expects (the digest this build reported).
         try {
-          const before = await core.herdr.digest();
-          const running = (await core.running(signal)) === 'herdr-core';
           await core.herdr.installEmbedded(h.digest ?? '');
-          if (running && h.digest && before !== h.digest) core.pendingRestart = h.digest;
         } catch (e) {
           return failed((e as { code?: string }).code ?? HCCode.BadDigest, e);
         }
@@ -106,8 +118,15 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
  * the completed state. */
 async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSignal, failed: Failed): Promise<void> {
   const pref = h.core ?? 'auto';
-  const c = await core.choose(pref, signal);
-  if (c.kind === 'internal') {
+  const { decision } = await core.decide(pref, signal);
+  if (decision.action === 'refuse-occupied') {
+    return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`), {
+      hc_installed: false,
+    });
+  }
+  const kind = decision.kind;
+  const running = decision.action === 'adopt';
+  if (kind === 'internal') {
     // Started when this node does not serve it yet (none runs, or another
     // node of the instance still does, which lets go first).
     const action: 'start' | 'restart' | undefined = !core.internal.running ? 'start' : h.restart ? 'restart' : undefined;
@@ -117,7 +136,8 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
         if (action === 'restart') await core.internal.restart();
         else await core.internal.start();
       } catch (e) {
-        return failed(e instanceof Fail ? e.code : HCCode.StartFailed, e, { hc_installed: false });
+        const sys = classifySystemError(e);
+        return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, { hc_installed: false });
       }
     }
     await writeLine(conn.stream, {
@@ -128,6 +148,10 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
     } satisfies Reply);
     return;
   }
+  // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): a reconnect is
+  // never authority to rotate a running legacy executable or start a parallel core.
+  if (running && !h.restart)
+    return writeLine(conn.stream, { ok: true, hc: await core.status(signal, pref), hc_installed: false } satisfies Reply);
   const herdr = core.herdr;
   const before = await herdr.digest();
   const expected = h.digest ?? '';
@@ -142,25 +166,25 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
         await herdr.install(expected, conn.reader);
       }
       installed = true;
-      if (c.running) core.pendingRestart = expected;
     } catch (e) {
-      return failed(HCCode.InstallFailed, e);
+      const sys = classifySystemError(e);
+      return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.InstallFailed), e);
     }
   }
   const digest = expected || before;
-  const action = !c.running ? 'start' : h.restart || (digest && core.pendingRestart === digest) ? 'restart' : undefined;
-  if (!action) return writeLine(conn.stream, { ok: true, hc: await core.status(signal, pref), hc_installed: installed } satisfies Reply);
+  const action = running ? 'restart' : 'start';
   if (!digest) return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
   const extra = { hc_installed: installed };
   if ((await herdr.digest(true)) !== digest) return failed(HCCode.BadDigest, new Error("herdr-core's executable changed"), extra);
   try {
     signal.throwIfAborted();
+    if (!running) await prepareCoreSocket(core.socket);
     await herdr.run(['server', action, '--json'], signal);
   } catch (e) {
-    return failed(HCCode.StartFailed, e, extra);
+    const sys = classifySystemError(e);
+    return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, extra);
   }
   await herdr.privateSocket();
   const now = await core.status(signal, pref);
-  if (now.running) core.pendingRestart = '';
   await writeLine(conn.stream, { ok: true, hc: now, hc_installed: installed, hc_action: action } satisfies Reply);
 }

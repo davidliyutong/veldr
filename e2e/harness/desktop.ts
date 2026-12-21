@@ -34,10 +34,11 @@ import { createRequire } from 'node:module';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { Readable } from 'node:stream';
-import { TestHome } from './home';
+import { settingHeaders } from './settings.ts';
+import { TestHome } from './home.ts';
 import type { Instance } from './instance';
-import { paths, repoRoot } from './paths';
-import { waitFor } from './wait';
+import { paths, repoRoot } from './paths.ts';
+import { waitFor } from './wait.ts';
 
 export const desktopDir = join(repoRoot, 'desktop');
 const readyGatePath = join(repoRoot, 'e2e', 'harness', 'electron-ready-gate.cjs');
@@ -201,6 +202,8 @@ export function desktopUnavailable(): string | undefined {
 }
 
 export interface DesktopOptions {
+  /** POSIX test only. Playwright otherwise replaces stdin with /dev/null. */
+  layoutPipe?: 'stdio' | 'mcp';
   /** The instance's settings besides BASE_SETTINGS and English. */
   settings?: Record<string, unknown>;
   /** A directory with code-server-<version>-<os>-<arch>.tar.gz, which the
@@ -310,15 +313,24 @@ export class Desktop {
   readonly screenshotMode: boolean;
   private readonly targetsDir: string;
 
+  readonly home: TestHome;
+  readonly app: ElectronApplication;
+  private readonly log: string[];
+  private readonly privateDisplay?: PrivateDisplay;
+
   private constructor(
-    readonly home: TestHome,
-    readonly app: ElectronApplication,
+    home: TestHome,
+    app: ElectronApplication,
     win: Page,
-    private readonly log: string[],
+    log: string[],
     screenshotMode: boolean,
     targetsDir: string,
-    private readonly privateDisplay?: PrivateDisplay,
+    privateDisplay?: PrivateDisplay,
   ) {
+    this.home = home;
+    this.app = app;
+    this.log = log;
+    this.privateDisplay = privateDisplay;
     this.win = win;
     this.screenshotMode = screenshotMode;
     this.targetsDir = targetsDir;
@@ -356,8 +368,15 @@ export class Desktop {
           args.push('--password-store=gnome-libsecret');
         }
       }
+      let executablePath = bin;
+      if (o.layoutPipe) {
+        if (!bin || process.platform === 'win32') throw Error('layout input fixture unavailable');
+        executablePath = join(home.dir, 'launch-with-layout');
+        writeFileSync(executablePath, '#!/bin/sh\nexec "$E2E_LAYOUT_BIN" "$@" < ./layout-input\n', { mode: 0o700, flag: 'wx' });
+        args.push('--layout-' + o.layoutPipe);
+      }
       app = await electron.launch({
-        executablePath: bin,
+        executablePath,
         // The mock keychain: Chromium's own secrets never reach the user's.
         args,
         cwd: home.dir,
@@ -388,13 +407,14 @@ export class Desktop {
             ? { DBUS_SESSION_BUS_ADDRESS: process.env.E2E_DBUS_SESSION_BUS_ADDRESS }
             : {}),
           ...o.env,
+          E2E_LAYOUT_BIN: o.layoutPipe ? bin : undefined,
         }),
         timeout: 60_000,
       });
       app.process().stderr?.on('data', (d: Buffer) => log.push(d.toString()));
       const win = await app.firstWindow();
       await win.waitForURL(`${ORIGIN}/`, { timeout: 30_000 });
-      await win.locator('[role="tablist"]').first().waitFor({ timeout: 30_000 });
+      await win.locator('[role="tablist"]').first().waitFor({ state: 'attached', timeout: 30_000 });
       return new Desktop(home, app, win, log, screenshotMode, targetsDir, privateDisplay);
     } catch (e) {
       await app?.close().catch(() => {});
@@ -515,7 +535,7 @@ export class Desktop {
     this.win = nextWin;
     this.activeHubId = hubId;
     await nextWin.waitForURL(expectedUrl, { timeout: 30_000 });
-    await nextWin.locator('[role="tablist"]').first().waitFor({ timeout: 30_000 });
+    await nextWin.locator('[role="tablist"]').first().waitFor({ state: 'attached', timeout: 30_000 });
     return nextWin;
   }
 
@@ -584,20 +604,22 @@ export class Desktop {
     if (this.activeHubId !== 'local') {
       await this.switchHub('local');
     }
+    await this.setKeybindings([]);
     await this.win.evaluate(async (isShot) => {
       const r = await fetch('/api/ui/settings');
-      if (r.ok) {
-        const data = (await r.json()) as { values?: Record<string, { source?: string }> };
-        for (const [key, entry] of Object.entries(data.values ?? {})) {
-          if (entry?.source === 'global') {
-            await fetch(`/api/ui/settings?key=${encodeURIComponent(key)}`, { method: 'DELETE' });
-          }
+      if (!r.ok) throw Error('UI settings unavailable');
+      const data = (await r.json()) as { defsRev: number; values?: Record<string, { source?: string }> };
+      const headers = { 'X-Settings-Defs-Rev': String(data.defsRev) };
+      for (const [key, entry] of Object.entries(data.values ?? {})) {
+        if (entry?.source === 'global') {
+          const response = await fetch(`/api/ui/settings?key=${encodeURIComponent(key)}`, { method: 'DELETE', headers });
+          if (!response.ok) throw Error('failed to reset ' + key);
         }
       }
       const setUi = async (key: string, value: unknown) => {
         const res = await fetch('/api/ui/settings', {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify({ key, value, machine: '' }),
         });
         if (!res.ok) throw new Error(`PUT /api/ui/settings ${key}: ${res.status} ${await res.text()}`);
@@ -608,21 +630,29 @@ export class Desktop {
         await setUi('window.material', 'opaque');
       }
 
-      const kbRes = await fetch('/api/keybindings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify([]),
-      });
-      if (!kbRes.ok) throw new Error(`PUT /api/keybindings: ${kbRes.status} ${await kbRes.text()}`);
-
-      const waRes = await fetch('/api/web-apps', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ version: 1, apps: [], profiles: [] }),
-      });
-      if (!waRes.ok) throw new Error(`PUT /api/web-apps: ${waRes.status} ${await waRes.text()}`);
-      const sh = (window as unknown as { desktopShell?: { profiles?: { sync(): Promise<unknown> } } }).desktopShell;
-      await sh?.profiles?.sync();
+      // The shell's Web Apps catalog: one profile removed per save.
+      type Catalog = { digest: string; rev: number; profiles: { id: string; name: string; color: string }[] };
+      type Answer = { ok: boolean; catalog?: Catalog; error?: string };
+      const profiles = (
+        window as unknown as { desktopShell: { profiles: { catalog(): Promise<Answer>; saveCatalog(r: unknown): Promise<Answer> } } }
+      ).desktopShell.profiles;
+      const read = await profiles.catalog();
+      if (!read.catalog) throw new Error(`reading Web Apps: ${read.error}`);
+      let state = read.catalog;
+      do {
+        const saved = await profiles.saveCatalog({
+          version: 1,
+          apps: [],
+          profiles: state.profiles.slice(1),
+          deleteProfile: state.profiles[0]?.id,
+          digest: state.digest,
+          rev: state.rev,
+        });
+        if (!saved.catalog) throw new Error(`saving Web Apps: ${saved.error}`);
+        if (saved.catalog.profiles.length && saved.catalog.profiles.length >= state.profiles.length)
+          throw new Error('Web App profile reset failed');
+        state = saved.catalog;
+      } while (state.profiles.length);
 
       localStorage.clear();
       sessionStorage.clear();
@@ -636,7 +666,8 @@ export class Desktop {
 
   /** Replaces keybindings on the desktop's built-in local Hub via the active window. */
   async setKeybindings(rules: unknown[]): Promise<void> {
-    await this.api('PUT', '/api/keybindings', rules);
+    const { revision } = await this.api<{ revision: string }>('GET', '/api/ui/keybindings');
+    await this.api('PUT', '/api/ui/keybindings?expectedRevision=' + encodeURIComponent(revision), rules);
   }
 
   /** Opens a program window (`/m/<m>/gui/<id>`) from the active window through
@@ -657,6 +688,61 @@ export class Desktop {
     await expect(gui.locator('.gui-stage canvas').first()).toBeVisible({ timeout: 30_000 });
     await expect(gui.locator('.gui-overlay')).toHaveCount(0, { timeout: 30_000 });
     return gui;
+  }
+
+  /** Move the active tab out and back, checking the same guest in both windows. */
+  async roundTripNativeTab(viewId: number): Promise<void> {
+    const holdsGuest = async (page: Page) => {
+      const win = await this.app.browserWindow(page);
+      try {
+        return await win.evaluate(
+          (w, id) => w.contentView.children.some((child: { webContents?: { id: number } }) => child.webContents?.id === id),
+          viewId,
+        );
+      } finally {
+        await win.dispose();
+      }
+    };
+    await this.win.locator('.tab.active').click({ button: 'right' });
+    const [detached] = await Promise.all([
+      this.app.waitForEvent('window', { timeout: 15000 }),
+      this.win.getByRole('menuitem', { name: 'Move to New Window' }).click(),
+    ]);
+    await expect.poll(() => holdsGuest(detached), { timeout: 15000 }).toBe(true);
+
+    // Fail after Electron has actually reparented the guest. Closing the window
+    // must put the guest back and leave the same pane available for a retry.
+    const pane = detached.locator('.pane-header').first();
+    const key = await pane.getAttribute('data-pane');
+    expect(key).toBeTruthy();
+    const main = await this.app.browserWindow(this.win);
+    const child = await this.app.browserWindow(detached);
+    const restore = await main.evaluateHandle((win, id) => {
+      const target = win.contentView;
+      const attach = target.addChildView;
+      target.addChildView = (view: { webContents?: { id: number } }, ...args: unknown[]) => {
+        attach.call(target, view, ...args);
+        if (view.webContents?.id === id) throw new Error('Fixture failed after native attachment');
+      };
+      return () => {
+        target.addChildView = attach;
+      };
+    }, viewId);
+    try {
+      await child.evaluate((win) => win.close());
+      await expect(detached.getByText('Couldn’t move this tab back. Check the main window and try again.', { exact: true })).toBeVisible();
+      await expect(pane).toHaveAttribute('data-pane', key!);
+      expect(await holdsGuest(detached)).toBe(true);
+      expect(await holdsGuest(this.win)).toBe(false);
+    } finally {
+      await restore.evaluate((reset) => reset());
+      await Promise.all([restore.dispose(), main.dispose(), child.dispose()]);
+    }
+
+    await detached.locator('.pane-header [data-action-more]').click();
+    await detached.getByRole('menuitem', { name: 'Move Back to Main Window' }).click();
+    await expect.poll(() => holdsGuest(this.win), { timeout: 15000 }).toBe(true);
+    await expect.poll(() => detached.isClosed()).toBe(true);
   }
 
   /** Captures visible child WebContentsViews (native browser / isolated VS Code)
@@ -771,19 +857,20 @@ export class Desktop {
   /** A request of the app's active window to its hub (routed by ownership in
    * remote mode: `ui` -> local built-in Hub, `backend` -> remote Hub), its JSON
    * answer; throws on an error status. */
-  api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+  async api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+    const headers = await settingHeaders(this, method, path);
     return this.win.evaluate(
-      async ([m, p, b]) => {
+      async ([m, p, b, headers]) => {
         const r = await fetch(p, {
           method: m,
-          headers: b === undefined ? {} : { 'Content-Type': 'application/json' },
+          headers: b === undefined ? headers : { ...headers, 'Content-Type': 'application/json' },
           body: b === undefined ? undefined : JSON.stringify(b),
         });
         const text = await r.text();
         if (!r.ok) throw new Error(`${m} ${p}: ${r.status} ${text}`);
         return (text ? JSON.parse(text) : undefined) as T;
       },
-      [method, path, body] as const,
+      [method, path, body, headers] as const,
     );
   }
 

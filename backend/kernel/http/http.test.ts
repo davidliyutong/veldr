@@ -2,27 +2,22 @@ import { describe, expect, test } from 'bun:test';
 import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
-import { whoOf } from '../audit.ts';
-import { Access, DEFAULT_GRANTS, type Grant } from '../access/index.ts';
 import { Fail } from '../fail.ts';
 import { memoryAudit } from '../testing.ts';
-import { Http, jsonBody } from './app.ts';
+import { Http, jsonBody, readBody } from './app.ts';
 import { Guard, hostOnly, type GuardOptions } from './guard.ts';
 
 /** An Http with one route, GET /api/machines. */
-function testHttp(o: GuardOptions = {}, grants: readonly Grant[] = DEFAULT_GRANTS) {
+function testHttp(o: GuardOptions = {}) {
   const audit = memoryAudit();
   const http = new Http({
     guard: new Guard(o),
     audit: audit.audit,
-    access: new Access(grants),
     logger: discard,
     machine: () => undefined,
   });
   http.app.get('/api/machines', (c) => c.json([]));
-  http.app.get('/whoami', (c) =>
-    c.json({ client: c.var.client, level: c.var.level, sameHost: c.var.sameHost, trustedOrigin: c.var.trustedOrigin }),
-  );
+  http.app.get('/whoami', (c) => c.json({ client: c.var.client, sameHost: c.var.sameHost, trustedOrigin: c.var.trustedOrigin }));
   const request = (
     host: string,
     init: {
@@ -55,18 +50,42 @@ function testHttp(o: GuardOptions = {}, grants: readonly Grant[] = DEFAULT_GRANT
 }
 
 describe('guard', () => {
+  test('dynamic audit events run once and handlers can override or skip their event', async () => {
+    const { http, request, audit } = testHttp();
+    let calls = 0;
+    const dynamic = http.mutating(() => {
+      calls++;
+      return 'runtime';
+    });
+    const plugin = http.mutating({ prefix: 'plugin', name: 'default' });
+    expect(calls).toBe(0);
+    http.app.post('/dynamic', dynamic, (c) => c.text('ok'));
+    http.app.post('/override', plugin, (c) => {
+      c.set('event', 'chosen');
+      return c.text('ok');
+    });
+    http.app.post('/unchanged', plugin, (c) => {
+      c.set('unchanged', true);
+      return c.text('ok');
+    });
+    for (const path of ['/dynamic', '/override', '/unchanged'])
+      expect((await request('localhost', { path, method: 'POST', desktop: true })).status).toBe(200);
+    expect(calls).toBe(1);
+    expect(audit.records().map((r) => r.event)).toEqual(['runtime', 'plugin.chosen']);
+  });
+
   test('Host and Origin for desktop and hublink clients', async () => {
     const { request } = testHttp({ allowedOrigins: [`https://${SLUG}.localhost`, 'https://ide.example.com'] });
     const hublink = { deviceId: 'dev-1' };
     const cases: Array<[string, string, number, { deviceId?: string; desktop?: boolean }?]> = [
       // Without an Origin: the shell's own requests, a hublink client's.
-      ['127.0.0.1:7780', '', 200],
-      ['[::1]:7780', '', 200],
+      ['127.0.0.1:7780', '', 200, hublink],
+      ['[::1]:7780', '', 200, hublink],
       [`${SLUG}.localhost`, '', 200, { desktop: true }],
       // The explicitly allowed origins.
       [`${SLUG}.localhost`, `https://${SLUG}.localhost`, 200, { desktop: true }],
       [`${SLUG}.localhost`, `https://${SLUG}.localhost`, 200, hublink],
-      ['ide.example.com', 'https://ide.example.com', 200],
+      ['ide.example.com', 'https://ide.example.com', 200, hublink],
       // Remote desktop windows over authenticated Noise-IK hublink match their `.localhost` origin.
       [`hub1.hub.${SLUG}.localhost`, `https://hub1.hub.${SLUG}.localhost`, 200, hublink],
       [`hub1.hub.${SLUG}.localhost`, `https://HUB1.hub.${SLUG}.localhost`, 200, hublink],
@@ -163,33 +182,26 @@ describe('guard', () => {
 });
 
 describe('who a request is', () => {
-  // Authorization rests on the transport alone: the desktop app's windows
-  // (in process) are admin and on the hub's host; a paired hublink session
-  // gets its user's grants and is never on the hub's host; a peer's address
-  // (even loopback) or its Host vouches for nothing.
   test('the desktop client, a hublink peer and a bare loopback peer', async () => {
-    const { request } = testHttp({ allowedOrigins: [`https://${SLUG}.localhost`] }, [{ subject: 'ann', tag: '*', level: 'view' }]);
+    const { request } = testHttp({ allowedOrigins: [`https://${SLUG}.localhost`] });
     const who = async (host: string, init: Parameters<typeof request>[1]) => {
       const res = await request(host, { path: '/whoami', ...init });
       return [res.status, res.status === 200 ? await res.json() : (((await res.json()) as { error: string }).error as unknown)];
     };
     expect(await who(`${SLUG}.localhost`, { desktop: true, origin: `https://${SLUG}.localhost` })).toEqual([
       200,
-      { client: 'desktop', level: 'admin', sameHost: true, trustedOrigin: `https://${SLUG}.localhost` },
+      { client: 'desktop', sameHost: true, trustedOrigin: `https://${SLUG}.localhost` },
     ]);
     expect(
       await who(`${SLUG}.localhost`, { deviceId: 'dev-1', user: 'ann', remote: '127.0.0.1', origin: `https://${SLUG}.localhost` }),
-    ).toEqual([200, { client: 'remote', level: 'view', sameHost: false, trustedOrigin: `https://${SLUG}.localhost` }]);
-    expect(await who('127.0.0.1:7780', { remote: '127.0.0.1', user: 'ann' })).toEqual([
-      200,
-      { client: 'remote', level: 'view', sameHost: false, trustedOrigin: '' },
-    ]);
-    expect(await who('localhost:7780', { remote: '::1', user: 'ann', headers: { 'Sec-Fetch-Site': 'same-origin' } })).toEqual([
-      200,
-      { client: 'remote', level: 'view', sameHost: false, trustedOrigin: '' },
-    ]);
-    // Without a grant a loopback peer is refused like any other.
-    expect(await who('127.0.0.1:7780', { remote: '127.0.0.1' })).toEqual([403, 'forbidden']);
+    ).toEqual([200, { client: 'remote', sameHost: false, trustedOrigin: `https://${SLUG}.localhost` }]);
+    expect(
+      await who('127.0.0.1:7780', {
+        remote: '127.0.0.1',
+        user: 'ann',
+        headers: { 'Remote-User': 'ann', 'X-Forwarded-User': 'ann', 'X-Device-Id': 'dev-1', 'Sec-Fetch-Site': 'same-origin' },
+      }),
+    ).toEqual([403, 'forbidden']);
   });
 });
 
@@ -204,16 +216,16 @@ describe('answers', () => {
     http.app.get('/throw', () => {
       throw new Error('boom');
     });
-    let res = await request('localhost', { path: '/fail' });
+    let res = await request('localhost', { deviceId: 'paired', path: '/fail' });
     expect([res.status, await res.json(), res.headers.get('Cache-Control'), res.headers.get('X-Content-Type-Options')]).toEqual([
       409,
       { error: 'nope', message: 'not now' },
       'no-store',
       'nosniff',
     ]);
-    res = await request('localhost', { path: '/throw' });
+    res = await request('localhost', { deviceId: 'paired', path: '/throw' });
     expect([res.status, await res.json()]).toEqual([500, { error: 'failed', message: 'boom' }]);
-    res = await request('localhost', { path: '/none', method: 'POST' });
+    res = await request('localhost', { deviceId: 'paired', path: '/none', method: 'POST' });
     expect([res.status, await res.json()]).toEqual([404, { error: 'not_found', message: 'no route for POST /none' }]);
   });
 
@@ -223,7 +235,7 @@ describe('answers', () => {
     const { http, request } = testHttp();
     http.app.post('/b', jsonBody(z.object({ n: z.number() }), { limit: 16, code: 'invalid' }), (c) => c.json(c.req.valid('json')));
     const post = async (body: string, headers: Record<string, string> = {}) => {
-      const res = await request('localhost', { path: '/b', method: 'POST', body, headers });
+      const res = await request('localhost', { deviceId: 'paired', path: '/b', method: 'POST', body, headers });
       return [res.status, ((await res.json()) as { error?: string }).error ?? 'ok'];
     };
     expect(await post('{"n":1}')).toEqual([200, 'ok']);
@@ -234,76 +246,30 @@ describe('answers', () => {
     // A Content-Length over the limit is refused before reading.
     expect(await post('{"n":1}', { 'Content-Length': '1000' })).toEqual([413, 'too_large']);
   });
+});
 
-  // A viewer (a user below operate) is refused writable and mutating
-  // routes of an operation it may use (the chats'), unaudited, and reads
-  // the hub's shell. A request of an operation it may not use, or of none,
-  // access refuses before the route, audited.
-  test('a viewer', async () => {
-    const { http, request, audit } = testHttp({}, [{ subject: '*', tag: '*', level: 'view' }]);
-    http.app.post('/api/p/chat/w', http.writable, (c) => c.text('w'));
-    http.app.post('/api/p/chat/m', http.mutating('x.y'), (c) => c.text('m'));
-    http.app.post('/w', http.writable, (c) => c.text('w'));
-    http.app.get('/api/p/git/r', (c) => c.text('r'));
-    for (const path of ['/api/p/chat/w', '/api/p/chat/m']) {
-      const res = await request('localhost', { path, method: 'POST' });
-      expect([path, res.status, await res.json()]).toEqual([path, 403, { error: 'forbidden', message: 'not allowed' }]);
-    }
-    expect((await request('localhost')).status).toBe(200);
-    expect(audit.lines).toEqual([]);
-
-    for (const [method, path] of [
-      ['POST', '/w'],
-      ['GET', '/api/p/git/r'],
-    ]) {
-      const res = await request('localhost', { path, method });
-      expect([path, res.status, await res.json()]).toEqual([path, 403, { error: 'forbidden', message: 'not allowed' }]);
-    }
-    expect(audit.records().map((r) => [r.event, r.path])).toEqual([
-      ['denied.access', '/w'],
-      ['denied.access', '/api/p/git/r'],
-    ]);
+test('revoking an in-flight body read cancels the stream and never returns a valid prefix', async () => {
+  let cancelled = 0;
+  let pending!: () => void;
+  const started = new Promise<void>((resolve) => {
+    pending = resolve;
   });
-
-  // A remote peer with no matching grant is refused every request, audited; the
-  // desktop app's built-in windows are admin whatever the grants; authenticated
-  // Peer.user matches user grants, while spoofed HTTP identity headers are ignored.
-  test('grants use authenticated Peer.user and ignore all HTTP proxy headers', async () => {
-    const { http, request, audit } = testHttp({}, [{ subject: 'ann', tag: '*', level: 'operate' }]);
-    http.app.post('/m', http.mutating('x.y'), (c) => c.text('m'));
-
-    // Unauthenticated peer fails closed even with spoofed proxy headers.
-    let res = await request('localhost', {
-      headers: {
-        'Remote-User': 'ann',
-        'X-Forwarded-User': 'ann',
-        'Tailscale-User-Login': 'ann',
-        'Cf-Access-Authenticated-User-Email': 'ann',
-      },
-    });
-    expect([res.status, await res.json()]).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
-    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
-    expect(audit.lines.map((l) => JSON.parse(l))).toEqual([expect.objectContaining({ event: 'denied.access', path: '/api/machines' })]);
-    expect(JSON.parse(audit.lines[0]).user).toBeUndefined();
-
-    // Authenticated Peer.user without a grant is refused and audited with that user.
-    res = await request('localhost', { user: 'bob', headers: { 'Remote-User': 'ann' } });
-    expect(res.status).toBe(403);
-    expect(audit.lines.map((l) => JSON.parse(l).user)).toEqual([undefined, 'bob']);
-
-    // Authenticated Peer.user with an operate grant succeeds.
-    res = await request('localhost', { user: 'ann' });
-    expect(res.status).toBe(200);
-    res = await request('localhost', { path: '/m', method: 'POST', user: 'ann' });
-    expect([res.status, await res.text()]).toEqual([200, 'm']);
-
-    // Built-in desktop windows stay admin regardless of grants.
-    res = await request('localhost', { desktop: true });
-    expect(res.status).toBe(200);
-    res = await request('localhost', { path: '/m', method: 'POST', desktop: true });
-    expect([res.status, await res.text()]).toEqual([200, 'm']);
-
-    expect(whoOf('127.0.0.1', 'ann')).toEqual({ remote: '127.0.0.1', user: 'ann' });
-    expect(whoOf(undefined, undefined)).toEqual({});
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{}'));
+    },
+    pull() {
+      pending();
+    },
+    cancel() {
+      cancelled++;
+    },
   });
+  const controller = new AbortController();
+  const result = readBody(new Request('http://localhost/', { method: 'POST', body }), 1024, controller.signal);
+  await started;
+  controller.abort(new Error('revoked'));
+  await expect(result).rejects.toThrow('revoked');
+  expect(cancelled).toBe(1);
+  expect(body.locked).toBe(false);
 });

@@ -2,8 +2,8 @@
 // password, which is changed (or set, for an account that signs in through
 // single sign-on only) with the current one.
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { Badge } from '../../../../../web/src/ui/Badge.tsx';
-import { Section } from '../../../../../web/src/ui/Section.tsx';
+import { Badge } from '@workspace/ui/Badge';
+import { Section } from '@workspace/ui/Section';
 import { api } from '../../api/index.ts';
 import { ActionButton, Field, FormActions, FormGrid, PasswordInput } from '../../components/fields.tsx';
 import { Page } from '../../components/Page.tsx';
@@ -144,7 +144,7 @@ function PasswordSection() {
         </FormGrid>
         <FormActions>
           <ActionButton submit primary busy={busy}>
-            {t('common.save')}
+            {t('ui.save')}
           </ActionButton>
         </FormActions>
       </form>

@@ -1,14 +1,14 @@
 # Cloud
 
-The optional Cloud you host on Cloudflare (`cloud/`): accounts and an admin portal, the directory of published hubs, Cloud QR pairing, WebRTC signaling and TURN credentials, and the relay of the hubs' encrypted lock-screen notifications to phones. The [Mobile PWA](../mobile/README.md) and the hubs use it; neither embeds its address. The order of the deployment steps, from the Cloud to the first paired phone, is in [docs/deployment.md](../docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare).
+The optional Cloud you host on Cloudflare (`cloud/`): accounts and an admin portal, the directory of published hubs, directory and QR pairing, WebRTC signaling and TURN credentials, and the relay of the hubs' encrypted lock-screen notifications to phones. Configure its address on the desktop, in the [Mobile PWA](../mobile/README.md) and on each [headless publisher](../docs/deployment.md#pair-a-headless-hub-through-cloud). The order of the deployment steps, from the Cloud to the first paired phone, is in [docs/deployment.md](../docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare).
 
 ## Design
 
-- One Hono app (`src/app.ts`) runs unchanged on the Worker (D1) and on a local Bun server (SQLite, `local/server.ts`), so local development and the tests run the deployed code.
-- Signaling runs in a Durable Object per hub that keeps no state in memory, so it can hibernate between messages.
+- One Hono app (`src/app.ts`) and `HubSignalingDO` (`src/do/hubSignaling.ts`) run on both the Worker (D1) and the local Bun server (SQLite, `local/server.ts`), so local development and tests exercise the deployed code path.
+- Signaling runs in a Durable Object per hub that keeps no state in memory (WebSocket attachments + DO storage + periodic alarm fallback while online), so it can hibernate between messages while owning `hub_directory.online` with monotonic connection generations (`hub_directory.generation`).
 - The Cloud carries no hublink plaintext and no notification content: Noise IK runs end to end above WebRTC, and the push relay accepts HPKE ciphertexts only ([SECURITY.md](../SECURITY.md)).
 - No mail server: accounts sign in with a password (optionally with TOTP) or through an external OIDC provider.
-- The account portal (`cloud/web`) draws with the web UI's design tokens and kit (`web/src/ui`), in the desktop app's settings layout on a wide window and the phone's on a narrow one ([52](../docs/features/52-ui-components.md#the-cloud-portal)), so building it needs the web UI's dependencies too (`make deps`).
+- The account portal (`cloud/web`) draws with the web UI's design tokens and kit (`packages/ui/src/ui`), in the desktop app's settings layout on a wide window and the phone's on a narrow one ([52](../docs/features/52-ui-components.md#the-cloud-portal)), so install the kit and portal dependencies with `make deps`. The portal builds without the desktop renderer.
 - Cloudflare Queues are optional; without them, push delivery runs inline (`ctx.waitUntil()`).
 - Committed `wrangler.toml` is a template without IDs or domains (`scripts/check.sh` fails otherwise). Your deployment's settings go to git-ignored `wrangler.local.toml`, which `make cloud-cf-init` (a new D1 database) or `make cloud-cf-config` (an existing one, `CF_D1_ID`) writes from the environment; secrets go to `wrangler secret put`.
 

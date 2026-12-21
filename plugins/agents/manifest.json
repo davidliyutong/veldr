@@ -1,0 +1,35 @@
+{
+  "id": "agents",
+  "order": 48,
+  "windowEntry": true,
+  "ui": "startup",
+  "hub": {
+    "reload": false,
+    "provides": [
+      "observation"
+    ]
+  },
+  "operation": "attention",
+  "machine": true,
+  "machineOrder": 145,
+  "shortcuts": [
+    {
+      "id": "agents.preview.cycle",
+      "section": "pane",
+      "order": 10,
+      "defaults": [
+        {
+          "key": "cmd+shift+v",
+          "platforms": [
+            "mac"
+          ]
+        }
+      ]
+    }
+  ],
+  "exports": {
+    "hub": [
+      "hub/contract.ts"
+    ]
+  }
+}

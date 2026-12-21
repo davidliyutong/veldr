@@ -372,6 +372,34 @@ describe('Grok updates.jsonl parser', () => {
     expect(control.events).toEqual([]);
     expect(control.unknown).toBe(0);
   });
+
+  test('plan entries use status only and ignore a completed boolean override', () => {
+    const plan = grokFrame(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          update: {
+            sessionUpdate: 'plan',
+            entries: [
+              { content: 'still pending', status: 'pending', completed: true },
+              { content: 'working on it', status: 'in_progress', completed: true },
+              { content: 'actually done', status: 'completed', completed: false },
+            ],
+          },
+        },
+      }),
+    );
+    expect(plan.events).toHaveLength(1);
+    expect(plan.events[0]!.update).toEqual({
+      sessionUpdate: 'plan',
+      entries: [
+        { content: 'still pending', status: 'pending', priority: 'medium' },
+        { content: 'working on it', status: 'in_progress', priority: 'medium' },
+        { content: 'actually done', status: 'completed', priority: 'medium' },
+      ],
+    });
+  });
 });
 
 describe('OpenCode session mapper', () => {

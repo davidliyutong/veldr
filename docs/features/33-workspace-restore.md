@@ -1,33 +1,33 @@
 # 33 · Workspaces after the terminal core starts again
 
-When a machine's terminal core starts again, every workspace and tab comes back with a shell in its directory, and a coding agent that can resume its conversation comes back in its pane and session.
-
 ## Context
 
-A terminal core ([21](21-terminal-core.md)) does not outlive a reboot, a logout that ends the user's processes, or **Stop terminal core…**. The layout document ([22](22-terminal-protocol.md)) survives but names terminals by address, and a page drops terminals that no longer run ([04](04-layout-and-keyboard.md)). The core never reuses an address, gives a `keep: true` terminal whose program was lost with it a new shell at its address and directory, and keeps a finished terminal's record for a day. Any writing client of the machine can write the layout document.
+A reboot, logout or explicit stop can end terminal programs while the [layout document](22-terminal-protocol.md#the-layout-document) still names their addresses. The page can restore a shell and resume a conversation. Arbitrary programs may have side effects and must never restart from saved layout text.
 
 ## Decisions
 
-### Restored by the page, not the hub
+### Restoring the layout
 
-`web/src/restore.ts` holds the rules over the layout and `TermModel` (`web/src/state/terms.ts`) applies them. Rejected: restoring in the hub, which passes the layout document on unread since it belongs to the clients. Viewers' pages restore nothing.
+The page owns the layout and resolves conflicts through versioned writes. The [terminal core](21-terminal-core.md) can supply a replacement shell for a kept terminal at its original address. An [offline transition](21-terminal-core.md#offline-transition) preserves layout references and reserves those addresses, even when their programs have gone.
 
-### Terminals are kept, or replaced by one page
+When the core has no live replacement, several pages can start one concurrently. A confirmed layout write adopts the shell it names, even if a later edit removes its pane. A losing page can close only its own replacement while the original process identity still matches.
 
-The page starts every terminal with `keep: true`. A terminal that finished because its core or machine ended, or that has no record because the core started empty, keeps its pane: a writing page starts a replacement shell in its directory and swaps the address in the leaf with a versioned `doc.set`; a page whose write lost ends its replacement, so pages converge on one.
+An acknowledgement without a usable revision leaves the write outcome uncertain. Seeing the same revision again cannot authorize another automatic launch or the destruction of the replacement. Leave it available to reopen until a later revision settles ownership.
+
+### Identifying a replacement shell
+
+Explicit closure belongs to the original program. Preserve the holder's exit record if the final database write fails so a later node can reconcile the outcome. Older nodes cannot interpret pending closure records. Complete active closes before downgrading.
+
+A reused pane or PID cannot establish continuity. Mark a replacement when the core reports it or the page substituted the address. Preserve the user's pane name and clear the previous program's title. A missing marker can mean the core lacked the evidence. Dismissing the notice affects only that program in the mounted pane.
 
 ### Nothing from the layout runs as a command
 
-- Agents are resumed by typing the agent kind's fixed command from the registry ([35](35-agent-native-view.md)) into the new shell. Rejected: a command stored in the leaf (any writing client would type it into another page's shell), and starting the agent as the terminal's program (the pane would close when the agent exits).
-- The leaf remembers the agent and the session only when the machine found it from the agent's own process, never a guess; an agent no longer seen is forgotten after `AGENT_FORGET_MS`, longer than a machine takes to go down, so an agent the user quit is not resumed.
-- A session id reaches the command only as a lower-case UUID the machine confirmed for the terminal's directory; otherwise the directory's latest conversation is continued. Rejected: resuming the leaf's session unconfirmed, which could bring back a conversation another client wrote or from another directory.
-- The page takes `resume` out of the layout and types only once that versioned write is accepted, so of several pages one types it, and only while the terminal still runs its shell.
+A shared layout can contain another client's edits. Choose commands only from the [agent registry](35-agent-native-view.md#one-registry-of-agent-kinds). Remember sessions identified by the process and allow a brief absence during shutdown. Forget an agent that stays gone so an ordinary quit does not cause a restart.
 
-### Non-goals
+A replacement shell offers the last confirmed session as a choice. A saved ID cannot prove which conversation was active when observation ended. A user can also choose a session in that directory or start a new one. A failed lookup leaves the shell available. Never substitute a directory’s latest conversation.
 
-Restarting other programs (rerunning a build, migration or server unasked is not safe), shell history or environment, and the screen's output ([36](36-terminal-history.md)).
+Only an explicit selection, transfer or confirmed program restart requests a resume. Validate the ID for its agent and check the transcript and directory on the machine before claiming it. End the previous writer before submitting the command.
 
-## Invariants
+Claim the resume request through a versioned layout write before typing so only one page can submit it. Recheck the original program and foreground process before submitting. [Terminal history](36-terminal-history.md) can explain previous output but supplies no input.
 
-- A replacement starts the machine's shell (no `argv`) in the directory the core recorded.
-- What the page takes from the layout to type is only an agent id, which selects the registry's command, and a session id as above ([SECURITY.md](../../SECURITY.md), "Terminals and agents restored from the layout document").
+See [terminal safeguards](../../SECURITY.md#terminals-and-program-windows) for the trust boundary.

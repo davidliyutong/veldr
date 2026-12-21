@@ -1,0 +1,214 @@
+[
+  {
+    "input": "中文X\u001b[5GY",
+    "text": "中文Y"
+  },
+  {
+    "input": "á中😃",
+    "text": "á中😃"
+  },
+  {
+    "input": "1234567890\bZ",
+    "text": "12345678Z0"
+  },
+  {
+    "input": "\u001b[?7l1234567890ABC",
+    "text": "123456789C"
+  },
+  {
+    "input": "123456789😃",
+    "text": "123456789\n😃"
+  },
+  {
+    "input": "0123456789ABCDE\r\nnext",
+    "text": "0123456789\nABCDE\nnext",
+    "resize": 6,
+    "resized": "012345\n6789AB\nCDE\nnext"
+  },
+  {
+    "input": "0123456789ABCDE",
+    "text": "0123456789\nABCDE",
+    "resize": 20,
+    "resized": "0123456789ABCDE"
+  },
+  {
+    "input": "A中  B",
+    "text": "A中  B"
+  },
+  {
+    "input": "👍🏽x",
+    "text": "👍🏽x"
+  },
+  {
+    "input": "👍🏽X\u001b[3GY",
+    "text": "👍🏽Y"
+  },
+  {
+    "input": "👩‍💻X\u001b[3GY",
+    "text": "👩‍💻Y"
+  },
+  {
+    "input": "🇸🇬X\u001b[3GY",
+    "text": "🇸🇬Y"
+  },
+  {
+    "input": "❤️X\u001b[3GY",
+    "text": "❤️Y"
+  },
+  {
+    "input": "中文X\u001b[2G\u001b[X",
+    "text": "  文X"
+  },
+  {
+    "input": "中文X\u001b[1G\u001b[X",
+    "text": "  文X"
+  },
+  {
+    "input": "中文X\u001b[2G\u001b[1K",
+    "text": "  文X"
+  },
+  {
+    "input": "中文X\u001b[1G\u001b[1K",
+    "text": "  文X"
+  },
+  {
+    "input": "abc\u001b[3J",
+    "text": "abc"
+  },
+  {
+    "input": "1234567890\u001b[3JX",
+    "text": "1234567890\nX"
+  },
+  {
+    "input": "one\r\ntwo\u001b[?1049h0123456789abcdef",
+    "text": "\n   0123456\n789abcdef",
+    "steps": [
+      {
+        "action": 6,
+        "text": "\n   012\n789abc"
+      },
+      {
+        "action": 12,
+        "text": "\n   012\n789abc"
+      },
+      {
+        "action": "\u001b[?1049l!",
+        "text": "one\ntwo!"
+      }
+    ]
+  },
+  {
+    "input": "a中b",
+    "text": "a中b",
+    "steps": [
+      {
+        "action": 1,
+        "text": "a\n\nb"
+      },
+      {
+        "action": 10,
+        "text": "a b"
+      },
+      {
+        "action": "!",
+        "text": "a b!"
+      }
+    ]
+  },
+  {
+    "input": "hello中文😃!",
+    "text": "hello中文\n😃!",
+    "steps": [
+      {
+        "action": 4,
+        "text": "hell\no中\n文😃\n!"
+      },
+      {
+        "action": 10,
+        "text": "hello中文\n😃!"
+      },
+      {
+        "action": "z",
+        "text": "hello中文\n😃!z"
+      }
+    ]
+  },
+  {
+    "input": "1234567890ABCD",
+    "text": "1234567890\nABCD",
+    "steps": [
+      {
+        "action": 6,
+        "text": "123456\n7890AB\nCD"
+      },
+      {
+        "action": 10,
+        "text": "1234567890\nABCD"
+      },
+      {
+        "action": "!",
+        "text": "1234567890\nABCD!"
+      }
+    ]
+  },
+  {
+    "input": "a中b",
+    "text": "a中b",
+    "steps": [
+      {
+        "action": 2,
+        "text": "a\n中\nb"
+      },
+      {
+        "action": 10,
+        "text": "a中b"
+      },
+      {
+        "action": "!",
+        "text": "a中b!"
+      }
+    ]
+  },
+  {
+    "input": "abc\u001b[?47hA\u001b[?47lB",
+    "text": "abc B",
+    "steps": [
+      {
+        "action": "\u001b[?47h!",
+        "text": "   A !"
+      }
+    ]
+  },
+  {
+    "input": "1234567890\u001b[?1049hXY",
+    "text": "\nXY",
+    "steps": [
+      {
+        "action": "\u001b[?1049lY",
+        "text": "1234567890\nY"
+      }
+    ]
+  },
+  {
+    "input": "a\u001b[?1048hbc\u001b[?1048l!",
+    "text": "a!c"
+  },
+  {
+    "input": "abcd\u001b[?1047hX",
+    "text": "    X",
+    "steps": [
+      {
+        "action": "\u001b[?1047lY",
+        "text": "abcd Y"
+      },
+      {
+        "action": "\u001b[?1047hZ",
+        "text": "      Z"
+      }
+    ]
+  },
+  {
+    "input": "abcdefghij\u001b7X\u001b8Y",
+    "text": "abcdefghij\nY"
+  }
+]

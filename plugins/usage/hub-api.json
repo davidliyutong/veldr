@@ -1,0 +1,60 @@
+{
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/usage/agy-read",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/usage/deepseek-key",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/p/usage/deepseek-key",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/usage/session",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/usage",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/usage/cost",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/usage/refresh",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "bad_key",
+    "bad_params",
+    "bad_request",
+    "busy",
+    "compressed",
+    "failed",
+    "not_found",
+    "not_running",
+    "pricing_missing",
+    "provider_off",
+    "timeout",
+    "too_large"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

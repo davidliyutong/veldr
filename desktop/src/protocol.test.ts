@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { APP_HOST, APP_ORIGIN, codeHostForLabels, codeOriginForLabels } from './origin';
+import { windowPath } from './paths';
 import { viteAssets } from './devMode';
 import {
   codeChannelHead,
@@ -61,7 +62,6 @@ test("the session's https handler: the UI's files to the shell, the app's other 
     ['/', 'GET'],
     ['/index.html', 'GET'],
     ['/assets/a.js', 'HEAD'],
-    ['/window/tab?m=local', 'GET'],
     ['/m/local/gui/3', 'GET'],
   ])
     assert.equal(await (await handler!(made(`${APP_ORIGIN}${path}`, APP_ORIGIN, method))).text(), 'shell', path);
@@ -82,7 +82,6 @@ test("the session's https handler: the UI's files to the shell, the app's other 
     ['GET', '/', APP_ORIGIN, APP_ORIGIN],
     ['GET', '/index.html', APP_ORIGIN, APP_ORIGIN],
     ['HEAD', '/assets/a.js', APP_ORIGIN, APP_ORIGIN],
-    ['GET', '/window/tab', APP_ORIGIN, APP_ORIGIN],
     ['GET', '/m/local/gui/3', APP_ORIGIN, APP_ORIGIN],
   ]);
   assert.deepEqual(toHub, [
@@ -132,7 +131,7 @@ test('serveCodeOrigin and codeChannelHead restrict isolated VS Code partitions t
   assert.equal(isAllowedCodePath('/api/m/m1/code/start', 'POST', 'm1'), true);
   for (const denied of [
     '/m/m2/code/',
-    '/api/settings',
+    '/api/backend/settings',
     '/m/m1/code/proxy/3000/',
     '/m/m1/code//proxy/8080/',
     '/m/m1/code///absproxy/8080/',
@@ -180,12 +179,12 @@ test('serveCodeOrigin and codeChannelHead restrict isolated VS Code partitions t
     Object.assign(new Request(url), initiatorOrigin === undefined ? {} : { initiatorOrigin });
 
   assert.equal((await handler!(made(`${origin}/m/m1/code/`, origin))).status, 200);
-  assert.equal((await handler!(made(`${origin}/api/settings`, origin))).status, 403);
+  assert.equal((await handler!(made(`${origin}/api/backend/settings`, origin))).status, 403);
   assert.equal((await handler!(made(`${origin}/m/m1/code//proxy/8080/`, origin))).status, 403);
   assert.equal((await handler!(made(`${origin}/m/m1/code///absproxy/8080/`, origin))).status, 403);
   assert.equal((await handler!(made(`${origin}/m/m1/code/%2e%2e/%2e%2e/other/code/`, origin))).status, 403);
   assert.equal((await handler!(made(`${origin}/m/m1/code/%2e/proxy/8080/`, origin))).status, 403);
-  assert.equal((await handler!(made(`${APP_ORIGIN}/api/settings`, origin))).status, 403);
+  assert.equal((await handler!(made(`${APP_ORIGIN}/api/backend/settings`, origin))).status, 403);
   assert.equal((await handler!(made('https://open-vsx.org/x', origin))).status, 200);
   assert.deepEqual(toHub, [[`${APP_ORIGIN}/m/m1/code/`, APP_ORIGIN]]);
   assert.deepEqual(passed, ['https://open-vsx.org/x']);
@@ -198,4 +197,35 @@ test('serveCodeOrigin and codeChannelHead restrict isolated VS Code partitions t
   assert.equal(codeChannelHead(origin, binding, '/m/m1/code//proxy/8080/', []), undefined);
   assert.equal(codeChannelHead(origin, binding, '/m/m1/code/%2e%2e/%2e%2e/other/code/', []), undefined);
   assert.equal(codeChannelHead(origin, binding, '/m/m1/code/%2e/proxy/8080/', []), undefined);
+});
+
+test('the window and hub agree on the path before and after decoding', () => {
+  for (const path of [
+    '/api/ui%2fsettings',
+    '/api/%75i',
+    '/api//ui/x',
+    '/api/ui/%2e%2e',
+    '/api/ui/%5c',
+    '/api/ui/%2500',
+    '/m/ssh%3A%2F%2Fhost/gui/7',
+    '/m/m/%67ui/1',
+    '/m/m/gui/%31',
+    '/assets/a%2f..%2fb',
+    '/%2561pi',
+    '/%ff',
+    '/%0a',
+    '/%zz',
+    '/%2fhost',
+  ])
+    assert.equal(windowPath('GET', path), undefined, path);
+  for (const path of ['/', '/m/a%40host/gui/22', '/m/a/gui/1/']) {
+    assert.equal(windowPath('HEAD', path), 'navigation');
+    assert.equal(windowPath('GET', path, true), 'backend');
+  }
+  for (const path of ['/src/main.tsx', '/assets/a.js', '/@vite/client']) {
+    assert.equal(windowPath('GET', path), 'file');
+    assert.equal(windowPath('POST', path), 'backend');
+  }
+  for (const path of ['/api', '/api/m/a%2fb/x', '/ws', '/unknown', '/m/x/gui/9007199254740992', '/m/x/gui/1/close', '/m/x/code'])
+    assert.equal(windowPath('GET', path), 'backend', path);
 });

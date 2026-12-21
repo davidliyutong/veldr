@@ -1,36 +1,29 @@
 // Public interfaces, internal shared types, constants and pure helpers for
 // Hub Cloud connectivity (`backend/kernel/hublink/cloud.ts`).
+import type {
+  CloudEndpointCandidate,
+  CloudPairingWindow,
+  StartCloudPairResult,
+  CloudPairStatusResult,
+  ConfirmCloudPairResult,
+} from '../../../../packages/hub-contract/src/remote.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { sleep } from '#shared/lib/wait.ts';
 import type { RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtcProto.ts';
 import type { Access, DeviceClass } from '../../access/index.ts';
 import type { Audit } from '../../audit.ts';
-import type { HubIdentity, PairedDevice, PairedDevices } from '../../devices/index.ts';
-import { isLoopbackCloudUrl } from '../listen.ts';
-import type { CloudLoginPending, OfferEndpoints, RemoteCloudUser } from '../remote-types.ts';
+import type { HubIdentity } from '../../devices/index.ts';
+import type { CloudLoginPending, OfferEndpoints } from '../remote-types.ts';
 import type { HublinkServer } from '../server.ts';
 
-/** Standard fetch-compatible signature for offline testing injection. */
-export type CloudFetch = (input: string, init?: RequestInit) => Promise<Response>;
-
-/** Minimal WebSocket client contract matching browser/ws APIs for offline tests. */
-export interface CloudWebSocketLike {
-  readonly readyState: number;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-  onopen: (() => void) | null;
-  onmessage: ((ev: { data: string | Uint8Array | ArrayBuffer }) => void) | null;
-  onerror: ((ev: unknown) => void) | null;
-  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
-}
-
-export interface CloudWebSocketOptions {
-  readonly headers?: Record<string, string>;
-}
-
-export type CloudWebSocketFactory = (url: string, options?: CloudWebSocketOptions) => CloudWebSocketLike;
-
+import type { CloudFetch, CloudSession, CloudWebSocketFactory } from '#shared/cloud/http.ts';
+export {
+  isRecord,
+  type CloudFetch,
+  type CloudWebSocketFactory,
+  type CloudWebSocketLike,
+  type CloudWebSocketOptions,
+} from '#shared/cloud/http.ts';
 /** Minimal RTC helper interface satisfied directly by RtcHelperManager (injectable in tests). */
 export interface CloudRtcHelper {
   readonly isEnabled: boolean;
@@ -40,82 +33,45 @@ export interface CloudRtcHelper {
   shutdown(reason?: string): Promise<void>;
 }
 
-/** Persisted Cloud credentials at `<data>/hub-cloud.json` (mode 0600). */
-export interface CloudCredentials {
-  readonly url: string;
-  readonly token: string;
-  readonly user: RemoteCloudUser;
-  readonly savedAt: number;
-  /** Optional map of canonical 64-char hex local device pubkey -> cloud deviceId. */
-  readonly cloudDevices?: Readonly<Record<string, string>>;
-}
-
-export interface CloudEndpointCandidate {
-  readonly kind: 'wss' | 'rtc' | 'lan';
-  readonly url?: string;
-  readonly certPin?: string;
-  readonly priority: number;
-}
-
-export interface CloudQrPayload {
-  readonly v: 1;
-  readonly sessionId: string;
-  readonly hubId: string;
-  readonly hubPubkey: string;
-  readonly credential: string;
-  readonly challenge: string;
-  readonly expiresAt: number;
-  readonly directEndpoints?: readonly CloudEndpointCandidate[];
-}
-
-export interface CloudPairingSessionInfo {
+export interface CloudBinding {
   readonly id: string;
-  readonly hubId: string;
-  readonly status: 'open' | 'claimed' | 'confirmed' | 'expired' | 'cancelled';
-  readonly claimedDeviceId: string | null;
-  readonly claimedDevicePubkey: string | null;
-  readonly claimedDeviceClass: DeviceClass | null;
-  readonly claimedDeviceName: string | null;
-  /** The X25519 key the claiming phone's notifications are encrypted to (any
-   * form; the hub keeps a valid 32-byte one, docs/features/53-mobile-pwa.md). */
-  readonly claimedPushPubkey: string | null;
-  readonly claimedPopVerified: boolean;
-  readonly confirmedDeviceId: string | null;
-  readonly expiresAt: number;
+  readonly pairingId: string;
+}
+import type { PublisherGrant } from '#shared/cloud/registration.ts';
+export interface HubRegistration extends PublisherGrant {
+  readonly cloudDevices?: Readonly<Record<string, CloudBinding>>;
 }
 
-export interface StartCloudPairResult {
-  readonly sessionId: string;
-  readonly qrPayload: CloudQrPayload;
-  readonly qrText: string;
-  readonly expiresAt: number;
+export interface CloudCredentials extends CloudSession {
+  readonly registrationId: string;
+  readonly cloudDevices?: Readonly<Record<string, CloudBinding>>;
 }
 
-export interface CloudPairStatusResult {
-  readonly sessionId: string;
-  readonly status: CloudPairingSessionInfo['status'];
-  readonly deviceName?: string;
-  readonly fingerprint?: string;
-  readonly devicePubkey?: string;
-  readonly deviceClass?: DeviceClass;
-  readonly expiresAt: number;
-}
-
-export interface ConfirmCloudPairResult {
-  readonly device: PairedDevice;
-  readonly session: CloudPairingSessionInfo;
-}
+export type {
+  CloudEndpointCandidate,
+  CloudQrPayload,
+  CloudPairingSessionInfo,
+  StartCloudPairResult,
+  CloudPairStatusResult,
+  ConfirmCloudPairResult,
+} from '../../../../packages/hub-contract/src/remote.ts';
 
 /** Actions exposed to HTTP routes (`/api/remote/cloud/*`). */
 export interface HubCloudActions {
+  revokeSelf(localId: string, cloudId: string, pairingId: string): Promise<void>;
+  openWindow(): Promise<CloudPairingWindow>;
+  readWindow(id: string): Promise<CloudPairingWindow>;
+  closeWindow(id: string): Promise<void>;
+  decideWindow(id: string, sessionId: string, devicePubkey: string, approve: boolean): Promise<void>;
+  bindDesktop(grant: PublisherGrant, signal: AbortSignal): Promise<void>;
   startLogin(): Promise<CloudLoginPending>;
   cancelLogin(): void;
   logout(): Promise<void>;
-  startCloudPair(opts?: { user?: string; deviceClass?: DeviceClass }): Promise<StartCloudPairResult>;
+  startCloudPair(opts?: { deviceClass?: DeviceClass }): Promise<StartCloudPairResult>;
   getCloudPair(sessionId: string): Promise<CloudPairStatusResult>;
   confirmCloudPair(
     sessionId: string,
-    opts?: { user?: string; deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string },
+    opts?: { deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string },
   ): Promise<ConfirmCloudPairResult>;
 }
 
@@ -129,7 +85,6 @@ export interface CloudDesiredConfig {
 export interface HubCloudConnectorOptions {
   readonly hublink: HublinkServer;
   readonly identity: HubIdentity;
-  readonly devices: PairedDevices;
   readonly access: Access;
   readonly audit: Audit;
   readonly logger: Logger;
@@ -159,14 +114,7 @@ export interface HubCloudConnectorOptions {
   readonly httpTimeoutMs?: number;
 }
 
-export interface TurnCredentials {
-  readonly urls: string[];
-  readonly username: string;
-  readonly credential: string;
-  readonly ttlSeconds: number;
-  readonly expiresAt: number;
-}
-
+export { parseTurnCredentials, type TurnCredentials } from '#shared/cloud/ice.ts';
 export interface SignalPeerInfo {
   readonly peerId: string;
   readonly deviceId: string | null;
@@ -189,7 +137,6 @@ export interface ActiveRtcPeer {
 
 export interface PendingCloudPairMeta {
   readonly sessionId: string;
-  readonly user: string;
   readonly deviceClass: DeviceClass;
   readonly expiresAt: number;
 }
@@ -203,25 +150,22 @@ export const DEFAULT_RECONNECT_BASE_MS = 1_000;
 export const DEFAULT_RECONNECT_MAX_MS = 30_000;
 export const DEFAULT_PING_INTERVAL_MS = 30_000;
 export const DEFAULT_RTC_OPEN_TIMEOUT_MS = 30_000;
-export const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 export const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-export const REVOCATION_REASONS = new Set(['device_revoked', 'pairing_revoked', 'account_disabled', 'lease_revoked', 'user_disabled']);
-
-export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+export const REVOCATION_REASONS = new Set([
+  'device_revoked',
+  'pairing_revoked',
+  'account_disabled',
+  'lease_revoked',
+  'registration_revoked',
+]);
 
 /** Formats the hub's 32-byte X25519 static public key as unpadded base64url for Cloud APIs. */
 export function hubPubkeyBase64Url(identity: HubIdentity): string {
   return Buffer.from(identity.staticKeyPair.publicKey).toString('base64url');
 }
 
-export function sanitizeHubName(name: string, fallback: string): string {
-  const cleaned = name
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
-    .trim()
-    .slice(0, 64);
-  return cleaned || fallback.slice(0, 64);
-}
+export { sanitizeHubName } from '#shared/cloud/registration.ts';
 
 /** Builds trusted WSS direct endpoints (no self-signed SPKI pin) from OfferEndpoints. */
 export function trustedWssEndpoints(endpoints: OfferEndpoints): CloudEndpointCandidate[] {
@@ -237,30 +181,4 @@ export function trustedWssEndpoints(endpoints: OfferEndpoints): CloudEndpointCan
 export function directoryEndpoints(endpoints: OfferEndpoints): CloudEndpointCandidate[] {
   const trusted = trustedWssEndpoints(endpoints);
   return [...trusted, { kind: 'rtc', priority: 100 }];
-}
-
-export function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
-  return sleep(ms, signal, { unref: true });
-}
-
-export function isSafeVerificationUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    if (u.protocol === 'https:') return Boolean(u.hostname);
-    if (u.protocol === 'http:') return isLoopbackCloudUrl(raw);
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-export function parseTurnCredentials(raw: unknown, now: () => number): TurnCredentials | undefined {
-  if (!isRecord(raw)) return undefined;
-  return {
-    urls: Array.isArray(raw.urls) ? raw.urls.filter((x): x is string => typeof x === 'string' && x.length > 0) : [],
-    username: typeof raw.username === 'string' ? raw.username : '',
-    credential: typeof raw.credential === 'string' ? raw.credential : '',
-    ttlSeconds: typeof raw.ttlSeconds === 'number' ? raw.ttlSeconds : 300,
-    expiresAt: typeof raw.expiresAt === 'number' ? raw.expiresAt : now() + 300_000,
-  };
 }

@@ -1,0 +1,11 @@
+{
+  "id": "history",
+  "order": 56,
+  "ui": "lazy",
+  "hub": {
+    "reload": false
+  },
+  "operation": "history",
+  "machine": true,
+  "machineOrder": 140
+}

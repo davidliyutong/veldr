@@ -1,3 +1,6 @@
+import { distributions } from './distributions.ts';
+import { checkModule } from './plugin-build.ts';
+import { builtins } from '#hosts/common/builtins.ts';
 // `serve`: the headless backend hub on the command line. By default it binds
 // NO TCP port and serves no browser WebUI: it listens exclusively on
 // `client.sock` (mode 0600 inside the Doc 40 runtime directory, Linux & macOS)
@@ -21,19 +24,19 @@ import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { parseDuration } from '#shared/lib/times.ts';
 import { downloadURLRefusal } from '#shared/lib/urls.ts';
 import { noAudit } from '#kernel/audit.ts';
-import { hubModules } from '#kernel/config/registry.ts';
+import { catalogModules } from '#kernel/config/modules.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { cloudUrlRefusal, parseListenAddress } from '#kernel/hublink/listen.ts';
 import { validTarget, MAX_TARGET_LEN } from '#kernel/machines/spec.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
 import { hubSSHFor } from '#kernel/machines/transport/hubssh.ts';
-import { composeHub, hubFeatures } from '#hosts/common/compose.ts';
+import { composeHub } from '#hosts/common/compose.ts';
 import { openPayloads } from './payloads.ts';
 import { dirsFor } from '#shared/host/hostdirs.ts';
 import { installCarriedQuic } from '#machine/quic.ts';
 import { auditFile } from './audit-file.ts';
-import { createBunSubscriptionRunner } from './ai-subscriptions.ts';
+import { oneShotHost } from './ai-subscriptions.ts';
 import { bunPty } from './pty.ts';
 
 /** The flags of serve besides the settings' (settingFlags). */
@@ -110,7 +113,10 @@ function fatal(logger: Logger, msg: string): never {
   process.exit(1);
 }
 
-export async function serve(argv: string[]): Promise<void> {
+export async function serve(
+  argv: string[],
+  catalog: () => readonly import('#kernel/plugins/catalog.ts').CatalogEntry[] = builtins,
+): Promise<void> {
   const logger = stderrLogger(`${HUB_BIN}: `);
   // The settings' flags depend on the features, which depend on the
   // instance: a first pass reads the command line's own flags, the second
@@ -136,44 +142,29 @@ export async function serve(argv: string[]): Promise<void> {
 
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(instance);
   const hubSSH = hubSSHFor(nodeInstance, controlDir, logger);
-  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], logger });
+  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], offline: f.offline, logger });
   let codeServerIdle: number;
   try {
     codeServerIdle = parseDuration(f['code-server-idle']);
   } catch (e) {
     fatal(logger, `--code-server-idle: ${(e as Error).message}`);
   }
-  const features = hubFeatures({
-    payloads,
-    controlDir,
-    hubSSH,
-    // Paired remote sessions derive a per-session verify key from the Noise
-    // handshake hash; desktop stdio proofs belong to `<slug> desktop`.
+  const features = catalog();
+  const inputs = {
     verifyKey: '',
     pty: bunPty,
+    seedDirs: f['seed-dir'],
+    npmRegistry: f['npm-registry'],
     codeServer: {
       version: f['code-server-version'],
       tarballURL: f['code-server-url'],
       extensionURL: f['extension-url'],
-      seedDirs: f['seed-dir'],
-      offline: f.offline,
       idle: codeServerIdle,
     },
-    chatSdk: { seedDirs: f['seed-dir'], offline: f.offline, registry: f['npm-registry'] },
-    ai: {
-      subscriptions: createBunSubscriptionRunner({
-        nodeInstance,
-        logger,
-        seedDirs: f['seed-dir'],
-        offline: f.offline,
-        registry: f['npm-registry'],
-      }),
-      seedDirs: f['seed-dir'],
-      offline: f.offline,
-    },
-  });
+    oneShot: oneShotHost({ nodeInstance, logger, seedDirs: f['seed-dir'], offline: payloads.offline, registry: f['npm-registry'] }),
+  };
 
-  const flagDefs = settingFlags(hubModules(features));
+  const flagDefs = settingFlags(catalogModules(features));
   let flags: Record<string, string | boolean | undefined>;
   try {
     flags = parseArgs({
@@ -207,9 +198,12 @@ export async function serve(argv: string[]): Promise<void> {
   // <ENV_PREFIX>QUIC_BIN names another.
   const quicBin = process.env[brandEnv('QUIC_BIN')]?.trim() || (await carriedQuicBin(dirsFor(nodeInstance).host, logger));
   const guard = new Guard({ logger });
-  const { specs, identity, hublink, publisher, run } = composeHub({
+  const { hub, specs, identity, hublink, publisher, run } = composeHub({
+    checkModule,
+    distributions,
     nodeInstance,
-    features,
+    catalog: features,
+    inputs,
     flags: settingValues,
     payloads,
     controlDir,
@@ -247,6 +241,7 @@ export async function serve(argv: string[]): Promise<void> {
   const wss = publisher.endpoint();
 
   const running = run(stop.signal);
+  await hub.ready;
   logger(`${NAME} ${VERSION} listening on ${clientSock || 'no local socket'} (${specs.length} machines)`);
   if (f['parent-stdio']) {
     process.stdout.write(

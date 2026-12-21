@@ -1,3 +1,6 @@
+// @state mobile-appearance | Mobile origin | preference or system appearance change | restore valid fields and use defaults for the rest | forget on site data removal | Local appearance and system theme
+// @state-input browser-preferences | A private window can retain choices in memory
+// @state-input system-appearance | Follow display preferences until the user chooses a theme
 // The phone's appearance: light or dark, the color theme (the accent), the
 // language and the terminals' text size, each the user's choice in the
 // menu's Appearance page, kept on this phone (localStorage, written only when
@@ -11,15 +14,25 @@
 // `appearance.colorTheme`) are kept on each desktop's own host and reach the
 // phone through no operation of its set, so the phone follows the system's
 // light or dark and the default color theme until the user chooses.
+import { browserStorage } from '@workspace/client-core/preferences';
 import { create } from 'zustand';
-import { openDialogs, watchDialogs } from '../../../web/src/dialogClose.ts';
-import { accentAttribute, colorThemes } from '../../../web/src/themes.ts';
+import { openDialogs, watchDialogs } from '@workspace/ui/dialogClose';
+import { LANGUAGE_CHOICES, type LanguageChoice } from '@workspace/ui/locale';
+import { isColorTheme } from '@workspace/ui/themes';
 import { APP_SLUG } from '../brand.ts';
 import { barColor } from './manifest.ts';
 
-export type ThemeChoice = 'system' | 'light' | 'dark';
-export type ThemeKind = 'dark' | 'light';
-export type LanguageChoice = 'auto' | 'en' | 'zh-CN';
+import {
+  applySystemAccess,
+  applyThemeAttributes,
+  resolveTheme,
+  systemAppearance,
+  THEME_CHOICES,
+  type ThemeChoice,
+  type ThemeKind,
+} from '@workspace/ui/appearance';
+export { resolveTheme, type ThemeChoice, type ThemeKind } from '@workspace/ui/appearance';
+export type { LanguageChoice };
 export type TerminalFontSize = 'sm' | 'md' | 'lg';
 
 export interface Appearance {
@@ -35,8 +48,6 @@ export const DEFAULT_APPEARANCE: Appearance = { theme: 'system', colorTheme: nul
 /** Where the choices are kept on this phone. */
 export const APPEARANCE_KEY = `${APP_SLUG}.mobile.appearance`;
 
-const THEMES: readonly ThemeChoice[] = ['system', 'light', 'dark'];
-const LANGUAGES: readonly LanguageChoice[] = ['auto', 'en', 'zh-CN'];
 const TERMINAL_FONTS: readonly TerminalFontSize[] = ['sm', 'md', 'lg'];
 
 const pick = <T extends string>(v: unknown, of: readonly T[], fallback: T): T => (of.includes(v as T) ? (v as T) : fallback);
@@ -50,51 +61,20 @@ export function readAppearance(storage: Pick<Storage, 'getItem'> | null = browse
   } catch {
     // unreadable: the defaults
   }
-  const colorTheme = typeof raw.colorTheme === 'string' && colorThemes.some((c) => c.id === raw.colorTheme) ? raw.colorTheme : null;
+  const colorTheme = isColorTheme(raw.colorTheme) ? raw.colorTheme : null;
   return {
-    theme: pick(raw.theme, THEMES, DEFAULT_APPEARANCE.theme),
+    theme: pick(raw.theme, THEME_CHOICES, DEFAULT_APPEARANCE.theme),
     colorTheme,
-    language: pick(raw.language, LANGUAGES, DEFAULT_APPEARANCE.language),
+    language: pick(raw.language, LANGUAGE_CHOICES, DEFAULT_APPEARANCE.language),
     terminalFont: pick(raw.terminalFont, TERMINAL_FONTS, DEFAULT_APPEARANCE.terminalFont),
   };
-}
-
-function browserStorage(): Storage | null {
-  try {
-    return typeof localStorage === 'undefined' ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
-const mediaQuery = (q: string): MediaQueryList | null =>
-  typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia(q) : null;
-const darkQuery = () => mediaQuery('(prefers-color-scheme: dark)');
-// The phone has no contrast or motion choice of its own: it follows the
-// system's, as the desktop's settings do by default (web/src/appearance.ts).
-const contrastQuery = () => mediaQuery('(prefers-contrast: more)');
-const motionQuery = () => mediaQuery('(prefers-reduced-motion: reduce)');
-
-/** Sets <html data-contrast data-motion> from the system's increased
- * contrast and reduced motion, the attributes the design tokens key on. */
-export function applySystemAccess(moreContrast: boolean, reducedMotion: boolean, doc: Document = document) {
-  const root = doc.documentElement;
-  if (moreContrast) root.dataset.contrast = 'high';
-  else delete root.dataset.contrast;
-  if (reducedMotion) root.dataset.motion = 'reduced';
-  else delete root.dataset.motion;
 }
 
 /** The choices and the system's light or dark. */
 export const useAppearance = create<{ readonly appearance: Appearance; readonly systemDark: boolean }>(() => ({
   appearance: readAppearance(),
-  systemDark: darkQuery()?.matches ?? true,
+  systemDark: systemAppearance().read().dark,
 }));
-
-/** Light or dark: the choice, else the system's. */
-export function resolveTheme(choice: ThemeChoice, systemDark: boolean): ThemeKind {
-  return choice === 'system' ? (systemDark ? 'dark' : 'light') : choice;
-}
 
 /** The status bar's and the browser's bar's color in a theme: the page's
  * top bar's grey (the `sidebar` token), which they continue. */
@@ -102,7 +82,7 @@ export function themeColor(kind: ThemeKind): string {
   return barColor(kind);
 }
 
-/** The backdrop under dialogs and sheets in a theme, as web/src/styles/vars.css
+/** The backdrop under dialogs and sheets in a theme, as packages/ui/src/styles/vars.css
  * sets --backdrop: [r, g, b, alpha]. */
 export const BACKDROP: Record<ThemeKind, readonly [number, number, number, number]> = {
   dark: [0, 0, 0, 0.4],
@@ -124,11 +104,7 @@ export function under(hex: string, [r, g, b, a]: readonly [number, number, numbe
  * chosen; dimmed: a dialog or a sheet is open, whose backdrop the bar takes. */
 export function applyAppearance(appearance: Appearance, systemDark: boolean, doc: Document = document, dimmed = false): ThemeKind {
   const kind = resolveTheme(appearance.theme, systemDark);
-  const root = doc.documentElement;
-  root.dataset.theme = kind;
-  const accent = accentAttribute(appearance.colorTheme ?? undefined);
-  if (accent) root.dataset.accent = accent;
-  else delete root.dataset.accent;
+  applyThemeAttributes(kind, appearance.colorTheme ?? undefined, doc);
   // index.html has one per color scheme for the first paint; the theme in
   // use (the user's choice, which may differ from the system's) sets each.
   const metas = Array.from(doc.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
@@ -158,25 +134,20 @@ export function setAppearance(patch: Partial<Appearance>, storage: Pick<Storage,
 /** Applies the choices now and on every change, of a choice or of the
  * system's light or dark; returns the stop. */
 export function startAppearance(doc: Document = document): () => void {
-  const query = darkQuery();
-  const access = [contrastQuery(), motionQuery()];
   const apply = () => {
     const s = useAppearance.getState();
     applyAppearance(s.appearance, s.systemDark, doc, openDialogs() > 0);
   };
-  const applyAccess = () => applySystemAccess(!!access[0]?.matches, !!access[1]?.matches, doc);
-  const onSystem = (e: MediaQueryListEvent) => useAppearance.setState({ systemDark: e.matches });
-  if (query) useAppearance.setState({ systemDark: query.matches });
+  const offSystem = systemAppearance().follow(({ dark, moreContrast, reducedMotion }) => {
+    applySystemAccess(moreContrast, reducedMotion, doc);
+    useAppearance.setState({ systemDark: dark });
+  });
   apply();
-  applyAccess();
   const off = useAppearance.subscribe(apply);
   const offDialogs = watchDialogs(apply);
-  query?.addEventListener?.('change', onSystem);
-  for (const q of access) q?.addEventListener?.('change', applyAccess);
   return () => {
     off();
     offDialogs();
-    query?.removeEventListener?.('change', onSystem);
-    for (const q of access) q?.removeEventListener?.('change', applyAccess);
+    offSystem();
   };
 }

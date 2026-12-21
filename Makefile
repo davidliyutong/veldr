@@ -2,7 +2,7 @@
 SLUG := $(shell sed -n "s/^export const SLUG = '\(.*\)';$$/\1/p" backend/shared/lib/brand.ts)
 # This host as <os>-<arch> (darwin-arm64, linux-amd64…).
 HOST_PLATFORM := $(shell scripts/platform.sh)
-EXT  := extensions/$(SLUG)-bridge
+EXT  := plugins/vscode/bridge
 # Deployment configs (D1 id, custom domains, vars) live in git-ignored
 # wrangler.local.* files created by `*-cf-init` / `*-cf-config`. Without them
 # the committed open-source templates are used.
@@ -10,7 +10,7 @@ CLOUD_WRANGLER_CONFIG = $(if $(wildcard cloud/wrangler.local.toml),wrangler.loca
 MOBILE_WRANGLER_CONFIG = $(if $(wildcard mobile/wrangler.local.toml),wrangler.local.toml,wrangler.toml)
 SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local.jsonc,wrangler.jsonc)
 
-.PHONY: deps build native native-test test test-cloud test-extended test-changed test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
+.PHONY: test-offline deps build native native-test test test-cloud test-extended test-changed test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
 
 # Electron's binary runs the desktop app in development; checks and the
 # launcher tests need only its types (ELECTRON_SKIP_BINARY_DOWNLOAD=1, as CI
@@ -18,7 +18,8 @@ SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local
 # the pinned native submodules (vt, encoder; the AI runtime when asked);
 # native/build.sh builds the helpers of native/.
 deps:
-	pnpm -C web install --frozen-lockfile
+	bash scripts/install-client-packages.sh
+	pnpm -C renderer install --frozen-lockfile
 	pnpm -C $(EXT) install --frozen-lockfile
 	pnpm -C desktop install --frozen-lockfile
 	pnpm -C e2e install --frozen-lockfile
@@ -40,7 +41,7 @@ native:
 native-test:
 	native/build.sh test
 
-# Runs every standard unit test suite (backend, web, desktop, site, mobile)
+# Runs every standard unit test suite (backend, packages, web, desktop, site, mobile)
 # without stopping at the first failure, printing a summary table and failure
 # digest at the end. Pass TEST_ARGS='--suites ...' or TEST_ARGS='--retry 1'.
 test:
@@ -60,6 +61,7 @@ test-extended:
 # Runs only the unit tests affected by git-changed files (vitest related for
 # web/mobile/cloud-web, TS import graph for backend/desktop/site/cloud).
 # Pass CHANGED_ARGS='--list' to inspect or CHANGED_ARGS='--base origin/main'.
+# CHANGED_ARGS='--evidence dist/changed.json' saves a new selection and results report.
 test-changed:
 	bun scripts/test-changed.ts $(CHANGED_ARGS)
 
@@ -70,17 +72,24 @@ check:
 
 # The design tokens of the web UI and the hub's terminal color defaults,
 # from spec/tokens.json; then what the clients take from the registered
-# settings and commands (spec/generated) and the tables of settings and
-# commands in docs/reference.md.
+# settings and commands (spec/generated), the tables of settings and commands
+# in docs/reference.md, the zero-import ownership table (backend/kernel/ownership.ts)
+# and the core and per-plugin snapshots of the backend API.
 tokens:
+	bun backend/scripts/contributions.ts
 	bun backend/scripts/tokens.ts
 	pnpm -C backend registry
+	cd backend && bun scripts/ownership.ts --write
+	cd backend && bun scripts/hub-api.ts --write
 
 # Runs Linux-specific backend tests (sys, /proc sessions, gpupick, display,
 # real Xvfb GUI integration) inside a Linux container from any host with Docker.
 # LINUX_TEST_ALL=1 runs the full backend suite in Linux; TEST_ARGS selects files.
 test-linux:
 	scripts/test-linux.sh $(TEST_ARGS)
+
+test-offline:
+	e2e/offline/run.sh
 
 # Runs Windows hub, web, desktop and packaging tests against a disposable
 # Windows VM (macOS HVF or Linux KVM CoW overlay / dockurr/windows) or an
@@ -115,7 +124,7 @@ test-clean:
 # End-to-end tests: the hub of this platform on isolated instances,
 # driven through the desktop app's Electron, and SSH machines in Docker
 # containers (e2e/, scripts/e2e.sh); not part of make test.
-# Arguments for Playwright: make e2e E2E_ARGS='tests/chat.spec.ts'.
+# Arguments for Playwright: make e2e E2E_ARGS='plugins/chat/tests/chat.spec.ts'.
 e2e:
 	scripts/e2e.sh $(E2E_ARGS)
 
@@ -327,4 +336,11 @@ site-deploy:
 	cd site && pnpm exec wrangler deploy --config $(SITE_WRANGLER_CONFIG)
 
 clean:
-	rm -rf dist desktop/dist web/dist/assets site/.wrangler cloud/.wrangler cloud/web/dist mobile/dist mobile/.wrangler
+	rm -rf dist desktop/dist renderer/dist/assets site/.wrangler cloud/.wrangler cloud/web/dist mobile/dist mobile/.wrangler
+
+.PHONY: guide playground
+guide:
+	bun scripts/dev.ts guide $(GUIDE_ARGS)
+
+playground:
+	bun scripts/dev.ts playground $(PLAYGROUND_ARGS)

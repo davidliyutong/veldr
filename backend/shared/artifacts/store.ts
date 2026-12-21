@@ -5,16 +5,24 @@
 //   - 14-day retention pruning (pruneUnused) respecting an active keepSet
 //   - Persistent manifest-cache.json (0600, atomic via userfile.write) tracking
 //     monotonic anti-downgrade `lastSeq` and the latest verified manifest.
+import { z } from 'zod';
 import { createHash, randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
-import { chmod, lstat, open, readdir, rename, rm, utimes, type FileHandle } from 'node:fs/promises';
+import { constants, lstatSync } from 'node:fs';
+import { chmod, lstat, open, readdir, rename, rm, utimes, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ensurePrivateDir } from '#shared/host/hostdirs.ts';
-import { readRegular } from '#shared/host/regular.ts';
-import { read as readUserFile, write as writeUserFile } from '#shared/host/userfile.ts';
+import { ensurePrivateDir, ensurePrivateDirSync } from '#shared/host/hostdirs.ts';
+import { openRegular, readHandleMax } from '#shared/host/regular.ts';
+import { missing, read as readUserFile, write as writeUserFile, type Sig } from '#shared/host/userfile.ts';
+import { artifactBusy, sameArtifact, withArtifactPaths } from './paths.ts';
+import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
+  manifestV1Schema,
   MANIFEST_CHANNELS,
+  MAX_MANIFEST_BYTES,
+  PINNED_MANIFEST_PUBKEYS,
+  verifySignedManifest,
+  type ManifestPublicKey,
   MANIFEST_VERSION,
   isSafeFilename,
   isValidSha256,
@@ -43,11 +51,12 @@ export interface VerifiedDigestResult {
   readonly integrity: string;
 }
 
-export type VerifyDigestResult = VerifiedDigestResult | { readonly ok: false; readonly message: string };
+export type VerifyDigestResult = VerifiedDigestResult | { readonly ok: false; readonly mismatch?: true; readonly message: string };
 
 export interface ManifestCacheState {
   readonly version: 1;
   readonly lastSeq: number;
+  readonly issue?: 'unverified' | 'invalid';
   readonly channel?: ManifestChannel;
   readonly checkedAt?: string;
   readonly keyId?: string;
@@ -64,6 +73,7 @@ export interface ArtifactStoreOptions {
   /** Root directory (<dataDir>/artifacts); empty string keeps manifest cache in memory only. */
   readonly rootDir: string;
   readonly logger?: Logger;
+  readonly pubkeys?: readonly ManifestPublicKey[];
   readonly now?: () => number;
 }
 
@@ -98,11 +108,11 @@ export function verifyArtifactDigest(bytes: Uint8Array, expected: ExpectedDigest
   }
   const gotSha256 = sha256Hex(bytes);
   if (expected.sha256 !== undefined && gotSha256 !== expected.sha256) {
-    return { ok: false, message: `sha256 mismatch: got ${gotSha256}, expected ${expected.sha256}` };
+    return { ok: false, mismatch: true, message: `sha256 mismatch: got ${gotSha256}, expected ${expected.sha256}` };
   }
   const gotIntegrity = sha512Sri(bytes);
   if (expected.integrity !== undefined && gotIntegrity !== expected.integrity) {
-    return { ok: false, message: `sha512 integrity mismatch: got ${gotIntegrity}, expected ${expected.integrity}` };
+    return { ok: false, mismatch: true, message: `sha512 integrity mismatch: got ${gotIntegrity}, expected ${expected.integrity}` };
   }
   return { ok: true, sha256: gotSha256, integrity: gotIntegrity };
 }
@@ -111,14 +121,46 @@ function emptyManifestCache(): ManifestCacheState {
   return { version: MANIFEST_VERSION, lastSeq: 0 };
 }
 
+// The two disk forms deliberately have disjoint payloads. A damaged
+// signed envelope must not be interpreted as a legacy parsed manifest.
+const cacheHeader = {
+  version: z.literal(MANIFEST_VERSION),
+  lastSeq: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  checkedAt: z
+    .string()
+    .refine((s) => Number.isFinite(Date.parse(s)))
+    .optional(),
+};
+const cacheSchema = z.union([
+  z.strictObject({
+    ...cacheHeader,
+    channel: z.enum(MANIFEST_CHANNELS),
+    keyId: z.string().min(1),
+    rawSha256: z.string().refine(isValidSha256),
+    bytes: z.string().min(1),
+    signature: z.string().min(1),
+  }),
+  z.strictObject({
+    ...cacheHeader,
+    channel: z.enum(MANIFEST_CHANNELS).optional(),
+    keyId: z.string().optional(),
+    rawSha256: z.string().refine(isValidSha256).optional(),
+    manifest: manifestV1Schema.optional(),
+  }),
+]);
+
 export class ArtifactStore {
   readonly rootDir: string;
   private readonly logger?: Logger;
   private readonly now: () => number;
+  private readonly pubkeys: readonly ManifestPublicKey[];
+  private snapshot?: Buffer;
+  private manifestSig?: Sig;
   private memoryCache: ManifestCacheState = emptyManifestCache();
 
   constructor(o: ArtifactStoreOptions) {
     this.rootDir = o.rootDir;
+    this.pubkeys = o.pubkeys ?? PINNED_MANIFEST_PUBKEYS;
     this.logger = o.logger;
     this.now = o.now ?? Date.now;
   }
@@ -147,120 +189,149 @@ export class ArtifactStore {
     if (bytes.byteLength > MAX_ARTIFACT_BYTES) {
       throw new Error(`artifact ${filename} exceeds ${MAX_ARTIFACT_BYTES} bytes`);
     }
-    const check = verifyArtifactDigest(bytes, expected);
-    if (!check.ok) throw new Error(`artifact ${filename} digest refused: ${check.message}`);
-
     const dest = this.pathOf(namespace, filename);
-    const dir = join(this.rootDir, namespace);
-    await ensurePrivateDir(this.rootDir, 'artifact directory');
-    await ensurePrivateDir(dir, 'artifact directory');
+    // Verify and publish the same bytes across asynchronous file operations.
+    const payload = Buffer.from(bytes);
+    return withArtifactPaths([dest], undefined, async () => {
+      const check = verifyArtifactDigest(payload, expected);
+      if (!check.ok) throw new Error('artifact ' + filename + ' digest refused: ' + check.message);
 
-    const tmp = join(dir, `.tmp-${filename}-${randomBytes(6).toString('hex')}`);
-    let fh: FileHandle | undefined;
-    try {
-      fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-      let off = 0;
-      while (off < bytes.byteLength) {
-        const { bytesWritten } = await fh.write(bytes, off, bytes.byteLength - off);
-        if (bytesWritten <= 0) throw new Error(`short write for ${filename}`);
-        off += bytesWritten;
+      const dir = join(this.rootDir, namespace);
+      await ensurePrivateDir(this.rootDir, 'artifact directory');
+      await ensurePrivateDir(dir, 'artifact directory');
+
+      const tmp = join(dir, `.tmp-${filename}-${randomBytes(6).toString('hex')}`);
+      let fh: FileHandle | undefined;
+      try {
+        fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+        let off = 0;
+        while (off < payload.byteLength) {
+          const { bytesWritten } = await fh.write(payload, off, payload.byteLength - off);
+          if (bytesWritten <= 0) throw new Error(`short write for ${filename}`);
+          off += bytesWritten;
+        }
+        await fh.sync();
+        await fh.close();
+        fh = undefined;
+        if (process.platform !== 'win32') await chmod(tmp, 0o600);
+        const t = new Date(this.now());
+        await utimes(tmp, t, t).catch(() => {});
+        await rename(tmp, dest);
+      } finally {
+        if (fh) await fh.close().catch(() => {});
+        await rm(tmp, { force: true }).catch(() => {});
       }
-      await fh.sync();
-      await fh.close();
-      fh = undefined;
-      if (process.platform !== 'win32') await chmod(tmp, 0o600);
-      const t = new Date(this.now());
-      await utimes(tmp, t, t).catch(() => {});
-      await rename(tmp, dest);
-    } finally {
-      if (fh) await fh.close().catch(() => {});
-      await rm(tmp, { force: true }).catch(() => {});
-    }
 
-    return { path: dest, sha256: check.sha256, integrity: check.integrity, sizeBytes: bytes.byteLength };
+      return { path: dest, sha256: check.sha256, integrity: check.integrity, sizeBytes: payload.byteLength };
+    });
   }
 
-  /** Reads a cached artifact, optionally verifying its digest and touching lastUsed on hit.
-   * Corrupt artifacts that fail digest verification are deleted and treated as a miss (null). */
+  private async directory(namespace: string) {
+    if (!(await lstat(this.rootDir)).isDirectory()) return false;
+    return (await lstat(join(this.rootDir, namespace))).isDirectory();
+  }
+
+  // Never turn an I/O error into evidence of corruption. Last-use touches
+  // belong to the descriptor we verified, even if the name is later reused.
   async get(namespace: string, filename: string, expected?: ExpectedDigest): Promise<Buffer | null> {
     const dest = this.pathOf(namespace, filename);
-    let buf: Buffer | null;
-    try {
-      buf = await readRegular(dest, MAX_ARTIFACT_BYTES);
-    } catch (e) {
-      this.logger?.(`artifacts: refusing ${namespace}/${filename}: ${(e as Error).message}`);
-      await rm(dest, { force: true }).catch(() => {});
-      return null;
-    }
-    if (!buf) return null;
-    if (expected) {
-      const check = verifyArtifactDigest(buf, expected);
-      if (!check.ok) {
-        this.logger?.(`artifacts: discarding corrupt ${namespace}/${filename}: ${check.message}`);
-        await rm(dest, { force: true }).catch(() => {});
+    return withArtifactPaths([dest], undefined, async () => {
+      let fh: FileHandle | undefined;
+      try {
+        if (!(await this.directory(namespace))) return null;
+        const opened = await openRegular(dest, { noFollow: true });
+        fh = opened.fh;
+        if (opened.stat.size > MAX_ARTIFACT_BYTES) return null;
+        const buf = await readHandleMax(fh, MAX_ARTIFACT_BYTES);
+        if (expected) {
+          const check = verifyArtifactDigest(buf, expected);
+          if (!check.ok) {
+            if (check.mismatch) {
+              await fh.close();
+              fh = undefined;
+              if ((await this.directory(namespace)) && sameArtifact(opened.stat, await lstat(dest))) await unlink(dest);
+            }
+            return null;
+          }
+        }
+        const t = new Date(this.now());
+        await fh.utimes(t, t).catch(() => {});
+        return buf;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.logger?.('artifacts: cannot read ' + namespace + '/' + filename);
         return null;
+      } finally {
+        await fh?.close().catch(() => {});
       }
-    }
-    const t = new Date(this.now());
-    await utimes(dest, t, t).catch(() => {});
-    return buf;
+    });
   }
 
-  /** Marks an existing artifact as recently used (updates atime/mtime). Returns true if present. */
   async touch(namespace: string, filename: string, nowMs = this.now()): Promise<boolean> {
     const dest = this.pathOf(namespace, filename);
-    try {
-      const st = await lstat(dest);
-      if (!st.isFile()) return false;
-      const t = new Date(nowMs);
-      await utimes(dest, t, t);
-      return true;
-    } catch {
-      return false;
-    }
+    return withArtifactPaths([dest], undefined, async () => {
+      try {
+        if (!(await this.directory(namespace))) return false;
+        const { fh } = await openRegular(dest, { noFollow: true });
+        try {
+          const t = new Date(nowMs);
+          await fh.utimes(t, t);
+          return true;
+        } finally {
+          await fh.close();
+        }
+      } catch {
+        return false;
+      }
+    });
   }
 
-  /** Checks whether a regular file exists at `<namespace>/<filename>` without modifying mtime. */
   async has(namespace: string, filename: string): Promise<boolean> {
     if (!this.rootDir) return false;
     const dest = this.pathOf(namespace, filename);
     try {
-      return (await lstat(dest)).isFile();
+      return (await this.directory(namespace)) && (await lstat(dest)).isFile();
     } catch {
       return false;
     }
   }
 
-  /** Removes a cached artifact if present. */
   async remove(namespace: string, filename: string): Promise<boolean> {
     if (!this.rootDir) return false;
     const dest = this.pathOf(namespace, filename);
-    try {
-      await lstat(dest);
-      await rm(dest, { force: true });
-      return true;
-    } catch {
-      return false;
-    }
+    return withArtifactPaths([dest], undefined, async () => {
+      try {
+        if (!(await this.directory(namespace)) || !(await lstat(dest)).isFile()) return false;
+        await unlink(dest);
+        return true;
+      } catch {
+        return false;
+      }
+    });
   }
 
   /** Removes cached artifact files older than maxAgeMs (default 14 days) that are not in keepSet.
    * keepSet entries may be either `<namespace>/<filename>` or bare `<filename>`.
    * Never removes `manifest-cache.json`. */
-  async pruneUnused(maxAgeMs = DEFAULT_RETENTION_MS, keepSet: ReadonlySet<string> = new Set(), nowMs = this.now()): Promise<PruneResult> {
+  async pruneUnused(
+    maxAgeMs = DEFAULT_RETENTION_MS,
+    keepSet: ReadonlySet<string> = new Set(),
+    nowMs = this.now(),
+    current: () => boolean = () => true,
+  ): Promise<PruneResult> {
     const removed: string[] = [];
     const kept: string[] = [];
     if (!this.rootDir) return { removed, kept };
 
     let topEntries: string[];
     try {
+      if (!(await lstat(this.rootDir)).isDirectory()) return { removed, kept };
       topEntries = await readdir(this.rootDir);
     } catch {
       return { removed, kept };
     }
 
     for (const ns of topEntries) {
-      if (ns === MANIFEST_CACHE_FILE || ns.startsWith('.')) continue;
+      if (!isSafeNamespace(ns)) continue;
       const nsDir = join(this.rootDir, ns);
       let nsStat;
       try {
@@ -288,88 +359,120 @@ export class ArtifactStore {
         }
         if (!st.isFile()) continue;
 
-        const ageMs = nowMs - st.mtimeMs;
-        // Clean up orphaned temporary files older than 1 hour.
-        if (file.startsWith('.tmp-')) {
-          if (ageMs > 60 * 60 * 1000) {
-            await rm(full, { force: true }).catch(() => {});
-            removed.push(rel);
-          }
-          continue;
-        }
-
-        if (keepSet.has(rel) || keepSet.has(file) || ageMs <= maxAgeMs) {
+        const temporary = /^\.tmp-.+-[a-f0-9]{12}$/.test(file);
+        if (!temporary && !isSafeFilename(file)) continue;
+        const limit = temporary ? 60 * 60_000 : maxAgeMs;
+        const protectedFile = () => keepSet.has(rel) || keepSet.has(file);
+        if (!Number.isFinite(limit) || nowMs - st.mtimeMs <= limit || protectedFile() || artifactBusy(full)) {
           kept.push(rel);
           continue;
         }
-        await rm(full, { force: true }).catch(() => {});
-        removed.push(rel);
+        try {
+          const deleted = await withArtifactPaths([full], undefined, async () => {
+            if (!(await this.directory(ns))) return false;
+            const parent = await lstat(nsDir);
+            if (parent.dev !== nsStat.dev || parent.ino !== nsStat.ino) return false;
+            const last = await lstat(full);
+            if (!last.isFile() || !sameArtifact(st, last) || protectedFile() || !current()) return false;
+            await unlink(full);
+            return true;
+          });
+          (deleted ? removed : kept).push(rel);
+        } catch {
+          kept.push(rel);
+        }
       }
     }
 
     return { removed, kept };
   }
 
-  /** Reads manifest-cache.json (0600), returning a safe default `{ version: 1, lastSeq: 0 }`
-   * when absent or unreadable. */
+  // Cache the verification result only for byte-identical files. A new
+  // store always verifies against this build's non-retired signing keys.
   readManifestCache(): ManifestCacheState {
-    if (!this.rootDir) return this.memoryCache;
-    const p = this.manifestCachePath;
+    if (!this.rootDir) return structuredClone(this.memoryCache);
+    const invalid = (): ManifestCacheState => {
+      this.manifestSig = undefined;
+      return { version: 1, lastSeq: this.memoryCache.lastSeq, issue: 'invalid' };
+    };
     try {
-      const { data } = readUserFile(p);
-      if (data === null) return emptyManifestCache();
-      const raw = JSON.parse(data.toString('utf8')) as Partial<ManifestCacheState>;
-      if (raw.version !== MANIFEST_VERSION || typeof raw.lastSeq !== 'number' || !Number.isSafeInteger(raw.lastSeq) || raw.lastSeq < 0) {
-        this.logger?.(`artifacts: ignoring invalid ${MANIFEST_CACHE_FILE}`);
+      const dir = lstatSync(this.rootDir, { throwIfNoEntry: false });
+      if (dir && !dir.isDirectory()) return invalid();
+      const loaded = dir
+        ? readUserFile(this.manifestCachePath, { private: true, maxBytes: 4 * MAX_MANIFEST_BYTES })
+        : { data: null, sig: missing };
+      const data = loaded.data;
+      if (!data) {
+        if (this.memoryCache.lastSeq) return invalid();
+        this.manifestSig = loaded.sig;
         return emptyManifestCache();
       }
-      const channel =
-        typeof raw.channel === 'string' && (MANIFEST_CHANNELS as readonly string[]).includes(raw.channel)
-          ? (raw.channel as ManifestChannel)
-          : undefined;
-      return {
+      if (this.snapshot?.equals(data)) {
+        this.manifestSig = loaded.sig;
+        return structuredClone(this.memoryCache);
+      }
+      const raw = cacheSchema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)));
+      if (raw.lastSeq < this.memoryCache.lastSeq) return invalid();
+      const base: ManifestCacheState = {
         version: MANIFEST_VERSION,
         lastSeq: raw.lastSeq,
-        ...(channel ? { channel } : {}),
         ...(typeof raw.checkedAt === 'string' ? { checkedAt: raw.checkedAt } : {}),
-        ...(typeof raw.keyId === 'string' ? { keyId: raw.keyId } : {}),
-        ...(typeof raw.rawSha256 === 'string' && isValidSha256(raw.rawSha256) ? { rawSha256: raw.rawSha256 } : {}),
-        ...(raw.manifest && typeof raw.manifest === 'object' ? { manifest: raw.manifest } : {}),
       };
-    } catch (e) {
-      this.logger?.(`artifacts: reading ${MANIFEST_CACHE_FILE}: ${(e as Error).message}`);
-      return emptyManifestCache();
+      let state: ManifestCacheState;
+      if (!('bytes' in raw)) {
+        // Older releases retained only parsed JSON. Its sequence is a
+        // floor for the next signed check, never a source of active pins.
+        if (raw.manifest && (raw.manifest.seq !== raw.lastSeq || (raw.channel && raw.channel !== raw.manifest.channel))) return invalid();
+        state = raw.lastSeq ? { ...base, issue: 'unverified' } : base;
+      } else {
+        const bytes = Buffer.from(raw.bytes, 'base64');
+        if (bytes.toString('base64') !== raw.bytes || sha256Hex(bytes) !== raw.rawSha256) return invalid();
+        // Expiry affects activation, not the persisted anti-downgrade floor.
+        const result = verifySignedManifest(bytes, raw.signature, this.pubkeys, { now: Number.NEGATIVE_INFINITY });
+        if (!result.ok) {
+          if (result.code !== 'manifest_untrusted' || this.pubkeys.some((k) => k.id === raw.keyId && !k.retired)) return invalid();
+          state = { ...base, issue: 'unverified' };
+        } else {
+          if (result.manifest.seq !== raw.lastSeq || result.manifest.channel !== raw.channel) return invalid();
+          state = {
+            ...base,
+            channel: result.manifest.channel,
+            keyId: result.keyId,
+            rawSha256: result.rawSha256,
+            manifest: result.manifest,
+          };
+        }
+      }
+      this.snapshot = data;
+      this.manifestSig = loaded.sig;
+      this.memoryCache = state;
+      return structuredClone(state);
+    } catch {
+      return invalid();
     }
   }
 
-  /** Atomically writes manifest-cache.json (mode 0600 in 0700 dir).
-   * Enforces monotonic anti-downgrade: refuses lowering lastSeq below the persisted value. */
-  writeManifestCache(next: ManifestCacheState): void {
-    const cur = this.readManifestCache();
-    if (next.lastSeq < cur.lastSeq) {
-      throw new Error(`manifest cache anti-downgrade refusal: seq ${next.lastSeq} < ${cur.lastSeq}`);
+  /** Only an authenticated payload can advance the sequence or replace pins. */
+  acceptManifest(rawJson: Buffer, signature: string, expectedChannel?: ManifestChannel) {
+    const current = this.readManifestCache();
+    if (current.issue === 'invalid') throw new Fail('manifest_cache_invalid', 409);
+    const now = this.now();
+    const result = verifySignedManifest(rawJson, signature, this.pubkeys, { now, lastSeq: current.lastSeq, expectedChannel });
+    if (!result.ok) throw new Fail(result.code, 422, result.message);
+    const { manifest, keyId, rawSha256 } = result;
+    const checkedAt = new Date(now).toISOString();
+    const header = { version: MANIFEST_VERSION, lastSeq: manifest.seq, channel: manifest.channel, keyId, rawSha256, checkedAt };
+    if (this.rootDir) {
+      ensurePrivateDirSync(this.rootDir, 'artifact directory');
+      const data = Buffer.from(JSON.stringify({ ...header, bytes: rawJson.toString('base64'), signature }) + '\n');
+      this.manifestSig = writeUserFile(this.manifestCachePath, data, {
+        expected: this.manifestSig ?? missing,
+        private: true,
+        changed: () => new Fail('manifest_cache_changed', 409, 'manifest cache changed on disk'),
+      });
+      this.snapshot = data;
     }
-    const clean: ManifestCacheState = {
-      version: MANIFEST_VERSION,
-      lastSeq: next.lastSeq,
-      ...(next.channel ? { channel: next.channel } : {}),
-      ...(next.checkedAt ? { checkedAt: next.checkedAt } : {}),
-      ...(next.keyId ? { keyId: next.keyId } : {}),
-      ...(next.rawSha256 ? { rawSha256: next.rawSha256 } : {}),
-      ...(next.manifest ? { manifest: next.manifest } : {}),
-    };
-    if (!this.rootDir) {
-      this.memoryCache = clean;
-      return;
-    }
-    writeUserFile(this.manifestCachePath, JSON.stringify(clean, null, 2) + '\n');
-  }
-
-  /** Updates only checkedAt in manifest-cache.json without altering lastSeq or manifest. */
-  recordCheckedAt(iso = new Date(this.now()).toISOString()): ManifestCacheState {
-    const cur = this.readManifestCache();
-    const next: ManifestCacheState = { ...cur, checkedAt: iso };
-    this.writeManifestCache(next);
-    return next;
+    this.memoryCache = { ...header, manifest: structuredClone(manifest) };
+    return { manifest, keyId, checkedAt };
   }
 }

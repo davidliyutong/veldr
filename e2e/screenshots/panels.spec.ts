@@ -2,7 +2,7 @@ import { expect, type Page } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from '../harness/fixtures';
-import { terminalOfPane } from '../harness/ui';
+import { renameLocalMachine, terminalOfPane } from '../harness/ui';
 import { DEMO_NOW } from './demo';
 import { capture, installMonitorData, installUsageData, newTerminal, prepare, showPanel } from './support';
 import { wants } from './manifest';
@@ -49,7 +49,7 @@ test.describe('on the demo clock', () => {
   await panel.locator('input[type=password]').nth(0).fill(PASSPHRASE);
   await panel.locator('input[type=password]').nth(1).fill(PASSPHRASE);
   await panel.locator('.vault-gate button.primary').click();
-  await expect(panel.locator('[data-vault-gate="session"]')).toBeVisible();
+  await expect(panel.locator('[data-vault-gate="unlocked"]')).toBeVisible();
   for (const [name, value, description] of [
     ['HF_TOKEN', 'demo-only-not-a-token', 'Model registry on gpu-server'],
     ['DATABASE_URL', 'postgres://demo.invalid/nanogpt', 'Training metrics database'],
@@ -73,26 +73,26 @@ test.describe('on the demo clock', () => {
     async () => {
       const shown = app.locator('.pane .vault');
       const gate = shown.locator('[data-vault-gate="locked"]');
-      const session = shown.locator('[data-vault-gate="session"]');
+      const unlocked = shown.locator('[data-vault-gate="unlocked"]');
       // After the language's reload the pane draws its vault's state some
       // moments later: locked (the gate's bar) or unlocked, never neither.
-      await expect(gate.or(session).first()).toBeVisible();
+      await expect(gate.or(unlocked).first()).toBeVisible();
       if (await gate.isVisible()) {
         await gate.locator('input[type=password]').fill(PASSPHRASE);
         await gate.locator('button.primary').click();
       }
-      await expect(session).toBeVisible();
+      await expect(unlocked).toBeVisible();
       await expect(gate).toHaveCount(0);
       await expect(shown.locator('.vault-list')).toContainText('DATABASE_URL');
       await expect(shown.locator('.vault-list')).not.toContainText('demo-only-not-a-token');
     },
     true,
-    '.pane .vault [data-vault-gate="session"]',
+    '.pane .vault [data-vault-gate="unlocked"]',
   );
 });
 
 (wants('monitor') ? test : test.skip)('system monitor screenshot', async ({ app, instance, remoteClient }) => {
-  await instance.api('PUT', '/api/m/local/label', { label: 'gpu-server' });
+  await renameLocalMachine(instance, 'gpu-server');
   await installMonitorData(app);
   await openInPane(app, 'monitor');
   await expect(app.locator('.monitor-tm')).toContainText('python');
@@ -116,26 +116,18 @@ test.describe('on the demo clock', () => {
   });
 });
 
-(wants('security') ? test : test.skip)('access control security screenshot', async ({ app, instance, remoteClient }) => {
-  // Populate fixed demo users, resource tags, and tag-based grants for Feature 08.
-  await instance.api('POST', '/api/access/users', { id: 'ada', name: 'Ada Research', defaultLevel: 'operate' });
-  await instance.api('POST', '/api/access/users', { id: 'observer', name: 'Read-only Observer', defaultLevel: 'view' });
-  await instance.api('PUT', '/api/access/tags', { kind: 'machine', resourceId: 'local', tags: ['gpu', 'training'] });
-  await instance.api('PUT', '/api/access/grants', { subject: 'ada', tag: 'machine:gpu', level: 'operate' });
-  await instance.api('PUT', '/api/access/grants', { subject: 'observer', tag: '*', level: 'view' });
-
-  const openAccess = async () => {
+(wants('security') ? test : test.skip)('paired devices screenshot', async ({ app, remoteClient }) => {
+  const openDevices = async () => {
     const dialog = await openSettings(app);
     await dialog
       .locator('.settings-nav button')
       .filter({ hasText: /^(?:Remote Access|远程访问)$/ })
       .click();
-    await dialog.locator('[role="tab"][data-value="access"]').click();
-    await expect(dialog).toContainText('Ada Research');
-    await expect(dialog).toContainText('Read-only Observer');
+    await dialog.locator('[role="tab"][data-value="devices"]').click();
+    await expect(dialog.locator('[data-table="devices"] [data-sel-id]').first()).toBeVisible();
   };
-  await openAccess();
-  await capture(app, remoteClient.desktop, 'security', openAccess);
+  await openDevices();
+  await capture(app, remoteClient.desktop, 'security', openDevices);
 });
 
 (wants('formula') ? test : test.skip)('terminal formula screenshot', async ({ app, instance, remoteClient, term }) => {

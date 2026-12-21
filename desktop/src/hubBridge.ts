@@ -13,7 +13,7 @@
 // (the answer an untracked view gets), and it hears takeover events of its
 // own views only. A hub never sees, reads, drives, locks or unlocks a view of
 // another hub's window, the local hub's included.
-import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse } from '../../backend/hosts/desktop/bridge';
+import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse } from '../../backend/hosts/desktop/control';
 import {
   normalizeCdpAction,
   type BrowserCdpController,
@@ -24,15 +24,8 @@ import {
 } from './browserCdp';
 import type { BrowserExtractor } from './browserExtractor';
 
-export const BROWSER_RPC_METHODS = {
-  list: 'browser.list',
-  read: 'browser.read',
-  act: 'browser.act',
-  takeover: 'browser.takeover',
-  reauthorize: 'browser.reauthorize',
-  takeoverStatus: 'browser.takeoverStatus',
-  cancel: 'browser.cancel',
-} as const;
+import { BROWSER_RPC_METHODS } from './browserRpcMethods';
+export { BROWSER_RPC_METHODS };
 
 export const BROWSER_TAKEOVER_EVENT = 'browser.takeover';
 const MAX_INFLIGHT_RPCS = 32;

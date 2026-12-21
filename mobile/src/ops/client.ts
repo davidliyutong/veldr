@@ -1,30 +1,29 @@
-// Mobile Operations Client with:
-//   1. Strict versioned mobile v1 allowlist enforcement (`assertAllowedMobileOp`)
-//   2. Separate bounded queues for `control` commands, `terminal` inputs and
-//      `poll` transcript pages (whose long poll waits seconds for the next),
-//      each with a bounded number of operations in flight; an operation
-//      given an AbortSignal leaves its queue, or the link, when it aborts
-//   3. Reconnect Safety Invariant (PLAN.md §8.4):
-//        On disconnect, EVERY in-flight (and unsent queued) approval, chat submission,
-//        or terminal input whose outcome is unknown transitions to `uncertain` state
-//        and is NEVER automatically resent on reconnect. Only explicit user action
-//        (`explicitlyResendUncertain` or `dismissUncertain`) can resolve it.
-//
-// Operations reach the Hub through a MobileOpLink (`./hubLink.ts`: the Hub's
-// own routes over the phone's hublink session).
+// @state mobile-actions | Connected hub and action id | disconnect or hub change | isolate uncertain actions for user review | explicit dismissal or confirmed outcome only | Hub acknowledgements and local user intent
+// @state-input mobile-sessions | Loading and reserving reviews requires the current pairing and stored row
+// Queue admission and execution are separate. A write that left this phone
+// can only be resolved by a Hub receipt or explicit review. Reconnecting
+// never replays it. Operation metadata comes from ./table.ts.
 
+import { utf8Length } from '@workspace/client-core/bytes';
 import type { UncertainActionRecord } from '../storage/idb.ts';
+import { PromptReceipts } from './promptReceipts.ts';
+import { HubOpError, type MobileOpEvent, type MobileOpLink } from './hubTypes.ts';
+import { BoundedQueue, BoundedQueueFullError, type BoundedQueueStats, type QueueOverflowPolicy } from './queues.ts';
 import {
   MOBILE_OP_SET_VERSION,
-  assertAllowedMobileOp,
-  mutatingCategoryOf,
+  MOBILE_OP_TABLE,
+  isMobileOp,
   queueKindOf,
-  type MobileAllowedOp,
+  inferUncertainOp,
+  terminalPayload,
+  type EmptyParamOp,
+  type MobileOpName,
   type MobileMutatingCategory,
+  type MobileOpParams,
   type MobileQueueKind,
-} from './allowlist.ts';
-import { HubOpError, type MobileOpEvent, type MobileOpLink } from './hubLink.ts';
-import { BoundedQueue, type BoundedQueueStats, type QueueOverflowPolicy } from './queues.ts';
+} from './table.ts';
+
+export { terminalPayload };
 
 export const DEFAULT_CONTROL_QUEUE_MAX_ITEMS = 64;
 export const DEFAULT_CONTROL_QUEUE_MAX_BYTES = 256 * 1024;
@@ -51,20 +50,44 @@ export interface MobileWireReply {
 
 export type MobileWireEvent = MobileOpEvent;
 
-export type ActionOutcomeState = 'queued' | 'in_flight' | 'acked' | 'failed' | 'uncertain';
+type ActionStatus =
+  | { state: 'queued'; sentAt?: never; settledAt?: never; error?: never }
+  | { state: 'in_flight'; sentAt: number; settledAt?: never; error?: never }
+  | { state: 'acked'; sentAt: number; settledAt: number; error?: never }
+  | { state: 'uncertain'; category: MobileMutatingCategory; sentAt: number; settledAt: number; error?: never }
+  | { state: 'failed'; sentAt?: number; settledAt: number; error: string };
 
-export interface TrackedAction {
+export type TrackedAction = Readonly<ActionStatus> & {
   readonly id: string;
-  readonly op: MobileAllowedOp;
+  readonly op: MobileOpName;
   readonly category: MobileMutatingCategory | null;
   readonly targetId: string;
   readonly summary: string;
   readonly params: Record<string, unknown>;
   readonly createdAt: number;
-  state: ActionOutcomeState;
-  sentAt?: number;
-  settledAt?: number;
-  error?: string;
+};
+
+// Keep the handle's action object live for callers that retained it. A
+// transition only adds timestamps and a final failure may also add a code.
+function advance(action: TrackedAction, next: Exclude<ActionStatus, { state: 'queued' }>) {
+  Object.assign(action, next);
+}
+
+export interface MobileInvokeMeta {
+  readonly targetId?: string;
+  readonly summary?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface MobileOpHandle {
+  readonly action: TrackedAction;
+  readonly promise: Promise<MobileWireReply>;
+}
+
+interface ReviewReservation {
+  readonly markerId: string;
+  restore(): Promise<boolean>;
+  settle(successor?: string): Promise<boolean>;
 }
 
 export interface MobileOpsClientOptions {
@@ -78,16 +101,20 @@ export interface MobileOpsClientOptions {
   readonly terminalMaxInFlight?: number;
   readonly pollMaxInFlight?: number;
   readonly now?: () => number;
+  readonly onReviewStorageError?: () => void;
+  readonly reserveReview?: (item: UncertainActionRecord) => Promise<ReviewReservation | undefined>;
+  readonly persistReviews?: (
+    items: readonly UncertainActionRecord[],
+    previous: readonly UncertainActionRecord[],
+  ) => Promise<ReadonlySet<string>>;
   readonly initialUncertain?: readonly UncertainActionRecord[];
   readonly onUncertainChange?: (items: readonly UncertainActionRecord[]) => void;
   readonly onEvent?: (event: MobileWireEvent) => void;
 }
 
-type QueueKind = MobileQueueKind;
-
 interface OutboundEntry {
   readonly action: TrackedAction;
-  readonly queue: QueueKind;
+  readonly queue: MobileQueueKind;
   readonly resolve: (reply: MobileWireReply) => void;
   readonly reject: (err: Error) => void;
   /** Ends a read the caller no longer waits for. */
@@ -117,63 +144,59 @@ export class MobileActionUncertainError extends Error {
   }
 }
 
-function inferUncertainOp(item: UncertainActionRecord): MobileAllowedOp {
-  if (item.kind === 'chat') return 'chat.send';
-  if (item.kind === 'terminal') return 'terminal.input';
-  if (item.kind === 'session') return 'agents.choose';
-  if (typeof item.payload.questionId === 'string') return 'chat.answer';
-  return item.payload.decision === 'deny' ? 'chat.deny' : 'chat.approve';
-}
-
-/** A terminal's input as an operation carries it: text when it is UTF-8,
- * else its bytes in base64. */
-export function terminalPayload(data: string | Uint8Array): { readonly data: string } | { readonly bytes: string } {
-  if (typeof data === 'string') return { data };
-  try {
-    return { data: new TextDecoder('utf-8', { fatal: true }).decode(data) };
-  } catch {
-    let bin = '';
-    for (let i = 0; i < data.length; i += 0x8000) bin += String.fromCharCode(...data.subarray(i, i + 0x8000));
-    return { bytes: btoa(bin) };
-  }
-}
-
-/** How a terminal's input reads in the list of actions of unknown outcome:
- * its text with control characters in caret notation (^C, ^[ for Esc). */
-function inputSummary(p: { readonly data: string } | { readonly bytes: string }): string {
-  if (!('data' in p)) return `⟨${Math.floor((p.bytes.length * 3) / 4)} B⟩`;
-  let out = '';
-  for (const ch of p.data) {
-    const c = ch.codePointAt(0)!;
-    out += ch === '\r' || ch === '\n' ? '↵' : c < 0x20 ? `^${String.fromCharCode(c + 64)}` : c === 0x7f ? '^?' : ch;
-    if (out.length >= 64) break;
-  }
-  return out.slice(0, 64);
+// One visit to a pairing owns its reads, writes, receipts and Undo actions.
+// A previous visit's pending storage operation must not block the next one.
+type ReviewRead = { kind: 'hydrate'; touched: Set<string> } | { kind: 'refresh' };
+function reviewScope(items: readonly UncertainActionRecord[] = []) {
+  return {
+    rows: new Map(items.map((item) => [item.id, item])),
+    published: items,
+    retryMarkers: new Set<string>(),
+    receipts: new PromptReceipts(),
+    read: undefined as ReviewRead | undefined,
+    writing: 0,
+    storageFailed: false,
+  };
 }
 
 export class MobileOpsClient {
   private readonly controlQueue: BoundedQueue<OutboundEntry>;
   private readonly terminalQueue: BoundedQueue<OutboundEntry>;
   private readonly pollQueue: BoundedQueue<OutboundEntry>;
-  private readonly maxInFlight: Readonly<Record<QueueKind, number>>;
+  private readonly maxInFlight: Readonly<Record<MobileQueueKind, number>>;
   private readonly now: () => number;
+  private readonly onReviewStorageError?: () => void;
+  private reviews = reviewScope();
+  private readonly reserveReview?: MobileOpsClientOptions['reserveReview'];
+  private readonly persistReviews?: MobileOpsClientOptions['persistReviews'];
   private readonly onUncertainChange?: (items: readonly UncertainActionRecord[]) => void;
   private readonly onEvent?: (event: MobileWireEvent) => void;
 
   private link: MobileOpLink | null = null;
+  private linkId = Symbol();
+
+  /** A batch, clipboard read or Undo must never continue onto a replacement
+   * connection, even if the client has already reconnected by the next tick. */
+  get connectionId(): symbol | null {
+    return this.link ? this.linkId : null;
+  }
+  /** Stays stable during a disconnection so a view can keep its last
+   * result and explain a lost reply. Never use it to authorize a send. */
+  get lastConnectionId(): symbol {
+    return this.linkId;
+  }
+  readonly pageId = crypto.randomUUID();
   private seq = 0;
   private readonly eventFns = new Set<(event: MobileWireEvent) => void>();
   private readonly connectionFns = new Set<(up: boolean) => void>();
 
   private readonly inFlight = new Map<string, OutboundEntry>();
-  private readonly uncertain = new Map<string, UncertainActionRecord>();
-  private readonly uncertainMeta = new Map<string, { readonly op: MobileAllowedOp }>();
-  /** Counts the sets replaced (another Hub's): an Undo of an earlier set puts nothing back. */
-  private uncertainGeneration = 0;
-
   constructor(opts?: MobileOpsClientOptions) {
     this.now = opts?.now ?? (() => Date.now());
     this.onUncertainChange = opts?.onUncertainChange;
+    this.persistReviews = opts?.persistReviews;
+    this.reserveReview = opts?.reserveReview;
+    this.onReviewStorageError = opts?.onReviewStorageError;
     this.onEvent = opts?.onEvent;
     this.maxInFlight = {
       control: Math.max(1, opts?.controlMaxInFlight ?? DEFAULT_CONTROL_MAX_IN_FLIGHT),
@@ -202,12 +225,7 @@ export class MobileOpsClient {
       overflowPolicy: 'reject',
     });
 
-    if (opts?.initialUncertain) {
-      for (const item of opts.initialUncertain) {
-        this.uncertain.set(item.id, item);
-        this.uncertainMeta.set(item.id, { op: inferUncertainOp(item) });
-      }
-    }
+    if (opts?.initialUncertain) this.replaceUncertainActions(opts.initialUncertain);
   }
 
   get connected(): boolean {
@@ -221,8 +239,7 @@ export class MobileOpsClient {
     return () => void this.eventFns.delete(fn);
   }
 
-  /** Calls fn when a session's link is attached (true) or ends (false),
-   * before what was in flight on it fails; returns the stop. */
+  /** A lost link's operations settle before disconnect listeners can attach another. */
   onConnection(fn: (up: boolean) => void): () => void {
     this.connectionFns.add(fn);
     return () => void this.connectionFns.delete(fn);
@@ -241,7 +258,7 @@ export class MobileOpsClient {
   }
 
   /** The operations of a queue the link carries now. */
-  inFlightOf(kind: QueueKind): number {
+  inFlightOf(kind: MobileQueueKind): number {
     let n = 0;
     for (const e of this.inFlight.values()) if (e.queue === kind) n++;
     return n;
@@ -253,7 +270,7 @@ export class MobileOpsClient {
 
   /** Returns all unknown-outcome mutating actions waiting for explicit user resolution. */
   getUncertainActions(): UncertainActionRecord[] {
-    return [...this.uncertain.values()].sort((a, b) => a.sentAt - b.sentAt);
+    return [...this.reviews.rows.values()].sort((a, b) => a.sentAt - b.sentAt);
   }
 
   /**
@@ -263,13 +280,75 @@ export class MobileOpsClient {
    * records across `(accountId, hubId)` boundaries.
    */
   replaceUncertainActions(items: readonly UncertainActionRecord[]): void {
-    this.uncertainGeneration++;
-    this.uncertain.clear();
-    this.uncertainMeta.clear();
-    for (const item of items) {
-      this.uncertain.set(item.id, item);
-      this.uncertainMeta.set(item.id, { op: inferUncertainOp(item) });
+    this.reviews = reviewScope(items);
+  }
+
+  /** Merge a delayed read only into the namespace that began it. Locally
+   * submitted or dismissed rows take precedence over that earlier snapshot. */
+  beginReviewLoad() {
+    const owner = this.reviews;
+    const request: ReviewRead = { kind: 'hydrate', touched: new Set(owner.rows.keys()) };
+    owner.read = request;
+    return (items: readonly UncertainActionRecord[]) => {
+      if (this.reviews !== owner || owner.read !== request) return;
+      owner.read = undefined;
+      for (const item of items) if (!request.touched.has(item.id)) owner.rows.set(item.id, item);
+      owner.published = this.getUncertainActions();
+      this.reconcileReceipts();
+      return owner.published;
+    };
+  }
+
+  /** Reconcile on return from another page. A load cannot overtake a
+   * local edit, a newer load or a namespace change. Matching terminal
+   * markers must keep this page's in-memory input for explicit review. */
+  async refreshReviews(read: () => Promise<readonly UncertainActionRecord[]>) {
+    const owner = this.reviews;
+    if (owner.read?.kind === 'hydrate' || owner.writing || owner.storageFailed) return;
+    const request: ReviewRead = { kind: 'refresh' };
+    owner.read = request;
+    // A retry already shown as sending here leaves a crash marker for other
+    // pages. The read may return that marker after its receipt has arrived.
+    const ownMarkers = new Set(owner.retryMarkers);
+    const current = () => this.reviews === owner && owner.read === request;
+    let items: readonly UncertainActionRecord[];
+    try {
+      items = await read();
+      if (!current()) return;
+    } catch {
+      if (current()) this.onReviewStorageError?.();
+      return;
+    } finally {
+      if (owner.read === request) owner.read = undefined;
     }
+    const incoming = new Set(items.map((item) => item.id));
+    for (const id of owner.rows.keys()) if (!incoming.has(id)) owner.rows.delete(id);
+    for (const item of items) {
+      if (ownMarkers.has(item.id)) continue;
+      const local = owner.rows.get(item.id);
+      if (
+        local &&
+        local.reviewOnly === item.reviewOnly &&
+        local.kind === item.kind &&
+        local.sentAt === item.sentAt &&
+        local.targetId === item.targetId
+      )
+        continue;
+      owner.rows.set(item.id, item);
+    }
+    owner.published = this.getUncertainActions();
+    if (!this.reconcileReceipts()) this.onUncertainChange?.(owner.published);
+  }
+
+  private reconcileReceipts() {
+    let changed = false;
+    for (const [id, item] of this.reviews.rows) {
+      if (!this.reviews.receipts.resolves(item)) continue;
+      this.reviews.rows.delete(id);
+      changed = true;
+    }
+    if (changed) this.emitUncertain();
+    return changed;
   }
 
   /**
@@ -279,17 +358,31 @@ export class MobileOpsClient {
   attachLink(link: MobileOpLink): void {
     if (this.link === link) return;
     if (this.link) {
+      const previous = this.linkId;
       this.handleDisconnect('replaced_link');
+      // A disconnect listener may have installed a newer link already.
+      if (this.linkId !== previous) {
+        if (this.link !== link) link.close('replaced_link');
+        return;
+      }
     }
 
+    const generation = (this.linkId = Symbol());
     this.link = link;
     link.onEvent((ev) => {
-      if (this.link !== link) return;
-      this.onEvent?.(ev);
-      for (const fn of [...this.eventFns]) fn(ev);
+      if (this.link !== link || this.linkId !== generation) return;
+      if (this.reviews.receipts.observe(ev)) this.reconcileReceipts();
+      for (const fn of [this.onEvent, ...this.eventFns]) {
+        if (this.link !== link || this.linkId !== generation) break;
+        try {
+          fn?.(ev);
+        } catch {
+          console.warn('Mobile event listener failed');
+        }
+      }
     });
     link.onClose((reason) => {
-      if (this.link === link) {
+      if (this.link === link && this.linkId === generation) {
         this.handleDisconnect(reason);
       }
     });
@@ -297,7 +390,7 @@ export class MobileOpsClient {
     // Only actions queued while connecting can flush; uncertain actions are
     // strictly quarantined and NEVER flushed automatically.
     this.flushQueues();
-    for (const fn of [...this.connectionFns]) fn(true);
+    if (!this.retiring && this.link === link && this.linkId === generation) this.notifyConnection(true);
   }
 
   /** Detaches the current link and triggers reconnect-safety quarantine for in-flight mutating ops. */
@@ -317,38 +410,50 @@ export class MobileOpsClient {
     const settledAt = this.now();
     for (const queue of [this.controlQueue, this.terminalQueue, this.pollQueue]) {
       for (const entry of queue.drainAll()) {
-        entry.action.state = 'failed';
-        entry.action.error = reason;
-        entry.action.settledAt = settledAt;
-        entry.reject(new Error(`Dropped queued op (${reason})`));
+        this.reject(entry, reason, new Error(`Dropped queued op (${reason})`), settledAt);
       }
     }
   }
 
   /**
-   * Executes a mobile operation through the strict v1 allowlist and bounded queues.
-   * Rejects immediately with `MobileOpForbiddenError` for any disallowed op (files, vault,
-   * VS Code, GUI, generic HTTP forwarding, etc.).
+   * Strongly-typed entrypoint for permitted mobile v1 operations declared in
+   * `MOBILE_OP_TABLE`. Rejects unknown operations at compile time and at runtime.
    */
-  invoke(
-    rawOp: string,
-    params: Record<string, unknown> = {},
-    meta?: { readonly targetId?: string; readonly summary?: string; readonly signal?: AbortSignal },
-  ): { readonly action: TrackedAction; readonly promise: Promise<MobileWireReply> } {
-    const op = assertAllowedMobileOp(rawOp);
-    const signal = meta?.signal;
-    const category = mutatingCategoryOf(op);
-    const id = `mop_${++this.seq}_${this.now()}`;
-    const createdAt = this.now();
-    // What the operation weighs in its queue: its parameters as JSON.
-    const size = op.length + JSON.stringify(params).length;
+  call<K extends EmptyParamOp>(op: K, params?: MobileOpParams[K], meta?: MobileInvokeMeta): MobileOpHandle;
+  call<K extends Exclude<MobileOpName, EmptyParamOp>>(op: K, params: MobileOpParams[K], meta?: MobileInvokeMeta): MobileOpHandle;
+  call(op: MobileOpName, params: Record<string, unknown> = {}, meta?: MobileInvokeMeta): MobileOpHandle {
+    return this.invoke(op, params, meta);
+  }
 
+  invoke<K extends MobileOpName>(op: K, params: MobileOpParams[K], meta?: MobileInvokeMeta): MobileOpHandle;
+  invoke(rawOp: string, params?: Record<string, unknown>, meta?: MobileInvokeMeta): MobileOpHandle;
+  invoke(rawOp: string, params: Record<string, unknown> = {}, meta?: MobileInvokeMeta): MobileOpHandle {
+    const op = rawOp.trim();
+    if (!isMobileOp(op)) throw new HubOpError('unsupported_operation');
+    const spec = MOBILE_OP_TABLE[op];
+    const signal = meta?.signal;
+    const category = spec.mutating ?? null;
+    let id: string;
+    do id = `mop_${this.pageId}_${++this.seq}`;
+    while (this.reviews.rows.has(id));
+    // The command channel creates its own transient ID. Give every prompt
+    // a stable ID before dispatch, including side chats without a composer.
+    if (op === 'chat.send' && params.clientId === undefined) params = { ...params, clientId: id };
+    const createdAt = this.now();
+    // Bound the UTF-8 bytes held by the queue, before transport framing.
+    const size = utf8Length(op) + utf8Length(JSON.stringify(params));
+
+    const targetFromSpec = spec.targetKey !== undefined ? params[spec.targetKey] : undefined;
     const action: TrackedAction = {
       id,
       op,
       category,
-      targetId: meta?.targetId ?? String(params.chatId ?? params.terminal ?? params.approvalId ?? params.questionId ?? ''),
-      summary: meta?.summary ?? this.defaultSummary(op, params),
+      targetId:
+        meta?.targetId ??
+        (targetFromSpec !== undefined
+          ? String(targetFromSpec)
+          : String(params.chatId ?? params.terminal ?? params.approvalId ?? params.questionId ?? '')),
+      summary: meta?.summary ?? (spec.summary ? spec.summary(params) : op),
       params: { ...params },
       createdAt,
       state: 'queued',
@@ -362,28 +467,29 @@ export class MobileOpsClient {
     });
 
     const queueKind = queueKindOf(op);
+    const abort = () => this.abort(entry);
     const entry: OutboundEntry = {
       action,
       queue: queueKind,
-      resolve: resolveFn,
-      reject: rejectFn,
+      resolve(reply) {
+        signal?.removeEventListener('abort', abort);
+        resolveFn(reply);
+      },
+      reject(error) {
+        signal?.removeEventListener('abort', abort);
+        rejectFn(error);
+      },
       ...(signal ? { signal } : {}),
     };
 
     if (signal?.aborted) {
-      action.state = 'failed';
-      action.error = 'aborted';
-      rejectFn(new MobileOpAbortedError());
+      this.reject(entry, 'aborted', new MobileOpAbortedError(), createdAt);
       return { action, promise };
     }
     const queue = this.queueOf(queueKind);
     const { dropped } = queue.enqueue(entry, size);
-    for (const d of dropped) {
-      d.action.state = 'failed';
-      d.action.error = 'dropped_queue_overflow';
-      d.reject(new Error(`Dropped queued op ${d.action.id} due to queue overflow`));
-    }
-    signal?.addEventListener('abort', () => this.abort(entry), { once: true });
+    for (const d of dropped) this.reject(d, 'dropped_queue_overflow', new Error(`Dropped queued op ${d.action.id} due to queue overflow`));
+    signal?.addEventListener('abort', abort, { once: true });
 
     this.flushQueues();
     return { action, promise };
@@ -392,288 +498,30 @@ export class MobileOpsClient {
   /** Ends an operation its caller aborted: out of its queue, or off the
    * link (which tells the Hub to end it), its place given to the next. */
   private abort(entry: OutboundEntry): void {
-    const { action } = entry;
-    if (action.state === 'queued') {
+    const error = new MobileOpAbortedError();
+    if (entry.action.state === 'queued') {
       if (!this.queueOf(entry.queue).remove(entry)) return;
-    } else if (action.state === 'in_flight') {
-      if (this.inFlight.get(action.id) !== entry) return;
-      this.inFlight.delete(action.id);
+      this.reject(entry, error.code, error);
+    } else if (entry.action.state === 'in_flight') {
+      if (this.interrupt(entry, error.code, error)) this.emitUncertain();
     } else return;
-    action.state = 'failed';
-    action.error = 'aborted';
-    action.settledAt = this.now();
-    entry.reject(new MobileOpAbortedError());
     this.flushQueues();
   }
 
-  private queueOf(kind: QueueKind): BoundedQueue<OutboundEntry> {
+  private reject(entry: OutboundEntry, code: string, error: Error, settledAt = this.now()) {
+    advance(entry.action, { state: 'failed', error: code, settledAt });
+    entry.reject(error);
+  }
+
+  private queueOf(kind: MobileQueueKind): BoundedQueue<OutboundEntry> {
     return kind === 'terminal' ? this.terminalQueue : kind === 'poll' ? this.pollQueue : this.controlQueue;
-  }
-
-  // ---- Convenience typed v1 mobile operations ----
-
-  /** What the Hub tells of itself (GET /api/backend/config): its name (`hub_name`) among it. */
-  hubInfo() {
-    return this.invoke('hub.info', {});
-  }
-
-  listMachines() {
-    return this.invoke('machines.list', {});
-  }
-
-  listInbox(machineId?: string) {
-    return this.invoke('inbox.list', machineId ? { machineId } : {});
-  }
-
-  subscribeInbox() {
-    return this.invoke('inbox.subscribe', {});
-  }
-
-  /** Marks the chat seen up to seq (the sequence number of its last event shown). */
-  markInboxSeen(machineId: string, chatId: string, seq: number) {
-    return this.invoke('inbox.markSeen', { machineId, chatId, seq }, { targetId: chatId });
-  }
-
-  listChats(machineId: string) {
-    return this.invoke('chat.list', { machineId });
-  }
-
-  /** Reads one page of a chat's stored events, before or after a sequence
-   * number (GET …/p/chat/events): the way to its history that replays nothing. */
-  readChat(machineId: string, chatId: string, page: { readonly before?: number; readonly after?: number; readonly limit?: number }) {
-    return this.invoke(
-      'chat.read',
-      {
-        machineId,
-        chatId,
-        ...(page.before !== undefined ? { before: page.before } : { after: page.after ?? 0 }),
-        ...(page.limit !== undefined ? { limit: page.limit } : {}),
-      },
-      { targetId: chatId },
-    );
-  }
-
-  /** Attaches a chat for a view (named ref; by default, one per chat): after
-   * from, or cold, its last tail events or a window around a sequence number. */
-  subscribeChat(
-    machineId: string,
-    chatId: string,
-    opts?: { readonly from?: number; readonly tail?: number; readonly around?: number; readonly ref?: string },
-  ) {
-    return this.invoke(
-      'chat.subscribe',
-      {
-        machineId,
-        chatId,
-        ...(opts?.from !== undefined ? { from: opts.from } : {}),
-        ...(opts?.tail !== undefined ? { tail: opts.tail } : {}),
-        ...(opts?.around !== undefined ? { around: opts.around } : {}),
-        ...(opts?.ref !== undefined ? { ref: opts.ref } : {}),
-      },
-      { targetId: chatId },
-    );
-  }
-
-  unsubscribeChat(machineId: string, chatId: string, ref?: string) {
-    return this.invoke('chat.unsubscribe', { machineId, chatId, ...(ref !== undefined ? { ref } : {}) }, { targetId: chatId });
-  }
-
-  sendChatMessage(chatId: string, text: string, machineId: string, clientId?: string, delivery?: 'queue' | 'steer' | 'interrupt') {
-    return this.invoke(
-      'chat.send',
-      { machineId, chatId, text, ...(clientId ? { clientId } : {}), ...(delivery ? { delivery } : {}) },
-      { targetId: chatId, summary: text.slice(0, 80) },
-    );
-  }
-
-  /** Answers a permission: an option of it (optionId), else its allow or
-   * reject option; cancelled (a deny) cancels it. */
-  submitApproval(input: {
-    readonly machineId: string;
-    readonly chatId: string;
-    readonly approvalId: string;
-    readonly decision: 'approve' | 'deny';
-    readonly optionId?: string;
-    readonly cancelled?: boolean;
-    readonly summary?: string;
-  }) {
-    const op: MobileAllowedOp = input.decision === 'approve' ? 'chat.approve' : 'chat.deny';
-    return this.invoke(
-      op,
-      {
-        machineId: input.machineId,
-        chatId: input.chatId,
-        approvalId: input.approvalId,
-        ...(input.optionId ? { optionId: input.optionId } : {}),
-        ...(input.cancelled && op === 'chat.deny' ? { cancelled: true } : {}),
-      },
-      {
-        targetId: input.approvalId,
-        // Words for the user, or none (the page names the kind): never the request's id.
-        summary: input.summary ?? '',
-      },
-    );
-  }
-
-  answerQuestion(input: {
-    readonly machineId: string;
-    readonly chatId: string;
-    readonly questionId: string;
-    readonly answers?: Record<string, string[]>;
-    readonly cancelled?: boolean;
-    readonly summary?: string;
-  }) {
-    return this.invoke(
-      'chat.answer',
-      {
-        machineId: input.machineId,
-        chatId: input.chatId,
-        questionId: input.questionId,
-        ...(input.cancelled ? { cancelled: true } : { answers: input.answers ?? {} }),
-      },
-      {
-        targetId: input.questionId,
-        summary: input.summary ?? '',
-      },
-    );
-  }
-
-  /** Ends a chat's agent; the chat stays, closed (the next prompt resumes it). */
-  closeChat(machineId: string, chatId: string) {
-    return this.invoke('chat.close', { machineId, chatId }, { targetId: chatId });
-  }
-
-  /** Ends a terminal's program (its pane goes once a desktop sees it end).
-   * Ending one that ended already does nothing; never sent again by itself. */
-  killTerminal(machineId: string, terminal: string) {
-    return this.invoke('terminal.kill', { machineId, terminal }, { targetId: terminal });
-  }
-
-  /** Archives a chat, or (archived false) takes it back. */
-  archiveChat(machineId: string, chatId: string, archived = true) {
-    return this.invoke(archived ? 'chat.archive' : 'chat.unarchive', { machineId, chatId }, { targetId: chatId });
-  }
-
-  /** Opens a side chat of a chat (`/btw`): a chat of its own, forked by the
-   * agent from the chat's newest finished reply while the chat goes on. */
-  sideChat(machineId: string, chatId: string, title?: string) {
-    return this.invoke('chat.side', { machineId, chatId, ...(title ? { title } : {}) }, { targetId: chatId, summary: title ?? '' });
-  }
-
-  cancelChat(machineId: string, chatId: string) {
-    return this.invoke('chat.cancel', { machineId, chatId }, { targetId: chatId });
-  }
-
-  /** Sets a configuration option of the chat (its model, effort, mode). */
-  configureChat(machineId: string, chatId: string, config: string, value: string) {
-    return this.invoke('chat.configure', { machineId, chatId, config, value }, { targetId: chatId });
-  }
-
-  /** Withdraws a queued message before the agent took it. */
-  withdrawQueued(machineId: string, chatId: string, message: string) {
-    return this.invoke('chat.withdraw', { machineId, chatId, message }, { targetId: chatId });
-  }
-
-  /** Hands a queued message to the running turn (steer) or ends the turn for it (interrupt). */
-  steerQueued(machineId: string, chatId: string, message: string, delivery: 'steer' | 'interrupt' = 'steer') {
-    return this.invoke('chat.steer', { machineId, chatId, message, delivery }, { targetId: chatId });
-  }
-
-  compactChat(machineId: string, chatId: string, instructions?: string) {
-    return this.invoke('chat.compact', { machineId, chatId, ...(instructions ? { instructions } : {}) }, { targetId: chatId });
-  }
-
-  stopChatTask(machineId: string, chatId: string, task: string) {
-    return this.invoke('chat.stopTask', { machineId, chatId, task }, { targetId: chatId });
-  }
-
-  /** Follows machine m's terminals (their records and events) until unwatchTerminals. */
-  watchTerminals(machineId: string) {
-    return this.invoke('terminal.watch', { machineId });
-  }
-
-  unwatchTerminals(machineId: string) {
-    return this.invoke('terminal.unwatch', { machineId });
-  }
-
-  getLayout(machineId: string) {
-    return this.invoke('terminal.layout', { machineId });
-  }
-
-  listTerminals(machineId: string) {
-    return this.invoke('terminal.list', { machineId });
-  }
-
-  subscribeTerminal(
-    machineId: string,
-    terminal: string,
-    size?: { readonly cols: number; readonly rows: number; readonly history?: number },
-  ) {
-    return this.invoke('terminal.subscribe', { machineId, terminal, ...(size ?? {}) }, { targetId: terminal });
-  }
-
-  unsubscribeTerminal(machineId: string, terminal: string) {
-    return this.invoke('terminal.unsubscribe', { machineId, terminal }, { targetId: terminal });
-  }
-
-  resizeTerminal(machineId: string, terminal: string, cols: number, rows: number) {
-    return this.invoke('terminal.resize', { machineId, terminal, cols, rows }, { targetId: terminal });
-  }
-
-  focusTerminal(machineId: string, terminal: string, focused = true) {
-    return this.invoke('terminal.focus', { machineId, terminal, focused }, { targetId: terminal });
-  }
-
-  /** Types into a terminal: text, or the bytes a terminal view encoded
-   * (sent as text when they are UTF-8). */
-  sendTerminalInput(machineId: string, terminal: string, data: string | Uint8Array) {
-    const payload = terminalPayload(data);
-    return this.invoke('terminal.input', { machineId, terminal, ...payload }, { targetId: terminal, summary: inputSummary(payload) });
-  }
-
-  /** Reads a page of a coding agent's transcript on machine m (s: the
-   * route's `<kind>~<session>~<from>[~b]`), waiting up to wait ms for one
-   * not written yet (a long poll, in the poll queue); ended by signal. */
-  tailTranscript(machineId: string, s: string, wait: number, signal?: AbortSignal) {
-    return this.invoke(
-      'agents.tail',
-      { machineId, s, ...(wait > 0 ? { wait } : {}) },
-      { targetId: machineId, ...(signal ? { signal } : {}) },
-    );
-  }
-
-  /** Whether machine m has the transcript of session (of kind), run in cwd. */
-  resolveSession(machineId: string, kind: string, session: string, cwd?: string) {
-    return this.invoke('agents.resolve', { machineId, kind, session, ...(cwd ? { cwd } : {}) }, { targetId: session });
-  }
-
-  /** The sessions machine m offers for the agent in terminal. */
-  sessionCandidates(machineId: string, terminal: string, signal?: AbortSignal) {
-    return this.invoke('agents.candidates', { machineId, terminal }, { targetId: terminal, ...(signal ? { signal } : {}) });
-  }
-
-  /** The user's choice of the session of the agent in terminal ("": none of
-   * those offered). Its outcome unknown, it is never sent again by itself. */
-  chooseSession(machineId: string, terminal: string, session: string, summary?: string) {
-    return this.invoke('agents.choose', { machineId, terminal, session }, { targetId: terminal, summary: summary ?? '' });
-  }
-
-  /** The terminal's own answers to its program on stream s (automatic input). */
-  answerTerminal(machineId: string, terminal: string, s: number, bytes: Uint8Array) {
-    return this.invoke('terminal.answer', { machineId, terminal, s, ...terminalPayload(bytes) }, { targetId: terminal });
-  }
-
-  /** Acknowledges n bytes of stream s that the terminal's view drew. */
-  ackTerminal(machineId: string, terminal: string, s: number, n: number) {
-    return this.invoke('terminal.ack', { machineId, terminal, s, n }, { targetId: terminal });
   }
 
   // ---- Explicit user resolution for uncertain actions after reconnect ----
 
   /** User explicitly acknowledges/discards an uncertain action (e.g. after inspecting Hub state). */
   dismissUncertainAction(actionId: string): boolean {
-    const existed = this.uncertain.delete(actionId);
-    this.uncertainMeta.delete(actionId);
+    const existed = this.reviews.rows.delete(actionId);
     if (existed) this.emitUncertain();
     return existed;
   }
@@ -685,46 +533,85 @@ export class MobileOpsClient {
    * puts nothing back.
    */
   putAsideUncertainActions(ids: readonly string[]): () => void {
-    const generation = this.uncertainGeneration;
-    const taken: Array<{ readonly rec: UncertainActionRecord; readonly meta: { readonly op: MobileAllowedOp } | undefined }> = [];
+    const owner = this.reviews;
+    const taken: UncertainActionRecord[] = [];
     for (const id of ids) {
-      const rec = this.uncertain.get(id);
+      const rec = owner.rows.get(id);
       if (!rec) continue;
-      taken.push({ rec, meta: this.uncertainMeta.get(id) });
-      this.uncertain.delete(id);
-      this.uncertainMeta.delete(id);
+      taken.push(rec);
+      owner.rows.delete(id);
     }
-    if (taken.length > 0) this.emitUncertain();
-    return () => {
-      if (generation !== this.uncertainGeneration) return;
+    const receipt = taken.length ? this.emitUncertain() : undefined;
+    let used = false;
+    const restore = (removed?: ReadonlySet<string>) => {
+      if (used) return;
+      used = true;
+      if (owner !== this.reviews) return;
       let changed = false;
-      for (const { rec, meta } of taken) {
-        if (this.uncertain.has(rec.id)) continue;
-        this.uncertain.set(rec.id, rec);
-        this.uncertainMeta.set(rec.id, meta ?? { op: inferUncertainOp(rec) });
+      for (const rec of taken) {
+        if ((removed && !removed.has(rec.id)) || owner.rows.has(rec.id) || owner.receipts.resolves(rec)) continue;
+        owner.rows.set(rec.id, rec);
         changed = true;
       }
       if (changed) this.emitUncertain();
     };
+    return () => (receipt ? receipt.then(restore) : restore());
   }
 
   /**
    * User explicitly chooses to resend an uncertain action AFTER inspecting the reconnected state.
    * Removes the uncertain entry and issues a brand-new invocation with a new ID.
    */
-  explicitlyResendUncertainAction(actionId: string): { readonly action: TrackedAction; readonly promise: Promise<MobileWireReply> } {
-    const rec = this.uncertain.get(actionId);
-    if (!rec) {
-      throw new Error(`Uncertain action ${actionId} not found`);
+  async explicitlyResendUncertainAction(
+    actionId: string,
+    connection = this.connectionId,
+    reviewed = this.reviews.rows.get(actionId),
+  ): Promise<MobileOpHandle> {
+    const owner = this.reviews;
+    const current = () =>
+      !!connection && this.connectionId === connection && this.reviews === owner && owner.rows.get(actionId) === reviewed;
+    const stale = () => Object.assign(new Error('review_changed'), { code: 'review_changed' });
+    const op = reviewed && inferUncertainOp(reviewed);
+    if (!reviewed || !op || !current()) throw stale();
+    let reservation: ReviewReservation | undefined;
+    let handle: MobileOpHandle;
+    if (owner.read?.kind === 'refresh') owner.read = undefined;
+    owner.writing++;
+    try {
+      reservation = await this.reserveReview?.(reviewed);
+      if (this.reserveReview && !reservation) throw stale();
+      if (!current()) throw stale();
+      // A confirmed retry must leave on the link the person reviewed.
+      const lane = queueKindOf(op);
+      const queue = this.queueOf(lane);
+      if (this.inFlightOf(lane) >= this.maxInFlight[lane] || queue.size) throw new BoundedQueueFullError(lane, queue.stats());
+      handle = this.invoke(op, { ...reviewed.payload }, { targetId: reviewed.targetId, summary: reviewed.summary });
+    } catch (error) {
+      if (reservation) {
+        const dismissed = owner === this.reviews && !owner.rows.has(actionId);
+        const finish = dismissed || owner.receipts.resolves(reviewed) ? reservation.settle() : reservation.restore();
+        await finish.catch(() => false);
+      }
+      throw error;
+    } finally {
+      owner.writing--;
     }
-    const meta = this.uncertainMeta.get(actionId);
-    const op = meta ? meta.op : inferUncertainOp(rec);
-
-    this.uncertain.delete(actionId);
-    this.uncertainMeta.delete(actionId);
-    this.emitUncertain();
-
-    return this.invoke(op, { ...rec.payload }, { targetId: rec.targetId, summary: rec.summary });
+    if (reservation) {
+      const held = reservation;
+      owner.retryMarkers.add(held.markerId);
+      if (owner.read?.kind === 'hydrate') owner.read.touched.add(held.markerId);
+      // Preserve the non-replayable marker through a crash or failed
+      // quarantine write. A lost reply needs its own durable review first.
+      void handle.promise
+        .then(
+          () => held.settle(),
+          () => held.settle(handle.action.id),
+        )
+        .finally(() => owner.retryMarkers.delete(held.markerId))
+        .catch(() => {});
+    }
+    if (owner === this.reviews && owner.rows.delete(actionId)) this.emitUncertain();
+    return handle;
   }
 
   // ---- Internal dispatch & disconnect safety ----
@@ -736,9 +623,8 @@ export class MobileOpsClient {
     this.flushQueue('poll', this.pollQueue);
   }
 
-  private flushQueue(kind: QueueKind, queue: BoundedQueue<OutboundEntry>): void {
-    let inFlight = 0;
-    for (const e of this.inFlight.values()) if (e.queue === kind) inFlight++;
+  private flushQueue(kind: MobileQueueKind, queue: BoundedQueue<OutboundEntry>): void {
+    let inFlight = this.inFlightOf(kind);
     while (this.link && inFlight < this.maxInFlight[kind]) {
       const next = queue.dequeue();
       if (!next) break;
@@ -749,54 +635,53 @@ export class MobileOpsClient {
 
   private dispatch(link: MobileOpLink, entry: OutboundEntry): void {
     const { action } = entry;
-    action.state = 'in_flight';
-    action.sentAt = this.now();
+    advance(action, { state: 'in_flight', sentAt: this.now() });
     this.inFlight.set(action.id, entry);
 
-    const settled = (): boolean => {
-      // A disconnect meanwhile quarantined or failed it already.
-      if (this.inFlight.get(action.id) !== entry) return false;
-      this.inFlight.delete(action.id);
-      action.settledAt = this.now();
-      return true;
-    };
     link.execute(action.op, action.params, entry.signal).then(
       (result) => {
-        if (!settled()) return;
-        action.state = 'acked';
+        if (action.state !== 'in_flight' || !this.inFlight.delete(action.id)) return;
+        advance(action, { state: 'acked', sentAt: action.sentAt, settledAt: this.now() });
+        if (this.reviews.receipts.acknowledged(action.op, action.params, result)) this.reconcileReceipts();
         entry.resolve({ v: MOBILE_OP_SET_VERSION, id: action.id, ok: true, ...(result !== undefined ? { result } : {}) });
         this.flushQueues();
       },
       (err: unknown) => {
-        if (!settled()) return;
+        if (this.inFlight.get(action.id) !== entry) return;
         if (err instanceof HubOpError) {
-          // The Hub refused it: it was not carried out.
-          action.state = 'failed';
-          action.error = err.code;
+          // A refusal is a known outcome even for a write.
+          this.inFlight.delete(action.id);
+          advance(action, { state: 'failed', error: err.code, settledAt: this.now() });
           entry.resolve({ v: MOBILE_OP_SET_VERSION, id: action.id, ok: false, error: err.code });
-        } else if (action.category !== null) {
-          // Its outcome is unknown: quarantined, never resent automatically.
-          this.quarantine(entry, action.sentAt ?? action.createdAt, action.settledAt ?? this.now());
-          this.emitUncertain();
         } else {
-          action.state = 'failed';
-          action.error = err instanceof Error ? err.message : String(err);
-          entry.reject(err instanceof Error ? err : new Error(String(err)));
+          const error = err instanceof Error ? err : new Error(String(err));
+          if (this.interrupt(entry, error.message, error)) this.emitUncertain();
         }
         this.flushQueues();
       },
     );
   }
 
-  /** Moves a mutating action whose outcome is unknown into `uncertain`. */
-  private quarantine(entry: OutboundEntry, sentAt: number, disconnectedAt: number): void {
+  /** Loss of a reply, abort and disconnect have identical evidence. A
+   * receipt proves acceptance. Only a dispatched write without one enters
+   * review. The caller publishes once after all affected entries settle. */
+  private interrupt(entry: OutboundEntry, code: string, error?: Error, settledAt = this.now()): boolean {
     const { action } = entry;
-    const cat = action.category!;
-    action.state = 'uncertain';
-    action.settledAt = disconnectedAt;
-    this.uncertain.set(action.id, {
+    if (action.state !== 'in_flight' || !this.inFlight.delete(action.id)) return false;
+    const { sentAt, category } = action;
+    if (category === null) {
+      this.reject(entry, code, error ?? new Error(`Disconnected before reply (${code})`), settledAt);
+      return false;
+    }
+    if (action.op === 'chat.send' && this.reviews.receipts.has(action.params)) {
+      advance(action, { state: 'acked', sentAt, settledAt });
+      entry.resolve({ v: MOBILE_OP_SET_VERSION, id: action.id, ok: true });
+      return false;
+    }
+    advance(action, { state: 'uncertain', category, sentAt, settledAt });
+    this.reviews.rows.set(action.id, {
       id: action.id,
-      kind: cat,
+      kind: category,
       targetId: action.targetId,
       summary: action.summary,
       payload: {
@@ -804,66 +689,77 @@ export class MobileOpsClient {
         ...(action.op === 'chat.approve' || action.op === 'chat.deny' ? { decision: action.op === 'chat.deny' ? 'deny' : 'approve' } : {}),
       },
       sentAt,
-      disconnectedAt,
+      disconnectedAt: settledAt,
     });
-    this.uncertainMeta.set(action.id, { op: action.op });
-    entry.reject(new MobileActionUncertainError(action.id, cat));
+    entry.reject(new MobileActionUncertainError(action.id, category));
+    return true;
+  }
+
+  private retiring = false;
+
+  private notifyConnection(up: boolean): void {
+    const generation = this.linkId;
+    for (const fn of [...this.connectionFns]) {
+      if (up && this.connectionId !== generation) break;
+      if (!this.connectionFns.has(fn)) continue;
+      try {
+        fn(up);
+      } catch {
+        console.warn('Mobile connection listener failed');
+      }
+    }
   }
 
   private handleDisconnect(reason: string): void {
-    const had = this.link !== null;
+    const lost = this.connectionId;
     this.link = null;
-    if (had) for (const fn of [...this.connectionFns]) fn(false);
     const disconnectedAt = this.now();
     let uncertainChanged = false;
 
-    // 1. Every in-flight mutating action (approval, chat submit, terminal input) has an
-    //    UNKNOWN outcome on the Hub -> transition to `uncertain` and NEVER auto-resend!
-    const inFlight = [...this.inFlight.values()];
-    this.inFlight.clear();
-    for (const entry of inFlight) {
-      if (entry.action.category !== null) {
-        this.quarantine(entry, entry.action.sentAt ?? entry.action.createdAt, disconnectedAt);
-        uncertainChanged = true;
-      } else {
-        entry.action.state = 'failed';
-        entry.action.error = reason;
-        entry.reject(new Error(`Disconnected before reply (${reason})`));
-      }
+    for (const entry of [...this.inFlight.values()]) {
+      if (this.interrupt(entry, reason, undefined, disconnectedAt)) uncertainChanged = true;
     }
 
-    // 2. Also purge any still-queued mutating actions so reconnecting NEVER fires stale
-    //    approvals, chat submits, or terminal inputs automatically!
-    for (const queue of [this.controlQueue, this.terminalQueue, this.pollQueue]) {
-      for (const entry of queue.drainAll()) {
-        if (entry.action.category !== null) {
-          this.quarantine(entry, entry.action.createdAt, disconnectedAt);
-          uncertainChanged = true;
-        } else {
-          entry.action.state = 'failed';
-          entry.action.error = reason;
-          entry.reject(new Error(`Disconnected while queued (${reason})`));
+    // Nothing left in a local queue reached this link.
+    this.dropQueued('disconnected_before_dispatch');
+
+    // Every terminal and chat must release its old subscriptions before
+    // hearing that a new link is ready. A listener can attach another
+    // link synchronously, or even replace it again in the same turn.
+    if (!lost || this.retiring) {
+      if (uncertainChanged) this.emitUncertain();
+      return;
+    }
+    this.retiring = true;
+    try {
+      if (uncertainChanged) this.emitUncertain();
+      this.notifyConnection(false);
+    } finally {
+      this.retiring = false;
+    }
+    if (this.connected) this.notifyConnection(true);
+  }
+
+  private emitUncertain() {
+    const owner = this.reviews;
+    const previous = owner.published;
+    owner.published = this.getUncertainActions();
+    if (owner.read?.kind === 'hydrate') {
+      for (const item of owner.published) owner.read.touched.add(item.id);
+    } else owner.read = undefined;
+    const receipt = this.persistReviews?.(owner.published, previous);
+    if (receipt) owner.writing++;
+    this.onUncertainChange?.(owner.published);
+    return receipt
+      ?.catch(() => {
+        if (owner === this.reviews) {
+          owner.storageFailed = true;
+          this.onReviewStorageError?.();
         }
-      }
-    }
-
-    if (uncertainChanged) {
-      this.emitUncertain();
-    }
-  }
-
-  private defaultSummary(op: MobileAllowedOp, params: Record<string, unknown>): string {
-    if (op === 'chat.send' && typeof params.text === 'string') return params.text.slice(0, 80);
-    if (op === 'terminal.input' && (typeof params.data === 'string' || typeof params.bytes === 'string'))
-      return inputSummary(typeof params.data === 'string' ? { data: params.data } : { bytes: params.bytes as string });
-    // An action of unknown outcome is shown with its summary: words for the
-    // user, or none (the page names its kind), never an operation's or a
-    // request's id.
-    if (op === 'chat.approve' || op === 'chat.deny' || op === 'chat.answer' || op === 'agents.choose') return '';
-    return op;
-  }
-
-  private emitUncertain(): void {
-    this.onUncertainChange?.(this.getUncertainActions());
+        return new Set<string>();
+      })
+      .finally(() => {
+        owner.writing--;
+      });
   }
 }

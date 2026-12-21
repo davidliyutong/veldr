@@ -1,0 +1,156 @@
+/* The tab's page keeps its distance from the tabs above it. */
+.providers-page > .tab-panel {
+  margin-top: 12px;
+}
+.providers-page-intro {
+  margin: 0 0 10px;
+}
+
+.providers-provider-why {
+  color: var(--warning);
+}
+/* A field of a provider's page: its control at the row's end, its
+   buttons beside it on the same line. */
+.providers-provider-field .row,
+.providers-provider-test {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.providers-provider-field .row > .settings-input {
+  flex: 1;
+  min-width: 8rem;
+}
+.providers-provider-field .row > button,
+.providers-provider-test > button {
+  flex: none;
+  white-space: nowrap;
+}
+.providers-provider-field .row > code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.providers-provider-notice {
+  margin: 6px 0 0;
+}
+.providers-provider-form > .row {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.providers-chips {
+  gap: 6px;
+  margin-top: 4px;
+}
+.providers-chip {
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+}
+
+/* ---- models ---- */
+.model-checklist {
+  padding: 10px 0 12px;
+}
+.model-checklist-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.model-checklist-head > button {
+  flex: none;
+  white-space: nowrap;
+}
+/* Whether models the provider lists later show too. */
+.model-checklist-follow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 0;
+}
+.model-checklist-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin: 6px 0;
+}
+.model-checklist-filter {
+  width: 100%;
+  margin-bottom: 6px;
+}
+/* The kit's list in its selection mode (its bar: Select All, the count),
+   its rows scrolling under the bar. */
+.model-checklist-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 360px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  overflow: hidden;
+}
+/* A model's name, its id and what it is, on one line, cut at its end. */
+.model-checklist-info {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.model-checklist-info > .ellipsis {
+  min-width: 0;
+}
+.model-checklist-info > :first-child {
+  flex: none;
+  max-width: 60%;
+}
+.model-checklist-info.unchecked {
+  opacity: 0.65;
+}
+.model-checklist-id {
+  font-size: var(--fs-sm);
+  color: var(--fg-mute);
+}
+.model-checklist-description {
+  flex: 1;
+}
+.model-checklist-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.model-checklist-add .settings-input {
+  flex: 1;
+  max-width: 360px;
+}
+
+/* ---- purposes ---- */
+.providers-purpose .setting-end .picker-button {
+  min-width: 220px;
+  max-width: 360px;
+}
+.providers-purpose-provider {
+  padding: 0;
+}
+/* Whether the purpose's choice can run, and the way to its provider. */
+.providers-purpose-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 4px;
+}
+.providers-purpose-foot > .ui-badge {
+  flex: none;
+}
+.providers-purpose-provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

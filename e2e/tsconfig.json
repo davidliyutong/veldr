@@ -10,6 +10,6 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["**/*.ts"],
+  "include": ["**/*.ts", "../plugins/*/tests/*.spec.ts", "../plugins/*/tests/harness/**/*.ts"],
   "exclude": ["node_modules", "machines/payloads", "cloud-mobile.test.ts"]
 }

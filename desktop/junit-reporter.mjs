@@ -26,8 +26,8 @@ function escapeXml(text) {
 export function mapDesktopSourceFile(filePath) {
   if (!filePath) return '';
   const norm = String(filePath).replaceAll('\\', '/');
-  const m = norm.match(/(?:^|\/)desktop-tests-[^/]+\/([^/]+)\.test\.cjs$/);
-  if (m) return `desktop/src/${m[1]}.test.ts`;
+  const m = norm.match(/(?:^|\/)desktop-tests-[^/]+\/(.+)\.test(?:\.(tsx?))?\.cjs$/);
+  if (m) return `desktop/src/${m[1]}.test.${m[2] ?? 'ts'}`;
   return norm;
 }
 

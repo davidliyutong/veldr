@@ -1,73 +1,30 @@
 // HTTP routes for remote publishing and Cloud connectivity (/api/remote and /api/remote/cloud/*):
-// admin-only gating, mobile device_class_denied gating, optional JSON body validation,
 // audit logging, and 404 when no remote publisher is attached.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SLUG } from '#shared/lib/brand.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
-import { keyFingerprint } from '#shared/proto/hublink/pairing.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { Access } from '../access/index.ts';
-import { auditLog } from '../audit.ts';
-import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
+import { keyFingerprint } from '#shared/proto/pairing/request.ts';
 import { RemoteKey } from '../config/remote.ts';
-import { Settings } from '../config/settings/index.ts';
-import { ephemeralHubIdentity, PairedDevices } from '../devices/index.ts';
-import { createHub } from '../hub.ts';
-import { Guard } from '../http/guard.ts';
 import type { Peer } from '../http/env.ts';
-import { Machines } from '../machines/manager.ts';
-import { Registry } from '../machines/registry.ts';
-import { waitFor } from '../testing.ts';
+import { TEST_HOST as HOST, TEST_ORIGIN as ORIGIN, waitFor } from '../testing.ts';
 import { hubPubkeyBase64Url } from './cloud.ts';
 import { HubPublisher } from './publisher.ts';
-import { HublinkServer } from './server.ts';
+import { testHublink } from './testing.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
 
-const tempDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'hl-routes-'));
-  cleanups.push(() => rmSync(d, { recursive: true, force: true }));
-  return d;
-};
-
-const features = describedFeatures();
-const ORIGIN = `https://${SLUG}.localhost`;
-const HOST = `${SLUG}.localhost`;
-
 const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' | 'desktop' } = {}) {
-  const dir = tempDir();
-  const records: Array<Record<string, unknown>> = [];
-  const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-  const access = new Access([
-    { subject: 'admin1', tag: '*', level: 'admin' },
-    { subject: 'op1', tag: '*', level: 'operate' },
-    { subject: 'viewer1', tag: '*', level: 'view' },
-  ]);
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [ORIGIN], logger: discard }),
-    audit,
-    access,
-    logger: discard,
-    machines: new Machines({ specs: [], registry: Registry.memory(), logger: discard, dial: () => Promise.reject(new Error('offline')) }),
-    settings,
-    features,
-  });
-  const hublink = new HublinkServer({ hub, identity, devices, access, audit, settings, logger: discard });
-
+function makeRig(opts: { builtin?: boolean; withPublisher?: boolean; claimedDeviceClass?: 'mobile' | 'desktop' } = {}) {
+  const dir = tempDir('hl-routes-');
+  const link = testHublink({ allowedOrigins: [ORIGIN] });
+  const { records, audit, access, identity, devices, settings, hub, server: hublink } = link;
   const phoneKp = generateX25519KeyPair();
   const phonePubB64 = Buffer.from(phoneKp.publicKey).toString('base64url');
   let signedIn = false;
@@ -82,12 +39,11 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
           audit,
           logger: discard,
           identity,
-          devices,
           host: {
             nodeInstance: 'dev',
             selfSignedFile: join(dir, 'hub-wss.json'),
             cloudFile: join(dir, 'hub-cloud.json'),
-            headless: false,
+            headless: !opts.builtin,
             strictFlags: false,
           },
           system: {
@@ -101,6 +57,13 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
           },
           cloud: {
             fetch: async (input, init) => {
+              if (input.endsWith('/registration'))
+                return jsonRes({ registration: 'secret', registrationId: 'reg', hubId: identity.hubId, accountId: 'u1' });
+              if (input.endsWith('/session')) return jsonRes({ token: 'short', expiresAt: Date.now() + 900000 });
+              if (input.endsWith('/registration/reg')) {
+                signedIn = false;
+                return jsonRes({ ok: true });
+              }
               if (input.endsWith('/api/device-code/start')) {
                 return jsonRes({
                   device_code: 'dc_routes_1',
@@ -119,7 +82,6 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
                 });
               }
               if (input.endsWith('/api/auth/logout')) {
-                signedIn = false;
                 return new Response(null, { status: 204 });
               }
               if (input.includes('/v1/hubs/') && init?.method === 'PUT') {
@@ -182,20 +144,7 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
           },
         });
 
-  const stopRoutes = hostRoutes(hub, {
-    settings,
-    keybindings: new Keybindings(''),
-    identity,
-    devices,
-    ...(publisher ? { remote: publisher } : {}),
-    sshLogin: false,
-  });
-
-  cleanups.push(async () => {
-    await publisher?.close();
-    await hublink.close();
-    stopRoutes();
-  });
+  cleanups.push(link.mount(publisher));
 
   const call = (method: string, path: string, peer: Peer, body?: unknown) =>
     hub.fetch(
@@ -214,36 +163,42 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
   return { hub, settings, publisher, devices, records, phoneKp, phonePubB64, call, isSignedIn: () => signedIn };
 }
 
-const desktopAdmin: Peer = { desktop: true };
-const remoteOperate: Peer = { desktop: false, user: 'op1', deviceClass: 'desktop', deviceId: 'd_op' };
-const remoteMobileAdmin: Peer = { desktop: false, user: 'admin1', deviceClass: 'mobile', deviceId: 'd_mob' };
+const desktop: Peer = { desktop: true };
+const phone: Peer = { desktop: false, user: 'alice', deviceClass: 'mobile', deviceId: 'd_mob' };
 
 describe('/api/remote and /api/remote/cloud/* routes', () => {
-  test('enforces admin-only and refuses mobile devices across all cloud routes', async () => {
-    const r = makeRig();
+  test('a built-in publisher accepts a single account grant only from the local shell', async () => {
+    const r = makeRig({ builtin: true });
     await r.publisher!.start();
-    const endpoints: Array<[string, string]> = [
-      ['GET', '/api/remote'],
-      ['POST', '/api/remote/cloud/login'],
-      ['DELETE', '/api/remote/cloud/login'],
-      ['POST', '/api/remote/cloud/logout'],
-      ['POST', '/api/remote/cloud/pair'],
-      ['GET', '/api/remote/cloud/pair/pair_r1'],
-      ['POST', '/api/remote/cloud/pair/pair_r1/confirm'],
-    ];
-
-    for (const [method, path] of endpoints) {
-      const opRes = await r.call(method, path, remoteOperate);
-      expect([method, path, opRes.status, ((await opRes.json()) as { error: string }).error]).toEqual([method, path, 403, 'forbidden']);
-
-      const mobRes = await r.call(method, path, remoteMobileAdmin);
-      expect([method, path, mobRes.status, ((await mobRes.json()) as { error: string }).error]).toEqual([
-        method,
-        path,
-        403,
-        'device_class_denied',
-      ]);
-    }
+    const url = 'https://example.org/cloud';
+    r.settings.set(RemoteKey.CloudUrl, '', url);
+    await r.publisher!.reconcile();
+    const endpoint = '/api/remote/cloud/bind';
+    const grant = {
+      registration: 'opaque',
+      registrationId: 'reg',
+      user: { id: 'u1', username: 'alice', displayName: null, email: null },
+      url,
+      savedAt: Date.now(),
+    };
+    const shell = (body: unknown, peer = desktop) =>
+      r.hub.fetch(
+        new Request(ORIGIN + endpoint, {
+          method: 'POST',
+          headers: { Host: HOST, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+        peer,
+      );
+    expect((await r.call('POST', '/api/remote/cloud/login', phone)).status).toBe(403);
+    expect((await r.call('POST', endpoint, desktop, grant)).status).toBe(403);
+    expect((await shell(grant, phone)).status).toBe(403);
+    expect((await shell({ ...grant, token: 'client-only' })).status).toBe(400);
+    expect((await shell({ ...grant, url: 'https://elsewhere.example' })).status).toBe(409);
+    expect((await shell(grant)).status).toBe(200);
+    expect((await shell({ ...grant, user: { ...grant.user, id: 'different' } })).status).toBe(409);
+    expect((await r.call('POST', '/api/remote/cloud/logout', phone)).status).toBe(403);
+    expect(r.publisher!.status().cloud.user?.id).toBe('u1');
   });
 
   test('executes full login -> QR pair -> poll -> confirm -> logout lifecycle via HTTP', async () => {
@@ -253,14 +208,14 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     await r.publisher!.reconcile();
 
     // GET /api/remote includes cloud status.
-    const st0 = await r.call('GET', '/api/remote', desktopAdmin);
+    const st0 = await r.call('GET', '/api/remote', phone);
     expect(st0.status).toBe(200);
     expect(await st0.json()).toMatchObject({
       cloud: { url: 'https://cloud.example.com', signedIn: false, publish: false },
     });
 
     // POST /api/remote/cloud/login starts device-code flow.
-    const loginRes = await r.call('POST', '/api/remote/cloud/login', desktopAdmin);
+    const loginRes = await r.call('POST', '/api/remote/cloud/login', phone);
     expect(loginRes.status).toBe(200);
     expect(await loginRes.json()).toMatchObject({
       userCode: 'CODE-1234',
@@ -273,15 +228,15 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     expect(r.publisher!.status().cloud.signedIn).toBe(true);
 
     // DELETE /api/remote/cloud/login succeeds idempotently.
-    const cancelRes = await r.call('DELETE', '/api/remote/cloud/login', desktopAdmin);
+    const cancelRes = await r.call('DELETE', '/api/remote/cloud/login', phone);
     expect(cancelRes.status).toBe(200);
 
     // POST /api/remote/cloud/pair works with empty body and rejects malformed JSON.
-    const badPair = await r.call('POST', '/api/remote/cloud/pair', desktopAdmin, '{not-json');
+    const badPair = await r.call('POST', '/api/remote/cloud/pair', phone, '{not-json');
     expect(badPair.status).toBe(400);
     expect(((await badPair.json()) as { error: string }).error).toBe('invalid');
 
-    const pairRes = await r.call('POST', '/api/remote/cloud/pair', desktopAdmin);
+    const pairRes = await r.call('POST', '/api/remote/cloud/pair', phone);
     expect(pairRes.status).toBe(201);
     expect(await pairRes.json()).toMatchObject({
       sessionId: 'pair_r1',
@@ -289,7 +244,7 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     });
 
     // GET /api/remote/cloud/pair/:sid returns device fingerprint.
-    const pollRes = await r.call('GET', '/api/remote/cloud/pair/pair_r1', desktopAdmin);
+    const pollRes = await r.call('GET', '/api/remote/cloud/pair/pair_r1', phone);
     expect(pollRes.status).toBe(200);
     expect(await pollRes.json()).toMatchObject({
       sessionId: 'pair_r1',
@@ -300,16 +255,14 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     });
 
     // POST /api/remote/cloud/pair/:sid/confirm validates deviceClass and registers local device & returns { device, session }.
-    const badClassRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', desktopAdmin, {
-      user: 'owner',
+    const badClassRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', phone, {
       deviceClass: 'admin',
       expectedDevicePubkey: r.phonePubB64,
     });
     expect(badClassRes.status).toBe(400);
     expect(((await badClassRes.json()) as { error: string }).error).toBe('invalid');
 
-    const confirmRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', desktopAdmin, {
-      user: 'owner',
+    const confirmRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', phone, {
       deviceClass: 'mobile',
       expectedDevicePubkey: r.phonePubB64,
     });
@@ -323,12 +276,12 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     expect(r.devices.list()).toHaveLength(1);
 
     // POST /api/remote/cloud/logout signs out cleanly.
-    const logoutRes = await r.call('POST', '/api/remote/cloud/logout', desktopAdmin);
+    const logoutRes = await r.call('POST', '/api/remote/cloud/logout', phone);
     expect(logoutRes.status).toBe(200);
     expect(r.publisher!.status().cloud.signedIn).toBe(false);
 
     // All mutating cloud calls were audited.
-    const events = r.records.map((x) => x.event);
+    const events = r.records().map((x) => x.event);
     expect(events).toContain('remote.cloud_login');
     expect(events).toContain('remote.cloud_login_cancel');
     expect(events).toContain('remote.cloud_pair_start');
@@ -338,9 +291,9 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
 
   test('returns 404 when no remote publisher is wired', async () => {
     const r = makeRig({ withPublisher: false });
-    expect((await r.call('GET', '/api/remote', desktopAdmin)).status).toBe(404);
-    expect((await r.call('POST', '/api/remote/cloud/login', desktopAdmin)).status).toBe(404);
-    expect((await r.call('POST', '/api/remote/cloud/pair', desktopAdmin)).status).toBe(404);
+    expect((await r.call('GET', '/api/remote', desktop)).status).toBe(404);
+    expect((await r.call('POST', '/api/remote/cloud/login', desktop)).status).toBe(404);
+    expect((await r.call('POST', '/api/remote/cloud/pair', desktop)).status).toBe(404);
   });
 
   test('rejects Cloud QR confirmation with 409 conflict when claimedDeviceClass escalates from mobile to desktop', async () => {
@@ -349,15 +302,14 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     r.settings.set(RemoteKey.CloudUrl, '', 'https://cloud.example.com');
     await r.publisher!.reconcile();
 
-    await r.call('POST', '/api/remote/cloud/login', desktopAdmin);
+    await r.call('POST', '/api/remote/cloud/login', desktop);
     await waitFor('cloud signed in', () => r.publisher!.status().cloud.signedIn);
     expect(r.publisher!.status().cloud.signedIn).toBe(true);
 
-    const pairRes = await r.call('POST', '/api/remote/cloud/pair', desktopAdmin, { user: 'owner', deviceClass: 'mobile' });
+    const pairRes = await r.call('POST', '/api/remote/cloud/pair', desktop, { deviceClass: 'mobile' });
     expect(pairRes.status).toBe(201);
 
-    const confirmRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', desktopAdmin, {
-      user: 'owner',
+    const confirmRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', desktop, {
       deviceClass: 'mobile',
       expectedDevicePubkey: r.phonePubB64,
     });

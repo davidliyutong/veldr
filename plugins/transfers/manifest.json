@@ -1,0 +1,16 @@
+{
+  "id": "transfers",
+  "contracts": { "hub": ["files"] },
+  "order": 4,
+  "ui": "startup",
+  "messageNamespaces": ["downloads"],
+  "hub": { "toggle": false, "uses": ["git"] },
+  "operation": "files",
+  "shortcuts": [
+    {
+      "id": "transfers.show",
+      "section": "view",
+      "order": 130
+    }
+  ]
+}

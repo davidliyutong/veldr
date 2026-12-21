@@ -1,0 +1,16 @@
+{
+  "id": "model-catalog",
+  "maintainer": "AI runtime and dependency maintainers",
+  "authority": "Reviewed model releases with pinned file digests",
+  "comparison": "Parsed model specifications including requirements, file checksums and locations",
+  "freshness": "At an authorized dependency check or override change",
+  "delivery": "Existing signed dependency manifest and administrator overrides",
+  "fallback": "Use the compiled catalog if the selected artifact cannot be verified. Report degraded health.",
+  "replay": [
+    "backend/shared/artifacts/descriptors.test.ts",
+    "backend/shared/artifacts/manifest.test.ts",
+    "plugins/deps/hub/__tests__/deps.test.ts",
+    "plugins/ai/hub/__tests__/models/manager.test.ts",
+    "plugins/ai/hub/__tests__/routes.test.ts"
+  ]
+}

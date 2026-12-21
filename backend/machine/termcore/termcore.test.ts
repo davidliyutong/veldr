@@ -1,5 +1,6 @@
+import screenVectors from '../../../spec/vectors/terminal-screen.json';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import {
   existsSync,
   mkdirSync,
@@ -15,24 +16,23 @@ import {
 import { connect } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Conn, HCError, probe, type Hello, type Notification, type Terminal } from '#shared/proto/hc/index.ts';
+import { FrameKind, Checkpoint, CURSOR_BYTES, type SyncKind } from '../../../packages/hub-contract/src/terminal.ts';
 import { WINDOW } from '#shared/proto/hc/wire.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 import { TerminalCore } from '../core.ts';
 import { serveHC } from '../coreop.ts';
 import { FakeCore } from '../testdata/fakehc.ts';
+import { OutputWindow } from './output.ts';
 import { EventBus } from './events.ts';
-import { execInHolder } from './holder.ts';
+import { execInHolder, exitRecordPath, exitReservationPath } from './holder.ts';
 import { InternalCoreServer } from './server.ts';
 import { VtTracker, sameForeground } from './vt.ts';
-
-const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
 
 function makeDirs(root: string, name: string): Dirs {
   const home = posix.join(root, name);
@@ -104,12 +104,14 @@ async function callServeHC(hc: TerminalCore, header: Header): Promise<Reply> {
 describe('termcore units', () => {
   test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
     const vt = new VtTracker(40, 5);
-    const d1 = vt.feed(Buffer.from('hello\r\n\x1b]7;file://host/tmp/my%20dir\x07\x1b]7501;state=working;msg=go\x1b\\'));
+    const goB64 = Buffer.from('go').toString('base64');
+    const d1 = vt.feed(Buffer.from(`hello\r\n\x1b]7;file://host/tmp/my%20dir\x07\x1b]7501;state=working:msg=${goB64}\x1b\\`));
     expect(d1.cwdChanged).toBe('/tmp/my dir');
     expect(d1.statusChanged?.status).toEqual({ state: 'working', msg: 'go' });
-    const d2 = vt.feed(Buffer.from('\x1b]7501;clear\x07'));
+    const d2 = vt.feed(Buffer.from('\x1b]7501;state=clear\x07'));
     expect(d2.statusChanged?.status).toBeNull();
     expect(d2.statusChanged?.reported).toBe(true);
+    expect(d2.statusChanged?.turn).toBe(1);
 
     // EventBus overflow collapses queued events into a `missed` snapshot once credit returns.
     const frames: string[] = [];
@@ -144,6 +146,130 @@ describe('termcore units', () => {
     expect(sameForeground(base, { ...base, name: 'bash' })).toBe(false);
     expect(sameForeground(base, { ...base, cwd: '/var' })).toBe(false);
   });
+
+  test('unit: pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder, while runtime OSC persistence never crashes node', async () => {
+    if (process.platform === 'win32') return;
+    // Generate a genuine node:sqlite SQLITE_FULL error (errcode 13).
+    const mem = new DatabaseSync(':memory:');
+    mem.exec('PRAGMA page_size = 1024; PRAGMA max_page_count = 2; CREATE TABLE t(x TEXT);');
+    let realSqliteFull: unknown;
+    try {
+      mem.prepare('INSERT INTO t VALUES (?)').run('x'.repeat(32768));
+    } catch (e) {
+      realSqliteFull = e;
+    } finally {
+      mem.close();
+    }
+    expect(realSqliteFull).toBeDefined();
+
+    const root = mkdtempSync('/tmp/tc-full-');
+    const logs: string[] = [];
+    const dirs = makeDirs(root, 'u');
+    const core = new InternalCoreServer({
+      dirs,
+      session: 'sess-full',
+      ptyHolderBin: posix.join(root, 'never-invoked-holder'),
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      logger: (line) => logs.push(line),
+    });
+    try {
+      await core.start();
+      const internal = core as unknown as {
+        store: { upsertTerminal: (rec: unknown) => void };
+        terminals: Map<
+          string,
+          {
+            meta: { title: string; cwd: string; address: string; sock_path: string; state: string };
+            vt: VtTracker;
+            output: OutputWindow;
+            streams: Set<unknown>;
+            lastSeq: bigint;
+          }
+        >;
+        handleHolderData: (term: unknown, raw: Uint8Array, seq: bigint) => void;
+        ptyDir: string;
+      };
+      const origUpsert = internal.store.upsertTerminal.bind(internal.store);
+      internal.store.upsertTerminal = () => {
+        throw realSqliteFull;
+      };
+
+      // 1. Pre-registration failure rejects terminal.run with no_space and spawns ZERO holders.
+      const { conn } = await dialCore(core.socketPath);
+      try {
+        let err: unknown;
+        try {
+          await conn.call('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home });
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(HCError);
+        expect((err as HCError).kind).toBe('no_space');
+        expect(existsSync(internal.ptyDir) ? readdirSync(internal.ptyDir) : []).toEqual([]);
+      } finally {
+        conn.close();
+      }
+
+      // 2. Runtime OSC title & cwd update hitting real SQLITE_FULL does NOT throw,
+      //    preserves in-memory state, and emits a rate-limited log warning.
+      const fakeTerm = {
+        meta: {
+          address: 't99',
+          name: '',
+          state: 'live',
+          sock_path: posix.join(internal.ptyDir, 't99.sock'),
+          argv: ['/bin/sh'],
+          cwd: '/tmp',
+          title: '',
+          cols: 80,
+          rows: 24,
+          pid: 12345,
+          created_ms: Date.now(),
+          finished_ms: null,
+          reason: null,
+          exit_code: null,
+          signal: null,
+          parent: null,
+          labels: {},
+          keep: false,
+        },
+        vt: new VtTracker(80, 24),
+        output: new OutputWindow(),
+        streams: new Set(),
+        lastSeq: 0n,
+      };
+      expect(() =>
+        internal.handleHolderData(fakeTerm, Buffer.from('\x1b]2;NewTitle\x07\x1b]7;file://host/tmp/newcwd\x07'), 48n),
+      ).not.toThrow();
+      expect(fakeTerm.meta.title).toBe('NewTitle');
+      expect(fakeTerm.meta.cwd).toBe('/tmp/newcwd');
+      expect(logs.some((l) => l.includes('no_space'))).toBe(true);
+
+      // Restore store and verify a second server adoption stops zero terminals.
+      internal.store.upsertTerminal = origUpsert;
+      await core.stop({ killTerminals: false });
+      const core2 = new InternalCoreServer({
+        dirs,
+        session: 'sess-full',
+        ptyHolderBin: posix.join(root, 'never-invoked-holder'),
+        heartbeatMs: 0,
+        foregroundPollMs: 0,
+      });
+      await core2.start();
+      const { conn: conn2 } = await dialCore(core2.socketPath);
+      try {
+        const list = await conn2.call<{ terminals: Terminal[] }>('terminal.list', {});
+        expect(list.terminals).toEqual([]);
+      } finally {
+        conn2.close();
+        await core2.stop({ killTerminals: true });
+      }
+    } finally {
+      await core.stop({ killTerminals: true }).catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('InternalCoreServer', () => {
@@ -158,14 +284,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
   beforeAll(() => {
     // Keep unix socket paths short (macOS sun_path max is 104 bytes).
     tmpRoot = mkdtempSync('/tmp/tc-');
-    const explicit = process.env.PTY_HOLDER_BIN;
-    if (explicit && existsSync(explicit)) {
-      holderBin = explicit;
-    } else {
-      holderBin = posix.join(tmpRoot, 'pty-holder');
-      execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
-    }
-  }, 60_000);
+    holderBin = testHolder(tmpRoot);
+  }, HOLDER_BUILD_TIMEOUT_MS);
 
   afterEach(async () => {
     for (const c of cleanupCores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
@@ -193,7 +313,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     expect(probed.version.startsWith('internal-')).toBe(true);
     expect(probed.framed).toBe(false);
     expect(probed.core.name).toBe('sess-doc');
-    expect(probed.features).toEqual(['paint_end', 'internal']);
+    expect(probed.features).toEqual(['paint_end', 'internal', 'vt_snapshot']);
 
     const { conn, hello } = await dialCore(core.socketPath);
     try {
@@ -240,7 +360,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
 
   test('2. terminal.run, list, get, label, keep, read, OSC 0 title & OSC 7501 status + events.subscribe', async () => {
     const dirs = nextDirs('r');
-    const core = new InternalCoreServer({ dirs, session: 'sess-run', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    const core = new InternalCoreServer({ dirs, session: 'sess-run', ptyHolderBin: holderBin, heartbeatMs: 0, foregroundPollMs: 50 });
     cleanupCores.push(core);
     await core.start();
 
@@ -288,11 +408,13 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       // back-to-back writes into a single DATA chunk, and VtTracker.feed emits only
       // the final status snapshot of a chunk.
       const { stream } = await conn.attach({ terminal: 't1', cols: 80, rows: 24 });
+      const compilingB64 = Buffer.from('compiling').toString('base64');
+      const readyB64 = Buffer.from('ready').toString('base64');
       stream.write(
         Buffer.from(
           'printf "SCREEN_MARKER_42\\n"\n' +
             'printf "\\033]0;MyBuildTitle\\007"\n' +
-            'printf "\\033]7501;state=working;app=agent;msg=compiling;progress=50\\033\\\\"\n',
+            `printf "\\033]7501;state=working:app=agent:msg=${compilingB64}:progress=50\\033\\\\"\n`,
         ),
       );
 
@@ -303,15 +425,22 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         events,
         (n) => n.type === 'status' && n.terminal === 't1' && (n.data as { status?: { state?: string } })?.status?.state === 'working',
       );
-      expect((statusWorking.data as { status: { app: string; progress: number }; reported: boolean }).status.app).toBe('agent');
-      expect((statusWorking.data as { status: { progress: number } }).status.progress).toBe(50);
+      expect(
+        (statusWorking.data as { status: { state: string; app: string; msg: string; progress: number }; reported: boolean }).status,
+      ).toEqual({
+        state: 'working',
+        app: 'agent',
+        msg: 'compiling',
+        progress: 50,
+      });
 
-      stream.write(Buffer.from('printf "\\033]7501;state=done;app=agent;msg=ready\\033\\\\"\n'));
+      stream.write(Buffer.from(`printf "\\033]7501;state=done:app=agent:msg=${readyB64}\\033\\\\"\n`));
 
       const statusDone = await nextMatchingEvent(
         events,
         (n) => n.type === 'status' && n.terminal === 't1' && (n.data as { status?: { state?: string } })?.status?.state === 'done',
       );
+      expect((statusDone.data as { status: { msg: string }; turn: number; reported: boolean }).status.msg).toBe('ready');
       expect((statusDone.data as { turn: number; reported: boolean }).turn).toBe(1);
       expect((statusDone.data as { reported: boolean }).reported).toBe(true);
 
@@ -329,11 +458,43 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(finalRec.status?.state).toBe('done');
       expect(finalRec.turn).toBe(1);
 
+      // A child process that leaves OSC 7501 working status behind clears when
+      // returning to the root interactive shell.
+      const stopChild = posix.join(dirs.home, 'stop-child');
+      stream.write(
+        Buffer.from(
+          `/bin/sh -c 'printf "\\033]7501;state=working:app=codex\\033\\\\"; while [ ! -e "${stopChild}" ]; do sleep 0.02; done'\n`,
+        ),
+      );
+      let sawCodexStatus = false;
+      let sawChildFg = false;
+      const deadline = Date.now() + 5000;
+      while (!sawCodexStatus || !sawChildFg) {
+        const left = deadline - Date.now();
+        if (left <= 0) throw new Error(`timed out waiting for child status/fg (${sawCodexStatus}/${sawChildFg})`);
+        const n = await events.recv(AbortSignal.timeout(left));
+        if (n.terminal !== 't1') continue;
+        if (n.type === 'status' && (n.data as { status?: { app?: string } })?.status?.app === 'codex') sawCodexStatus = true;
+        if (
+          n.type === 'foreground' &&
+          typeof (n.data as { pid?: unknown })?.pid === 'number' &&
+          (n.data as { pid: number }).pid !== created.pid
+        )
+          sawChildFg = true;
+      }
+      writeFileSync(stopChild, '');
+      const clearedOnShellReturn = await nextMatchingEvent(
+        events,
+        (n) => n.type === 'status' && n.terminal === 't1' && (n.data as { status?: unknown })?.status === null,
+      );
+      expect((clearedOnShellReturn.data as { turn: number }).turn).toBe(2);
+
       // terminal.interrupt sends SIGINT, and terminal.kill ends with reason 'killed'.
       await conn.call('terminal.interrupt', { terminal: 't1' });
       await conn.call('terminal.kill', { terminal: 't1' });
       const finEv = await nextMatchingEvent(events, (n) => n.type === 'finished' && n.terminal === 't1');
       expect((finEv.data as { reason?: string }).reason).toBe('killed');
+      expect((await conn.call<Terminal>('terminal.get', { terminal: 't1' })).status).toBeNull();
 
       stream.close();
       events.close();
@@ -506,6 +667,96 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       conn.close();
     }
   });
+
+  test('an adopted holder checkpoints both screens and a half-written CSI after losing the entire byte prefix', async () => {
+    const dirs = nextDirs('vt');
+    const options = { dirs, session: 'sess-checkpoint', ptyHolderBin: holderBin, heartbeatMs: 0, ringBytes: 64 << 10 };
+    const first = new InternalCoreServer(options);
+    cleanupCores.push(first);
+    await first.start();
+    const old = await dialCore(first.socketPath);
+    let address: string;
+    let epoch: string;
+    try {
+      const program = [
+        'stty raw -echo',
+        "printf 'SHELL\\033]2;offline\\007\\033[?1049h\\033[HHEAD\\033[?1000;1006;2004h'",
+        'dd if=/dev/zero bs=65536 count=2 2>/dev/null',
+        "printf '\\033[2;4H\\033[6n'",
+        'dsr=$(dd bs=1 count=6 2>/dev/null | od -An -tx1)',
+        'printf \'\\033[2;1HQUERY:%s\\033[3;\' "$dsr"',
+        'key=$(dd bs=1 count=1 2>/dev/null)',
+        'printf \'4HTAIL:%s\' "$key"',
+        'cat >/dev/null',
+      ];
+      const record = await old.conn.call<Terminal>('terminal.run', {
+        argv: ['/bin/sh', '-c', program.join('; ')],
+        cwd: dirs.home,
+        size: { cols: 80, rows: 24 },
+      });
+      address = record.address;
+      // The holder answers the device status request with no viewer.
+      let initial = '';
+      await waitFor(async () => {
+        const text = (await old.conn.call<{ text: string }>('terminal.read', { terminal: address })).text;
+        initial = text;
+        return text.includes('QUERY:');
+      });
+      expect(initial.trim().split('QUERY:')[1]?.trim().split(/\s+/)).toEqual(['1b', '5b', '32', '3b', '34', '52']);
+      const prior = await old.conn.attach({ terminal: address, cols: 0, rows: 0, sync: true });
+      epoch = prior.attached.epoch!;
+      expect(epoch).toBeTruthy();
+      prior.stream.close();
+    } finally {
+      old.conn.close();
+    }
+    await first.stop();
+    cleanupCores.pop();
+
+    const next = new InternalCoreServer(options);
+    cleanupCores.push(next);
+    await next.start();
+    const { conn } = await dialCore(next.socketPath);
+    const viewer = new VtTracker(1, 1);
+    try {
+      // Attach immediately, before waiting for a terminal.read or a repaint.
+      const { stream, attached } = await conn.attach({ terminal: address, cols: 80, rows: 24, sync: { epoch, seq: '0' } });
+      expect(attached.epoch).toBeTruthy();
+      expect(attached.epoch).not.toBe(epoch);
+      const deadline = AbortSignal.timeout(5000);
+      const receive = async (kind: SyncKind) => {
+        const out = await stream.recv(deadline);
+        if (!out || !('data' in out)) throw new Error('expected ordered terminal output');
+        expect(out.kind).toBe(kind);
+        stream.ack(out.data.length);
+        return out.data;
+      };
+      const firstChunk = await receive(FrameKind.Snapshot);
+      const checkpoint = new Checkpoint(firstChunk, true);
+      checkpoint.append(firstChunk);
+      while (!checkpoint.complete) checkpoint.append(await receive(FrameKind.Snapshot));
+      expect(viewer.restore(checkpoint.bytes)).toMatchObject({ cols: 80, rows: 24 });
+      expect(viewer.title).toBe('offline');
+      expect(viewer.screenText()).toMatch(/^HEAD\s+QUERY:/);
+      stream.writeAutomatic(Buffer.from('X'));
+      stream.write(Buffer.from('K'));
+      let seq = checkpoint.seq;
+      while (!viewer.screenText().includes('TAIL:')) {
+        const buf = await receive(FrameKind.Output);
+        const delta = buf.subarray(CURSOR_BYTES);
+        seq += BigInt(delta.length);
+        expect(buf.readBigUInt64BE()).toBe(seq);
+        viewer.feed(delta);
+      }
+      expect(viewer.screenText().split('\n')[2]).toBe('   TAIL:K');
+      viewer.feed(Buffer.from('\x1b[?1049l'));
+      expect(viewer.screenText()).toMatch(/^SHELL/);
+      stream.close();
+    } finally {
+      viewer.dispose();
+      conn.close();
+    }
+  }, 20_000);
 
   test("5. the terminal's variables and machine.exec in a pty-holder of its own", async () => {
     const dirs = nextDirs('v');
@@ -716,53 +967,173 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     }
   });
 
-  // A kept terminal whose program ended while no node was there, its holder
-  // gone since (past its grace): the node coming back finishes it with the
-  // exit its holder left when the program exited with a code, and starts no
-  // new shell for it; one a signal ended (a shutdown) gets its new shell as
-  // before. The program ends only once the node has gone (a marker).
-  extended('9b. a kept program that ended while the node was away: an exit stays, a signal comes back', async () => {
-    for (const how of ['exit', 'signal'] as const) {
-      const dirs = nextDirs('ex');
-      const go = posix.join(dirs.home, 'go');
-      const argv = ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.05; done; ${how === 'exit' ? 'exit 3' : 'kill -TERM $$'}`];
-      const core1 = new InternalCoreServer({ dirs, session: 'sess-exit', ptyHolderBin: holderBin, heartbeatMs: 0, exitGraceMs: 200 });
-      cleanupCores.push(core1);
-      await core1.start();
-      let kept: Terminal;
-      {
-        const { conn } = await dialCore(core1.socketPath);
-        try {
-          kept = await conn.call<Terminal>('terminal.run', { argv, cwd: dirs.home, keep: true });
-        } finally {
-          conn.close();
-        }
-      }
-      // The node goes (an upgrade), leaving the terminal to its holder.
-      await core1.stop({ killTerminals: false });
-      cleanupCores.pop();
-      // The program ends and its holder after it, while no node is there.
-      writeFileSync(go, '');
-      const sock = posix.join(dirs.run, 'pty', `${kept.address}.sock`);
-      await waitFor(() => !existsSync(sock), 10_000, 'the holder to go');
-      const record = posix.join(dirs.run, 'pty', `${kept.address}.exit`);
-      expect(readFileSync(record, 'utf8')).toBe(how === 'exit' ? `3 0 ${kept.pid}\n` : `-1 15 ${kept.pid}\n`);
-
-      const core2 = new InternalCoreServer({ dirs, session: 'sess-exit', ptyHolderBin: holderBin, heartbeatMs: 0 });
-      cleanupCores.push(core2);
-      await core2.start();
-      const { conn } = await dialCore(core2.socketPath);
+  extended(
+    'a kept program stays closed across failed exit writes and repeated adoptions',
+    async () => {
+      const dirs = nextDirs('intent');
+      const options = { dirs, session: 'sess-intent', ptyHolderBin: holderBin, heartbeatMs: 0, exitGraceMs: 100 };
+      const first = new InternalCoreServer(options);
+      cleanupCores.push(first);
+      await first.start();
+      const { conn } = await dialCore(first.socketPath);
+      const db = new DatabaseSync(first.dbPath);
       try {
-        const again = (await conn.call<{ terminals: Terminal[] }>('terminal.list')).terminals.find((t) => t.address === kept.address)!;
-        if (how === 'exit') expect([again.state, again.reason, again.exit_code, again.pid]).toEqual(['finished', 'exited', 3, kept.pid]);
-        else expect([again.state, again.pid === kept.pid]).toEqual(['live', false]);
+        const run = () => conn.call<Terminal>('terminal.run', { argv: ['/bin/sleep', '60'], cwd: dirs.home, keep: true });
+        const explicit = await run();
+        const signaled = await run();
+        const unrelated = await run();
+        const get = (terminal: string) => conn.call<Terminal>('terminal.get', { terminal });
+        // Refuse a stop that cannot be tied durably to this incarnation.
+        db.exec(
+          "CREATE TRIGGER refuse_intent BEFORE UPDATE ON terminals WHEN NEW.reason='stop_requested' BEGIN SELECT RAISE(ABORT,'read only'); END",
+        );
+        await expect(conn.call('terminal.kill', { terminal: explicit.address })).rejects.toThrow();
+        expect((await get(explicit.address)).state).toBe('live');
+        db.exec(
+          "DROP TRIGGER refuse_intent; CREATE TRIGGER refuse_finish BEFORE UPDATE ON terminals WHEN NEW.state='finished' BEGIN SELECT RAISE(ABORT,'disk full'); END",
+        );
+        await conn.call('terminal.kill', { terminal: explicit.address });
+        await conn.call('terminal.kill', { terminal: signaled.address, signal: 'SIGTERM' });
+        await conn.call('terminal.kill', { terminal: unrelated.address, signal: 'SIGWINCH' });
+        expect(await get(unrelated.address)).toMatchObject({ state: 'live', reason: null, signal: null });
+        process.kill(unrelated.pid!, 'SIGTERM');
+        for (const t of [explicit, signaled, unrelated]) await waitFor(async () => (await get(t.address)).state === 'finished');
+        expect((await get(unrelated.address)).reason).toBe('holder_lost');
+        const record = posix.join(first.ptyDir, signaled.address + '.exit');
+        await waitFor(() => [explicit, signaled, unrelated].every((t) => !existsSync(posix.join(first.ptyDir, t.address + '.sock'))));
+        expect(existsSync(record)).toBe(true);
+        conn.close();
+        await first.stop({ killTerminals: false });
+        cleanupCores.pop();
+        let replacement: number | undefined;
+        for (const failing of [true, false]) {
+          if (!failing) db.exec('DROP TRIGGER refuse_finish');
+          const next = new InternalCoreServer(options);
+          cleanupCores.push(next);
+          await next.start();
+          const adopted = await dialCore(next.socketPath);
+          try {
+            for (const t of [explicit, signaled])
+              expect(await adopted.conn.call('terminal.get', { terminal: t.address })).toMatchObject({
+                state: 'finished',
+                pid: t.pid,
+                reason: 'killed',
+              });
+            const live = await adopted.conn.call<Terminal>('terminal.get', { terminal: unrelated.address });
+            expect(live.state).toBe('live');
+            expect(live.pid).not.toBe(unrelated.pid);
+            if (failing) replacement = live.pid!;
+            else expect(live.pid).toBe(replacement);
+            expect(existsSync(record)).toBe(failing);
+          } finally {
+            adopted.conn.close();
+          }
+          if (failing) {
+            await next.stop({ killTerminals: false });
+            cleanupCores.pop();
+          }
+        }
       } finally {
         conn.close();
+        db.close();
       }
-      // Known now: what it left is gone.
-      expect(existsSync(record)).toBe(false);
-    }
-  });
+    },
+    20000,
+  );
+
+  extended(
+    'kept terminals use the same exit evidence online, during holder grace and after the holder exits',
+    async () => {
+      for (const delivery of ['online', 'grace', 'record'] as const) {
+        const dirs = nextDirs('ex');
+        const go = posix.join(dirs.home, 'go');
+        const start = async () => {
+          const core = new InternalCoreServer({
+            dirs,
+            session: 'sess-exit',
+            ptyHolderBin: holderBin,
+            heartbeatMs: 0,
+            exitGraceMs: delivery === 'record' ? 200 : 10_000,
+          });
+          cleanupCores.push(core);
+          await core.start();
+          const { conn } = await dialCore(core.socketPath);
+          return {
+            conn,
+            get: (terminal: string) => conn.call<Terminal>('terminal.get', { terminal }),
+            async stop(killTerminals = false) {
+              conn.close();
+              await core.stop({ killTerminals });
+              cleanupCores.pop();
+            },
+          };
+        };
+
+        // Only the child signals itself. A trap can turn TERM into a
+        // normal process exit. Neither 0 nor 143 identifies a shutdown.
+        const first = await start();
+        const subjects: { term: Terminal; code: number | null; sock: string; record: string }[] = [];
+        let explicit: Terminal | undefined;
+        try {
+          for (const [code, command] of [
+            [3, 'exit 3'],
+            [0, "trap 'exit 0' TERM; kill -TERM $$; exit 99"],
+            [143, "trap 'exit 143' TERM; kill -TERM $$; exit 99"],
+            [null, 'kill -TERM $$'],
+          ] as const) {
+            const argv = ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.05; done; ${command}`];
+            const term = await first.conn.call<Terminal>('terminal.run', { argv, cwd: dirs.home, keep: true });
+            const sock = posix.join(dirs.run, 'pty', term.address + '.sock');
+            subjects.push({ term, code, sock, record: exitRecordPath(sock) });
+          }
+          if (delivery === 'online') {
+            explicit = await first.conn.call<Terminal>('terminal.run', { argv: ['/bin/sleep', '60'], cwd: dirs.home, keep: true });
+            await first.conn.call('terminal.kill', { terminal: explicit.address, signal: 'SIGTERM' });
+          } else await first.stop();
+        } finally {
+          writeFileSync(go, '');
+        }
+
+        let replacement: number | undefined;
+        const check = async (owner: typeof first, adopted: boolean) => {
+          if (explicit) expect(await owner.get(explicit.address)).toMatchObject({ state: 'finished', reason: 'killed', pid: explicit.pid });
+          for (const { term, code } of subjects) {
+            const actual = await owner.get(term.address);
+            if (code !== null) {
+              expect(actual).toMatchObject({ state: 'finished', reason: 'exited', exit_code: code, signal: null, pid: term.pid });
+            } else if (!adopted) {
+              expect(actual).toMatchObject({ state: 'finished', reason: 'holder_lost', signal: 15, pid: term.pid });
+            } else {
+              expect(actual).toMatchObject({ state: 'live', restored_shell: true });
+              expect(actual.pid).not.toBe(term.pid);
+              replacement ??= actual.pid!;
+              expect(actual.pid).toBe(replacement);
+            }
+          }
+        };
+        if (delivery === 'online') {
+          for (const term of [explicit!, ...subjects.map((s) => s.term)])
+            await waitFor(async () => (await first.get(term.address)).state === 'finished');
+          await check(first, false);
+          await first.stop();
+        } else {
+          await waitFor(() => subjects.every(({ record, sock }) => existsSync(record) && (delivery === 'grace' || !existsSync(sock))));
+          for (const { term, code, sock, record } of subjects) {
+            expect(existsSync(sock)).toBe(delivery === 'grace');
+            expect(readFileSync(record, 'utf8')).toBe(`${code === null ? '-1 15' : code + ' 0'} ${term.pid}\n`);
+          }
+        }
+
+        for (const last of [false, true]) {
+          const next = await start();
+          await check(next, true);
+          for (const { record } of subjects) expect(existsSync(record)).toBe(false);
+          await next.stop(last);
+        }
+      }
+    },
+    30_000,
+  );
 
   test("7. a run directory that is a link or not the user's: no core starts or stops in it", async () => {
     const dirs = nextDirs('ln');
@@ -889,5 +1260,144 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         conn.close();
       }
     }
+  });
+
+  test('kept terminal .exitres survives node restart, cleans orphan .exitres, and renames in-place to .exit when exiting offline', async () => {
+    const dirs = nextDirs('exitres-restart');
+    const go = posix.join(dirs.home, 'go');
+    const core1 = new InternalCoreServer({
+      dirs,
+      session: 'sess-exitres',
+      ptyHolderBin: holderBin,
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      exitGraceMs: 100,
+    });
+    cleanupCores.push(core1);
+    await core1.start();
+    let addr = '';
+    const { conn: c1 } = await dialCore(core1.socketPath);
+    try {
+      const term = await c1.call<Terminal>('terminal.run', {
+        argv: ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.02; done; exit 0`],
+        cwd: dirs.home,
+        keep: true,
+      });
+      addr = term.address;
+    } finally {
+      c1.close();
+    }
+
+    const ptyDir = posix.join(dirs.run, 'pty');
+    const sockPath = posix.join(ptyDir, `${addr}.sock`);
+    const resPath = exitReservationPath(sockPath);
+    const exitPath = exitRecordPath(sockPath);
+    expect(existsSync(resPath)).toBe(true);
+    const resIno = statSync(resPath).ino;
+
+    // Node 1 detaches (idle exit) and an orphan .exitres is left behind.
+    await core1.stop({ killTerminals: false });
+    const orphanRes = posix.join(ptyDir, 'dead999.exitres');
+    writeFileSync(orphanRes, '0'.repeat(64));
+
+    // Node 2 adopts (calling removeExitRecords & orphan cleanup): live .exitres stays, orphan is deleted.
+    const core2 = new InternalCoreServer({
+      dirs,
+      session: 'sess-exitres',
+      ptyHolderBin: holderBin,
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      exitGraceMs: 100,
+    });
+    cleanupCores.push(core2);
+    await core2.start();
+    expect(existsSync(resPath)).toBe(true);
+    expect(statSync(resPath).ino).toBe(resIno);
+    expect(existsSync(orphanRes)).toBe(false);
+
+    // Node 2 also detaches before the kept terminal exits cleanly with exit 0.
+    await core2.stop({ killTerminals: false });
+    writeFileSync(go, '');
+    await waitFor(() => existsSync(exitPath) && !existsSync(sockPath), 5000, 'offline .exit rename and holder exit');
+    expect(existsSync(resPath)).toBe(false);
+    expect(statSync(exitPath).ino).toBe(resIno);
+
+    // Node 3 starts: reads .exit and records normal exit 0 (never holder_lost / never respawned).
+    const core3 = new InternalCoreServer({
+      dirs,
+      session: 'sess-exitres',
+      ptyHolderBin: holderBin,
+      heartbeatMs: 0,
+      foregroundPollMs: 0,
+      exitGraceMs: 100,
+    });
+    cleanupCores.push(core3);
+    await core3.start();
+    const { conn: c3 } = await dialCore(core3.socketPath);
+    try {
+      const rec = await c3.call<Terminal>('terminal.get', { terminal: addr });
+      expect(rec.state).toBe('finished');
+      expect(rec.reason).toBe('exited');
+      expect(rec.exit_code).toBe(0);
+    } finally {
+      c3.close();
+    }
+  });
+});
+
+describe('VtTracker visible text', () => {
+  for (const { input, text: expected, resize, resized, steps } of screenVectors) {
+    test(`visible cells ${JSON.stringify([input, steps])}`, () => {
+      for (const split of [true, false]) {
+        const vt = new VtTracker(10, 5);
+        const apply = (action: string | number) => {
+          if (typeof action === 'number') vt.resize(action, 5);
+          else {
+            const bytes = Buffer.from(action);
+            if (split) for (const byte of bytes) vt.feed(Uint8Array.of(byte));
+            else vt.feed(bytes);
+          }
+        };
+        apply(input);
+        expect(vt.screenText()).toBe(expected);
+        if (resize) {
+          apply(resize);
+          expect(vt.screenText()).toBe(resized);
+        }
+        for (const step of steps ?? []) {
+          apply(step.action);
+          expect(vt.screenText()).toBe(step.text);
+        }
+      }
+    });
+  }
+  test('history stays in order across ring wrap, row reuse, and scrollback clear', () => {
+    const vt = new VtTracker(12, 2);
+    const input = Array.from({ length: 2010 }, (_, i) => String(i));
+    vt.feed(Buffer.from(input.join('\r\n')));
+    expect(vt.readText(5000).split('\n')).toEqual(input.slice(-2002));
+    expect(vt.readText(2).split('\n')).toEqual(input.slice(-4));
+    vt.feed(Buffer.from('\x1b[3J'));
+    expect(vt.readText(5000)).toBe('2008\n2009');
+    vt.feed(Buffer.from('\r\n2010'));
+    expect(vt.readText(5000)).toBe('2008\n2009\n2010');
+  });
+
+  test('erase scrollback keeps visible cells and clears only the primary history', () => {
+    const vt = new VtTracker(10, 2);
+    vt.feed(Buffer.from('a\r\nb\r\nc'));
+    expect(vt.readText(1)).toBe('a\nb\nc');
+    vt.feed(Buffer.from('\x1b[3J'));
+    expect(vt.readText(1)).toBe('b\nc');
+  });
+  test('reflows soft wraps but keeps hard breaks', () => {
+    const vt = new VtTracker(10, 6);
+    vt.feed(Buffer.from('0123456789ABCDE\r\nnext'));
+    vt.resize(6, 6);
+    expect(vt.screenText()).toBe('012345\n6789AB\nCDE\nnext');
+    vt.resize(20, 6);
+    expect(vt.screenText()).toBe('0123456789ABCDE\nnext');
+    vt.feed(Buffer.from('!'));
+    expect(vt.screenText()).toBe('0123456789ABCDE\nnext!');
   });
 });

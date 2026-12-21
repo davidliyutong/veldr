@@ -1,7 +1,7 @@
 // An administrator without two-factor authentication is told so on the
 // administration pages, with the way to turn it on: the kit's notice line.
 import { useNavigate } from 'react-router';
-import { NoticeBar } from '../../../../web/src/ui/NoticeBar.tsx';
+import { NoticeBar } from '@workspace/ui/NoticeBar';
 import { useI18n } from '../i18n/index.tsx';
 import { useUser } from '../lib/session.tsx';
 

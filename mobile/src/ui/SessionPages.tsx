@@ -7,21 +7,28 @@
 // while the user typed into the terminal is held folded, the switch marked,
 // until the user opens it. The chat's view, the terminal's and
 // the agent's preview are chunks of their own, loaded under this bar.
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { CornerUpLeft, Maximize2, MessageSquareText, Minimize2, SquareTerminal, X } from 'lucide-react';
-import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
-import { Badge } from '../../../web/src/ui/Badge.tsx';
-import { IconButton } from '../../../web/src/ui/IconButton.tsx';
-import { LoadingState } from '../../../web/src/ui/States.tsx';
+import { AgentIcon } from '@workspace/session-views/components/AgentIcon';
+import { Badge } from '@workspace/ui/Badge';
+import { IconButton } from '@workspace/ui/IconButton';
+import { deferredView } from '@workspace/ui/States';
 import { useApp } from '../app/context.ts';
 import { loadWebLocale } from '../app/language.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
 import { getLocale, t } from '../i18n/index.ts';
-import { displayAgentName, normalizeAgentStatus, parseChatState, terminalDisplayName, type MobileWorkspace } from '../model/workspaces.ts';
+import {
+  displayAgentName,
+  chatStatus,
+  normalizeAgentStatus,
+  parseChatState,
+  terminalDisplayName,
+  type MobileWorkspace,
+} from '../model/workspaces.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
 import { CurtainMode, foldPreview, hasPreview, holdPreview, pickCurtainForm, usePreviewForm } from '../terminal/preview.ts';
-import { setFitted, useTerminalView } from '../terminal/view.ts';
+import { setFitted, terminalViewKey, useTerminalView } from '../terminal/view.ts';
 import { AppBar, BackButton, MoreButton } from './AppBar.tsx';
 import { Notices } from './Notices.tsx';
 import { Page } from './Page.tsx';
@@ -34,35 +41,49 @@ import { AgentDot } from './rows.tsx';
  * failure is left to the view, which shows the text as it is and loads them
  * again. */
 const withMarkdown = <T,>(chunk: Promise<T>): Promise<T> =>
-  Promise.all([chunk, import('../../../web/src/markdown/packages.ts').then((m) => m.loadMarkdownPackages()).catch(() => undefined)]).then(
-    ([m]) => m,
-  );
+  Promise.all([
+    chunk,
+    import('@workspace/session-views/markdown/packages').then((m) => m.loadMarkdownPackages()).catch(() => undefined),
+  ]).then(([m]) => m);
 
 /** A chat's view: a chunk of its own, loaded with the web UI's messages
  * and the Markdown renderer when a chat is first shown. */
-const ChatPage = lazy(() =>
+const ChatPage = deferredView(() =>
   withMarkdown(import('./ChatPage.tsx')).then(async (m) => {
     await m.prepareChatPage(getLocale());
-    return { default: m.ChatPage };
+    return m.ChatPage;
   }),
 );
 
 /** A terminal's view: a chunk of its own (the terminal emulator and its
  * WebAssembly), loaded with the web UI's messages and the first terminal shown. */
-const TerminalScreen = lazy(() =>
-  Promise.all([import('./TerminalScreen.tsx'), loadWebLocale(getLocale()).catch(() => undefined)]).then(([m]) => ({
-    default: m.TerminalScreen,
-  })),
+const TerminalScreen = deferredView(() =>
+  Promise.all([import('./TerminalScreen.tsx'), loadWebLocale(getLocale()).catch(() => undefined)]).then(([m]) => m.TerminalScreen),
 );
 
 /** The agent's preview over a terminal: a chunk of its own (with the
  * conversation view), loaded with the web UI's messages, the Markdown
  * renderer and the first terminal that has one. */
-const PreviewCurtain = lazy(() =>
-  Promise.all([withMarkdown(import('./TerminalPreview.tsx')), loadWebLocale(getLocale()).catch(() => undefined)]).then(([m]) => ({
-    default: m.PreviewCurtain,
-  })),
+const PreviewCurtain = deferredView(
+  () =>
+    Promise.all([withMarkdown(import('./TerminalPreview.tsx')), loadWebLocale(getLocale()).catch(() => undefined)]).then(
+      ([m]) => m.PreviewCurtain,
+    ),
+  (status, { machineId, terminal }) => (
+    <PreviewStatus machineId={machineId} terminal={terminal}>
+      {status}
+    </PreviewStatus>
+  ),
 );
+
+function PreviewStatus({ machineId, terminal, children }: { machineId: string; terminal: string; children: ReactNode }) {
+  const form = usePreviewForm(machineId, terminal);
+  return form.mode === CurtainMode.Fullscreen ? (
+    <div className="m-preview-loading" data-term-overlay="">
+      {children}
+    </div>
+  ) : null;
+}
 
 const where = (machineLabel: string | undefined, ws: MobileWorkspace | null | undefined): string =>
   [machineLabel, ws && !ws.isFallback ? ws.title : null].filter(Boolean).join(' · ');
@@ -85,13 +106,14 @@ export async function openSideChat(ops: MobileOpsClient | null, machineId: strin
   if (!ops) throw refused('offline');
   const asked = question.trim();
   const title = asked.replace(/\s+/g, ' ');
-  const reply = await ops.sideChat(machineId, chatId, title.length > SIDE_TITLE ? `${title.slice(0, SIDE_TITLE - 1)}…` : title).promise;
+  const sideTitle = title.length > SIDE_TITLE ? `${title.slice(0, SIDE_TITLE - 1)}…` : title;
+  const reply = await ops.call('chat.side', { machineId, chatId, ...(sideTitle ? { title: sideTitle } : {}) }).promise;
   const made = reply.ok ? parseChatState((reply.result as { chat?: unknown } | undefined)?.chat) : null;
   if (!made) throw refused(reply.error);
   useMobileStore.getState().applyMachineChatStates(machineId, [{ ...made, sideOf: made.sideOf ?? chatId }], false);
   navigate({ page: 'chat', machineId, chatId: made.id });
   if (!asked) return;
-  const sent = await ops.sendChatMessage(made.id, asked, machineId).promise;
+  const sent = await ops.call('chat.send', { machineId, chatId: made.id, text: asked }).promise;
   // The side chat is shown with what went wrong; the question stays in the
   // draft it came from.
   if (!sent.ok) throw refused(sent.error);
@@ -103,7 +125,7 @@ function SessionError({ message, onDismiss }: { readonly message: string | null;
   return (
     <div className="m-session-error" role="alert">
       <span className="m-session-error-text">{message}</span>
-      <IconButton icon={<X aria-hidden />} label={t('banner.dismiss')} onPress={onDismiss} />
+      <IconButton icon={<X aria-hidden />} label={t('toast.dismiss')} onPress={onDismiss} />
     </div>
   );
 }
@@ -120,21 +142,19 @@ export function ChatSession({
   const { hub, session } = useApp();
   const locale = useMobileStore((s) => s.locale);
   const state = useMobileStore((s) => s.chatStates[machineId]?.[chatId]);
+  const readOnly = !!state?.handedOverTo;
   const machine = useMobileStore((s) => s.machines.find((m) => m.id === machineId));
   const ws = useWorkspaceOf(workspaces, machineId, (w) => w.agents.some((a) => a.chatId === chatId));
   const agent = ws?.agents.find((a) => a.chatId === chatId);
   const kind = state?.kind || agent?.agent || '';
   const title = state?.title || agent?.title || (kind ? displayAgentName(kind) : t('chat.title'));
-  const status = state ? normalizeAgentStatus(state.status, state.state, state.unread) : agent?.status;
+  const status = state ? chatStatus(state) : agent?.status;
   const handleChatSeen = session.handleChatSeen;
   const onSeen = useCallback((seq: number) => handleChatSeen(machineId, chatId, seq), [handleChatSeen, machineId, chatId]);
   // A side chat (`/btw`): the phone has no split, so it is a chat page of
   // its own over this one, and Back returns here.
-  const opsRef = hub.opsRef;
-  const onSideChat = useCallback(
-    (question: string) => openSideChat(opsRef.current, machineId, chatId, question),
-    [opsRef, machineId, chatId],
-  );
+  const ops = hub.ops;
+  const onSideChat = useCallback((question: string) => openSideChat(ops, machineId, chatId, question), [ops, machineId, chatId]);
   const sideOf = state?.sideOf;
   const origin = useMobileStore((s) => (sideOf ? s.chatStates[machineId]?.[sideOf] : undefined));
   const setQueueError = hub.setQueueError;
@@ -175,25 +195,21 @@ export function ChatSession({
             </>
           }
           subtitle={where(machine?.label ?? machineId, ws) || undefined}
-          actions={<MoreButton label={t('session.menu')} onOpen={() => navigate({ page: 'sessionMenu' })} />}
+          actions={!readOnly && <MoreButton label={t('session.menu')} onOpen={() => navigate({ page: 'sessionMenu' })} />}
           below={<Notices />}
         />
       }
     >
       <SessionError message={hub.queueError} onDismiss={() => hub.setQueueError(null)} />
-      {hub.opsRef.current && (
-        <Suspense fallback={<LoadingState />}>
-          <ChatPage
-            ops={hub.opsRef.current}
-            machineId={machineId}
-            chatId={chatId}
-            locale={locale}
-            kind={kind}
-            onSeen={onSeen}
-            onSideChat={onSideChat}
-          />
-        </Suspense>
-      )}
+      <ChatPage
+        ops={hub.ops}
+        machineId={machineId}
+        chatId={chatId}
+        locale={locale}
+        kind={kind}
+        onSeen={onSeen}
+        onSideChat={readOnly ? undefined : onSideChat}
+      />
     </Page>
   );
 }
@@ -289,7 +305,7 @@ export function TerminalSession({
   const preview = hasPreview(rec);
   const form = usePreviewForm(machineId, terminal);
   const full = preview && form.mode === CurtainMode.Fullscreen;
-  const key = sessionKey(machineId, terminal);
+  const key = terminalViewKey(machineId, terminal);
   const fitted = useTerminalView((s) => !!s.fitted[key]);
   // The terminal was larger than the screen on this page (once it was, Fit
   // to phone stays in the bar: a keyboard that opens and closes would
@@ -297,7 +313,7 @@ export function TerminalSession({
   const [overflowed, setOverflowed] = useState<string | null>(null);
   const overflow = overflowed === key;
   const onOverflow = useCallback((o: boolean) => o && setOverflowed(key), [key]);
-  const ops = hub.opsRef.current;
+  const ops = hub.ops;
   // Entered while the agent waits in the terminal: the terminal and its keys
   // from the first paint (the curtain goes back once the agent goes on).
   const entered = useRef<string | null>(null);
@@ -359,42 +375,26 @@ export function TerminalSession({
     >
       <SessionError message={hub.queueError} onDismiss={() => hub.setQueueError(null)} />
       {ops && (
-        <Suspense fallback={<LoadingState />}>
-          <TerminalScreen
-            ops={ops}
-            machineId={machineId}
-            terminal={terminal}
-            title={title}
-            connected={connected}
-            onError={hub.setQueueError}
-            onOverflow={onOverflow}
-            onTyped={onTyped}
-            keys={!full}
-            banner={
-              preview && form.folded && status === 'blocked' ? (
-                <div className="m-term-banner" role="status" data-preview-blocked="">
-                  <AgentDot status="blocked" />
-                  <span className="m-term-banner-text">{t('preview.blocked', { agent: displayAgentName(agentKind) })}</span>
-                </div>
-              ) : undefined
-            }
-            overlay={
-              preview ? (
-                <Suspense
-                  fallback={
-                    full ? (
-                      <div className="m-preview-loading" data-term-overlay="">
-                        <LoadingState />
-                      </div>
-                    ) : null
-                  }
-                >
-                  <PreviewCurtain ops={ops} machineId={machineId} terminal={terminal} />
-                </Suspense>
-              ) : undefined
-            }
-          />
-        </Suspense>
+        <TerminalScreen
+          ops={ops}
+          machineId={machineId}
+          terminal={terminal}
+          title={title}
+          connected={connected}
+          onError={hub.setQueueError}
+          onOverflow={onOverflow}
+          onTyped={onTyped}
+          keys={!full}
+          banner={
+            preview && form.folded && status === 'blocked' ? (
+              <div className="m-term-banner" role="status" data-preview-blocked="">
+                <AgentDot status="blocked" />
+                <span className="m-term-banner-text">{t('preview.blocked', { agent: displayAgentName(agentKind) })}</span>
+              </div>
+            ) : undefined
+          }
+          overlay={preview ? <PreviewCurtain ops={ops} machineId={machineId} terminal={terminal} /> : undefined}
+        />
       )}
     </Page>
   );

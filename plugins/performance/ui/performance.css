@@ -1,0 +1,16 @@
+/* The Performance page: what the app uses now, as the kit's Table of its
+   parts and a list of facts about its terminals. */
+.perf-usage {
+  margin: 4px 0;
+  max-width: 36rem;
+  font-variant-numeric: tabular-nums;
+}
+.perf-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.perf-heading .settings-group {
+  margin-bottom: 0;
+}

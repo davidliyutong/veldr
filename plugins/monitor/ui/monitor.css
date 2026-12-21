@@ -1,0 +1,761 @@
+/* System Monitor & Task Manager plugin (plugins/monitor/ui):
+   the DashboardCard of two hover cards (the status bar's item, a sidebar
+   machine row held with ⌘) and the Task Manager panel/pane. */
+
+.monitor-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.level-warn {
+  color: var(--warning);
+}
+.level-hot {
+  color: var(--error);
+}
+
+/* ---- The status bar's item ---- */
+.monitor-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+.monitor-status-item:hover {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.monitor-status-item.locked {
+  color: var(--accent);
+}
+.monitor-status-item .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.monitor-status-nums {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.monitor-status-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.monitor-status-val {
+  display: inline-block;
+  width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.monitor-dot {
+  opacity: 0.5;
+}
+
+/* ---- The dashboard's hover cards (StatusItem.tsx) ---- */
+/* The status bar's and a sidebar machine row's: the kit's HoverCard, its
+   head the dashboard's title; it scrolls when the window is short. */
+.ui-hover-card.monitor-popover {
+  width: min(350px, calc(100vw - 16px));
+  max-width: none;
+  max-height: min(76vh, 620px);
+  overflow: auto;
+}
+.monitor-popover .ui-hover-card-title {
+  font-weight: normal;
+}
+
+/* ---- Shared DashboardCard ---- */
+.monitor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--fg);
+  font-size: var(--fs-md);
+}
+/* Its title: the machine's state, name, system and uptime, and Refresh. */
+.monitor-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.monitor-card-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.monitor-card-name {
+  font-weight: 600;
+  font-size: var(--fs-base);
+}
+.monitor-card-sub {
+  font-size: var(--fs-xs);
+}
+.monitor-card-empty {
+  padding: 10px 2px;
+  font-size: var(--fs-sm);
+}
+.monitor-card-scope {
+  display: flex;
+  align-items: center;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.monitor-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.monitor-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.monitor-sec + .monitor-sec {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.monitor-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.monitor-sec-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  color: var(--fg);
+}
+.monitor-sec-label .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+.monitor-sec-meta {
+  font-size: var(--fs-xs);
+  margin-left: auto;
+  white-space: nowrap;
+}
+.monitor-sec-val {
+  font-weight: 600;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+  width: 3.4em;
+  text-align: right;
+  flex: none;
+}
+.monitor-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.monitor-meter {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-3);
+  overflow: hidden;
+}
+.monitor-meter.small {
+  height: 4px;
+  border-radius: var(--radius-xs);
+}
+.monitor-meter > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width 0.25s ease;
+}
+.monitor-spark {
+  width: 52px;
+  height: 14px;
+  flex: none;
+}
+.monitor-rate-spark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.monitor-rate-scale {
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* One line under a meter (load, what is available, swap): what does not
+   fit is cut, never a second line. */
+.monitor-subline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.monitor-subline > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- GPU per-item rows ---- */
+.monitor-gpu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.monitor-gpu-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+}
+.monitor-gpu-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+.monitor-gpu-idx {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--accent);
+  flex: none;
+}
+.monitor-gpu-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+.monitor-gpu-metric {
+  display: grid;
+  grid-template-columns: 3.1em 1fr auto;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+}
+
+/* ---- Network & Disk rows ---- */
+.monitor-net-rates {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.monitor-net-rx,
+.monitor-net-tx {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.monitor-net-rx .lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--ds-chart-green);
+}
+.monitor-net-tx .lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--ds-chart-blue);
+}
+.monitor-ifaces {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+}
+.monitor-iface {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-xs);
+}
+
+/* ---- Sensors ---- */
+.monitor-sensor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.monitor-sensor-chip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+}
+.monitor-sensor-chip .lucide {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+.monitor-sensor-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 12px;
+}
+.monitor-sensor {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+
+.monitor-disk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.monitor-disk-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.monitor-disk-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+}
+.monitor-disk-mount {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+}
+.monitor-disk-pct {
+  min-width: 2.8em;
+  text-align: right;
+  font-weight: 600;
+}
+
+/* ---- Task Manager Panel / Pane ---- */
+.monitor-tm {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  font-size: var(--fs-md);
+}
+
+/* The machine's load beside its scope: its hover card's trigger. */
+.monitor-tm-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.monitor-tm-summary:hover,
+.monitor-tm-summary[aria-expanded='true'] {
+  border-color: var(--line-2);
+  color: var(--fg);
+}
+.monitor-tm-summary > span {
+  flex: none;
+}
+/* Its card: a figure a line, its name first. */
+.monitor-tm-summary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 15rem;
+  max-width: 24rem;
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+.monitor-tm-summary-row {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.monitor-tm-summary-row > dt {
+  color: var(--fg-dim);
+}
+.monitor-tm-summary-row > dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+.monitor-tm-summary-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.monitor-tm-summary-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* ---- Task Manager Disk I/O & Network cards ---- */
+.monitor-tm-io-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
+.monitor-tm-io-cards.wide {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.monitor-tm-io-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.monitor-tm-io-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-tm-io-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--fg);
+  flex: none;
+}
+.monitor-tm-io-label .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+.monitor-tm-io-rates {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+}
+.monitor-io-read {
+  color: var(--ds-chart-cyan);
+}
+.monitor-io-write {
+  color: var(--ds-chart-orange);
+}
+.monitor-tm-io-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-ifaces-toggle {
+  flex: none;
+  padding: 0 4px;
+  height: 16px;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.monitor-ifaces-toggle:hover,
+.monitor-ifaces-toggle[aria-expanded='true'] {
+  color: var(--fg);
+  border-color: var(--line-2);
+  background: var(--bg-2);
+}
+.monitor-ifaces-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 15rem;
+}
+
+/* ---- Removable storage volumes drawer ---- */
+.monitor-volumes {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--bg-1);
+}
+.monitor-volumes-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.monitor-volumes-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  color: var(--fg);
+}
+.monitor-volumes-title .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+.monitor-volumes-empty {
+  padding: 6px 2px;
+  font-size: var(--fs-xs);
+}
+.monitor-volumes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.monitor-volume-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.monitor-volume-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-volume-label {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  font-size: var(--fs-sm);
+}
+.monitor-volume-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-volume-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+}
+.monitor-volume-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+/* The filter of the processes, and how many it shows. */
+.monitor-tm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.monitor-search-box {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+}
+.monitor-search-icon {
+  position: absolute;
+  left: 7px;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-mute);
+  pointer-events: none;
+}
+.monitor-search-input {
+  width: 100%;
+  height: var(--ctl);
+  padding: 0 6px 0 25px;
+  font-size: var(--fs-md);
+}
+.monitor-tm-count {
+  flex: none;
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The processes: the kit's table, its name cell holding the row's own
+   buttons, which float at the row's end under the pointer. */
+.monitor-tm-table {
+  flex: 1;
+  min-height: 0;
+}
+.monitor-proc-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.monitor-proc-name {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+/* Shown only to give a match its place. */
+.monitor-tm .ui-table-row:has(> .ui-table-cell [data-ancestor]) {
+  opacity: 0.58;
+}
+.monitor-state[data-state='R'] {
+  color: var(--done);
+  font-weight: 600;
+}
+.monitor-state[data-state='Z'],
+.monitor-state[data-state='T'] {
+  color: var(--warning);
+}
+.monitor-state {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+.monitor-proc-actions {
+  position: absolute;
+  right: calc(var(--ui-table-more) + 8px);
+  top: 50%;
+  transform: translateY(-50%);
+  display: none;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  background: var(--bg-2);
+}
+.monitor-tm .ui-table-row[aria-selected='true'] .monitor-proc-actions {
+  background: var(--accent-soft);
+}
+.monitor-tm .ui-table-row:hover .monitor-proc-actions,
+.monitor-tm .ui-table-row:focus-within .monitor-proc-actions {
+  display: inline-flex;
+}
+@media (hover: none) {
+  .monitor-proc-actions {
+    display: none;
+  }
+}
+/* A kill held under the pointer, the size of the row's icon buttons. */
+.monitor-proc-hold {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+}
+.monitor-proc-hold > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.monitor-proc-hold:hover {
+  color: var(--error);
+}
+.monitor-tm-batch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ---- Process detail footer ---- */
+.monitor-tm-detail {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line-2);
+  background: var(--bg-1);
+}
+.monitor-tm-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+.monitor-tm-detail-meta {
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.monitor-tm-detail-cmd {
+  display: block;
+  max-height: 4.5em;
+  overflow: auto;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  word-break: break-all;
+  user-select: text;
+}

@@ -5,11 +5,11 @@ import { BoundedQueueFullError } from '../ops/index.ts';
 import { t, type MessageKey } from '../i18n/index.ts';
 
 const ERROR_TEXT: Readonly<Record<string, MessageKey>> = {
+  review_changed: 'error.review_changed',
   outcome_unknown: 'error.outcome_unknown',
   link_closed: 'error.not_connected',
   not_connected: 'error.not_connected',
-  device_class_denied: 'error.device_class_denied',
-  op_forbidden_on_mobile: 'error.device_class_denied',
+  unsupported_operation: 'error.unsupported_operation',
   forbidden: 'error.forbidden',
   not_found: 'error.not_found',
   machine_offline: 'error.machine_offline',

@@ -1,29 +1,33 @@
-// Pairing this phone with a Hub: the Hub's pairing text (what its QR code
-// holds), scanned or pasted; a pairing code goes directly to the Hub over
-// its WSS endpoint and waits for its administrator to approve this phone's
-// key, a Cloud QR payload goes through the signed-in Cloud account.
-import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react';
+// Direct offers go to the hub over WSS. Cloud invitations use the signed-in account.
+import { localPreferences } from '@workspace/client-core/preferences';
+import { deferredView } from '@workspace/ui/States';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Camera, X } from 'lucide-react';
 import { PAIRING_OFFER_SCHEME } from '../../../../backend/shared/proto/pairing/offer.ts';
-import { useSecondTick } from '../../../../web/src/lib/scheduler.ts';
-import { Spinner } from '../../../../web/src/ui/Spinner.tsx';
+import { useSecondTick } from '@workspace/ui/scheduler';
+import { Spinner } from '@workspace/ui/Spinner';
 import { APP_SLUG } from '../../brand.ts';
 import { useApp } from '../../app/context.ts';
+import type { PairingProgress } from '../../app/usePairingAndAuth.ts';
 import { navigateBack } from '../../app/navigation.ts';
-import { CloudPairingStage, DirectPairingStage, type DirectPairingProgress } from '../../auth/index.ts';
+import { type CloudDirectoryHub, CloudPairingStage, DirectPairingStage, MAX_DEVICE_NAME } from '../../auth/index.ts';
 import { t } from '../../i18n/index.ts';
 import { hubLabel } from '../../model/hubName.ts';
 import { pairingErrorText, isPairingAborted } from '../pairingText.ts';
 import { qrScanSupported } from '../qrSupport.ts';
 import { Group, Note } from '../Page.tsx';
-import { MenuFrame } from './MenuLayer.tsx';
+import { MenuFrame } from './MenuFrame.tsx';
 
 /** The camera's scanner: a chunk of its own, loaded when it is first opened. */
-const QrScanner = lazy(() => import('../QrScanner.tsx').then((m) => ({ default: m.QrScanner })));
+const QrScanner = deferredView(() => import('../QrScanner.tsx').then((m) => m.QrScanner));
 
-/** How a pairing goes: the cloud flow's stages (a version 1 QR payload) or
- * the direct flow's (a pairing offer, by code over WSS). */
-export type PairingProgress = { readonly stage: CloudPairingStage } | DirectPairingProgress;
+type Step =
+  | { kind: 'idle' }
+  | { kind: 'scanning'; request: symbol }
+  | { kind: 'pairing'; request: symbol; progress?: PairingProgress }
+  | { kind: 'paired'; hub: string }
+  | { kind: 'cancelled' }
+  | { kind: 'failed'; message: string };
 
 /** `m:ss` until a moment, updated every second while visible. */
 function Countdown({ until }: { readonly until: number }) {
@@ -33,19 +37,16 @@ function Countdown({ until }: { readonly until: number }) {
   return <span className="pair-countdown">{t('pair.timeLeft', { time })}</span>;
 }
 
-/** The status line of a pairing in progress or just done; null when there is none. */
-function progressText(progress: PairingProgress): string | null {
-  switch (progress.stage) {
+function statusText(step: Step): string | null {
+  if (step.kind === 'paired') return t('pair.paired', { hub: step.hub });
+  if (step.kind !== 'pairing') return null;
+  switch (step.progress?.stage) {
     case CloudPairingStage.Claiming:
       return t('pair.claiming');
     case CloudPairingStage.WaitingConfirm:
       return t('pair.waitingConfirm');
-    case CloudPairingStage.Confirmed:
-      return t('pair.confirmed');
     case DirectPairingStage.Connecting:
       return t('pair.connecting');
-    case DirectPairingStage.Approved:
-      return t('pair.paired', { hub: hubLabel(progress.pairing) });
     default:
       return null;
   }
@@ -54,85 +55,84 @@ function progressText(progress: PairingProgress): string | null {
 /** Where the pairing device name is kept on this phone (localStorage). */
 export const DEVICE_NAME_KEY = `${APP_SLUG}.mobile.deviceName`;
 
-function readSavedDeviceName(): string {
-  try {
-    const v = typeof localStorage === 'undefined' ? null : localStorage.getItem(DEVICE_NAME_KEY);
-    if (v && v.trim()) return v.trim().slice(0, 64);
-  } catch {
-    // private window without storage
-  }
-  return t('pair.deviceNameDefault');
+function readSavedDeviceName() {
+  return localPreferences.get(DEVICE_NAME_KEY)?.trim().slice(0, MAX_DEVICE_NAME) || t('pair.deviceNameDefault');
 }
 
-function writeSavedDeviceName(name: string): void {
-  const trimmed = name.trim().slice(0, 64);
-  if (!trimmed) return;
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(DEVICE_NAME_KEY, trimmed);
-  } catch {
-    // private window without storage
-  }
+function writeSavedDeviceName(name: string) {
+  const trimmed = name.trim().slice(0, MAX_DEVICE_NAME);
+  if (trimmed) localPreferences.set(DEVICE_NAME_KEY, trimmed);
 }
 
-export function PairPage() {
-  const { auth } = useApp();
+export function PairPage({ hubId }: { hubId?: string }) {
+  const { auth, hub } = useApp();
+  const selected = hubId ? hub.directoryHubs.find((d) => d.hubId === hubId) : undefined;
   const { handleCancelPair } = auth;
   const [text, setText] = useState('');
   const [deviceName, setDeviceName] = useState(() => readSavedDeviceName());
-  const [pairing, setPairing] = useState(false);
-  const [progress, setProgress] = useState<PairingProgress | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [scanning, setScanning] = useState(false);
-  const canScan = qrScanSupported();
+  const [step, setStep] = useState<Step>({ kind: 'idle' });
+  const active = useRef<symbol | null>(null);
+  // Transfer ownership synchronously, before another submit or camera result
+  // can arrive. Only the current request may advance or finish its step.
+  const transition = (from: symbol | null, next: Step) => {
+    if (active.current !== from) return false;
+    active.current = 'request' in next ? next.request : null;
+    setStep(next);
+    return true;
+  };
+  useLayoutEffect(
+    () => () => {
+      active.current = null;
+      handleCancelPair();
+    },
+    [handleCancelPair],
+  );
 
-  // Leaving PairPage mid-pairing aborts the in-flight pairing so a later
-  // approval cannot silently switch the active Hub in the background.
-  useEffect(() => () => handleCancelPair(), [handleCancelPair]);
-
-  const start = async (raw: string) => {
-    setError(null);
-    setNotice(null);
-    setProgress(null);
-    setPairing(true);
+  const start = async (raw: string | CloudDirectoryHub, scan: symbol | null = null) => {
+    const request = Symbol();
+    if (!transition(scan, { kind: 'pairing', request })) return;
+    if (scan && typeof raw === 'string') setText(raw);
     writeSavedDeviceName(deviceName);
     try {
-      await auth.handlePair(raw, deviceName, setProgress);
-      setText('');
+      const paired = await auth.handlePair(raw, deviceName, (progress) => transition(request, { kind: 'pairing', request, progress }));
+      if (transition(request, { kind: 'paired', hub: hubLabel(paired) })) setText('');
     } catch (err) {
-      setProgress(null);
-      if (isPairingAborted(err)) setNotice(t('pair.cancelled'));
-      else setError(pairingErrorText(err));
-    } finally {
-      setPairing(false);
+      transition(request, isPairingAborted(err) ? { kind: 'cancelled' } : { kind: 'failed', message: pairingErrorText(err) });
     }
   };
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    void start(text);
-  };
-  const status = progress ? progressText(progress) : null;
-  const done = progress?.stage === DirectPairingStage.Approved || progress?.stage === CloudPairingStage.Confirmed;
-
+  const scanning = step.kind === 'scanning';
+  const pairing = step.kind === 'pairing';
+  const progress = pairing ? step.progress : undefined;
+  const status = statusText(step);
   return (
     <MenuFrame title={t('pair.title')}>
-      <p className="m-note">{t('pair.hint')}</p>
-      <Group title={t('pair.title')}>
-        <form className="m-form" onSubmit={submit}>
-          <label className="m-field">
-            <span>{t('pair.payloadLabel')}</span>
-            <textarea
-              id="mobile-qr-payload"
-              className="input mono"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder={t('pair.payloadPlaceholder', { scheme: PAIRING_OFFER_SCHEME })}
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              disabled={pairing}
-            />
-          </label>
+      <p className="m-note">{hubId ? t('pair.directoryHint', { command: APP_SLUG + ' pair --cloud' }) : t('pair.hint')}</p>
+      {hubId && !selected && <Note tone="error">{t('pair.error.changed')}</Note>}
+      <Group title={selected ? selected.name : t('pair.title')}>
+        <form
+          className="m-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (selected) void start(selected);
+            else if (!hubId && text.trim()) void start(text);
+          }}
+        >
+          {!hubId && (
+            <label className="m-field">
+              <span>{t('pair.payloadLabel')}</span>
+              <textarea
+                id="mobile-qr-payload"
+                className="input mono"
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder={t('pair.payloadPlaceholder', { scheme: PAIRING_OFFER_SCHEME })}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={pairing || scanning}
+              />
+            </label>
+          )}
           <label className="m-field">
             <span>{t('pair.deviceNameLabel')}</span>
             <input
@@ -140,48 +140,62 @@ export function PairPage() {
               className="input"
               value={deviceName}
               onChange={(e) => setDeviceName(e.target.value)}
-              maxLength={64}
+              maxLength={MAX_DEVICE_NAME}
               disabled={pairing}
             />
           </label>
           <div className="m-buttons">
-            <button type="submit" className="primary" disabled={!text.trim() || pairing}>
-              {t('pair.claimButton')}
-            </button>
-            {canScan && (
-              <button type="button" disabled={pairing} onClick={() => setScanning((s) => !s)}>
+            {(!hubId || (!pairing && step.kind !== 'paired')) && (
+              <button type="submit" className="primary" disabled={(hubId ? !selected : !text.trim()) || pairing || scanning}>
+                {t(hubId ? 'pair.request' : 'pair.claimButton')}
+              </button>
+            )}
+            {!hubId && qrScanSupported() && (
+              <button
+                type="button"
+                disabled={pairing}
+                onClick={() =>
+                  scanning ? transition(step.request, { kind: 'idle' }) : transition(null, { kind: 'scanning', request: Symbol() })
+                }
+              >
                 {scanning ? <X /> : <Camera />}
                 {scanning ? t('pair.scanStop') : t('pair.scan')}
               </button>
             )}
             {pairing && (
-              <button type="button" onClick={auth.handleCancelPair}>
-                {t('pair.cancel')}
+              <button
+                type="button"
+                onClick={() => {
+                  if (transition(step.request, { kind: 'cancelled' })) handleCancelPair();
+                }}
+              >
+                {t('dialog.cancel')}
               </button>
             )}
           </div>
         </form>
-        {scanning && (
-          <Suspense fallback={<Spinner />}>
-            <QrScanner
-              onResult={(value) => {
-                setScanning(false);
-                setText(value);
-                void start(value);
-              }}
-            />
-          </Suspense>
-        )}
+        {scanning && <QrScanner onResult={(value) => void start(value, step.request)} />}
       </Group>
 
+      {progress?.stage === 'verify' && (
+        <Group title={t('pair.fingerprintLabel')}>
+          <div className="pair-waiting" role="status">
+            <p className="m-form-hint">{t('pair.compare')}</p>
+            <div>{t('pair.hubKey')}</div>
+            <div className="pair-fingerprint mono">{progress.hubFingerprint}</div>
+            <div>{t('pair.deviceKey')}</div>
+            <div className="pair-fingerprint mono">{progress.fingerprint}</div>
+            <Countdown until={progress.expiresAt} />
+            <button type="button" className="primary" onClick={progress.confirm}>
+              {t('pair.match')}
+            </button>
+          </div>
+        </Group>
+      )}
       {progress?.stage === DirectPairingStage.Waiting && (
         <Group title={t('pair.fingerprintLabel')}>
           <div className="pair-waiting" role="status">
-            <p className="m-form-hint">
-              {t('pair.waitingApproval', {
-                hub: hubLabel({ hubId: progress.hubId, hubName: progress.hubName, hubPubkey: progress.hubPubkey }),
-              })}
-            </p>
+            <p className="m-form-hint">{t('pair.waitingApproval', { hub: hubLabel(progress) })}</p>
             <div className="pair-fingerprint mono">{progress.fingerprint}</div>
             <p className="m-form-hint">{t('pair.fingerprintHint')}</p>
             <Countdown until={progress.decideBy} />
@@ -190,11 +204,11 @@ export function PairPage() {
       )}
       {status && (
         <p className="m-note m-pair-status" role="status">
-          {!done && <Spinner />}
+          {pairing && <Spinner />}
           {status}
         </p>
       )}
-      {done && (
+      {step.kind === 'paired' && (
         <div className="m-form">
           <div className="m-buttons">
             <button type="button" onClick={navigateBack}>
@@ -203,10 +217,10 @@ export function PairPage() {
           </div>
         </div>
       )}
-      {notice && <Note>{notice}</Note>}
-      {error && (
+      {step.kind === 'cancelled' && <Note>{t('pair.cancelled')}</Note>}
+      {step.kind === 'failed' && (
         <Note tone="error">
-          <span className="error-text">{error}</span>
+          <span className="error-text">{step.message}</span>
         </Note>
       )}
     </MenuFrame>

@@ -1,67 +1,63 @@
 # 22 · Terminal protocol for clients
 
-`GET /api/v1/term` is one WebSocket from a client to the hub for every machine's terminals: the terminal core's records and events, each terminal's raw output, and input the client encodes itself ([architecture](../architecture.md#terminals)).
-
 ## Context
 
-A client that emulates terminals itself (the web UI, [26](26-web-terminals.md); the Mobile PWA) needs each terminal's raw output, several viewers per terminal, and input it encodes itself. The terminal core provides that per machine ([21](21-terminal-core.md)), but only through the machine's node, and its protocol also runs commands, reads files and stops the server, which clients must not get. Out of scope: emulating terminals in the hub, a layout model in the hub, replacing `/ws`.
+Desktop and [mobile](53-mobile-pwa.md#terminals) emulate terminals at the client. They need raw output and independent input for several viewers. A [dedicated channel](../architecture.md#terminals) across machines keeps terminal traffic from delaying settings and agent events.
 
 ## Decisions
 
-### A channel of its own, beside `/ws`
+The hub and both clients share the binary frame codec. The built-in core advertises checkpoint support. Translate a running herdr-core’s original stream without sending it any new operations. Each viewer owns its acknowledgement policy.
 
-Terminal output is busy; as new message types on `/ws` it would delay machine, settings and agent messages in the shared queue.
+### Calls and records
 
-### Allowlisted calls, records passed through
+Expose only approved terminal and document methods. Bind each request to its machine and refuse the core's own routing parameter. Passing the entire [core protocol](21-terminal-core.md) through would expose unrelated file, process and server operations.
 
-Calls pass only an allowlist of terminal and document methods (`backend/features/terminals/allowlist.ts`); anything else, and any call carrying the core's machine-routing parameter `on`, is refused and audited. Passing the core's protocol through was rejected because clients could then call `machine.exec`, `file.*` and `server.stop`. Records and events otherwise pass through unchanged, plus the detected agents ([25](25-agent-detection.md)), so clients follow the core's API as it grows without the hub changing.
+Exclude terminals of other machines and [hidden terminals](37-agent-chats.md#the-chat-host) from snapshots, events and direct requests. A reserved label alone proves nothing because any program can set it. Audit refused calls.
 
-### Levels per machine, per message
-
-One channel serves every machine, and a user with a grant on any machine opens it ([08](08-web-access-and-security.md#users-and-authorization)), so the level is asked at each subscription, call, attach and input frame for the machine the message names, never once for the channel. Below `view` nothing of the machine's core is asked; below `operate` the client is a viewer: writes refused, every attach an observer, its subscription passive (it starts no terminal core), and `terminal.read` without history `lines`, since with them herdr-core scrolls a program on the alternate screen for every viewer. A change of the grants applies to open channels at once: what no longer fits the client's level ends, and it attaches anew in the mode it has now.
+Preserve the core's records where possible and add [agent detection](25-agent-detection.md). A replacement marker can explain why a shell changed. Its absence cannot prove continuity. Creation times can distinguish reused PIDs. None of these observations authorizes [resuming an agent](33-workspace-restore.md).
 
 ### One backend per machine
 
-The hub keeps one connection to each machine's core however many clients follow it, so the core sees one viewer per hub, not one per client, and every client sees the same event order; a snapshot and the events after it go out under one lock, so a later subscriber loses or duplicates nothing. The backend disconnects a little after its last subscriber leaves; programs keep running.
+Share one core connection per machine and hub. Publish the initial snapshot and subsequent events in order so a new subscriber cannot miss or duplicate a change. When the core reports missed events, replace the subscriber's terminals with the snapshot it carries rather than patching them: sequence numbers restart with the core, so they cannot be compared across its restarts. After the last subscriber and hub observer leave, the connection can close while programs keep running.
+
+Bind calls, attach capacity and input callbacks to the current connection. A late response cannot use or release a replacement connection's slot. Register each stream before resolving its attach request because output can arrive immediately. Forget pending input and scrollback previews when their client scope ends.
+
+### Terminal checkpoints and ordered changes
+
+An attachment carries either a request for a checkpoint or the position of an intact emulator. Positions count PTY bytes and grid changes within one terminal epoch. A replacement emulator, node or program needs a new baseline. An output frame must start at the position already applied. Never apply a partial suffix or infer state from a quiet period.
+
+The hub binds the epoch before forwarding data. After a short disconnect, a replay boundary separates missed output from live effects. During checkpoint transfer the active screen becomes usable before older history arrives. Only a complete, validated checkpoint or replay can be resumed.
 
 ### Credit from the drawing client to the program
 
-The client acknowledges bytes it has drawn; the hub forwards that as the core's credit, capped at what it sent, so a client that stops drawing stops the program. Acknowledging the core as soon as the hub read was rejected: a slow client's backlog would queue in the hub. Observers send nothing.
+Credit covers the full binary payload. Visible panes acknowledge live changes after drawing. Hidden panes and decoders waiting for a complete record return credit as they consume it, so a checkpoint larger than the window can finish. Cap acknowledgements at outstanding output. Bound pending calls, attaches and unsent data separately.
 
 ### Passive subscriptions
 
-A client that only reads a machine's terminals (the Mobile PWA reading the layouts of its home list, [53](53-mobile-pwa.md)) subscribes with `passive`: the backend connects only to a core that runs and starts none, telling the subscriber `no_core` meanwhile. Starting a core for every subscription was rejected because a phone reading its home list would start a core on every machine it can see; attaching a terminal brings one up. Subscribing again without `passive` upgrades the subscription, never the other way round. A hub of an earlier release ignores the member and brings the core up as for any subscription, so neither side needs a capability.
+Reading the phone's home list must leave stopped cores alone. A passive subscription can follow a running core and report its absence. A later active subscription can start it. A passive read cannot downgrade an active subscription.
 
 ### The hub's own observers
 
-A phone's home list hears agents on `/ws`, and its lock-screen notifications need them while it is not connected at all ([53](53-mobile-pwa.md#notifications)). So the hub itself holds the backend of each machine whose terminals a device with an open hublink session, or a phone with an enabled push target, may view (`backend/kernel/devices/watch.ts`), keeping its agent detection without subscribers. Like a passive subscriber it connects only to a core that runs and does not clear a stop from the UI. Rejected: starting cores when machines connect (a long-lived process on machines nobody uses terminals on), and holding every machine's backend while the hub runs (a connection and a detection per machine that nobody needs).
+A connected device needs agent updates even without a terminal pane. [Notifications](53-mobile-pwa.md#notifications) can also reach an offline phone. While a registered device is connected or an eligible push destination exists, observe all enabled machines. These observers cannot start a stopped core. Background reads must omit history because herdr-core can scroll an alternate-screen program for every viewer.
 
 ### Typing without sizing
 
-An attach's `cols` and `rows` are the size the viewer sets; 0 × 0 sets none, and the viewer still types. The Mobile PWA attaches so, to show a terminal the desktop sizes without laying its programs out again ([53](53-mobile-pwa.md)).
+A zero-by-zero attachment leaves terminal size unchanged and still accepts input. This lets a phone follow a desktop terminal without reflowing it. An observing attachment cannot type, resize, change focus or mark an agent's turn as seen.
 
 ### The last viewer's stream is parked
 
-A core sets a terminal's size only through streams; without a viewer it jumps to the headless size and full-screen programs lay out twice. So the hub keeps the last size-setting stream of a live terminal attached but unread, owned by no client, until another size-setting viewer attaches, the terminal ends or the backend disconnects. Holding the size by `terminal.run`'s size (it applies only until the first viewer) or by herdr-core's `config.toml` (the user's own file) was rejected.
+The core takes its size from attached streams. Dropping the last viewer can reset a full-screen program to headless dimensions and force another redraw on return. Keep the last sizing stream attached but unread until another takes over, the program ends or the backend disconnects.
 
-### Hub-added environment, never secrets
+### Environment and file requests
 
-The hub adds the program windows' display variables ([14](14-gui-windows.md)) and the ssh session's to `terminal.run`'s `env`, the display's replacing the client's. Vault variables never go there, because herdr-core persists that environment ([30](30-variable-vault.md)).
+Use the machine's [display](14-gui-windows.md) and optional SSH session environment when launching programs. Keep [vault secrets](30-variable-vault.md#workspace-preset-injection) out of the launch record because herdr-core persists it.
 
-### `veldr open` reaches the client that typed
-
-A file `veldr open` names in a terminal ([49](49-terminal-command.md)) goes to the client that typed into that terminal last, or another window of that user, and only to a client that asked for opens; never to another user's.
+Route [file requests](49-terminal-command.md) to the client that last typed into the terminal. Only an opted-in window of the same user can receive them. Automatic terminal responses cannot determine that destination.
 
 ### The layout document
 
-Clients arrange a machine's terminals in the core's document `layout` (`web/src/term/layout.ts`), written with `doc.set` against the version last read, so it is the same in every client of the machine. The hub never writes it; it reads it only to know where sessions are, for collab's tools ([47](47-agent-collab.md)) and the phones' notifications ([53](53-mobile-pwa.md#notifications)).
+Clients write only [shared structure](04-layout-and-keyboard.md#one-layout-document-per-machine). The hub rejects local view fields in a layout write and treats plugin payloads as opaque. Compare the revision last read on every write, including the one-time upgrade of an earlier layout. Readers of the same old revision must derive the same tab and split identities so the device that loses the write race can still restore its view.
 
-## Invariants
+Preserve unknown fields and node kinds. A partial or future layout can display recognizable tabs. Only a complete, acknowledged revision can establish that a pane has gone or authorize a replacement write. [Recovery on an empty core](33-workspace-restore.md#restoring-the-layout) starts from the last confirmed layout because a disconnect can hide a rejected edit. The hub reads layout for [collaboration](47-agent-collab.md) and phone notifications.
 
-- Unknown fields and node kinds of the layout document are kept and written back, so a newer client's additions survive an older client's edit; a version 1 document reads as one workspace. The contract is `spec/vectors/layout/*.json`, run by the web tests.
-- No snapshot, event or list holds the product's hidden terminals (by reserved name and label together) or another machine's terminals of the core; a call or attach naming one is answered `not_found` and audited.
-- Pending attaches and calls per client are bounded.
-
-## Security
-
-Clients get only the allowlisted methods, never the core's exec, file or server methods, and never hidden or other machines' terminals; nothing of a machine whose terminals the user may not view; on a machine where the user is a viewer, no writes, screens without history, and every attach an observer. See the terminal clients rows in [SECURITY.md](../../SECURITY.md).
+See [terminal safeguards](../../SECURITY.md#terminals-and-program-windows) for the protocol boundary.

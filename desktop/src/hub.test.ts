@@ -8,16 +8,15 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
 import { nativeDevFile } from '../../backend/shared/lib/nativefile';
+import type { HubStart, ToHub } from '../../backend/hosts/desktop/control';
+import { muxChild } from '../../backend/hosts/desktop/mux';
 import {
   nodePort,
-  serveChannel,
-  serveRequest,
-  type HubStart,
+  serveHublinkChannel as serveChannel,
+  serveHublinkRequest as serveRequest,
   type NodePort,
   type Port,
-  type ToHub,
-} from '../../backend/hosts/desktop/bridge';
-import { muxChild } from '../../backend/hosts/desktop/mux';
+} from '../../backend/shared/proto/hublink/bridge';
 import { SLUG } from '../../backend/shared/lib/brand';
 import {
   channelHead,
@@ -198,8 +197,8 @@ test('the hub starts with what the main process holds for it, and answers the sh
   const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost'), log: (t) => logged.push(t) });
   await host.start();
   assert.deepEqual(children[0].got[0], { t: 'start', start: START });
-  const res = await host.fetch('/api/settings');
-  assert.deepEqual(await res.json(), { url: `${APP_ORIGIN}/api/settings`, host: APP_HOST });
+  const res = await host.fetch('/api/backend/settings');
+  assert.deepEqual(await res.json(), { url: `${APP_ORIGIN}/api/backend/settings`, host: APP_HOST });
   assert.match(host.diagnostics, /hub: starting/);
   assert.deepEqual(logged, ['hub: starting\n']);
   await host.stop();
@@ -238,6 +237,7 @@ test('a hub that cannot start fails the start, and is not started again', async 
   const silent = spawner(['silent']);
   const slow = new HubHost({ spawner: silent.s, start: START, lost: () => {}, startMs: 30 });
   const starting = slow.start();
+  assert.equal((await slow.fetch('/api/ui/settings')).status, 503);
   t.mock.timers.tick(30);
   await assert.rejects(starting, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubTimeout');
   t.mock.timers.tick(500);
@@ -254,6 +254,14 @@ test('a crash restarts the hub, the requests meanwhile wait for it; crashing on 
   const host = new HubHost({ spawner: s, start: START, lost: (e) => lost.push(e), maxRestarts: 2, restartWindowMs: 1000, now: () => now });
   await host.start();
   children[0].exit(9);
+  assert.equal((await host.fetch('/api/ui/keybindings')).status, 503);
+  const failed = Promise.withResolvers<string>();
+  host.channel('/api/ui/ws', {
+    open: () => failed.reject(new Error('opened across a restart')),
+    message: () => {},
+    close: () => failed.resolve('closed'),
+  });
+  assert.equal(await failed.promise, 'closed');
   const req1 = host.fetch('/x');
   t.mock.timers.tick(500);
   const res = await req1;
@@ -295,8 +303,7 @@ test('channels: a frame’s end goes to the hub once it serves; the shell’s ow
   const host = new HubHost({ spawner: s, start: START, lost: () => {} });
   await host.start();
   const got: unknown[] = [];
-  let resolveGot!: () => void;
-  const gotMessage = new Promise<void>((r) => (resolveGot = r));
+  const { promise: gotMessage, resolve: resolveGot } = Promise.withResolvers<void>();
   const ch = host.channel('/ws', {
     open: () => ch.send('ping'),
     message: (d) => {
@@ -372,8 +379,7 @@ test("a frame's channel: of the app's origin, a path of it, WebSocket subprotoco
 
 test('stdioChild triggers hub recovery when stdout closes while the child process is still alive', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let resolveHangArrived!: () => void;
-  const hangArrived = new Promise<void>((r) => (resolveHangArrived = r));
+  const { promise: hangArrived, resolve: resolveHangArrived } = Promise.withResolvers<void>();
 
   class FakeProc extends EventEmitter {
     readonly stdin = new PassThrough();
@@ -496,6 +502,13 @@ test('HubHost.restart stops the old child before spawning a new one, skips crash
   assert.ok(events.indexOf('exit:2') < events.indexOf('fork:3'), events.join(', '));
   assert.ok(events.indexOf('exit:3') < events.indexOf('fork:4'), events.join(', '));
 
+  let staleCalls = 0;
+  const unsubscribe = host.onRpc(() => staleCalls++);
+  children[0].emit('message', { t: 'rpc', req: {} });
+  children[0].exit(1);
+  assert.equal(staleCalls, 0);
+  unsubscribe();
+
   // A syntax-error boot failure during restart rejects restart() without calling lost(), and a subsequent restart recovers.
   nextBehavior = 'failed';
   await assert.rejects(host.restart(), (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubFailed');
@@ -514,11 +527,13 @@ test('HubHost.restart stops the old child before spawning a new one, skips crash
   assert.deepEqual(await (await afterCrash).json(), { id: 7 });
 
   // Calling stop() while restart() is stopping the old child cancels the restart without spawning another child.
+  const old = children.at(-1)!;
   const beforeStopCount = children.length;
   const abortedRestart = host.restart();
   await host.stop();
   await assert.rejects(abortedRestart, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubLost');
   assert.equal(children.length, beforeStopCount);
+  assert.equal(old.got.filter((m) => m.t === 'stop').length, 1);
 });
 
 test('HubHost.restart cancels a pending crash-backoff retry without forking a duplicate child', async (t) => {
@@ -774,4 +789,84 @@ extended('hubSpawnSpec closes inherited fds >= 3 in a real child process on Linu
     closeSync(fdB);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('HubHost.request over stdioChild uses direct mux stream with zero MessageChannel pair() allocations', async () => {
+  const toChild = new PassThrough();
+  const fromChild = new PassThrough();
+  const stderr = new PassThrough();
+  const ee = new EventEmitter();
+  const proc = Object.assign(ee, {
+    pid: 4242,
+    stdin: toChild,
+    stdout: fromChild,
+    stderr,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill() {
+      this.exitCode = 0;
+      ee.emit('close', 0, null);
+      return true;
+    },
+  }) as unknown as ChildProcess;
+
+  const childMux = muxChild(toChild, fromChild);
+  childMux.on('message', (e) => {
+    const m = e.data as ToHub;
+    if (m.t === 'start') {
+      childMux.postMessage({ t: 'ready' });
+    } else if (m.t === 'request' && e.ports[0]) {
+      void serveRequest(e.ports[0], m.head, async (req) => {
+        const body = req.body ? await req.arrayBuffer() : new ArrayBuffer(0);
+        return Response.json({ method: req.method, path: new URL(req.url).pathname, bytes: body.byteLength });
+      });
+    } else if (m.t === 'stop') {
+      (proc as unknown as { exitCode: number }).exitCode = 0;
+      proc.emit('close', 0, null);
+    }
+  });
+
+  let pairCalls = 0;
+  const host = new HubHost({
+    spawner: {
+      fork: () => stdioChild(proc, (end) => nodePort(end as NodePort)),
+      pair() {
+        pairCalls++;
+        const { port1, port2 } = new MessageChannel();
+        port1.unref();
+        port2.unref();
+        return [port1, port2];
+      },
+      port: (end) => nodePort(end as NodePort),
+    },
+    start: START,
+    lost: () => assert.fail('lost'),
+  });
+
+  await host.start();
+
+  const getRes = await host.fetch('/api/machines');
+  assert.equal(getRes.status, 200);
+  assert.deepEqual(await getRes.json(), { method: 'GET', path: '/api/machines', bytes: 0 });
+
+  const payload = new Uint8Array(256 << 10).fill(0x5a);
+  const uploadStream = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(payload);
+      c.close();
+    },
+  });
+  const postRes = await host.request(
+    new Request(`${APP_ORIGIN}/api/m/local/upload?name=test.bin`, {
+      method: 'POST',
+      body: uploadStream,
+      ...({ duplex: 'half' } as object),
+    }),
+    APP_ORIGIN,
+  );
+  assert.equal(postRes.status, 200);
+  assert.deepEqual(await postRes.json(), { method: 'POST', path: '/api/m/local/upload', bytes: payload.byteLength });
+  assert.equal(pairCalls, 0, 'HubHost.request over stdioChild must not allocate any MessageChannel pair');
+
+  await host.stop();
 });

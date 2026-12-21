@@ -5,11 +5,11 @@
 // the same words, reasons and guards (docs/features/52-ui-components.md#the-cloud-portal).
 import { createContext, useCallback, useContext, useState, type ReactElement, type ReactNode } from 'react';
 import { Check } from 'lucide-react';
-import { ContextMenu } from '../../../../web/src/ui/Menu.tsx';
-import { MenuSheet, type SheetItem } from '../../../../web/src/ui/MenuSheet.tsx';
-import { openMenu, openMenuAt, type MenuEntry } from '../../../../web/src/contextMenu.ts';
-import type { DisabledReason } from '../../../../web/src/ui/disabled.ts';
-import type { MenuRequest } from '../../../../web/src/ui/useContextMenuTrigger.ts';
+import { ContextMenu } from '@workspace/ui/Menu';
+import { MenuSheet, type SheetItem } from '@workspace/ui/MenuSheet';
+import { openMenu, openMenuAt, type MenuEntry } from '@workspace/ui/contextMenu';
+import type { DisabledReason } from '@workspace/ui/disabled';
+import type { MenuRequest } from '@workspace/ui/useContextMenuTrigger';
 import { useLayout } from './layout.tsx';
 
 export interface Command {

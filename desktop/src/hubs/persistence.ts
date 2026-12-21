@@ -1,22 +1,58 @@
-// Persisted hubs.json store (mode 0600) and orphaned `hub-*` partition cleanup.
-import { readdirSync, rmSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+// @state hub-partitions | desktop instance and paired hub id | pairing changes and manifest integrity | recover the manifest before changing records | explicit persisted unpair only | Desktop pairing manifest
+// Persisted hubs.json store (mode 0600) and explicit `hub-*` partition removal.
+import { lstatSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { validInstance } from '../../../backend/shared/lib/brand';
-import { CONTRACT_LIMITS, isValidHubBinary, isValidSpkiPin, isValidWssHubUrl, type HubAddress } from '../../../web/src/host/contract';
+import { CONTRACT_LIMITS, isValidHubBinary, isValidSpkiPin, isValidWssHubUrl, type HubAddress } from '@workspace/desktop-contract';
 import { HUB_DIR_PREFIX } from '../origin';
+import { capturePartition } from '../partition';
 import { isValidHubId } from '../policy';
 import { writeAtomic } from '../unlockStore';
 import {
   CONTROL_CHARS,
   HUBS_FILE,
   HubKeyMismatchError,
+  isKnownAddressKind,
   isPlainObject,
   MAX_PAIRED_HUBS,
   normalizePubkeyHex,
   type StoredHubRecord,
+  type CatalogStatus,
+  type PartitionEvidence,
+  type PartitionOutcome,
 } from './types';
 
 const MAX_HUBS_FILE_BYTES = 256 * 1024;
+const readFailure = (e: unknown): CatalogStatus => (e instanceof Error && e.message === 'oversized' ? 'oversized' : 'unreadable');
+
+interface PartitionCleanup {
+  detach(): Promise<boolean | void>;
+  clear(): Promise<boolean | void>;
+}
+
+interface FileSig {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly ctimeNs: bigint;
+  readonly mtimeNs: bigint;
+}
+
+interface CatalogSnapshot {
+  readonly text: string;
+  readonly sig: FileSig;
+}
+
+class RemovalAbortedError extends Error {}
+
+function sameFileSig(a: FileSig, b: FileSig): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+}
+
+function sameSnapshot(a: CatalogSnapshot | undefined, b: CatalogSnapshot | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.text === b.text && sameFileSig(a.sig, b.sig);
+}
 
 interface PersistedHubsFile {
   version: 1;
@@ -98,22 +134,42 @@ function sanitizeStoredHub(raw: unknown): StoredHubRecord | undefined {
   return out;
 }
 
-/** Reads a file up to `maxBytes` without following symlinks (`O_NOFOLLOW`). */
-async function readBoundedFile(file: string, maxBytes: number): Promise<string | undefined> {
+// A missing catalog permits first use only while no previous hub
+// partition exists. Do not follow a redirected Partitions directory.
+function partitionRoot(file: string) {
+  const root = join(dirname(file), 'Partitions');
+  const stat = lstatSync(root, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error('unsafe partition root');
+  return stat ? root : undefined;
+}
+function hasPartitions(file: string) {
+  const root = partitionRoot(file);
+  return !!root && readdirSync(root).some((name) => name.toLowerCase().startsWith(HUB_DIR_PREFIX));
+}
+
+/** Reads a file up to `maxBytes` without following symlinks (`O_NOFOLLOW`),
+ * returning both its decoded UTF-8 text and its verified file signature. */
+async function readBoundedFile(file: string, maxBytes: number): Promise<CatalogSnapshot | undefined> {
+  const original = lstatSync(file, { throwIfNoEntry: false, bigint: true });
+  if (!original) return;
+  if (!original.isFile() || original.nlink !== 1n) throw new Error('unreadable');
   const { constants } = await import('node:fs');
   const { open } = await import('node:fs/promises');
-  let handle;
+  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  } catch {
-    return undefined;
-  }
-  try {
-    const st = await handle.stat();
-    if (!st.isFile() || st.size > maxBytes) return undefined;
-    const buf = Buffer.alloc(st.size);
+    const st = await handle.stat({ bigint: true });
+    const sig: FileSig = { dev: st.dev, ino: st.ino, size: st.size, ctimeNs: st.ctimeNs, mtimeNs: st.mtimeNs };
+    if (!st.isFile() || !sameFileSig(original, sig)) throw new Error('unreadable');
+    if (st.size > maxBytes) throw new Error('oversized');
+    const buf = Buffer.alloc(Number(st.size));
     const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
-    return buf.subarray(0, bytesRead).toString('utf8');
+    if (
+      bytesRead !== buf.length ||
+      !sameFileSig(await handle.stat({ bigint: true }), sig) ||
+      !sameFileSig(lstatSync(file, { bigint: true }), sig)
+    )
+      throw new Error('incomplete read');
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(buf), sig };
   } finally {
     await handle.close();
   }
@@ -125,30 +181,67 @@ async function readBoundedFile(file: string, maxBytes: number): Promise<string |
 export class HubsStore {
   readonly file: string;
   private records: StoredHubRecord[] = [];
-  private loaded = false;
+  private source?: CatalogSnapshot;
+  private pending = Promise.resolve();
+  private readonly detaching = new Map<string, { pubkey: string; current: () => boolean }>();
+  status: CatalogStatus = 'initial';
+  private readonly counts = new Map<PartitionOutcome, number>();
+  private record(outcome: PartitionOutcome) {
+    const count = (this.counts.get(outcome) ?? 0) + 1;
+    this.counts.set(outcome, count);
+    try {
+      this.report?.({ catalog: this.status, outcome, count });
+    } catch {
+      /* Diagnostics cannot change a removal decision. */
+    }
+  }
 
-  constructor(userDataDir: string) {
+  constructor(
+    userDataDir: string,
+    private readonly report?: (decision: PartitionEvidence) => void,
+    private readonly commitFile: typeof writeAtomic = writeAtomic,
+  ) {
     this.file = join(userDataDir, HUBS_FILE);
   }
 
-  async load(): Promise<readonly StoredHubRecord[]> {
-    const text = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
-    this.loaded = true;
-    if (text === undefined) {
-      this.records = [];
-      return this.list();
+  get writable(): boolean {
+    return this.status === 'complete' || this.status === 'missing';
+  }
+
+  load(): Promise<readonly StoredHubRecord[]> {
+    return this.enqueue(async () => {
+      const records = await this.readCatalog();
+      if (!this.writable) this.record('blocked');
+      return records;
+    });
+  }
+
+  private async readCatalog(): Promise<readonly StoredHubRecord[]> {
+    this.records = [];
+    this.source = undefined;
+    try {
+      this.source = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
+      if (this.source === undefined) {
+        this.status = hasPartitions(this.file) ? 'missing_with_partitions' : 'missing';
+        return [];
+      }
+    } catch (e) {
+      this.status = readFailure(e);
+      return [];
     }
+    this.status = 'invalid';
     let parsed: unknown;
     try {
-      parsed = JSON.parse(text);
+      parsed = JSON.parse(this.source.text);
     } catch {
-      this.records = [];
-      return this.list();
+      return [];
     }
-    if (!isPlainObject(parsed) || parsed.version !== 1 || !Array.isArray(parsed.hubs)) {
-      this.records = [];
-      return this.list();
+    if (!isPlainObject(parsed)) return [];
+    if (parsed.version !== 1) {
+      this.status = 'unsupported';
+      return [];
     }
+    if (!Array.isArray(parsed.hubs)) return [];
     const seen = new Set<string>();
     const out: StoredHubRecord[] = [];
     for (const item of parsed.hubs) {
@@ -158,6 +251,7 @@ export class HubsStore {
       seen.add(rec.id);
       out.push(rec);
     }
+    this.status = out.length === parsed.hubs.length ? 'complete' : 'partial';
     this.records = out;
     return this.list();
   }
@@ -166,42 +260,72 @@ export class HubsStore {
     return this.records.map((r) => ({ ...r, address: { ...r.address } }));
   }
 
+  /** A changed or externally replaced file invalidates the held snapshot until
+   * a complete reload, even if the original bytes reappear. Keep its rows for display. */
+  private async matchesDisk() {
+    if (!this.writable) return false;
+    try {
+      const disk = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
+      if (sameSnapshot(disk, this.source)) return true;
+      this.status = 'invalid';
+    } catch (e) {
+      this.status = readFailure(e);
+    }
+    this.record('catalog_changed');
+    return false;
+  }
+
   get(hubId: string): StoredHubRecord | undefined {
     const r = this.records.find((x) => x.id === hubId);
     return r ? { ...r, address: { ...r.address } } : undefined;
   }
 
+  /** Only a complete catalog can authorize a connection or opening a native partition. */
+  connectionRecord(hubId: string) {
+    if (this.status !== 'complete') return;
+    const rec = this.records.find((r) => r.id === hubId);
+    if (rec && isKnownAddressKind(rec.address)) return { ...rec, address: { ...rec.address } };
+  }
+
   /** Persists a newly paired hub or updates metadata for an existing hub.
    * Throws `HubKeyMismatchError` if `record.id` already exists with a different
    * pinned backend static public key! */
-  async upsert(record: StoredHubRecord): Promise<StoredHubRecord> {
-    if (!this.loaded) await this.load();
+  upsert(record: StoredHubRecord, current?: () => boolean): Promise<StoredHubRecord> {
+    return this.edit((records) => this.insert(records, record), current);
+  }
+  private insert(records: StoredHubRecord[], record: StoredHubRecord): StoredHubRecord {
     const clean = sanitizeStoredHub(record);
     if (!clean) throw new Error('invalid hub record');
-    const idx = this.records.findIndex((x) => x.id === clean.id);
+    const idx = records.findIndex((x) => x.id === clean.id);
     if (idx >= 0) {
-      const prev = this.records[idx]!;
-      if (prev.pubkey !== clean.pubkey) {
-        throw new HubKeyMismatchError(`hub ${clean.id} pubkey mismatch (pinned key differs from offered key)`);
+      const prev = records[idx]!;
+      // An SSH server supplies its own Hub ID. It cannot take over a Cloud
+      // route's partition, even if it knows the public pin.
+      if (
+        prev.pubkey !== clean.pubkey ||
+        (prev.address.kind === 'rtc') !== (clean.address.kind === 'rtc') ||
+        (prev.address.kind === 'rtc' &&
+          clean.address.kind === 'rtc' &&
+          (clean.address.hubId !== prev.address.hubId || clean.address.cloudUrl !== prev.address.cloudUrl))
+      ) {
+        throw new HubKeyMismatchError(`hub ${clean.id} pinned identity or Cloud route changed`);
       }
       const merged: StoredHubRecord = {
         ...prev,
         ...clean,
         pubkey: prev.pubkey, // pinned permanently
-        notifications: clean.notifications ?? prev.notifications,
+        notifications: prev.notifications ?? clean.notifications,
         build: clean.build ?? prev.build,
         apiVersion: clean.apiVersion ?? prev.apiVersion,
         deviceId: clean.deviceId ?? prev.deviceId,
       };
-      this.records[idx] = merged;
-      await this.save();
+      records[idx] = merged;
       return { ...merged, address: { ...merged.address } };
     }
-    if (this.records.length >= MAX_PAIRED_HUBS) {
+    if (records.length >= MAX_PAIRED_HUBS) {
       throw new Error(`at most ${MAX_PAIRED_HUBS} paired hubs allowed`);
     }
-    this.records.push(clean);
-    await this.save();
+    records.push(clean);
     return { ...clean, address: { ...clean.address } };
   }
 
@@ -211,100 +335,191 @@ export class HubsStore {
     hubId: string,
     patch: Partial<Pick<StoredHubRecord, 'name' | 'notifications' | 'build' | 'apiVersion' | 'deviceId'>>,
   ): Promise<StoredHubRecord | undefined> {
-    if (!this.loaded) await this.load();
-    const idx = this.records.findIndex((x) => x.id === hubId);
-    if (idx < 0) return undefined;
-    const prev = this.records[idx]!;
-    const next: StoredHubRecord = { ...prev };
-    if (
-      typeof patch.name === 'string' &&
-      patch.name.trim() &&
-      patch.name.length <= CONTRACT_LIMITS.maxHubNameLen &&
-      !CONTROL_CHARS.test(patch.name)
-    ) {
-      next.name = patch.name.trim();
-    }
-    if (typeof patch.notifications === 'boolean') next.notifications = patch.notifications;
-    if (typeof patch.build === 'string' && patch.build.length <= CONTRACT_LIMITS.maxHubBuildLen) next.build = patch.build;
-    if (typeof patch.apiVersion === 'number' && Number.isInteger(patch.apiVersion) && patch.apiVersion >= 1) {
-      next.apiVersion = patch.apiVersion;
-    }
-    if (
-      typeof patch.deviceId === 'string' &&
-      patch.deviceId.length > 0 &&
-      patch.deviceId.length <= 128 &&
-      !CONTROL_CHARS.test(patch.deviceId)
-    ) {
-      next.deviceId = patch.deviceId;
-    }
-    this.records[idx] = next;
-    await this.save();
-    return { ...next, address: { ...next.address } };
+    return this.edit((records) => {
+      const idx = records.findIndex((x) => x.id === hubId);
+      if (idx < 0) return undefined;
+      const prev = records[idx]!;
+      const next: StoredHubRecord = { ...prev };
+      if (
+        typeof patch.name === 'string' &&
+        patch.name.trim() &&
+        patch.name.length <= CONTRACT_LIMITS.maxHubNameLen &&
+        !CONTROL_CHARS.test(patch.name)
+      ) {
+        next.name = patch.name.trim();
+      }
+      if (typeof patch.notifications === 'boolean') next.notifications = patch.notifications;
+      if (typeof patch.build === 'string' && patch.build.length <= CONTRACT_LIMITS.maxHubBuildLen) next.build = patch.build;
+      if (typeof patch.apiVersion === 'number' && Number.isInteger(patch.apiVersion) && patch.apiVersion >= 1) {
+        next.apiVersion = patch.apiVersion;
+      }
+      if (
+        typeof patch.deviceId === 'string' &&
+        patch.deviceId.length > 0 &&
+        patch.deviceId.length <= 128 &&
+        !CONTROL_CHARS.test(patch.deviceId)
+      ) {
+        next.deviceId = patch.deviceId;
+      }
+      records[idx] = next;
+      return { ...next, address: { ...next.address } };
+    });
   }
 
-  async remove(hubId: string): Promise<boolean> {
-    if (!this.loaded) await this.load();
-    const before = this.records.length;
-    this.records = this.records.filter((x) => x.id !== hubId);
-    if (this.records.length === before) return false;
-    await this.save();
-    return true;
+  /** Capture the exact registration before any asynchronous self-revoke. */
+  prepareRemoval(hubId: string) {
+    const record = this.records.find((r) => r.id === hubId);
+    if (!record || !this.writable) return undefined;
+    const root = dirname(this.file);
+    const partition = capturePartition(root, 'hub', hubId);
+    return {
+      current: () => this.writable && this.records.includes(record),
+      commit: async (cleanup?: PartitionCleanup, current?: () => boolean): Promise<boolean> => {
+        let committed: StoredHubRecord[] | undefined;
+        try {
+          committed = await this.edit(
+            (records) => {
+              const index = records.indexOf(record);
+              if (index < 0) return undefined;
+              records.splice(index, 1);
+              return records;
+            },
+            current,
+            () => new RemovalAbortedError(),
+          );
+        } catch (error) {
+          if (error instanceof RemovalAbortedError) {
+            this.record('registration_changed');
+            return false;
+          }
+          throw error;
+        }
+        if (!committed) {
+          this.record('registration_changed');
+          return false;
+        }
+        if (!cleanup) return true;
+        // Detach can re-enter the store, so never keep the writer queue
+        // occupied while waiting for windows to close.
+        const handoff = partition && { pubkey: record.pubkey, current: partition.current };
+        if (handoff) this.detaching.set(hubId, handoff);
+        let detached = false;
+        try {
+          detached = (await cleanup.detach()) !== false;
+        } catch (error) {
+          this.record('cleanup_failed');
+          throw error;
+        } finally {
+          if (handoff && this.detaching.get(hubId) === handoff) this.detaching.delete(hubId);
+        }
+        if (!detached) {
+          this.record('cleanup_failed');
+          return true;
+        }
+        if (!partition) {
+          this.record('directory_unverified');
+          return true;
+        }
+        await this.enqueue(async () => {
+          const valid = async () => {
+            if (this.records !== committed) {
+              this.record('catalog_changed');
+              return false;
+            }
+            if (!(await this.matchesDisk())) return false;
+            if (!partition.current()) {
+              this.record('directory_changed');
+              return false;
+            }
+            return true;
+          };
+          try {
+            if (!(await valid())) return;
+            if ((await cleanup.clear()) === false) {
+              this.record('cleanup_failed');
+              return;
+            }
+            if (await valid()) this.record(partition.remove() ? 'removed' : 'cleanup_failed');
+          } catch {
+            this.record('cleanup_failed');
+          }
+        });
+        return true;
+      },
+    };
   }
 
-  async save(): Promise<void> {
-    const payload: PersistedHubsFile = { version: 1, hubs: this.records };
-    await writeAtomic(this.file, JSON.stringify(payload, null, 2) + '\n');
+  async remove(hubId: string, cleanup?: PartitionCleanup): Promise<boolean> {
+    if (this.status === 'initial') await this.load();
+    return this.prepareRemoval(hubId)?.commit(cleanup) ?? false;
   }
-}
 
-/** Deletes `<userDataDir>/Partitions/hub-<id>` directories that are not present
- * in `allowedHubIds`. Never follows symlinks and verifies strict containment
- * inside `Partitions/`. Returns the removed directory names. */
-export function cleanupOrphanedHubDirs(
-  userDataDir: string,
-  allowedHubIds: ReadonlySet<string>,
-  platform: string = process.platform,
-): string[] {
-  if (!userDataDir) return [];
-  const partitionsDir = resolve(join(userDataDir, 'Partitions'));
-  let entries;
-  try {
-    entries = readdirSync(partitionsDir, { withFileTypes: true });
-  } catch {
-    return [];
+  /** Resolves when all catalog operations requested so far have settled. */
+  whenIdle(): Promise<void> {
+    return this.pending;
   }
-  const caseInsensitive = platform === 'darwin' || platform === 'win32';
-  const allowedLower = caseInsensitive ? new Set([...allowedHubIds].map((id) => id.toLowerCase())) : undefined;
-  const removed: string[] = [];
 
-  for (const entry of entries) {
-    if (!entry.name.startsWith(HUB_DIR_PREFIX)) continue;
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    const id = entry.name.slice(HUB_DIR_PREFIX.length);
-    const keep = allowedHubIds.has(id) || (allowedLower !== undefined && allowedLower.has(id.toLowerCase()));
-    if (keep) continue;
-    const full = resolve(partitionsDir, entry.name);
-    if (!full.startsWith(partitionsDir + sep)) continue;
-    try {
-      rmSync(full, { recursive: true, force: true });
-      removed.push(entry.name);
-    } catch {
-      // ignore locked/in-use files during startup sweep
-    }
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.pending.then(fn);
+    this.pending = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
   }
-  return removed;
-}
 
-/** Removes `<userDataDir>/Partitions/hub-<hubId>` safely without path traversal. */
-export function removeHubPartitionDir(userDataDir: string, hubId: string): boolean {
-  if (!userDataDir || !isValidHubId(hubId)) return false;
-  const partitionsDir = resolve(join(userDataDir, 'Partitions'));
-  const target = resolve(partitionsDir, `${HUB_DIR_PREFIX}${hubId}`);
-  if (!target.startsWith(partitionsDir + sep)) return false;
-  try {
-    rmSync(target, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
+  private edit<T>(
+    fn: (records: StoredHubRecord[]) => T,
+    current?: () => boolean,
+    supersededError: () => Error = () => new Error('Pairing superseded'),
+  ): Promise<T> {
+    return this.enqueue(async () => {
+      if (this.status === 'initial') await this.readCatalog();
+      if (!(await this.matchesDisk())) throw new Error('hub catalog unavailable or changed');
+      if (current && !current()) throw supersededError();
+      const records = this.records.slice();
+      const result = fn(records);
+      if (records.length === this.records.length && records.every((r, i) => r === this.records[i])) return result;
+      const payload: PersistedHubsFile = { version: 1, hubs: records };
+      const text = JSON.stringify(payload, null, 2) + '\n';
+      if (Buffer.byteLength(text) > MAX_HUBS_FILE_BYTES) throw new Error('oversized');
+      // The catalog and partition tree can change while the staged
+      // file is being written. A directory name is no proof of ownership.
+      const written = await this.commitFile(this.file, text, undefined, async () => {
+        if (!(await this.matchesDisk())) throw new Error('hub catalog changed');
+        if (current && !current()) throw supersededError();
+        if (this.status === 'missing' && hasPartitions(this.file)) {
+          this.status = 'missing_with_partitions';
+          throw new Error('missing hub catalog');
+        }
+        for (const next of records) {
+          if (this.records.some((prev) => prev.id === next.id)) continue;
+          const root = partitionRoot(this.file);
+          if (!root || !lstatSync(join(root, HUB_DIR_PREFIX + next.id), { throwIfNoEntry: false })) continue;
+          const handoff = this.detaching.get(next.id);
+          if (handoff?.pubkey !== next.pubkey || !handoff.current()) {
+            this.record('directory_unverified');
+            throw new Error('unverified hub partition');
+          }
+        }
+      });
+      this.records = records;
+      try {
+        const installed = await readBoundedFile(this.file, MAX_HUBS_FILE_BYTES);
+        if (installed && installed.text === text && installed.sig.dev === written.dev && installed.sig.ino === written.ino) {
+          this.source = installed;
+          this.status = 'complete';
+        } else {
+          this.source = undefined;
+          this.status = 'invalid';
+          this.record('catalog_changed');
+        }
+      } catch (e) {
+        this.source = undefined;
+        this.status = readFailure(e);
+        this.record('catalog_changed');
+      }
+      return result;
+    });
   }
 }

@@ -1,12 +1,12 @@
-// What the phone's terminals draw with (web/src/vt/appearance.ts): the
+// What the phone's terminals draw with (packages/terminal/src/vt/appearance.ts): the
 // design tokens' terminal palette of the theme in use, whose background is
 // the page's, the bundled terminal font, and the desktop app's defaults for
-// the rest of the terminal settings (spec/generated/registry.json); the text
+// the rest of the terminal settings (spec/generated/session.json); the text
 // size is the phone's own (Appearance's terminal text size, or the size that
 // fits a terminal another client sizes, zoomed by the user).
-import registry from '../../../spec/generated/registry.json';
+import registry from '../../../spec/generated/session.json';
 import tokens from '../../../spec/tokens.json';
-import type { Appearance, ThemeKind } from '../../../web/src/vt/appearance.ts';
+import type { Appearance, ThemeKind } from '@workspace/terminal/vt/appearance';
 import type { TerminalFontSize } from '../app/appearance.ts';
 
 /** The terminal text sizes the Appearance page offers, in CSS pixels. */

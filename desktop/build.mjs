@@ -5,6 +5,7 @@ await build({
   entryPoints: ['src/main.ts'],
   outfile: 'dist/main.cjs',
   bundle: true,
+  nodePaths: ['node_modules'],
   minifyWhitespace: true,
   minifySyntax: true,
   platform: 'node',
@@ -14,17 +15,18 @@ await build({
   external: ['electron', 'bufferutil', 'utf-8-validate'],
 });
 
-// Sandboxed preloads may require only a few electron modules, so bundle
-// them: the main window's, and the app's other windows' (their frames'
-// channels to the hub only).
+// The sandboxed preloads and the independent extension utility each
+// need a self-contained entry in the packaged app.
 for (const [entry, out] of [
   ['src/preload.ts', 'dist/preload.cjs'],
   ['src/framePreload.ts', 'dist/frames.cjs'],
+  ['src/extensionHost.ts', 'dist/extension-host.cjs'],
 ]) {
   await build({
     entryPoints: [entry],
     outfile: out,
     bundle: true,
+    nodePaths: ['node_modules'],
     minifyWhitespace: true,
     minifySyntax: true,
     platform: 'node',

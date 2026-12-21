@@ -1,0 +1,56 @@
+{
+  "name": "@workspace/terminal",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./panes": "./src/panes.ts",
+    "./preludes": "./src/preludes.ts",
+    "./protocol": "./src/protocol.ts",
+    "./connection": "./src/connection.ts",
+    "./store": "./src/store.ts",
+    "./fonts": "./src/fonts.ts",
+    "./links": "./src/links.ts",
+    "./math": "./src/math.ts",
+    "./mathRender": "./src/mathRender.ts",
+    "./vt/module": "./src/vt/module.ts",
+    "./vt/atlas": "./src/vt/atlas.ts",
+    "./vt/renderer": "./src/vt/renderer.ts",
+    "./vt/terminal": "./src/vt/terminal.ts",
+    "./vt/pane": "./src/vt/pane.ts",
+    "./vt/appearance": "./src/vt/appearance.ts",
+    "./vt/input": "./src/vt/input.ts",
+    "./vt/find": "./src/vt/find.ts",
+    "./vt/slotTracker": "./src/vt/slotTracker.ts",
+    "./vt/sharedCanvas": "./src/vt/sharedCanvas.ts",
+    "./vt/pane/inputController": "./src/vt/pane/inputController.ts",
+    "./vt/clipboard": "./src/vt/clipboard.ts",
+    "./vt/scrollMemory": "./src/vt/scrollMemory.ts",
+    "./vt/host": "./src/vt/host.ts",
+    "./vt/pane/hoverMath": "./src/vt/pane/hoverMath.ts",
+    "./vite": "./vite.ts",
+    "./agent": "./src/agent.ts",
+    "./testing/paneLink": "./__tests__/paneLink.ts"
+  },
+  "dependencies": {
+    "@workspace/client-core": "link:../client-core",
+    "@workspace/hub-contract": "link:../hub-contract",
+    "katex": "^0.19.1",
+    "lru-cache": "11.5.4",
+    "@workspace/session-i18n": "link:../session-i18n"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "react": "^19.3.1",
+    "zustand": "^5.1.0",
+    "vite": "^8.3.8",
+    "@types/react": "^19.2.0"
+  },
+  "packageManager": "pnpm@12.8.1",
+  "peerDependencies": {
+    "react": "^19.3.1",
+    "zustand": "^5.1.0"
+  }
+}

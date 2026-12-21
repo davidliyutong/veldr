@@ -1,24 +1,36 @@
+// @state keybinding-rules | Hub namespace and keybindings file | hand edit or rule replacement | retain the last good bindings on read failure | publish changes after a successful save or reload | Ordered rules and the current command catalog
+// @state-input host-file-versions | A changed rule list invalidates an edit prepared from the previous one
 // The one keybinding system of every client (web UI, desktop app), modeled
 // on VS Code's: commands with default keys per platform (commands.ts), and
 // a hand-editable JSONC file of the user's rules ({key, command, when};
 // command "-<id>" removes a binding) on the hub host. The hub serves the
 // effective bindings of every platform and their conflicts (GET
-// /api/keybindings); the clients only match keys. See
+// /api/ui/keybindings); the clients only match keys. See
 // docs/features/04-layout-and-keyboard.md.
 import { getNodeValue } from 'jsonc-parser';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { watchFile } from '#shared/host/userfile.ts';
 import { ConfigFail, detailed, saveFailed } from '../fail.ts';
 import { insertValue, parseText, removeValue, UserFile } from '../jsonc.ts';
-import { COMMANDS, PLATFORMS, WHENS, type Command, type Platform, type When } from './commands.ts';
+import {
+  assembleSections,
+  validateShortcuts,
+  type Section,
+  type Shortcut,
+  commandId,
+  validateCommands,
+  conflicts,
+  platformBindings,
+  type Rule,
+  type Conflict,
+} from './core.ts';
+import { isDeepStrictEqual } from 'node:util';
+import { packagedSections, packagedOwners, builtinSections, builtinCommands } from './builtins.ts';
+import { PLATFORMS, WHENS, type Command, type Platform, type When } from './commands.ts';
 import { gestureOf, normalize } from './keys.ts';
 
-/** A binding: a user's rule, or one in effect. */
-export interface Rule {
-  key: string;
-  command: string;
-  when?: When;
-}
+export { conflicts, type Conflict, type Rule } from './core.ts';
 
 /** Something wrong in the user's file: an entry that is not a valid rule
  * ("invalid"), a command no version of the hub has ("unknown"), a modifier
@@ -30,17 +42,10 @@ export interface Problem {
   detail?: string;
 }
 
-/** A key that runs more than one command in the same place, or a stroke
- * bound on its own that also starts chords (which then never run). */
-export interface Conflict {
-  key: string;
-  commands: string[];
-  prefix?: boolean;
-}
-
 /** A command as the API lists it. */
 export interface CommandJSON {
   id: string;
+  installed?: true;
   section: string;
   when: When;
   /** Its keys may be modifier gestures (Command.gestures). */
@@ -52,6 +57,7 @@ export interface CommandJSON {
 export interface State {
   /** The file's entries as written, unknown and invalid ones included. */
   user: unknown[];
+  revision: string;
   effective: Record<Platform, Rule[]>;
   conflicts: Record<Platform, Conflict[]>;
   problems: Problem[];
@@ -59,6 +65,7 @@ export interface State {
 
 export interface KeybindingsOptions {
   commands?: readonly Command[];
+  packages?: boolean;
   /** How often watch looks at the file. */
   pollMs?: number;
 }
@@ -67,7 +74,9 @@ export interface KeybindingsOptions {
 export const MAX_RULES = 1000;
 const MAX_BYTES = 256 << 10;
 
-const commandId = /^-?[A-Za-z0-9_.:-]{1,128}$/;
+// Comments and formatting belong to the latest JSONC text. The editor
+// replaces the entire ordered array, including fields it cannot interpret.
+const revisionOf = (user: readonly unknown[]) => createHash('sha256').update(JSON.stringify(user)).digest('hex');
 
 /** The platforms as the API's objects list them (sorted). */
 const SORTED_PLATFORMS = [...PLATFORMS].sort();
@@ -101,62 +110,29 @@ function parseRule(raw: unknown): Rule {
   return rule;
 }
 
-/** Whether two bindings can apply at the same time; the main UI's
- * (terminal) also apply in VS Code panes, for the keys VS Code leaves, and
- * wherever outside terminals (editor) does. */
-function overlaps(a: When | undefined, b: When | undefined): boolean {
-  if (a === b || a === 'always' || b === 'always') return true;
-  const main = (w: When | undefined) => w === 'terminal' || w === 'editor' || w === 'vscode';
-  return main(a) && main(b);
-}
-
-/** The keys that run several commands in the same place, and the strokes
- * bound alone that start chords too. */
-export function conflicts(effective: readonly Rule[]): Conflict[] {
-  const byKey = new Map<string, Rule[]>();
-  for (const r of effective) byKey.set(r.key, [...(byKey.get(r.key) ?? []), r]);
-  const keys = [...byKey.keys()].sort();
-  const out: Conflict[] = [];
-  const add = (key: string, prefix: boolean, rules: Rule[]) => {
-    const commands = [...new Set(rules.map((r) => r.command))];
-    if (commands.length > 1) out.push(prefix ? { key, commands, prefix } : { key, commands });
-  };
-  for (const k of keys) {
-    const rules = byKey.get(k)!;
-    add(
-      k,
-      false,
-      rules.flatMap((a, i) => rules.slice(i + 1).flatMap((b) => (a.command !== b.command && overlaps(a.when, b.when) ? [a, b] : []))),
-    );
-    // A modifier held starts no tap of it twice: gestures are no chords.
-    if (k.includes(' ') || gestureOf(k)) continue;
-    // A single stroke that starts chords shadows them where both apply.
-    const chords = keys.filter((other) => other.startsWith(k + ' ')).flatMap((other) => byKey.get(other)!);
-    add(
-      k,
-      true,
-      rules.flatMap((a) => chords.flatMap((b) => (overlaps(a.when, b.when) ? [a, b] : []))),
-    );
-  }
-  return out;
-}
-
 /** Holds the commands and the user's rules. */
 export class Keybindings {
-  readonly #commands: readonly Command[];
-  readonly #byId: ReadonlyMap<string, Command>;
+  readonly #base: readonly Shortcut[];
+  readonly #sections: readonly Section[];
+  #activeSections: readonly Section[];
+  #installed: ReadonlySet<string> = new Set();
+  get sections() {
+    return this.#activeSections;
+  }
+  #byId: ReadonlyMap<string, Command>;
   readonly #file: UserFile;
   readonly #pollMs: number;
-  readonly #subs = new Set<() => void>();
+  readonly #subs = new Set<(commands?: CommandJSON[]) => void>();
   // The file's text and entries as last read or written.
   #text = '';
   #user: unknown[] = [];
+  #revision = revisionOf(this.#user);
   #rules: Rule[] = []; // the entries that apply, in order
   #problems: Problem[] = [];
   // Set while the file is not a JSON array: the rules stay as they were and
   // nothing is written over it.
   #broken = false;
-  // Cached derived views for GET /api/keybindings (read by both the desktop
+  // Cached derived views for GET /api/ui/keybindings (read by both the desktop
   // shell and the UI at startup); cleared whenever the user's rules change.
   #allDefaults?: Record<Platform, Rule[]>;
   #cachedState?: State;
@@ -165,27 +141,12 @@ export class Keybindings {
    * path ("" keeps them in memory). Invalid commands and default keys
    * throw: they are programming errors. */
   constructor(path = '', o: KeybindingsOptions = {}) {
-    this.#commands = o.commands ?? COMMANDS;
+    this.#base = o.packages ? builtinCommands.filter((c) => !packagedOwners.has(c.owner)) : builtinCommands;
+    this.#sections = o.packages ? builtinSections.filter((s) => !packagedSections.has(s.id)) : builtinSections;
+    this.#activeSections = assembleSections(this.#sections);
     this.#file = new UserFile(path);
     this.#pollMs = o.pollMs ?? 2000;
-    const byId = new Map<string, Command>();
-    for (const c of this.#commands) {
-      if (byId.has(c.id) || !commandId.test(c.id) || c.id.startsWith('-') || !WHENS.includes(c.when)) {
-        throw new Error(`keybindings: invalid command ${c.id}`);
-      }
-      for (const d of c.defaults) {
-        let canonical: string;
-        try {
-          canonical = normalize(d.key);
-        } catch (e) {
-          throw new Error(`keybindings: ${c.id}: default ${JSON.stringify(d.key)}: ${(e as Error).message}`);
-        }
-        if (canonical !== d.key) throw new Error(`keybindings: ${c.id}: default ${JSON.stringify(d.key)} is not canonical (${canonical})`);
-        if (gestureOf(d.key) && !c.gestures) throw new Error(`keybindings: ${c.id}: default ${JSON.stringify(d.key)} is a gesture`);
-      }
-      byId.set(c.id, c);
-    }
-    this.#byId = byId;
+    this.#byId = o.commands ? validateCommands(o.commands) : validateShortcuts(this.#base, this.sections);
   }
 
   /** The keybindings file ("" in memory). */
@@ -221,8 +182,8 @@ export class Keybindings {
   /** Validates and saves the user's rules (JSON values), replacing them.
    * Entries naming commands this version does not have are kept (another
    * version may); entries that are not rules are refused. Throws a Fail:
-   * invalid, file, save. */
-  setUser(user: readonly unknown[]): void {
+   * invalid, file, conflict, save. */
+  setUser(user: readonly unknown[], expectedRevision: string): void {
     if (user.length > MAX_RULES) throw detailed('invalid', 400, `invalid keybindings: more than ${MAX_RULES} rules`);
     user.forEach((raw, i) => {
       let r: Rule;
@@ -235,39 +196,61 @@ export class Keybindings {
     });
     // A copy as JSON has it (the file's entries are JSON values).
     const next = JSON.parse(JSON.stringify(user)) as unknown[];
+    const previous = this.#revision;
     if (this.#file.changed()) {
       try {
         this.#read();
-      } catch {
-        // written over below, as if it were missing
-        this.#broken = false;
-        this.#text = '';
-        this.#user = [];
+      } catch (e) {
+        throw saveFailed(e);
       }
     }
     // A file that is not an array is not written over: it is being edited
     // by hand.
     if (this.#broken) throw new ConfigFail('file', 409, 'the keybindings file has errors');
+    if (expectedRevision !== this.#revision) {
+      if (previous !== this.#revision) this.#notify();
+      throw new ConfigFail('conflict', 409, 'keybindings changed');
+    }
     const text = editArray(this.#text, this.#user, next);
     if (Buffer.byteLength(text) > MAX_BYTES) throw detailed('invalid', 400, 'invalid keybindings: too large');
-    try {
-      this.#file.write(text);
-    } catch (e) {
-      throw saveFailed(e);
-    }
+    this.#file.write(text);
     this.#set(text, next);
     this.#notify();
   }
 
-  /** Calls fn after the rules change; returns what unsubscribes it. */
-  onChange(fn: () => void): () => void {
+  /** Include the command list only when the catalog itself changed. */
+  onChange(fn: (commands?: CommandJSON[]) => void): () => void {
     this.#subs.add(fn);
     return () => this.#subs.delete(fn);
   }
 
+  /** Saved shortcuts survive uninstallation. Re-evaluate the most recent
+   * in-memory rules on commit, including edits made during retirement. */
+  prepareCommands(additions: readonly Shortcut[], sections: readonly Section[]) {
+    const next = assembleSections([...this.#sections, ...sections]);
+    const commands = validateShortcuts([...this.#base, ...additions], next);
+    if (isDeepStrictEqual([...this.#byId.values()], [...commands.values()]) && isDeepStrictEqual(this.sections, next)) return;
+    return () => {
+      this.#activeSections = next;
+      this.#installed = new Set(additions.map((e) => e.command.id));
+      this.#byId = commands;
+      this.#allDefaults = undefined;
+      const problems = this.#problems;
+      this.#set(this.#text, this.#user);
+      if (this.#broken) this.#problems = problems;
+      return () => this.#notify(this.commands());
+    };
+  }
+
   /** The commands for the API. */
   commands(): CommandJSON[] {
-    return this.#commands.map((c) => ({ id: c.id, section: c.section, when: c.when, ...(c.gestures && { gestures: true as const }) }));
+    return [...this.#byId.values()].map((c) => ({
+      id: c.id,
+      section: c.section,
+      when: c.when,
+      ...(c.gestures && { gestures: true as const }),
+      ...(this.#installed.has(c.id) && { installed: true as const }),
+    }));
   }
 
   /** Whether a rule binds a modifier gesture to a command this version has
@@ -279,11 +262,7 @@ export class Keybindings {
 
   /** The default bindings on a platform, in command order. */
   defaults(platform: Platform): Rule[] {
-    return this.#commands.flatMap((c) =>
-      c.defaults
-        .filter((d) => d.platforms.length === 0 || d.platforms.includes(platform))
-        .map((d) => ({ key: d.key, command: c.id, when: c.when })),
-    );
+    return platformBindings([...this.#byId.values()], platform);
   }
 
   /** The default bindings of every platform. */
@@ -298,7 +277,8 @@ export class Keybindings {
     if (!this.#cachedState) {
       const effective = Object.fromEntries(SORTED_PLATFORMS.map((p) => [p, this.#effective(p)])) as Record<Platform, Rule[]>;
       this.#cachedState = {
-        user: structuredClone(this.#user),
+        user: this.#user,
+        revision: this.#revision,
         effective,
         conflicts: Object.fromEntries(SORTED_PLATFORMS.map((p) => [p, conflicts(effective[p])])) as Record<Platform, Conflict[]>,
         problems: this.#problems.map((p) => ({ ...p })),
@@ -364,13 +344,14 @@ export class Keybindings {
     });
     this.#text = text;
     this.#user = user;
+    this.#revision = revisionOf(user);
     this.#rules = rules;
     this.#problems = problems;
     this.#cachedState = undefined;
   }
 
-  #notify(): void {
-    for (const fn of [...this.#subs]) fn();
+  #notify(commands?: CommandJSON[]): void {
+    for (const fn of [...this.#subs]) fn(commands);
   }
 }
 

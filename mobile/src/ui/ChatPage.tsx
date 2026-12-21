@@ -1,17 +1,19 @@
 // A chat's page body: the desktop app's conversation view
-// (web/src/conversation/Conversation.tsx: its virtual list, Markdown, tool
+// (packages/session-views/src/conversation/Conversation.tsx: its virtual list, Markdown, tool
 // calls, permission and question cards and composer) on the phone's source
 // of the chat (../chat/source.ts). It is a chunk of its own, loaded when a
 // chat is first shown, with the web UI's messages of the phone's language;
 // its bar is the session page's (SessionPages.tsx), drawn before it loads.
 import { useEffect, useState } from 'react';
-import { Conversation } from '../../../web/src/conversation/Conversation.tsx';
-import { LoadingState } from '../../../web/src/ui/States.tsx';
+import { Conversation } from '@workspace/session-views/conversation/Conversation';
+import { LoadingState } from '@workspace/ui/States';
 import '../styles/chat.css';
 import { loadWebLocale } from '../app/language.ts';
 import { useChatSource, type PhoneChatSource } from '../chat/source.ts';
 import type { Locale } from '../i18n/index.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
+import { activePlugin } from '@workspace/client-core/plugins';
+import { useMobileStore } from '../state/mobileStore.ts';
 
 /** How long after the last event shown the chat is marked seen up to it. */
 export const SEEN_DELAY_MS = 400;
@@ -26,7 +28,7 @@ export interface ChatPageProps {
   readonly machineId: string;
   readonly chatId: string;
   readonly locale: Locale;
-  /** The agent's kind (spec/generated/registry.json). */
+  /** The agent's kind (spec/generated/session.json). */
   readonly kind?: string;
   /** The chat was shown up to its stored event seq. */
   readonly onSeen: (seq: number) => void;
@@ -49,7 +51,8 @@ function useSeen(source: PhoneChatSource | undefined, onSeen: (seq: number) => v
       told = seq;
       onSeen(seq);
     };
-    const off = source.subscribe(() => {
+    const off = source.subscribe((event) => {
+      if (event.t === 'reset') told = 0;
       if (timer === undefined) timer = setTimeout(tell, SEEN_DELAY_MS);
     });
     const onVisible = () => {
@@ -66,6 +69,7 @@ function useSeen(source: PhoneChatSource | undefined, onSeen: (seq: number) => v
 
 export function ChatPage({ ops, machineId, chatId, locale, kind, onSeen, onSideChat }: ChatPageProps) {
   const source = useChatSource(ops, machineId, chatId);
+  const pricingEnabled = useMobileStore((s) => activePlugin(s.plugins, 'pricing'));
   useSeen(source, onSeen);
 
   // The web UI's messages follow the phone's language.
@@ -83,7 +87,14 @@ export function ChatPage({ ops, machineId, chatId, locale, kind, onSeen, onSideC
   return (
     <div className="chat-page">
       {source ? (
-        <Conversation key={`${machineId}:${chatId}`} source={source} kind={kind ?? ''} minimap={false} onSideChat={onSideChat} />
+        <Conversation
+          key={`${machineId}:${chatId}`}
+          source={source}
+          kind={kind ?? ''}
+          minimap={false}
+          pricingEnabled={pricingEnabled}
+          onSideChat={onSideChat}
+        />
       ) : (
         <LoadingState />
       )}

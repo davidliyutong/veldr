@@ -1,6 +1,18 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { posix } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
@@ -138,4 +150,96 @@ describe('SafeFileTailer & openContainedRegular', () => {
       t.cleanup();
     }
   });
+
+  test('SafeFileTailer resets on truncation, atomic rotation, and in-place mid-file edits before offset', () => {
+    const t = tempDir();
+    try {
+      const uid = process.getuid!();
+      const file = posix.join(t.dir, 'live.jsonl');
+      const line1 = '{"id":1,"val":"alpha"}\n';
+      const pad = '{"pad":"' + 'p'.repeat(5000) + '"}\n';
+      const initial = line1 + pad;
+      writeFileSync(file, initial, 'utf8');
+
+      const tailer = new SafeFileTailer(file, { allowedRoots: [t.dir], uid });
+      expect(tailer.drainAll().map((x) => x.id ?? 'pad')).toEqual([1, 'pad']);
+      const off1 = tailer.position;
+
+      // 1. Metadata touch without content change must not spuriously reset.
+      const bumped = new Date(Date.now() + 60_000);
+      utimesSync(file, bumped, bumped);
+      expect(tailer.poll()).toEqual({ items: [], bytesRead: 0, more: false });
+      expect(tailer.position).toBe(off1);
+
+      // 2. In-place mid-file edit (>4 KiB before offset, trailing 4 KiB unchanged!) + append.
+      const fd = openSync(file, 'r+');
+      try {
+        const edited = Buffer.from('bravo', 'utf8');
+        writeSync(fd, edited, 0, edited.length, line1.indexOf('alpha'));
+      } finally {
+        closeSync(fd);
+      }
+      const line3 = '{"id":3,"val":"after"}\n';
+      writeFileSync(file, initial.replace('alpha', 'bravo') + line3, { flag: 'w' });
+      const bump2 = new Date(Date.now() + 120_000);
+      utimesSync(file, bump2, bump2);
+      const afterMidEdit = tailer.poll();
+      expect(afterMidEdit.reset).toBe(true);
+      expect(afterMidEdit.items.map((x) => x.val ?? 'pad')).toEqual(['bravo', 'pad', 'after']);
+
+      // 3. Same-size in-place edit with mtime change also resets cleanly.
+      const fd2 = openSync(file, 'r+');
+      try {
+        const edited2 = Buffer.from('delta', 'utf8');
+        writeSync(fd2, edited2, 0, edited2.length, line1.indexOf('alpha'));
+      } finally {
+        closeSync(fd2);
+      }
+      const bump3 = new Date(Date.now() + 180_000);
+      utimesSync(file, bump3, bump3);
+      const afterSameSize = tailer.poll();
+      expect(afterSameSize.reset).toBe(true);
+      expect(afterSameSize.items[0]).toEqual({ id: 1, val: 'delta' });
+
+      // 4. Truncate to smaller size resets cleanly instead of stalling at old offset.
+      writeFileSync(file, '{"id":10}\n', 'utf8');
+      const afterTrunc = tailer.poll();
+      expect(afterTrunc.reset).toBe(true);
+      expect(afterTrunc.items).toEqual([{ id: 10 }]);
+
+      // 5. Atomic rename (inode swap) to a larger file resets instead of reading mid-file.
+      const tmp = posix.join(t.dir, 'live.jsonl.new');
+      writeFileSync(tmp, '{"id":20,"msg":"rotated-1"}\n{"id":21,"msg":"rotated-2"}\n', 'utf8');
+      renameSync(tmp, file);
+      const afterRotate = tailer.poll();
+      expect(afterRotate.reset).toBe(true);
+      expect(afterRotate.items).toEqual([
+        { id: 20, msg: 'rotated-1' },
+        { id: 21, msg: 'rotated-2' },
+      ]);
+
+      // 6. seekEnd records prefix proof so an in-place edit before the sought end triggers reset.
+      writeFileSync(file, initial, 'utf8');
+      const tailer2 = new SafeFileTailer(file, { allowedRoots: [t.dir], uid });
+      tailer2.seekEnd();
+      expect(tailer2.poll()).toEqual({ items: [], bytesRead: 0, more: false });
+      const fd3 = openSync(file, 'r+');
+      try {
+        writeSync(fd3, Buffer.from('omega', 'utf8'), 0, 5, line1.indexOf('alpha'));
+      } finally {
+        closeSync(fd3);
+      }
+      const bump4 = new Date(Date.now() + 240_000);
+      utimesSync(file, bump4, bump4);
+      const afterSeekRewrite = tailer2.poll();
+      expect(afterSeekRewrite.reset).toBe(true);
+      expect(afterSeekRewrite.items[0]).toEqual({ id: 1, val: 'omega' });
+    } finally {
+      t.cleanup();
+    }
+  });
 });
+
+function tempDir(prefix = 'tailer-'): { dir: string; cleanup: () => void } {
+  return tempRoot(prefix);
+}

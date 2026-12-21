@@ -1,9 +1,13 @@
 // The channels between the shell and its app windows; every desktopShell
-// channel is derived from web/src/host/contract.ts (HOST_ENDPOINTS). The last
+// channel is derived from packages/desktop-contract/src/contract.ts (HOST_ENDPOINTS). The last
 // two are every app frame's hub channel shim (frames.ts).
-import { HOST_ENDPOINTS } from '../../web/src/host/contract';
+import { frameChannels } from '@workspace/desktop-contract/contract/channels';
+import { HOST_ENDPOINTS } from '@workspace/desktop-contract';
 
 export const channels = {
+  pluginProcesses: HOST_ENDPOINTS['extensions.processes'].channel,
+  openExtension: HOST_ENDPOINTS['extensions.open'].channel,
+  extensionPort: HOST_ENDPOINTS['extensions.port'].channel,
   /** shell → page: the command of a menu item chosen. */
   command: HOST_ENDPOINTS['menu.command'].channel,
   /** shell → page: folders opened with the app (OpenedFolders). */
@@ -47,7 +51,7 @@ export const channels = {
    * with this install's new unlock key, or null. */
   verifyEnroll: HOST_ENDPOINTS['vault.enroll'].channel,
   /** page → shell, answered: what the app's processes use now
-   * (ProcessUsage[] of web/src/host/contract.ts), for the settings' Performance page. */
+   * (ProcessUsage[] of packages/desktop-contract/src/contract.ts), for the settings' Performance page. */
   metrics: HOST_ENDPOINTS['metrics.sample'].channel,
   /** shell → page: Cmd or Alt let go in a browser view ('Meta' or 'Alt'),
    * whose keys the page does not get: the release a swipe/push-to-talk waits for. */
@@ -70,8 +74,6 @@ export const channels = {
   browserDevtools: HOST_ENDPOINTS['browser.devtools'].channel,
   /** page → shell: register up to 64 app shortcuts intercepted from browser views. */
   browserSetShortcuts: HOST_ENDPOINTS['browser.setShortcuts'].channel,
-  /** page → shell, answered: reparent an existing browser view to another window. */
-  browserReparent: HOST_ENDPOINTS['browser.reparent'].channel,
   /** page → shell: immediately destroy a browser view. */
   browserDestroy: HOST_ENDPOINTS['browser.destroy'].channel,
   /** page → shell: close a popup browser view and refocus its opener. */
@@ -98,8 +100,12 @@ export const channels = {
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
   /** main page → shell, answered: clear a profile's site data ('' the Default one). */
   profilesClearData: HOST_ENDPOINTS['profiles.clearData'].channel,
-  /** page → shell, answered: refresh profile whitelist from built-in Hub /api/web-apps. */
-  profilesSync: HOST_ENDPOINTS['profiles.sync'].channel,
+  /** page → shell, answered: this computer's Web Apps catalog. */
+  profilesCatalog: HOST_ENDPOINTS['profiles.catalog'].channel,
+  /** page → shell, answered: save a whole Web Apps document over the catalog read. */
+  profilesSaveCatalog: HOST_ENDPOINTS['profiles.saveCatalog'].channel,
+  /** shell → page: the Web Apps catalog changed (its revision). */
+  profilesCatalogChanged: HOST_ENDPOINTS['profiles.catalogChanged'].channel,
   /** page → shell, answered: every Web App's detected icon. */
   profilesAppIcons: HOST_ENDPOINTS['profiles.appIcons'].channel,
   /** shell → page: a Web App's detected icon changed. */
@@ -112,10 +118,10 @@ export const channels = {
   vscodeDestroy: HOST_ENDPOINTS['vscode.destroy'].channel,
   /** page → shell: move keyboard focus into an isolated-origin VS Code view. */
   vscodeFocus: HOST_ENDPOINTS['vscode.focus'].channel,
-  /** page → shell, answered: reparent an isolated-origin VS Code view across windows. */
-  vscodeReparent: HOST_ENDPOINTS['vscode.reparent'].channel,
   /** shell → page: isolated-origin VS Code view received keyboard focus. */
   vscodeViewFocus: HOST_ENDPOINTS['vscode.viewFocus'].channel,
+  /** shell → page: isolated-origin VS Code view renderer crashed or failed to load. */
+  vscodeViewCrash: HOST_ENDPOINTS['vscode.viewCrash'].channel,
   /** shell → page (macOS): whether the main window is in native full screen,
    * where macOS hides the traffic lights from the window chrome. */
   fullScreen: HOST_ENDPOINTS['titlebar.fullScreen'].channel,
@@ -135,15 +141,20 @@ export const channels = {
   notifyClickWanted: HOST_ENDPOINTS['notifications.clickWanted'].channel,
   /** page → shell, answered: open (or focus) a standalone detached tab window. */
   windowOpenTab: HOST_ENDPOINTS['windows.openTab'].channel,
-  /** detached page → shell: bring the main window forward (dock back). */
-  windowFocusMain: HOST_ENDPOINTS['windows.focusMain'].channel,
+  /** detached page → shell: move all native views back to the main window. */
+  windowDock: HOST_ENDPOINTS['windows.dock'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
   windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
+  /** shell → page: desktop human presence snapshot (idleMs, focused, screenLocked). */
+  presenceState: HOST_ENDPOINTS['presence.state'].channel,
+  /** page → shell: asks the shell to push the current desktop presence snapshot. */
+  presenceQuery: HOST_ENDPOINTS['presence.query'].channel,
   /** page → shell, answered: list paired remote hubs + active hub. */
   hubsList: HOST_ENDPOINTS['hubs.list'].channel,
   /** page → shell, answered: pair a remote hub via SSH (or submit P6 pair request). */
   hubsPairSsh: HOST_ENDPOINTS['hubs.pairSsh'].channel,
   /** page → shell, answered: pair a hub by a one-time code (its offer's link or QR text, or a bare code). */
+  hubsCloud: HOST_ENDPOINTS['hubs.cloud'].channel,
   hubsPairOffer: HOST_ENDPOINTS['hubs.pairOffer'].channel,
   /** page → shell, answered: cancel the pairing by code under way. */
   hubsCancelPair: HOST_ENDPOINTS['hubs.cancelPair'].channel,
@@ -165,6 +176,8 @@ export const channels = {
   forwardsSet: HOST_ENDPOINTS['forwards.set'].channel,
   /** remote page → shell, answered: stop a local loopback port forward. */
   forwardsStop: HOST_ENDPOINTS['forwards.stop'].channel,
+  /** remote page → shell, answered: disable a local loopback port forward, keeping it. */
+  forwardsDisable: HOST_ENDPOINTS['forwards.disable'].channel,
   /** remote page → shell, answered: list local loopback port forwards for this remote hub. */
   forwardsList: HOST_ENDPOINTS['forwards.list'].channel,
   /** shell → remote page: live update when remote loopback forwards change. */
@@ -176,9 +189,14 @@ export const channels = {
   downloadsReveal: HOST_ENDPOINTS['downloads.reveal'].channel,
   /** page → shell, answered: open a recorded download (never a program). */
   downloadsOpen: HOST_ENDPOINTS['downloads.open'].channel,
-  /** frame → shell, any frame of the app's, remote hub's, or VS Code's origin: a channel to
-   * the hub (id, path, WebSocket subprotocols; frames.ts). */
-  openChannel: 'desktop:open-channel',
-  /** shell → frame: the channel's id, with its MessagePort. */
-  channelPort: 'desktop:channel-port',
+  /** page → shell, answered: resume an interrupted download in place. */
+  downloadsResume: HOST_ENDPOINTS['downloads.resume'].channel,
+  /** page → shell, answered: snapshot of desktop shell diagnostic entries. */
+  diagnosticsList: HOST_ENDPOINTS['diagnostics.list'].channel,
+  /** main page → shell, answered: clear desktop shell diagnostic entries. */
+  diagnosticsClear: HOST_ENDPOINTS['diagnostics.clear'].channel,
+  /** shell → page: live desktop shell diagnostic entry. */
+  diagnosticsCleared: HOST_ENDPOINTS['diagnostics.cleared'].channel,
+  diagnosticsEntry: HOST_ENDPOINTS['diagnostics.entry'].channel,
+  ...frameChannels,
 } as const;

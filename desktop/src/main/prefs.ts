@@ -1,9 +1,9 @@
 // Window material, zoom, traffic-light geometry, i18n, lazy Keychain migration,
 // and shell settings/keybindings synchronization for the desktop main process.
-import { app, nativeTheme, safeStorage, type BrowserWindow, type BrowserWindowConstructorOptions, type WebContents } from 'electron';
+import { app, nativeTheme, safeStorage, type BrowserWindow, type BrowserWindowConstructorOptions } from 'electron';
 import { join } from 'node:path';
 import tokens from '../../../spec/tokens.json';
-import { detectLocale, translateShell, type ShellKey } from '../../../web/src/i18n/shell';
+import { detectLocale, translateShell, type Locale, type ShellKey } from '@workspace/desktop-contract/shell';
 import { runBounded } from '../enclave';
 import type { ShellSettings } from '../follow';
 import { DesktopError } from '../hub';
@@ -15,7 +15,7 @@ import { sameBindings } from '../startup';
 import { macTrafficLightPosition } from '../titlebar';
 import { UNLOCK_FILE, type Prepared } from '../unlockStore';
 import { HELLO_TIMEOUT_MS, POWERSHELL_ARGS, powershellPath, type RunPowerShell } from '../windowsHello';
-import type { MainState } from './state';
+import { liveWindows, type MainState } from './state';
 
 /** macOS: the step that gives safeStorage's keychain item to this build
  * when another build made it, before the vault's unlock store or device key
@@ -40,8 +40,12 @@ export function keychainStep(platform: Platform): (() => Promise<Prepared>) | un
   });
 }
 
+export function localeFor(state: MainState): Locale {
+  return detectLocale(state.language === 'auto' ? null : state.language, app.getPreferredSystemLanguages());
+}
+
 export function translateFor(state: MainState, key: ShellKey, vars?: Record<string, string>): string {
-  return translateShell(detectLocale(state.language === 'auto' ? null : state.language, app.getPreferredSystemLanguages()), key, vars);
+  return translateShell(localeFor(state), key, vars);
 }
 
 export function describeError(state: MainState, error: unknown): string {
@@ -107,11 +111,10 @@ export function materialOptions(state: MainState): Pick<BrowserWindowConstructor
 
 /** Zooms the main window, detached tab windows, and isolated VS Code views to the zoom setting. */
 export function applyZoom(state: MainState): void {
-  const apply = (contents: WebContents | undefined) => {
-    if (contents && !contents.isDestroyed() && contents.getZoomFactor() !== state.zoomFactor) contents.setZoomFactor(state.zoomFactor);
-  };
-  apply(state.mainWindow?.webContents);
-  for (const entry of state.detachedWindows.values()) apply(entry.win.webContents);
+  for (const { win } of liveWindows(state)) {
+    const contents = win.webContents;
+    if (!contents.isDestroyed() && contents.getZoomFactor() !== state.zoomFactor) contents.setZoomFactor(state.zoomFactor);
+  }
   state.vscodeHost?.applyZoom(state.zoomFactor);
 }
 
@@ -128,13 +131,14 @@ export function applySettings(state: MainState, s: ShellSettings, rebuildMenu: (
   nativeTheme.themeSource = s.theme;
   state.zoomFactor = s.zoom;
   state.uiFontSize = s.uiFontSize;
+  state.presence?.setMobilePolicy(s.mobileWhenDesktop);
   applyZoom(state);
   applyWindowButtons(state);
   const nextMaterial = state.screenshotMode.disableMaterial ? DEFAULT_MATERIAL : s.material;
   if (nextMaterial !== state.material) {
     state.material = nextMaterial;
-    if (state.mainWindow) applyMaterial(state, state.mainWindow);
-    for (const entry of state.detachedWindows.values()) applyMaterial(state, entry.win);
+    if (state.platform === 'darwin') state.adapters.browserVibrancy.setEnabled(!!drawnMaterial(state)?.vibrancy);
+    for (const { win } of liveWindows(state)) applyMaterial(state, win);
   }
   if (s.language === state.language) return;
   state.language = s.language;

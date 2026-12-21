@@ -1,16 +1,8 @@
-// One hub of a namespace runs on a host (docs/architecture.md#product-model):
-// its files beside the settings file are its own, so nothing reconciles the
-// writes of several. The hub holds the lock of hub-<host>.lock there
-// (hostFile, as a home several hosts share holds one for each; with it
-// the locks this machine has there under other names, which hubs of
-// earlier releases took after the host's name changed) from its
-// start until it stops: an exclusive SQLite lock on a database of its own,
-// which the operating system drops with the process, also when it crashes,
-// on Linux, macOS and Windows alike. A second hub of the namespace on the
-// host does not start (HubLocked).
+// @state hub-lock | Host identity and hub namespace | startup failure, stop or crash | reacquire current and legacy host locks together | release the whole set on failure or exit | Operating system SQLite locks
+// @state-input host-files | Earlier names for this host must remain mutually exclusive
 import * as fs from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { acquireExclusiveLock, LockTimeoutError, type ExclusiveLock } from '#shared/host/filelock.ts';
 import * as hostid from '#shared/host/hostid.ts';
 import { hostFile, hostFileName, machineFiles } from '#shared/store/host.ts';
 
@@ -42,11 +34,18 @@ export function lockHub(settingsFile: string): { release(): void } {
     paths.add(join(dir, hostFileName('hub.lock', hostid.id())));
     paths.add(join(dir, hostFileName('hub.lock', hostid.key())));
   }
-  const held: DatabaseSync[] = [];
+  const held: ExclusiveLock[] = [];
   try {
-    for (const q of [...paths].sort()) held.push(lockFile(q));
+    for (const q of [...paths].sort()) {
+      try {
+        held.push(acquireExclusiveLock(q, { timeoutMs: 0 }));
+      } catch (e) {
+        if (e instanceof LockTimeoutError) throw new HubLocked(q);
+        throw e;
+      }
+    }
   } catch (e) {
-    for (const db of held) db.close();
+    for (const lock of held) lock.release();
     throw e;
   }
   let open = true;
@@ -54,26 +53,7 @@ export function lockHub(settingsFile: string): { release(): void } {
     release() {
       if (!open) return;
       open = false;
-      for (const db of held) db.close();
+      for (const lock of held) lock.release();
     },
   };
-}
-
-function lockFile(p: string): DatabaseSync {
-  const st = fs.lstatSync(p, { throwIfNoEntry: false });
-  if (st && !st.isFile()) throw new Error(`${p}: not a regular file`);
-  fs.closeSync(fs.openSync(p, 'a', 0o600));
-  // Exclusive locking mode keeps the lock the transaction takes until the
-  // connection closes; a connection that does not wait fails at once
-  // (SQLITE_BUSY) while another holds it, in this process too.
-  const db = new DatabaseSync(p, { timeout: 0 });
-  try {
-    db.exec('PRAGMA locking_mode = EXCLUSIVE');
-    db.exec('BEGIN EXCLUSIVE');
-  } catch (e) {
-    db.close();
-    if (/busy|locked/i.test((e as Error).message)) throw new HubLocked(p);
-    throw e;
-  }
-  return db;
 }

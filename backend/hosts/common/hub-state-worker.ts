@@ -1,19 +1,19 @@
 // An entry point of the hub for its state worker threads
 // (shared/lib/hub-worker.ts): each serves the operations of the store its
 // kind names, which the store's feature defines beside the store.
+import { sdk } from './workbench-sdk.ts';
+import { importModule } from '#shared/plugins/loader.ts';
 import { workerData } from 'node:worker_threads';
-import { aiOperations, type AiWorkerData } from '#features/ai/store-ops.ts';
-import { providersOperations, type ProvidersWorkerData } from '#features/providers/modelcache.ts';
-import { usageOperations, type UsageWorkerData } from '#features/usage/store-ops.ts';
-import { accessOperations, type AccessLogWorkerData } from '#features/vault/accesslog-ops.ts';
-import { whiteboardOperations, type WhiteboardWorkerData } from '#features/whiteboard/store-ops.ts';
 import { serveStateWorker, stateLog } from '#shared/lib/state-worker.ts';
 import { tidyHubDBs } from '#shared/store/hubdb.ts';
-
-type HubWorkerData =
-  AiWorkerData | UsageWorkerData | ProvidersWorkerData | WhiteboardWorkerData | AccessLogWorkerData | { kind: 'maintenance' };
+import { forgetStored } from '#kernel/plugins/machines.ts';
+import { machineEntries } from './machine-state.ts';
+import { pluginOperations, type PluginWorkerData } from './state-workers.ts';
 
 export const maintenance = {
+  forget(signal: AbortSignal, settingsFile: string, machine: string) {
+    return forgetStored(machineEntries, machine, settingsFile, stateLog, signal);
+  },
   tidy(_signal: AbortSignal, settings: string): void {
     try {
       const t = tidyHubDBs(settings);
@@ -25,24 +25,8 @@ export const maintenance = {
   },
 };
 
-const data = workerData as HubWorkerData;
-switch (data.kind) {
-  case 'ai':
-    serveStateWorker(aiOperations(data.path, data.readOnly));
-    break;
-  case 'usage':
-    serveStateWorker(usageOperations(data.path));
-    break;
-  case 'providers':
-    serveStateWorker(providersOperations(data.path));
-    break;
-  case 'whiteboard':
-    serveStateWorker(whiteboardOperations(data.path));
-    break;
-  case 'vault':
-    serveStateWorker(accessOperations(data.options));
-    break;
-  case 'maintenance':
-    serveStateWorker(maintenance);
-    break;
-}
+const data = workerData as
+  PluginWorkerData | { kind: 'maintenance' } | { kind: 'package'; bytes: Uint8Array; integrity: string; config: unknown };
+if (data.kind === 'package') {
+  void importModule(data.bytes, data.integrity, sdk).then(({ operations }) => serveStateWorker(operations(data.config)));
+} else serveStateWorker(data.kind === 'maintenance' ? maintenance : pluginOperations(data));

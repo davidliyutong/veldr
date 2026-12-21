@@ -1,0 +1,22 @@
+{
+  "id": "pricing",
+  "exports": {
+    "hub": [
+      "shared/index.ts",
+      "hub/contract.ts"
+    ],
+    "machine": [
+      "shared/index.ts",
+      "shared/cache.ts"
+    ]
+  },
+  "order": 39,
+  "ui": "lazy",
+  "hub": {
+    "reload": false,
+    "provides": [
+      "active"
+    ]
+  },
+  "operation": "pricing"
+}

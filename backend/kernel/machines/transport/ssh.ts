@@ -5,6 +5,7 @@
 // installed behind it (upgrade), and moves to it once it is in place. ssh is
 // the system's own, with a ControlMaster per instance (controldir.ts).
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { Duplex, PassThrough, Readable } from 'node:stream';
 import { execa } from 'execa';
@@ -24,7 +25,7 @@ import {
 } from './builds.ts';
 import { MAX_ARCHIVE, MAX_EXECUTABLE } from './release.ts';
 import type { OpenStream } from './tunnel.ts';
-import { DeployCode, deployCode } from './errors.ts';
+import { DeployCode, Unsupported, deployCode } from './errors.ts';
 import { CLIENT_ID, Session } from './session.ts';
 import type { Deploy } from '../spec.ts';
 
@@ -160,23 +161,15 @@ export function parseProbe(out: string): Probe {
   return p;
 }
 
-/** A machine this build cannot run on, and why (the code is the
- * message's start). */
-export class Unsupported extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(`${code}: ${message}`);
-    this.code = code;
-  }
-}
+export { Unsupported } from './errors.ts';
 
 /** Refuses a machine the build's runtime (Bun) does not run on. */
 export function checkRuntimeRuns(p: Probe): void {
   if (p.os !== 'linux') return;
   if (p.arch === 'amd64' && p.sse42 === false)
-    throw new Unsupported('cpu_unsupported', 'the processor lacks SSE4.2, which the Bun runtime of the machine build needs');
+    throw new Unsupported(DeployCode.CPUUnsupported, 'the processor lacks SSE4.2, which the Bun runtime of the machine build needs');
   if (p.libc === 'musl' && p.libs === false)
-    throw new Unsupported('libs_missing', "musl's machine build needs libstdc++ and libgcc (Alpine: apk add libstdc++ libgcc)");
+    throw new Unsupported(DeployCode.LibsMissing, "musl's machine build needs libstdc++ and libgcc (Alpine: apk add libstdc++ libgcc)");
 }
 
 /** The options of every ssh invocation for a target. The ControlMaster lets
@@ -375,67 +368,211 @@ export function setMachineDownloadLimit(s: number, cap = MAX_ARCHIVE): void {
   machineDownloadCap = cap;
 }
 
-/** Removes files when the script ends, also when the connection went away
- * (ssh's hangup, a write to a closed pipe; sshd sends no hangup to a
- * session without a terminal, whose script then ends on its own bounds
- * and an end of input or a closed pipe). */
-const cleanup = (files: string, extra = '') => `trap 'rm -f ${files}${extra}' EXIT; trap 'exit 1' HUP INT TERM PIPE`;
+/** Maximum idle time without forward byte progress during SSH build upload. */
+export let uploadStallTimeoutMs = 60_000;
+/** Hard wall-clock ceiling for a single SSH build upload attempt (4 hours). */
+export let uploadMaxTotalMs = 4 * 60 * 60_000;
+/** Backoff delays (ms) when another installer holds the remote .partial lock. */
+export let uploadLockRetryMs: readonly number[] = [500, 1500, 3000, 5000];
+/** Tests: override upload stall watchdog and lock retry backoff. */
+export function setUploadTimeouts(
+  stallMs: number,
+  maxTotalMs = 4 * 60 * 60_000,
+  lockRetryMs: readonly number[] = [500, 1500, 3000, 5000],
+): void {
+  uploadStallTimeoutMs = stallMs;
+  uploadMaxTotalMs = maxTotalMs;
+  uploadLockRetryMs = lockRetryMs;
+}
+
+/** Dedicated install script exit codes:
+ * 3 = corrupt/oversized archive or download failure (recorded in DownloadFailures)
+ * 4 = no curl or wget on remote machine (recorded in DownloadFailures)
+ * 5 = remote disk full / write failure (DeployCode.NoSpace; never in DownloadFailures)
+ * 6 = .partial.<sha256>.lock held by another active installer (backoff retry; never in DownloadFailures) */
+export const INSTALL_EXIT_NO_SPACE = 5;
+export const INSTALL_EXIT_LOCK_BUSY = 6;
+
+const SHA256_RE = /^[a-f0-9]{64}$/;
 
 /** The shell function sum FILE: its SHA-256 by whichever tool the machine
  * has. */
 const SUM = `sum() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null || openssl dgst -sha256 -r "$1"; } | cut -d' ' -f1; }`;
 
-/** The lines that run a pipeline in the background ending in "| head …
- * > file" and wait for it, ending it after limitS seconds (the watchdog
- * ends head, after which the pipeline's next write fails). They run with w
- * set (prelude). */
-const bounded = (pipeline: string, limitS: number, what: string): string[] => [
-  `${pipeline} & p=$!`,
-  `( i=0; while [ $i -lt ${limitS} ]; do sleep 1; kill -0 $p 2>/dev/null || exit 0; i=$((i+1)); done; echo "${what} took more than ${limitS} s" >&2; kill $p 2>/dev/null ) & w=$!`,
-  `wait $p; kill $w 2>/dev/null; w=`,
+/** Checks a captured stderr message for disk-full / quota / write failures. */
+const CHECK_ERR_NO_SPACE = (errVar: string) =>
+  `case "${errVar}" in *[Nn]o\\ space*|*[Dd]isk\\ full*|*[Qq]uota*|*[Ww]rite\\ error*|*[Ff]ile\\ too\\ large*) exit ${INSTALL_EXIT_NO_SPACE} ;; esac`;
+
+/** Shell helpers for atomic mkdir-based locking of .partial.<sha256> and
+ * reclaiming stale locks (dead holder PID, abandoned lock without PID > 1 min,
+ * or unverifiable non-live holder > 30 min) without racing concurrent reclaimers
+ * or evicting a live holder. */
+export const LOCK_HELPERS = [
+  `lk=; rlk=; locked=; reclaiming=`,
+  `release_lock() {`,
+  `  if [ -n "$reclaiming" ] && [ -n "$rlk" ]; then rm -rf "$rlk" 2>/dev/null; reclaiming=; fi`,
+  `  if [ -n "$locked" ] && [ -n "$lk" ] && [ -d "$lk" ] && [ "$(cat "$lk/pid" 2>/dev/null)" = "$$" ]; then rm -rf "$lk" 2>/dev/null; fi`,
+  `}`,
+  `lock_is_stale() {`,
+  `  stale=; alive=`,
+  `  if [ -f "$lk/pid" ]; then`,
+  `    lpid=$(cat "$lk/pid" 2>/dev/null | tr -dc '0-9')`,
+  `    if [ -n "$lpid" ]; then`,
+  `      if kerr=$(kill -0 "$lpid" 2>&1); then`,
+  `        alive=1`,
+  `      else`,
+  `        case "$kerr" in *[Pp]ermission*|*[Pp]ermitted*) ;; *) stale=1 ;; esac`,
+  `      fi`,
+  `    elif [ -n "$(find "$lk" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then`,
+  `      stale=1`,
+  `    fi`,
+  `  elif [ -n "$(find "$lk" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then`,
+  `    stale=1`,
+  `  fi`,
+  `  if [ -z "$stale" ] && [ -z "$alive" ] && [ -n "$(find "$lk" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then`,
+  `    stale=1`,
+  `  fi`,
+  `  [ -n "$stale" ]`,
+  `}`,
+  `write_lock_pid() {`,
+  `  printf '%s\\n' "$$" > "$lk/pid.tmp.$$" && mv -f "$lk/pid.tmp.$$" "$lk/pid"`,
+  `}`,
+  `acquire_lock() {`,
+  `  lk="$1.lock"; rlk="$1.lock.reclaim"`,
+  `  lmerr=$(mkdir "$lk" 2>&1) && { write_lock_pid || { rm -rf "$lk" 2>/dev/null; exit ${INSTALL_EXIT_NO_SPACE}; }; locked=1; return 0; }`,
+  `  ${CHECK_ERR_NO_SPACE('$lmerr')}`,
+  `  if lock_is_stale; then`,
+  `    rmerr=$(mkdir "$rlk" 2>&1)`,
+  `    if [ $? -ne 0 ]; then`,
+  `      ${CHECK_ERR_NO_SPACE('$rmerr')}`,
+  `      if [ -n "$(find "$rlk" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rm -rf "$rlk" 2>/dev/null; fi`,
+  `      rmerr=$(mkdir "$rlk" 2>&1) || { ${CHECK_ERR_NO_SPACE('$rmerr')}; echo "install lock busy: $lk" >&2; exit ${INSTALL_EXIT_LOCK_BUSY}; }`,
+  `    fi`,
+  `    reclaiming=1`,
+  `    if lock_is_stale; then`,
+  `      [ -d "$lk" ] && rm -rf "$lk" 2>/dev/null`,
+  `      lmerr=$(mkdir "$lk" 2>&1) && { write_lock_pid || { rm -rf "$lk" "$rlk" 2>/dev/null; reclaiming=; exit ${INSTALL_EXIT_NO_SPACE}; }; locked=1; rm -rf "$rlk" 2>/dev/null; reclaiming=; return 0; }`,
+  `      rm -rf "$rlk" 2>/dev/null; reclaiming=`,
+  `      ${CHECK_ERR_NO_SPACE('$lmerr')}`,
+  `    else`,
+  `      rm -rf "$rlk" 2>/dev/null; reclaiming=`,
+  `    fi`,
+  `  fi`,
+  `  echo "install lock busy: $lk" >&2; exit ${INSTALL_EXIT_LOCK_BUSY}`,
+  `}`,
+].join('\n');
+
+/** Removes temporary scratch files (never incomplete .partial.<sha256>),
+ * stops any watchdog, and releases our own lock on exit. */
+const cleanup = (files: string, extra = '') =>
+  `trap 'rm -f ${files}; [ -z "$w" ] || kill $w 2>/dev/null; release_lock${extra}' EXIT; trap 'exit 1' HUP INT TERM PIPE`;
+
+/** Runs a pipeline in the background bounded by limitS seconds, capturing
+ * stderr in "$t.err" so disk-full / write errors map cleanly to exit 5. */
+const bounded = (pipeline: string, limitS: number, what: string, checkSpace = true): string[] => [
+  `: > "$t.err"`,
+  `{ ${pipeline}; } 2>"$t.err" & bp=$!`,
+  `( i=0; while [ $i -lt ${limitS} ]; do sleep 1; kill -0 $bp 2>/dev/null || exit 0; i=$((i+1)); done; echo "${what} took more than ${limitS} s" >&2; kill $bp 2>/dev/null ) & w=$!`,
+  `wait $bp; br=$?; kill $w 2>/dev/null; w=`,
+  ...(checkSpace
+    ? [`if [ -s "$t.err" ]; then berr=$(cat "$t.err"); echo "$berr" >&2; ${CHECK_ERR_NO_SPACE('$berr')}; fi`]
+    : [`if [ -s "$t.err" ]; then berr=$(cat "$t.err"); echo "$berr" >&2; fi`]),
 ];
 
-/** The lines that download url into "$t.in": at most cap bytes (head), with
- * curl, else wget (status 4 with neither), each without its user's
- * configuration (curl -q first, so no .curlrc applies; an empty WGETRC, GNU
- * wget's --no-config where its untranslated help says it has it), one try,
- * few redirects, 10 s to connect; curl keeps to the URL's scheme, redirects
- * included (--proto, --proto-redir); wget may follow a redirect to another
- * scheme, which only the archive's digest then answers for. A watchdog ends
- * it after limitS seconds in all, whatever the tool (wget's -T bounds one
- * read only). */
+/** Downloads url into "$p" (.partial.<sha256>) with curl (-C offset) or wget
+ * (-c), bounded to cap bytes and limitS seconds, without reading user configs.
+ * Distinguishes disk-full (exit 5), missing curl/wget (exit 4), oversized
+ * response (deletes "$p" and exits 3), and partial/failed download (preserves
+ * valid partial bytes when possible and exits 3). */
 function fetchInto(url: string, cap: number, limitS: number): string[] {
   const scheme = new URL(url).protocol.replace(/:$/, '');
   if (scheme !== 'https' && scheme !== 'http') throw new Error(`not a download URL: ${url}`);
   return [
-    `if command -v curl >/dev/null 2>&1; then set -- curl -q -fsSL --proto =${scheme} --proto-redir =${scheme} --max-filesize ${cap} --max-redirs 5 --connect-timeout 10 --max-time ${limitS}`,
-    `elif command -v wget >/dev/null 2>&1; then set -- wget -q -T 10 -O -; if wget --version 2>/dev/null | grep -q 'GNU Wget'; then set -- "$@" -t 1 --max-redirect=5; LC_ALL=C wget --help 2>&1 | grep -q -- --no-config && set -- "$@" --no-config; fi`,
+    `if [ -L "$p" ] || [ -d "$p" ]; then rm -rf "$p" 2>/dev/null; fi`,
+    `off=0; if [ -f "$p" ]; then off=$(wc -c < "$p" | tr -d ' '); fi`,
+    `case "$off" in ''|*[!0-9]*) off=0 ;; esac`,
+    `if [ "$off" -gt ${cap} ]; then rm -f "$p"; off=0; fi`,
+    `rem=$((${cap} - off + 1))`,
+    `: > "$t.rc"; : > "$t.st"`,
+    `if command -v curl >/dev/null 2>&1; then`,
+    `  run_curl() {`,
+    `    : > "$t.st"`,
+    `    if [ "$off" -gt 0 ]; then`,
+    `      set -- curl -q -fsSL -C "$off" --proto =${scheme} --proto-redir =${scheme} --max-filesize ${cap} --max-redirs 5 --connect-timeout 10 --max-time ${limitS}`,
+    `      { "$@" ${shQuote(url)}; echo $? > "$t.st"; } | head -c "$rem" >> "$p"`,
+    `    else`,
+    `      set -- curl -q -fsSL --proto =${scheme} --proto-redir =${scheme} --max-filesize ${cap} --max-redirs 5 --connect-timeout 10 --max-time ${limitS}`,
+    `      { "$@" ${shQuote(url)}; echo $? > "$t.st"; } | head -c "$rem" > "$p"`,
+    `    fi`,
+    `  }`,
+    ...bounded(`run_curl`, limitS, 'the download', false),
+    `  n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
+    `  if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
+    `  if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
+    `  dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
+    // curl 33 (server rejected byte range) or curl 22 (HTTP 4xx such as 416
+    // when partial >= remote size): reset partial and retry once from 0.
+    `  if [ "$off" -gt 0 ] && { [ "$dr" = 33 ] || [ "$dr" = 22 ]; }; then`,
+    `    rm -f "$p"; off=0; rem=$((${cap} + 1))`,
+    ...bounded(`run_curl`, limitS, 'the download', false),
+    `    n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
+    `    if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
+    `    if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
+    `    dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
+    `  fi`,
+    `  if [ "$br" -ne 0 ] && [ "$n" -le ${cap} ] && [ "$dr" != 33 ]; then`,
+    `    ${CHECK_ERR_NO_SPACE('$berr')}`,
+    `  fi`,
+    `  if [ "$dr" = 23 ] && [ "$n" -le ${cap} ]; then exit ${INSTALL_EXIT_NO_SPACE}; fi`,
+    `  if [ "$dr" -ne 0 ]; then [ "$n" -gt 0 ] || rm -f "$p"; exit 3; fi`,
+    `elif command -v wget >/dev/null 2>&1; then`,
+    `  set -- wget -q -T 10; if wget --version 2>/dev/null | grep -q 'GNU Wget'; then set -- "$@" -t 1 --max-redirect=5; LC_ALL=C wget --help 2>&1 | grep -q -- --no-config && set -- "$@" --no-config; fi`,
+    // Always bound wget output through head -c so an oversized response can never fill disk past cap.
+    `  rm -f "$p"; off=0; rem=$((${cap} + 1))`,
+    ...bounded(`{ WGETRC="$t.rc" "$@" -O - ${shQuote(url)}; echo $? > "$t.st"; } | head -c "$rem" > "$p"`, limitS, 'the download', false),
+    `  n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
+    `  if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
+    `  if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
+    `  dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
+    `  if [ "$dr" = 3 ]; then exit ${INSTALL_EXIT_NO_SPACE}; fi`,
+    `  if [ "$dr" -ne 0 ]; then [ "$n" -gt 0 ] || rm -f "$p"; exit 3; fi`,
     `else echo "no curl or wget" >&2; exit 4; fi`,
-    `: > "$t.rc"`,
-    ...bounded(`WGETRC="$t.rc" "$@" ${shQuote(url)} | head -c ${cap + 1} > "$t.in"`, limitS, 'the download'),
-    `n=$(wc -c < "$t.in" | tr -d ' '); [ "$n" -le ${cap} ] || { echo "the download is larger than ${cap} bytes" >&2; exit 3; }`,
   ];
 }
 
-/** The script's first line: its temporary files in dir, removed when it
- * ends, and sum. */
-const prelude = (dir: string) =>
-  `umask 077; d="${dir}"; t="$d/.upload.$$"; w=; ${cleanup('"$t" "$t.in" "$t.rc"', '; [ -z "$w" ] || kill $w 2>/dev/null')}; ${SUM}; mkdir -p "$d" || exit 3`;
+/** The script's first lines: 077 umask, scratch paths, lock helpers, trap, sum,
+ * and build directory creation (mapping ENOSPC to exit 5). */
+const prelude = (dir: string, withTempIn: boolean) =>
+  [
+    `umask 077; d="${dir}"; t="$d/.upload.$$"; w=`,
+    LOCK_HELPERS,
+    cleanup(withTempIn ? '"$t" "$t.in" "$t.rc" "$t.err" "$t.st"' : '"$t" "$t.rc" "$t.err" "$t.st"'),
+    SUM,
+    `[ ! -L "$d" ] || { echo "build dir is a symlink" >&2; exit 3; }`,
+    `merr=$(mkdir -p "$d" 2>&1) || { echo "$merr" >&2; ${CHECK_ERR_NO_SPACE('$merr')}; exit 3; }`,
+  ].join('\n');
 
 /** How long unpacking may take. */
 const UNPACK_LIMIT_S = 120;
 
-/** The script that installs a machine build as dir/name from the
- * release's archive (archive: its SHA-256 and the executable's path in it)
- * or the executable gzip-compressed, read from standard input (the hub's
- * upload) or downloaded from url by the machine itself (fetchInto). An
- * archive is unpacked only when its SHA-256 is the manifest's, within
- * UNPACK_LIMIT_S; the executable is put in place only when its SHA-256,
- * computed on the machine, is exe (else it is removed and the script fails
- * with status 3; status 4: no tool to download with); the script prints
- * it, which the hub checks again. Its files are removed when it ends (an
- * upload ends with its input); what a killed shell leaves, the nodes'
- * housekeeping removes after an hour. */
+/** The script that installs a machine build as dir/name from the release's
+ * archive (archive: its SHA-256 and the executable's path in it) or the
+ * executable gzip-compressed.
+ *
+ * When `resume` ({ sha256, size }) is given (SSH uploads) or `url` + `archive`
+ * is given (machine self-downloads), bytes are staged in a content-addressed
+ * `$d/.partial.<sha256>` (mode 0600) protected by an atomic `mkdir` lock
+ * `$d/.partial.<sha256>.lock`:
+ * - Short EOF preserves `.partial.<sha256>` so the next attempt resumes from
+ *   the offset printed on `@offset=<n>` inside the same SSH session;
+ * - Reaching full size with a SHA-256 mismatch deletes `.partial.<sha256>` and
+ *   exits 3 so the next attempt self-heals from byte 0;
+ * - Disk-full / write errors exit 5 (`DeployCode.NoSpace`);
+ * - Contention on an active lock exits 6 (caller backs off without deleting
+ *   `.partial.<sha256>`).
+ *
+ * Without `resume` or `url` (local.ts installing from the hub's own binary),
+ * stdin streams directly into a per-PID `$t.in` removed on exit. */
 export function installScript(o: {
   dir: string;
   name: string;
@@ -443,27 +580,259 @@ export function installScript(o: {
   archive?: { digest: string; member: string };
   url?: string;
   limitS?: number;
+  /** Content-addressed resumable upload metadata (SSH upload path). */
+  resume?: { sha256: string; size: number };
 }): string {
-  const lines = [prelude(o.dir)];
-  if (o.url) lines.push(...fetchInto(o.url, machineDownloadCap, o.limitS ?? machineDownloadLimitS));
-  else
+  const resumableSha = o.resume?.sha256 ?? (o.url ? o.archive?.digest : undefined);
+  if (resumableSha && !SHA256_RE.test(resumableSha)) throw new Error(`invalid payload sha256: ${resumableSha}`);
+  const lines = [prelude(o.dir, !resumableSha)];
+  if (o.url) {
+    if (resumableSha) {
+      lines.push(
+        `p="$d/.partial.${resumableSha}"`,
+        `acquire_lock "$p"`,
+        // If a prior run already fetched the complete verified archive before dying, skip HTTP fetch (avoids 416 loop).
+        `psize=; if [ -f "$p" ] && [ ! -L "$p" ]; then psize=$(wc -c < "$p" 2>/dev/null | tr -d ' '); fi`,
+        `case "$psize" in ''|*[!0-9]*) psize= ;; esac`,
+        `if [ -n "$psize" ] && [ "$psize" -gt 0 ] && [ "$psize" -le ${machineDownloadCap} ] && [ "$(sum "$p")" = "${resumableSha}" ]; then`,
+        `  :`,
+        `else`,
+        ...fetchInto(o.url, machineDownloadCap, o.limitS ?? machineDownloadLimitS).map((l) => `  ${l}`),
+        `fi`,
+      );
+    } else {
+      lines.push(`p="$t.in"`, ...fetchInto(o.url, machineDownloadCap, o.limitS ?? machineDownloadLimitS));
+    }
+  } else if (o.resume) {
+    const { sha256, size } = o.resume;
+    if (!Number.isInteger(size) || size <= 0 || size > MAX_ARCHIVE) throw new Error(`invalid payload size: ${size}`);
     lines.push(
-      `head -c ${MAX_ARCHIVE + 1} > "$t.in"; n=$(wc -c < "$t.in" | tr -d ' '); [ "$n" -le ${MAX_ARCHIVE} ] || { echo "more than ${MAX_ARCHIVE} bytes" >&2; exit 3; }`,
+      `p="$d/.partial.${sha256}"`,
+      `acquire_lock "$p"`,
+      `if [ -L "$p" ] || [ -d "$p" ]; then rm -rf "$p" 2>/dev/null; fi`,
+      `off=0; if [ -f "$p" ]; then off=$(wc -c < "$p" | tr -d ' '); fi`,
+      `case "$off" in ''|*[!0-9]*) off=0 ;; esac`,
+      `if [ "$off" -gt ${size} ]; then rm -f "$p"; off=0; fi`,
+      `echo "@offset=$off"`,
+      `if [ "$off" -lt ${size} ]; then`,
+      `  : > "$t.err"`,
+      `  cat >> "$p" 2>"$t.err"`,
+      `  cr=$?`,
+      `  if [ "$cr" -ne 0 ]; then`,
+      `    cerr=$(cat "$t.err" 2>/dev/null)`,
+      `    [ -z "$cerr" ] || echo "$cerr" >&2`,
+      `    ${CHECK_ERR_NO_SPACE('$cerr')}`,
+      `    exit 1`,
+      `  fi`,
+      `fi`,
+      `n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
+      `if [ "$n" -lt ${size} ]; then echo "short upload: got $n of ${size} bytes" >&2; exit 1; fi`,
+      `if [ "$n" -gt ${size} ]; then rm -f "$p"; echo "more than ${size} bytes ($n)" >&2; exit 3; fi`,
+      `s=$(sum "$p"); if [ "$s" != "${sha256}" ]; then rm -f "$p"; echo "the payload's sha256 $s is not ${sha256}" >&2; exit 3; fi`,
     );
-  if (o.archive)
+  } else {
     lines.push(
-      `s=$(sum "$t.in"); [ "$s" = "${o.archive.digest}" ] || { echo "the archive's sha256 $s is not the release's ${o.archive.digest}" >&2; exit 3; }`,
+      `p="$t.in"`,
+      `: > "$t.err"`,
+      `head -c ${MAX_ARCHIVE + 1} > "$p" 2>"$t.err"`,
+      `hr=$?; if [ -s "$t.err" ]; then herr=$(cat "$t.err"); echo "$herr" >&2; ${CHECK_ERR_NO_SPACE('$herr')}; fi`,
+      `if [ "$hr" -ne 0 ]; then exit 3; fi`,
+      `n=$(wc -c < "$p" | tr -d ' '); [ "$n" -le ${MAX_ARCHIVE} ] || { echo "more than ${MAX_ARCHIVE} bytes" >&2; exit 3; }`,
+    );
+  }
+  if (o.archive) {
+    // Upload resume already checked payload sha256 when archive.digest matches;
+    // always verify archive digest here for download and legacy paths.
+    if (!o.resume || o.resume.sha256 !== o.archive.digest) {
+      lines.push(
+        `s=$(sum "$p"); [ "$s" = "${o.archive.digest}" ] || { rm -f "$p"; echo "the archive's sha256 $s is not the release's ${o.archive.digest}" >&2; exit 3; }`,
+      );
+    }
+    lines.push(
       ...bounded(
-        `gunzip -c "$t.in" | tar -xf - -O ${shQuote(o.archive.member)} | head -c ${MAX_EXECUTABLE + 1} > "$t"`,
+        `gunzip -c "$p" | tar -xf - -O ${shQuote(o.archive.member)} | head -c ${MAX_EXECUTABLE + 1} > "$t"`,
         UNPACK_LIMIT_S,
         'unpacking',
       ),
     );
-  else lines.push(...bounded(`gunzip -c "$t.in" | head -c ${MAX_EXECUTABLE + 1} > "$t"`, UNPACK_LIMIT_S, 'unpacking'));
+  } else {
+    lines.push(...bounded(`gunzip -c "$p" | head -c ${MAX_EXECUTABLE + 1} > "$t"`, UNPACK_LIMIT_S, 'unpacking'));
+  }
   lines.push(
-    `s=$(sum "$t") && echo "@sha256=$s" && [ "$s" = "${o.exe}" ] && chmod 700 "$t" && mv -f "$t" "$d/${o.name}" || { echo "sha256 \${s:-unknown}, expected ${o.exe}" >&2; exit 3; }`,
+    `s=$(sum "$t") && echo "@sha256=$s" && [ "$s" = "${o.exe}" ] && chmod 700 "$t" && mv -f "$t" "$d/${o.name}" && rm -f "$p" || { rm -f "$p"; echo "sha256 \${s:-unknown}, expected ${o.exe}" >&2; exit 3; }`,
   );
   return lines.join('\n');
+}
+
+class LockBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+/** Runs a resumable build upload in a single SSH session: waits for the remote
+ * script to acquire `.partial.<sha256>.lock` and print `@offset=<n>`, then
+ * streams `bytes.subarray(offset)` paced by pipe backpressure under a resetting
+ * stall watchdog (`uploadStallTimeoutMs`, hard cap `uploadMaxTotalMs`). */
+export async function runResumableUpload(
+  o: SSHOptions,
+  script: string,
+  bytes: Buffer,
+  opts: {
+    onProgress?: (sent: number, total: number) => void;
+    onInstall?: () => void;
+    signal?: AbortSignal;
+    /** Tests: override the spawned command + args (defaults to `ssh` + `runArgs`). */
+    spawnCmd?: { file: string; args: string[] };
+  } = {},
+): Promise<{ stdout: string; offset: number }> {
+  const file = opts.spawnCmd?.file ?? 'ssh';
+  const args = opts.spawnCmd?.args ?? runArgs(o, script);
+  const child = spawn(file, args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    ...(o.configCwd ? { cwd: o.configCwd } : {}),
+  });
+
+  let stdout = '';
+  let stdoutBuf = '';
+  let stderr = '';
+  let offset = 0;
+  let startedUpload = false;
+  let timedOut = false;
+  let stream: Readable | null = null;
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const killChild = () => {
+    try {
+      stream?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      child.stdin?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+  };
+
+  const armStall = (ms = uploadStallTimeoutMs) => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      timedOut = true;
+      killChild();
+    }, ms);
+  };
+
+  armStall(uploadStallTimeoutMs);
+  totalTimer = setTimeout(() => {
+    timedOut = true;
+    killChild();
+  }, uploadMaxTotalMs);
+
+  const onAbort = () => killChild();
+  if (opts.signal?.aborted) killChild();
+  else opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+  child.stdin!.on('error', () => {
+    // Expected if remote exits early (ENOSPC, lock busy, disconnect).
+  });
+
+  const startStreamingFrom = (off: number) => {
+    if (startedUpload) return;
+    startedUpload = true;
+    offset = off;
+    if (off < 0 || off > bytes.length) {
+      stderr += `\ninvalid remote offset ${off} for ${bytes.length} bytes`;
+      killChild();
+      return;
+    }
+    armStall(uploadStallTimeoutMs);
+    opts.onProgress?.(off, bytes.length);
+    if (off >= bytes.length) {
+      armStall((UNPACK_LIMIT_S + 30) * 1000);
+      opts.onInstall?.();
+      child.stdin!.end();
+      return;
+    }
+    const remaining = bytes.subarray(off);
+    stream = counted(remaining, (delta) => {
+      armStall(uploadStallTimeoutMs);
+      const sent = off + delta;
+      if (sent < bytes.length) opts.onProgress?.(sent, bytes.length);
+      else {
+        armStall((UNPACK_LIMIT_S + 30) * 1000);
+        opts.onInstall?.();
+      }
+    });
+    stream.on('error', () => {});
+    stream.pipe(child.stdin!);
+  };
+
+  child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk;
+    if (startedUpload) return;
+    stdoutBuf += chunk;
+    for (let nl = stdoutBuf.indexOf('\n'); nl >= 0; nl = stdoutBuf.indexOf('\n')) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      const m = /^@offset=(\d+)$/.exec(line);
+      if (m) {
+        startStreamingFrom(Number(m[1]));
+        break;
+      }
+    }
+  });
+
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr = (stderr + chunk).slice(-8192);
+  });
+
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (c) => resolve(c));
+  }).finally(() => {
+    clearTimeout(stallTimer);
+    clearTimeout(totalTimer);
+    opts.signal?.removeEventListener('abort', onAbort);
+    stream?.destroy();
+  });
+
+  if (opts.signal?.aborted) throw opts.signal.reason ?? new Error('ssh: cancelled');
+  if (timedOut) {
+    if (!opts.spawnCmd) await stopMaster(o);
+    throw new SSHTimeoutError('ssh: timed out', true);
+  }
+  if (code === 0) return { stdout, offset };
+  if (code === INSTALL_EXIT_NO_SPACE) {
+    throw new Unsupported(DeployCode.NoSpace, stderr.trim() || 'no space left on remote machine');
+  }
+  if (code === INSTALL_EXIT_LOCK_BUSY) {
+    throw new LockBusyError(stderr.trim() || 'install lock busy');
+  }
+  if (code === 255) throw classifySSHError(stderr, new Error('exit status 255'));
+  throw Object.assign(new Error(`remote command failed: exit status ${code}: ${stderr.trim()}`), { exitCode: code, offset });
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('ssh: cancelled'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('ssh: cancelled'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /** A stream to host:port through the target (`ssh -W`, over the control
@@ -558,18 +927,39 @@ async function installRemote(o: SSHOptions, b: MachineBuild, platform: Platform,
     o.progress?.({ step: 'download' });
     o.logger(`ssh ${o.target}: the machine downloads its build ${version} (${platform.os}/${platform.arch}) from ${b.url}`);
     let out: string;
-    try {
-      out = await run(o, `${installScript({ dir, name: HUB_BIN, exe: d.exe, archive: archive!, url: b.url! })}\n${PRUNE}`, {
-        timeoutMs: (machineDownloadLimitS + UNPACK_LIMIT_S + 60) * 1000,
-        signal,
-      });
-    } catch (e) {
-      if (signal?.aborted || e instanceof SSHTimeoutError) throw e;
-      // Only the download's own failures (the script's status 3 and 4) are
-      // remembered, not the connection's.
-      if (/exit status [34]\b/.test((e as Error).message)) o.downloadFailures?.failure(o.target);
-      o.logger(`ssh ${o.target}: the machine could not download its build (${(e as Error).message.trim()})`);
-      return false;
+    for (let lockAttempt = 0; ; lockAttempt++) {
+      try {
+        out = await run(o, `${installScript({ dir, name: HUB_BIN, exe: d.exe, archive: archive!, url: b.url! })}\n${PRUNE}`, {
+          timeoutMs: (machineDownloadLimitS + UNPACK_LIMIT_S + 60) * 1000,
+          signal,
+        });
+        break;
+      } catch (e) {
+        if (signal?.aborted || e instanceof SSHTimeoutError) throw e;
+        const msg = (e as Error).message;
+        // Remote disk full (exit 5): stop immediately without polluting
+        // downloadFailures and without falling back to a doomed 55 MB upload.
+        if (new RegExp(`exit status ${INSTALL_EXIT_NO_SPACE}\\b`).test(msg)) {
+          throw new Unsupported(DeployCode.NoSpace, `install the machine build ${version}: ${msg.trim()}`);
+        }
+        // Another installer holds .partial.<sha>.lock (exit 6): backoff and retry;
+        // never record in downloadFailures.
+        if (new RegExp(`exit status ${INSTALL_EXIT_LOCK_BUSY}\\b`).test(msg)) {
+          const waitMs = uploadLockRetryMs[lockAttempt];
+          if (waitMs !== undefined) {
+            o.logger(`ssh ${o.target}: build install lock busy, retrying in ${waitMs}ms`);
+            await waitAbortable(waitMs, signal);
+            continue;
+          }
+          o.logger(`ssh ${o.target}: build install lock still busy (${msg.trim()})`);
+          return false;
+        }
+        // Only the download's own failures (the script's status 3 and 4) are
+        // remembered, not the connection's, no_space, or lock contention.
+        if (/exit status [34]\b/.test(msg)) o.downloadFailures?.failure(o.target);
+        o.logger(`ssh ${o.target}: the machine could not download its build (${msg.trim()})`);
+        return false;
+      }
     }
     // The hub checks what the machine computed, too.
     if (confirmed(out)) {
@@ -591,27 +981,54 @@ async function installRemote(o: SSHOptions, b: MachineBuild, platform: Platform,
     if (remembered && deployCode(e) === DeployCode.BuildUnavailable && (await download())) return `${dir}/${HUB_BIN}`;
     throw e;
   }
-  o.logger(
-    `ssh ${o.target}: uploading the machine build ${version} (${platform.os}/${platform.arch}, ${p.kind === 'archive' ? 'the release archive' : 'the executable'}, ${p.bytes.length} bytes)`,
-  );
   const total = p.bytes.length;
+  const payloadSha256 = p.kind === 'archive' && archive ? archive.digest : createHash('sha256').update(p.bytes).digest('hex');
+  o.logger(
+    `ssh ${o.target}: uploading the machine build ${version} (${platform.os}/${platform.arch}, ${p.kind === 'archive' ? 'the release archive' : 'the executable'}, ${total} bytes)`,
+  );
   o.progress?.({ step: 'upload', sent: 0, total });
-  let out: string;
-  try {
-    out = await run(
-      o,
-      `${installScript({ dir, name: HUB_BIN, exe: d.exe, ...(p.kind === 'archive' && archive ? { archive } : {}) })}\n${PRUNE}`,
-      {
-        stdin: p.bytes,
-        // Once ssh took all of it, the machine checks and unpacks it.
-        onSent: (sent) => o.progress?.(sent < total ? { step: 'upload', sent, total } : { step: 'install' }),
-        timeoutMs: 10 * 60_000,
+  const uploadScript = `${installScript({
+    dir,
+    name: HUB_BIN,
+    exe: d.exe,
+    ...(p.kind === 'archive' && archive ? { archive } : {}),
+    resume: { sha256: payloadSha256, size: total },
+  })}\n${PRUNE}`;
+  let out = '';
+  let healed = false;
+  for (let lockAttempt = 0; ;) {
+    try {
+      const res = await runResumableUpload(o, uploadScript, p.bytes, {
+        onProgress: (sent, tot) => o.progress?.({ step: 'upload', sent, total: tot }),
+        onInstall: () => o.progress?.({ step: 'install' }),
         signal,
-      },
-    );
-  } catch (e) {
-    const msg = `upload the machine build ${version}: ${(e as Error).message}`;
-    throw e instanceof SSHTimeoutError ? new SSHTimeoutError(msg, e.timedOut) : new Error(msg);
+      });
+      out = res.stdout;
+      break;
+    } catch (e) {
+      if (e instanceof LockBusyError) {
+        const waitMs = uploadLockRetryMs[lockAttempt++];
+        if (waitMs !== undefined) {
+          o.logger(`ssh ${o.target}: upload lock busy for ${version}, retrying in ${waitMs}ms`);
+          await waitAbortable(waitMs, signal);
+          continue;
+        }
+        throw new Error(`upload the machine build ${version}: ${e.message}`);
+      }
+      // If a pre-existing corrupt .partial.<sha> caused digest mismatch (exit 3)
+      // when resuming from offset > 0, the remote script deleted it: retry once from 0.
+      const errWithMeta = e as Error & { exitCode?: number; offset?: number };
+      if (!healed && errWithMeta.exitCode === 3 && (errWithMeta.offset ?? 0) > 0) {
+        healed = true;
+        o.logger(`ssh ${o.target}: corrupt partial build cleared on remote; retrying upload from byte 0`);
+        continue;
+      }
+      if (e instanceof Unsupported) {
+        throw new Unsupported(e.code, `upload the machine build ${version}: ${e.message}`);
+      }
+      const msg = `upload the machine build ${version}: ${(e as Error).message}`;
+      throw e instanceof SSHTimeoutError ? new SSHTimeoutError(msg, e.timedOut) : new Error(msg);
+    }
   }
   if (!confirmed(out)) throw new Error(`upload the machine build ${version}: the machine did not confirm its sha256`);
   return `${dir}/${HUB_BIN}`;

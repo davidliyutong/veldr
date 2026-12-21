@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useParams, useSearchParams } from 'react-router';
-import { UiProvider } from '../../../web/src/ui/UiProvider.tsx';
+import { deferredView } from '@workspace/ui/States';
+import { UiProvider } from '@workspace/ui/UiProvider';
 import { ACCOUNT_SECTIONS, FIRST_PLACE, type AccountSection } from './components/nav.ts';
 import { Shell } from './components/Shell.tsx';
 import { I18nProvider, useI18n, type Locale } from './i18n/index.tsx';
@@ -9,18 +10,21 @@ import { ActionsProvider } from './lib/commands.tsx';
 import { LayoutProvider, useLayout } from './lib/layout.tsx';
 import { SessionProvider, useSession } from './lib/session.tsx';
 import { PortalNotifications } from './lib/toast.tsx';
-import { AdminSettingsPage } from './pages/admin/AdminSettings.tsx';
-import { UsersPage } from './pages/admin/Users.tsx';
-import { DeviceAuthorizePage } from './pages/DeviceAuthorize.tsx';
 import { HomePage } from './pages/Home.tsx';
 import { LoginPage } from './pages/Login.tsx';
 import { NotFoundPage } from './pages/NotFound.tsx';
-import { DevicesPage } from './pages/settings/Devices.tsx';
-import { HubsPage } from './pages/settings/Hubs.tsx';
-import { ProfilePage } from './pages/settings/Profile.tsx';
-import { SecurityPage } from './pages/settings/Security.tsx';
-import { SessionsPage } from './pages/settings/Sessions.tsx';
-import { SetupPage } from './pages/Setup.tsx';
+
+// A route element is created before its guards run. Loading starts
+// only once the authorized page actually mounts.
+const AdminSettingsPage = deferredView(() => import('./pages/admin/AdminSettings.tsx').then((m) => m.AdminSettingsPage));
+const UsersPage = deferredView(() => import('./pages/admin/Users.tsx').then((m) => m.UsersPage));
+const DeviceAuthorizePage = deferredView(() => import('./pages/DeviceAuthorize.tsx').then((m) => m.DeviceAuthorizePage));
+const DevicesPage = deferredView(() => import('./pages/settings/Devices.tsx').then((m) => m.DevicesPage));
+const HubsPage = deferredView(() => import('./pages/settings/Hubs.tsx').then((m) => m.HubsPage));
+const ProfilePage = deferredView(() => import('./pages/settings/Profile.tsx').then((m) => m.ProfilePage));
+const SecurityPage = deferredView(() => import('./pages/settings/Security.tsx').then((m) => m.SecurityPage));
+const SessionsPage = deferredView(() => import('./pages/settings/Sessions.tsx').then((m) => m.SessionsPage));
+const SetupPage = deferredView(() => import('./pages/Setup.tsx').then((m) => m.SetupPage));
 
 function SetupGuard() {
   const { info } = useSession();
@@ -157,10 +161,10 @@ export function PortalProviders({ children, initialLocale }: { children: ReactNo
   );
 }
 
-export function App() {
+export function App({ bootLanguage }: { bootLanguage?: Locale } = {}) {
   return (
     <BrowserRouter>
-      <PortalProviders>
+      <PortalProviders initialLocale={bootLanguage}>
         <PortalRoutes />
       </PortalProviders>
     </BrowserRouter>

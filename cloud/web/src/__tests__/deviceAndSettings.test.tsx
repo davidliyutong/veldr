@@ -84,7 +84,7 @@ describe('Device-code authorization and personal Settings flows', () => {
     expect(authedMock.calls.some((c) => c.method === 'POST' && c.url === '/api/device-code/ABCD-EFGH/approve')).toBe(true);
   });
 
-  it('supports TOTP QR setup via uqr, session revoke, device revoke, and hub publish toggle', async () => {
+  it('supports TOTP QR setup, revoking sessions and devices, publishing a hub and revoking its registration', async () => {
     let totpEnabled = false;
     let sessions = [
       {
@@ -120,6 +120,7 @@ describe('Device-code authorization and personal Settings flows', () => {
     let hubs = [
       {
         hubId: 'hub_alpha',
+        registrationId: 'reg_1' as string | undefined,
         name: 'Home Server',
         hubPubkey: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
         published: false,
@@ -161,14 +162,20 @@ describe('Device-code authorization and personal Settings flows', () => {
       if (method === 'POST' && path === '/v1/hubs/hub_alpha/publish') {
         const nextPub = Boolean((body as { published: boolean }).published);
         hubs = hubs.map((h) => (h.hubId === 'hub_alpha' ? { ...h, published: nextPub } : h));
-        return { json: { hub: hubs[0] } };
+        // Only the account's list carries the current registration.
+        return { json: { hub: { ...hubs[0], registrationId: undefined } } };
+      }
+      if (method === 'DELETE' && path === '/v1/hubs/hub_alpha/registration/reg_1') {
+        hubs = hubs.map((h) => ({ ...h, registrationId: undefined, published: false }));
+        return { json: { ok: true } };
       }
       return { status: 404, json: { error: 'not_found', message: 'not found' } };
     });
     restoreFetch = mock.restore;
 
     mounted = await mountPortal('/settings');
-    await until(() => mounted!.container.textContent?.includes('Admin User') === true);
+    await until(() => mounted!.container.querySelector('#pw-current') !== null);
+    expect(mounted.container.textContent).toContain('Admin User');
 
     // 1. Change password
     await setInputValue(mounted.container.querySelector<HTMLInputElement>('#pw-current')!, 'oldpass123');
@@ -214,6 +221,14 @@ describe('Device-code authorization and personal Settings flows', () => {
     await until(() => row('Home Server')?.querySelector('[data-primary="unpublish"]') != null);
     const pubCall = mock.calls.find((c) => c.url === '/v1/hubs/hub_alpha/publish');
     expect(pubCall?.body).toEqual({ published: true });
+    await openRowCommands('Home Server');
+    await runCommand('Revoke registration');
+    await until(() => dialog() !== null);
+    const removed = () => mock.calls.some((c) => c.method === 'DELETE' && c.url === '/v1/hubs/hub_alpha/registration/reg_1');
+    expect(removed()).toBe(false);
+    await confirmDialog();
+    await until(() => row('Home Server')?.querySelector('[data-primary="publish"]') != null);
+    expect(removed()).toBe(true);
   });
 
   it('supports manual device code lookup + deny, TOTP disable, set password without current, and revoke-all sessions', async () => {

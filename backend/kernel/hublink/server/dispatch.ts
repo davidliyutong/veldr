@@ -1,41 +1,29 @@
-// Per-stream dispatch for an established Hublink session: pairing-only streams,
-// remote port forwards, WebSocket channels and HTTP requests.
+// Port forwards, WebSocket channels and HTTP requests on a paired session.
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
 import type { Peer } from '../../http/env.ts';
-import { HublinkStreamPort, parseChannelHead, parseRequestHead, serveHublinkChannel, serveHublinkRequest } from '../bridge.ts';
+import {
+  HublinkStreamPort,
+  parseChannelHead,
+  parseRequestHead,
+  serveHublinkChannel,
+  serveHublinkRequest,
+} from '#shared/proto/hublink/bridge.ts';
 import { serveForwardStream } from '../forward.ts';
-import type { ActiveSession, HublinkServerOptions } from './types.ts';
+import { decodeOpenObject, type DeviceSession, type HublinkServerOptions } from './types.ts';
 
 export interface StreamDispatchContext {
   readonly opts: HublinkServerOptions;
   readonly maxConcurrentRequests: number;
   readonly maxConcurrentChannels: number;
   readonly maxConcurrentForwards: number;
-  handlePairingStream(active: ActiveSession, stream: MuxStream): void;
   /** Sets whether the client of active shows its app (Peer.presence). */
-  setForeground(active: ActiveSession, foreground: boolean): void;
+  setForeground(active: DeviceSession, foreground: boolean): void;
 }
 
-export function dispatchSessionStream(ctx: StreamDispatchContext, active: ActiveSession, stream: MuxStream): void {
-  if (active.closed) {
-    stream.cancel(CancelCode.CANCELLED, 'session closed');
-    return;
-  }
-
-  // P6 Restricted SSH / unknown-device pairing-only mode:
-  // ONLY submitting a pending pair request is permitted; everything else is refused.
-  if (active.session.mode === 'pairing') {
-    ctx.handlePairingStream(active, stream);
-    return;
-  }
-
-  const device = active.device;
-  if (!device) {
-    stream.cancel(CancelCode.REFUSED, 'unauthenticated');
-    return;
-  }
-  ctx.opts.devices.touchLastSeen(device.id);
+export function dispatchSessionStream(ctx: StreamDispatchContext, active: DeviceSession, stream: MuxStream): void {
+  const { device } = active;
+  ctx.opts.access.devices.touchLastSeen(device.id);
 
   if (stream.kind === 'forward') {
     if (active.activeForwards >= ctx.maxConcurrentForwards) {
@@ -45,34 +33,18 @@ export function dispatchSessionStream(ctx: StreamDispatchContext, active: Active
     active.activeForwards++;
     void serveForwardStream(stream, {
       device,
-      access: ctx.opts.access,
       audit: ctx.opts.audit,
       machines: ctx.opts.hub.machines,
-      settings: ctx.opts.settings,
-      dialForward: ctx.opts.dialForward,
+      provider: ctx.opts.hub.forward,
       sessionSignal: active.abort.signal,
-      onTrack: (entry) => {
-        active.forwards.add(entry);
-        return () => {
-          active.forwards.delete(entry);
-        };
-      },
     }).finally(() => {
       active.activeForwards = Math.max(0, active.activeForwards - 1);
     });
     return;
   }
 
-  let envelope: { t?: unknown; head?: unknown };
-  try {
-    envelope = JSON.parse(
-      Buffer.from(stream.openPayload.buffer, stream.openPayload.byteOffset, stream.openPayload.byteLength).toString('utf8'),
-    ) as { t?: unknown; head?: unknown };
-  } catch {
-    stream.cancel(CancelCode.PROTOCOL_ERROR, 'invalid stream open envelope');
-    return;
-  }
-  if (typeof envelope !== 'object' || envelope === null || typeof envelope.t !== 'string') {
+  const envelope = decodeOpenObject(stream.openPayload);
+  if (!envelope || typeof envelope.t !== 'string') {
     stream.cancel(CancelCode.PROTOCOL_ERROR, 'invalid stream open envelope');
     return;
   }

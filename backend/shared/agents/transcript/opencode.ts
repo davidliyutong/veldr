@@ -1,10 +1,22 @@
 // OpenCode transcript mapper: converts read-only SQLite rows from opencode.db
 // (message + part tables, read via ReadOnlySQLiteWorker) into bounded
 // agentproto TranscriptEvent[] with deterministic monotonic seq numbers.
-import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Notice, Turn, transcriptSeq, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
-import { plain } from './claude.ts';
-import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
+import {
+  LineOut,
+  MAX_ITEMS,
+  MAX_TITLE,
+  asObj,
+  bounds,
+  cutText,
+  imageBlock,
+  isObj,
+  pickTitle,
+  setMeta,
+  sval,
+  type Limits,
+  type Obj,
+} from './events.ts';
 
 /** Shape of one OpenCode message row paired with its part rows (matches
  * backend/machine/agents/opencode.ts OpenCodeMessageRow). */
@@ -20,10 +32,6 @@ export interface OpenCodeMessageInput {
     data: Record<string, unknown>;
   }>;
 }
-
-const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
-const asObj = (v: unknown): Obj | null => (isObj(v) ? v : null);
-const sval = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 const OPENCODE_TOOL_KINDS: Readonly<Record<string, string>> = {
   bash: 'execute',
@@ -42,18 +50,10 @@ const OPENCODE_TOOL_KINDS: Readonly<Record<string, string>> = {
   task: 'think',
 };
 
-function msToRFC3339(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '';
-  const epochMs = ms < 1e12 ? Math.trunc(ms * 1000) : Math.trunc(ms);
-  return formatRFC3339(new Date(epochMs));
-}
+const OPENCODE_TITLE_KEYS = ['command', 'filePath', 'file_path', 'path', 'pattern', 'query', 'url', 'description'] as const;
 
 function toolTitle(name: string, input: Obj): string {
-  for (const k of ['command', 'filePath', 'file_path', 'path', 'pattern', 'query', 'url', 'description']) {
-    const s = sval(input[k]).trim();
-    if (s !== '') return cutText(s, MAX_TITLE)[0];
-  }
-  return cutText(name, MAX_TITLE)[0];
+  return pickTitle(input, OPENCODE_TITLE_KEYS, name);
 }
 
 function mapToolPart(partId: string, p: Obj, o: LineOut): void {
@@ -84,9 +84,7 @@ function mapToolPart(partId: string, p: Obj, o: LineOut): void {
           ? p.result
           : '';
   if (outputText !== '') {
-    const [sample, cut] = cutMiddle(plain(outputText), o.lim.tool * 4);
-    if (cut) setMeta(call, 'truncated', true);
-    const out = o.output(call, sample);
+    const out = o.plainOutput(call, outputText);
     if (out) call.content = out;
   }
   o.update(call);
@@ -98,8 +96,7 @@ export function mapOpenCodeMessage(msg: OpenCodeMessageInput, msgIndex: number, 
   const data = msg.data;
   const timeObj = asObj(data.time);
   const created = typeof timeObj?.created === 'number' ? timeObj.created : msg.timeCreated;
-  const at = msToRFC3339(created);
-  if (at) o.at = at;
+  o.setTimeValue(created);
 
   const role = sval(data.role).toLowerCase();
   const rawParts: Array<{ id: string; data: Obj }> =
@@ -145,20 +142,15 @@ export function mapOpenCodeMessage(msg: OpenCodeMessageInput, msgIndex: number, 
           case 'text': {
             const text = sval(pt.data.text);
             if (text === '') break;
-            const [s, cut] = o.text(text);
-            const u: Obj = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: s }, messageId: msg.id };
+            const u = o.chunk('agent_message_chunk', text, msg.id);
             if (model) setMeta(u, 'model', model);
-            if (cut) setMeta(u, 'truncated', true);
             o.update(u);
             break;
           }
           case 'reasoning':
           case 'thinking': {
             const text = sval(pt.data.text) || sval(pt.data.thinking);
-            const [s, cut] = o.text(text);
-            const u: Obj = { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: s }, messageId: msg.id };
-            if (cut) setMeta(u, 'truncated', true);
-            o.update(u);
+            o.update(o.chunk('agent_thought_chunk', text, msg.id));
             break;
           }
           case 'tool':
@@ -197,10 +189,8 @@ export function mapOpenCodeMessage(msg: OpenCodeMessageInput, msgIndex: number, 
     } else {
       const fallback = sval(data.text) || sval(data.content);
       if (fallback !== '') {
-        const [s, cut] = o.text(fallback);
-        const u: Obj = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: s }, messageId: msg.id };
+        const u = o.chunk('agent_message_chunk', fallback, msg.id);
         if (model) setMeta(u, 'model', model);
-        if (cut) setMeta(u, 'truncated', true);
         o.update(u);
       }
     }

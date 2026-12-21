@@ -60,7 +60,7 @@ type readResult struct {
 }
 
 // Run generates the helper's ephemeral Ed25519 identity, emits the ready event,
-// and serves commands, streams, and datagrams until stdin EOF, ctx cancellation,
+// and serves commands and streams until stdin EOF, ctx cancellation,
 // or an explicit shutdown command.
 func (r *Runner) Run(ctx context.Context) error {
 	defer r.closeAll("helper_shutdown")
@@ -83,9 +83,9 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	readCh := make(chan readResult, 16)
 	go func() {
-		br := bufio.NewReaderSize(r.in, 64*1024)
+		br := bufio.NewReaderSize(r.in, frame.StdioBufSize)
 		for {
-			f, readErr := frame.ReadFrame(br)
+			f, readErr := frame.ReadFramePooled(br)
 			readCh <- readResult{frame: f, err: readErr}
 			if readErr != nil {
 				close(readCh)
@@ -124,6 +124,13 @@ func (r *Runner) HasActiveSession() bool {
 }
 
 func (r *Runner) dispatch(ctx context.Context, f frame.Frame) (shutdown bool) {
+	releaseBuf := true
+	defer func() {
+		if releaseBuf && f.Pooled {
+			frame.PutBodyBuf(f.Body)
+		}
+	}()
+
 	switch f.Type {
 	case frame.TypeCmd:
 		var cmd frame.Command
@@ -137,7 +144,8 @@ func (r *Runner) dispatch(ctx context.Context, f frame.Frame) (shutdown bool) {
 			return false
 		}
 		if sess := r.getActive(); sess != nil {
-			sess.WriteStream(f.StreamID, f.Body)
+			releaseBuf = false
+			sess.WriteStreamPooled(f.StreamID, f.Body, f.Pooled)
 		}
 		return false
 	case frame.TypeStreamFin:
@@ -156,9 +164,18 @@ func (r *Runner) dispatch(ctx context.Context, f frame.Frame) (shutdown bool) {
 			sess.ResetStream(f.StreamID)
 		}
 		return false
-	case frame.TypeDatagram:
+	case frame.TypeStreamCredit:
+		if f.StreamID == 0 {
+			r.sendError(nil, "invalid_credit", "STREAM_CREDIT requires non-zero streamId")
+			return false
+		}
+		grant, err := frame.DecodeStreamCredit(f.Body)
+		if err != nil {
+			r.sendError(nil, "invalid_credit", err.Error())
+			return false
+		}
 		if sess := r.getActive(); sess != nil {
-			sess.SendDatagram(f.Body)
+			sess.GrantStreamCredit(f.StreamID, grant)
 		}
 		return false
 	default:
@@ -254,11 +271,10 @@ func (r *Runner) sessionCallbacks(slot *activeSlot) Callbacks {
 				SPKISHA256: info.SPKISHA256,
 			})
 		},
-		OnConnected: func(remoteAddr string, datagrams bool) {
+		OnConnected: func(remoteAddr string) {
 			_ = r.fw.WriteEvent(frame.Event{
 				Event:      "connected",
 				RemoteAddr: remoteAddr,
-				Datagrams:  frame.BoolPtr(datagrams),
 			})
 		},
 		OnStreamOpened: func(streamID uint32, initiator string, reqID *uint32) {
@@ -278,8 +294,8 @@ func (r *Runner) sessionCallbacks(slot *activeSlot) Callbacks {
 		OnStreamReset: func(streamID uint32, code string) {
 			_ = r.fw.WriteStreamReset(streamID, code)
 		},
-		OnDatagram: func(data []byte) {
-			_ = r.fw.WriteDatagram(data)
+		OnStreamCredit: func(streamID, grantBytes uint32) {
+			_ = r.fw.WriteStreamCredit(streamID, grantBytes)
 		},
 		OnClosed: func(reason string) {
 			_ = r.fw.WriteEvent(frame.Event{

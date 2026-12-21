@@ -1,0 +1,20 @@
+{
+  "id": "deps",
+  "order": 2,
+  "ui": "core",
+  "hub": {
+    "toggle": false,
+    "requires": [
+      "providers"
+    ],
+    "provides": [
+      "resolver"
+    ]
+  },
+  "operation": "settings",
+  "exports": {
+    "hub": [
+      "hub/contract.ts"
+    ]
+  }
+}

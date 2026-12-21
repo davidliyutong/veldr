@@ -1,0 +1,57 @@
+.pricing-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+/* A cell's field fills its column of the kit's Table. */
+.pricing-editor .pricing-input {
+  width: 100%;
+  min-width: 0;
+}
+.pricing-editor .pricing-input[aria-invalid] {
+  border-color: var(--error);
+}
+.pricing-problems {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pricing-problem-row {
+  font-weight: 600;
+}
+.pricing-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pricing-actions > button svg,
+.pricing-suggest svg {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* The models without a price: chips that flow onto more lines via ui-flow. */
+.pricing-unpriced {
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.pricing-suggest {
+  cursor: pointer;
+  color: var(--fg);
+}
+.pricing-hint {
+  line-height: 1.4;
+}
+/* The price table in force and its check, first on the page. */
+.pricing-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin-bottom: 12px;
+}
+.pricing-table-state {
+  min-width: 0;
+}

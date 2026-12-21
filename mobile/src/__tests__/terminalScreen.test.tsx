@@ -1,5 +1,5 @@
 // A terminal on the phone (ui/TerminalScreen.tsx) with the real emulator
-// (web/src/vt, vtStage.ts) over the phone's operations (terminal/link.ts,
+// (packages/terminal/src/vt, vtStage.ts) over the phone's operations (terminal/link.ts,
 // ops/client.ts) and a link the test answers by hand:
 //
 //   - it attaches without a size (0 × 0) and never resizes a terminal another
@@ -22,16 +22,18 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
-import { forgetClientScope, setClientScope } from '../../../web/src/lib/clientScope.ts';
-import { paneHandle } from '../../../web/src/state/panes.ts';
-import { tooltipText } from '../../../web/src/__tests__/tooltipText.ts';
+import { forgetClientScope, setClientScope } from '@workspace/client-core/clientScope';
+import { capture } from '@workspace/terminal/testing/paneLink';
+import { FrameKind, deltaPayload, snapshotPayload } from '@workspace/terminal/protocol';
+import { paneHandle } from '@workspace/terminal/panes';
+import { tooltipText } from '@workspace/ui/testing';
 import { t } from '../i18n/index.ts';
 import { MobileOpsClient } from '../ops/index.ts';
-import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
 import { attachHistoryLines, READABLE_FONT_PX } from '../terminal/fit.ts';
 import { REPEAT_DELAY_MS } from '../terminal/keys.ts';
 import { PhoneTermLink } from '../terminal/link.ts';
@@ -40,6 +42,7 @@ import {
   getRememberedTerminalFont,
   MAX_ZOOM_ENTRIES,
   setFitted,
+  terminalViewKey,
   setRememberedTerminalFont,
 } from '../terminal/view.ts';
 import { KEYBAR_PAGE_KEY } from '../ui/KeyBar.tsx';
@@ -69,7 +72,8 @@ function typed(): string[] {
 /** Answers what the view sends that waits for no one (acks, answers, sizes). */
 function settle(): void {
   for (const s of fake.sent)
-    if (['terminal.ack', 'terminal.answer', 'terminal.resize', 'terminal.input', 'terminal.unsubscribe'].includes(s.op)) s.resolve({});
+    if (['terminal.ack', 'terminal.answer', 'terminal.resize', 'terminal.facts', 'terminal.input', 'terminal.unsubscribe'].includes(s.op))
+      s.resolve({});
 }
 
 const flush = async (ms = 0) => {
@@ -163,7 +167,7 @@ afterEach(() =>
       container?.remove();
       container = undefined;
     },
-    () => setFitted(sessionKey(M, T), false),
+    () => setFitted(terminalViewKey(M, T), false),
     () => clearRememberedTerminalFonts(),
     () => localStorage.removeItem(KEYBAR_PAGE_KEY),
     () => unstage(),
@@ -172,10 +176,46 @@ afterEach(() =>
 );
 
 describe('a terminal another client sizes', () => {
+  it('restores an idle program and resumes it after a transport change without retrying input', async () => {
+    const ta = await mount();
+    const image = capture('shell\x1b[?1049h\x1b[HREADY\x1b[?1;2004h\x1b[2;', 100, 30);
+    const checkpoint = snapshotPayload(17n, image, 0, image.bytes.length);
+    const deliver = (kind: number, data: Uint8Array) =>
+      fake.emit({ v: 1, event: 'terminal.output', data: { machineId: M, terminal: T, s: 7, kind, data } });
+    const connect = () => {
+      const sub = fake.sent.find((s) => s.op === 'terminal.subscribe')!;
+      fake.emit({ v: 1, event: 'terminal.attached', data: { machineId: M, terminal: T, s: 7, epoch: 'a' } });
+      sub.resolve({ stream: 7 });
+      return sub.params.sync;
+    };
+    await act(async () => {
+      expect(connect()).toBe(true);
+      deliver(FrameKind.Snapshot, checkpoint);
+    });
+    await flush(50);
+    expect(paneHandle(M, T)?.screenText()).toMatch(/^READY/);
+    expect(fake.sent.find((s) => s.op === 'terminal.ack')?.params.n).toBe(checkpoint.length);
+    key(ta, { key: 'ArrowUp', code: 'ArrowUp' });
+    await flush(20);
+    expect(typed()).toEqual(['\x1bOA']);
+    await act(async () => fake.disconnect('wifi_drop'));
+    fake = createFakeLink();
+    await act(async () => ops.attachLink(fake.link));
+    await flush(100);
+    await act(async () => {
+      expect(connect()).toEqual({ epoch: 'a', seq: '17' });
+      deliver(FrameKind.Output, deltaPayload(20n, enc('3H!')));
+      deliver(FrameKind.Synced, deltaPayload(20n));
+    });
+    await flush(50);
+    expect(paneHandle(M, T)?.screenText()).toMatch(/^READY\n  !/);
+    expect(typed()).toEqual([]);
+  });
+
   it('attaches without a size, shows it at the core’s size and never resizes it', async () => {
     await mount();
     const sub = fake.sent.find((s) => s.op === 'terminal.subscribe')!;
-    expect(sub.params).toEqual({ machineId: M, terminal: T, cols: 0, rows: 0, history: attachHistoryLines() });
+    expect(sub.params).toEqual({ machineId: M, terminal: T, cols: 0, rows: 0, history: attachHistoryLines(), sync: true });
     await attach(7, '\x1b[32mready\x1b[0m\r\n$ ');
     expect(paneHandle(M, T)?.screenText()).toContain('ready');
     // Drawn output is acknowledged, all of it.
@@ -193,6 +233,7 @@ describe('a terminal another client sizes', () => {
     });
     await flush(50);
     expect(fake.sent.some((s) => s.op === 'terminal.resize')).toBe(false);
+    expect(fake.sent.some((s) => s.op === 'terminal.facts')).toBe(false);
     // The host is the grid in cells: 80 columns of the size that fits the width.
     const host = container!.querySelector<HTMLElement>('.m-term-host')!;
     expect(Number.parseFloat(host.style.width)).toBeLessThanOrEqual(844);
@@ -202,19 +243,20 @@ describe('a terminal another client sizes', () => {
   it('is sized to the phone when asked, and given back its size when restored or left', async () => {
     await mount();
     await attach();
-    await act(async () => setFitted(sessionKey(M, T), true));
+    await act(async () => setFitted(terminalViewKey(M, T), true));
     await flush(50);
     // 13 px text: cells of 8 × 16 in 390 × 600.
     const sizes = () => fake.sent.filter((s) => s.op === 'terminal.resize').map((s) => [s.params.cols, s.params.rows]);
     expect(sizes()).toEqual([[48, 37]]);
-    await act(async () => setFitted(sessionKey(M, T), false));
+    expect(fake.sent.find((s) => s.op === 'terminal.facts')?.params).toMatchObject({ s: 7, display: { cell: [8, 16] } });
+    await act(async () => setFitted(terminalViewKey(M, T), false));
     await flush(50);
     expect(sizes()).toEqual([
       [48, 37],
       [100, 30],
     ]);
     // Sized again, then the page is left: its size goes back before it detaches.
-    await act(async () => setFitted(sessionKey(M, T), true));
+    await act(async () => setFitted(terminalViewKey(M, T), true));
     await flush(50);
     await act(async () => root!.unmount());
     root = undefined;
@@ -388,18 +430,26 @@ describe('the key bar', () => {
     await attach();
     await out(7, '\x1b[?1h');
     const up = container!.querySelector<HTMLButtonElement>('.m-key[data-key="up"]')!;
-    await act(async () => {
-      up.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
-    });
+    const pointer = (type: string, pointerId = 1) =>
+      act(async () => void up.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId })));
+    await pointer('pointerdown');
+    await pointer('pointerup', 2);
     await flush(REPEAT_DELAY_MS + 200);
-    await act(async () => {
-      up.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
-    });
+    await pointer('pointerup');
     const n = typed().length;
     await flush(1000);
     expect(n).toBeGreaterThanOrEqual(3);
     expect(typed()).toHaveLength(n);
     expect(new Set(typed())).toEqual(new Set(['\x1bOA']));
+
+    // No pointerup arrives when the link is replaced mid-press.
+    await pointer('pointerdown');
+    await flush();
+    fake = createFakeLink();
+    await act(async () => ops.attachLink(fake.link));
+    await flush(100);
+    await attach(8);
+    expect(typed()).toEqual([]);
   });
 
   it('names a key drawn as an icon that a hold does not repeat in the kit’s hint, never a native title', async () => {
@@ -429,6 +479,23 @@ describe('the session’s end', () => {
     // Attached again, with a new first paint; nothing typed is sent again.
     expect(next.sent.some((s) => s.op === 'terminal.subscribe')).toBe(true);
     expect(next.sent.some((s) => s.op === 'terminal.input')).toBe(false);
+  });
+
+  it('does not adopt a delayed subscription reply after a link replacement', async () => {
+    const link = new PhoneTermLink(ops);
+    try {
+      const pending = link.attach({ machine: M, terminal: T, cols: 0, rows: 0, history: 0 }, { output: () => {}, closed: () => {} });
+      const sub = fake.sent.find((s) => s.op === 'terminal.subscribe')!;
+      sub.resolve({ stream: 11 });
+      ops.detachLink('switch');
+      const next = createFakeLink();
+      ops.attachLink(next.link);
+      await expect(pending).rejects.toThrow();
+      link.write(11, enc('stale'));
+      expect(next.sent.some((s) => s.op === 'terminal.input')).toBe(false);
+    } finally {
+      link.dispose();
+    }
   });
 
   it('does not queue offline soft-keyboard input into terminalQueue or quarantine it as uncertain', async () => {
@@ -464,11 +531,11 @@ describe('the session’s end', () => {
   it('does not queue giveBack resize when unmounting after the Hub link was detached, and reports interactive restore errors', async () => {
     await mount();
     await attach();
-    await act(async () => setFitted(sessionKey(M, T), true));
+    await act(async () => setFitted(terminalViewKey(M, T), true));
     await flush(50);
 
     // Interactive restore failure reports an error.
-    await act(async () => setFitted(sessionKey(M, T), false));
+    await act(async () => setFitted(terminalViewKey(M, T), false));
     const restoreOp = fake.sent.filter((s) => s.op === 'terminal.resize').at(-1)!;
     await act(async () => {
       restoreOp.refuse('forbidden');
@@ -477,7 +544,7 @@ describe('the session’s end', () => {
     expect(lastError).toBe(t('error.forbidden'));
 
     // Fit again, then detach Hub A's link before unmount: unmount must not queue resize for Hub B.
-    await act(async () => setFitted(sessionKey(M, T), true));
+    await act(async () => setFitted(terminalViewKey(M, T), true));
     await flush(50);
     await act(async () => ops.detachLink('switch'));
     await act(async () => root!.unmount());
@@ -498,13 +565,12 @@ describe('the session’s end', () => {
     expect(Number.parseFloat(host.style.width)).toBe(100 * Math.round(16 * 0.6));
 
     // Bounded to MAX_ZOOM_ENTRIES (32) within the Hub's client scope.
-    setClientScope('local/hub_zoom');
     for (let i = 0; i < MAX_ZOOM_ENTRIES + 5; i++) setRememberedTerminalFont(M, `extra_${i}`, 14);
     expect(getRememberedTerminalFont(M, T)).toBeNull();
     expect(getRememberedTerminalFont(M, `extra_${MAX_ZOOM_ENTRIES + 4}`)).toBe(14);
 
     // Forgetting the Hub's client scope clears its remembered sizes.
-    forgetClientScope('local/hub_zoom');
+    await act(async () => forgetClientScope('local/hub_zoom'));
     expect(getRememberedTerminalFont(M, `extra_${MAX_ZOOM_ENTRIES + 4}`)).toBeNull();
     setClientScope('');
   });
@@ -522,11 +588,13 @@ describe('the session’s end', () => {
     expect(JSON.parse(localStorage.getItem(HINTS_KEY)!)).toEqual({ terminal: true });
   });
 
-  it('remembers the KeyBar page in localStorage across remounts', async () => {
-    localStorage.setItem(KEYBAR_PAGE_KEY, '2');
+  it.each([
+    ['2', 2],
+    ['2junk', 0],
+  ] as const)('restores the KeyBar page from %s only when valid', async (saved, expected) => {
+    localStorage.setItem(KEYBAR_PAGE_KEY, saved);
     await mount();
-    await attach();
     const dots = [...container!.querySelectorAll('.m-keybar-dots > span')];
-    expect(dots[2]!.className).toBe('on');
+    expect(dots.findIndex((dot) => dot.classList.contains('on'))).toBe(expected);
   });
 });

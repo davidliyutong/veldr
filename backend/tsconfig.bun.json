@@ -3,5 +3,19 @@
   // machine.ts), the command line, and the tests.
   "extends": "./tsconfig.base.json",
   "compilerOptions": { "types": ["bun"] },
-  "include": ["shared", "kernel", "machine", "features", "hosts/common", "hosts/bun", "hosts/machine", "hosts/desktop/**/*.test.ts"]
+  "exclude": ["../plugins/*/tests/*.spec.ts", "../plugins/*/tests/harness/**/*.ts"],
+  "include": [
+    "shared",
+    "kernel",
+    "machine",
+    "../plugins/*/tests/**/*.ts",
+    "../plugins/*/protocol.ts",
+    "../plugins/*/hub/**/*.ts",
+    "../plugins/*/shared/**/*.ts",
+    "../plugins/*/machine/**/*.ts",
+    "hosts/common",
+    "hosts/bun",
+    "hosts/machine",
+    "hosts/desktop/**/*.test.ts"
+  ]
 }

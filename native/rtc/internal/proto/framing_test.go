@@ -16,9 +16,9 @@ func TestFrameRoundtripAllTypes(t *testing.T) {
 		{Type: FrameData, Lane: LaneControl, SID: 7, Body: []byte{0, 1, 2, 3, 255}},
 		{Type: FrameData, Lane: LaneEvents, SID: 7, Body: nil},
 		{Type: FrameData, Lane: LaneBulk, SID: 7, Body: bytes.Repeat([]byte("A"), 65536)},
-		{Type: FrameData, Lane: LaneMedia, SID: 7, Body: []byte("video-keyframe")},
 		{Type: FramePause, Lane: LaneBulk, SID: 7, Body: EncodeBackpressureBody(1048576)},
 		{Type: FrameDrain, Lane: LaneBulk, SID: 7, Body: EncodeBackpressureBody(16384)},
+		{Type: FrameCredit, Lane: LaneBulk, SID: 7, Body: EncodeCreditBody(262144)},
 	}
 
 	var buf bytes.Buffer
@@ -88,7 +88,19 @@ func TestReadFrameRejectsMalformed(t *testing.T) {
 				b := make([]byte, 10)
 				binary.BigEndian.PutUint32(b[0:4], HeaderSize)
 				b[4] = byte(FrameData)
-				b[5] = 4 // only 0..3 are valid
+				b[5] = 3 // only 0..2 are valid
+				return b
+			}(),
+			wantErr: ErrInvalidLane,
+		},
+		{
+			name: "invalid_credit_lane",
+			wire: func() []byte {
+				b := make([]byte, 14)
+				binary.BigEndian.PutUint32(b[0:4], HeaderSize+CreditBodySize)
+				b[4] = byte(FrameCredit)
+				b[5] = 3 // only 0..2 are valid
+				binary.BigEndian.PutUint32(b[10:14], 1024)
 				return b
 			}(),
 			wantErr: ErrInvalidLane,
@@ -124,7 +136,6 @@ func TestLaneHelpers(t *testing.T) {
 		{LaneControl, "control"},
 		{LaneEvents, "events"},
 		{LaneBulk, "bulk"},
-		{LaneMedia, "media"},
 	}
 	for _, w := range want {
 		name, ok := LaneName(w.id)
@@ -139,8 +150,11 @@ func TestLaneHelpers(t *testing.T) {
 			t.Fatalf("IsValidLane(%d) = false", w.id)
 		}
 	}
-	if _, ok := LaneName(4); ok {
-		t.Fatal("expected LaneName(4) to fail")
+	if _, ok := LaneName(3); ok {
+		t.Fatal("expected LaneName(3) to fail")
+	}
+	if IsValidLane(3) {
+		t.Fatal("expected IsValidLane(3) to be false")
 	}
 	if _, ok := ParseLane("unknown"); ok {
 		t.Fatal("expected ParseLane(unknown) to fail")
@@ -162,6 +176,38 @@ func TestBackpressureBodyCodec(t *testing.T) {
 	}
 }
 
+func TestCreditBodyCodec(t *testing.T) {
+	const sample uint32 = 262144
+	encoded := EncodeCreditBody(sample)
+	got, err := DecodeCreditBody(encoded)
+	if err != nil || got != sample {
+		t.Fatalf("DecodeCreditBody = (%d, %v), want (%d, nil)", got, err, sample)
+	}
+	if _, err := DecodeCreditBody(EncodeCreditBody(0)); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("expected ErrInvalidCredit for zero grant, got %v", err)
+	}
+	if _, err := DecodeCreditBody([]byte{1, 2, 3}); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("expected ErrInvalidCredit for 3-byte body, got %v", err)
+	}
+
+	var buf bytes.Buffer
+	fw := NewFrameWriter(&buf)
+	if err := fw.WriteCredit(9, LaneBulk, sample); err != nil {
+		t.Fatalf("WriteCredit error: %v", err)
+	}
+	f, err := ReadFrame(&buf)
+	if err != nil {
+		t.Fatalf("ReadFrame after WriteCredit: %v", err)
+	}
+	if f.Type != FrameCredit || f.Lane != LaneBulk || f.SID != 9 {
+		t.Fatalf("unexpected credit frame header: %+v", f)
+	}
+	got2, err := DecodeCreditBody(f.Body)
+	if err != nil || got2 != sample {
+		t.Fatalf("decoded WriteCredit body = (%d, %v), want (%d, nil)", got2, err, sample)
+	}
+}
+
 func TestFrameWriterConcurrentSafety(t *testing.T) {
 	var buf bytes.Buffer
 	fw := NewFrameWriter(&buf)
@@ -175,7 +221,7 @@ func TestFrameWriterConcurrentSafety(t *testing.T) {
 			defer wg.Done()
 			for j := range perG {
 				payload := []byte{byte(id), byte(j)}
-				if err := fw.WriteData(uint32(id+1), LaneID(j%4), payload); err != nil {
+				if err := fw.WriteData(uint32(id+1), LaneID(j%LaneCount), payload); err != nil {
 					t.Errorf("WriteData error: %v", err)
 				}
 			}

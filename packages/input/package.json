@@ -1,0 +1,9 @@
+{
+  "name": "@workspace/input",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./keys": "./src/keys.ts",
+    "./swipeSteps": "./src/swipeSteps.ts"
+  }
+}

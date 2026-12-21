@@ -2,8 +2,8 @@
 // kit's notification area at the window's corner. Their time stops while
 // the pointer or the keyboard is in the area, as the desktop app's.
 import { useEffect, useSyncExternalStore } from 'react';
-import { NotificationRegion } from '../../../../web/src/ui/notifications.tsx';
-import { setToastSink, showToast, type KitToast, type KitToastAction, type KitToastKind } from '../../../../web/src/ui/toast.ts';
+import { NotificationRegion } from '@workspace/ui/notifications';
+import { setToastSink, showToast, type KitToast, type KitToastAction, type KitToastKind } from '@workspace/ui/toast';
 
 /** How long a toast stays when its caller names no time. */
 export const TOAST_TTL = 4500;

@@ -55,29 +55,33 @@ if [[ -z "${E2E_CODE_SERVER_SEED:-}" && "${IT_WITH_VSCODE:-}" == 1 ]]; then
 fi
 
 echo "==> terminal core integration tests: the node's own core"
+if [[ -z "${IT_SKIP_FETCH:-}" ]]; then
+  pnpm -C packages/terminal install --frozen-lockfile
+fi
+bun backend/scripts/fetch-deps.ts --only vt
 [[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release pty-holder
 (cd backend && IT_CORE=internal bun test hosts/bun/integration.test.ts)
 
 echo "==> herdr-core integration tests"
 (cd backend && bun test hosts/bun/integration.test.ts)
-(cd backend && bun test features/history/integration.test.ts)
-(cd backend && bun test features/agents/integration.test.ts)
-(cd backend && bun test machine/integration.test.ts)
+(cd backend && bun test ../plugins/history/tests/integration/integration.test.ts)
+(cd backend && bun test ../plugins/agents/tests/integration/integration.test.ts)
+(cd backend && IT_HOLDER_BIN="$PWD/../dist/native/pty-holder-$HOST_PLATFORM" bun test machine/integration.test.ts)
 
 echo "==> GUI integration test"
 if [[ "$(uname -s)" == Linux ]] && (command -v Xvfb >/dev/null 2>&1 || [[ -x /usr/bin/Xvfb ]]); then
   [[ -n "${IT_SKIP_FETCH:-}${SKIP_NATIVE:-}" ]] || native/build.sh release gui-helper
-  (cd backend && bun test features/gui/integration.test.ts)
+  (cd backend && bun test ../plugins/gui/tests/integration/integration.test.ts)
 elif [[ -z "${IT_NO_DOCKER:-}" ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   echo "    (running in Linux Docker container via scripts/gui-it.sh)"
   scripts/gui-it.sh
 else
   echo "    skipped: requires Linux+Xvfb or Docker (set IT_NO_DOCKER=1 to silence)" >&2
-  (cd backend && bun test features/gui/integration.test.ts)
+  (cd backend && bun test ../plugins/gui/tests/integration/integration.test.ts)
 fi
 
 echo "==> VS Code integration test"
 if [[ -z "${E2E_CODE_SERVER_SEED:-}" ]]; then
   echo "    (pass E2E_CODE_SERVER_SEED=<dir> or IT_WITH_VSCODE=1 make it to run with a real code-server release)"
 fi
-(cd backend && bun test features/vscode/integration.test.ts)
+(cd backend && bun test ../plugins/vscode/tests/integration/integration.test.ts)

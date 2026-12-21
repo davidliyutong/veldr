@@ -8,8 +8,8 @@
 // the phone's text size and as many columns and rows as fit the space it
 // has. The first paint brings the history that fills the phone's screen,
 // and scrolling to its top asks for more (HISTORY_STEPS).
-import { measureCell, type Metrics } from '../../../web/src/vt/atlas.ts';
-import type { Appearance } from '../../../web/src/vt/appearance.ts';
+import { measureCell, type Metrics } from '@workspace/terminal/vt/atlas';
+import type { Appearance } from '@workspace/terminal/vt/appearance';
 
 /** The smallest text a terminal is drawn at, CSS pixels. */
 export const MIN_FONT_PX = 2;

@@ -1,0 +1,34 @@
+{
+  "id": "statistics",
+  "version": "1.0.1",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "hub": "hub/index.ts",
+    "machine": "machine/index.ts",
+    "ui": "ui/package.ts"
+  },
+  "order": 100,
+  "panel": "ChartNoAxesColumn",
+  "hub": {
+    "host": "extension",
+    "reload": false
+  },
+  "operation": "search",
+  "machine": true,
+  "contributes": {
+    "routes": [
+      {
+        "method": "POST",
+        "path": "/scan",
+        "machine": true
+      }
+    ],
+    "actions": [
+      "scan"
+    ]
+  }
+}

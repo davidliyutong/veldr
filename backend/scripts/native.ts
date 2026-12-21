@@ -5,14 +5,13 @@
 //
 //   bun backend/scripts/native.ts --check   the matrix, the toolchain pins
 //                                           and, when built, dist/native
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
-export const NATIVE_DIR = join(REPO, 'dist', 'native');
 
-export type Helper = 'pty-holder' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick';
+export type Helper = 'pty-holder' | 'vt' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick';
 
 const DARWIN_LINUX = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64'] as const;
 const LINUX = ['linux-amd64', 'linux-arm64'] as const;
@@ -20,6 +19,7 @@ const LINUX = ['linux-amd64', 'linux-arm64'] as const;
 /** Each helper's platforms, as native/build.sh --print-matrix lists them. */
 export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
   'pty-holder': [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
+  vt: ['wasm32-freestanding'],
   quic: [...DARWIN_LINUX, 'windows-amd64'],
   rtc: [...DARWIN_LINUX, 'windows-amd64'],
   'gui-helper': LINUX,
@@ -29,6 +29,8 @@ export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
 /** The file of a helper for a platform. */
 export function nativeFile(helper: Helper, platform: string): string {
   switch (helper) {
+    case 'vt':
+      return 'ghostty-vt.wasm';
     case 'pty-holder':
     case 'gui-helper':
       return `${helper}-${platform}`;
@@ -50,7 +52,18 @@ export const NATIVE_MATRIX: readonly MatrixEntry[] = (Object.keys(NATIVE_PLATFOR
   NATIVE_PLATFORMS[helper].map((platform) => ({ helper, platform, file: nativeFile(helper, platform) })),
 );
 
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+/** Verify the staged bytes actually reached the compiled POSIX binary.
+ * An input checksum alone cannot detect a missing compiler argument. */
+export function missingEmbeddedHelper(image: Buffer, platform: string, extra: Readonly<Record<string, Uint8Array>>): string | undefined {
+  const required = ['pty-holder.gz', 'quic.gz'];
+  if ('herdr-core.gz' in extra) required.push('herdr-core.gz');
+  if (platform.startsWith('linux-')) required.push('gui-helper.gz', 'gpupick.so');
+  return required.find((name) => {
+    const bytes = extra[name];
+    return !bytes?.length || !image.includes(bytes);
+  });
+}
+
 const LINE = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/;
 
 /** <dir>/SHA256SUMS as file name → digest; throws on a malformed line. */
@@ -74,7 +87,7 @@ export function verified(dir: string, file: string, sums: Map<string, string> = 
   const path = join(dir, file);
   if (!existsSync(path)) throw new Error(`${path} is missing; run 'native/build.sh release'`);
   const b = readFileSync(path);
-  if (sha256(b) !== want) throw new Error(`${path} is not the one ${join(dir, 'SHA256SUMS')} records; run 'native/build.sh release'`);
+  if (sha256Hex(b) !== want) throw new Error(`${path} is not the one ${join(dir, 'SHA256SUMS')} records; run 'native/build.sh release'`);
   return b;
 }
 

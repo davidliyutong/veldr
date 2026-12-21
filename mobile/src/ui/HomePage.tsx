@@ -5,27 +5,28 @@
 // Hub, its connection a dot beside it (the Hub switcher), and the menu.
 // The workspaces' rows are selected together (a row's sheet's Select): the
 // bar then counts them, and the actions on them are at the foot.
+import { activeNamespace } from '../state/pairing.ts';
 import { useMemo, useState } from 'react';
 import { ChevronDown, CircleHelp, QrCode, RefreshCw, Server, UserRound } from 'lucide-react';
-import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
-import { useMinuteClock } from '../../../web/src/lib/scheduler.ts';
-import { StatusDot } from '../../../web/src/ui/Badge.tsx';
-import { Dialog } from '../../../web/src/ui/Dialog.tsx';
-import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
-import { IconButton } from '../../../web/src/ui/IconButton.tsx';
-import { ListRow } from '../../../web/src/ui/ListRow.tsx';
-import { Spinner } from '../../../web/src/ui/Spinner.tsx';
-import { useAsyncAction } from '../../../web/src/ui/useAsyncAction.ts';
-import { EmptyState, ErrorState, LoadingState } from '../../../web/src/ui/States.tsx';
+import { AgentIcon } from '@workspace/session-views/components/AgentIcon';
+import { useMinuteClock } from '@workspace/ui/scheduler';
+import { StatusDot } from '@workspace/ui/Badge';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
+import { HoldButton } from '@workspace/ui/HoldButton';
+import { IconButton } from '@workspace/ui/IconButton';
+import { ListRow } from '@workspace/ui/ListRow';
+import { Spinner } from '@workspace/ui/Spinner';
+import { useAsyncAction } from '@workspace/ui/useAsyncAction';
+import { EmptyState, ErrorState, LoadingState } from '@workspace/ui/States';
 import { APP_NAME } from '../brand.ts';
 import { useApp } from '../app/context.ts';
 import { navigate } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { approvalLine } from '../model/approvals.ts';
 import { hubLabel } from '../model/hubName.ts';
-import { CONNECTION_STATUS, machineStatus } from '../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel, machineStatus } from '../model/status.ts';
 import type { HubMachineState, MobileWorkspace, WorkspaceAgentItem } from '../model/workspaces.ts';
-import { useMobileStore, type AttentionInboxItem } from '../state/mobileStore.ts';
+import { activeScope, useMobileStore, type AttentionInboxItem } from '../state/mobileStore.ts';
 import { AppBar, MoreButton } from './AppBar.tsx';
 import { Notices } from './Notices.tsx';
 import { Group, Page, Rows } from './Page.tsx';
@@ -91,23 +92,15 @@ function QuickAnswer({ item, connected, what }: { readonly item: AttentionInboxI
         {state.busy ? <Spinner /> : t('chat.approve')}
       </HoldButton>
       {asking && (
-        <Dialog title={t('home.approveTitle', { what })} onCancel={() => setAsking(false)}>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setAsking(false)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setAsking(false);
-                void answer('approve');
-              }}
-            >
-              {t('chat.approve')}
-            </button>
-          </div>
-        </Dialog>
+        <ConfirmDialog
+          title={t('home.approveTitle', { what })}
+          confirm={t('chat.approve')}
+          onCancel={() => setAsking(false)}
+          onConfirm={() => {
+            setAsking(false);
+            void answer('approve');
+          }}
+        />
       )}
     </>
   );
@@ -132,7 +125,7 @@ function AttentionRow({
    * and does nothing meanwhile. */
   readonly selecting?: boolean;
 }) {
-  const approval = item.kind === 'approval' && !!item.approvalId;
+  const approval = item.kind === 'approval' && !!item.approval;
   const target: RowTarget = {
     machineId: item.machineId,
     ...(item.chatId ? { chatId: item.chatId } : {}),
@@ -175,7 +168,7 @@ function AttentionRow({
       data-row={`attention:${item.id}`}
       actions={
         <>
-          {approval && <QuickAnswer item={item} connected={connected} what={meta || item.title} />}
+          {approval && <QuickAnswer key={JSON.stringify(item.approval)} item={item} connected={connected} what={meta || item.title} />}
           <RowMenuButton title={item.title} onMenu={menu} />
         </>
       }
@@ -194,14 +187,13 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
   const { hub } = useApp();
   const now = useNow();
   const pairings = useMobileStore((s) => s.pairings);
-  const activeHubId = useMobileStore((s) => s.activeHubId);
+  const scope = useMobileStore(activeScope);
   const status = useMobileStore((s) => s.connectionStatus);
   const syncing = useMobileStore((s) => s.syncing);
   const syncError = useMobileStore((s) => s.syncError);
   const uncertain = useMobileStore((s) => s.uncertainActions);
-  const pendingApprovals = useMobileStore((s) => s.pendingApprovals);
   const coreless = useMobileStore((s) => s.coreless);
-  const pairing = pairings.find((p) => p.hubId === activeHubId) ?? null;
+  const pairing = useMobileStore(activeNamespace);
   const connected = status === 'connected';
   const showMachine = machines.length > 1;
 
@@ -239,7 +231,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
           aria-label={pairing ? t('home.hubs', { hub: hubLabel(pairing) }) : t('home.hubsNone')}
           onClick={() => navigate({ page: 'hubSwitcher' })}
         >
-          {pairing && <StatusDot status={CONNECTION_STATUS[status]} title={t(`status.${status}`)} />}
+          {pairing && <StatusDot status={CONNECTION_STATUS[status]} title={connectionStatusLabel(status)} />}
           <span className="ellipsis">{pairing ? hubLabel(pairing) : APP_NAME}</span>
           <ChevronDown aria-hidden />
         </button>
@@ -249,7 +241,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
           {(connected || pairing) && (
             <IconButton
               icon={<RefreshCw className={syncing ? 'spin' : undefined} aria-hidden />}
-              label={t('hubs.refresh')}
+              label={t('ui.refresh')}
               busy={syncing}
               disabledReason={!connected ? notConnected() : syncing ? 'running' : undefined}
               onPress={() => void hub.syncAllHubData(true)}
@@ -306,15 +298,22 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
     return (
       <Page bar={bar} className="m-home">
         <EmptyState
-          icon={<QrCode />}
+          icon={hub.cloud ? <Server /> : <QrCode />}
           action={
-            <button type="button" className="primary" onClick={() => navigate({ page: 'menu', menu: 'pair' })}>
-              {t('home.pairAction')}
-            </button>
+            <div className="m-pair-actions">
+              {hub.cloud && (
+                <button type="button" className="primary" onClick={() => navigate({ page: 'menu', menu: 'hubs' })}>
+                  {t('home.cloudPairAction')}
+                </button>
+              )}
+              <button type="button" className={hub.cloud ? undefined : 'primary'} onClick={() => navigate({ page: 'menu', menu: 'pair' })}>
+                {t(hub.cloud ? 'home.codePairAction' : 'home.pairAction')}
+              </button>
+            </div>
           }
         >
           <div className="m-empty-title">{t('home.pairTitle')}</div>
-          <div>{t('home.pairHint')}</div>
+          <div>{t(hub.cloud ? 'home.cloudPairHint' : 'home.pairHint')}</div>
         </EmptyState>
       </Page>
     );
@@ -325,7 +324,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
     <Page
       bar={bar}
       className="m-home"
-      keepScroll={`home:${activeHubId ?? ''}`}
+      keepScroll={`home:${scope}`}
       foot={
         selecting ? (
           <RowBatchActions rows={selection.keys.flatMap((k) => rows.get(k) ?? [])} archive={false} onDone={selection.stop} />
@@ -352,8 +351,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
               />
             )}
             {attention.map((item) => {
-              const hint = item.chatId ? pendingApprovals[`${item.machineId}:${item.chatId}`] : undefined;
-              const approval = item.kind === 'approval' && item.approvalId;
+              const hint = item.approval;
               const open = () =>
                 item.chatId
                   ? hub.openChatSession(item.machineId, item.chatId)
@@ -365,7 +363,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
                   now={now}
                   connected={connected}
                   meta={
-                    approval && hint
+                    hint
                       ? approvalLine(hint)
                       : [
                           item.displayAgent,
@@ -465,7 +463,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
                   className="m-row-plain"
                   icon={
                     <span className="m-lead">
-                      <StatusDot status={machineStatus(m.status)} title={t('machine.offline')} />
+                      <StatusDot status={machineStatus(m.status)} title={t('ui.status.offline')} />
                       <Server />
                     </span>
                   }

@@ -1,0 +1,21 @@
+{
+  "id": "performance",
+  "title": {
+    "en": "Performance Diagnostics",
+    "zh-CN": "性能诊断"
+  },
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "ui": "ui/index.ts"
+  },
+  "order": 6,
+  "messageNamespaces": [
+    "perf"
+  ],
+  "ui": "settings"
+}

@@ -84,9 +84,9 @@ export function openNoLinks(path: string, flags: number, mode = 0o666): number {
  * anything reads it. Without /proc (an unusual mount) only the last name
  * is refused, as openNoLinks does without openat2. path must be absolute
  * and clean, as a resolved path is. */
-export async function openNoLinksAsync(path: string, flags: number): Promise<FileHandle> {
-  if (darwin) return open(path, (flags & ~constants.O_NOFOLLOW) | O_NOFOLLOW_ANY);
-  const fh = await open(path, flags);
+export async function openNoLinksAsync(path: string, flags: number, mode = 0o666): Promise<FileHandle> {
+  if (darwin) return open(path, (flags & ~constants.O_NOFOLLOW) | O_NOFOLLOW_ANY, mode);
+  const fh = await open(path, flags, mode);
   if (!linux) return fh;
   let real: string;
   try {
@@ -201,15 +201,16 @@ export function renameChecked(from: string, to: string): void {
   renameSync(from, to);
 }
 
+const LOCK_SH = 1;
 const LOCK_EX = 2;
 const LOCK_NB = 4;
 const LOCK_UN = 8;
 
-/** Takes fd's exclusive lock without waiting (flock); false when another
+/** Takes fd's lock without waiting (flock); false when another
  * open file description holds it. */
-export function tryLock(fd: number): boolean {
+export function tryLock(fd: number, mode: 'shared' | 'exclusive' = 'exclusive'): boolean {
   for (;;) {
-    if (libc().flock(fd, LOCK_EX | LOCK_NB) === 0) return true;
+    if (libc().flock(fd, (mode === 'shared' ? LOCK_SH : LOCK_EX) | LOCK_NB) === 0) return true;
     const e = errno();
     if (e === E('EINTR')) continue;
     if (e === E('EWOULDBLOCK') || e === E('EAGAIN')) return false;

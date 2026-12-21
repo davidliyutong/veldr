@@ -17,24 +17,27 @@
 // the open pages. Nothing listens until a host calls start(); in strict mode
 // (serve) a failure of what a command-line flag asks for, or of client.sock
 // of a headless hub, is thrown (the hub does not start).
+import { SerialQueue } from '#shared/lib/wait.ts';
 import { hostname, networkInterfaces, userInfo, type NetworkInterfaceInfo } from 'node:os';
 import { basename } from 'node:path';
 import { watchFiles } from '#shared/host/userfile.ts';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { keyFingerprint } from '#shared/proto/hublink/pairing.ts';
-import { remoteDialCommand, remoteSh } from '#shared/proto/hublink/ssh.ts';
+import { keyFingerprint } from '#shared/proto/pairing/request.ts';
+import { remoteHubCommand, remoteSh } from '#shared/proto/hublink/ssh.ts';
 import { MAX_LIVE_PAIR_CODES, PAIR_CODE_TTL_MS, type Access } from '../access/index.ts';
 import type { Audit } from '../audit.ts';
 import { REMOTE, RemoteKey, SshMode } from '../config/remote.ts';
 import type { Settings } from '../config/settings/index.ts';
-import { PairedDevices, type HubIdentity } from '../devices/index.ts';
+import type { HubIdentity } from '../devices/index.ts';
 import { hubName, macComputerName } from './hubname.ts';
 import { HubCloudConnector, type HubCloudConnectorOptions } from './cloud.ts';
 import { advertisedUrl, isWildcardHost, MAX_ADVERTISED, MAX_ADVERTISED_URL, parseListenAddress, urlHost, wssUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints, type RemoteStatus } from './remote-types.ts';
 import { HublinkCloseReason, type HublinkServer } from './server.ts';
-import { clientSocketPath } from './socket-owner.ts';
+import { Fail } from '../fail.ts';
+import { normalizeCloudUrl, cloudUrlRefusal } from './listen.ts';
+import { type CloudOwnerCommand, type CloudOwnerResult, clientSocketPath } from './socket-owner.ts';
 import { RENEW_BEFORE_DAYS, startWssEndpoint, WssEndpointError, type WssEndpoint } from './wss.ts';
 
 /** Fallback/retry interval (ms) when checking or renewing a WSS certificate. */
@@ -67,6 +70,8 @@ export interface PublisherHost {
   /** A failure of what a flag asks for (or of a headless hub's client.sock)
    * makes start() throw. */
   readonly strictFlags: boolean;
+  /** Offline mode (--offline): blocks Cloud HTTP and signaling WSS traffic. */
+  readonly offline?: boolean;
 }
 
 /** What the publisher reads of the system; tests give their own. */
@@ -92,7 +97,6 @@ export interface HubPublisherOptions {
   readonly audit: Audit;
   readonly logger: Logger;
   readonly identity: HubIdentity;
-  readonly devices?: PairedDevices;
   readonly host: PublisherHost;
   readonly system?: Partial<PublisherSystem>;
   /** Optional overrides for the Cloud connector (offline tests). */
@@ -196,7 +200,7 @@ export class HubPublisher {
   private wssConfig = '';
   private wssError?: RemoteErrorCode;
   private sshError?: RemoteErrorCode;
-  private chain: Promise<void> = Promise.resolve();
+  private readonly changes = new SerialQueue();
   private unsubscribe?: () => void;
   private certTimer?: ReturnType<typeof setTimeout>;
   private certWatchAc?: AbortController;
@@ -223,7 +227,6 @@ export class HubPublisher {
     this.cloud = new HubCloudConnector({
       hublink: o.hublink,
       identity: o.identity,
-      devices: o.devices ?? new PairedDevices(),
       access: o.access,
       audit: o.audit,
       logger: o.logger,
@@ -235,6 +238,7 @@ export class HubPublisher {
       platform: this.sys.platform,
       execPath: this.sys.execPath,
       env: this.sys.env,
+      ...(o.host.offline ? { offline: o.host.offline } : {}),
       ...o.cloud,
     });
   }
@@ -244,10 +248,58 @@ export class HubPublisher {
   async start(): Promise<void> {
     if (this.started || this.closed) return;
     this.started = true;
+    if (this.o.host.headless) this.o.hublink.setCloudOwner((cmd) => this.manageCloud(cmd));
     this.unsubscribe = this.o.settings.onChange((changes) => {
       if (changes.some((c) => c.key.startsWith('remote.'))) this.schedule();
     });
-    await this.enqueue(() => this.apply(this.o.host.strictFlags));
+    await this.changes.run(() => this.apply(this.o.host.strictFlags));
+  }
+
+  private async manageCloud(cmd: CloudOwnerCommand): Promise<CloudOwnerResult> {
+    if (this.closed) throw new Fail('unavailable', 503);
+    let window: CloudOwnerResult['window'];
+    switch (cmd.action) {
+      case 'login': {
+        if (this.cloud.status().signedIn) throw new Fail('already_signed_in', 409, 'Sign out before changing Cloud accounts');
+        if (cmd.url !== undefined) {
+          if (!cmd.url || cloudUrlRefusal(cmd.url)) throw new Fail('invalid_url', 400);
+          if (normalizeCloudUrl(this.settings.get(RemoteKey.CloudUrl)) !== normalizeCloudUrl(cmd.url)) {
+            this.settings.set(RemoteKey.CloudUrl, '', normalizeCloudUrl(cmd.url));
+            await this.changes.idle();
+          }
+          if (this.cloud.status().url !== normalizeCloudUrl(cmd.url)) throw new Fail('conflict', 409);
+        }
+        await this.cloud.startLogin();
+        break;
+      }
+      case 'cancelLogin':
+        if (this.cloud.status().pendingLogin?.userCode === cmd.userCode) this.cloud.cancelLogin();
+        break;
+      case 'publish':
+      case 'unpublish':
+        if (cmd.action === 'publish' && !this.cloud.status().signedIn) throw new Fail('unauthenticated', 401);
+        this.settings.set(RemoteKey.CloudPublish, '', cmd.action === 'publish');
+        await this.changes.idle();
+        break;
+      case 'logout':
+        await this.cloud.logout();
+        break;
+      case 'open':
+        window = await this.cloud.openWindow();
+        break;
+      case 'read':
+        window = await this.cloud.readWindow(cmd.windowId);
+        break;
+      case 'decide':
+        await this.cloud.decideWindow(cmd.windowId, cmd.sessionId, cmd.devicePubkey, cmd.approve);
+        break;
+      case 'close':
+        await this.cloud.closeWindow(cmd.windowId);
+        break;
+      case 'status':
+        break;
+    }
+    return { cloud: this.cloud.status(), name: this.hubName() ?? this.o.identity.hubId, window };
   }
 
   /** Whether a certificate renewal timer or file watcher is active (for tests). */
@@ -257,16 +309,17 @@ export class HubPublisher {
 
   /** Applies the settings again (as a change of them does); resolves once applied. */
   reconcile(): Promise<void> {
-    return this.enqueue(() => this.apply(false));
+    return this.changes.run(() => this.apply(false));
   }
 
   /** Stops the WSS endpoint, Cloud connector and following the settings; client.sock closes with the hublink server. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.o.hublink.setCloudOwner(undefined);
     this.unsubscribe?.();
     this.clearCertMonitor();
-    await this.chain;
+    await this.changes.idle();
     await this.cloud.close();
     await this.stopWss(HublinkCloseReason.ServerShutdown);
   }
@@ -274,12 +327,6 @@ export class HubPublisher {
   /** The WSS endpoint as bound, for a launcher's ready line. */
   endpoint(): { url: string; spkiPin: string; selfSigned: boolean } | undefined {
     return this.wss ? { url: this.wss.url, spkiPin: this.wss.spkiPin, selfSigned: this.wss.selfSigned } : undefined;
-  }
-
-  private enqueue(fn: () => Promise<void>): Promise<void> {
-    const run = this.chain.then(fn);
-    this.chain = run.catch(() => {});
-    return run;
   }
 
   private schedule(): void {
@@ -494,7 +541,7 @@ export class HubPublisher {
    * endpoint again with it: Bun's TLS server keeps the certificate it
    * started with. Open WSS sessions end and their clients connect again. */
   private checkCert(): void {
-    void this.enqueue(async () => {
+    void this.changes.run(async () => {
       const ep = this.wss;
       if (!ep || this.closed) return;
       let changed: boolean;
@@ -590,7 +637,7 @@ export class HubPublisher {
     const { identity, access, hublink } = this.o;
     const bin = this.binary();
     const instance = this.o.host.nodeInstance;
-    const dialCommand = this.safe(() => remoteSh(remoteDialCommand({ bin: bin.path, instance }))) ?? '';
+    const dialCommand = this.safe(() => remoteSh(remoteHubCommand('dial', { bin: bin.path, instance }))) ?? '';
     const ep = this.wss;
     return {
       hubId: identity.hubId,

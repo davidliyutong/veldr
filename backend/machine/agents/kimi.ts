@@ -6,7 +6,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { parseRFC3339 } from '#shared/lib/times.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
 import {
   LIMITS,
@@ -14,27 +14,20 @@ import {
   TIMING,
   mtimeOf,
   sameDir,
-  uniq,
+  type Candidate,
   type Found,
   type Info,
   type Location,
   type Proc,
   type ResolutionResult,
 } from './common.ts';
-import type { FileId } from './files.ts';
+import type { FileId } from '#shared/host/regular.ts';
+import { byStartTime, firstArgvSession, hasArgvFlag, heldLog, sessionHomes, stampHeldLog } from './evidence.ts';
 import type { Resolver } from './sessions.ts';
 
 const MAX_KIMI_WORKSPACES = 256;
 const MAX_KIMI_SESSIONS = 2048;
 const MAX_STATE_BYTES = 64 << 10;
-
-const fileOwners = new WeakMap<Found, number>();
-
-function fromFile(id: string, pid: number): Found {
-  const found = { id, source: SessionFrom.FD };
-  fileOwners.set(found, pid);
-  return found;
-}
 
 /** Strips an optional `session_` prefix and validates a lower-case UUID. */
 export function kimiSessionId(raw: string): string {
@@ -44,48 +37,12 @@ export function kimiSessionId(raw: string): string {
 
 /** The session id named on Kimi Code's command line (--session, -S); "" for none. */
 export function kimiArgv(argv: readonly string[]): string {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === '--') break;
-    const next = argv[i + 1] ?? '';
-    let cand = '';
-    if (a === '--session' || a === '-S') cand = next;
-    else if (a.startsWith('--session=')) cand = a.slice('--session='.length);
-    else if (a.startsWith('-S') && a.length > 2) cand = a.slice(2);
-    const id = kimiSessionId(cand);
-    if (id) return id;
-  }
-  return '';
+  return firstArgvSession(argv, { long: ['--session'], short: ['-S'], attachedShort: true }, kimiSessionId);
 }
 
 /** Whether Kimi Code's command line continues a previous session without naming its UUID. */
 export function kimiResumedArgv(argv: readonly string[]): boolean {
-  for (const a of argv) {
-    if (a === '--') break;
-    if (a === '--continue' || a === '-C') return true;
-  }
-  return false;
-}
-
-/** Kimi Code homes a process may write in: its own $KIMI_CODE_HOME when trusted,
- * plus the user's own Kimi homes. */
-async function kimiHomesOf(r: Resolver, pid: number, cwd: string): Promise<string[]> {
-  const env = pid > 0 ? await r.procs.environ(pid) : null;
-  const own = env ? r.expand(env.get('KIMI_CODE_HOME') ?? '', cwd) : '';
-  if (own !== '' && !(await r.trustedDir(own, r.kimiHomes()))) return [];
-  return uniq(own, ...r.kimiHomes());
-}
-
-/** The sessions directories of Kimi homes, raw and resolved through links. */
-async function kimiSessionRoots(r: Resolver, homes: readonly string[]): Promise<string[]> {
-  const out: string[] = [];
-  for (const h of homes) {
-    const d = posix.join(h, 'sessions');
-    out.push(d);
-    const real = await r.files.realpath(d);
-    if (real) out.push(posix.normalize(real));
-  }
-  return uniq(...out);
+  return hasArgvFlag(argv, ['--continue', '-C']);
 }
 
 /** Extracts the session UUID from an open wire.jsonl path inside one of Kimi's
@@ -159,42 +116,34 @@ async function mainWireStat(r: Resolver, sessionDir: string): Promise<{ file: st
 /** Resolves Kimi Code's session with strict ambiguity reporting. */
 export async function resolveKimiStatus(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult> {
   const argv = kimiArgv(p.argv);
-  if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
+  if (p.pid <= 0 && argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
   if (p.pid <= 0) return { status: 'none', found: null };
-  const homes = await kimiHomesOf(r, p.pid, p.cwd);
-  if (r.procs.readsFiles) {
-    const roots = await kimiSessionRoots(r, homes);
-    const fromFD = async (pid: number): Promise<Found | null> => {
-      if (signal.aborted) return null;
-      for (const target of (await r.procs.fds(pid)) ?? []) {
-        const id = openKimiWire(target, roots);
-        if (id) return fromFile(id, pid);
-      }
-      return null;
-    };
-    const direct = await fromFD(p.pid);
-    if (direct) return { status: 'resolved', found: direct };
-    if (signal.aborted) return { status: 'none', found: null };
-    for (const c of await r.candidates(p.pid)) {
-      if (signal.aborted) return { status: 'none', found: null };
-      if (c === p.pid) continue;
-      const found = await fromFD(c);
-      if (found) return { status: 'resolved', found };
-    }
-  }
+  const homes = await sessionHomes(r, p, 'KIMI_CODE_HOME', r.kimiHomes());
+  const held = await heldLog(r, homes, p.pid, signal, openKimiWire);
+  if (signal.aborted) return { status: 'none', found: null };
+  if (held) return held;
+  if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
   if (p.cwd === '') return { status: 'none', found: null };
   const start = await r.startOf(p.pid);
   if (start === null) return { status: 'none', found: null };
   if (r.peers(kind, p.cwd) > 0) return { status: 'ambiguous', found: null, reason: 'peers' };
 
-  const since = start - TIMING.startSlackMs;
-  const seen = new Set<string>();
-  const fresh: Array<{ id: string; mod: number }> = [];
-  const allMatches: Array<{ id: string; mod: number }> = [];
-  let totalSessions = 0;
+  const resumed = kimiResumedArgv(p.argv);
+  const rows = await kimiCandidates(r, p, signal, start, resumed ? 0 : start - TIMING.startSlackMs);
+  return byStartTime(rows, resumed);
+}
 
+export async function kimiCandidates(r: Resolver, p: Proc, signal: AbortSignal, started?: number, earliest = 0): Promise<Candidate[]> {
+  if (!p.cwd) return [];
+  const start = started ?? (await r.startOf(p.pid));
+  const since = start === null ? Infinity : start - TIMING.startSlackMs;
+  const homes = await sessionHomes(r, p, 'KIMI_CODE_HOME', r.kimiHomes());
+  const seen = new Set<string>();
+  const out: Candidate[] = [];
+
+  let totalSessions = 0;
   for (const h of homes) {
-    if (signal.aborted) return { status: 'none', found: null };
+    if (signal.aborted) return [];
     const root = await resolvedRoot(r, posix.join(h, 'sessions'));
     if (!root) continue;
     const workspaces = await r.files.readDir(root, MAX_KIMI_WORKSPACES);
@@ -212,42 +161,29 @@ export async function resolveKimiStatus(r: Resolver, kind: string, p: Proc, sign
         const sDir = posix.join(wsDir, e.name);
         const wire = await mainWireStat(r, sDir);
         if (!wire) continue;
-        const isFresh = wire.mod >= since;
-        if (!isFresh && !kimiResumedArgv(p.argv)) continue;
+
+        if (wire.mod < earliest) continue;
         const state = await readKimiState(r, posix.join(sDir, 'state.json'));
         if (!state.cwd || !(await sameDir(r.files, state.cwd, p.cwd))) continue;
         seen.add(id);
-        allMatches.push({ id, mod: wire.mod });
-        if (isFresh) fresh.push({ id, mod: wire.mod });
+        out.push({
+          id: id,
+          reason: wire.mod >= since ? CandidateReason.Active : CandidateReason.Recent,
+          cwd: p.cwd,
+          started: state.started,
+          modified: wire.mod,
+        });
       }
     }
   }
 
-  if (fresh.length === 1) return { status: 'resolved', found: { id: fresh[0]!.id, source: SessionFrom.Start } };
-  if (fresh.length > 1) return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: fresh.length };
-  if (kimiResumedArgv(p.argv) && allMatches.length > 0) {
-    return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: allMatches.length };
-  }
-  return { status: 'none', found: null };
+  return out;
 }
 
-export async function resolveKimi(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
-  const res = await resolveKimiStatus(r, kind, p, signal);
-  return res.status === 'resolved' ? res.found : null;
-}
-
-/** Cheap fingerprint of what resolveKimi reads. */
+/** Cheap fingerprint of the session files. */
 export async function kimiStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
-  if (last.source === SessionFrom.Argv) return;
-  const homes = await kimiHomesOf(r, p.pid, p.cwd);
-  if (last.source === SessionFrom.FD && r.procs.readsFiles) {
-    const roots = await kimiSessionRoots(r, homes);
-    const fds = (await r.procs.fds(fileOwners.get(last) ?? p.pid))?.filter((path) => !!openKimiWire(path, roots));
-    if (fds?.length) {
-      out.push(...fds.sort());
-      return;
-    }
-  }
+  const homes = await sessionHomes(r, p, 'KIMI_CODE_HOME', r.kimiHomes());
+  if (await stampHeldLog(r, homes, p.pid, last, openKimiWire, out)) return;
   for (const h of homes) {
     const sessionsDir = posix.join(h, 'sessions');
     await r.stampFile(out, sessionsDir);

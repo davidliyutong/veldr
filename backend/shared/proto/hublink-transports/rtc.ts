@@ -1,24 +1,16 @@
-// WebRTC L0 Transport adapter speaking the private binary stdio framing
-// protocol to the shared Go/Pion WebRTC helper (`native/rtc/`).
-//
-// Strictly L0 only: Noise IK encryption & authentication stay end-to-end in
-// TypeScript above this Transport (PLAN.md §8.1).
-//
-// Features:
-//   - Lazy child-process spawning (only when remote capability is enabled).
-//   - 3 ordered, reliable DataChannel lanes (`control`, `events`, `bulk`) plus
-//     1 optional unordered, non-retransmitting `media` lane for GUI window video.
-//   - Backpressure/drain combining helper DataChannel BufferedAmount PAUSE/DRAIN
-//     signals with local stdio pipe drain events.
-//   - Transparent in-process ICE restart without closing the L0 session or
-//     resetting upper Noise/Mux layers.
+// @state rtc-sessions | Helper process, session ID and lane | shutdown, helper failure or peer close | open with a fresh helper when needed | cancel timers, reject pending operations and release lanes | WebRTC transport helper
+// The shared Go/Pion helper owns the peer connections. Noise authentication
+// stays above this transport. An ICE restart keeps the same session and lanes.
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   decodeBackpressureAmount,
+  decodeCreditAmount,
   encodeRtcCommand,
+  encodeRtcCredit,
   encodeRtcData,
   RTC_PROTOCOL_VERSION,
   RtcFrameDecoder,
@@ -32,27 +24,63 @@ import {
   type RtcSessionDescription,
   type RtcStdioFrame,
 } from './rtcProto';
-import { MIN_MAX_MESSAGE, type Lane, type LaneClass, type Transport } from './transport';
+import { DEFAULT_PENDING_BYTES, LaneReceiver, MIN_MAX_MESSAGE, type Lane, type LaneClass, type Transport } from './transport';
 
-export type RtcErrorCode =
-  | 'remote_disabled'
-  | 'max_sessions_reached'
-  | 'helper_unavailable'
-  | 'helper_exited'
-  | 'session_closed'
-  | 'timeout'
-  | 'protocol_error'
-  | 'invalid_config'
-  | 'message_too_large'
-  | 'send_failed';
+const RTC_ERROR_CODES = [
+  'remote_disabled',
+  'max_sessions_reached',
+  'helper_unavailable',
+  'helper_exited',
+  'session_closed',
+  'timeout',
+  'protocol_error',
+  'invalid_config',
+  'message_too_large',
+  'send_failed',
+  'framing_error',
+  'invalid_json',
+  'unexpected_frame_type',
+  'invalid_session_id',
+  'unknown_session',
+  'unknown_op',
+  'shutting_down',
+  'duplicate_session',
+  'init_failed',
+  'offer_failed',
+  'answer_failed',
+  'remote_desc_failed',
+  'ice_candidate_failed',
+  'ice_candidate_error',
+  'ice_restart_failed',
+  'datachannel_error',
+  'invalid_channel_config',
+  'max_message_too_small',
+  'invalid_credit',
+] as const;
+export type RtcErrorCode = (typeof RTC_ERROR_CODES)[number];
+const KNOWN_RTC_ERROR_CODES = new Set<string>(RTC_ERROR_CODES);
 
 export class RtcTransportError extends Error {
   readonly code: RtcErrorCode;
-  constructor(code: RtcErrorCode, message: string) {
+  /** Original error code sent by the Go helper, even when mapped to `protocol_error`. */
+  readonly helperCode?: string;
+  /** Optional helper operation reference associated with the error. */
+  readonly opRef?: string;
+  constructor(code: RtcErrorCode, message: string, opts?: { helperCode?: string; opRef?: string }) {
     super(message);
     this.name = 'RtcTransportError';
     this.code = code;
+    this.helperCode = opts?.helperCode;
+    this.opRef = opts?.opRef;
   }
+}
+
+function helperErrorToTransportError(ev: Extract<RtcEvent, { op: 'error' }>): RtcTransportError {
+  const code: RtcErrorCode = KNOWN_RTC_ERROR_CODES.has(ev.code) ? (ev.code as RtcErrorCode) : 'protocol_error';
+  return new RtcTransportError(code, `${ev.code}: ${ev.message}`, {
+    helperCode: ev.code,
+    opRef: ev.opRef || undefined,
+  });
 }
 
 /** Minimal child-process handle allowing real `child_process.spawn` or in-memory test harnesses. */
@@ -82,6 +110,8 @@ export interface RtcHelperOptions {
   readonly shutdownGraceMs?: number;
   /** Optional stderr line callback for diagnostics. */
   readonly onStderr?: (line: string) => void;
+  /** Optional callback for asynchronous helper errors not matched to a pending op (including sid=0). */
+  readonly onError?: (err: RtcTransportError, sid: number) => void;
   /** Optional custom process spawner (used in tests or custom runners). */
   readonly spawnProcess?: () => RtcChildProcess;
 }
@@ -93,8 +123,6 @@ export interface RtcSessionOptions {
   readonly lowWaterMark?: number;
   readonly maxMessageSize?: number;
   readonly maxMessageCap?: number;
-  /** Enable the 4th unordered, non-retransmitting `media` lane (default true). */
-  readonly enableMedia?: boolean;
   /** Allow loopback ICE candidates (for local testing). */
   readonly includeLoopback?: boolean;
   /** Maximum bytes queued per lane before an onMessage receiver is registered (default 4 MiB). */
@@ -104,7 +132,6 @@ export interface RtcSessionOptions {
 export interface RtcOpenInfo {
   readonly maxMessage: number;
   readonly lanes: readonly string[];
-  readonly media: boolean;
 }
 
 export interface RtcConnectionStateEvent {
@@ -123,7 +150,6 @@ export interface RtcTransport extends Transport {
   readonly kind: 'rtc';
   readonly sid: number;
   readonly role: 'offerer' | 'answerer';
-  readonly media?: Lane;
   readonly isOpen: boolean;
   readonly iceRestartCount: number;
   createOffer(): Promise<RtcSessionDescription>;
@@ -136,7 +162,8 @@ export interface RtcTransport extends Transport {
   onIceCandidate(fn: (cand: RtcIceCandidate) => void): void;
   onStateChange(fn: (state: RtcConnectionStateEvent) => void): void;
   onIceRestart(fn: (ev: RtcIceRestartEvent) => void): void;
-  onMediaReady(fn: (lane: Lane) => void): void;
+  /** Subscribes to asynchronous transport errors reported by the helper for this session. */
+  onError(fn: (err: RtcTransportError) => void): () => void;
 }
 
 const DEFAULT_MAX_SESSIONS = 32;
@@ -144,10 +171,12 @@ const ABSOLUTE_MAX_SESSIONS = 256;
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 2_000;
-const DEFAULT_PRE_HANDLER_QUEUE_CAP = 4 << 20; // 4 MiB
+const DEFAULT_HIGH_WATER_MARK = 1 << 20; // 1 MiB (matches native/rtc DefaultHighWaterMark)
+const MAX_INBOUND_CREDIT_BATCH = 256 << 10; // 256 KiB
 
 function wrapNodeChildProcess(child: ChildProcess): RtcChildProcess {
   if (!child.stdin || !child.stdout) {
+    child.kill();
     throw new RtcTransportError('helper_unavailable', 'rtc helper spawned without stdio pipes');
   }
   const stdin = child.stdin;
@@ -168,33 +197,42 @@ function wrapNodeChildProcess(child: ChildProcess): RtcChildProcess {
   };
 }
 
-interface PendingOp<T> {
+interface PendingOp {
   readonly expect: 'sdp' | 'ack';
-  readonly opRef?: string;
-  readonly resolve: (value: T) => void;
-  readonly reject: (err: Error) => void;
+  readonly opRef: RtcCommand['op'];
+  resolve(value?: RtcSessionDescription): void;
+  reject(err: Error): void;
 }
+
+type SessionState =
+  | { kind: 'opening'; waiters: Set<(result: RtcOpenInfo | Error) => void> }
+  | { kind: 'open'; info: RtcOpenInfo }
+  | { kind: 'closed'; reason: string; maxMessage: number };
 
 class RtcLaneImpl implements Lane {
   readonly id: RtcLaneIdValue;
   private readonly session: RtcSessionImpl;
   private readonly preQueueCap: number;
+  private readonly inboundCreditBatch: number;
   private readonly drainListeners = new Set<() => void>();
-  private messageHandler: ((msg: Uint8Array) => void) | undefined;
-  private readonly preQueue: Uint8Array[] = [];
-  private preQueueBytes = 0;
+  private readonly inbox: LaneReceiver;
+  private sendCredit: number;
   private pausedByHelper = false;
   private waitingForPipeDrain = false;
+  private inboundConsumed = 0;
   private lastBufferedAmount = 0;
 
-  constructor(session: RtcSessionImpl, id: RtcLaneIdValue, preQueueCap: number) {
+  constructor(session: RtcSessionImpl, id: RtcLaneIdValue, preQueueCap: number, initialSendCredit: number) {
     this.session = session;
     this.id = id;
     this.preQueueCap = preQueueCap;
+    this.inbox = new LaneReceiver(() => session.close('pre_handler_overflow'), preQueueCap);
+    this.sendCredit = initialSendCredit;
+    this.inboundCreditBatch = Math.min(MAX_INBOUND_CREDIT_BATCH, Math.max(1, Math.floor(preQueueCap / 4)));
   }
 
   get paused(): boolean {
-    return this.pausedByHelper || this.session.isPipePaused();
+    return this.sendCredit <= 0 || this.pausedByHelper || this.waitingForPipeDrain;
   }
 
   get bufferedAmount(): number {
@@ -207,14 +245,9 @@ class RtcLaneImpl implements Lane {
     if (msg.byteLength > maxMsg) {
       throw new RtcTransportError('message_too_large', `rtc message ${msg.byteLength} exceeds maxMessage ${maxMsg}`);
     }
-    const pipeOk = this.session.writeData(this.id, msg);
-    if (!pipeOk) {
-      this.waitingForPipeDrain = true;
-    }
-    if (this.pausedByHelper || !pipeOk || this.session.isClosed) {
-      return false;
-    }
-    return true;
+    this.sendCredit -= msg.byteLength;
+    if (!this.session.writeData(this.id, msg)) this.waitingForPipeDrain = true;
+    return !this.paused && !this.session.isClosed;
   }
 
   onDrain(fn: () => void): void {
@@ -223,39 +256,14 @@ class RtcLaneImpl implements Lane {
   }
 
   onMessage(fn: (msg: Uint8Array) => void): void {
-    this.messageHandler = fn;
-    if (this.session.isClosed) return;
-    while (this.preQueue.length > 0 && !this.session.isClosed && this.messageHandler) {
-      const next = this.preQueue.shift()!;
-      this.preQueueBytes -= next.byteLength;
-      this.messageHandler(next);
-    }
+    this.inbox.onMessage((message) => {
+      fn(message);
+      this.noteInboundConsumed(message.byteLength);
+    });
   }
 
   handleIncoming(payload: Uint8Array): void {
-    if (this.session.isClosed) return;
-    if (this.messageHandler) {
-      this.messageHandler(payload);
-      return;
-    }
-    if (this.preQueueBytes + payload.byteLength > this.preQueueCap) {
-      // Unreliable media frames drop oldest when unconsumed; reliable lanes enforce session closure.
-      if (this.id === RtcLaneId.Media) {
-        while (this.preQueue.length > 0 && this.preQueueBytes + payload.byteLength > this.preQueueCap) {
-          const dropped = this.preQueue.shift()!;
-          this.preQueueBytes -= dropped.byteLength;
-        }
-        if (payload.byteLength <= this.preQueueCap) {
-          this.preQueue.push(payload);
-          this.preQueueBytes += payload.byteLength;
-        }
-        return;
-      }
-      this.session.forceClose('pre_handler_overflow');
-      return;
-    }
-    this.preQueue.push(payload);
-    this.preQueueBytes += payload.byteLength;
+    this.inbox.push(payload);
   }
 
   handleHelperPause(buffered: number): void {
@@ -264,30 +272,54 @@ class RtcLaneImpl implements Lane {
   }
 
   handleHelperDrain(buffered: number): void {
-    this.pausedByHelper = false;
     this.lastBufferedAmount = buffered;
-    if (!this.session.isPipePaused()) {
-      this.emitDrain();
-    }
+    if (!this.pausedByHelper) return;
+    this.pausedByHelper = false;
+    this.emitDrain();
+  }
+
+  handleHelperCredit(grantBytes: number): void {
+    const exhausted = this.sendCredit <= 0;
+    this.sendCredit += grantBytes;
+    if (exhausted) this.emitDrain();
   }
 
   handlePipeDrain(): void {
     if (!this.waitingForPipeDrain) return;
     this.waitingForPipeDrain = false;
-    if (!this.pausedByHelper) {
-      this.emitDrain();
-    }
+    this.emitDrain();
   }
 
   cleanup(): void {
-    this.preQueue.length = 0;
-    this.preQueueBytes = 0;
+    this.inbox.close();
+    this.inboundConsumed = 0;
     this.drainListeners.clear();
-    this.messageHandler = undefined;
+  }
+
+  flushInboundCreditIfNeeded(): void {
+    if (this.inboundConsumed <= 0 || this.session.isClosed) return;
+    // Cap batch threshold so withheld credit can never leave Go's waitRecvCredit
+    // with less than one maxMessage (avoiding deadlock when preQueueCap <= maxMessage + batch).
+    const effectiveBatch = Math.min(this.inboundCreditBatch, Math.max(1, this.preQueueCap - this.session.maxMessage));
+    if (this.inboundConsumed >= effectiveBatch) {
+      let grant = this.inboundConsumed;
+      this.inboundConsumed = 0;
+      while (grant > 0) {
+        const chunk = Math.min(grant, 0xffffffff);
+        this.session.writeCredit(this.id, chunk);
+        grant -= chunk;
+      }
+    }
+  }
+
+  private noteInboundConsumed(bytes: number): void {
+    if (bytes <= 0 || this.session.isClosed) return;
+    this.inboundConsumed += bytes;
+    this.flushInboundCreditIfNeeded();
   }
 
   private emitDrain(): void {
-    if (this.session.isClosed) return;
+    if (this.paused || this.session.isClosed) return;
     for (const fn of [...this.drainListeners]) {
       if (this.session.isClosed) break;
       fn();
@@ -300,76 +332,71 @@ class RtcSessionImpl implements RtcTransport {
   readonly sid: number;
   readonly role: 'offerer' | 'answerer';
   readonly lanes: Record<LaneClass, Lane>;
-  readonly media?: Lane;
 
   private readonly manager: RtcHelperManager;
-  private readonly laneById: readonly (RtcLaneImpl | undefined)[];
-  private _maxMessage = MIN_MAX_MESSAGE;
-  private _isOpen = false;
-  private _mediaReady = false;
-  private _closed = false;
-  private _closeReason = '';
+  private readonly laneById: readonly RtcLaneImpl[];
+  private readonly preQueueCap: number;
+  private state: SessionState = { kind: 'opening', waiters: new Set() };
   private _iceRestartCount = 0;
-
-  private openInfo: RtcOpenInfo | undefined;
-  private readonly openWaiters: Array<{ resolve: (info: RtcOpenInfo) => void; reject: (err: Error) => void }> = [];
-  private readonly pendingOps: PendingOp<unknown>[] = [];
+  private readonly pendingOps = new Set<PendingOp>();
   private readonly closeListeners = new Set<(reason: string) => void>();
   private readonly iceCandidateListeners = new Set<(cand: RtcIceCandidate) => void>();
   private readonly stateListeners = new Set<(state: RtcConnectionStateEvent) => void>();
   private readonly restartListeners = new Set<(ev: RtcIceRestartEvent) => void>();
-  private readonly mediaReadyListeners = new Set<(lane: Lane) => void>();
+  private readonly errorListeners = new Set<(err: RtcTransportError) => void>();
 
   constructor(manager: RtcHelperManager, sid: number, opts: RtcSessionOptions) {
     this.manager = manager;
     this.sid = sid;
     this.role = opts.role;
-    const cap = opts.preHandlerQueueCap ?? DEFAULT_PRE_HANDLER_QUEUE_CAP;
+    const cap = opts.preHandlerQueueCap ?? DEFAULT_PENDING_BYTES;
+    this.preQueueCap = cap;
+    const initialSendCredit = opts.highWaterMark && opts.highWaterMark > 0 ? opts.highWaterMark : DEFAULT_HIGH_WATER_MARK;
 
-    const control = new RtcLaneImpl(this, RtcLaneId.Control, cap);
-    const events = new RtcLaneImpl(this, RtcLaneId.Events, cap);
-    const bulk = new RtcLaneImpl(this, RtcLaneId.Bulk, cap);
-    const media = opts.enableMedia === false ? undefined : new RtcLaneImpl(this, RtcLaneId.Media, cap);
+    const control = new RtcLaneImpl(this, RtcLaneId.Control, cap, initialSendCredit);
+    const events = new RtcLaneImpl(this, RtcLaneId.Events, cap, initialSendCredit);
+    const bulk = new RtcLaneImpl(this, RtcLaneId.Bulk, cap, initialSendCredit);
 
     this.lanes = { control, events, bulk };
-    this.media = media;
-    this.laneById = [control, events, bulk, media];
+    this.laneById = [control, events, bulk];
   }
 
   get maxMessage(): number {
-    return this._maxMessage;
+    const state = this.state;
+    if (state.kind === 'open') return state.info.maxMessage;
+    return state.kind === 'closed' ? state.maxMessage : MIN_MAX_MESSAGE;
   }
 
   get isOpen(): boolean {
-    return this._isOpen;
+    return this.state.kind === 'open';
   }
 
   get isClosed(): boolean {
-    return this._closed;
+    return this.state.kind === 'closed';
   }
 
   get iceRestartCount(): number {
     return this._iceRestartCount;
   }
 
-  isPipePaused(): boolean {
-    return this.manager.isPipePaused();
-  }
-
   writeData(lane: RtcLaneIdValue, payload: Uint8Array): boolean {
     return this.manager.sendDataFrame(this.sid, lane, payload);
   }
 
+  writeCredit(lane: RtcLaneIdValue, grantBytes: number): boolean {
+    return this.manager.sendCreditFrame(this.sid, lane, grantBytes);
+  }
+
   createOffer(): Promise<RtcSessionDescription> {
-    return this.enqueueOp<RtcSessionDescription>('sdp', 'createOffer', { op: 'createOffer' });
+    return this.enqueueOp('sdp', { op: 'createOffer' });
   }
 
   createAnswer(): Promise<RtcSessionDescription> {
-    return this.enqueueOp<RtcSessionDescription>('sdp', 'createAnswer', { op: 'createAnswer' });
+    return this.enqueueOp('sdp', { op: 'createAnswer' });
   }
 
   setRemoteDescription(desc: RtcSessionDescription): Promise<void> {
-    return this.enqueueOp<void>('ack', 'setRemoteDescription', {
+    return this.enqueueOp('ack', {
       op: 'setRemoteDescription',
       type: desc.type,
       sdp: desc.sdp,
@@ -377,7 +404,7 @@ class RtcSessionImpl implements RtcTransport {
   }
 
   addIceCandidate(cand: RtcIceCandidate): void {
-    if (this._closed || !cand.candidate) return;
+    if (this.isClosed || !cand.candidate) return;
     this.manager.sendCommandFrame(this.sid, {
       op: 'addIceCandidate',
       candidate: cand.candidate,
@@ -388,134 +415,109 @@ class RtcSessionImpl implements RtcTransport {
   }
 
   iceRestart(): Promise<RtcSessionDescription> {
-    return this.enqueueOp<RtcSessionDescription>('sdp', 'iceRestart', { op: 'iceRestart' });
+    return this.enqueueOp('sdp', { op: 'iceRestart' });
   }
 
   waitForOpen(timeoutMs?: number): Promise<RtcOpenInfo> {
-    if (this.openInfo) return Promise.resolve(this.openInfo);
-    if (this._closed) {
-      return Promise.reject(new RtcTransportError('session_closed', `session closed before open: ${this._closeReason}`));
-    }
-    return new Promise<RtcOpenInfo>((resolve, reject) => {
+    const state = this.state;
+    if (state.kind === 'open') return Promise.resolve(state.info);
+    if (state.kind === 'closed') return Promise.reject(new RtcTransportError('session_closed', `rtc session closed: ${state.reason}`));
+    return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const waiter = {
-        resolve: (info: RtcOpenInfo) => {
-          if (timer) clearTimeout(timer);
-          resolve(info);
-        },
-        reject: (err: Error) => {
-          if (timer) clearTimeout(timer);
-          reject(err);
-        },
+      const done = (result: RtcOpenInfo | Error) => {
+        clearTimeout(timer);
+        state.waiters.delete(done);
+        if (result instanceof Error) reject(result);
+        else resolve(result);
       };
+      state.waiters.add(done);
       if (timeoutMs !== undefined && timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const idx = this.openWaiters.indexOf(waiter);
-          if (idx >= 0) this.openWaiters.splice(idx, 1);
-          reject(new RtcTransportError('timeout', `timed out waiting for rtc open after ${timeoutMs}ms`));
-        }, timeoutMs);
+        timer = setTimeout(() => done(new RtcTransportError('timeout', `timed out waiting for rtc open after ${timeoutMs}ms`)), timeoutMs);
         timer.unref?.();
       }
-      this.openWaiters.push(waiter);
     });
   }
 
   onIceCandidate(fn: (cand: RtcIceCandidate) => void): void {
-    if (this._closed) return;
+    if (this.isClosed) return;
     this.iceCandidateListeners.add(fn);
   }
 
   onStateChange(fn: (state: RtcConnectionStateEvent) => void): void {
-    if (this._closed) return;
+    if (this.isClosed) return;
     this.stateListeners.add(fn);
   }
 
   onIceRestart(fn: (ev: RtcIceRestartEvent) => void): void {
-    if (this._closed) return;
+    if (this.isClosed) return;
     this.restartListeners.add(fn);
   }
 
-  onMediaReady(fn: (lane: Lane) => void): void {
-    if (this._closed || !this.media) return;
-    if (this._mediaReady) {
-      const m = this.media;
-      queueMicrotask(() => {
-        if (!this._closed) fn(m);
-      });
-      return;
-    }
-    this.mediaReadyListeners.add(fn);
+  onError(fn: (err: RtcTransportError) => void): () => void {
+    if (this.isClosed) return () => {};
+    this.errorListeners.add(fn);
+    return () => {
+      this.errorListeners.delete(fn);
+    };
   }
 
   close(reason = 'closed'): void {
-    if (this._closed) return;
-    this.manager.sendCommandFrame(this.sid, { op: 'close', reason });
-    this.finish(reason);
+    this.finish(reason, 'local');
   }
 
   onClose(fn: (reason: string) => void): void {
-    if (this._closed) {
-      const reason = this._closeReason;
-      queueMicrotask(() => fn(reason));
-      return;
-    }
-    this.closeListeners.add(fn);
+    const state = this.state;
+    if (state.kind === 'closed') queueMicrotask(() => fn(state.reason));
+    else this.closeListeners.add(fn);
   }
 
   /** Internal: sends init command and awaits helper ack. */
   initOnHelper(opts: RtcSessionOptions): Promise<void> {
-    return this.enqueueOp<void>('ack', 'init', {
+    return this.enqueueOp('ack', {
       op: 'init',
       role: opts.role,
       iceServers: opts.iceServers,
       highWaterMark: opts.highWaterMark,
       lowWaterMark: opts.lowWaterMark,
+      inboundCredit: this.preQueueCap,
       maxMessageSize: opts.maxMessageSize,
       maxMessageCap: opts.maxMessageCap,
-      enableMedia: opts.enableMedia,
       includeLoopback: opts.includeLoopback,
     });
   }
 
-  forceClose(reason: string): void {
-    if (this._closed) return;
-    this.manager.sendCommandFrame(this.sid, { op: 'close', reason });
-    this.finish(reason);
-  }
-
   handleHelperClosed(reason: string): void {
-    this.finish(reason || 'closed');
+    this.finish(reason || 'closed', 'helper');
   }
 
-  handleData(laneId: number, payload: Uint8Array): void {
-    const lane = this.laneById[laneId];
-    if (!lane) return;
-    lane.handleIncoming(payload);
-  }
-
-  handlePause(laneId: number, buffered: number): void {
-    const lane = this.laneById[laneId];
-    if (!lane) return;
-    lane.handleHelperPause(buffered);
-  }
-
-  handleDrain(laneId: number, buffered: number): void {
-    const lane = this.laneById[laneId];
-    if (!lane) return;
-    lane.handleHelperDrain(buffered);
-  }
-
-  handlePipeDrain(): void {
-    for (const lane of this.laneById) {
-      lane?.handlePipeDrain();
+  handleFrame(frame: RtcStdioFrame): void {
+    const lane = this.laneById[frame.lane];
+    if (!lane || this.isClosed) return;
+    switch (frame.type) {
+      case RtcFrameType.Data:
+        lane.handleIncoming(frame.body);
+        break;
+      case RtcFrameType.Pause:
+        lane.handleHelperPause(decodeBackpressureAmount(frame.body));
+        break;
+      case RtcFrameType.Drain:
+        lane.handleHelperDrain(decodeBackpressureAmount(frame.body));
+        break;
+      case RtcFrameType.Credit:
+        lane.handleHelperCredit(decodeCreditAmount(frame.body));
+        break;
     }
   }
 
+  handlePipeDrain(): void {
+    for (const lane of this.laneById) lane.handlePipeDrain();
+  }
+
   handleEvent(ev: RtcEvent): void {
-    if (this._closed) return;
+    if (this.isClosed) return;
     switch (ev.op) {
       case 'ack': {
-        this.resolveNextOp('ack', ev.opRef, undefined);
+        this.takeOp(ev.opRef, 'ack')?.resolve();
         break;
       }
       case 'sdp': {
@@ -524,7 +526,7 @@ class RtcSessionImpl implements RtcTransport {
           sdp: ev.sdp,
           iceRestart: ev.iceRestart,
         };
-        this.resolveNextOp('sdp', undefined, desc);
+        this.takeOp(undefined, 'sdp')?.resolve(desc);
         break;
       }
       case 'iceCandidate': {
@@ -534,10 +536,7 @@ class RtcSessionImpl implements RtcTransport {
           sdpMLineIndex: ev.sdpMLineIndex,
           usernameFragment: ev.usernameFragment,
         };
-        for (const fn of [...this.iceCandidateListeners]) {
-          if (this._closed) break;
-          fn(cand);
-        }
+        this.emit(this.iceCandidateListeners, cand);
         break;
       }
       case 'state': {
@@ -546,38 +545,20 @@ class RtcSessionImpl implements RtcTransport {
           iceConnectionState: ev.iceConnectionState,
           iceGatheringState: ev.iceGatheringState,
         };
-        for (const fn of [...this.stateListeners]) {
-          if (this._closed) break;
-          fn(st);
-        }
+        this.emit(this.stateListeners, st);
         break;
       }
       case 'open': {
+        if (this.state.kind !== 'opening') return;
         if (!Number.isInteger(ev.maxMessage) || ev.maxMessage < MIN_MAX_MESSAGE) {
-          this.forceClose('max_message_too_small');
+          this.close('max_message_too_small');
           return;
         }
-        this._maxMessage = ev.maxMessage;
-        this._isOpen = true;
-        const hasMedia = Boolean(ev.media) && Boolean(this.media);
-        const info: RtcOpenInfo = {
-          maxMessage: ev.maxMessage,
-          lanes: ev.lanes,
-          media: hasMedia,
-        };
-        this.openInfo = info;
-        for (const w of this.openWaiters.splice(0)) {
-          w.resolve(info);
-        }
-        if (hasMedia) {
-          this.markMediaReady();
-        }
-        break;
-      }
-      case 'laneOpen': {
-        if (ev.lane === 'media' && this.media) {
-          this.markMediaReady();
-        }
+        const { waiters } = this.state;
+        const info = { maxMessage: ev.maxMessage, lanes: ev.lanes };
+        this.state = { kind: 'open', info };
+        for (const done of waiters) done(info);
+        for (const lane of this.laneById) lane.flushInboundCreditIfNeeded();
         break;
       }
       case 'iceRestart': {
@@ -589,24 +570,20 @@ class RtcSessionImpl implements RtcTransport {
           generation: ev.generation,
           message: ev.message,
         };
-        for (const fn of [...this.restartListeners]) {
-          if (this._closed) break;
-          fn(restartEv);
-        }
+        this.emit(this.restartListeners, restartEv);
         break;
       }
       case 'closed': {
-        this.finish(ev.reason || 'closed');
+        this.handleHelperClosed(ev.reason);
         break;
       }
       case 'error': {
-        const err = new RtcTransportError('protocol_error', `${ev.code}: ${ev.message}`);
-        if (this.rejectMatchingOp(ev.opRef, err)) {
-          return;
-        }
-        if (ev.code === 'max_message_too_small') {
-          this.finish(ev.code);
-        }
+        const err = helperErrorToTransportError(ev);
+        const pending = ev.opRef && this.takeOp(ev.opRef);
+        if (pending) return pending.reject(err);
+        this.emit(this.errorListeners, err);
+        this.manager.notifyError(err, this.sid);
+        if (ev.code === 'max_message_too_small') this.handleHelperClosed(ev.code);
         break;
       }
       case 'ready':
@@ -614,110 +591,95 @@ class RtcSessionImpl implements RtcTransport {
     }
   }
 
-  private markMediaReady(): void {
-    if (this._mediaReady || !this.media) return;
-    this._mediaReady = true;
-    const m = this.media;
-    const listeners = [...this.mediaReadyListeners];
-    this.mediaReadyListeners.clear();
-    for (const fn of listeners) {
-      if (this._closed) break;
-      fn(m);
+  private emit<T>(listeners: Set<(event: T) => void>, event: T): void {
+    for (const fn of [...listeners]) {
+      if (this.isClosed) break;
+      fn(event);
     }
   }
 
-  private enqueueOp<T>(expect: 'sdp' | 'ack', opRef: string, cmd: RtcCommand): Promise<T> {
-    if (this._closed) {
-      return Promise.reject(new RtcTransportError('session_closed', `session ${this.sid} is closed`));
-    }
-    return new Promise<T>((resolve, reject) => {
-      this.pendingOps.push({
-        expect,
-        opRef,
-        resolve: resolve as (v: unknown) => void,
-        reject,
-      });
-      this.manager.sendCommandFrame(this.sid, cmd);
+  private enqueueOp(expect: 'ack', cmd: RtcCommand): Promise<void>;
+  private enqueueOp(expect: 'sdp', cmd: RtcCommand): Promise<RtcSessionDescription>;
+  private enqueueOp(expect: PendingOp['expect'], cmd: RtcCommand): Promise<void | RtcSessionDescription> {
+    if (this.isClosed) return Promise.reject(new RtcTransportError('session_closed', `session ${this.sid} is closed`));
+    return new Promise((resolve, reject) => {
+      const op = { expect, opRef: cmd.op, resolve, reject };
+      this.pendingOps.add(op);
+      try {
+        this.manager.sendCommandFrame(this.sid, cmd);
+      } catch (err) {
+        // An unencodable command has no reply. Leave the next ACK for its owner.
+        this.pendingOps.delete(op);
+        reject(err);
+      }
     });
   }
 
-  private resolveNextOp(expect: 'sdp' | 'ack', opRef: string | undefined, value: unknown): void {
-    const idx = this.pendingOps.findIndex((p) => p.expect === expect && (!opRef || !p.opRef || p.opRef === opRef));
-    if (idx < 0) return;
-    const [op] = this.pendingOps.splice(idx, 1);
-    op!.resolve(value);
+  private takeOp(opRef?: string, expect?: PendingOp['expect']): PendingOp | undefined {
+    for (const op of this.pendingOps) {
+      if ((opRef && op.opRef !== opRef) || (expect && op.expect !== expect)) continue;
+      this.pendingOps.delete(op);
+      return op;
+    }
   }
 
-  private rejectMatchingOp(opRef: string | undefined, err: Error): boolean {
-    if (this.pendingOps.length === 0) return false;
-    const idx = opRef ? this.pendingOps.findIndex((p) => p.opRef === opRef) : 0;
-    const targetIdx = idx >= 0 ? idx : 0;
-    const [op] = this.pendingOps.splice(targetIdx, 1);
-    op!.reject(err);
-    return true;
-  }
-
-  private finish(reason: string): void {
-    if (this._closed) return;
-    this._closed = true;
-    this._closeReason = reason;
+  private finish(reason: string, source: 'local' | 'helper'): void {
+    const state = this.state;
+    if (state.kind === 'closed') return;
+    this.state = { kind: 'closed', reason, maxMessage: this.maxMessage };
     this.manager.onSessionClosed(this.sid);
 
-    const closeErr = new RtcTransportError('session_closed', `rtc session closed: ${reason}`);
-    for (const op of this.pendingOps.splice(0)) {
-      op.reject(closeErr);
-    }
-    for (const w of this.openWaiters.splice(0)) {
-      w.reject(closeErr);
-    }
-    for (const lane of this.laneById) {
-      lane?.cleanup();
-    }
+    const error = new RtcTransportError('session_closed', `rtc session closed: ${reason}`);
+    for (const op of this.pendingOps) op.reject(error);
+    this.pendingOps.clear();
+    if (state.kind === 'opening') for (const done of state.waiters) done(error);
+    for (const lane of this.laneById) lane.cleanup();
     this.iceCandidateListeners.clear();
     this.stateListeners.clear();
     this.restartListeners.clear();
-    this.mediaReadyListeners.clear();
+    this.errorListeners.clear();
 
+    if (source === 'local') {
+      try {
+        this.manager.sendCommandFrame(this.sid, { op: 'close', reason });
+      } catch {
+        // Even an oversized diagnostic must not leave the peer running.
+        this.manager.sendCommandFrame(this.sid, { op: 'close' });
+      }
+    }
     const listeners = [...this.closeListeners];
     this.closeListeners.clear();
     for (const fn of listeners) fn(reason);
   }
 }
 
-/** Lazily manages a single shared Go/Pion WebRTC helper child process and its L0 sessions. */
+type Timer = ReturnType<typeof setTimeout>;
+
+interface Helper {
+  readonly proc: RtcChildProcess;
+  readonly exited: AbortSignal;
+  readonly sessions: Map<number, RtcSessionImpl>;
+  phase:
+    | { kind: 'starting'; ready: Promise<void>; resolve(): void; reject(reason: Error): void; timer: Timer }
+    | { kind: 'ready'; idle?: Timer };
+}
+
+/** A retired helper can still be exiting when its replacement starts. Only
+ * the current helper owns sessions, timers and incoming frames. */
 export class RtcHelperManager {
   private enabled: boolean;
-  private readonly binaryPath?: string;
-  private readonly args: readonly string[];
+  private readonly options: RtcHelperOptions;
   private readonly maxSessions: number;
-  private readonly idleTimeoutMs: number;
-  private readonly readyTimeoutMs: number;
-  private readonly shutdownGraceMs: number;
-  private readonly onStderr?: (line: string) => void;
-  private readonly spawnProcess?: () => RtcChildProcess;
-
-  private proc: RtcChildProcess | undefined;
-  private startPromise: Promise<void> | undefined;
-  private pipeNeedsDrain = false;
+  private helper?: Helper;
   private nextSid = 1;
-  private idleTimer: ReturnType<typeof setTimeout> | undefined;
-  private shuttingDown = false;
-  private readonly sessions = new Map<number, RtcSessionImpl>();
 
-  constructor(opts: RtcHelperOptions = {}) {
-    this.enabled = opts.enabled ?? false;
-    this.binaryPath = opts.binaryPath;
-    this.args = opts.args ?? [];
-    const maxS = opts.maxSessions ?? DEFAULT_MAX_SESSIONS;
-    if (!Number.isInteger(maxS) || maxS < 1 || maxS > ABSOLUTE_MAX_SESSIONS) {
-      throw new RtcTransportError('invalid_config', `maxSessions must be 1..${ABSOLUTE_MAX_SESSIONS}, got ${maxS}`);
+  constructor({ enabled = false, maxSessions = DEFAULT_MAX_SESSIONS, ...options }: RtcHelperOptions = {}) {
+    if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > ABSOLUTE_MAX_SESSIONS) {
+      throw new RtcTransportError('invalid_config', `maxSessions must be 1..${ABSOLUTE_MAX_SESSIONS}, got ${maxSessions}`);
     }
-    this.maxSessions = maxS;
-    this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-    this.readyTimeoutMs = opts.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
-    this.shutdownGraceMs = opts.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
-    this.onStderr = opts.onStderr;
-    this.spawnProcess = opts.spawnProcess;
+    this.enabled = enabled;
+    this.maxSessions = maxSessions;
+    this.options = options;
   }
 
   get isEnabled(): boolean {
@@ -725,348 +687,241 @@ export class RtcHelperManager {
   }
 
   get isRunning(): boolean {
-    return this.proc !== undefined;
+    return this.helper !== undefined;
   }
 
   get activeSessionCount(): number {
-    return this.sessions.size;
+    return this.helper?.sessions.size ?? 0;
   }
 
-  /** Enables or disables remote WebRTC capability. Disabling shuts down any running helper cleanly. */
   async setEnabled(enabled: boolean): Promise<void> {
     this.enabled = enabled;
-    if (!enabled) {
-      await this.shutdown('remote_disabled');
-    }
+    if (!enabled) await this.shutdown('remote_disabled');
   }
 
-  /** Lazily spawns the Go/Pion helper (only when enabled) and initializes a new L0 session. */
   async openSession(opts: RtcSessionOptions): Promise<RtcTransport> {
-    if (!this.enabled) {
-      throw new RtcTransportError('remote_disabled', 'remote WebRTC transport is disabled');
+    if (!this.enabled) throw new RtcTransportError('remote_disabled', 'remote WebRTC transport is disabled');
+    const helper = this.helper ?? this.start();
+    if (helper.phase.kind === 'starting') await helper.phase.ready;
+    if (helper !== this.helper || helper.phase.kind !== 'ready') {
+      throw new RtcTransportError(this.enabled ? 'helper_exited' : 'remote_disabled', 'rtc helper stopped during startup');
     }
-    if (this.sessions.size >= this.maxSessions) {
+    if (helper.sessions.size >= this.maxSessions) {
       throw new RtcTransportError('max_sessions_reached', `maximum concurrent rtc sessions (${this.maxSessions}) reached`);
     }
 
-    this.cancelIdleTimer();
-    await this.ensureStarted();
-
-    // Re-check after awaiting startup in case capability was disabled concurrently.
-    if (!this.enabled) {
-      throw new RtcTransportError('remote_disabled', 'remote WebRTC transport was disabled');
-    }
-    if (this.sessions.size >= this.maxSessions) {
-      throw new RtcTransportError('max_sessions_reached', `maximum concurrent rtc sessions (${this.maxSessions}) reached`);
-    }
-
-    const sid = this.allocSid();
+    clearTimeout(helper.phase.idle);
+    helper.phase.idle = undefined;
+    const sid = this.allocSid(helper);
     const session = new RtcSessionImpl(this, sid, opts);
-    this.sessions.set(sid, session);
+    helper.sessions.set(sid, session);
     try {
       await session.initOnHelper(opts);
+      if (session.isClosed) throw new RtcTransportError('session_closed', 'rtc session closed during initialization');
       return session;
     } catch (err) {
-      this.sessions.delete(sid);
       session.handleHelperClosed('init_failed');
-      this.scheduleIdleIfEmpty();
       throw err;
     }
   }
 
-  /** Gracefully shuts down the helper child process and closes all active sessions. */
-  async shutdown(reason = 'shutdown'): Promise<void> {
-    this.cancelIdleTimer();
-    const proc = this.proc;
-    this.closeAllSessions(reason);
-    if (!proc) return;
-
-    this.shuttingDown = true;
-    this.proc = undefined;
-    this.startPromise = undefined;
-    this.pipeNeedsDrain = false;
-
-    const exitPromise = new Promise<void>((resolve) => {
-      proc.onExit(() => resolve());
-    });
-
-    try {
-      proc.stdin.write(encodeRtcCommand(0, { op: 'shutdown' }));
-    } catch {
-      // ignore broken pipe during shutdown
-    }
-    try {
-      proc.stdin.end();
-    } catch {
-      // ignore
-    }
-
-    const exitedGracefully = await this.waitWithTimeout(exitPromise, this.shutdownGraceMs);
-    if (!exitedGracefully) {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // already exited
-      }
-      const exitedAfterTerm = await this.waitWithTimeout(exitPromise, Math.min(this.shutdownGraceMs, 1000));
-      if (!exitedAfterTerm) {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // already exited
-        }
-      }
-    }
-    this.shuttingDown = false;
-  }
-
-  isPipePaused(): boolean {
-    return this.pipeNeedsDrain;
+  shutdown(reason = 'shutdown'): Promise<void> {
+    return this.helper ? this.stop(this.helper, reason) : Promise.resolve();
   }
 
   sendCommandFrame(sid: number, cmd: RtcCommand): boolean {
-    if (!this.proc) return false;
-    return this.writeToHelper(encodeRtcCommand(sid, cmd));
+    return !!this.helper && this.writeToHelper(encodeRtcCommand(sid, cmd));
   }
 
   sendDataFrame(sid: number, lane: RtcLaneIdValue, payload: Uint8Array): boolean {
-    if (!this.proc) return false;
-    return this.writeToHelper(encodeRtcData(sid, lane, payload));
+    return !!this.helper && this.writeToHelper(encodeRtcData(sid, lane, payload));
+  }
+
+  sendCreditFrame(sid: number, lane: RtcLaneIdValue, grantBytes: number): boolean {
+    return !!this.helper && grantBytes > 0 && this.writeToHelper(encodeRtcCredit(sid, lane, grantBytes));
+  }
+
+  notifyError(err: RtcTransportError, sid: number): void {
+    this.options.onError?.(err, sid);
   }
 
   onSessionClosed(sid: number): void {
-    this.sessions.delete(sid);
-    this.scheduleIdleIfEmpty();
+    const helper = this.helper;
+    if (!helper?.sessions.delete(sid) || helper.sessions.size || helper.phase.kind !== 'ready') return;
+    const delay = this.options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    if (delay <= 0) return;
+    helper.phase.idle = setTimeout(() => {
+      if (!helper.sessions.size) void this.stop(helper, 'idle_timeout');
+    }, delay);
+    helper.phase.idle.unref?.();
   }
 
-  private allocSid(): number {
-    for (let i = 0; i < 1024; i++) {
-      const candidate = this.nextSid;
-      this.nextSid = this.nextSid >= 0x7fffffff ? 1 : this.nextSid + 1;
-      if (candidate > 0 && !this.sessions.has(candidate)) {
-        return candidate;
-      }
-    }
-    throw new RtcTransportError('max_sessions_reached', 'unable to allocate unique rtc session id');
+  private allocSid(helper: Helper): number {
+    // At most maxSessions - 1 IDs are taken when a new session starts.
+    while (helper.sessions.has(this.nextSid)) this.nextSid = this.nextSid >= 0x7fffffff ? 1 : this.nextSid + 1;
+    const sid = this.nextSid;
+    this.nextSid = sid >= 0x7fffffff ? 1 : sid + 1;
+    return sid;
   }
 
-  private ensureStarted(): Promise<void> {
-    if (this.proc && !this.startPromise) {
-      return Promise.resolve();
-    }
-    if (this.startPromise) {
-      return this.startPromise;
-    }
-
-    this.startPromise = this.spawnAndWaitReady().finally(() => {
-      this.startPromise = undefined;
-    });
-    return this.startPromise;
-  }
-
-  private spawnAndWaitReady(): Promise<void> {
-    let proc: RtcChildProcess;
-    if (this.spawnProcess) {
-      proc = this.spawnProcess();
-    } else {
-      if (!this.binaryPath) {
-        return Promise.reject(new RtcTransportError('helper_unavailable', 'no rtc helper binaryPath configured'));
-      }
-      const child = spawn(this.binaryPath, ['--max-sessions', String(this.maxSessions), ...this.args], {
+  private spawn(): RtcChildProcess {
+    const { spawnProcess, binaryPath, args = [] } = this.options;
+    if (spawnProcess) return spawnProcess();
+    if (!binaryPath) throw new RtcTransportError('helper_unavailable', 'no rtc helper binaryPath configured');
+    return wrapNodeChildProcess(
+      spawn(binaryPath, ['--max-sessions', String(this.maxSessions), ...args], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-      });
-      proc = wrapNodeChildProcess(child);
-    }
+      }),
+    );
+  }
 
+  private start(): Helper {
+    const proc = this.spawn();
+    const { readyTimeoutMs = DEFAULT_READY_TIMEOUT_MS, onStderr } = this.options;
     const decoder = new RtcFrameDecoder();
-    this.proc = proc;
-    this.pipeNeedsDrain = false;
-
-    if (proc.stderr && this.onStderr) {
-      const cb = this.onStderr;
-      let errBuf = '';
-      proc.stderr.on('data', (chunk: Buffer | string) => {
-        errBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        let nl = errBuf.indexOf('\n');
-        while (nl >= 0) {
-          cb(errBuf.slice(0, nl));
-          errBuf = errBuf.slice(nl + 1);
-          nl = errBuf.indexOf('\n');
-        }
-      });
-    }
+    const exit = new AbortController();
+    const timer = setTimeout(() => {
+      const error = new RtcTransportError('timeout', `rtc helper did not become ready within ${readyTimeoutMs}ms`);
+      void this.stop(helper, 'ready_timeout', error);
+    }, readyTimeoutMs);
+    timer.unref?.();
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const ready = new Promise<void>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    });
+    const helper: Helper = {
+      proc,
+      exited: exit.signal,
+      sessions: new Map(),
+      phase: { kind: 'starting', timer, ready, resolve, reject },
+    };
+    this.helper = helper;
+    proc.onExit((code, signal) => {
+      exit.abort();
+      const reason = signal ? `helper_signal:${signal}` : `helper_exited:${code ?? 'unknown'}`;
+      this.detach(helper, reason);
+    });
+    proc.onError?.((err) => {
+      this.detach(helper, `spawn_error:${err.message}`, new RtcTransportError('helper_unavailable', err.message));
+    });
 
     proc.stdin.on('drain', () => {
-      if (this.proc !== proc) return;
-      if (!this.pipeNeedsDrain) return;
-      this.pipeNeedsDrain = false;
-      for (const sess of [...this.sessions.values()]) {
-        sess.handlePipeDrain();
+      if (this.helper !== helper) return;
+      for (const session of [...helper.sessions.values()]) session.handlePipeDrain();
+    });
+    proc.stdin.on('error', () => void this.stop(helper, 'stdin_error'));
+    proc.stdout.on('error', () => void this.stop(helper, 'stdout_error'));
+    proc.stdout.on('data', (chunk: Uint8Array | string) => {
+      if (this.helper !== helper) return;
+      try {
+        decoder.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk, (frame) => this.routeFrame(helper, frame));
+      } catch (err) {
+        const error = new RtcTransportError('protocol_error', err instanceof Error ? err.message : String(err));
+        void this.stop(helper, 'framing_error', error);
       }
     });
 
-    proc.stdin.on('error', () => {
-      // Handled via exit/close lifecycle
-    });
-
-    return new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const finishReady = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
-      };
-
-      const timer = setTimeout(() => {
-        finishReady(new RtcTransportError('timeout', `rtc helper did not become ready within ${this.readyTimeoutMs}ms`));
-        void this.shutdown('ready_timeout');
-      }, this.readyTimeoutMs);
-      timer.unref?.();
-
-      const handleFrame = (frame: RtcStdioFrame) => {
-        if (this.proc !== proc) return;
-        if (!settled && frame.type === RtcFrameType.Event && frame.sid === 0) {
-          const ev = this.parseEvent(frame.body);
-          if (ev?.op === 'ready') {
-            if (ev.protocol !== RTC_PROTOCOL_VERSION) {
-              finishReady(
-                new RtcTransportError(
-                  'protocol_error',
-                  `unsupported rtc helper protocol ${ev.protocol} (expected ${RTC_PROTOCOL_VERSION})`,
-                ),
-              );
-              void this.shutdown('protocol_mismatch');
-              return;
-            }
-            finishReady();
-            return;
-          }
-        }
-        this.routeFrame(frame);
-      };
-
-      proc.stdout.on('data', (chunk: Buffer | Uint8Array | string) => {
-        if (this.proc !== proc) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
-        try {
-          decoder.push(buf, handleFrame);
-        } catch (err) {
-          const e = err instanceof Error ? err : new Error(String(err));
-          finishReady(new RtcTransportError('protocol_error', e.message));
-          void this.shutdown('framing_error');
-        }
+    if (proc.stderr && onStderr) {
+      let pending = '';
+      proc.stderr.on('data', (chunk: Buffer | string) => {
+        if (this.helper !== helper) return;
+        const lines = (pending + chunk.toString()).split('\n');
+        pending = lines.pop()!;
+        for (const line of lines) onStderr(line);
       });
-
-      proc.onError?.((err) => {
-        if (this.proc !== proc) return;
-        finishReady(new RtcTransportError('helper_unavailable', err.message));
-        this.handleUnexpectedExit(`spawn_error:${err.message}`);
-      });
-
-      proc.onExit((code, signal) => {
-        if (this.proc !== proc) return;
-        const reason = signal ? `helper_signal:${signal}` : `helper_exited:${code ?? 'unknown'}`;
-        finishReady(new RtcTransportError('helper_exited', reason));
-        if (!this.shuttingDown) {
-          this.handleUnexpectedExit(reason);
-        }
-      });
-    });
+    } else proc.stderr?.resume();
+    return helper;
   }
 
-  private routeFrame(frame: RtcStdioFrame): void {
-    const sess = this.sessions.get(frame.sid);
-    if (!sess) return;
-
-    switch (frame.type) {
-      case RtcFrameType.Data:
-        sess.handleData(frame.lane, frame.body);
-        break;
-      case RtcFrameType.Pause:
-        sess.handlePause(frame.lane, decodeBackpressureAmount(frame.body));
-        break;
-      case RtcFrameType.Drain:
-        sess.handleDrain(frame.lane, decodeBackpressureAmount(frame.body));
-        break;
-      case RtcFrameType.Event: {
-        const ev = this.parseEvent(frame.body);
-        if (ev) sess.handleEvent(ev);
-        break;
-      }
-      default:
-        break;
-    }
-  }
-
-  private parseEvent(body: Uint8Array): RtcEvent | undefined {
+  private routeFrame(helper: Helper, frame: RtcStdioFrame): void {
+    // One read may contain more frames after a callback retires the helper.
+    if (this.helper !== helper) return;
+    const session = helper.sessions.get(frame.sid);
+    if (frame.type !== RtcFrameType.Event) return session?.handleFrame(frame);
+    let event: RtcEvent;
     try {
-      return JSON.parse(Buffer.from(body).toString('utf8')) as RtcEvent;
+      event = JSON.parse(Buffer.from(frame.body).toString('utf8')) as RtcEvent;
     } catch {
-      return undefined;
+      return;
+    }
+    if (!event) return;
+    if (frame.sid === 0 && event.op === 'ready' && helper.phase.kind === 'starting') {
+      if (event.protocol !== RTC_PROTOCOL_VERSION) {
+        const error = new RtcTransportError(
+          'protocol_error',
+          `unsupported rtc helper protocol ${event.protocol} (expected ${RTC_PROTOCOL_VERSION})`,
+        );
+        void this.stop(helper, 'protocol_mismatch', error);
+        return;
+      }
+      const { timer, resolve } = helper.phase;
+      clearTimeout(timer);
+      helper.phase = { kind: 'ready' };
+      resolve();
+    } else if (session) {
+      session.handleEvent(event);
+    } else if (event.op === 'error') {
+      this.notifyError(helperErrorToTransportError(event), frame.sid);
     }
   }
 
   private writeToHelper(framed: Buffer): boolean {
-    if (!this.proc) return false;
+    const helper = this.helper;
+    if (!helper) return false;
+    const { stdin } = helper.proc;
     try {
-      const ok = this.proc.stdin.write(framed);
-      if (!ok) {
-        this.pipeNeedsDrain = true;
-      }
-      return ok;
+      // A false write accepted the frame. Only the sending lane waits for drain.
+      if (!stdin.destroyed && !stdin.writableEnded) return stdin.write(framed);
     } catch {
-      return false;
+      // A broken pipe cannot deliver further replies or credit.
     }
+    void this.stop(helper, 'stdin_error');
+    return false;
   }
 
-  private handleUnexpectedExit(reason: string): void {
-    this.cancelIdleTimer();
-    this.proc = undefined;
-    this.pipeNeedsDrain = false;
-    this.closeAllSessions(reason);
+  private detach(helper: Helper, reason: string, error?: RtcTransportError): boolean {
+    if (this.helper !== helper) return false;
+    this.helper = undefined;
+    const { phase, sessions } = helper;
+    if (phase.kind === 'starting') {
+      clearTimeout(phase.timer);
+      phase.reject(error ?? new RtcTransportError(this.enabled ? 'helper_exited' : 'remote_disabled', reason));
+    } else clearTimeout(phase.idle);
+    for (const session of sessions.values()) session.handleHelperClosed(reason);
+    sessions.clear();
+    return true;
   }
 
-  private closeAllSessions(reason: string): void {
-    const active = [...this.sessions.values()];
-    this.sessions.clear();
-    for (const sess of active) {
-      sess.handleHelperClosed(reason);
+  private async stop(helper: Helper, reason: string, error?: RtcTransportError): Promise<void> {
+    if (!this.detach(helper, reason, error)) return;
+    const { proc, exited } = helper;
+    const grace = this.options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+    try {
+      if (!proc.stdin.destroyed && !proc.stdin.writableEnded) proc.stdin.write(encodeRtcCommand(0, { op: 'shutdown' }));
+    } catch {
+      // The helper also exits on EOF.
     }
-  }
-
-  private scheduleIdleIfEmpty(): void {
-    if (this.sessions.size > 0 || !this.proc || this.idleTimeoutMs <= 0) return;
-    this.cancelIdleTimer();
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = undefined;
-      if (this.sessions.size === 0 && this.proc) {
-        void this.shutdown('idle_timeout');
+    try {
+      proc.stdin.end();
+    } catch {
+      // Escalate below if the child is still running.
+    }
+    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+      try {
+        await delay(signal === 'SIGTERM' ? grace : Math.min(grace, 1000), undefined, { signal: exited, ref: false });
+      } catch (error) {
+        if (exited.aborted) return;
+        throw error;
       }
-    }, this.idleTimeoutMs);
-    this.idleTimer.unref?.();
-  }
-
-  private cancelIdleTimer(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = undefined;
+      if (exited.aborted) return;
+      try {
+        proc.kill(signal);
+      } catch {
+        // Already exited.
+      }
     }
-  }
-
-  private waitWithTimeout(p: Promise<void>, ms: number): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      const t = setTimeout(() => resolve(false), ms);
-      t.unref?.();
-      p.then(() => {
-        clearTimeout(t);
-        resolve(true);
-      });
-    });
   }
 }

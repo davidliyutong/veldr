@@ -1,0 +1,41 @@
+{
+  "routes": [
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/history",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/history",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/history/adopt",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/history/read",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "bad_params",
+    "bad_reply",
+    "bad_request",
+    "busy",
+    "io",
+    "not_found",
+    "not_running",
+    "timeout"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

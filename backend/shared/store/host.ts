@@ -1,3 +1,4 @@
+// @state host-files | Data directory, database name and host | host ID change or retention sweep | adopt only files belonging to this host | reap inactive foreign-host files only under the writer lock | Host identity and SQLite file ownership
 // Databases kept per host. A data directory may be on a home that several
 // hosts share (NFS): SQLite's write-ahead logging needs every connection
 // of a database on one host (its -shm file is shared memory), so a
@@ -9,7 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { extname, join } from 'node:path';
 import * as hostid from '#shared/host/hostid.ts';
 import { machineEntries, resolveHostEntry, type HostEntry } from '#shared/host/hostentry.ts';
-import { owned, sameFile } from './owner.ts';
+import { sameFile } from '#shared/host/regular.ts';
+import { owned } from './owner.ts';
 import { pools } from './shared.ts';
 
 /** The database of this host in dir: name with what names this host

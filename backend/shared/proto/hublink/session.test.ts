@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { generateX25519KeyPair } from './crypto';
-import { MAX_WIRE_FRAME } from './frame';
-import { HublinkHandshakeError, type Hello } from './hello';
+import { ENCRYPTED_OVERHEAD, FrameType, MAX_WIRE_FRAME, fragmentMessage } from './frame';
+import { byteStreamTransport, encodeLengthPrefixed } from './framing';
+import { HUBLINK_PROLOGUE, HublinkHandshakeError, encodeHelloReply, type Hello } from './hello';
 import { createMemoryTransportPair } from './memory';
+import { NoiseIKResponder, derivePerLaneCiphers } from './noise';
 import { acceptServerSession, openClientSession } from './session';
 import { connectSocket, listenSocket } from './socket';
 import { stdioTransport } from './stdio';
@@ -41,7 +43,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
       hello: baseHello({ proto: { min: 1, max: 2 }, api: { min: 1, max: 3 }, caps: ['forward.stream', 'a', 'c'], build: 'hub-1' }),
       staticKeyPair: serverKeys,
       lookupDevice: (pub) => {
-        if (toHex(pub) === toHex(clientKeys.publicKey)) return { status: 'ok', deviceId: 'dev-1', principal: 'owner' };
+        if (toHex(pub) === toHex(clientKeys.publicKey)) return { status: 'ok', deviceId: 'dev-1' };
         return { status: 'unknown' };
       },
       mux: {
@@ -77,7 +79,6 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     expect(cSess.peerBuild).toBe('hub-1');
     expect(sSess.peerBuild).toBe('desktop-1');
     expect(sSess.deviceId).toBe('dev-1');
-    expect(sSess.principal).toBe('owner');
     expect(toHex(sSess.peerStaticPubKey!)).toBe(toHex(clientKeys.publicKey));
     expect(toHex(cSess.peerStaticPubKey!)).toBe(toHex(serverKeys.publicKey));
 
@@ -213,7 +214,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
       const sp = acceptServerSession(server, {
         hello: baseHello(),
         staticKeyPair: serverKeys,
-        lookupDevice: () => ({ status: 'revoked', deviceId: 'dev-old' }),
+        lookupDevice: () => ({ status: 'revoked' }),
       });
       const [ce, se] = await Promise.all([cp.catch((e) => e), sp.catch((e) => e)]);
       expect(ce.code).toBe('device_revoked');
@@ -280,44 +281,169 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     cSess.close();
   });
 
-  test('stdio skips Noise IK, negotiates hello, and carries stdio verifyKey', async () => {
-    const c2s = new PassThrough();
-    const s2c = new PassThrough();
-    const clientT = stdioTransport(s2c, c2s);
-    const serverT = stdioTransport(c2s, s2c);
-    const key = 'ab'.repeat(32);
+  test('preserves encrypted fragmented frames pipelined with Noise msg2', async () => {
+    const clientKeys = generateX25519KeyPair();
+    const serverKeys = generateX25519KeyPair();
+    const serverEphemeral = generateX25519KeyPair();
+    const payload = Buffer.alloc(3 * (MAX_WIRE_FRAME - ENCRYPTED_OVERHEAD), 0x55);
 
-    const [cSess, sSess] = await Promise.all([
-      openClientSession(clientT, { hello: baseHello({ verifyKey: key }) }),
-      acceptServerSession(serverT, {
-        hello: baseHello(),
-        mux: {
-          onStream(st) {
-            st.onMessage((m) => void st.send(m, { fin: true }));
-          },
-        },
-      }),
-    ]);
+    const fromServer = new PassThrough();
+    const toServer = new PassThrough();
+    const transport = byteStreamTransport(fromServer, toServer, { kind: 'socket' });
 
-    expect(cSess.encrypted).toBe(false);
-    expect(sSess.encrypted).toBe(false);
-    expect(cSess.handshakeHash).toBeUndefined();
-    expect(cSess.verifyKey).toBe(key);
-    expect(sSess.verifyKey).toBe(key);
+    const responder = new NoiseIKResponder({
+      staticKeyPair: serverKeys,
+      prologue: HUBLINK_PROLOGUE,
+      ephemeralKeyPair: serverEphemeral,
+    });
+    const serverPeer = byteStreamTransport(toServer, fromServer, { kind: 'socket' });
+    serverPeer.lanes.control.onMessage((msg1) => {
+      responder.readMessage1(msg1);
+      const accept = encodeHelloReply({ ok: true, proto: 1, api: 2, caps: [], build: 'hub-1', mode: 'normal' });
+      const { message: msg2, result } = responder.writeMessage2(accept);
+      const ciphers = derivePerLaneCiphers(result.kInitiatorToResponder, result.kResponderToInitiator, 'responder');
+      const fragments = fragmentMessage(FrameType.SESSION_MSG, 0, 0, payload, MAX_WIRE_FRAME - ENCRYPTED_OVERHEAD - 12);
+      const laneAd = Uint8Array.of(0);
+      const wire = Buffer.concat([
+        encodeLengthPrefixed(msg2),
+        ...fragments.map((f) => encodeLengthPrefixed(Buffer.concat([laneAd, ciphers.send.control.encryptWithAd(laneAd, f)]))),
+      ]);
+      fromServer.write(wire);
+    });
 
-    const st = cSess.openStream({ kind: 'request' });
-    const echoed = new Promise<string>((r) => st.onMessage((m) => r(Buffer.from(m).toString())));
-    await st.send(Buffer.from('stdio-hello'), { fin: true });
-    expect(await echoed).toBe('stdio-hello');
-
-    cSess.close();
-    sSess.close();
+    const received: Uint8Array[] = [];
+    const session = await openClientSession(transport, {
+      hello: baseHello(),
+      staticKeyPair: clientKeys,
+      serverStaticPubKey: serverKeys.publicKey,
+      mux: { onSessionMessage: (m) => received.push(m) },
+    });
+    session.close();
+    serverPeer.close();
+    expect(received).toHaveLength(1);
+    expect(payload.equals(received[0]!)).toBe(true);
   });
 
-  test('non-stdio transports require Noise IK keys', async () => {
-    const { client, server } = createMemoryTransportPair();
-    await expect(openClientSession(client, { hello: baseHello() })).rejects.toThrow(HublinkHandshakeError);
-    await expect(acceptServerSession(server, { hello: baseHello() })).rejects.toThrow(HublinkHandshakeError);
+  test('malformed Noise reply, failed device lookup, and drop close receive paths and preserve errors', async () => {
+    const fromHub = new PassThrough();
+    const io = byteStreamTransport(fromHub, new PassThrough(), { kind: 'socket' });
+    const serverKeys = generateX25519KeyPair();
+    const opening = openClientSession(io, {
+      hello: baseHello(),
+      staticKeyPair: generateX25519KeyPair(),
+      serverStaticPubKey: serverKeys.publicKey,
+    });
+    fromHub.write(encodeLengthPrefixed(Buffer.from('{')));
+    await expect(opening).rejects.toMatchObject({ code: 'handshake_failed' });
+    expect(fromHub.listenerCount('data')).toBe(0);
+
+    // Failed lookupDevice preserves original error on server and closes client
+    {
+      const { client, server } = createMemoryTransportPair();
+      const keys = generateX25519KeyPair();
+      const answers = await Promise.allSettled([
+        acceptServerSession(server, {
+          hello: baseHello(),
+          staticKeyPair: keys,
+          lookupDevice: () => {
+            throw new Error('lookup unavailable');
+          },
+        }),
+        openClientSession(client, { hello: baseHello(), staticKeyPair: generateX25519KeyPair(), serverStaticPubKey: keys.publicKey }),
+      ]);
+      expect(answers).toMatchObject([
+        { status: 'rejected', reason: { message: 'lookup unavailable' } },
+        { status: 'rejected', reason: { code: 'handshake_failed' } },
+      ]);
+    }
+
+    // Drop closes silently with reason and preserves peer metadata
+    {
+      const { client, server } = createMemoryTransportPair();
+      const keys = generateX25519KeyPair();
+      const answers = await Promise.allSettled([
+        acceptServerSession(server, {
+          hello: baseHello(),
+          staticKeyPair: keys,
+          lookupDevice: () => ({ status: 'drop', reason: 'max_sessions' }),
+        }),
+        openClientSession(client, {
+          hello: baseHello({ build: 'peer-drop' }),
+          staticKeyPair: generateX25519KeyPair(),
+          serverStaticPubKey: keys.publicKey,
+        }),
+      ]);
+      expect(answers).toMatchObject([
+        { status: 'rejected', reason: { code: 'handshake_failed', peerBuild: 'peer-drop' } },
+        { status: 'rejected', reason: { code: 'handshake_failed' } },
+      ]);
+    }
+  });
+
+  test('rejects stdio transports', async () => {
+    const c2s = new PassThrough();
+    const s2c = new PassThrough();
+    const clientStdio = stdioTransport(s2c, c2s);
+    const serverStdio = stdioTransport(c2s, s2c);
+    await expect(
+      openClientSession(clientStdio, {
+        hello: baseHello(),
+        staticKeyPair: generateX25519KeyPair(),
+        serverStaticPubKey: generateX25519KeyPair().publicKey,
+      }),
+    ).rejects.toMatchObject({ code: 'handshake_failed' });
+    await expect(
+      acceptServerSession(serverStdio, {
+        hello: baseHello(),
+        staticKeyPair: generateX25519KeyPair(),
+        lookupDevice: () => ({ status: 'ok', deviceId: 'd1' }),
+      }),
+    ).rejects.toMatchObject({ code: 'handshake_failed' });
+  });
+
+  test('rejects encrypted server accept reply with out-of-range proto or api', async () => {
+    const clientKeys = generateX25519KeyPair();
+    const serverKeys = generateX25519KeyPair();
+
+    for (const [badReply, expectedCode] of [
+      [
+        {
+          ok: true as const,
+          proto: 99,
+          api: 2,
+          caps: [],
+          build: 'hub-bad',
+          peer: { proto: { min: 99, max: 99 }, api: { min: 2, max: 2 } },
+        },
+        'proto_mismatch',
+      ],
+      [
+        {
+          ok: true as const,
+          proto: 1,
+          api: 99,
+          caps: [],
+          build: 'hub-bad',
+          peer: { proto: { min: 1, max: 1 }, api: { min: 99, max: 99 } },
+        },
+        'api_mismatch',
+      ],
+    ] as const) {
+      const { client, server } = createMemoryTransportPair();
+      const responder = new NoiseIKResponder({ staticKeyPair: serverKeys, prologue: HUBLINK_PROLOGUE });
+      server.lanes.control.onMessage((msg1) => {
+        responder.readMessage1(msg1);
+        const { message: msg2 } = responder.writeMessage2(encodeHelloReply(badReply));
+        server.lanes.control.send(msg2);
+      });
+      await expect(
+        openClientSession(client, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+      ).rejects.toMatchObject({ code: expectedCode, peerBuild: 'hub-bad' });
+    }
   });
 
   test.skipIf(process.platform === 'win32')('full Noise IK + L1 session over single-pipe Unix socket transport', async () => {

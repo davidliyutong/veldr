@@ -1,14 +1,13 @@
 import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { appFixture, attachFakeLink, setInputValue } from './appFixture.tsx';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // The terminal's emulator in jsdom (vtStage.ts).
-vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
-vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
-vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
+vi.mock('@workspace/terminal/vt/module', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('@workspace/terminal/vt/atlas', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('@workspace/terminal/vt/renderer', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
-import { paneHandle } from '../../../web/src/state/panes.ts';
-import { App } from '../App.tsx';
+import { paneHandle } from '@workspace/terminal/panes';
 import { t } from '../i18n/index.ts';
 import {
   applyTerminalProtocolMessage,
@@ -19,43 +18,25 @@ import {
   type HubMachineState,
   type HubTerminalRecord,
 } from '../model/workspaces.ts';
-import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.ts';
+import { MobileActionUncertainError } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
-import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, generateMobileDeviceKeyBundle } from '../storage/index.ts';
+import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { attachHistoryLines } from '../terminal/fit.ts';
-import { createFakeLink } from './fakeLink.ts';
-import { hubRig, type Cleanups } from './hubRig.ts';
+import { hubRig, pairedPhone, type Cleanups } from './hubRig.ts';
 import { button, elapse, openRow, row, shownPage, startAt, until, useFakeClock } from './screens.ts';
 import { stage } from './vtStage.ts';
 import { teardown } from './teardown.ts';
 
-let mountedRoot: Root | null = null;
-let container: HTMLDivElement | null = null;
+const app = appFixture();
 const cleanups: Cleanups = [];
 
 afterEach(() =>
   teardown(
-    () => {
-      const r = mountedRoot;
-      mountedRoot = null;
-      if (r) act(() => r.unmount());
-    },
-    () => {
-      container?.remove();
-      container = null;
-    },
+    app.unmount,
     // Each cleanup runs, also after one that failed.
     () => teardown(...cleanups.splice(0).reverse()),
   ),
 );
-
-async function setTextAreaValue(el: HTMLTextAreaElement, value: string): Promise<void> {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-  await act(async () => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-}
 
 describe('Workspace Aggregation & Unified Attention Inbox', () => {
   it('groups layout chat agents, terminal agents, shells, cwd-matched chats, and fallback items cleanly', () => {
@@ -63,21 +44,19 @@ describe('Workspace Aggregation & Unified Attention Inbox', () => {
     const layoutDoc = {
       version: 3,
       value: {
-        version: 2,
-        selected: 0,
+        version: 3,
         workspaces: [
           {
             id: 'ws_app',
             name: 'webherdr',
             cwd: '/Users/dev/Projects/webherdr',
-            selected: 0,
             tabs: [
               {
                 name: 'Agent',
-                focused: 'view:v1',
+                id: 'agent',
                 root: {
                   split: 'horizontal',
-                  ratio: 0.5,
+                  id: 'pair',
                   children: [
                     { view: { id: 'v1', plugin: 'chat', kind: 'chat', chat: 'c0123456789abcdef', agent: 'claude', title: 'Fix TURN' } },
                     { terminal: 't1' },
@@ -85,7 +64,7 @@ describe('Workspace Aggregation & Unified Attention Inbox', () => {
                 },
               },
               {
-                focused: 't2',
+                id: 'shell',
                 root: { terminal: 't2' },
               },
             ],
@@ -230,99 +209,42 @@ describe('Workspace Aggregation & Unified Attention Inbox', () => {
 });
 
 describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, Chat & Terminal)', () => {
-  it('auto-connects to the most recently connected Hub on startup without manual tapping', async () => {
-    const rigA = hubRig(cleanups);
-    const rigB = hubRig(cleanups);
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-    const keys = await generateMobileDeviceKeyBundle(LOCAL_ACCOUNT_ID);
-    await store.saveDeviceKeys(keys);
-
-    const devA = rigA.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
-    const devB = rigB.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
-
-    const offerA = rigA.offer();
-    const offerB = rigB.offer();
-    await store.savePairing({
-      accountId: LOCAL_ACCOUNT_ID,
-      hubId: rigA.identity.hubId,
-      hubName: 'Older Hub',
-      hubPubkey: offerA.key,
-      deviceId: devA.id,
-      deviceName: 'Phone',
-      directEndpoints: [{ kind: 'wss', url: 'wss://hub-a.test/hublink', priority: 0 }],
-      pushRoutingId: null,
-      pushPubkey: null,
-      pairedAt: 100,
-      revoked: false,
-    });
-    await store.savePairing({
-      accountId: LOCAL_ACCOUNT_ID,
-      hubId: rigB.identity.hubId,
-      hubName: 'Last Hub',
-      hubPubkey: offerB.key,
-      deviceId: devB.id,
-      deviceName: 'Phone',
-      directEndpoints: [{ kind: 'wss', url: 'wss://hub-b.test/hublink', priority: 0 }],
-      pushRoutingId: null,
-      pushPubkey: null,
-      pairedAt: 50,
-      revoked: false,
-    });
-    // Hub B was connected more recently than Hub A -> must auto-connect Hub B!
-    await store.saveSession({
-      accountId: LOCAL_ACCOUNT_ID,
-      hubId: rigB.identity.hubId,
-      leaseId: null,
-      leaseToken: null,
-      leaseExpiresAt: null,
-      lastTransportKind: 'wss',
-      lastConnectedAt: 5000,
-      uncertainActions: [],
-    });
-
+  it('opens the most recently used direct Hub while Cloud configuration is still pending', async () => {
+    const recent = hubRig(cleanups);
+    const newer = hubRig(cleanups);
+    const { store, connectWss } = await pairedPhone([
+      ['recent', recent, 5000],
+      ['newer', newer],
+    ]);
+    useMobileStore.setState({ ...useMobileStore.getInitialState(), locale: 'en' });
     startAt();
-    useMobileStore.setState({
-      locale: 'en',
-      account: null,
-      pairings: [],
-      activeHubId: null,
-      connectionStatus: 'disconnected',
-      transportKind: null,
-      noiseVerified: false,
-      uncertainActions: [],
-      statusMessage: null,
+
+    let resolve!: (config: { cloudUrl: null }) => void;
+    const { opsClient } = await app.mount({
+      store,
+      connectWss,
+      loadConfig: () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
     });
-
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-
-    await act(async () => {
-      mountedRoot!.render(
-        <App
-          cloud={null}
-          store={store}
-          connectWss={(url) => (url.includes('hub-b') ? rigB.connectTransport(url) : rigA.connectTransport(url))}
-        />,
-      );
-    });
-
     await until(() => useMobileStore.getState().connectionStatus === 'connected');
-    expect(useMobileStore.getState().activeHubId).toBe(rigB.identity.hubId);
-    expect(rigB.urls).toEqual(['wss://hub-b.test/hublink']);
-    expect(rigA.urls).toEqual([]);
+    expect(useMobileStore.getState().activeHubId).toBe(recent.identity.hubId);
+    const link = opsClient.connectionId;
+    await act(async () => resolve({ cloudUrl: null }));
+    expect(opsClient.connectionId).toBe(link);
+    expect(recent.urls).toEqual(['wss://recent.test/hublink']);
+    expect(newer.urls).toEqual([]);
   });
 
-  it('lists workspaces -> drills into chat & terminal agents -> interacts & raises live notifications on done/blocked', async () => {
-    useFakeClock();
-    cleanups.push(stage());
+  async function liveWorkspace(activeHubId: string) {
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     startAt();
     useMobileStore.setState({
       locale: 'en',
       account: null,
       pairings: [],
-      activeHubId: 'hub_live',
+      activeHubId,
       connectionStatus: 'connected',
       transportKind: 'rtc',
       noiseVerified: true,
@@ -330,18 +252,15 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
       statusMessage: null,
     });
 
-    let opsClient: MobileOpsClient | null = null;
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
+    const { container, opsClient } = await app.mount({ cloud: null, store, autoConnect: false });
+    const fake = attachFakeLink(opsClient);
+    return { container, opsClient, fake };
+  }
 
-    await act(async () => {
-      mountedRoot!.render(<App cloud={null} store={store} autoConnect={false} onOpsClientReady={(c) => (opsClient = c)} />);
-      await Promise.resolve();
-    });
-
-    const fake = createFakeLink();
-    opsClient!.attachLink(fake.link);
+  it('lists workspaces -> drills into chat & terminal agents -> interacts & raises live notifications on done/blocked', async () => {
+    useFakeClock();
+    cleanups.push(stage());
+    const { container, opsClient, fake } = await liveWorkspace('hub_live');
 
     // Push live machine, layout, terminal, and chat state into the connected app.
     await act(async () => {
@@ -435,8 +354,6 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     expect(row(container, 'chat:local:c0123456789abcdef')!.textContent).toContain('Ship mobile');
     expect(row(container, 'term:local:t1')!.textContent).toContain('Codex');
     expect(row(container, 'term:local:t2')!.textContent).toContain('zsh');
-    // Nothing of the machine is followed or read for the list.
-    expect(fake.sent.some((s) => s.op === 'terminal.watch' || s.op === 'chat.list')).toBe(false);
 
     // Open the Claude chat: its page attaches the chat's last events only.
     await openRow(container, 'chat:local:c0123456789abcdef');
@@ -476,7 +393,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
       subChat.resolve({ chat: { id: 'c0123456789abcdef' }, first: 1, replayFrom: 3, replayTo: 4 });
       await Promise.resolve();
     });
-    await until(() => container!.textContent!.includes('Run the tests'));
+    await until(() => container.textContent!.includes('Run the tests'));
     // What the permission asks reached the inbox's quick approval too, with its options.
     expect(useMobileStore.getState().pendingApprovals['local:c0123456789abcdef']?.options?.map((o) => o.optionId)).toEqual([
       'opt_allow',
@@ -484,7 +401,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     ]);
 
     // Approve the permission on its card.
-    const allowBtn = () => Array.from(container!.querySelectorAll('button')).find((b) => b.textContent?.includes('Allow once'));
+    const allowBtn = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Allow once'));
     await until(() => allowBtn() !== undefined);
     await act(async () => {
       allowBtn()!.click();
@@ -507,7 +424,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
 
     // Send a chat prompt from the composer.
     const field = container.querySelector('.chat-page textarea') as HTMLTextAreaElement;
-    await setTextAreaValue(field, 'Looks great, deploy it');
+    await setInputValue(field, 'Looks great, deploy it');
     await act(async () => {
       field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       await Promise.resolve();
@@ -521,7 +438,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
 
     // Back to the home list -> open the Codex terminal agent -> receive ANSI output & answer from the key bar
     await act(async () => {
-      button(container!, t('nav.back'))!.click();
+      button(container, t('ui.back'))!.click();
     });
     await until(() => shownPage() === 'home');
     // Leaving the chat ends its subscription.
@@ -537,7 +454,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     expect(fake.sent.filter((s) => s.op === 'terminal.watch').map((s) => s.params)).toEqual([{ machineId: 'local' }]);
     const subTerm = fake.sent.find((s) => s.op === 'terminal.subscribe');
     // Without a size (the desktop's stays), with the history that fills the phone's screen, no more.
-    expect(subTerm?.params).toEqual({ machineId: 'local', terminal: 't1', cols: 0, rows: 0, history: attachHistoryLines() });
+    expect(subTerm?.params).toEqual({ machineId: 'local', terminal: 't1', cols: 0, rows: 0, history: attachHistoryLines(), sync: true });
     expect(attachHistoryLines()).toBeLessThanOrEqual(120);
     await act(async () => {
       fake.emit({ v: 1, event: 'terminal.attached', data: { machineId: 'local', terminal: 't1', s: 1, cols: 100, rows: 30 } });
@@ -564,53 +481,35 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     expect(termInputCall?.params).toEqual({ machineId: 'local', terminal: 't1', data: 'y' });
 
     // Disconnect quarantines in-flight chat.answer safely too
-    const ans = opsClient!.answerQuestion({ machineId: 'local', chatId: 'c0123456789abcdef', questionId: 'q_1', answers: { a: ['Yes'] } });
+    const ans = opsClient.call('chat.answer', {
+      machineId: 'local',
+      chatId: 'c0123456789abcdef',
+      questionId: 'q_1',
+      answers: { a: ['Yes'] },
+    });
     await act(async () => {
       fake.disconnect('wifi_drop');
       await expect(ans.promise).rejects.toThrow(MobileActionUncertainError);
     });
-    expect(opsClient!.getUncertainActions().some((u) => u.targetId === 'q_1')).toBe(true);
+    expect(opsClient.getUncertainActions().some((u) => u.targetId === 'q_1')).toBe(true);
   });
 
   it('raises a live notification banner and Inbox badge when a chat or terminal agent transitions to blocked or done', async () => {
     useFakeClock();
-    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     useMobileStore.getState().resetNamespaceData();
-    startAt();
-    useMobileStore.setState({
-      locale: 'en',
-      account: null,
-      pairings: [],
-      activeHubId: 'hub_notify',
-      connectionStatus: 'connected',
-      transportKind: 'rtc',
-      noiseVerified: true,
-      uncertainActions: [],
-      statusMessage: null,
-    });
-
-    let opsClient: MobileOpsClient | null = null;
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    mountedRoot = createRoot(container);
-
-    await act(async () => {
-      mountedRoot!.render(<App cloud={null} store={store} autoConnect={false} onOpsClientReady={(c) => (opsClient = c)} />);
-      await Promise.resolve();
-    });
-
-    const fake = createFakeLink();
-    opsClient!.attachLink(fake.link);
+    const { container, fake } = await liveWorkspace('hub_notify');
 
     // Seed machine & let initial sync settle via the menu's refresh so live alerts arm cleanly
     await act(async () => {
-      button(container!, t('menu.title'))!.click();
+      button(container, t('menu.title'))!.click();
     });
     await openRow(container, 'refresh');
     await act(async () => {
+      fake.sent.findLast((s) => s.op === 'inbox.subscribe')!.resolve({ subscribed: true });
+    });
+    await act(async () => {
       for (const req of fake.sent) {
-        if (req.op === 'inbox.subscribe') req.resolve({ subscribed: true });
-        else if (req.op === 'machines.list') req.resolve([{ id: 'local', label: 'MacBook', kind: 'local', status: 'ready' }]);
+        if (req.op === 'machines.list') req.resolve([{ id: 'local', label: 'MacBook', kind: 'local', status: 'ready' }]);
         else if (req.op === 'inbox.list') req.resolve({ machines: {} });
       }
       await Promise.resolve();
@@ -651,11 +550,10 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
 
     // Tapping the live banner jumps straight into the terminal session
     await act(async () => {
-      (container!.querySelector('.m-banner .m-notice-open') as HTMLButtonElement).click();
+      (container.querySelector('.m-banner .m-notice-open') as HTMLButtonElement).click();
       await Promise.resolve();
     });
-    expect(shownPage()).toBe('terminal');
-    expect(useMobileStore.getState().selectedTerminalId).toBe('t9');
-    await until(() => container!.querySelector('.ui-loading') === null);
+    expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'terminal', machineId: 'local', terminal: 't9' });
+    await until(() => container.querySelector('.ui-loading') === null);
   });
 });

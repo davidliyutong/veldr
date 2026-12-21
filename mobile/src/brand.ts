@@ -9,9 +9,6 @@ export const APP_SLUG = SLUG;
 export const APP_DOMAIN = DOMAIN;
 export const APP_ENV_PREFIX = ENV_PREFIX;
 
-/** Canonical domain-separation tag for QR pairing proof-of-possession signatures (matches cloud/src/brand.ts). */
-export const PAIR_POP_DOMAIN = `${SLUG}-pair-pop-v1`;
-
 /** IndexedDB database name for non-extractable device keys & isolated (accountId, hubId) state. */
 export const MOBILE_IDB_NAME = `${SLUG}-mobile-v1`;
 

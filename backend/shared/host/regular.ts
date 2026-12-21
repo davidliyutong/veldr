@@ -7,7 +7,7 @@
 // EINVAL, and callers here legitimately resolve paths under symlinked roots
 // such as /tmp -> /private/tmp or symlinked home/seed directories. Full-path
 // no-symlink opens stay in #machine/sys/fs.ts (openNoFollow).
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type ReadStream, type Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats, type ReadStream, type Stats } from 'node:fs';
 import { lstat, open, type FileHandle } from 'node:fs/promises';
 
 const WIN32 = process.platform === 'win32';
@@ -15,6 +15,13 @@ const WIN32 = process.platform === 'win32';
 /** POSIX open flags for non-blocking regular-file reads (masked with ?? 0 for
  * Windows compatibility). */
 export const READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
+
+// Use the bigint stat APIs for identity. Numeric inodes can lose precision.
+export type FileId = { readonly dev: bigint; readonly ino: bigint };
+
+export function sameFile(a: FileId, b: FileId): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
 
 export type NotRegularReason = 'dir' | 'not_regular' | 'uid';
 
@@ -65,10 +72,10 @@ function eloopError(path: string): NodeJS.ErrnoException {
   return Object.assign(new Error(`ELOOP: too many symbolic links encountered, open '${path}'`), { code: 'ELOOP' });
 }
 
-function assertRegular(st: Stats, opts: OpenRegularOptions): void {
+function assertRegular(st: Stats | BigIntStats, opts: OpenRegularOptions): void {
   if (st.isDirectory()) throw new NotRegular('not a regular file', { isDir: true, reason: 'dir' });
   if (!st.isFile()) throw new NotRegular('not a regular file', { reason: 'not_regular' });
-  if (!WIN32 && opts.uid !== undefined && opts.uid >= 0 && st.uid !== opts.uid) {
+  if (!WIN32 && opts.uid !== undefined && opts.uid >= 0 && Number(st.uid) !== opts.uid) {
     throw new NotRegular('not a regular file', { reason: 'uid' });
   }
 }
@@ -151,10 +158,10 @@ export async function readRegular(path: string, max: number, opts: OpenRegularOp
   }
 }
 
-/** Synchronous counterpart to readRegular: non-blocking open, fstat regular
- * check, and bounded read capped at max bytes; returns null on ENOENT. */
-export function readRegularSync(path: string, max: number, opts: OpenRegularOptions = {}): Buffer | null {
-  if (max < 0) throw new FileTooLarge(max);
+type Opened<S> = { fd: number; stat: S } | null;
+export function openRegularSync(path: string, opts: OpenRegularOptions & { bigint: true }): Opened<BigIntStats>;
+export function openRegularSync(path: string, opts?: OpenRegularOptions): Opened<Stats>;
+export function openRegularSync(path: string, opts: OpenRegularOptions & { bigint?: boolean } = {}): Opened<Stats | BigIntStats> {
   if (WIN32 && opts.noFollow) {
     let lst: Stats;
     try {
@@ -175,9 +182,24 @@ export function readRegularSync(path: string, max: number, opts: OpenRegularOpti
     throw e;
   }
   try {
-    const st = fstatSync(fd);
+    const st = opts.bigint ? fstatSync(fd, { bigint: true }) : fstatSync(fd);
     assertRegular(st, opts);
-    if (st.size > max) throw new FileTooLarge(max);
+    return { fd, stat: st };
+  } catch (e) {
+    closeSync(fd);
+    throw e;
+  }
+}
+
+/** Synchronous counterpart to readRegular: non-blocking open, fstat regular
+ * check, and bounded read capped at max bytes; returns null on ENOENT. */
+export function readRegularSync(path: string, max: number, opts: OpenRegularOptions = {}): Buffer | null {
+  if (max < 0) throw new FileTooLarge(max);
+  const opened = openRegularSync(path, opts);
+  if (!opened) return null;
+  const { fd, stat } = opened;
+  try {
+    if (stat.size > max) throw new FileTooLarge(max);
     const parts: Buffer[] = [];
     let total = 0;
     for (;;) {

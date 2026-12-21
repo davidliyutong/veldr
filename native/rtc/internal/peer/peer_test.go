@@ -17,7 +17,6 @@ type testPeerHarness struct {
 	sess *Session
 
 	openCh      chan proto.Event
-	mediaOpenCh chan proto.Event
 	sdpCh       chan proto.Event
 	iceCh       chan proto.Event
 	restartCh   chan proto.Event
@@ -25,23 +24,29 @@ type testPeerHarness struct {
 	errorCh     chan proto.Event
 	pauseCh     chan uint64
 	drainCh     chan uint64
-	dataCh      [proto.TotalLaneCount]chan []byte
+	creditCh    chan creditGrantEvent
+	dataCh      [proto.LaneCount]chan []byte
 	closedMu    sync.Mutex
 	closedCount int
+}
+
+type creditGrantEvent struct {
+	lane  proto.LaneID
+	grant uint32
 }
 
 func newTestHarness(t *testing.T, cfg Config) *testPeerHarness {
 	t.Helper()
 	h := &testPeerHarness{
-		openCh:      make(chan proto.Event, 4),
-		mediaOpenCh: make(chan proto.Event, 4),
-		sdpCh:       make(chan proto.Event, 8),
-		iceCh:       make(chan proto.Event, 128),
-		restartCh:   make(chan proto.Event, 16),
-		closedCh:    make(chan string, 4),
-		errorCh:     make(chan proto.Event, 32),
-		pauseCh:     make(chan uint64, 64),
-		drainCh:     make(chan uint64, 64),
+		openCh:    make(chan proto.Event, 4),
+		sdpCh:     make(chan proto.Event, 8),
+		iceCh:     make(chan proto.Event, 128),
+		restartCh: make(chan proto.Event, 16),
+		closedCh:  make(chan string, 4),
+		errorCh:   make(chan proto.Event, 32),
+		pauseCh:   make(chan uint64, 64),
+		drainCh:   make(chan uint64, 64),
+		creditCh:  make(chan creditGrantEvent, 256),
 	}
 	for i := range h.dataCh {
 		h.dataCh[i] = make(chan []byte, 2048)
@@ -65,14 +70,16 @@ func newTestHarness(t *testing.T, cfg Config) *testPeerHarness {
 			default:
 			}
 		},
+		OnCredit: func(lane proto.LaneID, grant uint32) {
+			select {
+			case h.creditCh <- creditGrantEvent{lane: lane, grant: grant}:
+			default:
+			}
+		},
 		OnEvent: func(ev proto.Event) {
 			switch ev.Op {
 			case "open":
 				h.openCh <- ev
-			case "laneOpen":
-				if ev.Lane == "media" {
-					h.mediaOpenCh <- ev
-				}
 			case "sdp":
 				h.sdpCh <- ev
 			case "iceCandidate":
@@ -187,30 +194,20 @@ func connectLoopbackPair(t *testing.T, offerCfg, answerCfg Config) (*testPeerHar
 		}
 	}
 
-	// If media was requested and answerer reported open before media DCEP arrived, wait for laneOpen.
-	if offerCfg.EnableMedia && !openB.Media {
-		select {
-		case <-b.mediaOpenCh:
-			openB.Media = true
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for answerer media laneOpen")
-		}
-	}
-
 	return a, b, openA, openB
 }
 
-func TestLoopbackFourLanesAndReliabilityConfig(t *testing.T) {
+func TestLoopbackThreeLanesAndReliabilityConfig(t *testing.T) {
 	a, b, openA, openB := connectLoopbackPair(t,
-		Config{SessionID: 1, EnableMedia: true},
-		Config{SessionID: 2, EnableMedia: true},
+		Config{SessionID: 1},
+		Config{SessionID: 2},
 	)
 
 	if openA.MaxMessage < proto.MinMaxMessage || openB.MaxMessage < proto.MinMaxMessage {
 		t.Fatalf("maxMessage below 64 KiB: offerer=%d answerer=%d", openA.MaxMessage, openB.MaxMessage)
 	}
-	if !openA.Media || !openB.Media {
-		t.Fatalf("expected media lane open on both sides: offerer=%v answerer=%v", openA.Media, openB.Media)
+	if len(openA.Lanes) != proto.LaneCount || len(openB.Lanes) != proto.LaneCount {
+		t.Fatalf("expected %d lanes on both sides: offerer=%v answerer=%v", proto.LaneCount, openA.Lanes, openB.Lanes)
 	}
 
 	// Verify DataChannel ordering & reliability properties on both sides.
@@ -223,11 +220,6 @@ func TestLoopbackFourLanesAndReliabilityConfig(t *testing.T) {
 			if !ok || !ordered || retrans != nil {
 				t.Fatalf("%s lane %d config mismatch: ok=%v ordered=%v retrans=%v", side.name, lane, ok, ordered, retrans)
 			}
-		}
-		ordered, retrans, ok := side.h.sess.DataChannelConfig(proto.LaneMedia)
-		if !ok || ordered || retrans == nil || *retrans != 0 {
-			t.Fatalf("%s media lane must be ordered=false, maxRetransmits=0; got ok=%v ordered=%v retrans=%v",
-				side.name, ok, ordered, retrans)
 		}
 	}
 
@@ -272,60 +264,13 @@ func TestLoopbackFourLanesAndReliabilityConfig(t *testing.T) {
 			}
 		}
 	}
-
-	// Verify unreliable media lane carries video frames in both directions.
-	frameA := []byte("vp8-frame-from-offerer")
-	frameB := []byte("vp8-frame-from-answerer")
-	if err := a.sess.Send(proto.LaneMedia, frameA); err != nil {
-		t.Fatalf("offerer Send(media): %v", err)
-	}
-	if err := b.sess.Send(proto.LaneMedia, frameB); err != nil {
-		t.Fatalf("answerer Send(media): %v", err)
-	}
-	select {
-	case got := <-b.dataCh[proto.LaneMedia]:
-		if !bytes.Equal(got, frameA) {
-			t.Fatalf("answerer media mismatch: got %q want %q", got, frameA)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for answerer media frame")
-	}
-	select {
-	case got := <-a.dataCh[proto.LaneMedia]:
-		if !bytes.Equal(got, frameB) {
-			t.Fatalf("offerer media mismatch: got %q want %q", got, frameB)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for offerer media frame")
-	}
-}
-
-func TestLoopbackThreeLanesWithoutMedia(t *testing.T) {
-	a, b, openA, openB := connectLoopbackPair(t,
-		Config{SessionID: 1, EnableMedia: false},
-		Config{SessionID: 2, EnableMedia: false},
-	)
-	if openA.Media || openB.Media {
-		t.Fatalf("expected media=false when disabled, got offerer=%v answerer=%v", openA.Media, openB.Media)
-	}
-	if err := a.sess.Send(proto.LaneControl, []byte("ping")); err != nil {
-		t.Fatalf("send control: %v", err)
-	}
-	select {
-	case got := <-b.dataCh[proto.LaneControl]:
-		if string(got) != "ping" {
-			t.Fatalf("got %q want ping", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out receiving control message")
-	}
 }
 
 func TestSCTPMaxMessageNegotiationAndEnforcement(t *testing.T) {
 	const negotiated uint32 = 131072 // 128 KiB
 	a, b, openA, openB := connectLoopbackPair(t,
-		Config{SessionID: 1, EnableMedia: true, MaxMessageSize: negotiated, MaxMessageCap: 262144},
-		Config{SessionID: 2, EnableMedia: true, MaxMessageSize: negotiated, MaxMessageCap: 262144},
+		Config{SessionID: 1, MaxMessageSize: negotiated, MaxMessageCap: 262144},
+		Config{SessionID: 2, MaxMessageSize: negotiated, MaxMessageCap: 262144},
 	)
 
 	if openA.MaxMessage != negotiated || openB.MaxMessage != negotiated {
@@ -358,8 +303,8 @@ func TestBackpressurePauseAndDrain(t *testing.T) {
 	const hwm uint64 = 32 * 1024 // 32 KiB
 	const lwm uint64 = 8 * 1024  // 8 KiB
 	a, b, _, _ := connectLoopbackPair(t,
-		Config{SessionID: 1, EnableMedia: true, HighWaterMark: hwm, LowWaterMark: lwm},
-		Config{SessionID: 2, EnableMedia: true, HighWaterMark: hwm, LowWaterMark: lwm},
+		Config{SessionID: 1, HighWaterMark: hwm, LowWaterMark: lwm},
+		Config{SessionID: 2, HighWaterMark: hwm, LowWaterMark: lwm},
 	)
 
 	// Burst 16 KiB chunks rapidly on bulk until BufferedAmount crosses hwm.
@@ -411,8 +356,8 @@ func TestBackpressurePauseAndDrain(t *testing.T) {
 
 func TestInProcessICERestartPreservesSessionAndLanes(t *testing.T) {
 	a, b, _, _ := connectLoopbackPair(t,
-		Config{SessionID: 1, EnableMedia: true},
-		Config{SessionID: 2, EnableMedia: true},
+		Config{SessionID: 1},
+		Config{SessionID: 2},
 	)
 
 	// Confirm traffic works prior to ICE restart.
@@ -481,7 +426,7 @@ func TestInProcessICERestartPreservesSessionAndLanes(t *testing.T) {
 		t.Fatalf("expected ICE ufrag to change on ICE restart, stayed %q", ufragBefore)
 	}
 
-	// Confirm neither peer closed and all 4 lanes continue delivering messages seamlessly!
+	// Confirm neither peer closed and all 3 lanes continue delivering messages seamlessly!
 	a.closedMu.Lock()
 	closedA := a.closedCount
 	a.closedMu.Unlock()
@@ -492,7 +437,7 @@ func TestInProcessICERestartPreservesSessionAndLanes(t *testing.T) {
 		t.Fatalf("session closed during ICE restart: closedA=%d closedB=%d", closedA, closedB)
 	}
 
-	for _, lane := range []proto.LaneID{proto.LaneControl, proto.LaneEvents, proto.LaneBulk, proto.LaneMedia} {
+	for _, lane := range []proto.LaneID{proto.LaneControl, proto.LaneEvents, proto.LaneBulk} {
 		msg := []byte("after-restart-lane-" + string(rune('0'+lane)))
 		if err := a.sess.Send(lane, msg); err != nil {
 			t.Fatalf("post-restart Send(lane %d): %v", lane, err)
@@ -551,5 +496,73 @@ func TestFailedConnectionRestartedWithinGraceStays(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a connection that failed again was not ended")
+	}
+}
+
+func TestPerLaneOutboundCreditAndInboundBackpressure(t *testing.T) {
+	const hwm uint64 = 64 * 1024
+	const lwm uint64 = 16 * 1024
+	const inboundCap uint64 = 32 * 1024 // allows 2 x 16 KiB chunks before pausing inbound
+	a, b, _, _ := connectLoopbackPair(t,
+		Config{SessionID: 1, HighWaterMark: hwm, LowWaterMark: lwm},
+		Config{SessionID: 2, HighWaterMark: hwm, LowWaterMark: lwm, InboundCredit: inboundCap},
+	)
+
+	// Send 4 x 16 KiB chunks on bulk. Answerer only has 32 KiB inbound credit,
+	// so chunks 0 and 1 arrive immediately while chunks 2 and 3 pause in answerer's OnMessage
+	// until GrantRecvCredit replenishes credit.
+	chunk := bytes.Repeat([]byte{0x42}, 16*1024)
+	for i := range 4 {
+		cp := append([]byte(nil), chunk...)
+		binary.BigEndian.PutUint32(cp[0:4], uint32(i))
+		if err := a.sess.Send(proto.LaneBulk, cp); err != nil {
+			t.Fatalf("Send(%d): %v", i, err)
+		}
+	}
+
+	for i := range 2 {
+		select {
+		case got := <-b.dataCh[proto.LaneBulk]:
+			if seq := binary.BigEndian.Uint32(got[0:4]); int(seq) != i {
+				t.Fatalf("chunk %d seq mismatch: got %d", i, seq)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for initial chunk %d", i)
+		}
+	}
+
+	// Chunk 2 must stay paused until inbound credit is granted.
+	select {
+	case unexpected := <-b.dataCh[proto.LaneBulk]:
+		t.Fatalf("expected inbound backpressure after 32 KiB, but got seq %d", binary.BigEndian.Uint32(unexpected[0:4]))
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Grant 32 KiB inbound credit -> remaining 2 chunks arrive in order.
+	b.sess.GrantRecvCredit(proto.LaneBulk, uint32(inboundCap))
+	for i := 2; i < 4; i++ {
+		select {
+		case got := <-b.dataCh[proto.LaneBulk]:
+			if seq := binary.BigEndian.Uint32(got[0:4]); int(seq) != i {
+				t.Fatalf("resumed chunk %d seq mismatch: got %d", i, seq)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for resumed chunk %d", i)
+		}
+	}
+
+	// Offerer must have received outbound OnCredit replenishing at least 48 KiB
+	// (64 KiB sent with 24 KiB creditBatch -> guaranteed credit emitted once drained).
+	var totalCredit uint64
+	deadline := time.After(5 * time.Second)
+	for totalCredit < 48*1024 {
+		select {
+		case ev := <-a.creditCh:
+			if ev.lane == proto.LaneBulk {
+				totalCredit += uint64(ev.grant)
+			}
+		case <-deadline:
+			t.Fatalf("expected >= 48 KiB outbound bulk credit, got %d", totalCredit)
+		}
 	}
 }

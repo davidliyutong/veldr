@@ -1,5 +1,5 @@
 // Checks that every CSS custom property referenced via var(--name) under
-// web/src/**/*.css, mobile/src/**/*.css and cloud/web/src/**/*.css is
+// renderer/src/**/*.css, mobile/src/**/*.css and cloud/web/src/**/*.css is
 // defined in tokens.css, base.css,
 // any scanned stylesheet, or the explicit allowlist of runtime JS-injected /
 // third-party properties; and that font sizes and corner radii come from the
@@ -20,11 +20,18 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-export const CSS_ROOT = 'web/src';
+export const CSS_ROOT = 'renderer/src';
 
 /** Where the stylesheets the check reads are: the web UI's, and the Mobile
  * PWA's and the Cloud Portal's, which draw with the web UI's tokens. */
-export const CSS_ROOTS: readonly string[] = [CSS_ROOT, 'mobile/src', 'cloud/web/src'];
+export const CSS_ROOTS: readonly string[] = [
+  CSS_ROOT,
+  'packages/ui/src',
+  'packages/session-views/src',
+  'plugins',
+  'mobile/src',
+  'cloud/web/src',
+];
 
 /** Stylesheets that define no color, shadow or backdrop filter of their own:
  * the Mobile PWA's, the narrow form of the same product (docs/features/53-mobile-pwa.md),
@@ -36,9 +43,9 @@ export const STRICT_ROOTS: readonly string[] = ['mobile/src', 'cloud/web/src'];
 export const RUNTIME_VARS: ReadonlySet<string> = new Set([
   '--ai-zone-card-max',
   '--desktop-zoom',
-  // The dock's height (web/src/components/Dock.tsx appGrid, its sash).
+  // The dock's height (renderer/src/components/Dock.tsx appGrid, its sash).
   '--dock-h',
-  // How long a hold-to-confirm takes (web/src/ui/HoldButton.tsx, the menu's held items).
+  // How long a hold-to-confirm takes (packages/ui/src/ui/HoldButton.tsx, the menu's held items).
   '--hold-ms',
   '--panel-px',
   '--panel-w',
@@ -64,7 +71,7 @@ export const EXTERNAL_PREFIXES: readonly string[] = ['--vscode-'];
 export const FILE_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> = {};
 
 /** The stylesheets that define the tokens, where literal values belong. */
-export const TOKEN_FILES: ReadonlySet<string> = new Set(['web/src/tokens.css', 'web/src/styles/base.css']);
+export const TOKEN_FILES: ReadonlySet<string> = new Set(['packages/ui/src/tokens.css', 'renderer/src/styles/base.css']);
 
 /** The properties whose lengths come from the tokens: the type scale and
  * the radii. */
@@ -76,12 +83,12 @@ const NOT_A_SIZE = /^(inherit|initial|unset|revert|revert-layer|smaller|larger|0
 
 /** Literal values a file may use, and why. */
 export const LITERAL_ALLOWLIST: Readonly<Record<string, { property: RegExp; value: RegExp; why: string }>> = {
-  'web/src/markdown/markdown.css': {
+  'packages/session-views/src/markdown/markdown.css': {
     property: /^font-size$/,
     value: /^\d*\.?\d+em$/,
     why: "a document's type scale (headings, code, notes), relative to the text it is set in: a chat's, a preview's",
   },
-  'web/src/conversation/conversation.css': {
+  'packages/session-views/src/conversation/conversation.css': {
     property: /^font-size$/,
     value: /^0\.95em$/,
     why: 'a monospace run (a path, a command) inside text of any size, a little smaller to match its height',

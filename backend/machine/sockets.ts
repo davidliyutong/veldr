@@ -1,15 +1,16 @@
+// @state socket-directory-watch | Run directory and socket name | Directory change or watcher error | Recheck inode and fall back to polling | Close watcher after the last subscriber leaves | Socket inode on disk
 // The unix sockets the agent serves: in the 0700 run directory, 0600, and
 // bound under a temporary name that is renamed into place, so a server
 // that closes (Bun removes the path it bound) never removes a socket
 // another agent put at the path since.
-import { chmodSync, lstatSync, renameSync, rmSync, watch, type FSWatcher } from 'node:fs';
+import { chmodSync, linkSync, lstatSync, renameSync, unlinkSync, rmSync, watch, type FSWatcher } from 'node:fs';
 import { lstat, readdir, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import type { Logger } from '#shared/lib/log.ts';
-import { sleep } from '#shared/lib/wait.ts';
+import { Pending, sleep } from '#shared/lib/wait.ts';
 import { UNIX_PATH_BYTES } from '#shared/host/hostdirs.ts';
 import { peerCred, socketFd } from './sys/proc.ts';
 
@@ -137,8 +138,12 @@ export async function pruneTempSockets(dir: string, now: number, logger: Logger)
 
 /** Listens on path (0600), replacing what is there (a stale socket, or
  * another agent's, which this one takes over); the server and the
- * socket's inode. */
-export async function listenUnix(path: string, accept: (c: Socket) => void): Promise<{ server: Server; ino: bigint }> {
+ * socket's inode. An exclusive listener never replaces another socket. */
+export async function listenUnix(
+  path: string,
+  accept: (c: Socket) => void,
+  publish: 'replace' | 'exclusive' = 'replace',
+): Promise<{ server: Server; ino: bigint }> {
   const dir = posix.dirname(path);
   const available = UNIX_PATH_BYTES - Buffer.byteLength(dir) - 1;
   if (Buffer.byteLength(path) > UNIX_PATH_BYTES || available < 3) throw new Error(`unix socket path is too long: ${path}`);
@@ -153,7 +158,12 @@ export async function listenUnix(path: string, accept: (c: Socket) => void): Pro
   });
   try {
     chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
+    if (publish === 'exclusive') {
+      // Publish only if absent, even if another server won the race while
+      // we were binding. Bun unlinks the temporary name on close.
+      linkSync(tmp, path);
+      unlinkSync(tmp);
+    } else renameSync(tmp, path);
   } catch (e) {
     server.close();
     throw e;
@@ -399,4 +409,56 @@ export function servePeerSocket(
     },
     { signal: o.signal, logger: o.logger, everyMs: o.everyMs, listening: o.listening },
   );
+}
+
+/** Capture peer information on accept. Defer only the relay, in FIFO order.
+ * A disconnected peer loses its place before another request can start. */
+export function serveQueuedPeerSocket(
+  name: string,
+  path: string,
+  prepare: (c: Socket, cred: PeerCred) => () => Promise<void>,
+  o: ServePeerSocketOptions & { maxConns: number; maxWaiting?: number; busy?: (c: Socket) => void },
+): Promise<void> {
+  const active = new Pending();
+  const waiting = new Set<(grant: boolean) => void>();
+  const drain = () => {
+    while (active.count < o.maxConns && waiting.size) waiting.values().next().value!(true);
+  };
+  const stop = () => {
+    for (const finish of waiting) finish(false);
+  };
+  const accept = (c: Socket, cred: PeerCred) => {
+    if (o.signal.aborted || c.destroyed) return void c.destroy();
+    const relay = prepare(c, cred);
+    const begin = () => {
+      if (o.signal.aborted || c.destroyed || c.readableEnded) return void c.destroy();
+      void active
+        .track(relay())
+        .catch(() => c.destroy())
+        .then(drain);
+    };
+    if (active.count < o.maxConns) return begin();
+    if (o.maxWaiting !== undefined && waiting.size >= o.maxWaiting) {
+      if (o.busy) o.busy(c);
+      else c.destroy();
+      return;
+    }
+    // listenUnix pauses on accept. Observe EOF without consuming the request.
+    const readable = () => {};
+    const cancel = () => finish(false);
+    const finish = (grant: boolean) => {
+      if (!waiting.delete(finish)) return;
+      c.off('readable', readable).off('end', cancel).off('close', cancel).off('error', cancel);
+      if (grant) begin();
+      else c.destroy();
+    };
+    waiting.add(finish);
+    c.on('readable', readable).once('end', cancel).once('close', cancel).once('error', cancel);
+  };
+  o.signal.addEventListener('abort', stop, { once: true });
+  return servePeerSocket(name, path, accept, o).finally(() => {
+    o.signal.removeEventListener('abort', stop);
+    stop();
+    return active.idle();
+  });
 }

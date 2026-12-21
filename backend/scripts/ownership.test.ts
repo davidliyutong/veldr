@@ -1,30 +1,19 @@
-// Tests for backend/scripts/ownership.ts: verifies the real repository passes
-// all hub UI vs backend split checks and that each check catches violations.
-import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { describe, expect, test } from 'bun:test';
+import { extractImports } from './import-graph.ts';
 import { bool, defineModule } from '#kernel/config/settings/index.ts';
 import { ROUTE_OWNERSHIP, WS_EVENTS } from '#kernel/ownership.ts';
 import {
+  checkOwnershipFileSync,
   checkRouteOwnership,
   checkSettingsOwnership,
   checkUiDependencyDirection,
   checkWsEvents,
-  runAllOwnershipChecks,
+  collectOwnershipData,
+  renderOwnershipModule,
 } from './ownership.ts';
-
-const temps: string[] = [];
-afterAll(() => {
-  for (const d of temps) rmSync(d, { recursive: true, force: true });
-});
+import { makeTestRepo } from './test-repo.ts';
 
 describe('ownership check script', () => {
-  test('repository passes every ownership and dependency check', () => {
-    expect(runAllOwnershipChecks(REPO_ROOT)).toEqual([]);
-  });
-
   test('checkRouteOwnership flags missing and stale routes', () => {
     const live = ROUTE_OWNERSHIP.map(({ method, path }) => ({ method, path }));
     expect(checkRouteOwnership(live, ROUTE_OWNERSHIP)).toEqual([]);
@@ -51,21 +40,45 @@ describe('ownership check script', () => {
       { type: 'oops', direction: 'out' as const, owner: 'backend' as const, channel: '/api/ui/ws' as const },
     ];
     expect(checkWsEvents(inbound, badChannel).some((e) => e.includes("must have owner 'ui'"))).toBe(true);
+
+    const outbound = {
+      '/ws': WS_EVENTS.filter((e) => e.channel === '/ws' && e.direction === 'out'),
+      '/api/ui/ws': WS_EVENTS.filter((e) => e.channel === '/api/ui/ws' && e.direction === 'out'),
+    };
+    expect(checkWsEvents(inbound, WS_EVENTS, outbound)).toEqual([]);
+    const extraOut = {
+      ...outbound,
+      '/ws': [
+        ...outbound['/ws'],
+        { type: 'unregistered_out', direction: 'out' as const, owner: 'backend' as const, channel: '/ws' as const },
+      ],
+    };
+    expect(checkWsEvents(inbound, WS_EVENTS, extraOut).some((e) => e.includes('unregistered_out'))).toBe(true);
+  });
+
+  test('renderOwnershipModule emits zero imports and checkOwnershipFileSync detects drift', async () => {
+    const data = collectOwnershipData();
+    const rendered = await renderOwnershipModule(data);
+    expect(extractImports(rendered)).toEqual([]);
+
+    const root = makeTestRepo('ownership-sync-', {
+      'backend/kernel/ownership.ts': '// stale\n',
+    });
+    expect((await checkOwnershipFileSync(root, data)).some((e) => e.includes('out of date'))).toBe(true);
   });
 
   test('checkSettingsOwnership catches backend code reading UI-owned settings', () => {
     const good = defineModule({
       sections: [{ id: 's', order: 1 }],
-      settings: Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`s.k${i}`, bool({ owner: 'ui', default: false, section: 's' })])),
+      settings: { 's.k0': bool({ owner: 'ui', default: false, section: 's' }) },
     });
     expect(checkSettingsOwnership([good])).toEqual([]);
 
-    const root = mkdtempSync(join(tmpdir(), 'ownership-settings-'));
-    temps.push(root);
-    mkdirSync(join(root, 'backend/features/demo'), { recursive: true });
-    writeFileSync(join(root, 'backend/features/demo/hub.ts'), "export const x = (settings: any) => settings.bool('s.k0');\n");
+    const root = makeTestRepo('ownership-settings-', {
+      'plugins/demo/hub/hub.ts': 'const example = "settings.bool(\'s.k0\')"; export const x = (settings: any) => settings?.bool(`s.k0`);\n',
+    });
     const errs = checkSettingsOwnership([good], root);
-    expect(errs.some((e) => e.includes("reads UI-owned setting 's.k0'"))).toBe(true);
+    expect(errs).toEqual([expect.stringContaining("reads UI-owned setting 's.k0'")]);
 
     const badUi = defineModule({
       sections: [{ id: 's', order: 1 }],
@@ -76,17 +89,20 @@ describe('ownership check script', () => {
   });
 
   test('checkUiDependencyDirection rejects backend internal imports and ownership.ts imports', () => {
-    const root = mkdtempSync(join(tmpdir(), 'ownership-deps-'));
-    temps.push(root);
-    mkdirSync(join(root, 'backend/kernel/ui'), { recursive: true });
-    writeFileSync(join(root, 'backend/kernel/ownership.ts'), "import { x } from '#shared/lib/brand.ts';\nexport const y = x;\n");
-    writeFileSync(
-      join(root, 'backend/kernel/ui/bad.ts'),
-      "import { Machines } from '#kernel/machines/manager.ts';\nimport { chatFeature } from '../../features/chat/hub.ts';\nexport const z = [Machines, chatFeature];\n",
-    );
-    const errors = checkUiDependencyDirection(root);
+    const root = makeTestRepo('ownership-deps-', {
+      'backend/kernel/ownership.ts': "import { x } from '#shared/lib/brand.ts';\nexport const y = x;\n",
+      'backend/kernel/ui/bad.ts':
+        "import { Machines } from '#kernel/machines/manager.ts';\nimport { chatPlugin } from '../../../plugins/chat/hub/index.ts';\nexport const z = [Machines, chatPlugin];\n",
+      'plugins/sample/hub/routes.ts': "import './store.ts';\nimport '../../browser/hub/forwards.ts';\nimport '../shared/contract.ts';\n",
+      'plugins/sample/shared/contract.ts': "import 'node:fs';\n",
+    });
+    const errors = checkUiDependencyDirection(root, ['plugins/sample']);
+    expect(errors.filter((e) => e.startsWith('plugins/sample/'))).toEqual([
+      expect.stringContaining('../../browser/hub/forwards.ts'),
+      expect.stringContaining('contract.ts: must have zero imports'),
+    ]);
     expect(errors.some((e) => e.includes('ownership.ts') && e.includes('zero imports'))).toBe(true);
     expect(errors.some((e) => e.includes('bad.ts') && e.includes('#kernel/machines/manager.ts'))).toBe(true);
-    expect(errors.some((e) => e.includes('bad.ts') && e.includes('../../features/chat/hub.ts'))).toBe(true);
+    expect(errors.some((e) => e.includes('bad.ts') && e.includes('../../../plugins/chat/hub/index.ts'))).toBe(true);
   });
 });

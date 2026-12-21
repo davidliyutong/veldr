@@ -11,37 +11,21 @@
 //   - "settingHints": what the UIs need to render a setting beyond its
 //     default (its requirements, vocabulary, control…, settings/define.ts),
 //     and "sections": each section's place in the navigation (its domain
-//     and order), which the web UI uses with a hub of an earlier release
-//     that does not send them;
+//     and order) for the first render;
 //   - "agents": the kinds of coding agents (shared/agents), which the web
 //     UI starts, resumes and shows the conversations of.
 //
 // It also writes the tables of every setting and of every command with its
 // default keys into docs/reference.md, between the markers there.
 //
-// The hub's input is the features the host composes (registryInput of
-// hosts/common/compose.ts describedFeatures): scripts/registry.ts writes the
-// files, or with --check only compares them (pnpm registry, make tokens).
+// The generated registry and live settings read the same ordered declarations.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as agentkinds from '#shared/agents/kinds.ts';
 import { COMMANDS, Keybindings, SECTIONS, type Command, type Platform } from './keybindings/index.ts';
-import { REMOTE } from './remote.ts';
 import { DOMAINS, domainOf, hintsOf, Settings, type Def, type Module } from './settings/index.ts';
-import { toggles, type Switchable } from './toggles.ts';
-import { UI } from './ui/index.ts';
-
-/** What hubModules reads of a feature (FeatureDef's members). */
-export type FeatureSettings = Switchable & { settings?: Module };
-
-/** The settings modules of the hub: the user interface's, the switches
- * of the features that can be turned off, the features' own modules, in
- * the order the host composes the features (hosts/common/compose.ts
- * hubFeatures), which is the order the UIs list them in, and the hub's
- * remote publishing (remote.ts). */
-export function hubModules(features: readonly FeatureSettings[]): Module[] {
-  return [UI, toggles(features), ...features.flatMap((f) => (f.settings ? [f.settings] : [])), REMOTE];
-}
+import { hubModules, type StoreModule } from './modules.ts';
+export { catalogModules, hubModules, type StoreModule } from './modules.ts';
 
 export interface RegistryInput {
   modules: readonly Module[];
@@ -49,9 +33,9 @@ export interface RegistryInput {
   agents: readonly agentkinds.Kind[];
 }
 
-/** The registry's input of a hub of features: their settings, every
+/** The hub plugins' registry input: their settings, every
  * command, every kind of coding agent. */
-export const registryInput = (features: readonly FeatureSettings[]): RegistryInput => ({
+export const registryInput = (features: readonly StoreModule[]): RegistryInput => ({
   modules: hubModules(features),
   commands: COMMANDS,
   agents: agentkinds.all(),
@@ -93,8 +77,7 @@ export function translationKeys(i: RegistryInput): string[] {
   ]);
 }
 
-/** spec/generated/registry.json's content. */
-export function buildRegistry(i: RegistryInput): string {
+function registryDocument(i: RegistryInput) {
   const settings = new Settings('', { modules: i.modules });
   const keys = new Keybindings('', { commands: i.commands });
   const settingKeys = sorted(settings.defs().map((d) => d.key));
@@ -115,7 +98,13 @@ export function buildRegistry(i: RegistryInput): string {
     settingOwners: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.owner])),
     settings: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.default])),
   };
-  return JSON.stringify(doc, null, 2) + '\n';
+  return doc;
+}
+
+const serialize = (doc: unknown) => JSON.stringify(doc, null, 2) + '\n';
+
+export function buildRegistry(i: RegistryInput): string {
+  return serialize(registryDocument(i));
 }
 
 /** The values a setting takes, for the reference. */
@@ -138,7 +127,6 @@ function values(d: Def): string {
     case 'string':
       return d.multiline ? 'string, several lines' : 'string';
   }
-  return d.type;
 }
 
 /** A setting's default as JSON; a palette is named by its length. */
@@ -214,7 +202,11 @@ export function updateRegistry(root: string, i: RegistryInput, check = false): s
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, want);
   };
-  update('spec/generated/registry.json', buildRegistry(i));
+  const doc = registryDocument(i);
+  update('spec/generated/registry.json', serialize(doc));
+  // Shared inputs must not depend on the desktop's commands or plugin catalogs.
+  const settings = Object.fromEntries(Object.entries(doc.settings).filter(([key]) => key.startsWith('terminal.')));
+  update('spec/generated/session.json', serialize({ agents: doc.agents, settings }));
   update('docs/reference.md', fillReference(readFileSync(join(root, 'docs/reference.md'), 'utf8'), i));
   return stale;
 }

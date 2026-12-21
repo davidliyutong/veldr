@@ -1,5 +1,6 @@
 // Structured CDP 1.3 command/domain action handlers (navigate, snapshot, click,
 // type, press_key, scroll, wait_for_selector, screenshot).
+import { waitMs } from '../../../backend/shared/lib/wait';
 import {
   MAX_EXTRACTED_ELEMENTS,
   MAX_EXTRACTED_LABEL_CHARS,
@@ -9,7 +10,6 @@ import {
 } from '../browserExtractor';
 import { safeWebUrl } from '../policy';
 import {
-  abortableSleep,
   buildCheckSelectorScript,
   buildLocateElementScript,
   CDP_SNAPSHOT_SCRIPT,
@@ -34,17 +34,17 @@ export interface CdpActionContext {
   readonly origin: string;
   readonly now: () => number;
   readonly waitPollIntervalMs: number;
-  readonly snapshotRefs: Map<string, Map<string, string>>;
+  snapshotRefs?: Map<string, string>;
   readonly sendCdp: <T = Record<string, unknown>>(op: ActiveCdpOp, method: string, params?: Record<string, unknown>) => Promise<T>;
   readonly evalIsolated: <T>(op: ActiveCdpOp, expression: string) => Promise<T>;
   readonly expectSynthetic: (op: ActiveCdpOp, kind: SyntheticInputKind, count?: number) => void;
   readonly clearSynthetic: (op: ActiveCdpOp, kind: SyntheticInputKind) => void;
 }
 
-function resolveSelectorParam(ctx: CdpActionContext, viewId: string, params: Record<string, unknown>): string | undefined {
+function resolveSelectorParam(ctx: CdpActionContext, params: Record<string, unknown>): string | undefined {
   const ref = typeof params.ref === 'string' && params.ref.trim() ? params.ref.trim() : undefined;
   if (ref) {
-    const mapped = ctx.snapshotRefs.get(viewId)?.get(ref);
+    const mapped = ctx.snapshotRefs?.get(ref);
     if (!mapped) throw new CdpOpError('invalid_params', `unknown snapshot ref: ${ref}`);
     return mapped;
   }
@@ -90,7 +90,7 @@ async function actionNavigate(ctx: CdpActionContext, op: ActiveCdpOp, params: Re
   if (!safeWebUrl(url, ctx.origin)) {
     throw new CdpOpError('invalid_url', 'navigate requires a safe external http(s) URL');
   }
-  ctx.snapshotRefs.delete(op.viewId);
+  ctx.snapshotRefs = undefined;
   await ctx.sendCdp(op, 'Page.enable');
   const nav = await ctx.sendCdp<{ frameId?: string; errorText?: string }>(op, 'Page.navigate', { url });
   if (nav.errorText) {
@@ -182,7 +182,7 @@ async function actionSnapshot(ctx: CdpActionContext, op: ActiveCdpOp, params: Re
       });
     }
   }
-  ctx.snapshotRefs.set(op.viewId, refMap);
+  ctx.snapshotRefs = refMap;
 
   return {
     url,
@@ -195,7 +195,7 @@ async function actionSnapshot(ctx: CdpActionContext, op: ActiveCdpOp, params: Re
 }
 
 async function actionClick(ctx: CdpActionContext, op: ActiveCdpOp, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const selector = resolveSelectorParam(ctx, op.viewId, params);
+  const selector = resolveSelectorParam(ctx, params);
   const button = params.button === 'right' || params.button === 'middle' ? params.button : 'left';
   const clickCount =
     typeof params.clickCount === 'number' && Number.isInteger(params.clickCount) && params.clickCount >= 1 && params.clickCount <= 3
@@ -248,7 +248,7 @@ async function actionType(ctx: CdpActionContext, op: ActiveCdpOp, params: Record
     throw new CdpOpError('invalid_params', `text exceeds ${MAX_TYPE_BYTES} bytes`);
   }
   const clear = params.clear === true;
-  const selector = resolveSelectorParam(ctx, op.viewId, params);
+  const selector = resolveSelectorParam(ctx, params);
   if (selector) {
     const loc = await ctx.evalIsolated<{ ok?: boolean; error?: string; x?: number; y?: number }>(
       op,
@@ -347,7 +347,7 @@ async function actionScroll(ctx: CdpActionContext, op: ActiveCdpOp, params: Reco
   }
   let x = typeof params.x === 'number' && Number.isFinite(params.x) && params.x >= 0 ? Math.round(params.x) : 100;
   let y = typeof params.y === 'number' && Number.isFinite(params.y) && params.y >= 0 ? Math.round(params.y) : 100;
-  const selector = resolveSelectorParam(ctx, op.viewId, params);
+  const selector = resolveSelectorParam(ctx, params);
   if (selector) {
     const loc = await ctx.evalIsolated<{ ok?: boolean; error?: string; x?: number; y?: number }>(
       op,
@@ -381,7 +381,7 @@ async function actionWaitForSelector(
   params: Record<string, unknown>,
   timeoutMs: number,
 ): Promise<Record<string, unknown>> {
-  const selector = resolveSelectorParam(ctx, op.viewId, params);
+  const selector = resolveSelectorParam(ctx, params);
   if (!selector) throw new CdpOpError('invalid_params', 'wait_for_selector requires a non-empty selector');
   const requireVisible = params.visible !== false;
   const started = ctx.now();
@@ -398,7 +398,7 @@ async function actionWaitForSelector(
     if (remaining <= 0) {
       return { found: false, selector, elapsedMs: Math.max(0, ctx.now() - started) };
     }
-    await abortableSleep(Math.min(ctx.waitPollIntervalMs, remaining), op.abortController.signal);
+    await waitMs(Math.min(ctx.waitPollIntervalMs, remaining), op.abortController.signal);
   }
 }
 

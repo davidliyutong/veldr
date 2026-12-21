@@ -2,19 +2,20 @@
 /.worktrees/
 /desktop/dist/
 node_modules/
-web/dist/
-extensions/veldr-bridge/dist/
-extensions/veldr-bridge/*.vsix
+renderer/dist/
+plugins/vscode/bridge/dist/
+plugins/vscode/bridge/*.vsix
 .DS_Store
 /bundle/
 coverage/
 .claude/settings.local.json
 CLAUDE.local.md
-web/.deps/
-/web/src/vt/ghostty-vt.wasm
-/web/src/vt/LICENSE
+renderer/.deps/
+/packages/terminal/src/vt/ghostty-vt.wasm
+/packages/terminal/src/vt/LICENSE
 
 TODO.md
+TODO.*.md
 PLAN.md
 FIXME.md
 TODO/

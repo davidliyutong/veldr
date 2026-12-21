@@ -1,22 +1,33 @@
 import { describe, expect, test } from 'bun:test';
 import { createHmac, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   AEAD_TAG_LEN,
   CryptoError,
-  HAS_NATIVE_BLAKE2S,
-  HAS_NATIVE_CHACHAPOLY,
   blake2s256,
-  blake2s256Fallback,
+  blake2s256Pure,
   chacha20Poly1305Decrypt,
-  chacha20Poly1305DecryptFallback,
+  chacha20Poly1305DecryptPure,
   chacha20Poly1305Encrypt,
-  chacha20Poly1305EncryptFallback,
+  chacha20Poly1305EncryptPure,
   generateX25519KeyPair,
   hmacBlake2s,
+  nodeCryptoProvider,
   x25519DH,
   x25519PublicFromPrivate,
+  type CryptoProvider,
 } from './crypto';
-import { CipherState, MAX_NONCE, NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers } from './noise';
+import {
+  CipherState,
+  MAX_NONCE,
+  NoiseIKInitiator,
+  NoiseIKInitiatorAsync,
+  NoiseIKResponder,
+  NoiseIKResponderAsync,
+  derivePerLaneCiphers,
+} from './noise';
+import { derivePerLaneCiphersCore } from './noiseCore';
 import { deriveSessionVerifyKey } from './verify';
 
 const hex = (s: string) => new Uint8Array(Buffer.from(s, 'hex'));
@@ -54,21 +65,20 @@ describe('BLAKE2s-256 and HMAC-BLAKE2s', () => {
     const abcWant = '508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982';
 
     expect(toHex(blake2s256(new Uint8Array(0)))).toBe(emptyWant);
-    expect(toHex(blake2s256Fallback(new Uint8Array(0)))).toBe(emptyWant);
+    expect(toHex(blake2s256Pure(new Uint8Array(0)))).toBe(emptyWant);
     expect(toHex(blake2s256(Buffer.from('abc')))).toBe(abcWant);
-    expect(toHex(blake2s256Fallback(Buffer.from('abc')))).toBe(abcWant);
+    expect(toHex(blake2s256Pure(Buffer.from('abc')))).toBe(abcWant);
 
     // Cross-check edge block boundaries (0, 1, 63, 64, 65, 127, 128, 129, 1000)
     for (const len of [0, 1, 63, 64, 65, 127, 128, 129, 1000]) {
       const data = Uint8Array.from({ length: len }, (_, i) => (i * 31 + 17) & 0xff);
-      expect(toHex(blake2s256Fallback(data))).toBe(toHex(blake2s256(data)));
+      expect(toHex(blake2s256Pure(data))).toBe(toHex(blake2s256(data)));
       // Multi-part hashing equals single-part hashing
       if (len >= 2) {
         const mid = len >> 1;
-        expect(toHex(blake2s256Fallback(data.subarray(0, mid), data.subarray(mid)))).toBe(toHex(blake2s256(data)));
+        expect(toHex(blake2s256Pure(data.subarray(0, mid), data.subarray(mid)))).toBe(toHex(blake2s256(data)));
       }
     }
-    expect(typeof HAS_NATIVE_BLAKE2S).toBe('boolean');
   });
 
   test('HMAC-BLAKE2s matches reference and handles keys longer than 64 bytes', () => {
@@ -104,14 +114,13 @@ describe('ChaCha20-Poly1305 AEAD (RFC 8439)', () => {
       '3ff4def08e4b7a9de576d26586cec64b6116';
     const wantTag = '1ae10b594f09e26a7e902ecbd0600691';
 
-    const encFallback = chacha20Poly1305EncryptFallback(key, nonce, ad, pt);
+    const encFallback = chacha20Poly1305EncryptPure(key, nonce, ad, pt);
     expect(toHex(encFallback)).toBe(wantCt + wantTag);
-    expect(toHex(chacha20Poly1305DecryptFallback(key, nonce, ad, encFallback))).toBe(toHex(pt));
+    expect(toHex(chacha20Poly1305DecryptPure(key, nonce, ad, encFallback))).toBe(toHex(pt));
 
     const encActive = chacha20Poly1305Encrypt(key, nonce, ad, pt);
     expect(toHex(encActive)).toBe(wantCt + wantTag);
     expect(toHex(chacha20Poly1305Decrypt(key, nonce, ad, encActive))).toBe(toHex(pt));
-    expect(typeof HAS_NATIVE_CHACHAPOLY).toBe('boolean');
   });
 
   test('rejects tampered ciphertext, tag, AD, or truncated input and handles edge lengths', () => {
@@ -122,11 +131,11 @@ describe('ChaCha20-Poly1305 AEAD (RFC 8439)', () => {
         const pt = new Uint8Array(randomBytes(ptLen));
         const ad = new Uint8Array(randomBytes(adLen));
         const ct = chacha20Poly1305Encrypt(key, nonce, ad, pt);
-        const ctFb = chacha20Poly1305EncryptFallback(key, nonce, ad, pt);
+        const ctFb = chacha20Poly1305EncryptPure(key, nonce, ad, pt);
         expect(toHex(ct)).toBe(toHex(ctFb));
         expect(ct.byteLength).toBe(ptLen + AEAD_TAG_LEN);
         expect(toHex(chacha20Poly1305Decrypt(key, nonce, ad, ct))).toBe(toHex(pt));
-        expect(toHex(chacha20Poly1305DecryptFallback(key, nonce, ad, ct))).toBe(toHex(pt));
+        expect(toHex(chacha20Poly1305DecryptPure(key, nonce, ad, ct))).toBe(toHex(pt));
       }
     }
 
@@ -138,13 +147,13 @@ describe('ChaCha20-Poly1305 AEAD (RFC 8439)', () => {
     const badCt = ct.slice();
     badCt[0] = badCt[0]! ^ 1;
     expect(() => chacha20Poly1305Decrypt(key, nonce, ad, badCt)).toThrow(CryptoError);
-    expect(() => chacha20Poly1305DecryptFallback(key, nonce, ad, badCt)).toThrow(CryptoError);
+    expect(() => chacha20Poly1305DecryptPure(key, nonce, ad, badCt)).toThrow(CryptoError);
 
     // Flip tag byte
     const badTag = ct.slice();
     badTag[badTag.length - 1] = badTag[badTag.length - 1]! ^ 0x80;
     expect(() => chacha20Poly1305Decrypt(key, nonce, ad, badTag)).toThrow(CryptoError);
-    expect(() => chacha20Poly1305DecryptFallback(key, nonce, ad, badTag)).toThrow(CryptoError);
+    expect(() => chacha20Poly1305DecryptPure(key, nonce, ad, badTag)).toThrow(CryptoError);
 
     // Wrong AD
     expect(() => chacha20Poly1305Decrypt(key, nonce, Buffer.from('ad-bytez'), ct)).toThrow(CryptoError);
@@ -235,5 +244,80 @@ describe('Noise_IK_25519_ChaChaPoly_BLAKE2s', () => {
     const resp = new NoiseIKResponder({ staticKeyPair: serverS });
     const m1 = init.writeMessage1(Buffer.from('hi'));
     expect(() => resp.readMessage1(m1)).toThrow(CryptoError);
+  });
+
+  test('async CryptoProvider with pure-JS primitives interoperates wire-for-wire with Node sync responder', async () => {
+    const asyncProvider: CryptoProvider<Uint8Array> = {
+      async generateKeyPair() {
+        await Promise.resolve();
+        return nodeCryptoProvider.generateKeyPair();
+      },
+      async dh(priv, pub) {
+        await Promise.resolve();
+        return nodeCryptoProvider.dh(priv, pub);
+      },
+      randomBytes: (len) => nodeCryptoProvider.randomBytes(len),
+    };
+
+    const clientS = await asyncProvider.generateKeyPair();
+    const serverS = generateX25519KeyPair();
+    const prologue = new TextEncoder().encode('hublink/1');
+
+    const init = new NoiseIKInitiatorAsync({
+      crypto: asyncProvider,
+      staticKeyPair: clientS,
+      remoteStaticPubKey: serverS.publicKey,
+      prologue,
+    });
+    const resp = new NoiseIKResponder({ staticKeyPair: serverS, prologue });
+
+    const m1 = await init.writeMessage1(new TextEncoder().encode('async-hello'));
+    const r1 = resp.readMessage1(m1);
+    expect(new TextDecoder().decode(r1.payload)).toBe('async-hello');
+    expect(toHex(r1.remoteStaticPubKey)).toBe(toHex(clientS.publicKey));
+
+    const r2 = resp.writeMessage2(new TextEncoder().encode('sync-reply'));
+    const i2 = await init.readMessage2(r2.message);
+    expect(new TextDecoder().decode(i2.payload)).toBe('sync-reply');
+    expect(toHex(i2.result.handshakeHash)).toBe(toHex(r2.result.handshakeHash));
+
+    const ic = derivePerLaneCiphersCore(i2.result.kInitiatorToResponder, i2.result.kResponderToInitiator, 'initiator');
+    const rc = derivePerLaneCiphers(r2.result.kInitiatorToResponder, r2.result.kResponderToInitiator, 'responder');
+    const ct = ic.send.control.encryptWithAd(Uint8Array.of(0), new TextEncoder().encode('pure-to-native'));
+    expect(new TextDecoder().decode(rc.recv.control.decryptWithAd(Uint8Array.of(0), ct))).toBe('pure-to-native');
+
+    // Async responder round-trip as well
+    const init2 = new NoiseIKInitiatorAsync({
+      crypto: asyncProvider,
+      staticKeyPair: clientS,
+      remoteStaticPubKey: serverS.publicKey,
+      prologue,
+    });
+    const resp2 = new NoiseIKResponderAsync({
+      crypto: asyncProvider,
+      staticKeyPair: serverS,
+      prologue,
+    });
+    const a1 = await init2.writeMessage1(new TextEncoder().encode('p1'));
+    const b1 = await resp2.readMessage1(a1);
+    expect(new TextDecoder().decode(b1.payload)).toBe('p1');
+    const b2 = await resp2.writeMessage2(new TextEncoder().encode('p2'));
+    const a2 = await init2.readMessage2(b2.message);
+    expect(new TextDecoder().decode(a2.payload)).toBe('p2');
+    expect(toHex(a2.result.handshakeHash)).toBe(toHex(b2.result.handshakeHash));
+
+    expect(asyncProvider.randomBytes(32).byteLength).toBe(32);
+    ic.destroy();
+    rc.destroy();
+  });
+
+  test('pure browser-safe hublink modules contain no node:* imports or Buffer references', () => {
+    for (const file of ['cryptoCore.ts', 'noiseCore.ts', 'hello.ts']) {
+      const src = readFileSync(join(import.meta.dir, file), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      expect(src).not.toMatch(/['"]node:/);
+      expect(src).not.toMatch(/\bBuffer\b/);
+    }
   });
 });

@@ -1,8 +1,8 @@
 import { CloudError, type CloudServiceContext, type SessionLeaseRecord } from '../types';
 import { randomId, randomToken, sha256Hex, timingSafeEqualString } from './crypto';
-import { getDeviceById } from './devices';
-import { getHubById } from './directory';
-import { getUserById } from './users';
+import { getDeviceById, requireActiveOwnedDevice } from './devices';
+import { requireOwnedHub } from './directory';
+import { requireActiveUserById } from './users';
 
 /** Cloud-discovered session authorization leases have a hard 5-minute max TTL (PLAN.md §8.3). */
 export const MAX_LEASE_TTL_MS = 5 * 60_000;
@@ -38,6 +38,13 @@ function mapLeaseRow(row: LeaseRow): SessionLeaseRecord {
   };
 }
 
+function resolveLeaseTtl(ttlMs?: number): number {
+  if (ttlMs !== undefined && (!Number.isFinite(ttlMs) || ttlMs <= 0)) {
+    throw new CloudError(400, 'invalid_ttl', 'Lease TTL must be positive');
+  }
+  return Math.min(ttlMs ?? MAX_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
+}
+
 /**
  * Verifies live cloud authorization state for (accountId, hubId, deviceId).
  * Rejects immediately if the device, pairing, account, or Hub publication is inactive.
@@ -46,23 +53,9 @@ export async function assertCloudSessionAuthorized(
   ctx: CloudServiceContext,
   input: { accountId: string; hubId: string; deviceId: string; requirePairing?: boolean },
 ): Promise<void> {
-  const user = await getUserById(ctx.db, input.accountId);
-  if (!user || user.status !== 'active') {
-    throw new CloudError(403, 'account_disabled', 'Account is disabled');
-  }
-
-  const device = await getDeviceById(ctx.db, input.deviceId);
-  if (!device || device.accountId !== input.accountId) {
-    throw new CloudError(404, 'device_not_found', 'Device not found');
-  }
-  if (device.revokedAt !== null) {
-    throw new CloudError(403, 'device_revoked', 'Device has been revoked');
-  }
-
-  const hub = await getHubById(ctx.db, input.hubId);
-  if (!hub || hub.accountId !== input.accountId) {
-    throw new CloudError(404, 'hub_not_found', 'Hub not found');
-  }
+  await requireActiveUserById(ctx.db, input.accountId);
+  await requireActiveOwnedDevice(ctx.db, input.accountId, input.deviceId);
+  const hub = await requireOwnedHub(ctx.db, input.accountId, input.hubId);
   if (!hub.published) {
     throw new CloudError(403, 'hub_unpublished', 'Hub is not published to cloud directory');
   }
@@ -100,10 +93,7 @@ export async function issueSessionLease(
     requirePairing: input.requirePairing,
   });
 
-  if (input.ttlMs !== undefined && (!Number.isFinite(input.ttlMs) || input.ttlMs <= 0)) {
-    throw new CloudError(400, 'invalid_ttl', 'Lease TTL must be positive');
-  }
-  const ttlMs = Math.min(input.ttlMs ?? MAX_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
+  const ttlMs = resolveLeaseTtl(input.ttlMs);
   const expiresAt = now + ttlMs;
   const leaseId = randomId('lease');
   const leaseToken = randomToken(32);
@@ -175,10 +165,7 @@ export async function renewSessionLease(
     throw err;
   }
 
-  if (input.ttlMs !== undefined && (!Number.isFinite(input.ttlMs) || input.ttlMs <= 0)) {
-    throw new CloudError(400, 'invalid_ttl', 'Lease TTL must be positive');
-  }
-  const ttlMs = Math.min(input.ttlMs ?? MAX_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
+  const ttlMs = resolveLeaseTtl(input.ttlMs);
   const newExpiresAt = now + ttlMs;
 
   const updateRes = await ctx.db.run(

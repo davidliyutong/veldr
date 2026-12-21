@@ -20,12 +20,12 @@ import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublin
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { connectSocket } from '#shared/proto/hublink/socket.ts';
 import { removeAtEnd, tempDir } from '#shared/testdata/tempdir.ts';
-import { sendHublinkRequest } from '#kernel/hublink/bridge.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { localSpec, sshSpec, testHub, testMachines } from '#kernel/testing.ts';
-import { machinesFeature } from '#features/machines/hub.ts';
-import { vaultFeature } from '#features/vault/hub.ts';
+import { machinesPlugin } from '../../../../plugins/machines/hub/index.ts';
+import { vaultPlugin } from '../../../../plugins/vault/hub/index.ts';
 import { Askpass, TRUST_HOST_KEY, type Prompt } from './askpass.ts';
 import { ASKPASS_CMD } from './askpass-client.ts';
 import { controlDir as makeControlDir } from './controldir.ts';
@@ -186,32 +186,28 @@ describe.skipIf((!process.env.EXTENDED_TESTS && !process.env.INTEGRATION_TESTS) 
       reg.put(spec);
       const machines = testMachines([localSpec(), spec], { registry: reg });
       const askpass = new Askpass({ dir: controlDir, hubSSH, ...(command ? { command } : {}) });
-      const vault = vaultFeature({
+      const vault = vaultPlugin({
         path: vaultPath,
         store: { kdf: { time: 1, memory: 8 << 10, threads: 1 } },
         accessLog: { db: '' },
       });
       const hub = testHub({
-        features: [
-          machinesFeature({
+        catalog: [
+          machinesPlugin({
             home: () => '',
             controlDir,
             hubSSH,
-            secrets: () => vault.ssh(),
             askpass,
             loginTiming: { promptTimeoutMs: 15_000, loginTimeoutMs: 30_000, autoTimeoutMs: 20_000 },
           }),
           vault,
         ],
         machines,
-        level: 'admin',
         settings: { 'plugins.vault.enabled': true },
       });
-      let token = '';
       const call = async (method: string, path: string, body?: unknown) => {
         const res = await hub.request(method, path, {
           body: body === undefined ? undefined : JSON.stringify(body),
-          headers: token ? { 'X-Vault-Session': token } : undefined,
         });
         const text = await res.text();
         let json: any;
@@ -224,7 +220,6 @@ describe.skipIf((!process.env.EXTENDED_TESTS && !process.env.INTEGRATION_TESTS) 
       };
       const unlock = await call('POST', '/api/p/vault/passphrase', { passphrase: VAULT_PASS });
       expect(unlock.status).toBe(200);
-      token = unlock.json.session;
       return {
         call,
         vaultPath,

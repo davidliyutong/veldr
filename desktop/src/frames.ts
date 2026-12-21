@@ -2,16 +2,15 @@
 // gets (the main window's preload and the other windows'/views' framePreload.ts):
 // the channels to the hub (desktopChannels), which stand in for WebSockets
 // since the hub does not listen, and in isolated VS Code views a WebSocket that
-// opens one for the page's own host (web/src/lib/portSocket.ts).
+// opens one for the page's own host (packages/desktop-contract/src/portSocket.ts).
 // A frame of another origin gets nothing.
 // Each channel's MessagePort comes from the main process, which checks the
 // frame's origin (and bound machine for isolated code views) and hands the
 // other end to the hub; the preload passes it on to the page as a window
 // message of the page's own origin.
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import { installPortSocket } from '../../web/src/lib/portSocket';
-import { CHANNEL_PORT, type DesktopChannels } from '../../web/src/host/contract';
-import { channels } from './bridge';
+import { installPortSocket } from '@workspace/desktop-contract/portSocket';
+import { CHANNEL_PORT, frameChannels as channels, type DesktopChannels } from '@workspace/desktop-contract/contract/channels';
 import { APP_ORIGIN, isCodeOrigin, isRemoteHubOrigin } from './origin';
 
 /** A channel's id: random, so that the page's other scripts cannot take

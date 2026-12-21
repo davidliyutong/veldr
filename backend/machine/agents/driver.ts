@@ -2,9 +2,9 @@
 // and transcript location (sessions.ts). Each supported transcript format
 // registers one SessionDriver entry in SESSION_DRIVERS.
 import type { FileHandle } from 'node:fs/promises';
-import { agyCandidates, agyInfo, agyStamp, resolveAgy, resolveAgyStatus, searchAgy, searchAgyTranscript } from './agy.ts';
-import { claudeCandidates, claudeInfoOf, claudeStamp, claudeSubagents, resolveClaude, searchClaude } from './claude.ts';
-import { codexCandidates, codexStamp, codexSubagents, decodeSessionMeta, resolveCodex, resolveCodexStatus, searchCodex } from './codex.ts';
+import { agyCandidates, agyInfo, agyStamp, resolveAgyStatus, searchAgy, searchAgyTranscript } from './agy.ts';
+import { claudeCandidates, claudeInfoOf, claudeStamp, claudeSubagents, resolveClaudeStatus, searchClaude } from './claude.ts';
+import { codexCandidates, codexStamp, codexSubagents, decodeSessionMeta, resolveCodexStatus, searchCodex } from './codex.ts';
 import {
   Format,
   LIMITS,
@@ -16,10 +16,12 @@ import {
   type ResolutionResult,
   type Search,
 } from './common.ts';
-import { readMetadata, type FileId } from './files.ts';
-import { grokInfo, grokStamp, resolveGrok, resolveGrokStatus, searchGrok } from './grok.ts';
-import { kimiInfo, kimiStamp, kimiSubagents, resolveKimi, resolveKimiStatus, searchKimi } from './kimi.ts';
-import { openCodeInfo, openCodeStamp, resolveOpenCode, resolveOpenCodeStatus, searchOpenCode } from './opencode.ts';
+import type { FileId } from '#shared/host/regular.ts';
+import { readMetadata } from './files.ts';
+import { grokCandidates, grokInfo, grokStamp, resolveGrokStatus, searchGrok } from './grok.ts';
+import { kimiCandidates, kimiInfo, kimiStamp, kimiSubagents, resolveKimiStatus, searchKimi } from './kimi.ts';
+import { openCodeCandidates, openCodeInfo, openCodeStamp, resolveOpenCodeStatus, searchOpenCode } from './opencode.ts';
+import { piDriver } from './pi.ts';
 import type { Resolver } from './sessions.ts';
 
 export interface SessionSearchOptions {
@@ -33,10 +35,7 @@ export interface SessionSearchOptions {
 /** One coding agent transcript format's session discovery & metadata driver. */
 export interface SessionDriver {
   readonly format: Format;
-  resolve(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null>;
-  /** Optional strict ambiguity-aware resolution; when omitted, Resolver.resolveStatus
-   * derives ambiguity from peers > 0 and SessionFrom.Guess. */
-  resolveStatus?(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult>;
+  resolve(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult>;
   stamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void>;
   search(r: Resolver, s: Search, id: string, o: SessionSearchOptions): Promise<void>;
   /** Optional separate transcript file locator when the session's metadata store
@@ -63,9 +62,9 @@ export interface SessionDriver {
 
 const claudeDriver: SessionDriver = {
   format: Format.Claude,
-  resolve: (r, kind, p, signal) => resolveClaude(r, kind, p, signal),
-  stamp: (r, p, last, out) => claudeStamp(r, p, last, out),
-  search: (r, s, id) => searchClaude(r, s, id),
+  resolve: resolveClaudeStatus,
+  stamp: claudeStamp,
+  search: searchClaude,
   describe: async (_r, _id, openFile) => {
     const { fh } = await openFile();
     try {
@@ -74,17 +73,16 @@ const claudeDriver: SessionDriver = {
       await fh.close().catch(() => {});
     }
   },
-  subagents: (r, loc) => claudeSubagents(r, loc),
-  candidates: (r, p, signal) => claudeCandidates(r, p, signal),
+  subagents: claudeSubagents,
+  candidates: claudeCandidates,
 };
 
 const codexDriver: SessionDriver = {
   format: Format.Codex,
   incrementalMissSearch: true,
   cacheKeyExtra: (extraHomes) => (extraHomes?.length ? `|${extraHomes.join('\0')}` : ''),
-  resolve: (r, kind, p, signal) => resolveCodex(r, kind, p, signal),
-  resolveStatus: (r, kind, p, signal) => resolveCodexStatus(r, kind, p, signal),
-  stamp: (r, p, last, out) => codexStamp(r, p, last, out),
+  resolve: resolveCodexStatus,
+  stamp: codexStamp,
   search: (r, s, id, o) => searchCodex(r, s, id, o.now, o.full, o.extraHomes),
   describe: async (_r, _id, openFile) => {
     const { fh } = await openFile();
@@ -95,43 +93,42 @@ const codexDriver: SessionDriver = {
       await fh.close().catch(() => {});
     }
   },
-  subagents: (r, loc, id) => codexSubagents(r, loc, id),
-  candidates: (r, p, signal) => codexCandidates(r, p, signal),
+  subagents: codexSubagents,
+  candidates: codexCandidates,
 };
 
 const agyDriver: SessionDriver = {
   format: Format.Agy,
-  resolve: (r, kind, p, signal) => resolveAgy(r, kind, p, signal),
-  resolveStatus: (r, kind, p, signal) => resolveAgyStatus(r, kind, p, signal),
-  stamp: (r, p, last, out) => agyStamp(r, p, last, out),
-  search: (r, s, id) => searchAgy(r, s, id),
-  searchTranscript: (r, s, id) => searchAgyTranscript(r, s, id),
+  resolve: resolveAgyStatus,
+  stamp: agyStamp,
+  search: searchAgy,
+  searchTranscript: searchAgyTranscript,
   describe: async (r, id, _openFile, locate) => {
     const loc = await locate();
     return agyInfo(r, id, loc.file);
   },
-  candidates: (r, p, signal) => agyCandidates(r, p, signal),
+  candidates: agyCandidates,
 };
 
 const kimiDriver: SessionDriver = {
   format: Format.Kimi,
-  resolve: (r, kind, p, signal) => resolveKimi(r, kind, p, signal),
-  resolveStatus: (r, kind, p, signal) => resolveKimiStatus(r, kind, p, signal),
-  stamp: (r, p, last, out) => kimiStamp(r, p, last, out),
-  search: (r, s, id) => searchKimi(r, s, id),
+  resolve: resolveKimiStatus,
+  stamp: kimiStamp,
+  candidates: kimiCandidates,
+  search: searchKimi,
   describe: async (r, _id, _openFile, locate) => {
     const loc = await locate();
     return kimiInfo(r, loc);
   },
-  subagents: (r, loc) => kimiSubagents(r, loc),
+  subagents: kimiSubagents,
 };
 
 const grokDriver: SessionDriver = {
   format: Format.Grok,
-  resolve: (r, kind, p, signal) => resolveGrok(r, kind, p, signal),
-  resolveStatus: (r, kind, p, signal) => resolveGrokStatus(r, kind, p, signal),
-  stamp: (r, p, last, out) => grokStamp(r, p, last, out),
-  search: (r, s, id) => searchGrok(r, s, id),
+  resolve: resolveGrokStatus,
+  stamp: grokStamp,
+  candidates: grokCandidates,
+  search: searchGrok,
   describe: async (_r, _id, openFile) => {
     const { fh, loc } = await openFile();
     try {
@@ -144,10 +141,10 @@ const grokDriver: SessionDriver = {
 
 const openCodeDriver: SessionDriver = {
   format: Format.OpenCode,
-  resolve: (r, kind, p, signal) => resolveOpenCode(r, kind, p, signal),
-  resolveStatus: (r, kind, p, signal) => resolveOpenCodeStatus(r, kind, p, signal),
-  stamp: (r, p, last, out) => openCodeStamp(r, p, last, out),
-  search: (r, s, id) => searchOpenCode(r, s, id),
+  resolve: resolveOpenCodeStatus,
+  stamp: openCodeStamp,
+  candidates: openCodeCandidates,
+  search: searchOpenCode,
   describe: async (r, id, _openFile, locate) => {
     const loc = await locate();
     return openCodeInfo(r, id, loc.file);
@@ -160,6 +157,7 @@ export const SESSION_DRIVERS: ReadonlyMap<Format, SessionDriver> = new Map<Forma
   [Format.Agy, agyDriver],
   [Format.Kimi, kimiDriver],
   [Format.Grok, grokDriver],
+  [Format.Pi, piDriver],
   [Format.OpenCode, openCodeDriver],
 ]);
 

@@ -1,0 +1,313 @@
+/* lucide icons follow the font size of their button. */
+.lucide {
+  width: 1.15em;
+  height: 1.15em;
+  stroke-width: 1.75;
+  flex: none;
+  vertical-align: middle;
+}
+
+/* Buttons: secondary by default (a neutral fill), .primary for the one
+   emphasized action of a place (the accent), .ghost and .icon without a
+   fill. All are a control high. */
+button,
+.btn {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-3);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  min-height: var(--ctl);
+  cursor: pointer;
+  text-decoration: none;
+  line-height: calc(var(--ctl) - 2px);
+}
+/* Hover styles only where a pointer hovers: a touch screen leaves the last
+   tapped element in :hover, which would keep it lit. */
+@media (hover: hover) {
+  button:hover,
+  .btn:hover {
+    background: color-mix(in srgb, var(--fg) 8%, var(--bg-3));
+  }
+}
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg-dim);
+}
+@media (hover: hover) {
+  button.ghost:hover:not(:disabled) {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
+}
+button.sm,
+.btn.sm {
+  min-height: var(--ctl-sm);
+  line-height: calc(var(--ctl-sm) - 2px);
+  padding: 0 8px;
+  font-size: var(--fs-md);
+}
+button > .lucide,
+.btn > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* An icon button: a control square with an icon; .sm in rows and fields. */
+.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--ctl);
+  height: var(--ctl);
+  min-height: 0;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--fg-dim);
+  cursor: pointer;
+  line-height: 1;
+}
+.icon .lucide,
+button.icon > .lucide {
+  width: var(--ic);
+  height: var(--ic);
+}
+.icon.sm {
+  min-width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  padding: 0 2px;
+}
+.icon.sm .lucide,
+button.icon.sm > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+@media (hover: hover) {
+  .icon:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
+}
+/* A toggle among icon buttons that is on. */
+.icon.on,
+.icon[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+/* Fields: a control high, the accent on focus. */
+select,
+.input,
+.settings-input,
+.inline-edit {
+  font: inherit;
+  color: var(--fg);
+  background: var(--field);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  padding: 0 6px;
+  min-height: var(--ctl);
+  outline: none;
+}
+textarea.input {
+  padding: 4px 6px;
+  line-height: 1.45;
+}
+/* Editable fields always allow text selection, even inside user-select: none chrome. */
+input,
+textarea,
+[contenteditable]:not([contenteditable='false']) {
+  -webkit-user-select: text;
+  user-select: text;
+}
+select:focus-visible,
+.input:focus,
+.settings-input:focus,
+.inline-edit:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+.input::placeholder {
+  color: var(--fg-mute);
+}
+/* A count or a short state beside a title: .badge is filled with the
+   accent (it asks for attention), .tag only outlined. */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.4em;
+  height: 1.4em;
+  padding: 0 0.45em;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 1.55em;
+  padding: 0 0.5em;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+/* A toolbar row: a pane's header, a panel's tools, an editor's bar. */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  min-width: 0;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 10px;
+  font-size: var(--fs-md);
+}
+/* A collapsible group of a panel (changes, history, variables): a row
+   with a caret, an upper-case title, its count and its actions. */
+.section-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: var(--h-row);
+  padding: 0 4px 0 4px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  cursor: pointer;
+  user-select: none;
+}
+@media (hover: hover) {
+  .section-head:hover {
+    color: var(--fg);
+  }
+}
+.section-head .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.section-head .section-actions {
+  margin-left: auto;
+  display: flex;
+  visibility: hidden;
+}
+.section-head:focus-within .section-actions {
+  visibility: visible;
+}
+@media (hover: hover) {
+  .section-head:hover .section-actions {
+    visibility: visible;
+  }
+}
+@media (hover: none) {
+  .section-head .section-actions {
+    visibility: visible;
+  }
+}
+
+/* A note in a panel or a form: info is plain, .warning and .error have a
+   bar of their color. */
+.callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+.callout > .lucide {
+  flex: none;
+  margin-top: 1px;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+.callout.warning {
+  box-shadow: inset 3px 0 0 var(--warning);
+}
+.callout.warning > .lucide {
+  color: var(--warning);
+}
+.callout.error {
+  box-shadow: inset 3px 0 0 var(--error);
+}
+.callout.error > .lucide {
+  color: var(--error);
+}
+/* A panel's empty or unavailable state: centered, an icon, a line, an action. */
+.empty-note {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+.empty-note > .lucide {
+  width: 1.85rem;
+  height: 1.85rem;
+  color: var(--fg-mute);
+  stroke-width: 1.5;
+}
+
+.muted {
+  color: var(--fg-dim);
+}
+.small {
+  font-size: var(--fs-sm);
+}
+.mono {
+  font-family: var(--mono);
+}
+.pad {
+  padding: 8px 12px;
+}
+.spacer {
+  flex: 1;
+}
+.row {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ellipsis2 {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-all;
+}
+.error {
+  color: var(--error);
+}

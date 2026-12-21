@@ -4,20 +4,9 @@
 // the agents plugin; the AI usage feature and the chat host read the
 // transcripts it locates) share this.
 //
-// resolve maps a terminal's foreground program (its pid, command line and
-// directory, as the terminal core reports them) to the id of its agent's
-// session, trying in order the command line (each kind's resume and
-// session arguments: claude.ts, codex.ts, agy.ts, kimi.ts, grok.ts,
-// opencode.ts), Claude Code's record of its
-// process (<claude dir>/sessions/<pid>.json), the files the process holds
-// open (Codex's rollouts and thread-writer-locks, Antigravity's presence
-// locks: Linux's /proc, macOS's libproc), the only session of the
-// directory made since the process started, and, as a guess, the newest
-// transcript of the directory written since then (one driver per format,
-// driver.ts); resolveStatus says how sure that is, and candidates.ts lists
-// the sessions a user may choose from. stamp is a cheap fingerprint of
-// what resolve reads, so a caller polls with a few stats and resolves
-// again on a change (Claude Code's /clear rewrites its record).
+// Resolution ranks process evidence before directory heuristics. Only a
+// confirmed result opens a preview. Keep the sessions seen during a scan so
+// a later root session can invalidate a manual choice.
 //
 // locate maps a session id to its transcript. The id is the only thing a
 // browser names: it must be a lower-case UUID (or OpenCode's ses_ id, for
@@ -36,12 +25,13 @@ import { createHash } from 'node:crypto';
 import { stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId, validSessionIdFor } from '#shared/agents/kinds.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
-import { rolloutMeta, type RolloutMeta } from './codex.ts';
+import { rolloutMeta, type CachedRolloutMeta, type RolloutMeta } from './codex.ts';
 import { driverOf } from './driver.ts';
-import { Files, sameFile, type FileId } from './files.ts';
+import { sameFile, type FileId } from '#shared/host/regular.ts';
+import { Files } from './files.ts';
 import { systemProcs, type ProcEntry, type ProcSource } from './procs.ts';
 import { ReadOnlySQLiteWorker } from './sqlworker.ts';
+import { sqliteStamp } from './version.ts';
 import {
   Format,
   LIMITS,
@@ -50,7 +40,6 @@ import {
   TIMING,
   clean,
   formatOf,
-  isUnambiguousSource,
   recordPid,
   samePath,
   uniq,
@@ -143,9 +132,8 @@ export class Resolver {
   /** A terminal's pid and the Claude Code record that last named its
    * session (stamp watches it). */
   private readonly records = new Map<number, string>();
-  /** Codex rollouts' first lines by path: a first line never changes once
-   * written. */
-  readonly metas = new Map<string, RolloutMeta>();
+  /** Codex rollouts' first lines by path, validated by file identity and header hash. */
+  readonly metas = new Map<string, CachedRolloutMeta>();
   /** locate's answers, checked again on use. */
   private readonly located = new Map<string, Location>();
   /** locate's misses, by format and id. */
@@ -173,41 +161,15 @@ export class Resolver {
     this.dbWorker = null;
   }
 
-  /** The session of the agent of kind that p runs; null when none is known
-   * (yet: Codex writes no file before the first prompt, and a caller tries
-   * again when stamp changes). */
-  async resolve(kind: string, p: Proc, signal: AbortSignal = new AbortController().signal): Promise<Found | null> {
-    const driver = driverOf(formatOf(kind));
-    return driver ? driver.resolve(this, kind, p, signal) : null;
-  }
-
-  /** Strict ambiguity-aware resolution for terminal transcript previews:
-   * returns 'resolved' ONLY when the session can be unambiguously identified
-   * (argv, pid, fd, start, hook), 'ambiguous' when multiple sessions or peer
-   * terminals compete in p.cwd without PID/argv/FD disambiguation, and 'none'
-   * when no session exists yet. */
   async resolveStatus(kind: string, p: Proc, signal: AbortSignal = new AbortController().signal): Promise<ResolutionResult> {
     const driver = driverOf(formatOf(kind));
-    if (!driver) return { status: 'none', found: null };
-    if (driver.resolveStatus) return driver.resolveStatus(this, kind, p, signal);
-    const found = await driver.resolve(this, kind, p, signal);
-    if (found) {
-      if (isUnambiguousSource(found.source)) return { status: 'resolved', found };
-      if (found.source === SessionFrom.Guess || found.source === SessionFrom.Ambiguous) {
-        return { status: 'ambiguous', found: null, reason: 'multiple_sessions' };
-      }
-      return { status: 'none', found: null };
-    }
-    if (p.pid > 0 && p.cwd !== '' && this.peers(kind, p.cwd) > 0) {
-      return { status: 'ambiguous', found: null, reason: 'peers' };
-    }
-    return { status: 'none', found: null };
+    return driver ? driver.resolve(this, kind, p, signal) : { status: 'none', found: null };
   }
 
   /** Something cheap that changes when resolve's answer may have changed
    * (the mtime and size of Claude Code's <pid>.json and of its sessions
    * directory; for Codex the newest rollout's name in the dated
-   * directories resolve reads, and its mtime when last is a guess; for
+   * directories the driver reads; for
    * Antigravity its summary index and conversations directory); "" for a
    * kind without sessions. */
   async stamp(kind: string, p: Proc, last: Found): Promise<string> {
@@ -276,6 +238,27 @@ export class Resolver {
       id,
       () => this.open(f, id),
       () => this.locateIn(f, id),
+    );
+  }
+
+  /** Recheck all storage roots for a choice or launch, bypassing preview
+   * caches. A directory match by itself cannot distinguish duplicate IDs. */
+  async verifySession(kind: string, id: string): Promise<Info> {
+    const driver = driverOf(this.check(kind, id));
+    if (!driver) throw new SessionError('unknown_kind');
+    const search = new Search(true);
+    await driver.search(this, search, id, { now: this.now(), full: true });
+    const loc = search.best;
+    if (!loc) throw new SessionError(search.compressed ? 'compressed' : 'not_found');
+    return driver.describe(
+      this,
+      id,
+      async () => {
+        const fh = await this.files.openAs(loc.file, loc.id);
+        if (!fh) throw new SessionError('not_found');
+        return { fh, loc };
+      },
+      async () => loc,
     );
   }
 
@@ -448,6 +431,10 @@ export class Resolver {
     const h = this.home();
     return uniq(this.expand(this.getenv('GROK_HOME'), h), under(h, '.grok'));
   }
+  piDir(): string {
+    const h = this.home();
+    return this.expand(this.getenv('PI_CODING_AGENT_DIR'), h) || under(h, '.pi/agent');
+  }
 
   /** The agent's user's OpenCode data directories: $XDG_DATA_HOME/opencode, ~/.local/share/opencode. */
   openCodeDirs(): string[] {
@@ -518,7 +505,7 @@ export class Resolver {
   /** The session Claude Code's record of process pid names (<pid>.json;
    * the <pid>.<hex>.key beside it is never read): when the record is a
    * file of the user's own in a directory no one else may write, is of
-   * that pid, names a session id and, when the process's start is known,
+   * that pid, names a session id and its live process
    * has a numeric startedAt within recordSlackMs of it (a pid reused by
    * another process has an old record, and a record without the time
    * proves nothing). null otherwise. */
@@ -539,10 +526,9 @@ export class Resolver {
     const r = rec as Record<string, unknown>;
     if (r.pid !== pid || typeof r.sessionId !== 'string' || !validSessionId(r.sessionId)) return null;
     const start = await this.startOf(pid);
-    if (start !== null) {
-      const ms = r.startedAt;
-      if (typeof ms !== 'number' || ms <= 0 || ms > 1e15 || Math.abs(start - Math.trunc(ms)) > TIMING.recordSlackMs) return null;
-    }
+    if (start === null) return null;
+    const ms = r.startedAt;
+    if (typeof ms !== 'number' || ms <= 0 || ms > 1e15 || Math.abs(start - Math.trunc(ms)) > TIMING.recordSlackMs) return null;
     return r.sessionId;
   }
 
@@ -566,13 +552,27 @@ export class Resolver {
     return rolloutMeta(this, file);
   }
 
-  /** Writes p's mtime and size, or that it is missing, to out. */
+  /** Writes p's full stat fingerprint (dev, ino, birthtimeNs, mtimeNs, ctimeNs, size),
+   * or that it is missing, to out. */
   async stampFile(out: string[], p: string): Promise<void> {
     try {
       const st = await stat(p, { bigint: true });
-      out.push(`${p}\0${st.mtimeNs}\0${st.size}\n`);
+      out.push(`${p}\0${st.dev}\0${st.ino}\0${st.birthtimeNs}\0${st.mtimeNs}\0${st.ctimeNs}\0${st.size}\n`);
     } catch {
       out.push(`${p}\0-\n`);
+    }
+  }
+
+  /** Writes a SQLite database's header + WAL/SHM/journal stamp to out,
+   * falling back to stat stamps when the database does not exist yet. */
+  async stampSqlite(out: string[], p: string): Promise<void> {
+    try {
+      const s = await sqliteStamp(p, this.files.uid);
+      out.push(`${p}\0sqlite\0${s.stamp}\n`);
+    } catch {
+      await this.stampFile(out, p);
+      await this.stampFile(out, p + '-wal');
+      await this.stampFile(out, p + '-shm');
     }
   }
 }

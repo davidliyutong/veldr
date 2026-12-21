@@ -1,31 +1,46 @@
-// The hub-side tests: those `pnpm -C backend test:hub` runs, also on
-// Windows (backend/tsconfig.node.json's layout: shared/agents, shared/lib,
-// shared/proto, kernel, hosts/common, hosts/desktop, and every feature's
-// tests but its machine side's). Paths relative to the backend, with `/`.
-import { readdirSync } from 'node:fs';
-import { join, relative } from 'node:path';
+// All entry points discover the same plugin tests. Paths are repository
+// relative until the runner switches to backend/ to load its Bun preload.
+import { join, posix } from 'node:path';
 
-const SKIP_DIRS = new Set(['node_modules', 'testdata', 'machine']);
-const SKIP_FILES = new Set(['machine.test.ts', 'integration.test.ts']);
+const hubRoots = ['shared/agents', 'shared/host', 'shared/lib', 'shared/proto', 'kernel', 'hosts/common', 'hosts/desktop'];
 
-function walkTests(dir: string, skipMachine: boolean): string[] {
-  const out: string[] = [];
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    if (e.name === 'node_modules' || e.name === 'testdata') continue;
-    if (skipMachine && SKIP_DIRS.has(e.name)) continue;
-    const p = join(dir, e.name);
-    if (e.isDirectory()) out.push(...walkTests(p, skipMachine));
-    else if (e.isFile() && e.name.endsWith('.test.ts') && (!skipMachine || !SKIP_FILES.has(e.name))) out.push(p);
-  }
-  return out;
+function tests(root: string, pattern: string, suffix = 'ts') {
+  return [...new Bun.Glob(pattern + '/**/*.test.' + suffix).scanSync({ cwd: root })]
+    .map((path) => path.replaceAll('\\', '/'))
+    .filter((path) => !/(?:^|\/)(?:node_modules|dist)\//.test(path));
 }
 
-/** The hub-side test files below root (the backend), sorted. */
-export function hubTestFiles(root: string): string[] {
-  const files: string[] = [];
-  for (const sub of ['shared/agents', 'shared/lib', 'shared/proto', 'kernel', 'hosts/common', 'hosts/desktop']) {
-    for (const f of walkTests(join(root, sub), false)) files.push(relative(root, f).replaceAll('\\', '/'));
-  }
-  for (const f of walkTests(join(root, 'features'), true)) files.push(relative(root, f).replaceAll('\\', '/'));
-  return files.sort();
+function pluginDir(id?: string) {
+  if (id !== undefined && !/^[a-z][a-z0-9]*$/.test(id)) throw new Error('Invalid plugin id: ' + id);
+  return 'plugins/' + (id ?? '*') + '/';
 }
+
+export function pluginUiTestFiles(root: string, id: string) {
+  return tests(root, pluginDir(id) + 'ui/__tests__', '{ts,tsx}').sort();
+}
+
+export function pluginDesktopTestFiles(root: string, id: string) {
+  return tests(root, pluginDir(id) + 'desktop/__tests__', '{ts,tsx}').sort();
+}
+
+export function pluginTestFiles(root: string, id?: string, hubOnly = false) {
+  const dir = pluginDir(id);
+  return (
+    hubOnly
+      ? tests(root, dir + 'hub/__tests__')
+      : [...tests(root, dir + '{hub,machine,shared,scripts}/__tests__'), ...tests(root, dir + 'tests')]
+  ).sort();
+}
+
+export function backendTestFiles(backend: string, hubOnly = false, id?: string) {
+  const core =
+    id !== undefined
+      ? []
+      : hubOnly
+        ? hubRoots.flatMap((dir) => tests(backend, dir)).filter((file) => !file.includes('/testdata/'))
+        : tests(backend, '{hosts,kernel,machine,scripts,shared}');
+  const plugins = pluginTestFiles(join(backend, '..'), id, hubOnly).map((file) => posix.join('..', file));
+  return [...core, ...plugins].sort();
+}
+
+export const hubTestFiles = (backend: string) => backendTestFiles(backend, true);

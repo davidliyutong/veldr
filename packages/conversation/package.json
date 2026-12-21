@@ -1,0 +1,30 @@
+{
+  "name": "@workspace/conversation",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./model": "./src/model.ts",
+    "./source": "./src/source.ts",
+    "./chatSourceCore": "./src/chatSourceCore.ts",
+    "./detachedSnapshots": "./src/detachedSnapshots.ts",
+    "./chatProtocol": "./src/chatProtocol.ts",
+    "./chatRevisions": "./src/chatRevisions.ts",
+    "./scrollState": "./src/scrollState.ts",
+    "./wire": "./src/wire.ts",
+    "./inputHistory": "./src/inputHistory.ts",
+    "./drafts": "./src/drafts.ts",
+    "./attach": "./src/attach.ts",
+    "./testing/fakeSource": "./__tests__/fakeSource.ts"
+  },
+  "dependencies": {
+    "@workspace/client-core": "link:../client-core",
+    "@workspace/hub-contract": "link:../hub-contract"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  },
+  "packageManager": "pnpm@12.8.1"
+}

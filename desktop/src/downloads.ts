@@ -1,40 +1,27 @@
-// Where the app's windows saved what they downloaded from machines
-// (web/src/download.ts, docs/features/06-quick-look-and-files.md), so the
-// downloads panel can show a file in the system's file manager or open it.
-//
-// Each `will-download` of an app window's session (the built-in hub's, or a
-// paired hub's) whose address is that window's own origin and the hub's
-// download route (`/api/m/<machine>/download?...&dl=<id>`) is recorded under
-// its download id, with the path the browser saved it at once the download
-// completes; a download cancelled or broken off is not kept. The page asks
-// by id only, never with a path, and only about downloads of the hub its
-// window shows: the shell opens or shows nothing it did not record itself.
-// Opening runs no program: a file of a program's type, or one marked
-// executable, is shown in the file manager instead.
-//
-// What is recorded (the hub, the id, the path, when) is kept in a file of
-// the app's data (0600), the last MAX_RECORDS; a paired hub's records go
-// with the hub.
-
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+// @state desktop-downloads | Desktop profile, Hub and download id | completed download, hub removal or external file changes | retain verified paths from the current document | evict oldest records and forget removed hubs only from a complete unchanged file | Desktop saved download locations
+// Only the shell knows the save path. A window can ask about a download
+// of its Hub by id. Show executable files in the file manager instead of
+// running them.
+import { statSync } from 'node:fs';
+import { DOWNLOAD_ID_RE } from '@workspace/desktop-contract/contract/downloads';
+import { isValidHubId } from './policy';
+import { privateRecords, type RecordStore } from './privateRecords';
 
 export interface DownloadItemLike {
   getURL(): string;
   getSavePath(): string;
   once(event: 'done', listener: (event: unknown, state: 'completed' | 'cancelled' | 'interrupted') => void): unknown;
+  canResume?(): boolean;
+  resume?(): void;
 }
 
 /** The file system and the system's shell, as the records use them. */
-export interface DownloadsHost {
+export interface DownloadsHost extends RecordStore<DownloadRecord> {
   /** The file's kind, undefined when nothing is there. */
   stat(path: string): { file: boolean; executable: boolean } | undefined;
   showItemInFolder(path: string): void;
   /** Resolves with the system's error, '' when it opened. */
   openPath(path: string): Promise<string>;
-  /** The saved records' text, undefined when there are none. */
-  read(): string | undefined;
-  write(text: string): void;
   now(): number;
 }
 
@@ -47,9 +34,9 @@ export interface DownloadRecord {
 
 /** How many downloads are remembered, across hubs (the page keeps fewer). */
 export const MAX_RECORDS = 200;
+/** Maximum in-progress or interrupted DownloadItems retained for in-place resume. */
+const MAX_LIVE = 64;
 
-/** A download id as the page makes them (web/src/host/contract/downloads.ts). */
-const ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const ROUTE_RE = /^\/api\/m\/[^/]+\/download$/;
 
 /** Types of file that run something when opened: shown, never opened. */
@@ -85,11 +72,16 @@ export function downloadIdOf(url: string, origin: string): string | undefined {
   }
   if (u.origin !== origin || !ROUTE_RE.test(u.pathname)) return undefined;
   const id = u.searchParams.get('dl');
-  return id && ID_RE.test(id) ? id : undefined;
+  return id && DOWNLOAD_ID_RE.test(id) ? id : undefined;
 }
+
+type TrackedDownload = { phase: 'active'; item?: DownloadItemLike } | { phase: 'interrupted'; item: DownloadItemLike; watch: () => void };
 
 export class DownloadRecords {
   private records: DownloadRecord[] | undefined;
+  /** In-progress or interrupted Electron DownloadItems keyed by `${hub}\0${id}`
+   * so the page can call downloads.resume(id) without restarting from byte 0. */
+  private readonly tracked = new Map<string, TrackedDownload>();
 
   constructor(
     private readonly host: DownloadsHost,
@@ -101,11 +93,56 @@ export class DownloadRecords {
   track(hub: string, origin: string, item: DownloadItemLike): void {
     const id = downloadIdOf(item.getURL(), origin);
     if (!id) return;
-    item.once('done', (_ev, state) => {
-      const path = item.getSavePath();
-      if (state !== 'completed' || !path) return;
-      this.put({ hub, id, path, at: this.host.now() });
-    });
+    const key = `${hub}\0${id}`;
+    // An absent entry was completed, cancelled, replaced or retired. A
+    // delayed event must not recreate it after its successor completed.
+    const watch = () => {
+      const entry: TrackedDownload = { item, phase: 'active' };
+      this.tracked.set(key, entry);
+      item.once('done', (_ev, state) => {
+        if (this.tracked.get(key) !== entry) return;
+        if (state === 'interrupted' && entry.item?.canResume?.()) {
+          this.tracked.set(key, { item, phase: 'interrupted', watch });
+          return;
+        }
+        this.tracked.delete(key);
+        if (state !== 'completed') return;
+        const path = item.getSavePath();
+        if (path) this.put({ hub, id, path, at: this.host.now() });
+      });
+    };
+    this.tracked.delete(key);
+    if (this.tracked.size >= MAX_RECORDS) this.tracked.delete(this.tracked.keys().next().value!);
+    watch();
+    // Keep native handles only for the latest MAX_LIVE items. A running
+    // download can still finish later, so retain its identity for the
+    // record, without keeping its item or enabling resume.
+    if (this.tracked.size > MAX_LIVE) {
+      const [oldKey, old] = [...this.tracked][this.tracked.size - MAX_LIVE - 1];
+      if (old.phase === 'interrupted') this.tracked.delete(oldKey);
+      else delete old.item;
+    }
+  }
+
+  /** A resumable interruption can consume Electron's one-shot done listener.
+   * Rearm it only then, before asking Chromium to resume. */
+  resume(hub: string, id: string): 'resumed' | 'not_resumable' | 'unknown' {
+    const key = `${hub}\0${id}`;
+    const entry = this.tracked.get(key);
+    if (!entry?.item) return 'unknown';
+    const { item } = entry;
+    if (!item.canResume?.() || !item.resume) {
+      if (entry.phase === 'interrupted') this.tracked.delete(key);
+      return 'not_resumable';
+    }
+    try {
+      if (entry.phase === 'interrupted') entry.watch();
+      item.resume();
+      return 'resumed';
+    } catch {
+      if (this.tracked.get(key)?.item === item) this.tracked.delete(key);
+      return 'not_resumable';
+    }
   }
 
   /** The downloads of `ids` recorded for `hub` whose file is still there. */
@@ -144,6 +181,10 @@ export class DownloadRecords {
 
   /** Forgets a paired hub's downloads (the hub was removed). */
   forgetHub(hub: string): void {
+    const prefix = `${hub}\0`;
+    for (const key of this.tracked.keys()) {
+      if (key.startsWith(prefix)) this.tracked.delete(key);
+    }
     const list = this.list();
     const kept = list.filter((r) => r.hub !== hub);
     if (kept.length === list.length) return;
@@ -168,41 +209,36 @@ export class DownloadRecords {
 
   private list(): DownloadRecord[] {
     if (this.records) return this.records;
-    this.records = parseRecords(this.host.read()).slice(-this.max);
+    this.records = this.host.load(this.max);
     return this.records;
   }
 
   private save(): void {
     try {
-      this.host.write(JSON.stringify({ v: 1, records: this.records ?? [] }));
+      this.host.save(this.list());
     } catch {
       // Kept in memory for this run; the next save tries again.
     }
   }
 }
 
-/** The records of the saved file's text; anything malformed is dropped. */
-export function parseRecords(text: string | undefined): DownloadRecord[] {
-  if (!text) return [];
-  let v: unknown;
-  try {
-    v = JSON.parse(text);
-  } catch {
-    return [];
+function downloads(value: unknown, limit = MAX_RECORDS): DownloadRecord[] {
+  const doc = value as { v?: unknown; records?: unknown } | null;
+  if (doc?.v !== 1 || !Array.isArray(doc.records)) return [];
+  const records: DownloadRecord[] = [];
+  const seen = new Set<string>();
+  for (let i = doc.records.length - 1; i >= 0 && records.length < limit; i--) {
+    const row = doc.records[i];
+    if (!row || typeof row !== 'object') continue;
+    const { hub, id, path, at } = row as Partial<DownloadRecord>;
+    if (!isValidHubId(hub) || typeof id !== 'string' || !DOWNLOAD_ID_RE.test(id)) continue;
+    if (typeof path !== 'string' || !path || path.includes('\0') || typeof at !== 'number' || !Number.isFinite(at)) continue;
+    const key = `${hub}\0${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    records.push({ hub, id, path, at });
   }
-  const list = v && typeof v === 'object' ? (v as { records?: unknown }).records : undefined;
-  if (!Array.isArray(list)) return [];
-  return list.filter(
-    (r): r is DownloadRecord =>
-      !!r &&
-      typeof r === 'object' &&
-      typeof r.hub === 'string' &&
-      typeof r.id === 'string' &&
-      ID_RE.test(r.id) &&
-      typeof r.path === 'string' &&
-      r.path !== '' &&
-      typeof r.at === 'number',
-  );
+  return records.reverse();
 }
 
 /** The host of the records on this computer: `file` keeps them (0600, in
@@ -226,19 +262,7 @@ export function fileDownloadsHost(
     },
     showItemInFolder: (path) => shell.showItemInFolder(path),
     openPath: (path) => shell.openPath(path),
-    read() {
-      try {
-        return readFileSync(file, 'utf8');
-      } catch {
-        return undefined;
-      }
-    },
-    write(text) {
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      const tmp = join(dirname(file), `.downloads.${process.pid}.tmp`);
-      writeFileSync(tmp, text, { mode: 0o600 });
-      renameSync(tmp, file);
-    },
+    ...privateRecords(file, 8 << 20, downloads, (records) => ({ v: 1, records })),
     now: () => Date.now(),
   };
 }

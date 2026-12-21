@@ -77,27 +77,30 @@ export function sshControlArgs(opts: Pick<SshDialOptions, 'controlDir' | 'batch'
   return args;
 }
 
-/** Builds the remote POSIX shell script that runs `<slug> dial [--instance X]`. */
-export function remoteDialCommand(opts: Pick<SshDialOptions, 'bin' | 'instance'> = {}): string {
+/** Subcommand executed on the remote Hub over SSH (`dial` relay or `pair` registration). */
+export type RemoteHubSubcommand = 'dial' | 'pair';
+
+/** Builds the remote POSIX shell script that runs `<slug> <subcommand> [--instance X]`. */
+export function remoteHubCommand(subcommand: RemoteHubSubcommand, opts: Pick<SshDialOptions, 'bin' | 'instance'> = {}): string {
   const bin = opts.bin ?? HUB_BIN;
-  if (!bin || /[\0\r\n]/.test(bin)) throw new Error('invalid remote dial binary');
+  if (!bin || /[\0\r\n]/.test(bin)) throw new Error(`invalid remote ${subcommand} binary`);
   const instance = opts.instance ?? '';
   if (!validInstance(instance)) throw new Error(`invalid instance name: ${instance}`);
-  const cmd = instance ? `exec ${shQuote(bin)} dial --instance ${shQuote(instance)}` : `exec ${shQuote(bin)} dial`;
+  const cmd = instance ? `exec ${shQuote(bin)} ${subcommand} --instance ${shQuote(instance)}` : `exec ${shQuote(bin)} ${subcommand}`;
   return `${UNSET_FOREIGN_RUNTIME_VARS}; ${cmd}`;
 }
 
-/** Builds the complete argument list passed to `ssh`. `--` precedes target so
- * ssh never interprets a target starting with `-` as an option. */
-export function sshDialArgs(opts: SshDialOptions): string[] {
+/** Builds the complete argument list passed to `ssh` for `<slug> <subcommand> [--instance X]`.
+ * `--` precedes target so ssh never interprets a target starting with `-` as an option. */
+export function sshHubArgs(subcommand: RemoteHubSubcommand, opts: SshDialOptions): string[] {
   if (!opts.target || /[\0\r\n]/.test(opts.target)) throw new Error('invalid ssh target');
-  return ['-T', ...sshControlArgs(opts), '--', opts.target, remoteSh(remoteDialCommand(opts))];
+  return ['-T', ...sshControlArgs(opts), '--', opts.target, remoteSh(remoteHubCommand(subcommand, opts))];
 }
 
 /** Spawns system `ssh` running `<slug> dial [--instance X]` and wraps its
  * stdin/stdout as a single-pipe hublink L0 Transport. */
 export function sshTransport(opts: SshTransportOptions): SshTransport {
-  const args = sshDialArgs(opts);
+  const args = sshHubArgs('dial', opts);
   const proc = spawn(opts.sshBin ?? 'ssh', args, {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,

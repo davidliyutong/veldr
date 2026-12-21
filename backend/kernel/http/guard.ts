@@ -2,7 +2,6 @@
 //
 //   - Host/Origin checks for desktop windows and authenticated hublink
 //     sessions (DNS rebinding, cross-site WebSocket hijacking);
-//   - each request's level from the hub's grants (app.ts, ../access);
 //   - the audit log of security-relevant actions (../audit.ts).
 //
 // Requests reach a hub only from the desktop app's windows (over its stdio,

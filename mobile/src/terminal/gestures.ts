@@ -1,5 +1,5 @@
 // A finger on the terminal (the page's own handling of touches; a mouse's
-// stays the pane's, web/src/vt/pane/pointerController.ts):
+// stays the pane's, packages/terminal/src/vt/pane/pointerController.ts):
 //
 //   - a tap gives the terminal the keyboard (or ends a selection);
 //   - a drag moves the view over a terminal larger than the screen and

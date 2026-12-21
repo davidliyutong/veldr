@@ -3,7 +3,7 @@
 import type { Logger } from '#shared/lib/log.ts';
 import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtcProto.ts';
 import { RemoteErrorCode } from '../remote-types.ts';
-import { hubSignalingWsUrl, type CloudHttpClient } from './http.ts';
+import { openSignalSocket, signalingTicket, type CloudHttpClient } from '#shared/cloud/http.ts';
 import {
   REVOCATION_REASONS,
   WS_OPEN,
@@ -30,7 +30,7 @@ export interface CloudSignalingDeps {
   readonly getCreds: () => CloudCredentials | null;
   readonly getDesiredPublish: () => boolean;
   readonly setLastError: (err: RemoteErrorCode | undefined) => void;
-  readonly handlePublishError: (err: unknown) => void;
+  readonly handlePublishError: (err: unknown, token: string) => void;
   readonly onReconnectTick: (gen: number) => Promise<void>;
   readonly onTurnCredentials: (turn: TurnCredentials) => void;
   readonly onSignalingClosed: () => void;
@@ -43,31 +43,149 @@ export interface CloudSignalingDeps {
 
 const MAX_MISSED_PONGS = 2;
 
+/** Mutually exclusive lifecycle phases of a CloudSignalingClient. Each active
+ * phase owns at most one cancellable resource (AbortController, WebSocket,
+ * ping interval, or reconnect timer). Changed only through the explicit
+ * transition functions below. */
+export type SignalingState =
+  | { readonly phase: 'idle' }
+  | { readonly phase: 'fetching_ticket'; readonly gen: number; readonly abort: AbortController }
+  | { readonly phase: 'connecting'; readonly gen: number; readonly ws: CloudWebSocketLike }
+  | {
+      readonly phase: 'connected';
+      readonly gen: number;
+      readonly ws: CloudWebSocketLike;
+      readonly pingTimer: ReturnType<typeof setInterval>;
+      readonly missedPongs: number;
+    }
+  | {
+      readonly phase: 'reconnecting';
+      readonly gen: number;
+      readonly timer: ReturnType<typeof setTimeout>;
+      readonly attempts: number;
+    }
+  | { readonly phase: 'stopped' }
+  | { readonly phase: 'closed' };
+
+export type SignalingPhase = SignalingState['phase'];
+
+export function createSignalingState(): SignalingState {
+  return { phase: 'idle' };
+}
+
+function detachAndCloseSocket(ws: CloudWebSocketLike, code?: number, reason?: string): void {
+  ws.onopen = null;
+  ws.onmessage = null;
+  ws.onerror = null;
+  ws.onclose = null;
+  ws.close(code, reason);
+}
+
+/** Releases the exclusive resource owned by `state` before leaving its phase. */
+export function teardownSignalingPhase(state: SignalingState, closeCode?: number, closeReason?: string): void {
+  switch (state.phase) {
+    case 'idle':
+    case 'stopped':
+    case 'closed':
+      return;
+    case 'fetching_ticket':
+      state.abort.abort();
+      return;
+    case 'connecting':
+      detachAndCloseSocket(state.ws, closeCode, closeReason);
+      return;
+    case 'connected':
+      clearInterval(state.pingTimer);
+      detachAndCloseSocket(state.ws, closeCode, closeReason);
+      return;
+    case 'reconnecting':
+      clearTimeout(state.timer);
+      return;
+  }
+}
+
+export function transitionToIdle(state: SignalingState): SignalingState {
+  return state.phase === 'closed' ? state : { phase: 'idle' };
+}
+
+export function transitionToFetchingTicket(state: SignalingState, gen: number, abort: AbortController): SignalingState | undefined {
+  if (state.phase !== 'idle') return undefined;
+  return { phase: 'fetching_ticket', gen, abort };
+}
+
+export function transitionToConnecting(state: SignalingState, gen: number, ws: CloudWebSocketLike): SignalingState | undefined {
+  if (state.phase !== 'fetching_ticket' || state.gen !== gen) return undefined;
+  return { phase: 'connecting', gen, ws };
+}
+
+export function transitionToConnected(
+  state: SignalingState,
+  gen: number,
+  ws: CloudWebSocketLike,
+  pingTimer: ReturnType<typeof setInterval>,
+): SignalingState | undefined {
+  if (state.phase !== 'connecting' || state.gen !== gen || state.ws !== ws) return undefined;
+  return { phase: 'connected', gen, ws, pingTimer, missedPongs: 0 };
+}
+
+export function transitionRecordMissedPong(state: SignalingState): SignalingState {
+  if (state.phase !== 'connected') return state;
+  return { ...state, missedPongs: state.missedPongs + 1 };
+}
+
+export function transitionResetMissedPongs(state: SignalingState): SignalingState {
+  if (state.phase !== 'connected' || state.missedPongs === 0) return state;
+  return { ...state, missedPongs: 0 };
+}
+
+export function transitionToReconnecting(
+  state: SignalingState,
+  gen: number,
+  timer: ReturnType<typeof setTimeout>,
+  attempts: number,
+): SignalingState | undefined {
+  if (state.phase === 'stopped' || state.phase === 'closed') return undefined;
+  return { phase: 'reconnecting', gen, timer, attempts };
+}
+
+export function transitionToStopped(state: SignalingState): SignalingState {
+  return state.phase === 'closed' ? state : { phase: 'stopped' };
+}
+
+export function transitionToClosed(): SignalingState {
+  return { phase: 'closed' };
+}
+
 export class CloudSignalingClient {
   private readonly d: CloudSignalingDeps;
-  private connected = false;
+  private state: SignalingState = createSignalingState();
   private connectGen = 0;
   private reconnectAttempts = 0;
-  private missedPongs = 0;
-  private reconnectTimer?: ReturnType<typeof setTimeout>;
-  private pingTimer?: ReturnType<typeof setInterval>;
-  private ws?: CloudWebSocketLike;
   private readonly peers = new Map<string, SignalPeerInfo>();
 
   constructor(deps: CloudSignalingDeps) {
     this.d = deps;
   }
 
+  get phase(): SignalingPhase {
+    return this.state.phase;
+  }
+
   get isConnected(): boolean {
-    return this.connected;
+    return this.state.phase === 'connected';
   }
 
   get hasSocket(): boolean {
-    return Boolean(this.ws);
+    return this.state.phase === 'connecting' || this.state.phase === 'connected';
   }
 
   get hasSocketOrReconnect(): boolean {
-    return Boolean(this.ws || this.reconnectTimer);
+    return (
+      this.state.phase === 'fetching_ticket' ||
+      this.state.phase === 'connecting' ||
+      this.state.phase === 'connected' ||
+      this.state.phase === 'reconnecting'
+    );
   }
 
   getPeer(peerId: string): SignalPeerInfo | undefined {
@@ -75,50 +193,96 @@ export class CloudSignalingClient {
   }
 
   isCurrent(gen: number): boolean {
-    return gen === this.connectGen;
+    return this.state.phase !== 'closed' && this.state.phase !== 'stopped' && gen === this.connectGen;
+  }
+
+  private canRun(gen: number): boolean {
+    return (
+      this.state.phase !== 'closed' &&
+      this.state.phase !== 'stopped' &&
+      gen === this.connectGen &&
+      !this.d.isClosed() &&
+      this.d.getDesiredPublish() &&
+      Boolean(this.d.getCreds())
+    );
+  }
+
+  private leaveToIdle(closeCode?: number, closeReason?: string): void {
+    teardownSignalingPhase(this.state, closeCode, closeReason);
+    this.state = transitionToIdle(this.state);
   }
 
   resetForReconnect(): number {
     const gen = ++this.connectGen;
-    this.clearTimers();
-    this.closeSocket(1000, 'reconnect');
+    if (this.state.phase === 'closed' || this.d.isClosed()) {
+      teardownSignalingPhase(this.state, 1000, 'server_shutdown');
+      this.state = transitionToClosed();
+      return gen;
+    }
+    this.leaveToIdle(1000, 'reconnect');
     this.reconnectAttempts = 0;
     return gen;
   }
 
+  /** Temporarily stops signaling (e.g. publish disabled or Cloud URL changed),
+   * cancelling any pending ticket fetch, socket, ping timer, or reconnect timer.
+   * Can be restarted later via resetForReconnect(). */
   stop(code: number, reason: string): void {
     this.connectGen++;
-    this.clearTimers();
-    this.closeSocket(code, reason);
+    teardownSignalingPhase(this.state, code, reason);
+    this.state = transitionToStopped(this.state);
+    this.peers.clear();
+  }
+
+  /** Permanently shuts down signaling on Hub close: cancels all timers, ticket
+   * fetches, and sockets, and blocks any further reconnects or restarts. */
+  shutdown(code: number, reason: string): void {
+    this.connectGen++;
+    teardownSignalingPhase(this.state, code, reason);
+    this.state = transitionToClosed();
     this.peers.clear();
   }
 
   async connect(gen: number): Promise<void> {
     const url = this.d.getCloudUrl();
     const creds = this.d.getCreds();
-    if (gen !== this.connectGen || this.d.isClosed() || !url || !creds || !this.d.getDesiredPublish()) return;
+    if (!url || !creds || !this.canRun(gen)) return;
     const token = creds.token;
+
+    this.leaveToIdle(1000, 'reconnect');
+    const abort = new AbortController();
+    const fetching = transitionToFetchingTicket(this.state, gen, abort);
+    if (!fetching) return;
+    this.state = fetching;
+
+    const stillFetching = () =>
+      this.state.phase === 'fetching_ticket' &&
+      this.state.gen === gen &&
+      this.state.abort === abort &&
+      !abort.signal.aborted &&
+      !this.d.isClosed() &&
+      this.d.getCloudUrl() === url &&
+      this.d.getCreds()?.registrationId === creds.registrationId &&
+      this.d.getDesiredPublish();
 
     let ticketRes: {
       ticket?: unknown;
       turn?: unknown;
     };
     try {
-      ticketRes = await this.d.http.cloudJson(url, '/v1/signal/tickets', {
-        method: 'POST',
-        token,
-        body: { hubId: this.d.hubId, role: 'hub' },
-      });
+      ticketRes = await signalingTicket(this.d.http, { url, token }, this.d.hubId, abort.signal);
     } catch (e) {
-      if (gen !== this.connectGen || this.d.isClosed()) return;
-      this.d.handlePublishError(e);
-      if (this.d.getCreds() && this.d.getDesiredPublish()) this.scheduleReconnect(gen);
+      if (!stillFetching()) return;
+      this.state = transitionToIdle(this.state);
+      this.d.handlePublishError(e, token);
+      if (this.canRun(gen)) this.scheduleReconnect(gen);
       return;
     }
-    if (gen !== this.connectGen || this.d.isClosed()) return;
+    if (!stillFetching()) return;
 
     const ticket = typeof ticketRes.ticket === 'string' ? ticketRes.ticket : '';
     if (!ticket) {
+      this.state = transitionToIdle(this.state);
       this.d.setLastError(RemoteErrorCode.CloudUnreachable);
       this.d.onStateChange();
       this.scheduleReconnect(gen);
@@ -127,55 +291,59 @@ export class CloudSignalingClient {
 
     const turn = parseTurnCredentials(ticketRes.turn, this.d.now);
     if (turn) this.d.onTurnCredentials(turn);
+    if (!stillFetching()) return;
 
-    const wsUrl = hubSignalingWsUrl(url, this.d.hubId);
     let ws: CloudWebSocketLike;
     try {
-      ws = this.d.createWs(wsUrl, { headers: { 'X-Signaling-Ticket': ticket } });
-    } catch (e) {
-      this.d.logger(`cloud signaling socket: ${(e as Error).message}`);
+      ws = openSignalSocket(this.d.createWs, url, this.d.hubId, ticket);
+    } catch {
+      this.state = transitionToIdle(this.state);
+      this.d.logger('cloud signaling socket failed');
       this.d.setLastError(RemoteErrorCode.CloudUnreachable);
       this.d.onStateChange();
       this.scheduleReconnect(gen);
       return;
     }
 
-    this.ws = ws;
+    const connecting = transitionToConnecting(this.state, gen, ws);
+    if (!connecting) {
+      detachAndCloseSocket(ws, 1000, 'superseded');
+      return;
+    }
+    this.state = connecting;
 
     ws.onopen = () => {
-      if (gen !== this.connectGen || this.ws !== ws || this.d.isClosed()) return;
-      this.connected = true;
-      this.reconnectAttempts = 0;
-      this.d.setLastError(undefined);
-      this.startPingTimer(gen, ws);
-      this.d.onStateChange();
+      this.promoteConnected(gen, ws);
     };
 
     ws.onmessage = (ev) => {
-      if (gen !== this.connectGen || this.ws !== ws || this.d.isClosed()) return;
+      if (!this.isActiveSocket(gen, ws) || this.d.isClosed()) return;
       let text: string;
       if (typeof ev.data === 'string') text = ev.data;
       else if (ev.data instanceof Uint8Array) text = Buffer.from(ev.data).toString('utf8');
       else text = Buffer.from(ev.data).toString('utf8');
-      this.handleMessage(text);
+      this.handleMessage(gen, ws, text);
     };
 
     ws.onerror = () => {
-      if (gen !== this.connectGen || this.ws !== ws || this.d.isClosed()) return;
+      if (!this.isActiveSocket(gen, ws) || this.d.isClosed()) return;
       this.d.setLastError(RemoteErrorCode.CloudUnreachable);
     };
 
     ws.onclose = (ev) => {
-      if (gen !== this.connectGen || this.ws !== ws) return;
-      this.ws = undefined;
-      this.clearPingTimer();
-      const wasConnected = this.connected;
-      this.connected = false;
+      if (!this.isActiveSocket(gen, ws)) return;
+      const wasConnected = this.state.phase === 'connected';
+      if (this.state.phase === 'connected') clearInterval(this.state.pingTimer);
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      this.state = transitionToIdle(this.state);
       this.peers.clear();
       // Abort negotiating sessions that have not opened DataChannels yet; keep already-open P2P sessions alive.
       this.d.onSignalingClosed();
       if (wasConnected) this.d.onStateChange();
-      if (!this.d.isClosed() && this.d.getDesiredPublish() && this.d.getCreds()) {
+      if (this.canRun(gen)) {
         if (ev?.reason && REVOCATION_REASONS.has(ev.reason)) {
           this.d.setLastError(RemoteErrorCode.CloudAuthExpired);
           this.d.onStateChange();
@@ -187,21 +355,29 @@ export class CloudSignalingClient {
   }
 
   scheduleReconnect(gen: number): void {
-    if (gen !== this.connectGen || this.d.isClosed() || !this.d.getDesiredPublish() || !this.d.getCreds()) return;
-    if (this.reconnectTimer !== undefined) clearTimeout(this.reconnectTimer);
+    if (!this.canRun(gen)) return;
+    this.leaveToIdle();
     const delay = Math.min(this.d.reconnectMaxMs, this.d.reconnectBaseMs * 2 ** Math.min(this.reconnectAttempts, 10));
     this.reconnectAttempts++;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined;
-      if (gen !== this.connectGen || this.d.isClosed() || !this.d.getDesiredPublish() || !this.d.getCreds()) return;
+    const timer = setTimeout(() => {
+      if (this.state.phase !== 'reconnecting' || this.state.gen !== gen || this.state.timer !== timer) return;
+      this.state = transitionToIdle(this.state);
+      if (!this.canRun(gen)) return;
       void this.d.onReconnectTick(gen);
     }, delay);
-    (this.reconnectTimer as { unref?: () => void }).unref?.();
+    (timer as { unref?: () => void }).unref?.();
+    const next = transitionToReconnecting(this.state, gen, timer, this.reconnectAttempts);
+    if (!next) {
+      clearTimeout(timer);
+      return;
+    }
+    this.state = next;
   }
 
   send(payload: Record<string, unknown>): void {
-    const ws = this.ws;
-    if (!ws || ws.readyState !== WS_OPEN) return;
+    if (this.state.phase !== 'connecting' && this.state.phase !== 'connected') return;
+    const ws = this.state.ws;
+    if (ws.readyState !== WS_OPEN) return;
     try {
       ws.send(JSON.stringify(payload));
     } catch {
@@ -209,15 +385,33 @@ export class CloudSignalingClient {
     }
   }
 
-  private startPingTimer(gen: number, ws: CloudWebSocketLike): void {
-    this.clearPingTimer();
-    this.missedPongs = 0;
-    this.pingTimer = setInterval(() => {
-      if (gen !== this.connectGen || this.ws !== ws || this.d.isClosed()) return;
-      if (this.missedPongs >= MAX_MISSED_PONGS) {
-        this.d.logger(`cloud signaling pong timeout after ${this.missedPongs} missed pongs; reconnecting`);
-        this.clearPingTimer();
-        this.closeSocket(4002, 'pong_timeout');
+  private isActiveSocket(gen: number, ws: CloudWebSocketLike): boolean {
+    return (this.state.phase === 'connecting' || this.state.phase === 'connected') && this.state.gen === gen && this.state.ws === ws;
+  }
+
+  private promoteConnected(gen: number, ws: CloudWebSocketLike): void {
+    if (this.state.phase !== 'connecting' || this.state.gen !== gen || this.state.ws !== ws || this.d.isClosed()) return;
+    const pingTimer = this.createPingTimer(gen, ws);
+    const next = transitionToConnected(this.state, gen, ws, pingTimer);
+    if (!next) {
+      clearInterval(pingTimer);
+      return;
+    }
+    this.state = next;
+    this.reconnectAttempts = 0;
+    this.d.setLastError(undefined);
+    this.d.onStateChange();
+  }
+
+  private createPingTimer(gen: number, ws: CloudWebSocketLike): ReturnType<typeof setInterval> {
+    const pingTimer = setInterval(() => {
+      if (this.state.phase !== 'connected' || this.state.gen !== gen || this.state.ws !== ws || this.d.isClosed()) {
+        clearInterval(pingTimer);
+        return;
+      }
+      if (this.state.missedPongs >= MAX_MISSED_PONGS) {
+        this.d.logger(`cloud signaling pong timeout after ${this.state.missedPongs} missed pongs; reconnecting`);
+        this.leaveToIdle(4002, 'pong_timeout');
         this.peers.clear();
         this.d.onSignalingClosed();
         this.d.setLastError(RemoteErrorCode.CloudUnreachable);
@@ -225,40 +419,14 @@ export class CloudSignalingClient {
         this.scheduleReconnect(gen);
         return;
       }
-      this.missedPongs++;
+      this.state = transitionRecordMissedPong(this.state);
       this.send({ type: 'ping', ts: this.d.now() });
     }, this.d.pingIntervalMs);
-    (this.pingTimer as { unref?: () => void }).unref?.();
+    (pingTimer as { unref?: () => void }).unref?.();
+    return pingTimer;
   }
 
-  private clearPingTimer(): void {
-    if (this.pingTimer !== undefined) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = undefined;
-    }
-  }
-
-  private clearTimers(): void {
-    this.clearPingTimer();
-    if (this.reconnectTimer !== undefined) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
-  }
-
-  private closeSocket(code?: number, reason?: string): void {
-    const ws = this.ws;
-    this.ws = undefined;
-    this.connected = false;
-    if (!ws) return;
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onerror = null;
-    ws.onclose = null;
-    ws.close(code, reason);
-  }
-
-  private handleMessage(raw: string): void {
+  private handleMessage(gen: number, ws: CloudWebSocketLike, raw: string): void {
     let msg: unknown;
     try {
       msg = JSON.parse(raw);
@@ -266,15 +434,11 @@ export class CloudSignalingClient {
       return;
     }
     if (!isRecord(msg) || typeof msg.type !== 'string') return;
-    this.missedPongs = 0;
+    this.state = transitionResetMissedPongs(this.state);
 
     switch (msg.type) {
       case 'welcome': {
-        if (!this.connected) {
-          this.connected = true;
-          this.d.setLastError(undefined);
-          this.d.onStateChange();
-        }
+        this.promoteConnected(gen, ws);
         return;
       }
       case 'pong':
@@ -331,9 +495,7 @@ export class CloudSignalingClient {
         return;
       }
       case 'error': {
-        const code = typeof msg.code === 'string' ? msg.code : 'unknown';
-        const text = typeof msg.message === 'string' ? msg.message : '';
-        this.d.logger(`cloud signaling error (${code}): ${text}`);
+        this.d.logger('cloud signaling request rejected');
         return;
       }
     }

@@ -12,6 +12,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { Fail } from '#shared/lib/fail.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 
 /** Bounds an executable (releases are about 8 MB). */
 export const MAX_BINARY = 64 << 20;
@@ -79,7 +80,13 @@ export class ExecutableFile {
       return;
     }
     const dir = dirname(this.path);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    } catch (e) {
+      const sys = classifySystemError(e);
+      if (sys) throw new Fail(sys.code, sys.httpStatus, sys.rawMessage, { detail: sys.rawMessage });
+      throw e;
+    }
     const prefix = `.${basename(this.path)}.fetch-`;
     try {
       for (const e of await readdir(dir)) {
@@ -107,6 +114,11 @@ export class ExecutableFile {
       const got = hash.digest('hex');
       if (got !== digest) throw new Error(`sha256 ${got} does not match expected ${digest}`);
       await rename(tmp, this.path);
+    } catch (e) {
+      if (e instanceof Fail) throw e;
+      const sys = classifySystemError(e);
+      if (sys) throw new Fail(sys.code, sys.httpStatus, sys.rawMessage, { detail: sys.rawMessage });
+      throw e;
     } finally {
       await rm(tmp, { force: true });
     }

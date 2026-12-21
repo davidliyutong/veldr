@@ -2,26 +2,27 @@
 // its connection (connect, disconnect), its lock-screen notifications (for
 // a Hub paired through the Cloud), the key this phone pinned for it, and
 // removing the pairing, which asks first.
+import { isSelected, pairingIdentity } from '../../state/pairing.ts';
 import { useEffect, useState } from 'react';
 import { KeyRound, Pencil, Trash2 } from 'lucide-react';
-import { useMinuteClock } from '../../../../web/src/lib/scheduler.ts';
-import { StatusDot } from '../../../../web/src/ui/Badge.tsx';
-import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
-import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
-import { Switch } from '../../../../web/src/ui/Switch.tsx';
+import { useMinuteClock } from '@workspace/ui/scheduler';
+import { StatusDot } from '@workspace/ui/Badge';
+import { ConfirmDialog, Dialog } from '@workspace/ui/Dialog';
+import { ListRow } from '@workspace/ui/ListRow';
+import { Switch } from '@workspace/ui/Switch';
 import { useApp } from '../../app/context.ts';
 import { writeLastChosenHubId } from '../../app/helpers.ts';
 import { navigateBack } from '../../app/navigation.ts';
 import { t } from '../../i18n/index.ts';
 import { hubKeyFingerprint, hubLabel, ownHubName, shortHubFingerprint } from '../../model/hubName.ts';
-import { CONNECTION_STATUS } from '../../model/status.ts';
+import { CONNECTION_STATUS, connectionStatusLabel } from '../../model/status.ts';
 import { evaluatePushSupport } from '../../push/subscription.ts';
 import { useMobileStore } from '../../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, type HubPairingRecord } from '../../storage/index.ts';
 import { errorText } from '../errorText.ts';
 import { Group, Note, Rows } from '../Page.tsx';
 import { useHubState } from './HubsPage.tsx';
-import { MenuFrame } from './MenuLayer.tsx';
+import { MenuFrame } from './MenuFrame.tsx';
 
 /** Naming the Hub on this phone: empty shows the Hub's own name again. */
 function RenameDialog({ pairing, onDone }: { readonly pairing: HubPairingRecord; readonly onDone: () => void }) {
@@ -73,7 +74,7 @@ function RenameDialog({ pairing, onDone }: { readonly pairing: HubPairingRecord;
           {t('dialog.cancel')}
         </button>
         <button type="submit" className="primary" disabled={busy}>
-          {t('hubs.save')}
+          {t('ui.save')}
         </button>
       </div>
     </Dialog>
@@ -87,7 +88,7 @@ export function PushSwitch({ pairing }: { readonly pairing: HubPairingRecord }) 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const support = evaluatePushSupport();
-  const refused = useMobileStore((s) => s.pushRefusals[pairing.hubId]);
+  const refused = useMobileStore((s) => s.pushRefusals[pairing.nsKey]);
   const usable = support === 'ready' && Boolean(auth.effectiveVapidPublicKey) && account?.id === pairing.accountId;
   return (
     <>
@@ -123,12 +124,16 @@ function useLeaseMinutes(active: boolean): number | null {
   return active && lease && lease > now ? Math.max(1, Math.ceil((lease - now) / 60_000)) : null;
 }
 
-export function HubPage({ hubId }: { readonly hubId: string }) {
+export function HubPage({ hubId, pairingKey }: { readonly hubId: string; readonly pairingKey?: string }) {
+  const pairing = useMobileStore((s) => s.pairings.find((p) => p.hubId === hubId && (!pairingKey || p.nsKey === pairingKey)) ?? null);
+  return <PairingPage key={pairing ? pairingIdentity(pairing) : hubId} hubId={hubId} pairing={pairing} />;
+}
+
+function PairingPage({ hubId, pairing }: { hubId: string; pairing: HubPairingRecord | null }) {
   const { hub, auth } = useApp();
-  const pairing = useMobileStore((s) => s.pairings.find((p) => p.hubId === hubId) ?? null);
-  const active = useMobileStore((s) => s.activeHubId === hubId);
+  const active = useMobileStore((s) => !!pairing && isSelected(s, pairing));
   const transport = useMobileStore((s) => s.transportKind);
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removal, setRemoval] = useState<'closed' | 'confirm' | 'busy' | 'unconfirmed' | 'failed'>('closed');
   const [renaming, setRenaming] = useState(false);
   const [keyCopy, setKeyCopy] = useState<'copied' | 'failed' | null>(null);
   useEffect(() => {
@@ -146,6 +151,16 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
     );
   }
   const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
+  const remove = (localOnly = false) => {
+    setRemoval('busy');
+    void auth.handleRemovePairing(pairing, localOnly).then(
+      (outcome) => {
+        if (outcome === 'unconfirmed') setRemoval('unconfirmed');
+        else navigateBack();
+      },
+      () => setRemoval('failed'),
+    );
+  };
   const connected = active && state.status === 'connected';
   const busy = active && (state.status === 'connecting' || state.status === 'reconnecting');
   const own = ownHubName(pairing);
@@ -172,8 +187,8 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
       <Group title={t('hubs.connection')}>
         <Rows>
           <ListRow
-            icon={<StatusDot status={CONNECTION_STATUS[state.status]} title={t(`status.${state.status}`)} />}
-            title={t(`status.${state.status}`)}
+            icon={<StatusDot status={CONNECTION_STATUS[state.status]} title={connectionStatusLabel(state.status)} />}
+            title={connectionStatusLabel(state.status)}
             meta={[
               direct ? t('hubs.direct') : t('hubs.viaCloud'),
               connected && transport ? t(`status.transport.${transport}`) : null,
@@ -191,7 +206,7 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
                   type="button"
                   className="primary"
                   onClick={() => {
-                    writeLastChosenHubId(pairing.hubId);
+                    writeLastChosenHubId(pairing.hubId, pairing.nsKey);
                     void hub.connectToHub(pairing);
                   }}
                 >
@@ -199,6 +214,7 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
                 </button>
               )
             }
+            className="m-hub-detail"
             data-row="connection"
           />
         </Rows>
@@ -211,13 +227,7 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
           <ListRow
             icon={<KeyRound />}
             title={t('hubs.pinnedKeyTitle')}
-            meta={
-              keyCopy === 'copied'
-                ? t('session.copied')
-                : keyCopy === 'failed'
-                  ? t('session.copyFailed')
-                  : hubKeyFingerprint(pairing.hubPubkey)
-            }
+            meta={keyCopy === 'copied' ? t('ui.copied') : keyCopy === 'failed' ? t('ui.copyFailed') : hubKeyFingerprint(pairing.hubPubkey)}
             onOpen={() => {
               const fp = hubKeyFingerprint(pairing.hubPubkey);
               if (!navigator.clipboard?.writeText) {
@@ -237,35 +247,38 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
       <Group title={t('hubs.pairingGroup')}>
         <Rows>
           <ListRow
-            className="m-row-danger"
+            className="m-row-danger m-hub-detail"
             icon={<Trash2 />}
             title={t('hubs.remove')}
             meta={t('hubs.removeHint')}
-            onOpen={() => setConfirmRemove(true)}
+            onOpen={() => setRemoval('confirm')}
             data-row="remove"
           />
         </Rows>
       </Group>
 
-      {confirmRemove && (
-        <Dialog title={t('hubs.removeTitle', { hub: hubLabel(pairing) })} onCancel={() => setConfirmRemove(false)}>
-          <div className="dialog-body">{t('hubs.removeBody')}</div>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setConfirmRemove(false)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary danger"
-              onClick={() => {
-                setConfirmRemove(false);
-                void auth.handleRemovePairing(pairing).then(() => navigateBack());
-              }}
-            >
-              {t('hubs.remove')}
-            </button>
-          </div>
-        </Dialog>
+      {removal !== 'closed' && (
+        <ConfirmDialog
+          title={t('hubs.removeTitle', { hub: hubLabel(pairing) })}
+          body={
+            removal === 'unconfirmed' ? (
+              <>
+                <p role="alert">{t('hubs.revokeFailed')}</p>
+                <button type="button" onClick={() => remove(true)}>
+                  {t('hubs.forgetLocal')}
+                </button>
+              </>
+            ) : (
+              t('hubs.removeBody')
+            )
+          }
+          busy={removal === 'busy'}
+          error={removal === 'failed' ? <p role="alert">{t('hubs.removeFailed')}</p> : undefined}
+          confirm={t(removal === 'unconfirmed' ? 'ui.retry' : 'hubs.remove')}
+          danger
+          onCancel={() => setRemoval('closed')}
+          onConfirm={() => remove()}
+        />
       )}
       {renaming && <RenameDialog pairing={pairing} onDone={() => setRenaming(false)} />}
     </MenuFrame>

@@ -8,23 +8,19 @@
 //   - Zero hardcoded Cloud URLs: callers pass the runtime-resolved `baseUrl`
 //     (or `''` for same-origin relative URLs such as the Vite dev proxy).
 
-import type { DirectEndpointRecord } from '../storage/idb.ts';
+import { cloudRequest } from '@workspace/client-core/cloudRequest';
+import { LOCAL_ACCOUNT_ID } from '../storage/idb.ts';
 import type { MobileSigningAlg } from '../storage/keys.ts';
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
-export class CloudApiError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message?: string) {
-    super(message ?? code);
-    this.name = 'CloudApiError';
-    this.status = status;
-    this.code = code;
-  }
-}
-
+import { CloudApiError, type CloudSessionLease, type IssuedClientSignalingTicket } from '../../../backend/shared/cloud/lease.ts';
+export {
+  CloudApiError,
+  type CloudSessionLease,
+  type IssuedClientSignalingTicket,
+  type CloudTurnCredentials,
+} from '../../../backend/shared/cloud/lease.ts';
 export interface CloudServerInfo {
   readonly name: string;
   readonly version: string;
@@ -49,6 +45,13 @@ export interface CloudUser {
   readonly last_login_at?: number | null;
 }
 
+// A Cloud response must never select the key store of direct pairings.
+function cloudUser(user: CloudUser): CloudUser {
+  if (typeof user?.id !== 'string' || user.id === LOCAL_ACCOUNT_ID || !/^[A-Za-z0-9_-]{1,128}$/.test(user.id))
+    throw new CloudApiError(502, 'cloud_unreachable');
+  return user;
+}
+
 export interface CloudLoginResult {
   readonly user: CloudUser;
   readonly mfa_required: boolean;
@@ -59,17 +62,8 @@ export interface CloudMeResult {
   readonly mfa_pending: boolean;
 }
 
-export interface CloudDirectoryHub {
-  readonly hubId: string;
-  readonly name: string;
-  readonly hubPubkey: string;
-  readonly published: boolean;
-  readonly endpoints: readonly DirectEndpointRecord[];
-  readonly version: string | null;
-  readonly online: boolean;
-  readonly lastSeenAt: number;
-}
-
+import { directoryHubs, type CloudDirectoryHub, type CloudPairingSession } from '../../../backend/shared/cloud/clientPair.ts';
+export type { CloudDirectoryHub, CloudPairingSession };
 export interface CloudDevice {
   readonly id: string;
   readonly accountId: string;
@@ -80,57 +74,6 @@ export interface CloudDevice {
   readonly deviceClass: 'desktop' | 'mobile';
   readonly pushPubkey: string | null;
   readonly revokedAt: number | null;
-}
-
-export interface CloudPairingSession {
-  readonly id: string;
-  readonly hubId: string;
-  readonly accountId: string;
-  readonly hubPubkey: string;
-  readonly challenge: string;
-  readonly status: 'open' | 'claimed' | 'confirmed' | 'expired' | 'cancelled';
-  readonly claimedDeviceId: string | null;
-  readonly claimedDevicePubkey: string | null;
-  readonly claimedPushPubkey: string | null;
-  readonly claimedPopVerified: boolean;
-  readonly confirmedDeviceId: string | null;
-  readonly confirmedBy: string | null;
-  readonly confirmedAt: number | null;
-  readonly expiresAt: number;
-}
-
-export interface CloudTurnCredentials {
-  readonly urls: readonly string[];
-  readonly username: string;
-  readonly credential: string;
-  readonly ttlSeconds: number;
-  readonly expiresAt: number;
-  readonly fallbackReason?: string;
-}
-
-export interface CloudSessionLease {
-  readonly id: string;
-  readonly accountId: string;
-  readonly hubId: string;
-  readonly deviceId: string;
-  readonly expiresAt: number;
-  readonly renewedCount: number;
-  readonly revokedAt: number | null;
-}
-
-export interface IssuedClientSignalingTicket {
-  readonly ticketId: string;
-  readonly ticket: string;
-  readonly hubId: string;
-  readonly role: 'client';
-  readonly deviceId: string | null;
-  readonly expiresAt: number;
-  readonly lease?: {
-    readonly lease: CloudSessionLease;
-    readonly leaseToken: string;
-    readonly ttlMs: number;
-  };
-  readonly turn: CloudTurnCredentials;
 }
 
 export interface CloudPushSubscription {
@@ -189,33 +132,22 @@ export class MobileCloudClient {
     return `${this.baseUrl}/api/auth/oidc/start?redirect=${encodeURIComponent(redirectUrl)}`;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    extraHeaders?: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(extraHeaders ?? {}),
     };
 
-    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      // Always use same-site HttpOnly cookie auth.
-      credentials: 'include',
-      headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-
-    let data: Record<string, unknown> = {};
-    if (res.status !== 204) {
-      try {
-        const parsed: unknown = await res.json();
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          data = parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Non-JSON response handled below.
-      }
-    }
-
+    const res = await cloudRequest({ purpose: 'mobile', path: this.baseUrl + path, method, body, headers, signal }, this.fetchImpl);
+    const data = res.data && typeof res.data === 'object' && !Array.isArray(res.data) ? (res.data as Record<string, unknown>) : {};
+    signal?.throwIfAborted();
     if (!res.ok) {
       const code = typeof data.error === 'string' ? data.error : `http_${res.status}`;
       const message = typeof data.message === 'string' ? data.message : code;
@@ -227,8 +159,8 @@ export class MobileCloudClient {
 
   // ---- Server Metadata & Account Cookie Sessions ----
 
-  async getInfo(): Promise<CloudServerInfo> {
-    return this.request<CloudServerInfo>('GET', '/api/info');
+  async getInfo(signal?: AbortSignal): Promise<CloudServerInfo> {
+    return this.request<CloudServerInfo>('GET', '/api/info', undefined, undefined, signal);
   }
 
   /**
@@ -241,7 +173,7 @@ export class MobileCloudClient {
       password,
     });
     return {
-      user: res.user,
+      user: cloudUser(res.user),
       mfa_required: Boolean(res.mfa_required),
     };
   }
@@ -249,15 +181,15 @@ export class MobileCloudClient {
   /** Completes a pending TOTP 2FA verification step on the active cookie session. */
   async verifyMfa(code: string): Promise<{ readonly user: CloudUser }> {
     const res = await this.request<{ user: CloudUser }>('POST', '/api/auth/mfa', { code });
-    return { user: res.user };
+    return { user: cloudUser(res.user) };
   }
 
   /** Returns the current authenticated user (and whether MFA is pending), or `null` when signed out. */
-  async getMe(): Promise<CloudMeResult | null> {
+  async getMe(signal?: AbortSignal): Promise<CloudMeResult | null> {
     try {
-      const res = await this.request<{ user: CloudUser; mfa_pending?: boolean }>('GET', '/api/auth/me');
+      const res = await this.request<{ user: CloudUser; mfa_pending?: boolean }>('GET', '/api/auth/me', undefined, undefined, signal);
       return {
-        user: res.user,
+        user: cloudUser(res.user),
         mfa_pending: Boolean(res.mfa_pending),
       };
     } catch (err) {
@@ -274,9 +206,24 @@ export class MobileCloudClient {
 
   // ---- Directory & Devices ----
 
-  async listDirectoryHubs(): Promise<CloudDirectoryHub[]> {
-    const res = await this.request<{ hubs: CloudDirectoryHub[] }>('GET', '/v1/directory/hubs');
-    return res.hubs;
+  async beginDirectoryPairing(hub: CloudDirectoryHub, signal: AbortSignal) {
+    const result = await this.request<{ qrPayload: unknown; session: CloudPairingSession }>(
+      'POST',
+      '/v1/pairing/sessions',
+      { hubId: hub.hubId, directory: true },
+      undefined,
+      signal,
+    );
+    return result;
+  }
+
+  async cancelDirectoryPairing(id: string) {
+    await this.request('DELETE', '/v1/pairing/sessions/' + encodeURIComponent(id));
+  }
+
+  async listDirectoryHubs(signal?: AbortSignal): Promise<CloudDirectoryHub[]> {
+    const res = await this.request<{ hubs: CloudDirectoryHub[] }>('GET', '/v1/directory/hubs', undefined, undefined, signal);
+    return directoryHubs(res.hubs);
   }
 
   async registerMobileDevice(input: {
@@ -321,38 +268,61 @@ export class MobileCloudClient {
       readonly pushPubkey?: string | null;
       readonly popSignature: string;
     },
+    signal?: AbortSignal,
   ): Promise<CloudPairingSession> {
     const res = await this.request<{ session: CloudPairingSession }>(
       'POST',
       `/v1/pairing/sessions/${encodeURIComponent(sessionId)}/claim`,
       input,
+      undefined,
+      signal,
     );
     return res.session;
   }
 
-  async getPairingSession(sessionId: string): Promise<CloudPairingSession> {
-    const res = await this.request<{ session: CloudPairingSession }>('GET', `/v1/pairing/sessions/${encodeURIComponent(sessionId)}`);
+  async getPairingSession(sessionId: string, signal?: AbortSignal): Promise<CloudPairingSession> {
+    const res = await this.request<{ session: CloudPairingSession }>(
+      'GET',
+      `/v1/pairing/sessions/${encodeURIComponent(sessionId)}`,
+      undefined,
+      undefined,
+      signal,
+    );
     return res.session;
   }
 
   // ---- Signaling Tickets & 5-min Session Leases ----
 
-  async issueClientSignalingTicket(input: {
-    readonly hubId: string;
-    readonly deviceId: string;
-    readonly requirePairing?: boolean;
-    readonly leaseTtlMs?: number;
-  }): Promise<IssuedClientSignalingTicket> {
-    return this.request<IssuedClientSignalingTicket>('POST', '/v1/signal/tickets', {
-      hubId: input.hubId,
-      role: 'client',
-      deviceId: input.deviceId,
-      ...(input.requirePairing !== undefined ? { requirePairing: input.requirePairing } : {}),
-      ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
-    });
+  async issueClientSignalingTicket(
+    input: {
+      readonly hubId: string;
+      readonly deviceId: string;
+      readonly requirePairing?: boolean;
+      readonly leaseTtlMs?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<IssuedClientSignalingTicket> {
+    return this.request<IssuedClientSignalingTicket>(
+      'POST',
+      '/v1/signal/tickets',
+      {
+        hubId: input.hubId,
+        role: 'client',
+        deviceId: input.deviceId,
+        ...(input.requirePairing !== undefined ? { requirePairing: input.requirePairing } : {}),
+        ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+      },
+      undefined,
+      signal,
+    );
   }
 
-  async renewSessionLease(leaseId: string, leaseToken: string, ttlMs?: number): Promise<{ lease: CloudSessionLease; ttlMs: number }> {
+  async renewSessionLease(
+    leaseId: string,
+    leaseToken: string,
+    ttlMs?: number,
+    signal?: AbortSignal,
+  ): Promise<{ lease: CloudSessionLease; ttlMs: number }> {
     return this.request(
       'POST',
       `/v1/leases/${encodeURIComponent(leaseId)}/renew`,
@@ -361,6 +331,7 @@ export class MobileCloudClient {
         ...(ttlMs !== undefined ? { ttlMs } : {}),
       },
       { Authorization: `Bearer ${leaseToken}` },
+      signal,
     );
   }
 

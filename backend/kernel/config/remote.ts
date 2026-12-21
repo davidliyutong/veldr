@@ -3,33 +3,14 @@
 // SSH (client.sock and `<slug> dial`), its WSS direct endpoint, and how
 // unknown devices may pair, and the name its devices show it by
 // (remote.name, kernel/hublink/hubname.ts). The same for the desktop app's built-in hub and
-// `serve`; kernel/hublink/publisher.ts applies them as they change. Every
-// one is an administrator's (Placement.admin): an operator cannot open the
-// hub to the network.
+// `serve`; kernel/hublink/publisher.ts applies them as they change.
 import { isAbsolute } from 'node:path';
 import { MAX_OFFER_NAME } from '#shared/proto/pairing/offer.ts';
 import { advertisedRefusal, cloudUrlRefusal, MAX_ADVERTISED, parseListenAddress } from '../hublink/listen.ts';
 import { bool, defineModule, enumOf, stringList, text } from './settings/index.ts';
 
-export const RemoteKey = {
-  Name: 'remote.name',
-  Ssh: 'remote.ssh',
-  WssListen: 'remote.wss.listen',
-  WssCert: 'remote.wss.cert',
-  WssKey: 'remote.wss.key',
-  WssAdvertise: 'remote.wss.advertise',
-  PairingCode: 'remote.pairing.code',
-  PairingRequests: 'remote.pairing.requests',
-  CloudUrl: 'remote.cloud.url',
-  CloudPublish: 'remote.cloud.publish',
-} as const;
-
-/** remote.ssh: auto is on for a headless hub (serve), off for the desktop
- * app's built-in one. */
-export const SshMode = { Auto: 'auto', On: 'on', Off: 'off' } as const;
-export type SshMode = (typeof SshMode)[keyof typeof SshMode];
-
-const SSH_MODES = [SshMode.Auto, SshMode.On, SshMode.Off] as const;
+import { RemoteKey, SshMode, SSH_SETTINGS } from '../../../packages/hub-contract/src/remote.ts';
+export { RemoteKey, SshMode };
 
 const section = 'remote';
 
@@ -57,13 +38,13 @@ const advertiseRefusal = (list: string[]): string | undefined => {
 /** remote.name is at most what a pairing offer carries of a name. */
 const nameRefusal = (v: string): string | undefined => (v.length > MAX_OFFER_NAME ? `at most ${MAX_OFFER_NAME} characters` : undefined);
 
-const base = { owner: 'backend', admin: true, section } as const;
+const base = { owner: 'backend', section } as const;
 
 export const REMOTE = defineModule({
   sections: [{ id: section, order: 80, domain: 'remote' }],
   settings: {
     [RemoteKey.Name]: text({ ...base, default: '', order: 5, check: nameRefusal }),
-    [RemoteKey.Ssh]: enumOf(SSH_MODES, { ...base, default: SshMode.Auto, order: 10 }),
+    [RemoteKey.Ssh]: enumOf(SSH_SETTINGS, { ...base, default: SshMode.Auto, order: 10 }),
     [RemoteKey.WssListen]: text({
       ...base,
       default: '',

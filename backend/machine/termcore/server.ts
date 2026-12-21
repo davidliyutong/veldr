@@ -1,15 +1,20 @@
+// @state terminal-adoption | Host, address and holder connection | holder loss, core restart or exit | reconcile the recorded program before replay | detach on shutdown and reap confirmed exits | Connected holder, replay cursor and exit evidence
+// @state-input terminal-records | An adopted process keeps its original address and recorded stop intent
 // The node's own terminal core: an in-node `hc` Generation 1 wire protocol
 // server (`InternalCoreServer`, run by backend.ts's `InternalCore`).
 // Serves `<run>/hc.sock` (0600, same-UID peer-checked) in-process on top of
 // detached per-PTY native `pty-holder` processes (`<run>/pty/<addr>.sock`) and
 // a persistent SQLite WAL database (`<base>/termcore-<hostid>.db`), enabling
-// hitless node restarts/upgrades with hot-adoption and ring-buffer replay.
+// hitless node restarts/upgrades with hot-adoption and ordered checkpoint recovery.
 import { existsSync, rmSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import type { Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { AttachParams, Exit, Foreground, Terminal } from '#shared/proto/hc/types.ts';
 import { GENERATION, Kind, encodeFrame } from '#shared/proto/hc/wire.ts';
@@ -17,14 +22,19 @@ import { defaultShell } from '../shell.ts';
 import { inode, listenUnix } from '../sockets.ts';
 import { peerCred, socketFd } from '../sys/proc.ts';
 import * as wire from './events.ts';
+import { CreditStream, OutputWindow } from './output.ts';
+import { isTerminalSync, validGrid } from '../../../packages/hub-contract/src/terminal.ts';
 import {
   attachPtyHolder,
   discoverAndAttachHolders,
   execInHolder,
   PTY_ALLOWED_SIGNALS,
+  resolveSignalNumber,
   exitRecordPath,
+  holderPathOccupied,
   readExitRecord,
   removeExitRecords,
+  removeOrphanExitReservations,
   spawnPtyHolder,
   stopHoldersAndOrphans,
   type PtyExit,
@@ -33,13 +43,15 @@ import {
 } from './holder.ts';
 import { TERMINAL_VARS } from '#shared/proto/hc/isolate.ts';
 import * as db from './store.ts';
-import { VtTracker, processCwd, resolveForeground, sameForeground } from './vt.ts';
+import { VtTracker, type VtFeedDelta, isInteractiveShell, processCwd, resolveForeground, sameForeground } from './vt.ts';
 
 const DEFAULT_FG_POLL_MS = 1000;
 /** A finished terminal's record is kept this long (a kept one that comes
  * back as a new shell when the core runs again stays until it is removed). */
 export const FINISHED_RETENTION_MS = 24 * 60 * 60_000;
 const PRUNE_FINISHED_MS = 60 * 60_000;
+/** Minimum interval between rate-limited persistence failure warnings per code. */
+const PERSIST_WARN_INTERVAL_MS = 10_000;
 /** Waits between the tries to attach again to a holder that closed the
  * connection but still listens. */
 const REATTACH_WAITS_MS = [0, 500, 2000];
@@ -74,28 +86,35 @@ interface ManagedTerminal {
   meta: db.PersistedTerminal;
   autoRm: boolean;
   foreground: Foreground | null;
-  killRequested: boolean;
   /** The holder was told to stop: its closing is the terminal's end. */
   stopRequested: boolean;
   holder: PtyHolderClient | null;
   lastSeq: bigint;
+  history: 'current' | 'pending' | 'gap';
   readonly vt: VtTracker;
-  readonly rawRing: wire.BoundedRing;
-  readonly streams: Set<wire.CreditStream>;
+  readonly output: OutputWindow;
+  readonly streams: Set<CreditStream>;
 }
 
 const makeManaged = (meta: db.PersistedTerminal, autoRm = false): ManagedTerminal => ({
   meta: { ...meta, argv: meta.argv ? [...meta.argv] : null, labels: { ...meta.labels } },
   autoRm,
   foreground: null,
-  killRequested: false,
   stopRequested: false,
   holder: null,
   lastSeq: 0n,
+  history: meta.state === 'live' ? 'current' : 'gap',
   vt: new VtTracker(meta.cols, meta.rows, { title: meta.title, cwd: meta.cwd }),
-  rawRing: new wire.BoundedRing(),
+  output: new OutputWindow(),
   streams: new Set(),
 });
+
+// A terminal stays live across a reconnect, but its old socket cannot
+// accept input or a stop. A replay on the new socket only concerns output.
+function writableHolder(term: ManagedTerminal): PtyHolderClient | null {
+  const client = term.holder;
+  return term.meta.state === 'live' && client && !client.closed && !client.exitInfo && !term.stopRequested ? client : null;
+}
 
 const toPersisted = (t: ManagedTerminal): db.PersistedTerminal => ({
   ...t.meta,
@@ -107,6 +126,15 @@ const toPersisted = (t: ManagedTerminal): db.PersistedTerminal => ({
 
 const toRecord = (t: ManagedTerminal): Terminal => {
   const { sock_path: _sock, ...rest } = toPersisted(t);
+  // Pending termination is private to the database. A lost holder cannot
+  // establish the identity of the program currently at this address.
+  if (rest.state !== 'finished') {
+    rest.reason = null;
+    rest.signal = null;
+    rest.finished_ms = null;
+    rest.exit_code = null;
+    if (rest.state === 'lost') rest.pid = null;
+  }
   const fg = t.foreground ? { ...t.foreground, argv: t.foreground.argv ? [...t.foreground.argv] : null } : null;
   return { ...rest, ...t.vt.statusSnapshot(), foreground: fg, screen: t.vt.screenText() };
 };
@@ -116,6 +144,15 @@ const toRecord = (t: ManagedTerminal): Terminal => {
  * without a signal, a signal only when one ended it. */
 function exitFields(exit: PtyExit): { exit_code: number | null; signal: number | null } {
   return { exit_code: exit.signal > 0 ? null : exit.exit_code >= 0 ? exit.exit_code : null, signal: exit.signal > 0 ? exit.signal : null };
+}
+
+// Live delivery, reconnect and adoption use the same evidence. Only
+// adoption starts a replacement shell, never an exit callback.
+function holderExit(row: db.PersistedTerminal, exit?: PtyExit): Exit {
+  const requested =
+    row.reason === 'stop_requested' || (row.reason === 'signal_requested' && !!exit && exit.signal > 0 && row.signal === exit.signal);
+  const reason = requested ? 'killed' : !exit || (row.keep && exit.signal > 0) ? 'holder_lost' : 'exited';
+  return { reason, ...(exit ? exitFields(exit) : { exit_code: null, signal: null }) };
 }
 
 export class InternalCoreServer {
@@ -138,6 +175,8 @@ export class InternalCoreServer {
   private readonly bus: wire.EventBus;
   private fgTimer: ReturnType<typeof setInterval> | undefined;
   private pruneTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly persistWarnAt = new Map<string, number>();
+  private stopController: AbortController | null = null;
   private started = false;
   private stopping = false;
 
@@ -161,10 +200,14 @@ export class InternalCoreServer {
     return this.coreId;
   }
 
-  /** Opens SQLite, hot-adopts all live `pty-holder` sockets, and listens on `hc.sock`. */
+  /** Opens SQLite, hot-adopts all live `pty-holder` sockets, and listens on `hc.sock`.
+   * Callers holding `termcore.lock` must prepare `socketPath` first via
+   * `prepareCoreSocket` (e.g. `InternalCore.start`); `listenUnix(..., 'exclusive')`
+   * still refuses to overwrite any existing entry at `socketPath`. */
   async start(): Promise<void> {
     if (this.started) return;
     this.stopping = false;
+    this.stopController = new AbortController();
     await mkdir(this.opts.dirs.run, { recursive: true, mode: 0o700 });
     await mkdir(this.ptyDir, { recursive: true, mode: 0o700 });
 
@@ -173,7 +216,7 @@ export class InternalCoreServer {
     this.coreId = store.getCoreId();
     try {
       await this.adoptHolders(store);
-      const { server, ino } = await listenUnix(this.socketPath, (c) => this.acceptClient(c));
+      const { server, ino } = await listenUnix(this.socketPath, (c) => this.acceptClient(c), 'exclusive');
       this.server = server;
       this.sockIno = ino;
       this.started = true;
@@ -182,10 +225,14 @@ export class InternalCoreServer {
       this.pruneTimer = setInterval(() => this.pruneFinished(), PRUNE_FINISHED_MS);
       this.pruneTimer.unref?.();
     } catch (e) {
+      this.stopController?.abort();
+      this.stopController = null;
       for (const term of this.terminals.values()) {
         term.holder?.disconnect();
         term.holder = null;
       }
+      for (const term of this.terminals.values()) term.vt.dispose();
+      this.terminals.clear();
       store.close();
       this.store = null;
       throw e;
@@ -197,6 +244,8 @@ export class InternalCoreServer {
   async stop(opts: { killTerminals?: boolean } = {}): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
+    this.stopController?.abort();
+    this.stopController = null;
     const killTerminals = opts.killTerminals === true;
     if (this.fgTimer !== undefined) clearInterval(this.fgTimer);
     this.fgTimer = undefined;
@@ -231,10 +280,15 @@ export class InternalCoreServer {
         if (term.meta.keep) this.followCwd(term);
         if (term.holder) live.push(term.holder);
         term.holder = null;
-        Object.assign(term.meta, { state: 'finished', finished_ms: now, reason: 'server_stop' });
+        Object.assign(term.meta, {
+          state: 'finished',
+          finished_ms: now,
+          reason: term.meta.reason === 'stop_requested' ? 'killed' : 'server_stop',
+          signal: null,
+        });
         term.foreground = null;
-        if (term.meta.keep && !term.autoRm) this.store?.upsertTerminal(toPersisted(term));
-        else this.store?.deleteTerminal(term.meta.address);
+        if (term.meta.keep && !term.autoRm) this.tryPersist('stop_upsert', () => this.store?.upsertTerminal(toPersisted(term)));
+        else this.tryPersist('stop_delete', () => this.store?.deleteTerminal(term.meta.address));
       }
       await stopHoldersAndOrphans(live, this.ptyDir, this.execDir);
     } else
@@ -243,6 +297,7 @@ export class InternalCoreServer {
         term.holder = null;
       }
 
+    for (const term of this.terminals.values()) term.vt.dispose();
     this.terminals.clear();
     this.store?.close();
     this.store = null;
@@ -251,6 +306,29 @@ export class InternalCoreServer {
 
   private get execDir(): string {
     return join(this.opts.dirs.run, 'pty-exec');
+  }
+
+  /** Runs a non-critical runtime SQLite state update (OSC title/cwd, resize,
+   * finish/prune) without crashing the node on SQLITE_FULL / ENOSPC: keeps
+   * in-memory state intact and emits a rate-limited diagnostic warning.
+   * NEVER use this for spawn pre-registration (rpcRun). */
+  private tryPersist(op: string, fn: () => void): boolean {
+    try {
+      fn();
+      return true;
+    } catch (e) {
+      const sys = classifySystemError(e);
+      const code = sys?.code ?? 'io';
+      const now = this.opts.now?.() ?? Date.now();
+      const key = `${op}:${code}`;
+      const last = this.persistWarnAt.get(key) ?? 0;
+      if (now - last >= PERSIST_WARN_INTERVAL_MS) {
+        this.persistWarnAt.set(key, now);
+        const detail = defaultRedactor.redactLine((e as Error)?.message ?? String(e));
+        this.logger(`termcore: persist ${op} failed (${code}): ${detail}`);
+      }
+      return false;
+    }
   }
 
   /** Removes the records of terminals finished longer ago than
@@ -265,7 +343,8 @@ export class InternalCoreServer {
       if (m.keep && (m.reason === 'server_stop' || m.reason === 'holder_lost')) continue;
       const rec = toRecord(term);
       this.terminals.delete(m.address);
-      this.store?.deleteTerminal(m.address);
+      term.vt.dispose();
+      this.tryPersist('prune', () => this.store?.deleteTerminal(m.address));
       this.bus.emit({ type: 'removed', terminal: m.address, data: {}, record: rec });
       n++;
     }
@@ -273,6 +352,7 @@ export class InternalCoreServer {
   }
 
   private async adoptHolders(store: db.TermcoreStore): Promise<void> {
+    this.tryPersist('prune_replacements', () => store.pruneReplacementMarkers());
     const persisted = new Map<string, db.PersistedTerminal>();
     for (const row of store.listTerminals()) {
       store.ensureNextAddressAbove(row.address);
@@ -287,19 +367,49 @@ export class InternalCoreServer {
         await client.stop().catch((e) => this.logger(`termcore: stop unrecorded ${d.addr}: ${(e as Error).message}`));
         continue;
       }
+      // A holder can still answer HELLO after its child exited. Treat the
+      // matching exit just like a .exit file. A recorded user stop wins
+      // over a signal, even when this is the same process and address.
+      const exit = client.exitInfo;
+      if (exit && prev.keep && prev.pid === d.info.pid && prev.sock_path === d.sockPath) {
+        if (prev.state === 'live') {
+          const rec = { ...prev, state: 'finished', finished_ms: Date.now(), ...holderExit(prev, exit) };
+          persisted.set(d.addr, rec);
+          this.tryPersist('adopt_exit', () => store.upsertTerminal(rec));
+        }
+        // Only end the grace of this already-exited holder. It closes the
+        // connection just before unlinking its own socket. Never unlink it
+        // on its behalf or send STOP to a new occupant of the path.
+        const original = inode(d.sockPath);
+        await client.stop();
+        for (let n = 0; original !== null && n < 20 && inode(d.sockPath) === original; n++) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        continue;
+      }
       const base = { ...prev, sock_path: d.sockPath, state: 'live', cols: d.info.cols, rows: d.info.rows, pid: d.info.pid };
+      if (prev.state !== 'live' || prev.pid !== d.info.pid || prev.sock_path !== d.sockPath) {
+        delete base.restored_shell;
+        base.reason = null;
+        base.signal = null;
+        base.exit_code = null;
+        base.finished_ms = null;
+      }
       const term = makeManaged(base, false);
       this.bindHolder(term, client);
       this.terminals.set(d.addr, term);
       adopted.add(d.addr);
-      await client.replay(0n).catch((e) => this.logger(`termcore: replay ${d.addr}: ${(e as Error).message}`));
-
-      if (client.info.exited) this.handleHolderExit(term, { exit_code: client.info.exit_code, signal: client.info.signal });
-      else {
+      if (!client.exitInfo) {
         term.foreground = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
         store.upsertTerminal(toPersisted(term));
       }
     }
+
+    // Remove orphaned *.exitres for holders that are no longer live before
+    // respawning kept terminals (which reuse their address), while keeping
+    // live holders' reservations intact.
+    const liveAddrs = new Set<string>(adopted);
+    await removeOrphanExitReservations(this.ptyDir, liveAddrs);
 
     const now = Date.now();
     for (const [addr, row] of persisted) {
@@ -309,34 +419,62 @@ export class InternalCoreServer {
       // code ended as it would have with a node attached, and a kept one
       // gets no new shell; one a signal ended (a shutdown, a logout) is a
       // loss as herdr-core counts it: a kept one comes back below.
-      const left = row.state === 'live' && row.sock_path ? await readExitRecord(row.sock_path) : undefined;
-      if (left && left.pid === row.pid && !(row.keep && left.signal > 0)) {
-        const rec = { ...row, state: 'finished', finished_ms: now, reason: 'exited', ...exitFields(left) };
-        store.upsertTerminal(rec);
+      const socket = join(this.ptyDir, addr + '.sock');
+      if (this.deferIfOccupied(socket, row)) continue;
+      const left = row.state === 'live' && row.sock_path === socket ? await readExitRecord(socket) : undefined;
+      if (row.state === 'live' && this.deferIfOccupied(socket, row)) continue;
+      const recorded = row.state === 'live' ? holderExit(row, left && left.pid === row.pid ? left : undefined) : undefined;
+      if (recorded && recorded.reason !== 'holder_lost') {
+        const rec = { ...row, state: 'finished', finished_ms: now, ...recorded };
+        this.tryPersist('adopt_exit', () => store.upsertTerminal(rec));
         this.terminals.set(addr, makeManaged(rec, false));
         continue;
       }
       // A kept terminal whose program ended with the core (stopped, the
       // holder gone, the machine rebooted) gets a new shell at the same
       // address, in its directory, as herdr-core does when it runs again.
-      if (row.keep && (row.state === 'live' || row.reason === 'server_stop' || row.reason === 'holder_lost')) {
+      if (row.keep && (recorded?.reason === 'holder_lost' || row.reason === 'server_stop' || row.reason === 'holder_lost')) {
         const term = await this.respawnKept(row).catch((e) => {
           this.logger(`termcore: new shell for kept ${addr}: ${(e as Error).message}`);
           return null;
         });
         if (term) {
+          liveAddrs.add(addr);
           this.terminals.set(addr, term);
-          store.upsertTerminal(toPersisted(term));
+          this.tryPersist('adopt_respawn', () => store.saveReplacement(toPersisted(term)));
           continue;
         }
+        if (this.deferIfOccupied(socket, row)) continue;
       }
-      const rec = row.state === 'live' ? { ...row, state: 'finished', finished_ms: now, reason: 'holder_lost' } : row;
-      if (row.state === 'live') store.upsertTerminal(rec);
+      const rec = recorded ? { ...row, state: 'finished', finished_ms: now, ...recorded } : row;
+      if (recorded) this.tryPersist('adopt_lost', () => store.upsertTerminal(rec));
       this.terminals.set(addr, makeManaged(rec, false));
     }
-    // Every exit left is known now (read above, or heard from a holder
-    // adopted): none is kept.
-    await removeExitRecords(this.ptyDir);
+    // A failed final write can leave SQLite saying live. Retain that
+    // program's only exit evidence for the next adoption.
+    await removeExitRecords(this.ptyDir, 0, liveAddrs, (addr, pid) => {
+      const row = store.getTerminal(addr);
+      return row?.state === 'live' && row.pid === pid;
+    });
+  }
+
+  /** An inconclusive HELLO, a late exit or a new occupant leaves the
+   * original database record for the next adoption. Advertising a finished
+   * terminal here would tell clients to start a replacement themselves. */
+  private deferIfOccupied(socket: string, row: db.PersistedTerminal, current?: ManagedTerminal): boolean {
+    if (!holderPathOccupied(socket)) return false;
+    if (!current) {
+      this.terminals.set(row.address, makeManaged({ ...row, state: 'lost' }));
+      return true;
+    }
+    current.meta.state = 'lost';
+    current.holder = null;
+    current.foreground = null;
+    current.history = 'gap';
+    for (const stream of [...current.streams]) stream.disconnect();
+    this.bus.emit({ type: 'lost', terminal: row.address, data: { state: 'lost' }, record: toRecord(current) });
+    this.syncFgPoller();
+    return true;
   }
 
   /** A new shell for a kept terminal at its address: its name, labels,
@@ -348,6 +486,7 @@ export class InternalCoreServer {
     const cwd = row.cwd && existsSync(row.cwd) ? row.cwd : this.opts.dirs.home;
     const argv = defaultShell();
     const client = await spawnPtyHolder(this.opts.ptyHolderBin, {
+      terminal: true,
       sockPath,
       argv,
       cols: row.cols,
@@ -360,6 +499,8 @@ export class InternalCoreServer {
     const term = makeManaged(
       {
         ...row,
+        restored_shell: true,
+        title: '',
         sock_path: sockPath,
         state: 'live',
         argv,
@@ -382,11 +523,57 @@ export class InternalCoreServer {
 
   private bindHolder(term: ManagedTerminal, client: PtyHolderClient): void {
     term.holder = client;
-    client.onData((data, seq) => this.handleHolderData(term, data, seq));
-    client.onExit((exit) => this.handleHolderExit(term, exit));
+    client.onCheckpoint = (bytes, seq) => {
+      if (term.holder !== client) return;
+      if (seq < term.lastSeq) throw new Error('terminal: checkpoint moved backwards');
+      const { cols, rows, delta } = term.vt.restore(bytes);
+      term.lastSeq = seq;
+      term.history = 'current';
+      term.output.invalidate();
+      this.recordGrid(term, cols, rows);
+      this.recordEffects(term, delta);
+      for (const st of term.streams) st.flush();
+    };
+    client.onGrid = (cols, rows, seq) => {
+      if (term.holder !== client) return;
+      if (seq !== term.lastSeq + 1n) return client.disconnect();
+      this.applyGrid(term, cols, rows);
+      term.lastSeq = seq;
+    };
+    client.onData((data, seq) => {
+      if (term.holder !== client) return;
+      if (client.info.snapshot && seq - BigInt(data.length) !== term.lastSeq) return client.disconnect();
+      this.handleHolderData(term, data, seq);
+    });
+    // REPLAY_END follows the moving tail. A busy program can stay ahead
+    // indefinitely, so neither launch nor adoption may wait on its output.
+    const target = client.info.ring_end_seq;
+    let replay: Promise<void> | undefined;
+    if (client.info.snapshot || target > term.lastSeq || term.history === 'pending') {
+      if (term.history !== 'gap') term.history = 'pending';
+      replay = client.replay(term.lastSeq).then(
+        (end) => {
+          if (term.holder === client && !client.closed && term.history === 'pending')
+            term.history = end >= target && end <= term.lastSeq ? 'current' : 'gap';
+        },
+        (e) => {
+          if (term.holder === client && !client.closed) this.logger(`termcore: replay ${term.meta.address}: ${(e as Error).message}`);
+        },
+      );
+    }
+    client.onExit((exit) => {
+      // HELLO can already carry an exit. Let the final ring drain before
+      // disconnecting. The holder closes the socket at the end of its grace.
+      const finish = () => {
+        if (term.holder === client) this.handleHolderExit(term, exit);
+      };
+      if (replay) void replay.then(finish);
+      else finish();
+    });
     client.onClose(() => {
-      if (this.stopping || term.holder !== client || term.meta.state !== 'live') return;
+      if (this.stopping || term.holder !== client || term.meta.state !== 'live' || client.exitInfo) return;
       if (term.stopRequested) return this.finishTerminal(term, { reason: 'killed', exit_code: null, signal: null });
+      if (term.history !== 'gap') term.history = 'pending';
       void this.reattach(term, client);
     });
   }
@@ -398,20 +585,22 @@ export class InternalCoreServer {
    * and continues after the last byte it has. */
   private async reattach(term: ManagedTerminal, closed: PtyHolderClient): Promise<void> {
     const sockPath = term.meta.sock_path ?? closed.sockPath;
-    const current = () => !this.stopping && term.holder === closed && term.meta.state === 'live';
+    const signal = this.stopController?.signal;
+    const current = () => !this.stopping && !signal?.aborted && term.holder === closed && term.meta.state === 'live';
     const fastWaits = this.opts.reattachWaitsMs ?? REATTACH_WAITS_MS;
     const liveWait = this.opts.reattachLiveWaitMs ?? REATTACH_LIVE_WAIT_MS;
     const timeoutMs = this.opts.reattachTimeoutMs ?? 3000;
     let why = 'nothing listens';
     let attempt = 0;
-    while (current() && !term.killRequested && !term.stopRequested) {
+    while (current() && !term.stopRequested) {
       const wait = attempt < fastWaits.length ? fastWaits[attempt]! : liveWait;
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      if (!current() || term.killRequested || term.stopRequested) return;
+      if (wait > 0 && !(await sleep(wait, signal, { unref: true }))) return;
+      if (!current() || term.stopRequested) return;
       let client: PtyHolderClient;
       try {
-        client = await attachPtyHolder(sockPath, { timeoutMs });
+        client = await attachPtyHolder(sockPath, { timeoutMs, pruneStale: true, signal });
       } catch (e) {
+        if (!current()) return;
         why = (e as Error).message;
         const code = (e as NodeJS.ErrnoException).code;
         if (code === 'ECONNREFUSED' || code === 'ENOENT') break;
@@ -422,42 +611,50 @@ export class InternalCoreServer {
         continue;
       }
       if (!current()) return client.disconnect();
+      if (client.info.pid !== term.meta.pid) {
+        client.disconnect();
+        why = 'holder program changed';
+        break;
+      }
       this.bindHolder(term, client);
-      await client.replay(term.lastSeq).catch(() => {});
       return;
     }
-    if (!current()) return;
+    if (!current() || this.deferIfOccupied(sockPath, term.meta, term)) return;
     // A holder that left in its grace while this node could not reach it
     // left its program's exit.
     const left = term.meta.sock_path ? await readExitRecord(term.meta.sock_path) : undefined;
-    if (!current()) return;
+    if (!current() || this.deferIfOccupied(sockPath, term.meta, term)) return;
     if (left && left.pid === term.meta.pid) return this.handleHolderExit(term, left);
     this.logger(`termcore: lost the holder of ${term.meta.address}: ${why}`);
-    this.finishTerminal(term, { reason: term.killRequested ? 'killed' : 'holder_lost', exit_code: null, signal: null });
+    this.finishTerminal(term, holderExit(term.meta));
   }
 
   private handleHolderData(term: ManagedTerminal, raw: Uint8Array, seq: bigint): void {
     if (raw.byteLength === 0 || seq <= term.lastSeq) return;
     let chunk = raw;
     const startSeq = seq - BigInt(raw.byteLength);
+    if (startSeq > term.lastSeq) term.history = 'gap';
     if (startSeq < term.lastSeq) {
       const skip = Number(term.lastSeq - startSeq);
       if (skip >= chunk.byteLength) return;
       chunk = chunk.subarray(skip);
     }
-    term.lastSeq = seq;
-    term.rawRing.push(chunk);
     const delta = term.vt.feed(chunk);
-    for (const st of [...term.streams]) st.sendData(chunk);
+    term.lastSeq = seq;
+    term.output.append(chunk);
+    for (const st of term.streams) st.flush();
+    this.recordEffects(term, delta);
+  }
 
+  private recordEffects(term: ManagedTerminal, delta: VtFeedDelta) {
     if (delta.titleChanged !== undefined) {
       term.meta.title = delta.titleChanged;
-      this.store?.upsertTerminal(toPersisted(term));
+      this.tryPersist('title', () => this.store?.upsertTerminal(toPersisted(term)));
       this.bus.emit({ type: 'title', terminal: term.meta.address, data: { title: term.meta.title }, record: toRecord(term) });
     }
     if (delta.cwdChanged !== undefined) {
       term.meta.cwd = delta.cwdChanged;
-      this.store?.upsertTerminal(toPersisted(term));
+      this.tryPersist('cwd', () => this.store?.upsertTerminal(toPersisted(term)));
     }
     if (delta.statusChanged !== undefined) {
       this.bus.emit({ type: 'status', terminal: term.meta.address, data: delta.statusChanged, record: toRecord(term) });
@@ -472,15 +669,32 @@ export class InternalCoreServer {
     const cwd = processCwd(term.meta.pid);
     if (!cwd || cwd === (term.vt.cwd || term.meta.cwd)) return;
     term.meta.cwd = term.vt.cwd = cwd;
-    this.store?.upsertTerminal(toPersisted(term));
+    this.tryPersist('follow_cwd', () => this.store?.upsertTerminal(toPersisted(term)));
   }
 
   private handleHolderExit(term: ManagedTerminal, exit: PtyExit): void {
-    this.finishTerminal(term, { reason: term.killRequested ? 'killed' : 'exited', ...exitFields(exit) });
+    this.finishTerminal(term, holderExit(term.meta, exit));
+  }
+
+  /** A closed program may still have readers draining their last frames.
+   * Release the suffix and the WASM terminal as soon as they are done. */
+  private releaseDrained(term: ManagedTerminal): void {
+    if (term.streams.size || term.meta.state !== 'finished') return;
+    term.output.invalidate();
+    if (this.terminals.get(term.meta.address) !== term) term.vt.dispose();
+    else if (!term.autoRm) {
+      try {
+        term.vt.retire();
+      } catch (e) {
+        // A failed text export still leaves the original grid readable.
+        this.logger(`termcore: could not compact ${term.meta.address}: ${(e as Error).message}`);
+      }
+    }
   }
 
   private finishTerminal(term: ManagedTerminal, exit: Exit): void {
     if (term.meta.state !== 'live') return;
+    delete term.meta.restored_shell;
     const prevHolder = term.holder;
     term.holder = null;
     Object.assign(term.meta, {
@@ -491,16 +705,22 @@ export class InternalCoreServer {
       signal: exit.signal,
     });
     term.foreground = null;
-    for (const st of [...term.streams]) st.finishWithExit(exit);
+    term.vt.clearStatus();
+    if (term.streams.size) {
+      for (const st of [...term.streams]) st.finishWithExit(exit);
+    } else this.releaseDrained(term);
     prevHolder?.disconnect();
 
     const rec = toRecord(term);
+    const store = this.store;
+    let saved = false;
     if (term.autoRm) {
       this.terminals.delete(term.meta.address);
-      this.store?.deleteTerminal(term.meta.address);
+      if (!term.streams.size) term.vt.dispose();
+      if (store) saved = this.tryPersist('finish_delete', () => store.deleteTerminal(term.meta.address));
       this.bus.emit({ type: 'removed', terminal: term.meta.address, data: {}, record: rec });
     } else {
-      this.store?.upsertTerminal(toPersisted(term));
+      if (store) saved = this.tryPersist('finish_upsert', () => store.upsertTerminal(toPersisted(term)));
       this.bus.emit({
         type: 'finished',
         terminal: term.meta.address,
@@ -516,7 +736,7 @@ export class InternalCoreServer {
     }
     // The holder left its program's exit for a node that would come back
     // without it (written before it told this one): known, and saved, now.
-    if (term.meta.sock_path) void rm(exitRecordPath(term.meta.sock_path), { force: true }).catch(() => {});
+    if (saved && term.meta.sock_path) void rm(exitRecordPath(term.meta.sock_path), { force: true }).catch(() => {});
     this.syncFgPoller();
   }
 
@@ -529,13 +749,22 @@ export class InternalCoreServer {
     if (!key) return null;
     const direct = this.terminals.get(key);
     if (direct) return direct;
-    for (const t of this.terminals.values()) if (t.meta.state === 'live' && t.meta.name === key) return t;
+    for (const t of this.terminals.values()) if (t.meta.state !== 'finished' && t.meta.name === key) return t;
     return null;
   }
 
-  private needTerminal(cli: wire.HcClientSession, id: number, target: string): ManagedTerminal | null {
+  private needTerminal(
+    cli: wire.HcClientSession,
+    id: number,
+    target: string,
+    access: 'read' | 'change' = 'change',
+  ): ManagedTerminal | null {
     const term = this.resolveTerminal(target);
     if (!term) cli.fail(id, 'not_found', `no terminal ${JSON.stringify(target)}`);
+    if (term?.meta.state === 'lost' && access !== 'read') {
+      cli.fail(id, 'unavailable', 'terminal is not connected');
+      return null;
+    }
     return term;
   }
 
@@ -553,10 +782,26 @@ export class InternalCoreServer {
 
   private refreshForeground(term: ManagedTerminal): void {
     if (term.meta.state !== 'live') return;
+    const prev = term.foreground;
     const next = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
-    if (!sameForeground(term.foreground, next)) {
+    if (!sameForeground(prev, next)) {
       term.foreground = next;
-      this.bus.emit({ type: 'foreground', terminal: term.meta.address, data: next, record: toRecord(term) });
+      // Clear lingering OSC 7501 status when a child program exits back to
+      // the root interactive shell (matches herdr-core).
+      const cleared =
+        term.meta.pid !== null &&
+        prev !== null &&
+        prev.pid !== term.meta.pid &&
+        next !== null &&
+        next.pid === term.meta.pid &&
+        isInteractiveShell(term.meta.argv)
+          ? term.vt.clearStatus()
+          : undefined;
+      const rec = toRecord(term);
+      this.bus.emit({ type: 'foreground', terminal: term.meta.address, data: next, record: rec });
+      if (cleared !== undefined) {
+        this.bus.emit({ type: 'status', terminal: term.meta.address, data: cleared, record: rec });
+      }
     }
   }
 
@@ -601,28 +846,47 @@ export class InternalCoreServer {
         onRpc: (s, payload) => void this.handleRpc(s, payload),
         onChannel: (s, ch, kind, payload) =>
           wire.routeChannelFrame(s, ch, kind, payload, {
-            onInput: (addr, data) =>
-              void this.terminals
-                .get(addr)
-                ?.holder?.write(data)
-                .catch(() => {}),
+            onInput: (addr, data, automatic) => {
+              const term = this.terminals.get(addr);
+              const holder = term && writableHolder(term);
+              if (holder && !(automatic && holder.info.snapshot)) void holder.write(data).catch(() => {});
+            },
+            onDisplay: (addr, display) => {
+              const term = this.terminals.get(addr);
+              if (term)
+                void writableHolder(term)
+                  ?.display(display)
+                  .catch(() => {});
+            },
             onResize: (st, cols, rows) => {
               const term = this.terminals.get(st.terminalAddr);
-              if (term) void this.resizeTerminal(term, cols, rows, st);
+              if (term) void this.resizeTerminal(term, cols, rows);
             },
           }),
       })
       .catch(() => {});
   }
 
-  private async resizeTerminal(term: ManagedTerminal, cols: number, rows: number, origin?: wire.CreditStream): Promise<void> {
-    if (term.meta.state !== 'live' || !term.holder || (term.meta.cols === cols && term.meta.rows === rows)) return;
+  private async resizeTerminal(term: ManagedTerminal, cols: number, rows: number): Promise<void> {
+    const holder = writableHolder(term);
+    if (!holder) return;
+    // Only the holder knows where this resize falls among PTY writes.
+    // Even a request for the current size may follow an in-flight resize.
+    await holder.resize(cols, rows).catch(() => {});
+    if (writableHolder(term) === holder && !holder.info.snapshot) this.applyGrid(term, cols, rows);
+  }
+
+  private applyGrid(term: ManagedTerminal, cols: number, rows: number) {
+    term.output.resize(term.vt, cols, rows);
+    this.recordGrid(term, cols, rows);
+    for (const st of term.streams) st.flush();
+  }
+
+  private recordGrid(term: ManagedTerminal, cols: number, rows: number) {
+    if (term.meta.cols === cols && term.meta.rows === rows) return;
     term.meta.cols = cols;
     term.meta.rows = rows;
-    term.vt.resize(cols, rows);
-    await term.holder.resize(cols, rows).catch(() => {});
-    this.store?.upsertTerminal(toPersisted(term));
-    for (const st of term.streams) if (st !== origin && st.resizeNotifications) st.sendResize(cols, rows);
+    this.tryPersist('resize', () => this.store?.upsertTerminal(toPersisted(term)));
     this.bus.emit({ type: 'size', terminal: term.meta.address, data: { cols, rows }, record: toRecord(term) });
   }
 
@@ -639,16 +903,16 @@ export class InternalCoreServer {
         return cli.reply(id, { terminals: list, hidden_finished: 0, machines: [] });
       }
       if (method === 'terminal.get') {
-        const term = this.needTerminal(cli, id, target);
+        const term = this.needTerminal(cli, id, target, 'read');
         if (!term) return;
         this.refreshForeground(term);
         return cli.reply(id, toRecord(term));
       }
       if (method === 'terminal.read') {
-        const term = this.needTerminal(cli, id, target);
+        const term = this.needTerminal(cli, id, target, 'read');
         if (!term) return;
         const lines = typeof p.lines === 'number' && Number.isFinite(p.lines) ? Math.max(0, Math.trunc(p.lines)) : 0;
-        return cli.reply(id, { text: term.vt.readText(lines), complete: true, how: 'screen' });
+        return cli.reply(id, { text: term.vt.readText(lines), complete: term.history === 'current', how: 'screen' });
       }
       if (method === 'terminal.kill') return await this.rpcKill(cli, id, target, p);
       if (method === 'terminal.rm') return await this.rpcRm(cli, id, target, p);
@@ -674,8 +938,9 @@ export class InternalCoreServer {
       if (method === 'terminal.interrupt') {
         const term = this.needTerminal(cli, id, target);
         if (!term) return;
-        if (term.meta.state !== 'live' || !term.holder) return cli.fail(id, 'unavailable', 'terminal is not live');
-        await term.holder.signal('SIGINT');
+        const holder = writableHolder(term);
+        if (!holder) return cli.fail(id, 'unavailable', 'terminal is not connected');
+        await holder.signal('SIGINT');
         return cli.reply(id, {});
       }
       if (method === 'terminal.attach') return await this.rpcAttach(cli, id, p as unknown as AttachParams);
@@ -720,7 +985,8 @@ export class InternalCoreServer {
       }
       cli.fail(id, 'unsupported', `unknown method ${JSON.stringify(method)}`, -32601);
     } catch (e) {
-      cli.fail(id, 'internal', (e as Error).message);
+      const sys = classifySystemError(e);
+      cli.fail(id, sys?.code ?? 'internal', defaultRedactor.redactLine((e as Error).message));
     }
   }
 
@@ -729,7 +995,7 @@ export class InternalCoreServer {
     const parsed = wire.parseRunParams(p, this.opts.dirs.home, defaultShell);
     if (!parsed.ok) return cli.fail(id, 'usage', parsed.error);
     const r = parsed.value;
-    if (r.name && [...this.terminals.values()].some((t) => t.meta.state === 'live' && t.meta.name === r.name)) {
+    if (r.name && [...this.terminals.values()].some((t) => t.meta.state !== 'finished' && t.meta.name === r.name)) {
       return cli.fail(id, 'name_taken', `name ${JSON.stringify(r.name)} is already taken`);
     }
 
@@ -748,11 +1014,22 @@ export class InternalCoreServer {
       keep: r.keep,
     });
     // Record ownership before spawning the holder so a crash between spawn and
-    // completion never leaves an unrecorded holder behind.
-    this.store.upsertTerminal(provisional);
+    // completion never leaves an unrecorded holder behind. Must NOT swallow
+    // persistence errors (unlike runtime tryPersist): if pre-registration fails
+    // (e.g. SQLITE_FULL / ENOSPC), fail the spawn immediately without launching
+    // any holder so the next adoptHolders never kills a user terminal.
+    try {
+      this.store.upsertTerminal(provisional);
+    } catch (e) {
+      const sys = classifySystemError(e);
+      const msg = defaultRedactor.redactLine((e as Error).message);
+      this.logger(`termcore: pre-register ${address} failed (${sys?.code ?? 'internal'}): ${msg}`);
+      return cli.fail(id, sys?.code ?? 'internal', msg);
+    }
     let client: PtyHolderClient;
     try {
       client = await spawnPtyHolder(this.opts.ptyHolderBin, {
+        terminal: true,
         sockPath,
         argv: r.argv,
         cols: r.cols,
@@ -771,7 +1048,9 @@ export class InternalCoreServer {
       } catch {
         // store already closed
       }
-      return cli.fail(id, 'spawn_failed', (e as Error).message);
+      const sys = classifySystemError(e);
+      const msg = defaultRedactor.redactLine((e as Error).message);
+      return cli.fail(id, sys?.code ?? 'spawn_failed', msg);
     }
     // The core stopped while the holder started: nothing would own it.
     const store = this.store;
@@ -797,7 +1076,6 @@ export class InternalCoreServer {
     }
     this.bindHolder(term, client);
     this.terminals.set(address, term);
-    if (client.info.ring_end_seq > client.info.ring_start_seq) await client.replay(0n).catch(() => {});
     if (term.meta.state === 'live') term.foreground = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
 
     const rec = toRecord(term);
@@ -806,24 +1084,38 @@ export class InternalCoreServer {
     cli.reply(id, rec);
   }
 
-  private async killLiveHolder(term: ManagedTerminal): Promise<void> {
-    term.killRequested = true;
+  private recordTermination(term: ManagedTerminal, signal: number | null) {
+    if (term.meta.reason === 'stop_requested') return;
+    if (!this.store) throw new Error('terminal core stopped');
+    if (term.meta.keep) this.store.recordTermination(term.meta, signal);
+    term.meta.reason = signal === null ? 'stop_requested' : 'signal_requested';
+    term.meta.signal = signal;
+  }
+
+  private async killLiveHolder(term: ManagedTerminal, holder: PtyHolderClient): Promise<boolean> {
+    this.recordTermination(term, null);
     term.stopRequested = true;
-    await term.holder?.stop().catch(() => {});
-    if (term.meta.state === 'live') this.finishTerminal(term, { reason: 'killed', exit_code: null, signal: null });
+    await holder.stop().catch(() => {});
+    if (term.meta.state !== 'live') return true;
+    if (term.holder !== holder || this.terminals.get(term.meta.address) !== term) return false;
+    this.finishTerminal(term, holderExit(term.meta, holder.exitInfo ?? undefined));
+    return true;
   }
 
   private async rpcKill(cli: wire.HcClientSession, id: number, target: string, p: Record<string, unknown>): Promise<void> {
     const term = this.needTerminal(cli, id, target);
-    if (!term || term.meta.state !== 'live' || !term.holder) return term ? cli.reply(id, {}) : undefined;
+    if (!term || term.meta.state !== 'live') return term ? cli.reply(id, {}) : undefined;
+    const holder = writableHolder(term);
+    if (!holder) return cli.fail(id, 'unavailable', 'terminal is not connected');
     const sig = typeof p.signal === 'string' ? p.signal : '';
     if (sig) {
       if (!ALLOWED_SIGNALS_SET.has(sig)) return cli.fail(id, 'usage', `unsupported signal ${JSON.stringify(sig)}`);
-      term.killRequested = true;
-      await term.holder.signal(sig as PtySignalName).catch(() => {});
+      const signal = resolveSignalNumber(sig as PtySignalName);
+      this.recordTermination(term, signal);
+      await holder.signal(signal);
       return cli.reply(id, {});
     }
-    await this.killLiveHolder(term);
+    if (!(await this.killLiveHolder(term, holder))) return cli.fail(id, 'unavailable', 'terminal changed while stopping');
     cli.reply(id, {});
   }
 
@@ -832,10 +1124,19 @@ export class InternalCoreServer {
     if (!term) return;
     if (term.meta.state === 'live') {
       if (p.force !== true) return cli.fail(id, 'conflict', `terminal ${term.meta.address} is still live`);
-      await this.killLiveHolder(term);
+      const holder = writableHolder(term);
+      if (!holder) return cli.fail(id, 'unavailable', 'terminal is not connected');
+      if (!(await this.killLiveHolder(term, holder))) return cli.fail(id, 'unavailable', 'terminal changed while stopping');
     }
+    // Finishing can remove an auto-rm terminal. A later occupant of the
+    // address has its own record and must survive this request.
+    const current = this.terminals.get(term.meta.address);
+    if (!current && term.autoRm) return cli.reply(id, {});
+    if (current !== term) return cli.fail(id, 'unavailable', 'terminal changed while removing');
     const rec = toRecord(term);
-    if (this.terminals.delete(term.meta.address)) this.bus.emit({ type: 'removed', terminal: term.meta.address, data: {}, record: rec });
+    this.terminals.delete(term.meta.address);
+    if (!term.streams.size) term.vt.dispose();
+    this.bus.emit({ type: 'removed', terminal: term.meta.address, data: {}, record: rec });
     this.store?.deleteTerminal(term.meta.address);
     cli.reply(id, {});
   }
@@ -843,17 +1144,34 @@ export class InternalCoreServer {
   private async rpcAttach(cli: wire.HcClientSession, id: number, ap: AttachParams): Promise<void> {
     const term = this.needTerminal(cli, id, typeof ap.terminal === 'string' ? ap.terminal : '');
     if (!term) return;
-    if (term.meta.state !== 'live' || !term.holder) return cli.fail(id, 'unavailable', 'terminal is not live');
+    const holder = writableHolder(term);
+    if (!holder) return cli.fail(id, 'unavailable', 'terminal is not connected');
+    const sync = holder.info.snapshot ? ap.sync : undefined;
+    if (sync !== undefined && !isTerminalSync(sync)) return cli.fail(id, 'usage', 'invalid terminal cursor');
     const observe = ap.observe === true;
     const resizeNotifications = ap.resize_notifications === true;
     const reqCols = typeof ap.cols === 'number' ? Math.trunc(ap.cols) : 0;
     const reqRows = typeof ap.rows === 'number' ? Math.trunc(ap.rows) : 0;
-    if (!observe && reqCols >= 1 && reqCols <= 65535 && reqRows >= 1 && reqRows <= 65535) {
+    if (!observe && reqCols > 0 && reqRows > 0) {
+      if (!validGrid(reqCols, reqRows)) return cli.fail(id, 'usage', 'terminal grid too large');
+      if (ap.display) void holder.display(ap.display).catch(() => {});
       await this.resizeTerminal(term, reqCols, reqRows);
     }
+    try {
+      await holder.synchronize();
+    } catch {
+      return cli.fail(id, 'unavailable', 'holder disconnected while attaching');
+    }
+    if (writableHolder(term) !== holder) return cli.fail(id, 'unavailable', 'terminal changed while attaching');
 
+    if (cli.socket.destroyed) return;
     const channel = cli.nextChannel++;
-    const stream = new wire.CreditStream({
+    const stream = new CreditStream({
+      output: term.output,
+      vt: term.vt,
+      history: ap.history ?? 0,
+      sync,
+      resumed: ap.resumed,
       channel,
       terminalAddr: term.meta.address,
       observe,
@@ -862,16 +1180,19 @@ export class InternalCoreServer {
       onDetach: () => {
         cli.streams.delete(channel);
         term.streams.delete(stream);
+        this.releaseDrained(term);
       },
     });
     cli.streams.set(channel, stream);
     term.streams.add(stream);
 
-    cli.reply(id, { channel, terminal: toRecord(term), automatic_input: true, resize_notifications: resizeNotifications });
-    if (resizeNotifications) stream.sendResize(term.meta.cols, term.meta.rows);
-    if (!ap.resumed) {
-      const paint = term.vt.buildInitialPaint(term.rawRing.snapshot(), term.meta.title, ap.history);
-      if (paint.length > 0) stream.sendData(paint);
-    }
+    cli.reply(id, {
+      channel,
+      terminal: toRecord(term),
+      automatic_input: true,
+      resize_notifications: resizeNotifications,
+      ...(sync ? { epoch: term.output.epoch } : {}),
+    });
+    stream.flush();
   }
 }

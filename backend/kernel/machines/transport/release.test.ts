@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { archiveMember, archiveName, bareName } from './builds.ts';
+import { tunnelGet } from './tunnel.ts';
 import { deployCode } from './errors.ts';
 import { CACHE_RETENTION_MS, ownFile, ownGz, parseSums, Release, SUMS, unreachable, type OwnExecutable } from './release.ts';
 
@@ -137,9 +138,12 @@ async function tlsRelease(files: Record<string, string>) {
   const hits: string[] = [];
   const srv = createHttpsServer(TLS, (req, res) => {
     hits.push(req.url ?? '');
+    if (req.url === '/redirect') return void res.writeHead(302, { Location: '/v1/SHA256SUMS' }).end();
     const body = files[(req.url ?? '').replace(/^\/v1\//, '')];
     if (body === undefined) return void res.writeHead(404).end();
-    res.writeHead(200, { 'content-length': Buffer.byteLength(body) }).end(body);
+    res.writeHead(200, { 'Transfer-Encoding': 'chunked' });
+    res.write(body.slice(0, 5));
+    res.end(body.slice(5));
   });
   servers.push(srv as unknown as Server);
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
@@ -196,6 +200,34 @@ describe('the manifest', () => {
     expect(r.hits).toHaveLength(1);
   });
 
+  test('offline keeps verified local sources without asking the release, a tunnel or the machine', async () => {
+    const cacheDir = temp();
+    const dir = temp();
+    const f = unreachableFetch(refused);
+    const options = { version: 'v1', url: 'https://releases.test/v1', offline: true, dir, cacheDir, fetch: f.fetch };
+    const rel = new Release(options);
+    let forwarded = 0;
+    const tunnel = async () => {
+      forwarded++;
+      throw refused();
+    };
+    expect(rel.url(archiveName(KEY))).toBeUndefined();
+    await expect(rel.digests(KEY, { tunnel })).rejects.toThrow(/hub is offline/);
+    writeFileSync(join(dir, SUMS), sums());
+    const digests = await rel.digests(KEY, { tunnel });
+    await expect(rel.load(KEY, digests)).rejects.toThrow(/hub is offline/);
+    writeFileSync(join(dir, archiveName(KEY)), Buffer.from('wrong archive'));
+    await expect(rel.load(KEY, digests)).rejects.toThrow(/sha256/);
+    writeFileSync(join(dir, archiveName(KEY)), ARCHIVE);
+    expect(await rel.load(KEY, digests)).toEqual({ kind: 'archive', bytes: ARCHIVE });
+    const cached = new Release({ ...options, dir: undefined });
+    writeFileSync(join(cacheDir, SUMS + '-v1'), sums());
+    writeFileSync(join(cacheDir, bareName(KEY) + '-' + digests.exe.slice(0, 16) + '.tar.gz'), ARCHIVE);
+    expect(await cached.load(KEY, await cached.digests(KEY, { tunnel }))).toEqual({ kind: 'archive', bytes: ARCHIVE });
+    expect(f.asked).toEqual([]);
+    expect(forwarded).toBe(0);
+  });
+
   test("the operator's directory's comes first", async () => {
     const dir = temp();
     writeFileSync(join(dir, SUMS), sums());
@@ -242,6 +274,9 @@ describe('the manifest', () => {
     expect(opened).toEqual(['releases.test:443']);
     expect(t.hits).toEqual(['/v1/SHA256SUMS']);
     expect(readFileSync(join(cacheDir, `${SUMS}-v1`), 'utf8')).toBe(sums());
+    const redirected = await tunnelGet('https://releases.test/redirect', t.open(opened), { max: 1 << 20, timeoutMs: 60_000, ca: TEST_CA });
+    expect(redirected.toString('utf8')).toBe(sums());
+    expect(t.hits.slice(-2)).toEqual(['/redirect', '/v1/SHA256SUMS']);
     // Without the test authority (the default ones) the server is refused.
     const e = await new Release({
       version: 'v1',
@@ -266,6 +301,50 @@ describe('the manifest', () => {
       expect((e as Error).message).toContain('the hub could not download');
       expect(asked).toEqual([]);
     }
+  });
+
+  test('a partial manifest or failed response stream cannot authorize a tunnel retry', async () => {
+    const asked: string[] = [];
+    const url = 'https://releases.test/v1';
+    const interrupted = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.error(refused());
+      },
+    });
+    for (const response of [new Response(sums(), { status: 206 }), new Response(interrupted)]) {
+      const send = Object.assign(async () => response, fetch);
+      const rel = new Release({ version: 'v1', url, cacheDir: temp(), fetch: send });
+      await expect(
+        rel.digests(KEY, {
+          tunnel: async (host) => {
+            asked.push(host);
+            throw refused();
+          },
+        }),
+      ).rejects.toThrow('the hub could not download');
+    }
+    expect(asked).toEqual([]);
+  });
+
+  test('a cancelled tunnel open releases a late stream before TLS starts', async () => {
+    const controller = new AbortController();
+    const stream = Promise.withResolvers<Duplex>();
+    const request = tunnelGet('https://releases.test/v1/SHA256SUMS', () => stream.promise, {
+      max: 1024,
+      timeoutMs: 60_000,
+      signal: controller.signal,
+    });
+    controller.abort(new Error('transfer closed'));
+    await expect(request).rejects.toThrow('transfer closed');
+    const connection = new Duplex({
+      read() {},
+      write(_data, _encoding, done) {
+        done();
+      },
+    });
+    stream.resolve(connection);
+    await stream.promise;
+    expect(connection.destroyed).toBe(true);
   });
 
   test('a machine whose ssh does not forward: build_unavailable, saying so', async () => {

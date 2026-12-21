@@ -1,0 +1,38 @@
+.latex-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 8px;
+  padding: 10px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.latex-panel > * {
+  flex: none;
+  min-width: 0;
+}
+.latex-panel .btn {
+  height: auto;
+  min-height: var(--ctl);
+  white-space: normal;
+  text-align: start;
+  justify-content: start;
+}
+.latex-formula {
+  overflow: auto;
+  background: var(--field);
+  border-radius: var(--radius-sm);
+  padding: 4px;
+}
+.latex-pdf {
+  position: relative;
+  height: clamp(280px, 54vh, 800px);
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+}
+.latex-log {
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 220px;
+}

@@ -4,6 +4,7 @@ import {
   CHAT_WIRE_PLUGIN,
   LAYOUT_DOCUMENT,
   isChatPluginEnvelope,
+  isTerminalPluginEnvelope,
   layoutPlacements,
   layoutTerminalWorkspaces,
   makeChatLayoutView,
@@ -92,5 +93,9 @@ describe('shared/lib/layout', () => {
     expect(isChatPluginEnvelope({ t: 'plugin', plugin: 'chat', data: null })).toBe(false);
     expect(isChatPluginEnvelope({ t: 'plugin', plugin: 'chat', data: [] })).toBe(false);
     expect(isChatPluginEnvelope(null)).toBe(false);
+    const terminal = { t: 'plugin', plugin: 'terminals', m: 'local', data: { t: 'changed' } };
+    expect(isTerminalPluginEnvelope(terminal)).toBe(true);
+    expect(isTerminalPluginEnvelope({ ...terminal, m: '' })).toBe(false);
+    expect(isTerminalPluginEnvelope({ ...terminal, data: [] })).toBe(false);
   });
 });

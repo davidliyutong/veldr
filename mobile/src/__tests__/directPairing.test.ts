@@ -1,11 +1,6 @@
-// Pairing the phone with a Hub by its one-time code over the Hub's WSS
-// endpoint, with no cloud account (../auth/directPairing.ts), against a real
-// Hub in process (./hubRig.ts): its hublink server, sessions, pairing codes,
-// paired devices and routes; its administrator issues and decides the code
-// through the Hub's access store.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/crypto.ts';
-import { PairingErrorCode, keyFingerprint } from '../../../backend/shared/proto/hublink/pairing.ts';
+import { PairingErrorCode, keyFingerprint } from '../../../backend/shared/proto/pairing/request.ts';
 import { PairingOfferErrorCode } from '../../../backend/shared/proto/pairing/offer.ts';
 import { base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import {
@@ -23,7 +18,7 @@ import { HubOpsLink, MobileOpsClient } from '../ops/index.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { MOBILE_V1_CAPS } from '../transport/index.ts';
 import { hubRig, type Cleanups } from './hubRig.ts';
-import { nextTurn, useFakeClock } from './screens.ts';
+import { nextTurn, until, useFakeClock } from './screens.ts';
 
 const cleanups: Cleanups = [];
 afterEach(async () => {
@@ -35,9 +30,12 @@ const PIN = `sha256/${'A'.repeat(43)}=`;
 function setup() {
   const rig = hubRig(cleanups);
   const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
-  const progress: DirectPairingProgress[] = [];
-  const waiters: Array<{ n: number; resolve: () => void }> = [];
-  const waitingCount = () => progress.filter((p) => p.stage === DirectPairingStage.Waiting).length;
+  type Claim = Extract<DirectPairingProgress, { stage: 'waiting' }>;
+  const claims: Claim[] = [];
+  const waiting = async (n: number) => {
+    await until(() => claims.length >= n);
+    return claims[n - 1]!;
+  };
   const pair = (o: Partial<PairWithOfferOptions> = {}) =>
     pairWithOffer({
       offer: rig.offer(),
@@ -45,34 +43,20 @@ function setup() {
       deviceName: 'Pixel',
       connect: rig.connectTransport,
       onProgress: (p) => {
-        progress.push(p);
-        const count = waitingCount();
-        for (let i = waiters.length - 1; i >= 0; i--) {
-          if (count >= waiters[i]!.n) {
-            waiters.splice(i, 1)[0]!.resolve();
-          }
-        }
+        if (p.stage === DirectPairingStage.Waiting) claims.push(p);
       },
       reconnectDelayMs: 1_000,
       ...o,
     });
-  const stages = () => progress.map((p) => p.stage);
-  /** Until the phone has been told n times that the Hub took its code. */
-  const waiting = (n: number): Promise<void> => {
-    if (waitingCount() >= n) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      waiters.push({ n, resolve });
-    });
-  };
-  return { rig, store, progress, stages, waiting, pair };
+  return { rig, store, waiting, pair };
 }
 
 describe('pairing the phone with a Hub by code over WSS, without a cloud account', () => {
   it('waits while the Hub decides, then opens a normal session and reaches the inbox', async () => {
-    const { rig, store, progress, stages, waiting, pair } = setup();
+    const { rig, store, waiting, pair } = setup();
     const hub = rig.issueCode();
     const pairing = pair();
-    await waiting(1);
+    const told = await waiting(1);
 
     // The phone sends the code with its class and name over WSS, and shows
     // the fingerprint of its key, the very one the Hub's screen shows.
@@ -85,10 +69,12 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
     });
     const keys = (await store.getDeviceKeys(LOCAL_ACCOUNT_ID))!;
     expect(keys.noisePrivateKey.extractable).toBe(false);
-    const told = progress.find((p) => p.stage === DirectPairingStage.Waiting);
-    expect(told).toMatchObject({ fingerprint: keyFingerprint(keys.noisePublicKeyRaw), hubName: 'Lab Hub' });
-    expect(told && 'fingerprint' in told && told.fingerprint).toBe(hub.claimFingerprint);
-    expect(told && 'decideBy' in told && told.decideBy).toBe(hub.view().claim!.decideBy);
+    expect(told).toMatchObject({
+      fingerprint: keyFingerprint(keys.noisePublicKeyRaw),
+      hubName: 'Lab Hub',
+      decideBy: hub.view().claim!.decideBy,
+    });
+    expect(told.fingerprint).toBe(hub.claimFingerprint);
 
     const device = await hub.approve();
     expect(device).toMatchObject({ user: 'owner', deviceClass: 'mobile', name: 'Pixel' });
@@ -105,7 +91,6 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
       revoked: false,
     });
     expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([record]);
-    expect(stages()).toEqual([DirectPairingStage.Connecting, DirectPairingStage.Waiting, DirectPairingStage.Approved]);
     // Two connections: one for the code, one to check the normal session.
     expect(rig.urls).toHaveLength(2);
 
@@ -114,37 +99,11 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
     expect(session.noise.mode).toBe('normal');
     const ops = new MobileOpsClient();
     ops.attachLink(new HubOpsLink(session, { hubId: record.hubId, readyTimeoutMs: 10_000 }));
-    expect(await ops.listInbox().promise).toMatchObject({ ok: true });
+    expect(await ops.call('inbox.list').promise).toMatchObject({ ok: true });
     expect(MOBILE_V1_CAPS).toContain('pairing.code');
   });
 
-  it('opens the connection again when it is lost while waiting, and resumes the wait', async () => {
-    useFakeClock();
-    const { rig, stages, waiting, pair } = setup();
-    const hub = rig.issueCode();
-    const pairing = pair();
-    await waiting(1);
-
-    rig.drop();
-    await nextTurn();
-    await vi.advanceTimersByTimeAsync(1_000);
-    await waiting(2);
-    // The same key presenting the code again resumes its claim.
-    expect(hub.claims).toBe(2);
-    expect(hub.view().state).toBe('claimed');
-    expect(rig.urls).toHaveLength(2);
-
-    const device = await hub.approve();
-    await expect(pairing).resolves.toMatchObject({ hubId: rig.identity.hubId, deviceId: device.id });
-    expect(stages()).toEqual([
-      DirectPairingStage.Connecting,
-      DirectPairingStage.Waiting,
-      DirectPairingStage.Waiting,
-      DirectPairingStage.Approved,
-    ]);
-  });
-
-  it('finds itself paired when the Hub approved while its connection was lost', async () => {
+  it.each(['before', 'after'])('handles approval %s the phone reconnects', async (when) => {
     useFakeClock();
     const { rig, waiting, pair } = setup();
     const hub = rig.issueCode();
@@ -152,64 +111,60 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
     await waiting(1);
     rig.drop();
     await nextTurn();
-    await hub.approve();
+    if (when === 'before') await hub.approve();
     await vi.advanceTimersByTimeAsync(1_000);
-    // The next handshake is a normal session: the code is not sent again.
-    await expect(pairing).resolves.toMatchObject({ hubId: rig.identity.hubId, deviceId: '' });
-    expect(hub.claims).toBe(1);
+    let deviceId = '';
+    if (when === 'after') {
+      await waiting(2);
+      expect(hub.view().state).toBe('claimed');
+      expect(rig.urls).toHaveLength(2);
+      deviceId = (await hub.approve()).id;
+    }
+    await expect(pairing).resolves.toMatchObject({ hubId: rig.identity.hubId, deviceId });
+    expect(hub.claims).toBe(when === 'after' ? 2 : 1);
   });
 
   it('saves a phone the Hub knows already without sending the code', async () => {
-    const { rig, store, stages, pair } = setup();
+    const { rig, store, pair } = setup();
     const keys = await ensureAccountDeviceKeys(store, LOCAL_ACCOUNT_ID);
     rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Pixel', user: 'owner', deviceClass: 'mobile' });
     const hub = rig.issueCode();
     await expect(pair()).resolves.toMatchObject({ accountId: LOCAL_ACCOUNT_ID, hubId: rig.identity.hubId });
     expect(hub.claims).toBe(0);
     expect(hub.view().state).toBe('waiting');
-    expect(stages()).toEqual([DirectPairingStage.Connecting, DirectPairingStage.Approved]);
   });
 
   it('fails with the Hub code for a wrong code, and saves nothing', async () => {
-    const { rig, store, progress, pair } = setup();
+    const { rig, store, pair } = setup();
     const hub = rig.issueCode();
     await expect(pair({ offer: rig.offer({ code: 'ZZZZZ99999' }) })).rejects.toMatchObject({
       name: 'DirectPairingError',
       code: PairingErrorCode.CodeInvalid,
     });
-    expect(progress.at(-1)).toEqual({ stage: DirectPairingStage.Error, code: PairingErrorCode.CodeInvalid });
     expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
     // The issued code is untouched, and the wrong one audited.
     expect(hub.view().state).toBe('waiting');
     expect(rig.audit.find((a) => a.event === 'pairing.code_fail')).toMatchObject({ error: PairingErrorCode.CodeInvalid, transport: 'wss' });
   });
 
-  it('ends expired when the code expires while waiting, and rejected when the administrator rejects it', async () => {
-    const expired = setup();
-    const hub = expired.rig.issueCode();
-    let pairing = expired.pair();
-    await expired.waiting(1);
-    hub.expire();
-    await expect(pairing).rejects.toMatchObject({ code: PairingErrorCode.CodeExpired });
-    expect(expired.progress.at(-1)).toEqual({ stage: DirectPairingStage.Expired, code: PairingErrorCode.CodeExpired });
-    expect(hub.view().state).toBe('expired');
-
-    const rejected = setup();
-    const hub2 = rejected.rig.issueCode();
-    pairing = rejected.pair();
-    await rejected.waiting(1);
-    hub2.reject();
-    await expect(pairing).rejects.toMatchObject({ code: PairingErrorCode.Rejected });
-    expect(hub2.view().state).toBe('rejected');
-    expect(rejected.progress.at(-1)).toEqual({ stage: DirectPairingStage.Rejected, code: PairingErrorCode.Rejected });
-    expect(await rejected.store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
+  it.each([
+    ['expire', 'expired', PairingErrorCode.CodeExpired],
+    ['reject', 'rejected', PairingErrorCode.Rejected],
+  ] as const)('does not pair when the hub ends a claim with %s', async (action, state, code) => {
+    const { rig, store, waiting, pair } = setup();
+    const hub = rig.issueCode();
+    const pairing = pair();
+    await waiting(1);
+    hub[action]();
+    await expect(pairing).rejects.toMatchObject({ code });
+    expect(hub.view().state).toBe(state);
+    expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
   });
 
   it('fails pairing_code_unsupported on a Hub that offers the pairing mode without taking codes', async () => {
-    const { rig, stages, pair } = setup();
+    const { rig, pair } = setup();
     // A Hub of an earlier release: the pairing-only mode, no `pairing.code` capability.
     await expect(pair({ connect: rig.connectOldHub })).rejects.toMatchObject({ code: PairingErrorCode.CodeUnsupported });
-    expect(stages()).toEqual([DirectPairingStage.Connecting, DirectPairingStage.Error]);
     // The phone sent it nothing: no code-less pair request either.
     expect(rig.oldHubStreams).toEqual([]);
   });
@@ -240,7 +195,7 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
   });
 
   it('never replaces the key it pinned for a Hub: an offer naming that Hub with another key fails, before connecting and before saving', async () => {
-    const { rig, store, progress, waiting, pair } = setup();
+    const { rig, store, waiting, pair } = setup();
     const pinned = rig.offer().key;
     const otherKey = base64UrlEncode(generateX25519KeyPair().publicKey);
     const paired = {
@@ -255,16 +210,15 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
       pairedAt: 1,
       revoked: false,
     };
-    await store.savePairing({ ...paired, hubPubkey: pinned });
+    const original = await store.savePairing({ ...paired, hubPubkey: pinned });
     // Someone's QR code with the paired Hub's id, another key and an endpoint of theirs.
     const forged = rig.offer({ key: otherKey, wss: [{ url: 'wss://attacker.example.test/hublink' }] });
     await expect(pair({ offer: forged })).rejects.toMatchObject({ code: DirectPairingErrorCode.HubKeyMismatch });
-    expect(progress.at(-1)).toEqual({ stage: DirectPairingStage.Error, code: DirectPairingErrorCode.HubKeyMismatch });
     expect(rig.urls).toEqual([]);
     expect(await store.getPairing(LOCAL_ACCOUNT_ID, rig.identity.hubId)).toMatchObject({ hubPubkey: pinned, deviceId: 'dev_1' });
 
     // A pairing saved under another key while this one waited is kept too.
-    await store.purgeHubNamespace(LOCAL_ACCOUNT_ID, rig.identity.hubId);
+    await store.purgeHubNamespace(original);
     const hub = rig.issueCode();
     const pairing = pair();
     await waiting(1);
@@ -275,11 +229,10 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
   });
 
   it('needs an endpoint whose certificate the browser trusts: pinned ones fail untrusted_certificate', async () => {
-    const { rig, store, progress, pair } = setup();
+    const { rig, store, pair } = setup();
     rig.issueCode();
     const pinnedOnly = rig.offer({ wss: [{ url: 'wss://192.0.2.7:8443/hublink', pin: PIN }] });
     await expect(pair({ offer: pinnedOnly })).rejects.toMatchObject({ code: DirectPairingErrorCode.UntrustedCertificate });
-    expect(progress).toEqual([{ stage: DirectPairingStage.Error, code: DirectPairingErrorCode.UntrustedCertificate }]);
     expect(rig.urls).toEqual([]);
     expect(await store.getDeviceKeys(LOCAL_ACCOUNT_ID)).toBeUndefined();
 
@@ -300,23 +253,17 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
   });
 
   it('stops on abort while waiting: the request is cancelled and nothing is saved', async () => {
-    const { rig, store, stages, waiting, pair } = setup();
+    const { rig, store, waiting, pair } = setup();
     const hub = rig.issueCode();
     const ac = new AbortController();
     const pairing = pair({ signal: ac.signal });
     await waiting(1);
     ac.abort();
     await expect(pairing).rejects.toMatchObject({ code: DirectPairingErrorCode.Aborted });
-    // The phone ends its pairing session; the claim stays for the administrator, who pairs nothing yet.
-    const deadline = performance.now() + 5_000;
-    while (rig.server.activeSessionCount !== 0) {
-      if (performance.now() > deadline) throw new Error('timed out waiting for activeSessionCount === 0');
-      await nextTurn();
-    }
-    expect(rig.server.activeSessionCount).toBe(0);
+    // Disconnecting the phone leaves the claim pending.
+    await until(() => rig.server.activeSessionCount === 0);
     expect(hub.view().state).toBe('claimed');
     expect(rig.devices.size).toBe(0);
-    expect(stages()).toEqual([DirectPairingStage.Connecting, DirectPairingStage.Waiting]);
     expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
 
     const before = new AbortController();

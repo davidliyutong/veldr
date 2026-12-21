@@ -86,7 +86,7 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 echo "==> starting Vite dev server on ${vite_url}"
-(cd web && exec env VITE_DESKTOP_HMR_PORT="$vite_port" ./node_modules/.bin/vite) &
+(cd renderer && exec env VITE_DESKTOP_HMR_PORT="$vite_port" ./node_modules/.bin/vite) &
 vite_pid=$!
 
 ready=0

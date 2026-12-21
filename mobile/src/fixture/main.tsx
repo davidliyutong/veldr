@@ -22,9 +22,8 @@ import { parseHubLayout, type HubTerminalRecord } from '../model/workspaces.ts';
 import type { MobileOpEvent, MobileOpLink } from '../ops/hubTypes.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
-import { sessionKey } from '../state/mobileStore.ts';
-import { setFitted } from '../terminal/view.ts';
-import { CurtainMode, useTerminalPreviewState } from '../../../web/src/components/terminalPreview/state.ts';
+import { setFitted, terminalViewKey } from '../terminal/view.ts';
+import { CurtainMode, useTerminalPreviewState } from '@workspace/session-views/terminalPreview/state';
 import { agentPromptBytes, shellBytes, tuiBytes } from './terminalBytes.ts';
 
 const params = new URLSearchParams(location.search);
@@ -98,7 +97,7 @@ const terminals: Record<string, Record<string, HubTerminalRecord & { cols: numbe
       ...(scene === 'previewPicker'
         ? { agent_session_status: 'ambiguous' }
         : previewScene
-          ? { agent_session: SESSION, agent_session_source: scene === 'previewSplit' ? 'start' : 'pid' }
+          ? { agent_session: SESSION, agent_session_source: scene === 'previewSplit' ? 'user' : 'pid' }
           : {}),
       // Started days ago; its status began minutes ago (the row tells this).
       agent_status_ms: now - 4 * 60_000,
@@ -282,6 +281,7 @@ function fixtureLink(): MobileOpLink {
               () =>
                 r({
                   kind: 'claude',
+                  generation: 'g',
                   candidates: [
                     { id: SESSION, reason: 'open', cwd: '~/webherdr', modified: now - 40_000, title: 'Fix the flaky reconnect test' },
                     {
@@ -460,7 +460,7 @@ async function main(): Promise<void> {
   if (scene === 'previewSplit') preview.setMode('local', 't1', CurtainMode.Split);
   setTimeout(() => {
     for (const e of places[scene] ?? []) navigate(e);
-    if (scene === 'terminalFit') setTimeout(() => setFitted(sessionKey('local', 't1'), true), 1200);
+    if (scene === 'terminalFit') setTimeout(() => setFitted(terminalViewKey('local', 't1'), true), 1200);
     // The key bar as asked: a page swiped to, modifiers held.
     setTimeout(() => {
       const page = Number(params.get('page') ?? 0);

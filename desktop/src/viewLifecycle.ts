@@ -1,11 +1,5 @@
-// Shared placement geometry and lifecycle tiers for native WebContentsViews
-// (used by both browserHost.ts and vscodeHost.ts):
-// - Hidden tabs stay loaded for up to 2 min (at most 3 unfrozen hidden tabs at once).
-// - Hidden tabs freeze after 2 min via CDP Page.setWebLifecycleState('frozen').
-// - Hidden tabs unload after 15 min (App tabs unload only beyond the 6 most recently shown).
-// - Tabs playing audio, with DevTools open, or actively downloading are NEVER frozen or unloaded.
-// - Closing a tab, deleting a workspace, or closing a window destroys views immediately.
-import type { ViewRect } from '../../web/src/host/contract';
+import { waitForResult } from '../../backend/shared/lib/wait';
+import type { ViewRect } from '@workspace/desktop-contract';
 
 export const FREEZE_AFTER_MS = 2 * 60_000;
 export const UNLOAD_AFTER_MS = 15 * 60_000;
@@ -63,159 +57,148 @@ export async function freezeWebContents(wc: LifecycleWebContentsLike): Promise<b
 
 /** Restores a frozen WebContents via CDP `Page.setWebLifecycleState('active')`
  * and detaches the programmatic debugger session. */
-export async function unfreezeWebContents(wc: LifecycleWebContentsLike): Promise<void> {
-  if (wc.isDestroyed()) return;
-  try {
-    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
-    await wc.debugger.sendCommand('Page.setWebLifecycleState', { state: 'active' });
-  } catch {
-    // ignore if already detached/destroyed
-  } finally {
+export async function unfreezeWebContents(wc: LifecycleWebContentsLike, signal?: AbortSignal): Promise<void> {
+  if (wc.isDestroyed() || signal?.aborted) return;
+  // A takeover can immediately authorize a successor. Release the wake
+  // debugger synchronously on cancellation, before that successor starts.
+  let pending = true;
+  const detach = () => {
+    if (!pending) return;
+    pending = false;
     try {
       if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
     } catch {
-      // ignore
+      // Electron may have closed the view.
     }
+  };
+  try {
+    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+    signal?.addEventListener('abort', detach, { once: true });
+    await waitForResult(wc.debugger.sendCommand('Page.setWebLifecycleState', { state: 'active' }), signal);
+  } catch {
+    // ignore if already detached/destroyed
+  } finally {
+    signal?.removeEventListener('abort', detach);
+    detach();
   }
 }
 
-export interface LifecycleItem {
+export interface NativeView {
+  readonly webContents: LifecycleWebContentsLike & {
+    close(): void;
+    focus(): void;
+    on(event: 'media-started-playing', listener: () => void): void;
+    on(event: 'media-paused', listener: () => void): void;
+    on(event: 'devtools-opened', listener: () => void): void;
+    on(event: 'devtools-closed', listener: () => void): void;
+  };
+  setBounds(rect: ViewRect): void;
+  setVisible(visible: boolean): void;
+  setBackgroundColor?(color: string): void;
+}
+
+export interface NativeWindow<V> {
+  readonly id: string;
+  isDestroyed(): boolean;
+  getScaleFactor(): number;
+  addChildView(view: V): void;
+  removeChildView(view: V): void;
+  send(channel: string, payload: unknown): void;
+}
+
+// Activity belongs to one native instance. It follows that instance through
+// visibility changes, but a replacement under the same id starts fresh.
+interface Mounted<V> {
+  readonly view: V;
+  readonly lastShownAt: number;
+  readonly activity: { playingAudio: boolean; devtoolsOpen: boolean; downloads: number };
+}
+
+type Hidden<V> = Mounted<V> & { kind: 'hidden' | 'frozen'; hiddenAt: number; bounds?: ViewRect };
+type Active<V> = (Mounted<V> & { kind: 'visible'; bounds: ViewRect }) | Hidden<V>;
+type Life<V> = { kind: 'lazy' | 'unloaded'; view?: never; bounds?: never } | Active<V>;
+
+export function mounted<V>(life: Life<V>): life is Active<V> {
+  return life.kind !== 'lazy' && life.kind !== 'unloaded';
+}
+
+export interface NativeEntry<V extends NativeView = NativeView> {
+  windowId: string;
   readonly viewId: string;
   readonly isApp: boolean;
-  state: ViewLifecycleState;
-  visible: boolean;
-  hiddenAt: number | undefined;
-  lastShownAt: number;
-  playingAudio: boolean;
-  devtoolsOpen: boolean;
-  activeDownloads: number;
-  isLiveExempt?(): boolean;
-  freeze(): Promise<void> | void;
-  unload(): void;
+  life: Life<V>;
 }
 
-export interface LifecycleDecision {
-  readonly freeze: LifecycleItem[];
-  readonly unload: LifecycleItem[];
-  readonly nextWakeMs: number | undefined;
+export function nativeSummary({ windowId, viewId, life }: NativeEntry) {
+  const state: ViewLifecycleState = life.kind === 'hidden' || life.kind === 'visible' ? 'loaded' : life.kind;
+  return { windowId, viewId, state, visible: life.kind === 'visible', hasLiveView: !!life.view && !life.view.webContents.isDestroyed() };
 }
 
-export function isLifecycleExempt(item: LifecycleItem): boolean {
-  return item.playingAudio || item.devtoolsOpen || item.activeDownloads > 0 || (item.isLiveExempt?.() ?? false);
+// A dock keeps frozen children frozen. Bounds from the old window cannot
+// suppress placement in the new one, even if both windows have the same zoom.
+export function hidden<V>(life: Life<V>, now: number, dock = false): Life<V> {
+  if (!mounted(life)) return life;
+  return { ...life, kind: life.kind === 'frozen' ? 'frozen' : 'hidden', hiddenAt: now, bounds: dock ? undefined : life.bounds };
 }
 
-/** Pure lifecycle tier evaluator for all managed views across windows. */
-export function evaluateLifecycle(items: Iterable<LifecycleItem>, now: number): LifecycleDecision {
+function exempt({ view, activity }: Hidden<NativeView>) {
+  const wc = view.webContents;
+  return (
+    activity.playingAudio ||
+    activity.devtoolsOpen ||
+    activity.downloads > 0 ||
+    (!wc.isDestroyed() && (wc.isCurrentlyAudible() || wc.isDevToolsOpened()))
+  );
+}
+
+/** Rank all mounted App tabs, including visible tabs and exempt ones.
+ * An exempt hidden tab still counts towards the unfrozen limit. */
+export function evaluateLifecycle<E extends NativeEntry>(items: Iterable<E>, now: number, busy: (entry: E) => boolean) {
   const all = [...items];
+  const kept = new Set<E>(
+    all
+      .filter((e): e is E & { life: Active<NativeView> } => e.isApp && mounted(e.life))
+      .sort((a, b) => b.life.lastShownAt - a.life.lastShownAt || a.viewId.localeCompare(b.viewId))
+      .slice(0, MAX_KEPT_APP_TABS),
+  );
 
-  // App tabs unload only beyond the 6 most recently shown (ranked across all
-  // live/frozen App tabs by lastShownAt descending).
-  const liveApps = all
-    .filter((item) => item.isApp && (item.state === 'loaded' || item.state === 'frozen'))
-    .sort((a, b) => b.lastShownAt - a.lastShownAt || a.viewId.localeCompare(b.viewId));
-  const protectedApps = new Set(liveApps.slice(0, MAX_KEPT_APP_TABS).map((item) => item.viewId));
-
-  const unload: LifecycleItem[] = [];
-  const unloading = new Set<string>();
-  let nextWakeMs: number | undefined;
-  const wakeIn = (ms: number) => {
-    const clamped = Math.max(0, ms);
-    nextWakeMs = nextWakeMs === undefined ? clamped : Math.min(nextWakeMs, clamped);
-  };
-
-  // 1. Unload hidden tabs past 15 min (unless exempt or within top 6 App tabs).
-  for (const item of all) {
-    if (item.visible || item.hiddenAt === undefined) continue;
-    if (item.state !== 'loaded' && item.state !== 'frozen') continue;
-    if (isLifecycleExempt(item)) continue;
-    if (item.isApp && protectedApps.has(item.viewId)) continue;
-    const elapsed = now - item.hiddenAt;
-    if (elapsed >= UNLOAD_AFTER_MS) {
-      unload.push(item);
-      unloading.add(item.viewId);
-    } else {
-      wakeIn(UNLOAD_AFTER_MS - elapsed);
-    }
-  }
-
-  // 2. Freeze hidden loaded tabs past 2 min OR beyond MAX_UNFROZEN_HIDDEN (3),
-  //    skipping exempt tabs (audio, DevTools, active downloads).
-  const freeze: LifecycleItem[] = [];
-  const freshCandidates: LifecycleItem[] = [];
-  let exemptUnfrozenCount = 0;
-
-  for (const item of all) {
-    if (item.visible || item.hiddenAt === undefined) continue;
-    if (item.state !== 'loaded' || unloading.has(item.viewId)) continue;
-    if (isLifecycleExempt(item)) {
-      exemptUnfrozenCount++;
+  const freeze: E[] = [];
+  const unload: E[] = [];
+  const fresh: { entry: E; since: number }[] = [];
+  let slots = MAX_UNFROZEN_HIDDEN;
+  let wake = Infinity;
+  for (const entry of all) {
+    const { life } = entry;
+    if (life.kind !== 'hidden' && life.kind !== 'frozen') continue;
+    if (busy(entry) || exempt(life)) {
+      if (life.kind === 'hidden') slots--;
       continue;
     }
-    const elapsed = now - item.hiddenAt;
-    if (elapsed >= FREEZE_AFTER_MS) {
-      freeze.push(item);
-    } else {
-      freshCandidates.push(item);
+    if (!kept.has(entry)) {
+      const due = life.hiddenAt + UNLOAD_AFTER_MS;
+      if (due <= now) {
+        unload.push(entry);
+        continue;
+      }
+      wake = Math.min(wake, due);
     }
+    if (life.kind === 'frozen') continue;
+    if (life.hiddenAt + FREEZE_AFTER_MS <= now) freeze.push(entry);
+    else fresh.push({ entry, since: life.hiddenAt });
   }
-
-  // Oldest hidden tabs freeze first when more than MAX_UNFROZEN_HIDDEN remain unfrozen.
-  freshCandidates.sort((a, b) => (a.hiddenAt ?? 0) - (b.hiddenAt ?? 0) || a.viewId.localeCompare(b.viewId));
-  let unfrozenTotal = exemptUnfrozenCount + freshCandidates.length;
-  let keptStart = 0;
-  while (unfrozenTotal > MAX_UNFROZEN_HIDDEN && keptStart < freshCandidates.length) {
-    freeze.push(freshCandidates[keptStart]!);
-    keptStart++;
-    unfrozenTotal--;
+  fresh.sort((a, b) => a.since - b.since || a.entry.viewId.localeCompare(b.entry.viewId));
+  const overflow = fresh.length - Math.max(0, slots);
+  for (const [i, { entry, since }] of fresh.entries()) {
+    if (i < overflow) freeze.push(entry);
+    else wake = Math.min(wake, since + FREEZE_AFTER_MS);
   }
-  for (let i = keptStart; i < freshCandidates.length; i++) {
-    const item = freshCandidates[i]!;
-    wakeIn(FREEZE_AFTER_MS - (now - (item.hiddenAt ?? now)));
-  }
-
-  return { freeze, unload, nextWakeMs };
+  return { freeze, unload, nextWakeMs: wake < Infinity ? Math.max(0, wake - now) : undefined };
 }
 
 export type TimerScheduler = (fn: () => void, ms: number) => () => void;
 
-const defaultSetTimer: TimerScheduler = (fn, ms) => {
+export const defaultSetTimer: TimerScheduler = (fn, ms) => {
   const handle = setTimeout(fn, ms);
   handle.unref?.();
   return () => clearTimeout(handle);
 };
-
-/** Coalesced timer driver around `evaluateLifecycle`. */
-export class LifecycleScheduler {
-  private cancelTimer?: () => void;
-  private disposed = false;
-
-  constructor(
-    private readonly getItems: () => Iterable<LifecycleItem>,
-    private readonly now: () => number = Date.now,
-    private readonly setTimer: TimerScheduler = defaultSetTimer,
-  ) {}
-
-  /** Evaluates lifecycle tiers immediately, applies freeze/unload actions, and
-   * schedules the next wake timer if any hidden tab has a pending transition. */
-  sweep(): LifecycleDecision {
-    this.cancelTimer?.();
-    this.cancelTimer = undefined;
-    if (this.disposed) return { freeze: [], unload: [], nextWakeMs: undefined };
-    const decision = evaluateLifecycle(this.getItems(), this.now());
-    for (const item of decision.unload) item.unload();
-    for (const item of decision.freeze) void item.freeze();
-    if (!this.disposed && decision.nextWakeMs !== undefined) {
-      this.cancelTimer = this.setTimer(() => {
-        this.cancelTimer = undefined;
-        this.sweep();
-      }, decision.nextWakeMs);
-    }
-    return decision;
-  }
-
-  dispose(): void {
-    this.disposed = true;
-    this.cancelTimer?.();
-    this.cancelTimer = undefined;
-  }
-}

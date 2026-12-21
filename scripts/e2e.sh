@@ -8,7 +8,7 @@
 # Playwright suite in e2e/ against isolated instances. Arguments go to
 # Playwright (a file, -g <title>, --headed, --repeat-each 3).
 #
-# With Docker, the SSH machine tests (e2e/tests/ssh.spec.ts) also get the
+# With Docker, the SSH machine tests (plugins/machines/tests/ssh.spec.ts) also get the
 # machine builds of Docker's Linux, glibc's and musl's (the SSH machine is
 # Alpine), the fake agent and the X program of the program windows
 # (e2e/fakes/xclient.ts) built for it, and the sshd image (e2e/sshd);
@@ -19,7 +19,7 @@
 # hubs take as --agent-dir (a build of no release: nothing is
 # downloaded); hub is this host's. They are built again as another, newer
 # version into machines-newer/ (hub-newer), which takes the nodes over
-# from the first (tests/nodes.spec.ts).
+# from the first (plugins/machines/tests/nodes.spec.ts).
 #
 #   SKIP_WEB=1 scripts/e2e.sh       # reuse the web UI built into <E2E_DIR>/ui
 #   SKIP_BUILD=1 scripts/e2e.sh     # reuse dist/e2e
@@ -67,13 +67,7 @@ fi
 
 # Bun's compile target of a build key (empty: this host's).
 target_of() {
-  case "$1" in
-    "$os-$arch") echo "" ;;
-    linux-amd64) echo bun-linux-x64-baseline ;;
-    linux-arm64) echo bun-linux-arm64 ;;
-    linux-amd64-musl) echo bun-linux-x64-musl-baseline ;;
-    linux-arm64-musl) echo bun-linux-arm64-musl ;;
-  esac
+  if [[ "$1" != "$os-$arch" ]]; then bun backend/scripts/targets.ts "$1"; fi
 }
 
 # Compiles a fake (e2e/fakes/<name>.ts) into one executable for a build
@@ -92,22 +86,24 @@ fake() {
 }
 
 if [[ -z "${SKIP_BUILD:-}" ]]; then
-  echo "==> native submodules (vt, encoder)"
+  pnpm -C backend install --frozen-lockfile >/dev/null
+  echo "==> terminal module and encoder"
   bun backend/scripts/fetch-deps.ts
   if [[ -z "${SKIP_NATIVE:-}" ]]; then
     echo "==> native helpers (native/build.sh)"
     native/build.sh release
   fi
   if [[ -z "${SKIP_WEB:-}" ]]; then
-    # Into this run's directory, not web/dist: runs with their own E2E_DIR
+    # Into this run's directory, not renderer/dist: runs with their own E2E_DIR
     # build and serve their own UI side by side.
-    echo "==> web"
-    (cd web && pnpm install --frozen-lockfile >/dev/null && pnpm exec tsc --noEmit -p . && pnpm exec vite build --outDir "$OUT/ui" --emptyOutDir >/dev/null)
+    echo "==> renderer"
+    bash scripts/install-client-packages.sh >/dev/null
+    (cd renderer && pnpm install --frozen-lockfile >/dev/null && pnpm exec tsc --noEmit -p . && pnpm exec vite build --mode e2e --outDir "$OUT/ui" --emptyOutDir >/dev/null)
   fi
   # The Mobile PWA as it is deployed (its static build), which the
   # screenshot generator serves to a phone-sized window.
   echo "==> mobile PWA"
-  (cd mobile && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
+  (cd mobile && pnpm install --frozen-lockfile >/dev/null && pnpm run build)
   rm -rf "$OUT/mobile" && mkdir -p "$OUT" && cp -R mobile/dist "$OUT/mobile"
   platforms="$os/$arch"
   [[ -n "$darch" && "linux/$darch" != "$platforms" ]] && platforms="$platforms linux/$darch"
@@ -131,7 +127,6 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     fake http "$OUT/linux-$darch/e2e-http" "linux-$darch-musl"
   fi
   echo "==> machine builds"
-  (cd backend && pnpm install --frozen-lockfile >/dev/null)
   common=(--hc "$OUT/hc" --encoder dist/deps/encoder --native dist/native)
   # The bridge extension when a build staged it (scripts/build.sh).
   [[ -d dist/payload/ext ]] && common+=(--ext dist/payload/ext)
@@ -141,9 +136,11 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   [[ -n "$darch" && "linux-$darch" != "$keys" ]] && keys="$keys linux-$darch"
   [[ -n "$darch" ]] && keys="$keys linux-$darch-musl"
   rm -rf "$OUT/machines" "$OUT/machines-newer" "$OUT/payload"
-  for v in dev dev-e2e-newer; do
+  # Chat hosts only replace a provably older build. Use ordered synthetic
+  # git-describe versions so the upgrade path does not depend on file times.
+  for v in 0.0.0-1-g0000001 0.0.0-2-g0000002; do
     dir="$OUT/machines"
-    [[ "$v" == dev ]] || dir="$OUT/machines-newer"
+    [[ "$v" == 0.0.0-1-g0000001 ]] || dir="$OUT/machines-newer"
     mkdir -p "$dir"
     for k in $keys; do
       t=$(target_of "$k")
@@ -159,6 +156,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   done
   cp "$OUT/machines/${SLUG}-$os-$arch" "$OUT/hub"
   cp "$OUT/machines-newer/${SLUG}-$os-$arch" "$OUT/hub-newer"
+  bun backend/scripts/build.ts --out "$OUT/plugin-hub" --version 0.0.0-1-g0000001 --main backend/hosts/bun/testdata/plugin-hub.ts "${common[@]}" >/dev/null
   # The desktop app's smoke test (tests/desktop.spec.ts) runs it unpackaged
   # spawning $OUT/hub (`<slug> desktop`) with $OUT/machines; it skips where
   # the desktop's packages are not installed.

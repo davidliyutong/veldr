@@ -1,24 +1,18 @@
+// @state browser-profiles | Desktop shell and profile | configuration or directory identity changes | synchronize with a verified profile list | require confirmed removal and matching partition | Local Web Apps catalog
+// @state-input web-profiles | Catalog changes invalidate permitted views and outstanding deletion receipts
 // Desktop Web Apps support:
-// 1. Profile partition whitelist synced from the built-in Hub's `/api/web-apps`,
-//    refusing unknown or deleted profiles, clearing partitions when a profile is
-//    deleted, and deleting orphaned `profile-*` directories on startup.
+// 1. Profile partition whitelist synced from this computer's catalog
+//    (webAppsCatalog.ts), refusing unknown or deleted profiles, clearing
+//    partitions when a profile is explicitly deleted.
 // 2. Bounded local favicon cache (at most 64 icons, each at most 32 KiB) for
 //    native browser views' `page-favicon-updated` events.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
-import { sniffWebAppIconMime } from '../../backend/kernel/webapps/icons';
-import { CONTRACT_LIMITS, type BrowserViewError, type ProfileSyncResult } from '../../web/src/host/contract';
-import {
-  BROWSER_PARTITION,
-  DEFAULT_BROWSER_USER_AGENT_MODE,
-  isBrowserUserAgentMode,
-  isValidProfileId,
-  PROFILE_DIR_PREFIX,
-  profilePartition,
-  safeWebUrl,
-  type BrowserUserAgentMode,
-} from './policy';
+import { join, resolve } from 'node:path';
+import { ProfilePartitionReclaimer, type PartitionConfirmResult, type PartitionReclaimDecision } from './partition';
+import { sniffWebAppIconMime } from '../../plugins/webapps/shared/contract';
+import type { BrowserViewError, EndpointParams, WebAppsCatalogSnapshot } from '@workspace/desktop-contract';
+import { BROWSER_PARTITION, DEFAULT_BROWSER_USER_AGENT_MODE, profilePartition, safeWebUrl, type BrowserUserAgentMode } from './policy';
 
 export const MAX_FAVICON_ICONS = 64;
 export const MAX_FAVICON_BYTES = 32 * 1024;
@@ -35,91 +29,9 @@ const ALLOWED_FAVICON_MIMES: ReadonlySet<string> = new Set([
   'image/svg+xml',
 ]);
 
-export interface HubWebAppsLink {
-  fetch(path: string, init?: RequestInit): Promise<{ ok: boolean; json(): Promise<unknown> }>;
-}
-
-export interface ProfilePartitionCleaner {
-  /** Destroys any live views using `profileId`, clears session storage/cache,
-   * and removes the partition directory on disk. */
-  clearProfilePartition(profileId: string): Promise<void>;
-}
-
-/** Removes `<userDataDir>/Partitions/profile-<id>` for any `profile-*` directory
- * that is not present in `allowedProfiles`. Never follows symlinks and verifies
- * strict containment inside `Partitions/`. Returns removed directory names. */
-export function cleanupOrphanedProfileDirs(
-  userDataDir: string,
-  allowedProfiles: ReadonlySet<string>,
-  platform: string = process.platform,
-): string[] {
-  if (!userDataDir) return [];
-  const partitionsDir = resolve(join(userDataDir, 'Partitions'));
-  let entries;
-  try {
-    entries = readdirSync(partitionsDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const caseInsensitive = platform === 'darwin' || platform === 'win32';
-  const allowedLower = caseInsensitive ? new Set([...allowedProfiles].map((id) => id.toLowerCase())) : undefined;
-  const removed: string[] = [];
-
-  for (const entry of entries) {
-    if (!entry.name.startsWith(PROFILE_DIR_PREFIX)) continue;
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    const id = entry.name.slice(PROFILE_DIR_PREFIX.length);
-    const keep = allowedProfiles.has(id) || (allowedLower !== undefined && allowedLower.has(id.toLowerCase()));
-    if (keep) continue;
-    const full = resolve(partitionsDir, entry.name);
-    if (!full.startsWith(partitionsDir + sep)) continue;
-    try {
-      rmSync(full, { recursive: true, force: true });
-      removed.push(entry.name);
-    } catch {
-      // ignore locked/in-use files during startup sweep
-    }
-  }
-  return removed;
-}
-
-/** Removes `<userDataDir>/Partitions/profile-<profileId>` safely (no traversal,
- * no symlink traversal). */
-export function removeProfilePartitionDir(userDataDir: string, profileId: string): boolean {
-  if (!userDataDir || !isValidProfileId(profileId)) return false;
-  const partitionsDir = resolve(join(userDataDir, 'Partitions'));
-  const target = resolve(partitionsDir, `${PROFILE_DIR_PREFIX}${profileId}`);
-  if (!target.startsWith(partitionsDir + sep)) return false;
-  try {
-    rmSync(target, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Parses valid whitelisted profile IDs from a `GET /api/web-apps` payload. */
-export function parseWebAppsProfileIds(reply: unknown): string[] | undefined {
-  if (typeof reply !== 'object' || reply === null) return undefined;
-  const rawProfiles = (reply as { profiles?: unknown }).profiles;
-  if (!Array.isArray(rawProfiles) || rawProfiles.length > CONTRACT_LIMITS.maxProfiles) return undefined;
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of rawProfiles) {
-    if (typeof item !== 'object' || item === null) return undefined;
-    const id = (item as { id?: unknown }).id;
-    if (typeof id !== 'string' || !isValidProfileId(id)) return undefined;
-    if (!seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  return out;
-}
-
-/** What the main process keeps of a Web App from `GET /api/web-apps`: where
- * its start page is, its profile, the user agent of that profile, and whether
- * its icon is detected (`auto`). Names and images stay with the page. */
+/** What the main process keeps of a Web App: where its start page is, its
+ * profile, the user agent of that profile, and whether its icon is detected
+ * (`auto`). Names and images stay with the page. */
 export interface SyncedWebApp {
   readonly id: string;
   readonly url: string;
@@ -128,40 +40,19 @@ export interface SyncedWebApp {
   readonly autoIcon: boolean;
 }
 
-/** Parses the apps of a `GET /api/web-apps` payload (as the built-in Hub
- * validated them: backend/kernel/webapps/store.ts), or undefined when one does
- * not read, so that a sync fails closed. */
-export function parseWebAppsApps(reply: unknown): SyncedWebApp[] | undefined {
-  if (typeof reply !== 'object' || reply === null) return undefined;
-  const rawApps = (reply as { apps?: unknown }).apps;
-  if (rawApps === undefined) return [];
-  if (!Array.isArray(rawApps) || rawApps.length > CONTRACT_LIMITS.maxWebApps) return undefined;
-  const out: SyncedWebApp[] = [];
-  const seen = new Set<string>();
-  for (const item of rawApps) {
-    if (typeof item !== 'object' || item === null) return undefined;
-    const a = item as { id?: unknown; url?: unknown; profile?: unknown; userAgent?: unknown; icon?: unknown };
-    if (typeof a.id !== 'string' || !isValidProfileId(a.id) || seen.has(a.id)) return undefined;
-    if (typeof a.url !== 'string' || a.url.length > CONTRACT_LIMITS.maxWebUrlLen) return undefined;
-    if (a.profile != null && (typeof a.profile !== 'string' || !isValidProfileId(a.profile))) return undefined;
-    const userAgent = a.userAgent == null ? DEFAULT_BROWSER_USER_AGENT_MODE : a.userAgent;
-    if (!isBrowserUserAgentMode(userAgent)) return undefined;
-    const kind = a.icon == null ? 'auto' : typeof a.icon === 'object' ? (a.icon as { kind?: unknown }).kind : undefined;
-    seen.add(a.id);
-    out.push({
-      id: a.id,
-      url: a.url,
-      ...(typeof a.profile === 'string' && a.profile ? { profile: a.profile } : {}),
-      userAgent,
-      autoIcon: kind === 'auto',
-    });
-  }
-  return out;
+/** The apps of a catalog as the main process keeps them. */
+export function syncedApps(apps: WebAppsCatalogSnapshot['apps']): SyncedWebApp[] {
+  return apps.map((a) => ({
+    id: a.id,
+    url: a.url,
+    ...(a.profile ? { profile: a.profile } : {}),
+    userAgent: a.userAgent ?? DEFAULT_BROWSER_USER_AGENT_MODE,
+    autoIcon: !a.icon,
+  }));
 }
 
 /** The user agent of each named profile's partition: what its apps ask for
- * (the built-in Hub refuses apps of one profile that disagree; the first one
- * counts should a hand edit slip through). The Default partition is never in
+ * (the catalog refuses apps of one profile that disagree). The Default partition is never in
  * it: it keeps DEFAULT_BROWSER_USER_AGENT_MODE. */
 export function profileUserAgentModes(apps: readonly SyncedWebApp[]): Map<string, BrowserUserAgentMode> {
   const out = new Map<string, BrowserUserAgentMode>();
@@ -175,33 +66,48 @@ export type PartitionResolution =
   | { readonly ok: true; readonly partition: string; readonly profile?: string }
   | { readonly ok: false; readonly error: Extract<BrowserViewError, 'unknown_profile' | 'deleted_profile'> };
 
+/** What a sync says: whether the catalog read, and the profiles allowed. */
+export interface ProfileSyncResult {
+  readonly ok: boolean;
+  readonly profiles: string[];
+}
+
 export interface ProfileWhitelistOptions {
-  hub: HubWebAppsLink;
+  /** This computer's catalog (webAppsCatalog.ts); snapshot throws while it does not read. */
+  catalog: { snapshot(): WebAppsCatalogSnapshot };
   userDataDir: string;
   platform?: string;
-  onProfileRemoved?: (profileId: string) => Promise<void> | void;
+  onProfileDisabled?: (profileId: string) => void;
+  onProfileRemoved?: (profileId: string) => Promise<boolean | void> | boolean | void;
   /** Called after each successful sync with the apps it read (user agents, icons). */
   onAppsSynced?: (apps: readonly SyncedWebApp[]) => void;
+  /** Privacy-safe partition reclamation outcomes (no profile IDs, paths or errors). */
+  onReclaimDecision?: (decision: PartitionReclaimDecision) => void;
 }
 
 /** Authoritative main-process whitelist of browser identity profiles read from
- * the built-in Hub's `/api/web-apps`. Refuses views for unknown or deleted
- * profiles, cleans removed partitions immediately, and sweeps orphaned
- * `profile-*` directories once the initial sync succeeds. */
+ * this computer's catalog. Refuses views for unknown or deleted profiles.
+ * Only an explicit committed deletion may clear site data. */
 export class ProfileWhitelist {
   private readonly allowed = new Set<string>();
   private readonly deleted = new Set<string>();
   private syncedApps: readonly SyncedWebApp[] = [];
   private userAgentModes = new Map<string, BrowserUserAgentMode>();
-  private synced = false;
-  private startupCleaned = false;
-  private syncing?: Promise<ProfileSyncResult>;
+  // Permission, revision and removal receipt come from one successful read.
+  private catalog?: {
+    digest: string;
+    rev: number;
+    removal?: { profileId: string; removalId: string };
+  };
+  private readonly reclaimer: ProfilePartitionReclaimer;
 
-  constructor(private readonly o: ProfileWhitelistOptions) {}
+  constructor(private readonly o: ProfileWhitelistOptions) {
+    this.reclaimer = new ProfilePartitionReclaimer(o.onReclaimDecision);
+  }
 
-  /** Whether the whitelist has completed at least one successful sync. */
+  /** Whether the last whitelist refresh succeeded. */
   get isSynced(): boolean {
-    return this.synced;
+    return !!this.catalog;
   }
 
   /** Snapshot of currently allowed profile IDs. */
@@ -228,93 +134,93 @@ export class ProfileWhitelist {
     if (!profileId) return { ok: true, partition: BROWSER_PARTITION };
     const part = profilePartition(profileId);
     if (!part) return { ok: false, error: 'unknown_profile' };
-    if (this.allowed.has(profileId)) return { ok: true, partition: part, profile: profileId };
+    if (this.catalog && this.allowed.has(profileId) && !this.reclaimer.isReclaiming(profileId))
+      return { ok: true, partition: part, profile: profileId };
     if (this.deleted.has(profileId)) return { ok: false, error: 'deleted_profile' };
     return { ok: false, error: 'unknown_profile' };
   }
 
-  /** Fetches `/api/web-apps` from the built-in Hub, updates the whitelist,
-   * sweeps orphaned `profile-*` directories on first successful sync, and
-   * clears any partitions removed since the previous sync. */
-  sync(): Promise<ProfileSyncResult> {
-    if (this.syncing) return this.syncing;
-    const run = this.doSync().finally(() => {
-      if (this.syncing === run) this.syncing = undefined;
-    });
-    this.syncing = run;
-    return run;
-  }
-
-  private async doSync(): Promise<ProfileSyncResult> {
-    let ids: string[] | undefined;
-    let apps: SyncedWebApp[] | undefined;
+  /** Reads the catalog, updates the whitelist, and disables views for
+   * profiles no longer listed; while the catalog does not read, every named
+   * profile is refused. */
+  sync(): ProfileSyncResult {
+    let snap: WebAppsCatalogSnapshot;
     try {
-      const res = await this.o.hub.fetch('/api/web-apps', { signal: AbortSignal.timeout(5_000) });
-      if (!res.ok) return { ok: false, profiles: this.list() };
-      const reply = await res.json();
-      ids = parseWebAppsProfileIds(reply);
-      apps = parseWebAppsApps(reply);
+      snap = this.o.catalog.snapshot();
     } catch {
+      const wasSynced = this.catalog;
+      this.catalog = undefined;
+      if (wasSynced) for (const id of this.allowed) this.o.onProfileDisabled?.(id);
       return { ok: false, profiles: this.list() };
     }
-    if (!ids || !apps) return { ok: false, profiles: this.list() };
-
-    const next = new Set(ids);
-    const removed: string[] = [];
-    for (const prev of this.allowed) {
-      if (!next.has(prev)) removed.push(prev);
-    }
-
+    const next = new Set(snap.profiles.map((p) => p.id));
+    const removed = [...this.allowed].filter((prev) => !next.has(prev));
     this.allowed.clear();
     for (const id of next) {
       this.allowed.add(id);
       this.deleted.delete(id);
     }
     for (const id of removed) this.deleted.add(id);
+    const apps = syncedApps(snap.apps);
     this.syncedApps = apps;
     this.userAgentModes = profileUserAgentModes(apps);
-    this.synced = true;
+    this.catalog = {
+      digest: snap.digest,
+      rev: snap.rev,
+      ...(snap.removedProfile && snap.removalId ? { removal: { profileId: snap.removedProfile, removalId: snap.removalId } } : {}),
+    };
     this.o.onAppsSynced?.(apps);
-
-    if (!this.startupCleaned) {
-      this.startupCleaned = true;
-      cleanupOrphanedProfileDirs(this.o.userDataDir, this.allowed, this.o.platform);
-    }
-    for (const id of removed) {
-      await this.o.onProfileRemoved?.(id);
-      removeProfilePartitionDir(this.o.userDataDir, id);
-    }
+    for (const id of removed) this.o.onProfileDisabled?.(id);
     return { ok: true, profiles: this.list() };
   }
 
   /** Clears a profile's site data (cookies, storage, cache) with `clear`
    * given its partition: the Default profile's (`''`, `persist:browser`) or
-   * a profile the whitelist has after a refresh from `/api/web-apps`; any
-   * other id clears nothing. */
-  async clearData(profileId: string, clear: (partition: string) => Promise<void>): Promise<boolean> {
-    if (profileId === '') {
-      await clear(BROWSER_PARTITION);
-      return true;
-    }
-    const part = profilePartition(profileId);
+   * a profile of the catalog at the digest and revision the page confirmed;
+   * any other id clears nothing. */
+  async clearData(target: EndpointParams<'profiles.clearData'>, clear: (partition: string) => Promise<boolean>): Promise<boolean> {
+    if (target === '') return clear(BROWSER_PARTITION);
+    // A remove and recreate can restore the exact same digest.
+    const part = profilePartition(target.profileId);
     if (!part) return false;
-    const synced = await this.sync();
-    if (!synced.ok || !this.allowed.has(profileId)) return false;
-    await clear(part);
-    return true;
+    return this.reclaimer.runExclusive(
+      target.profileId,
+      async () => {
+        if (!this.sync().ok || !this.catalog) return false;
+        if (this.catalog.digest !== target.digest || this.catalog.rev !== target.rev || !this.allowed.has(target.profileId)) return false;
+        return clear(part);
+      },
+      false,
+    );
   }
 
-  /** Refreshes the whitelist from `/api/web-apps` and clears/deletes the
-   * partition for `profileId` provided it is no longer in the active whitelist. */
-  async deletePartition(profileId: string): Promise<boolean> {
-    if (!isValidProfileId(profileId)) return false;
-    const synced = await this.sync();
-    if (!synced.ok) return false;
-    if (this.allowed.has(profileId)) return false;
-    this.deleted.add(profileId);
-    await this.o.onProfileRemoved?.(profileId);
-    removeProfilePartitionDir(this.o.userDataDir, profileId);
-    return true;
+  private async confirmRemoval(profileId: string, removalId: string): Promise<PartitionConfirmResult> {
+    const result = this.sync();
+    if (!result.ok || !this.catalog) return { ok: false, reason: 'catalog_unavailable' };
+    if (result.profiles.includes(profileId)) return { ok: false, reason: 'profile_active' };
+    const lower = profileId.toLowerCase();
+    if (result.profiles.some((id) => id.toLowerCase() === lower)) return { ok: false, reason: 'case_alias' };
+    if (this.catalog.removal?.profileId !== profileId || this.catalog.removal.removalId !== removalId) {
+      return { ok: false, reason: 'receipt_unconfirmed' };
+    }
+    return { ok: true };
+  }
+
+  /** Confirm the explicit deletion and the partition identity around
+   * asynchronous session cleanup via the centralized reclaimer. */
+  async deletePartition(profileId: string, removalId: string): Promise<boolean> {
+    const outcome = await this.reclaimer.reclaim({
+      userDataDir: this.o.userDataDir,
+      profileId,
+      removalId,
+      confirm: () => this.confirmRemoval(profileId, removalId),
+      onConfirmedRemoval: () => {
+        this.deleted.add(profileId);
+        this.o.onProfileDisabled?.(profileId);
+      },
+      clearSession: () => this.o.onProfileRemoved?.(profileId),
+    });
+    return outcome.kind === 'removed';
   }
 }
 

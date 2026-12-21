@@ -25,7 +25,6 @@
   "ops": [{ "op": "closeTerminal", "terminal": "t3" }],
   "changed": false,
   "expected": {
-    "version": 2,
     "workspaces": [
       {
         "id": "w1",

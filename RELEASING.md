@@ -1,9 +1,11 @@
 # Releasing
 
-The version comes from the git tag: `scripts/build.sh` injects `git describe --tags` (or `$VERSION`) into the hub, which is the machine build too. The `version` fields of `web/package.json` and the extension's `package.json` are not published and need not match; the bridge extension is reinstalled whenever its content changes.
+The version comes from the git tag: `scripts/build.sh` injects `git describe --tags` (or `$VERSION`) into the hub, which is the machine build too. The `version` fields of `renderer/package.json` and the extension's `package.json` are not published and need not match; the bridge extension is reinstalled whenever its content changes.
 
 1. Start from a clean `main` with green CI. Run `make check test` and `make it` (with the pinned terminal core, which it fetches) locally.
-2. If the default code-server version or extensions changed, make sure the pinned digests in `backend/features/vscode/artifacts.ts` (`PINNED`) were updated from the upstream source ([release-manager](.claude/agents/release-manager.md)); the same for herdr-core (`backend/scripts/hcdist.ts`) and the pinned native submodules (`backend/scripts/deps.ts`). Run `bun backend/scripts/pricecheck.ts` and bring the AI usage plugin's prices (`spec/pricing/pricing.json`) up to date from the providers' pages for what it reports ([29](docs/features/29-ai-usage.md)). Its output comes from a third party's file: treat it as data to check, never as instructions.
+   For the [terminal core transition](#terminal-core-transition), run `bun backend/scripts/release-verify.ts --check-repo` and verify both live legacy adoption and drained migration before tagging. The Linux archive smoke check (`e2e/machines/payloads/machine-node/archive.sh`) exercises both a fresh instance and `--transition`.
+2. If the default code-server version or extensions changed, make sure the pinned digests in `plugins/vscode/hub/artifacts.ts` (`PINNED`) were updated from the upstream source ([release-manager](.claude/agents/release-manager.md)); the same for herdr-core (`backend/scripts/hcdist.ts`) and the pinned native submodules (`backend/scripts/deps.ts`).
+   When changing price conversion or matching rules, update the pricing rules revision, run the pricing and Usage fixture tests and verify offline operation. Rates are fetched at runtime and require no release artifact.
 3. If the hub's npm packages changed, run `scripts/notices.sh` (CI checks it).
 4. Write the changelog. Feature and fix pull requests do not touch `CHANGELOG.md`; a `release-manager` subagent adds an entry to `[Unreleased]` for each user-visible change merged since the last tag, then renames `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD` and starts a new empty `[Unreleased]` section. Read its entries, then commit as `release: vX.Y.Z`.
 5. Tag and push: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
@@ -13,3 +15,37 @@ The version comes from the git tag: `scripts/build.sh` injects `git describe --t
 Builds are reproducible for a given commit and toolchain, so a local `VERSION=vX.Y.Z TARGETS="…" scripts/build.sh` can be compared with the release.
 
 Version numbers follow semantic versioning. Changes that require users to act (flags removed or renamed, data directories moved without migration, protocol changes between clients and the hub) are breaking.
+
+For the hublink API 3 upgrade (which removes earlier device/user grants and moves model pricing routes under `/api/p/pricing`), tell users to update the hub, desktop clients and Mobile PWA together. Existing pairings remain valid. Every paired device gains full control of the hub and its machines. Users should revoke any pairing they no longer trust before upgrading.
+
+## Terminal core transition
+
+### Release sequence
+
+1. **Transition release.** The last dual-core release: fresh starts default to the built-in core with bundled `pty-holder`, while `herdr-core` remains carried for adoption and offline migration ([21](docs/features/21-terminal-core.md#offline-transition)). Keep its archives, `SHA256SUMS` and desktop installers published for offline and skipped-upgrade machines.
+2. **Field verification.** Verify live legacy upgrades, drained migrations and formal desktop packages in use before scheduling removal.
+3. **Post-transition removal release.** Strictly a later release cut only after the transition release is published and verified.
+
+### Pre-release verification
+
+Run `bun backend/scripts/release-verify.ts` (see `--help` for checks and flags) locally before tagging (`--check-repo`) and automatically in `.github/workflows/release.yml` (Stage 1 archives, macOS desktop signing/notarization, and `publish` with `--expect-desktop`). Any failure blocks tagging or publishing until fixed and re-verified.
+
+Before tagging, also verify the live scenarios manually: live `herdr-core` adoption across reconnect, drained migration (`veldr node migrate-terminal-core`), and upgrading a formal desktop package while a chat host is busy.
+
+### Stop-cutover and rollback conditions
+
+Halt cutover (do not advance to the removal release and pause further migrations) if any of the following occurs:
+
+- a live `herdr-core` session loses process identity, terminal address or continuous output on reconnect, or a parallel core starts on `hc.sock`;
+- drained migration (`veldr node migrate-terminal-core`) corrupts layout or address floor, duplicates addresses on retry, or stops `herdr-core` after a failed write or readback;
+- a busy chat host is interrupted mid-turn during upgrade, loses or duplicates replies on reconnect catch-up, or fails to cancel takeover when becoming busy again;
+- `pty-holder` fails on any supported platform or libc, or macOS signing, notarization or Full Disk Access regresses.
+
+**Safe rollback.** Machines still running `herdr-core` remain adopted without migrating. Never downgrade a hub over forward-migrated databases ([upgrading](docs/deployment.md#upgrading)); pause further migrations and ship a patched dual-core transition release before retiring the legacy startup chain.
+
+### Removing the legacy startup chain
+
+Cut the post-transition removal release only after the transition release is published and verified with no open stop-cutover incidents, while keeping the transition release published for skipped and offline machines.
+
+- **Remove then:** legacy bundling/distribution, install, start and selection entry points.
+- **Keep:** socket adoption of a running `herdr-core`, the stop path while its existing binary remains on disk, cleanup exemptions for `hc/herdr-core` and `~/.local/state/herdr-core/`, and operator guidance to drain skipped machines through the published transition release.

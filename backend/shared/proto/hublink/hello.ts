@@ -1,15 +1,23 @@
 // L2 Hello payload encoding, validation, and version/capability negotiation
 // (PLAN.md §6.2).
 //
-// Wire format: UTF-8 JSON inside the Noise IK handshake payload (or plaintext
-// control handshake for stdio sessions).
+// Wire format: UTF-8 JSON inside the Noise IK handshake payload.
 
-export const HUBLINK_PROLOGUE = Buffer.from('hublink/1', 'ascii');
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
+
+export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
-export const HUBLINK_API_VERSION = 1;
+export const HUBLINK_API_VERSION = 6;
+
+export const FORWARD_CAPABILITY = 'forward.stream';
+export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
+export const VAULT_PROOF_CAPABILITY = 'vault.proof';
+export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
+/** The hub preserves file digests and staged modes through node dispatch. */
+export const SAVE_PRECONDITIONS_CAPABILITY = 'save.preconditions';
 
 export const MAX_CAPS = 128;
-export const MAX_CAP_LEN = 64;
 export const MAX_BUILD_LEN = 128;
 export const MAX_HELLO_BYTES = 16 * 1024;
 
@@ -25,8 +33,6 @@ export interface Hello {
   readonly api: VersionRange;
   readonly caps: readonly string[];
   readonly build: string;
-  /** Optional verify key carried in plaintext stdio hello only (never used over Noise). */
-  readonly verifyKey?: string;
 }
 
 export type HandshakeErrorCode = 'proto_mismatch' | 'api_mismatch' | 'device_unknown' | 'device_revoked' | 'bad_hello' | 'handshake_failed';
@@ -57,14 +63,21 @@ export interface HelloReject {
 export type HelloReply = HelloAccept | HelloReject;
 
 export class HublinkHandshakeError extends Error {
+  readonly transportLost: boolean;
   readonly code: HandshakeErrorCode;
   readonly peerProto?: VersionRange;
   readonly peerApi?: VersionRange;
   readonly peerBuild?: string;
 
-  constructor(code: HandshakeErrorCode, message: string, peer?: { proto?: VersionRange; api?: VersionRange; build?: string }) {
+  constructor(
+    code: HandshakeErrorCode,
+    message: string,
+    peer?: { proto?: VersionRange; api?: VersionRange; build?: string },
+    transportLost = false,
+  ) {
     super(message);
     this.name = 'HublinkHandshakeError';
+    this.transportLost = transportLost;
     this.code = code;
     this.peerProto = peer?.proto;
     this.peerApi = peer?.api;
@@ -86,31 +99,23 @@ export function isValidVersionRange(v: unknown): v is VersionRange {
   );
 }
 
+export function validCapabilities(caps: unknown): caps is string[] {
+  return Array.isArray(caps) && caps.length <= MAX_CAPS && caps.every((name) => typeof name === 'string' && CAP_PATTERN.test(name));
+}
+
 /** Validates and normalizes a Hello object (returns null if invalid). */
 export function validateHello(raw: unknown): Hello | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const o = raw as Record<string, unknown>;
   if (!isValidVersionRange(o.proto) || !isValidVersionRange(o.api)) return null;
-  if (!Array.isArray(o.caps) || o.caps.length > MAX_CAPS) return null;
-  const caps: string[] = [];
-  const seen = new Set<string>();
-  for (const c of o.caps) {
-    if (typeof c !== 'string' || c.length === 0 || c.length > MAX_CAP_LEN || !CAP_PATTERN.test(c)) return null;
-    if (!seen.has(c)) {
-      seen.add(c);
-      caps.push(c);
-    }
-  }
+  if (!validCapabilities(o.caps)) return null;
+  const caps = [...new Set(o.caps)];
   if (typeof o.build !== 'string' || o.build.length > MAX_BUILD_LEN) return null;
-  if (o.verifyKey !== undefined) {
-    if (typeof o.verifyKey !== 'string' || !/^[0-9a-f]{64}$/.test(o.verifyKey)) return null;
-  }
   return {
     proto: { min: o.proto.min, max: o.proto.max },
     api: { min: o.api.min, max: o.api.max },
     caps,
     build: o.build,
-    ...(o.verifyKey !== undefined ? { verifyKey: o.verifyKey } : {}),
   };
 }
 
@@ -189,12 +194,11 @@ export function encodeHello(hello: Hello): Uint8Array {
     caps: [...valid.caps],
     build: valid.build,
   };
-  if (valid.verifyKey !== undefined) obj.verifyKey = valid.verifyKey;
-  const bytes = Buffer.from(JSON.stringify(obj), 'utf8');
+  const bytes = UTF8_ENCODER.encode(JSON.stringify(obj));
   if (bytes.byteLength > MAX_HELLO_BYTES) {
     throw new HublinkHandshakeError('bad_hello', `Hello payload ${bytes.byteLength} exceeds ${MAX_HELLO_BYTES}`);
   }
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return bytes;
 }
 
 /** Parses and validates a Hello payload from UTF-8 JSON bytes. */
@@ -204,7 +208,7 @@ export function decodeHello(bytes: Uint8Array): Hello {
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'));
+    parsed = JSON.parse(UTF8_DECODER.decode(bytes));
   } catch {
     throw new HublinkHandshakeError('bad_hello', 'Hello payload is not valid JSON');
   }
@@ -239,11 +243,11 @@ export function encodeHelloReply(reply: HelloReply): Uint8Array {
     if (valid.api) obj.api = { min: valid.api.min, max: valid.api.max };
     if (valid.build !== undefined) obj.build = valid.build;
   }
-  const bytes = Buffer.from(JSON.stringify(obj), 'utf8');
+  const bytes = UTF8_ENCODER.encode(JSON.stringify(obj));
   if (bytes.byteLength > MAX_HELLO_BYTES) {
     throw new HublinkHandshakeError('bad_hello', `HelloReply payload ${bytes.byteLength} exceeds ${MAX_HELLO_BYTES}`);
   }
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return bytes;
 }
 
 /** Parses and validates a HelloReply payload from UTF-8 JSON bytes. */
@@ -253,7 +257,7 @@ export function decodeHelloReply(bytes: Uint8Array): HelloReply {
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'));
+    parsed = JSON.parse(UTF8_DECODER.decode(bytes));
   } catch {
     throw new HublinkHandshakeError('bad_hello', 'HelloReply payload is not valid JSON');
   }

@@ -8,7 +8,6 @@
   "ops": [{ "op": "splitFocused", "axis": "horizontal", "terminal": "t2" }],
   "changed": true,
   "expected": {
-    "version": 2,
     "theme": { "x": 1 },
     "workspaces": [
       {

@@ -11,44 +11,57 @@
 //   bun scripts/test-all.ts --extended                          # make test-extended
 //   bun scripts/test-all.ts --preset cloud                      # make test-cloud
 //   bun scripts/test-all.ts --preset all --extended --retry 1   # CI Linux
-//   bun scripts/test-all.ts --suites backend:hub,web,desktop --extended --retry 1  # CI Windows
-//   bun scripts/test-all.ts --suites web --files web:src/__tests__/filesGone.test.ts --repeat 5 --fail-on-flaky
+//   bun scripts/test-all.ts --suites backend:hub,packages,web,desktop,scripts --extended --retry 1  # CI Windows
+//   bun scripts/test-all.ts --suites web --files web:plugins/files/ui/__tests__/filesGone.test.ts --repeat 5 --fail-on-flaky
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { join, resolve } from 'node:path';
+import { pluginDesktopTestFiles, pluginTestFiles, pluginUiTestFiles } from '../backend/scripts/hubtests.ts';
 import {
   REPO_ROOT,
   buildAnnotatedJUnitXml,
+  buildTestEnv,
+  desktopNameFromFile,
   disambiguateTestCaseKeys,
+  emitFailureDigest,
   emitGitHubAnnotation,
   formatDuration,
+  formatMarkdownDetails,
+  maybeWriteMarkdownSummary,
   mdCell,
+  parseCliOptions,
+  parseCsvList,
+  parseIntFlag,
   parseJUnitXml,
+  readOutput,
   renderTable,
   resolveBackendParallel,
+  resolveNodeExe,
+  resolveVitestCmd,
   stripAnsi,
   toPkgRelPath,
   toRepoRelPath,
   truncateLines,
-  writeMarkdownSummary,
+  writeJsonFile,
   type FailureRecord,
   type FlakyRecord,
   type ParsedJUnit,
   type ParsedTestCase,
 } from './lib/runner-utils.ts';
 
-export type SuiteId = 'backend' | 'backend:hub' | 'web' | 'desktop' | 'site' | 'mobile' | 'cloud' | 'cloud-web' | 'scripts';
+export type SuiteId = 'backend' | 'backend:hub' | 'packages' | 'web' | 'desktop' | 'site' | 'mobile' | 'cloud' | 'cloud-web' | 'scripts';
 type RunnerKind = 'bun' | 'vitest' | 'desktop';
 
 interface SuiteSpec {
   id: SuiteId;
   kind: RunnerKind;
   dir: string; // repo-relative directory
+  /** Optional Vitest config filename relative to `dir`. */
+  vitestConfig?: string;
   /** Optional default path argument for bun test (e.g. `test/` for cloud). */
   bunEntry?: string[];
-  /** Custom bun runner script for full-suite runs (e.g. `scripts/test-hub.ts`). */
-  bunScript?: string;
+  /** Custom bun runner script for full-suite runs (e.g. `scripts/test-backend.ts`). */
+  bunScript?: string[];
   supportsExtended: boolean;
 }
 
@@ -57,16 +70,18 @@ export const SUITES: Readonly<Record<SuiteId, SuiteSpec>> = {
     id: 'backend',
     kind: 'bun',
     dir: 'backend',
+    bunScript: ['scripts/test-backend.ts'],
     supportsExtended: true,
   },
   'backend:hub': {
     id: 'backend:hub',
     kind: 'bun',
     dir: 'backend',
-    bunScript: 'scripts/test-hub.ts',
+    bunScript: ['scripts/test-backend.ts', '--hub'],
     supportsExtended: true,
   },
-  web: { id: 'web', kind: 'vitest', dir: 'web', supportsExtended: true },
+  packages: { id: 'packages', kind: 'vitest', dir: 'renderer', vitestConfig: 'vitest.packages.config.ts', supportsExtended: true },
+  web: { id: 'web', kind: 'vitest', dir: 'renderer', supportsExtended: true },
   desktop: {
     id: 'desktop',
     kind: 'desktop',
@@ -97,15 +112,15 @@ export const SUITES: Readonly<Record<SuiteId, SuiteSpec>> = {
     id: 'scripts',
     kind: 'bun',
     dir: 'scripts',
-    bunEntry: ['runner.test.ts'],
+    bunEntry: ['runner.test.ts', 'dev.test.ts'],
     supportsExtended: false,
   },
 };
 
 export const PRESETS: Readonly<Record<string, readonly SuiteId[]>> = {
-  default: ['backend', 'web', 'desktop', 'site', 'mobile'],
+  default: ['backend', 'packages', 'web', 'desktop', 'site', 'mobile'],
   cloud: ['cloud', 'cloud-web'],
-  all: ['backend', 'web', 'desktop', 'site', 'mobile', 'cloud', 'cloud-web', 'scripts'],
+  all: ['backend', 'packages', 'web', 'desktop', 'site', 'mobile', 'cloud', 'cloud-web', 'scripts'],
 };
 
 interface AttemptOutput {
@@ -260,42 +275,6 @@ function parseNodeTapFallback(output: string): ParsedJUnit {
   return { passed, failed, skipped, total, timeSec: 0, cases: [] };
 }
 
-function resolveNodeExe(): string {
-  return Bun.which('node') ?? 'node';
-}
-
-function resolveVitestCmd(pkgDir: string): string[] {
-  const vitestMjs = resolve(pkgDir, 'node_modules/vitest/vitest.mjs');
-  if (existsSync(vitestMjs)) return [resolveNodeExe(), vitestMjs];
-  const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-  return [pnpm, 'exec', 'vitest'];
-}
-
-function desktopNameFromFile(repoRelFile: string): string {
-  const base = basename(repoRelFile);
-  return base.replace(/\.test\.[cm]?[jt]sx?$/, '');
-}
-
-async function readStream(stream: ReadableStream<Uint8Array> | null, tee?: NodeJS.WriteStream): Promise<string> {
-  if (!stream) return '';
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let out = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = decoder.decode(value, { stream: true });
-    out += chunk;
-    if (tee) tee.write(chunk);
-  }
-  const tail = decoder.decode();
-  if (tail) {
-    out += tail;
-    if (tee) tee.write(tail);
-  }
-  return out;
-}
-
 async function runAttempt(opts: {
   spec: SuiteSpec;
   root: string;
@@ -310,12 +289,7 @@ async function runAttempt(opts: {
   const pkgDir = resolve(root, spec.dir);
   const junitPath = join(workDir, `${spec.id.replace(':', '-')}-${attemptTag}.junit.xml`);
   const jsonPath = join(workDir, `${spec.id.replace(':', '-')}-${attemptTag}.vitest.json`);
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) env[k] = v;
-  }
-  if (extended) env.EXTENDED_TESTS = '1';
-  else delete env.EXTENDED_TESTS;
+  const env = buildTestEnv(extended);
 
   let cmd: string[];
   if (spec.kind === 'bun') {
@@ -326,16 +300,18 @@ async function runAttempt(opts: {
       const pkgRel = files.map((f) => toPkgRelPath(f, pkgDir, root));
       cmd = [bunExe, 'test', ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`, ...pkgRel];
     } else if (spec.bunScript) {
-      cmd = [bunExe, spec.bunScript, ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`];
+      cmd = [bunExe, ...spec.bunScript, ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`];
     } else {
       cmd = [bunExe, 'test', ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`, ...(spec.bunEntry ?? [])];
     }
   } else if (spec.kind === 'vitest') {
     const base = resolveVitestCmd(pkgDir);
+    const configArgs = spec.vitestConfig ? ['--config', spec.vitestConfig] : [];
     const extraFiles = files && files.length > 0 ? files.map((f) => toPkgRelPath(f, pkgDir, root)) : [];
     cmd = [
       ...base,
       'run',
+      ...configArgs,
       '--reporter=default',
       '--reporter=json',
       '--reporter=junit',
@@ -358,8 +334,8 @@ async function runAttempt(opts: {
     env,
   });
   const [stdout, stderr, exitCode] = await Promise.all([
-    readStream(proc.stdout, verbose ? process.stdout : undefined),
-    readStream(proc.stderr, verbose ? process.stderr : undefined),
+    readOutput(proc.stdout, verbose ? process.stdout : undefined),
+    readOutput(proc.stderr, verbose ? process.stderr : undefined),
     proc.exited,
   ]);
   const durationMs = performance.now() - started;
@@ -390,7 +366,8 @@ async function runAttempt(opts: {
 }
 
 function crashExcerpt(attempt: AttemptOutput): string {
-  const combined = [attempt.stderr.trim(), attempt.stdout.trim()].filter(Boolean).join('\n');
+  // A long list of passing tests on stdout must not crowd out Vitest's unhandled errors.
+  const combined = [attempt.stdout.trim(), attempt.stderr.trim()].filter(Boolean).join('\n');
   const lines = stripAnsi(combined).split(/\r?\n/);
   const tail = lines.slice(-45).join('\n');
   return truncateLines(tail || '(no output)', 45, 3500);
@@ -810,13 +787,13 @@ function buildMarkdownSummary(report: TestAllReport, title: string): string {
     lines.push('');
     for (const f of report.flakyTests) {
       const loc = f.line ? `${f.file}:${f.line}` : f.file;
-      lines.push(`<details><summary><code>[${mdCell(f.suite)}]</code> <code>${mdCell(loc)}</code> — ${mdCell(f.name)}</summary>`);
-      lines.push('');
-      lines.push('```text');
-      lines.push(truncateLines(f.firstDetail || f.firstFailure, 35, 3000));
-      lines.push('```');
-      lines.push('');
-      lines.push('</details>');
+      lines.push(
+        ...formatMarkdownDetails(
+          `<code>[${mdCell(f.suite)}]</code> <code>${mdCell(loc)}</code> — ${mdCell(f.name)}`,
+          f.firstDetail || f.firstFailure,
+          { maxLines: 35, maxChars: 3000 },
+        ),
+      );
       lines.push('');
     }
   }
@@ -827,13 +804,13 @@ function buildMarkdownSummary(report: TestAllReport, title: string): string {
     lines.push('');
     for (const f of report.failures.slice(0, 50)) {
       const loc = f.line ? `${f.file}:${f.line}` : f.file;
-      lines.push(`<details><summary><code>[${mdCell(f.suite)}]</code> <code>${mdCell(loc)}</code> — ${mdCell(f.name)}</summary>`);
-      lines.push('');
-      lines.push('```text');
-      lines.push(truncateLines(f.detail || f.message, 45, 4000));
-      lines.push('```');
-      lines.push('');
-      lines.push('</details>');
+      lines.push(
+        ...formatMarkdownDetails(
+          `<code>[${mdCell(f.suite)}]</code> <code>${mdCell(loc)}</code> — ${mdCell(f.name)}`,
+          f.detail || f.message,
+          { maxLines: 45, maxChars: 4000 },
+        ),
+      );
       lines.push('');
     }
     if (report.failures.length > 50) {
@@ -859,21 +836,18 @@ function parseSuiteFiles(rawList: string[] | undefined): Map<SuiteId, string[]> 
     }
     if (!(suiteKey in SUITES)) throw new Error(`Unknown suite in --files: "${suiteKey}"`);
     const sid = suiteKey as SuiteId;
-    const paths = rest
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const paths = parseCsvList(rest);
     out.set(sid, [...(out.get(sid) ?? []), ...paths]);
   }
   return out;
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({
-    args: Bun.argv.slice(2),
-    options: {
+  const values = parseCliOptions(
+    {
       preset: { type: 'string', default: 'default' },
       suites: { type: 'string' },
+      plugin: { type: 'string' },
       files: { type: 'string', multiple: true },
       extended: { type: 'boolean', default: false },
       retry: { type: 'string' },
@@ -886,18 +860,13 @@ if (import.meta.main) {
       'summary-title': { type: 'string', default: 'Test Summary' },
       'no-github-summary': { type: 'boolean', default: false },
       verbose: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
     },
-    strict: true,
-    allowPositionals: false,
-  });
-
-  if (values.help) {
-    console.log(`Usage: bun scripts/test-all.ts [options]
+    `Usage: bun scripts/test-all.ts [options]
 
 Options:
-  --preset <name>          Suite preset: default | cloud | all (default: default)
-  --suites <list>          Comma-separated suites: backend,backend:hub,web,desktop,site,mobile,cloud,cloud-web,scripts
+  --preset <name>          Suite preset: ${Object.keys(PRESETS).join(' | ')} (default: default)
+  --suites <list>          Comma-separated suites: ${Object.keys(SUITES).join(',')}
+  --plugin <id>            Select one plugin's backend and UI tests
   --files <suite:a,b>      Limit a suite to specific repo-relative test files (repeatable)
   --extended               Run with EXTENDED_TESTS=1
   --retry <n>              Retry failing test files up to n times and classify passes as FLAKY (default: 0)
@@ -910,20 +879,15 @@ Options:
   --summary-title <title>  Heading for Markdown summary (default: "Test Summary")
   --no-github-summary      Do not append to $GITHUB_STEP_SUMMARY
   --verbose                Stream raw runner stdout/stderr live
-  -h, --help               Show help`);
-    process.exit(0);
-  }
+  -h, --help               Show help`,
+  );
 
   let selectedSuites: SuiteId[];
   if (values.suites) {
-    selectedSuites = values.suites
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((s) => {
-        if (!(s in SUITES)) throw new Error(`Unknown suite: "${s}" (valid: ${Object.keys(SUITES).join(', ')})`);
-        return s as SuiteId;
-      });
+    selectedSuites = parseCsvList(values.suites).map((s) => {
+      if (!(s in SUITES)) throw new Error(`Unknown suite: "${s}" (valid: ${Object.keys(SUITES).join(', ')})`);
+      return s as SuiteId;
+    });
   } else {
     const preset = PRESETS[values.preset];
     if (!preset) throw new Error(`Unknown preset: "${values.preset}" (valid: ${Object.keys(PRESETS).join(', ')})`);
@@ -931,11 +895,22 @@ Options:
   }
 
   const suiteFiles = parseSuiteFiles(values.files);
+  if (values.plugin !== undefined) {
+    if (values.files || values.suites || values.preset !== 'default') throw new Error('--plugin selects its own suites and files');
+    const server = pluginTestFiles(REPO_ROOT, values.plugin);
+    const ui = pluginUiTestFiles(REPO_ROOT, values.plugin);
+    const desktop = pluginDesktopTestFiles(REPO_ROOT, values.plugin);
+    if (server.length) suiteFiles.set('backend', server);
+    if (ui.length) suiteFiles.set('web', ui);
+    if (desktop.length) suiteFiles.set('desktop', desktop);
+    if (!suiteFiles.size) throw new Error('No tests found for plugin ' + values.plugin);
+    selectedSuites = [...suiteFiles.keys()];
+  }
   const extended = values.extended || process.env.EXTENDED_TESTS === '1';
-  const repeat = values.repeat ? Math.max(1, Number.parseInt(values.repeat, 10) || 1) : 1;
-  const retryRaw = values.retry ?? process.env.TEST_RETRY ?? '0';
-  const retry = repeat > 1 ? 0 : Math.max(0, Number.parseInt(retryRaw, 10) || 0);
-  const maxRetryFiles = values['max-retry-files'] ? Math.max(1, Number.parseInt(values['max-retry-files'], 10) || 15) : 15;
+  const repeat = parseIntFlag(values.repeat, { defaultValue: 1, min: 1 });
+  const retryRaw = values.retry ?? process.env.TEST_RETRY;
+  const retry = repeat > 1 ? 0 : parseIntFlag(retryRaw, { defaultValue: 0, min: 0 });
+  const maxRetryFiles = parseIntFlag(values['max-retry-files'], { defaultValue: 15, min: 1 });
   const backendParallel = resolveBackendParallel({
     explicit: values['backend-parallel'],
     extended,
@@ -1068,33 +1043,35 @@ Options:
     }
   }
 
-  if (failures.length > 0) {
-    console.error(`\nFailure Digest (${failures.length} failure${failures.length === 1 ? '' : 's'}):`);
-    for (const f of failures.slice(0, 30)) {
+  emitFailureDigest(
+    failures.map((f) => {
       const loc = f.line ? `${f.file}:${f.line}` : f.file;
-      console.error(`\n--- [${f.suite}] ${loc} — ${f.name} ---`);
-      console.error(truncateLines(f.detail || f.message, 35, 3000));
-      emitGitHubAnnotation('error', {
-        title: `Test failed (${f.suite})`,
+      return {
+        header: `[${f.suite}] ${loc} — ${f.name}`,
+        body: f.detail || f.message,
+        annotationTitle: `Test failed (${f.suite})`,
+        annotationMessage: `${f.name}: ${f.message}`,
         file: f.file || undefined,
         line: f.line,
-        message: `${f.name}: ${f.message}`,
-      });
-    }
-    if (failures.length > 30) {
-      console.error(`\n...and ${failures.length - 30} more failure(s).`);
-    }
-  }
+      };
+    }),
+    {
+      heading: `Failure Digest (${failures.length} failure${failures.length === 1 ? '' : 's'}):`,
+      maxItems: 30,
+      maxLines: 35,
+      maxChars: 3000,
+    },
+  );
 
   const md = buildMarkdownSummary(report, values['summary-title']);
   if (reportDir) {
-    mkdirSync(reportDir, { recursive: true });
-    writeFileSync(join(reportDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    writeJsonFile(join(reportDir, 'report.json'), report);
     writeFileSync(join(reportDir, 'summary.md'), md, 'utf8');
   }
-  if (values['summary-md'] || (!values['no-github-summary'] && process.env.GITHUB_STEP_SUMMARY)) {
-    writeMarkdownSummary(md, values['summary-md'] ? resolve(values['summary-md']) : undefined, !values['no-github-summary']);
-  }
+  maybeWriteMarkdownSummary(md, {
+    summaryPath: values['summary-md'],
+    noGitHubSummary: values['no-github-summary'],
+  });
 
   process.exit(ok ? 0 : 1);
 }

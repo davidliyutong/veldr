@@ -144,8 +144,8 @@ test.describe('remote program windows', () => {
 });
 
 (wants('terminal-history') ? test : test.skip)('terminal history screenshot', async ({ app, instance, remoteClient, term }) => {
-  await instance.api('PUT', '/api/settings', { key: 'history.capture', value: true });
-  await instance.api('PUT', '/api/settings', { key: 'history.interval', value: 10 });
+  await instance.api('PUT', '/api/backend/settings', { key: 'history.capture', value: true });
+  await instance.api('PUT', '/api/backend/settings', { key: 'history.interval', value: 10 });
   await newTerminal(app);
   const left = await terminalOfPane(term, 1);
   await run(app, term, left, 'printf "nanoGPT run 042\\nstep=400 loss=2.1470\\ncheckpoint saved\\n"', /checkpoint saved/);

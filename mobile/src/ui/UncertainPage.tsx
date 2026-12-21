@@ -7,17 +7,17 @@
 // starts selecting (it has no sheet): those checked are put aside together.
 import { useMemo, useState } from 'react';
 import { CircleHelp } from 'lucide-react';
-import { Dialog } from '../../../web/src/ui/Dialog.tsx';
-import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
-import { EmptyState } from '../../../web/src/ui/States.tsx';
-import { ListRow } from '../../../web/src/ui/ListRow.tsx';
-import { Spinner } from '../../../web/src/ui/Spinner.tsx';
+import { ConfirmDialog } from '@workspace/ui/Dialog';
+import { HoldButton } from '@workspace/ui/HoldButton';
+import { EmptyState } from '@workspace/ui/States';
+import { ListRow } from '@workspace/ui/ListRow';
+import { Spinner } from '@workspace/ui/Spinner';
 import { useApp } from '../app/context.ts';
 import { useListSelection, startSelecting } from '../app/selectMode.ts';
 import { navigateBack } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { terminalDisplayName } from '../model/workspaces.ts';
-import { MobileActionUncertainError } from '../ops/index.ts';
+import { hasResendPayload, MobileActionUncertainError } from '../ops/index.ts';
 import { useMobileStore, type MobileAppState } from '../state/mobileStore.ts';
 import type { UncertainActionRecord } from '../storage/idb.ts';
 import { AppBar, BackButton } from './AppBar.tsx';
@@ -63,7 +63,18 @@ interface Resent {
   readonly error?: string;
 }
 
-const what = (item: UncertainActionRecord): string => item.summary || t(`uncertain.kind.${item.kind}`);
+const what = (item: UncertainActionRecord): string =>
+  item.reviewOnly === 'expired'
+    ? t('uncertain.expired')
+    : item.reviewOnly === 'previous_pairing'
+      ? t('uncertain.previousPairing')
+      : item.reviewOnly
+        ? t('uncertain.retryInterrupted')
+        : !hasResendPayload(item)
+          ? item.kind === 'terminal'
+            ? t('uncertain.inputNotSaved')
+            : t('uncertain.incomplete')
+          : item.summary || t(`uncertain.kind.${item.kind}`);
 
 /** An action of unknown outcome: what it was, when and where it went;
  * opening its place, sent again or put aside; held, it starts selecting. */
@@ -111,9 +122,11 @@ function UncertainRow({
       actions={
         pick ? undefined : (
           <>
-            <button type="button" disabled={!connected} onClick={onResend}>
-              {t('uncertain.retryExplicit')}
-            </button>
+            {hasResendPayload(item) && (
+              <button type="button" disabled={!connected} onClick={onResend}>
+                {t('uncertain.retryExplicit')}
+              </button>
+            )}
             <button type="button" onClick={onPutAside}>
               {t('uncertain.dismiss')}
             </button>
@@ -133,7 +146,7 @@ export function UncertainPage() {
   const machines = useMobileStore((s) => s.machines);
   const chatStates = useMobileStore((s) => s.chatStates);
   const terminalRecords = useMobileStore((s) => s.terminalRecords);
-  const [resend, setResend] = useState<UncertainActionRecord | null>(null);
+  const [resend, setResend] = useState<{ item: UncertainActionRecord; connection: symbol | null } | null>(null);
   const [confirmAll, setConfirmAll] = useState(false);
   const [resent, setResent] = useState<readonly Resent[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -144,9 +157,8 @@ export function UncertainPage() {
   const selecting = selection.active;
 
   const putAside = (list: readonly UncertainActionRecord[]) => {
-    const ops = hub.opsRef.current;
-    if (!ops || list.length === 0) return;
-    const undo = ops.putAsideUncertainActions(list.map((i) => i.id));
+    if (list.length === 0) return;
+    const undo = hub.ops.putAsideUncertainActions(list.map((i) => i.id));
     setAside({
       text: list.length === 1 ? t('uncertain.putAside', { what: what(list[0]!) }) : t('uncertain.putAsideAll', { count: list.length }),
       undo,
@@ -155,16 +167,10 @@ export function UncertainPage() {
 
   const update = (id: string, patch: Partial<Resent>) => setResent((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
 
-  const sendAgain = (item: UncertainActionRecord) => {
+  const sendAgain = (item: UncertainActionRecord, connection: symbol | null) => {
     setError(null);
     setAside(null);
-    let promise: Promise<{ readonly ok: boolean; readonly error?: string }>;
-    try {
-      promise = hub.opsRef.current!.explicitlyResendUncertainAction(item.id).promise;
-    } catch (err) {
-      setError(errorText(err));
-      return;
-    }
+    const promise = hub.ops.explicitlyResendUncertainAction(item.id, connection, item).then((handle) => handle.promise);
     setResent((rs) => [...rs.filter((r) => r.id !== item.id), { id: item.id, what: what(item), state: 'sending' }]);
     void promise.then(
       (reply) => update(item.id, reply.ok ? { state: 'sent' } : { state: 'refused', error: errorText(reply.error ?? 'failed') }),
@@ -212,6 +218,11 @@ export function UncertainPage() {
       }
     >
       <p className="m-note">{t('uncertain.bannerBody')}</p>
+      {hub.queueError && (
+        <p className="m-note error" role="alert">
+          {hub.queueError}
+        </p>
+      )}
       {aside && (
         <div className="m-notice" role="status" data-notice="put-aside">
           <span className="m-notice-text">{aside.text}</span>
@@ -223,7 +234,7 @@ export function UncertainPage() {
               setAside(null);
             }}
           >
-            {t('uncertain.undo')}
+            {t('ui.undo')}
           </button>
         </div>
       )}
@@ -263,7 +274,7 @@ export function UncertainPage() {
                             : hub.openTerminalSession(target.machineId, target.terminal!)
                       : undefined
                   }
-                  onResend={() => setResend(item)}
+                  onResend={() => setResend({ item, connection: hub.ops.connectionId })}
                   onPutAside={() => putAside([item])}
                 />
               );
@@ -292,45 +303,29 @@ export function UncertainPage() {
         </Group>
       )}
       {resend && (
-        <Dialog title={t('uncertain.confirmTitle')} onCancel={() => setResend(null)}>
-          <div className="dialog-body">{t('uncertain.confirmBody', { what: what(resend) })}</div>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setResend(null)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                const item = resend;
-                setResend(null);
-                sendAgain(item);
-              }}
-            >
-              {t('uncertain.retryExplicit')}
-            </button>
-          </div>
-        </Dialog>
+        <ConfirmDialog
+          title={t('uncertain.confirmTitle')}
+          body={t('uncertain.confirmBody', { what: what(resend.item) })}
+          confirm={t('uncertain.retryExplicit')}
+          onCancel={() => setResend(null)}
+          onConfirm={() => {
+            const { item, connection } = resend;
+            setResend(null);
+            sendAgain(item, connection);
+          }}
+        />
       )}
       {confirmAll && (
-        <Dialog title={t('uncertain.dismissAllTitle', { count: items.length })} onCancel={() => setConfirmAll(false)}>
-          <div className="dialog-body">{t('uncertain.dismissAllBody')}</div>
-          <div className="dialog-actions">
-            <button type="button" autoFocus onClick={() => setConfirmAll(false)}>
-              {t('dialog.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setConfirmAll(false);
-                putAside(items);
-              }}
-            >
-              {t('uncertain.dismissAll')}
-            </button>
-          </div>
-        </Dialog>
+        <ConfirmDialog
+          title={t('uncertain.dismissAllTitle', { count: items.length })}
+          body={t('uncertain.dismissAllBody')}
+          confirm={t('uncertain.dismissAll')}
+          onCancel={() => setConfirmAll(false)}
+          onConfirm={() => {
+            setConfirmAll(false);
+            putAside(items);
+          }}
+        />
       )}
     </Page>
   );

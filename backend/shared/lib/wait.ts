@@ -1,3 +1,18 @@
+/** Run at most limit calls at once, keeping input order. Each caller
+ * decides which errors or cancellations become individual results. */
+export async function mapLimit<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await run(items[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(items.length, Math.max(1, limit)) }, worker));
+  return results;
+}
+
 /** Waits for shared work without letting a caller cancel it for others. */
 export function waitForResult<T>(result: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return result;
@@ -16,6 +31,52 @@ export function waitForResult<T>(result: Promise<T>, signal?: AbortSignal): Prom
       },
     );
   });
+}
+
+// A late result with a lifetime of its own (an HTTP response or a tunnel)
+// must be retired even if its transport ignores the cancellation signal.
+export async function waitForResource<T>(start: () => Promise<T>, signal: AbortSignal, discard: (value: T) => void): Promise<T> {
+  signal.throwIfAborted();
+  const pending = start();
+  let value: T;
+  try {
+    value = await waitForResult(pending, signal);
+  } catch (error) {
+    if (signal.aborted) void pending.then(discard, () => {});
+    throw error;
+  }
+  if (signal.aborted) {
+    discard(value);
+    signal.throwIfAborted();
+  }
+  return value;
+}
+
+// Each owner has its own FIFO. Cancellation can end a wait immediately,
+// but must never let later work pass a still-running predecessor. Once
+// admitted, the operation owns cancellation and cleanup until it settles.
+export class SerialQueue {
+  private tail = Promise.resolve();
+
+  idle() {
+    return this.tail;
+  }
+
+  run<T>(work: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
+    const before = this.tail;
+    const result = signal
+      ? waitForResult(before, signal).then(() => {
+          signal.throwIfAborted();
+          return work();
+        })
+      : before.then(work);
+    const done = result.then(
+      () => {},
+      () => {},
+    );
+    this.tail = signal ? before.then(() => done) : done;
+    return result;
+  }
 }
 
 /** The calls started that have not returned yet: a caller that stops
@@ -61,6 +122,49 @@ export class Pending {
 /** Spreads retries from different connections over a window around ms. */
 export const retryDelay = (ms: number): number => Math.round(ms * (0.8 + Math.random() * 0.4));
 
+// Browsers return a numeric handle. Only server-side timers can be unref'd.
+function unref(timer: number | { unref(): unknown } | undefined) {
+  if (timer && typeof timer !== 'number') timer.unref?.();
+}
+
+type WakeReason = 'woken' | 'timeout' | 'aborted';
+
+/** One connection loop waits at a time. Wakes between waits coalesce
+ * into a single immediate retry, unless the caller clears it first. */
+export class Wake {
+  private pending?: 'woken' | (() => void);
+
+  wake(): void {
+    if (typeof this.pending === 'function') this.pending();
+    else this.pending = 'woken';
+  }
+
+  clear(): void {
+    if (this.pending === 'woken') this.pending = undefined;
+  }
+
+  until(ms: number, signal: AbortSignal, opts?: SleepOptions): Promise<WakeReason> {
+    if (signal.aborted) return Promise.resolve('aborted');
+    if (this.pending === 'woken') {
+      this.clear();
+      return Promise.resolve('woken');
+    }
+    return new Promise((resolve) => {
+      const done = (why: WakeReason) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        this.pending = undefined;
+        resolve(why);
+      };
+      const timer = ms === Infinity ? undefined : setTimeout(() => done('timeout'), ms);
+      if (opts?.unref) unref(timer);
+      const abort = () => done('aborted');
+      signal.addEventListener('abort', abort, { once: true });
+      this.pending = () => done('woken');
+    });
+  }
+}
+
 export interface SleepOptions {
   /** Do not keep the event loop alive while waiting. */
   unref?: boolean;
@@ -79,25 +183,13 @@ export function sleep(ms: number, signal?: AbortSignal, opts?: SleepOptions): Pr
       signal?.removeEventListener('abort', onAbort);
       resolve(true);
     }, ms);
-    if (opts?.unref) timer.unref?.();
+    if (opts?.unref) unref(timer);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
 /** Waits ms milliseconds, rejecting with signal.reason if signal aborts.
  * Always clears its timer on abort. */
-export function waitMs(ms: number, signal?: AbortSignal, opts?: SleepOptions): Promise<void> {
-  if (signal?.aborted) return Promise.reject(signal.reason);
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal!.reason);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    if (opts?.unref) timer.unref?.();
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+export async function waitMs(ms: number, signal?: AbortSignal, opts?: SleepOptions): Promise<void> {
+  if (!(await sleep(ms, signal, opts))) throw signal!.reason;
 }

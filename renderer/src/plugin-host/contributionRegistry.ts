@@ -1,0 +1,37 @@
+export { onHubActivation, retainingPlugin } from '../core/hubPlugins';
+export { enablePlugin, preparePluginSwitch } from './switch';
+export {
+  PANEL_VIEW,
+  TerminalOverlays,
+  activePanels,
+  activePlugins,
+  allPlugins,
+  capturePanel,
+  ensurePluginLoaded,
+  isPluginOn,
+  onViewChange,
+  onViewStatus,
+  onWorkspaceIndicatorChange,
+  pluginAgentContext,
+  pluginHandTargets,
+  pluginMenuEntries,
+  pluginOn,
+  pluginSelectionMenu,
+  pluginSwitch,
+  pluginSwitchesOn,
+  registerCoreMessages,
+  registerResidentOverlay,
+  updatePanelCommand,
+  updatePaneBody,
+  updatePreviewBody,
+  useActivePlugins,
+  useEditorPreview,
+  usePluginList,
+  usePluginActivation,
+  usePluginOn,
+  useViewStatusOf,
+  useViewsOf,
+  viewStatus,
+} from './registry';
+
+export { paneView } from './registry';

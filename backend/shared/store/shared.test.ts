@@ -2,7 +2,7 @@ import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DB, NewerError, NotSharedError, UnsafeError, open, openShared } from './index.ts';
+import { DB, NewerError, NotSharedError, UnsafeError, featureAccess, open, openShared, sharedFeature } from './index.ts';
 import { LAYOUT, pools } from './shared.ts';
 
 const dirs: string[] = [];
@@ -113,16 +113,61 @@ test('TestFeatureNewer', () => {
   expect(db.get<{ n: number }>('SELECT n FROM a_t')!.n).toBe(1);
   expect(db.migrate('b', ['CREATE TABLE b_t (n INTEGER)'])).toBe(1);
   db.exec('INSERT INTO b_t VALUES (1)');
+  db.run("UPDATE store_features SET version = 'bad' WHERE feature = 'b'");
+  expect(() => db.migrate('b', ['CREATE TABLE b_t (n INTEGER)'])).toThrow('invalid version');
+  expect(db.get("SELECT version FROM store_features WHERE feature = 'b'")).toEqual({ version: 'bad' });
+});
+
+test('a feature checks every borrowed handle and releases it even when migration or use fails', () => {
+  const path = join(temp(), 'hub.db');
+  const db = shared(path);
+  const refs = () => db.pool!.refs;
+  const first = 'CREATE TABLE a_t (n INTEGER)';
+  const seen: number[] = [];
+  const use = sharedFeature(path, 'a', [first], (e) => seen.push(e.version));
+  expect(() =>
+    use(() => {
+      throw Error('stopped');
+    }),
+  ).toThrow('stopped');
+  expect(refs()).toBe(1);
+  const broken = sharedFeature(path, 'a', [first, 'CREATE TABLE broken ('], () => {});
+  expect(() => broken(() => {})).toThrow('migration 2');
+  expect(refs()).toBe(1);
+  db.migrate('a', [first, 'INSERT INTO a_t VALUES (1)']);
+  for (let i = 0; i < 2; i++) expect(use((conn, writable) => [count(conn, 'a_t'), writable])).toEqual([1, false]);
+  expect(refs()).toBe(1);
+  expect(seen).toEqual([2]);
 });
 
 // A database whose layout is newer opens read-only: every feature reads
 // and none writes or migrates.
 test('TestLayoutNewer', () => {
   const path = join(temp(), 'hub.db');
-  const db = openShared(path);
-  db.migrate('a', ['CREATE TABLE a_t (n INTEGER)']);
+  const db = shared(path);
+  const first = 'CREATE TABLE a_t (n INTEGER)';
+  db.migrate('a', [first]);
   db.exec('INSERT INTO a_t VALUES (7)');
+  // A rolled-back layout change must not poison the connection.
+  expect(() =>
+    db.update(() => {
+      db.exec('PRAGMA user_version = 99');
+      db.migrate('a', [first]);
+    }),
+  ).toThrow(NewerError);
+  expect(db.migrate('a', [first])).toBe(1);
   db.exec('PRAGMA user_version = 99');
+  // A later borrower discovers the upgrade while a previous owner is live.
+  const borrowed = shared(path);
+  expect(borrowed.sqlite).toBe(db.sqlite);
+  expect(borrowed.newer?.version).toBe(99);
+  expect(db.readOnly).toBe(true);
+  expect(db.newer).toBe(borrowed.newer);
+  expect(() => db.exec('DELETE FROM a_t')).toThrow();
+  const steps = [first, 'ALTER TABLE a_t ADD COLUMN extra INTEGER'];
+  expect(() => featureAccess(db, 'a', steps)).toThrow(NewerError);
+  expect(featureAccess(db, 'a', steps, 1)).toMatchObject({ writable: false, version: 1 });
+  borrowed.close();
   db.close();
 
   const ro = shared(path);
@@ -134,10 +179,9 @@ test('TestLayoutNewer', () => {
   expect(ro.get<{ n: number }>('SELECT n FROM a_t')!.n).toBe(7);
   expect(() => ro.exec('INSERT INTO a_t VALUES (8)')).toThrow();
   // Another handle of the same pool is read-only too.
-  const ro2 = openShared(path);
+  const ro2 = shared(path);
   expect(ro2.newer).toBeInstanceOf(NewerError);
   expect(ro2.readOnly).toBe(true);
-  ro2.close();
   ro.reclaim(); // nothing to do read-only
 });
 

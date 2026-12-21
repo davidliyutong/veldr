@@ -3,7 +3,10 @@
   // the Cloud's (../cloud/src), which use Node's types: those of the backend's
   // own installation, the one the modules they import resolve against.
   "extends": "./tsconfig.json",
-  "compilerOptions": { "types": ["vite/client", "../backend/node_modules/@types/node"] },
+  "compilerOptions": {
+    "lib": ["ES2023", "ES2024.Promise", "DOM", "DOM.Iterable"],
+    "types": ["vite/client", "../backend/node_modules/@types/node"]
+  },
   "include": ["src/__tests__"],
   "exclude": []
 }

@@ -1,5 +1,5 @@
 // The program of the end-to-end tests' program windows
-// (e2e/tests/gui.spec.ts, backend/features/gui/integration.test.ts and the
+// (plugins/gui/tests/gui.spec.ts, plugins/gui/tests/integration/integration.test.ts and the
 // machine matrix's gui payload): on the display of $DISPLAY (with
 // $XAUTHORITY) it shows a red window titled "e2e window" and prints what it
 // receives, one line each: mapped, button <n> <x> <y>, key <keycode>
@@ -7,7 +7,7 @@
 // --clipboard-ime it also copies, pastes and prints Unicode keysyms. With
 // -anim it is 640×360 and repaints itself in another color 60
 // times a second (a window that keeps changing, sent as video). For the
-// latency tests (backend/features/gui/latency.test.ts): --size WxH sets the
+// latency tests (plugins/gui/hub/__tests__/latency.test.ts): --size WxH sets the
 // window's size, --texture draws moving cells of many colors (pictures of
 // realistic size) instead of bands, and --burst MS animates only for MS
 // after each key press (printing "burst"), so that a window goes idle and

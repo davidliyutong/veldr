@@ -1,3 +1,4 @@
+// @state sqlite-connection | Owner and opened file | schema version or handle closure | reopen and migrate a known version transactionally | rollback failed writes and release owned statements on close | SQLite database and journals
 // Opens the SQLite databases that hold the program's state, one database
 // per owner (the chat host's, a machine's agent's, the hub's): no two
 // processes of different roles write one database. It uses node:sqlite
@@ -16,7 +17,7 @@
 // A database uses write-ahead logging; its connection waits for another's
 // lock (busy timeout), enforces foreign keys, syncs as write-ahead logging
 // allows (synchronous NORMAL: a power loss may lose the last
-// transactions, never the database) and begins its transactions IMMEDIATE
+// transactions, never the database) and begins its writes IMMEDIATE
 // (a writer takes the lock when it begins, so two writers never deadlock
 // upgrading); one it creates vacuums incrementally (DB.reclaim). A
 // database's schema is versioned by PRAGMA user_version:
@@ -89,7 +90,7 @@ export type Row = Record<string, SQLOutputValue>;
 /** A connection and what the handles of it share. */
 export interface Conn {
   sqlite: DatabaseSync;
-  readOnly: boolean;
+  newer?: NewerError;
   version: number;
   /** Transactions open on the connection: the outermost is BEGIN
    * IMMEDIATE, the ones inside it savepoints. */
@@ -110,22 +111,21 @@ export class DB {
   /** The shared database's pool this is a handle of (openShared), released
    * on close. */
   readonly pool?: Pool;
-  /** Set when the database is of a version above the code's: it was
-   * opened read-only, and every statement that would write fails. */
-  readonly newer?: NewerError;
-
-  constructor(conn: Conn, pool?: Pool, newer?: NewerError) {
+  constructor(conn: Conn, pool?: Pool) {
     this.conn = conn;
     this.pool = pool;
-    this.newer = newer;
   }
 
-  /** Whether the database was opened read-only (newer). */
+  /** A layout upgrade affects every handle sharing this connection. */
+  get newer(): NewerError | undefined {
+    return this.conn.newer;
+  }
+
   get readOnly(): boolean {
-    return this.conn.readOnly;
+    return this.newer !== undefined;
   }
 
-  /** The database's schema version (its user_version) when it was opened. */
+  /** The database's last observed schema version (its user_version). */
   get version(): number {
     return this.conn.version;
   }
@@ -187,10 +187,19 @@ export class DB {
    * transaction fn runs in a savepoint of it: what it did is rolled back
    * when it throws, and committed with the outer one. */
   update<T>(fn: (db: DB) => T): T {
+    return this.#transaction('BEGIN IMMEDIATE', fn);
+  }
+
+  /** Read related rows at one WAL snapshot without reserving the writer. */
+  snapshot<T>(fn: (db: Pick<DB, 'get' | 'all'>) => T): T {
+    return this.#transaction('BEGIN', fn);
+  }
+
+  #transaction<T>(begin: 'BEGIN' | 'BEGIN IMMEDIATE', fn: (db: DB) => T): T {
     const c = this.conn;
     const db = this.sqlite;
     const sp = `store_${c.depth}`;
-    db.exec(c.depth === 0 ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${sp}`);
+    db.exec(c.depth === 0 ? begin : `SAVEPOINT ${sp}`);
     const outer = c.depth === 0;
     c.depth++;
     try {
@@ -295,10 +304,9 @@ export function open(path: string, o: Options = {}): DB {
     db.close();
     if (!(e instanceof NewerError)) throw e;
     const ro = connect(path, timeout, true);
-    const conn: Conn = { sqlite: ro, readOnly: true, version: e.version, depth: 0, statements: new Map() };
-    return new DB(conn, undefined, new NewerError(`${e.version}, the code knows ${migrations.length}`, e.version));
+    return new DB({ sqlite: ro, newer: e, version: e.version, depth: 0, statements: new Map() });
   }
-  return new DB({ sqlite: db, readOnly: false, version, depth: 0, statements: new Map() });
+  return new DB({ sqlite: db, version, depth: 0, statements: new Map() });
 }
 
 /** Closes c's connection. */

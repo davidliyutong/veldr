@@ -126,7 +126,6 @@
   ],
   "changed": true,
   "expected": {
-    "version": 2,
     "workspaces": [
       {
         "id": "w",

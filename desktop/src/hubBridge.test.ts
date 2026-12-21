@@ -1,8 +1,7 @@
-// The bridge between the main process and the hub process
-// (backend/hosts/desktop/bridge.ts), with worker_threads' MessagePorts
-// standing in for Electron's: requests and their bodies, with credit both
-// ways, failures and cancels; channels, with their opening, messages,
-// acks and closes.
+// The unified stream bridge (backend/shared/proto/hublink/bridge.ts), with
+// worker_threads' MessagePorts standing in for Electron's: requests and their
+// bodies, with credit both ways, failures and cancels; channels, with their
+// opening, messages, acks and closes.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MessageChannel } from 'node:worker_threads';
@@ -11,16 +10,16 @@ import {
   ACK_BYTES,
   MAX_MESSAGE,
   TOO_BIG,
+  bridgeRequest as request,
   channelClient,
   nodePort,
-  request,
-  serveChannel,
-  serveRequest,
+  serveHublinkChannel as serveChannel,
+  serveHublinkRequest as serveRequest,
   WINDOW,
-  type HubChannel,
+  type Channel as HubChannel,
   type RequestHead,
   type Upgrade,
-} from '../../backend/hosts/desktop/bridge';
+} from '../../backend/shared/proto/hublink/bridge';
 import { extended } from './extended';
 
 /** A MessageChannel whose ports do not keep the test's process alive. */
@@ -164,8 +163,7 @@ test('an answer that breaks off fails the response body; a handler that throws a
 });
 
 test("the client's cancel reaches the hub: its request's signal aborts", async () => {
-  let resolveAborted!: () => void;
-  const aborted = new Promise<void>((r) => (resolveAborted = r));
+  const { promise: aborted, resolve: resolveAborted } = Promise.withResolvers<void>();
   const give = new AbortController();
   const { response } = roundTrip(
     head(),
@@ -183,8 +181,7 @@ test("the client's cancel reaches the hub: its request's signal aborts", async (
   await assert.rejects(response, /aborted/);
   await aborted;
   // A response body the client stops reading is cancelled in the hub.
-  let resolveCancelled!: () => void;
-  const cancelled = new Promise<void>((r) => (resolveCancelled = r));
+  const { promise: cancelled, resolve: resolveCancelled } = Promise.withResolvers<void>();
   const endless = new ReadableStream<Uint8Array>({
     pull: (c) => c.enqueue(new Uint8Array(100)),
     cancel: () => {
@@ -202,7 +199,7 @@ test('a hub that goes away fails what is in flight', async () => {
   const { port1, port2 } = pair();
   const pending = request(nodePort(port1), head(), null);
   port2.close();
-  await assert.rejects(pending, /the hub is gone/);
+  await assert.rejects(pending, /hublink stream closed/);
 });
 
 /** A channel served by behave, and its client. */
@@ -333,8 +330,7 @@ test('a close handler that throws ends its channel only', async () => {
   let thrown = 0;
   const onError = () => thrown++;
   process.on('uncaughtException', onError);
-  let resolveCloseRan!: () => void;
-  const closeRan = new Promise<void>((r) => (resolveCloseRan = r));
+  const { promise: closeRan, resolve: resolveCloseRan } = Promise.withResolvers<void>();
   try {
     const c = channel(async (_req, upgrade) =>
       upgrade(() => ({

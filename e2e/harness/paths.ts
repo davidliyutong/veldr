@@ -20,6 +20,7 @@ export const paths = {
   /** The hub, built with the host's native helpers (the pty-holder of the
    * node's own terminal core) and herdr-core embedded. */
   hub: join(dir, 'hub'),
+  pluginHub: join(dir, 'plugin-hub'),
   /** The built web UI, which the desktop app serves from its own
    * resources (<PREFIX>UI_DIR): this run's, so runs with their own E2E_DIR
    * do not serve each other's. */
@@ -29,9 +30,9 @@ export const paths = {
   /** The same hub built again as another, newer build: it takes the
    * nodes over from the first. */
   hubNewer: join(dir, 'hub-newer'),
-  /** The version of the newer build, which its nodes report
-   * (scripts/e2e.sh). */
-  newerVersion: 'dev-e2e-newer',
+  /** Ordered versions reported by the nodes and chat hosts (scripts/e2e.sh). */
+  initialVersion: '0.0.0-1-g0000001',
+  newerVersion: '0.0.0-2-g0000002',
   /** A directory with the fake coding agents (kimi: e2e/fakes/acp.ts;
    * codex: e2e/fakes/codex.ts; claude: e2e/fakes/claude.ts). */
   fakeBin: join(dir, 'fakebin'),

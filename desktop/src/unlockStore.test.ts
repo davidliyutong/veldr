@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { INSTALL, UNLOCK_FILE, unlockStore, type SafeStorage } from './unlockStore';
+import { INSTALL, UNLOCK_FILE, unlockStore, writeAtomic, type SafeStorage } from './unlockStore';
 
 /** A stand-in for safeStorage: reversible, marked, and failing on demand. */
 function fakeSafe(over: { available?: boolean; broken?: boolean } = {}) {
@@ -255,4 +255,32 @@ test('load() without a sealed vault-unlock.json never invokes prepare or safeSto
   assert.equal(prepareCalls, 1);
   assert.equal(availableCalls, 1);
   assert.equal(calls.decrypt, 1);
+});
+
+test('a rejected commit drops only its own staged file and keeps a concurrent replacement', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'atomic-'));
+  try {
+    const file = join(dir, 'catalog');
+    const random = () => Buffer.from('sample');
+    const temporary = file + '.' + random().toString('hex') + '.tmp';
+    await writeFile(file, 'old');
+    await assert.rejects(
+      writeAtomic(file, 'candidate', random, async () => {
+        await writeFile(file, 'replacement');
+        throw new Error('stale catalog');
+      }),
+      /stale catalog/,
+    );
+    assert.equal(await readFile(file, 'utf8'), 'replacement');
+    await assert.rejects(stat(temporary));
+    await writeFile(temporary, 'unrelated');
+    await assert.rejects(writeAtomic(file, 'candidate', random));
+    assert.equal(await readFile(temporary, 'utf8'), 'unrelated');
+    await rm(temporary);
+    const written = await writeAtomic(file, 'committed', random);
+    const st = await stat(file, { bigint: true });
+    assert.deepEqual(written, { dev: st.dev, ino: st.ino });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

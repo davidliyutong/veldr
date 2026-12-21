@@ -1,5 +1,5 @@
 // Pairing, Cloud authentication (password, MFA, OIDC), directory refresh, and push subscription handlers.
-import { useCallback, useEffect, useMemo, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   CloudApiError,
   CloudPairingStage,
@@ -11,10 +11,12 @@ import {
   pairWithOffer,
   readPairingInput,
   waitForPairingConfirmation,
-  type CloudDirectoryHub,
   type CloudServerInfo,
+  type CloudDirectoryHub,
   type CloudUser,
   type ConnectWss,
+  type DirectPairingProgress,
+  type QrPairingPayload,
   type MobileCloudClient,
 } from '../auth/index.ts';
 import { validateCloudUrl } from '../config.ts';
@@ -32,14 +34,27 @@ import {
   unsubscribeWebPush,
 } from '../push/index.ts';
 import { getNotificationPermission, requestLocalNotificationPermission, type LocalNotificationPermission } from '../push/localNotify.ts';
-import { forgetClientScope } from '../../../web/src/lib/clientScope.ts';
-import { hubScope, useMobileStore } from '../state/mobileStore.ts';
-import type { HubPairingRecord, MobileNamespaceStore } from '../storage/index.ts';
-import type { PairingProgress } from '../ui/menu/PairPage.tsx';
-import { customHubName } from '../model/hubName.ts';
-import { canAttemptConnect, readLastChosenHubId, writeLastChosenHubId } from './helpers.ts';
+// Stored data can predate this page. Register its removal independently
+// of lazy chat and terminal views, without loading either view.
+import '@workspace/conversation/drafts';
+import '@workspace/conversation/scrollState';
+import '@workspace/session-views/terminalPreview/state';
+import { forgetClientScope } from '@workspace/client-core/clientScope';
+import { activeNamespace, hubScope, isSelected, samePushTarget } from '../state/pairing.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
+import { samePairing, type HubPairingRecord, type MobileNamespaceStore } from '../storage/index.ts';
+import { directoryPayload, QrPairingError } from '../../../backend/shared/cloud/clientPair.ts';
+import { customHubName, hubKeyFingerprint } from '../model/hubName.ts';
+import { canAttemptConnect, preferredPairing, writeLastChosenHubId } from './helpers.ts';
+import { useConnectionId } from './context.ts';
 import { showPairing } from './hubNames.ts';
-import type { CloudAuthState } from './useMobileHub.ts';
+import type { CloudAuthState } from './hubController.ts';
+
+export type PairingProgress =
+  | { readonly stage: CloudPairingStage }
+  | DirectPairingProgress
+  | { stage: 'verify'; hubFingerprint: string; fingerprint: string; expiresAt: number; confirm: () => void };
+type ReportProgress = (progress: PairingProgress) => void;
 
 export interface UsePairingAndAuthDeps {
   readonly cloud: MobileCloudClient | null;
@@ -49,16 +64,14 @@ export interface UsePairingAndAuthDeps {
   readonly vapidPublicKey?: string;
   readonly pairingPollIntervalMs?: number;
   readonly navigate?: (url: string) => void;
-  readonly opsRef: MutableRefObject<MobileOpsClient | null>;
-  readonly pairingAbortRef: MutableRefObject<AbortController | null>;
-  readonly userDisconnectedRef: MutableRefObject<boolean>;
-  readonly autoConnectKeyRef: MutableRefObject<string | null>;
+  readonly ops: MobileOpsClient;
   readonly setMfaPending: (v: boolean) => void;
   readonly setCloudAuthState: (state: CloudAuthState) => void;
-  readonly setDirectoryHubs: (hubs: readonly CloudDirectoryHub[]) => void;
+  readonly refreshDirectoryHubs: () => Promise<void>;
   readonly setNotifyPerm: (perm: LocalNotificationPermission) => void;
   readonly loadPairings: (accountId: string | null) => Promise<HubPairingRecord[]>;
   readonly disconnectActiveHub: (userInitiated?: boolean) => void;
+  readonly revokePairing: (pairing: HubPairingRecord) => Promise<boolean>;
   readonly connectToHub: (pairing: HubPairingRecord, opts?: { readonly isReconnect?: boolean }) => Promise<void>;
 }
 
@@ -71,78 +84,81 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     vapidPublicKey,
     pairingPollIntervalMs,
     navigate,
-    opsRef,
-    pairingAbortRef,
-    userDisconnectedRef,
-    autoConnectKeyRef,
+    ops,
     setMfaPending,
     setCloudAuthState,
-    setDirectoryHubs,
+    refreshDirectoryHubs,
     setNotifyPerm,
     loadPairings,
     disconnectActiveHub,
     connectToHub,
   } = deps;
 
+  const pairingAbortRef = useRef<AbortController | null>(null);
+  const handleCancelPair = useCallback(() => {
+    const previous = pairingAbortRef.current;
+    pairingAbortRef.current = null;
+    previous?.abort();
+  }, []);
+  const authGeneration = useRef(0);
+  const beginAuth = () => {
+    const generation = ++authGeneration.current;
+    handleCancelPair();
+    return () => generation === authGeneration.current;
+  };
+  useEffect(
+    () => () => {
+      authGeneration.current++;
+      handleCancelPair();
+    },
+    [ops, handleCancelPair],
+  );
+
   const account = useMobileStore((s) => s.account);
+  const connection = useConnectionId(ops);
   const activeHubId = useMobileStore((s) => s.activeHubId);
   const connectionStatus = useMobileStore((s) => s.connectionStatus);
   const setAccount = useMobileStore((s) => s.setAccount);
   const setPairings = useMobileStore((s) => s.setPairings);
   const setActiveHub = useMobileStore((s) => s.setActiveHub);
 
-  const finishCloudSignIn = useCallback(
-    async (user: CloudUser) => {
-      if (!cloud) return;
-      setMfaPending(false);
-      setCloudAuthState('ok');
-      userDisconnectedRef.current = false;
-      autoConnectKeyRef.current = null;
+  const installAccount = async (user: CloudUser | null, current: () => boolean) => {
+    setMfaPending(false);
+    setCloudAuthState(user ? 'ok' : 'signed_out');
+    if (user) {
       disconnectActiveHub(false);
-      opsRef.current?.replaceUncertainActions([]);
-      setAccount(user);
-      const [saved, hubs] = await Promise.all([loadPairings(user.id), cloud.listDirectoryHubs().catch(() => [])]);
-      setPairings(saved);
-      setDirectoryHubs(hubs);
-      if (saved.length > 0) {
-        const preferred = readLastChosenHubId();
-        const initial = preferred && saved.some((p) => p.hubId === preferred) ? preferred : saved[0]!.hubId;
-        setActiveHub(initial);
-      }
-    },
-    [
-      cloud,
-      setMfaPending,
-      setCloudAuthState,
-      userDisconnectedRef,
-      autoConnectKeyRef,
-      disconnectActiveHub,
-      opsRef,
-      loadPairings,
-      setAccount,
-      setPairings,
-      setDirectoryHubs,
-      setActiveHub,
-    ],
-  );
+      ops.replaceUncertainActions([]);
+    }
+    setAccount(user);
+    const saved = await loadPairings(user?.id ?? null);
+    if (!current() || useMobileStore.getState().account !== user) return;
+    setPairings(saved);
+    const initial = (user && preferredPairing(saved)) || saved[0];
+    if (initial) setActiveHub(initial.hubId, initial.nsKey);
+  };
 
   const handleLogin = async (username: string, password: string) => {
     if (!cloud) return;
+    const current = beginAuth();
     const res = await cloud.login(username, password);
+    if (!current()) return;
     if (res.mfa_required) {
       setMfaPending(true);
+      setCloudAuthState('signed_out');
       return;
     }
-    await finishCloudSignIn(res.user);
+    await installAccount(res.user, current);
   };
 
   const handleVerifyMfa = async (code: string) => {
     if (!cloud) return;
+    const current = beginAuth();
     try {
       const res = await cloud.verifyMfa(code);
-      await finishCloudSignIn(res.user);
+      if (!current()) return;
+      await installAccount(res.user, current);
     } catch (err) {
-      if (err instanceof CloudApiError && err.status === 401) {
+      if (current() && err instanceof CloudApiError && err.status === 401) {
         setMfaPending(false);
       }
       throw err;
@@ -164,7 +180,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
   /** Whether the phone is connected to hubId now. */
   const connectedTo = (hubId: string): boolean => {
     const state = useMobileStore.getState();
-    return state.activeHubId === hubId && state.connectionStatus === 'connected' && opsRef.current?.connected === true;
+    return state.activeHubId === hubId && state.connectionStatus === 'connected' && ops.connected === true;
   };
 
   /** Signing out ends the account's lock-screen notifications on this
@@ -172,19 +188,20 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
    * told, the Cloud's registrations ended (else kept to be ended at the next
    * sign-in), and its pairings show them off when the user signs in again. */
   const handleLogout = async () => {
-    pairingAbortRef.current?.abort();
-    pairingAbortRef.current = null;
+    const current = beginAuth();
     const state = useMobileStore.getState();
     const signedIn = state.account;
     if (signedIn) {
-      const active = state.pairings.find((p) => p.hubId === state.activeHubId && p.accountId === signedIn.id);
-      if (active?.pushRoutingId && connectedTo(active.hubId)) await clearHubTarget(opsRef.current);
+      const active = activeNamespace(state);
+      if (active?.accountId === signedIn.id && active.pushRoutingId && connectedTo(active.hubId)) await clearHubTarget(ops);
+      if (!current()) return;
       await forgetAccountPush({ store: storage, cloud, accountId: signedIn.id, release: () => releaseBrowserSubscription() }).catch(
         () => 0,
       );
     }
+    if (!current()) return;
     disconnectActiveHub(true);
-    opsRef.current?.replaceUncertainActions([]);
+    ops.replaceUncertainActions([]);
     if (cloud) {
       try {
         await cloud.logout();
@@ -192,150 +209,187 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
         // ignore network error on logout
       }
     }
-    setMfaPending(false);
-    setCloudAuthState('signed_out');
-    setDirectoryHubs([]);
-    setAccount(null);
-    const direct = await loadPairings(null);
-    setPairings(direct);
-    if (direct.length > 0) setActiveHub(direct[0]!.hubId);
+    if (!current()) return;
+    await installAccount(null, current);
   };
 
-  const handleRefreshDirectoryHubs = useCallback(async () => {
-    if (!cloud || !useMobileStore.getState().account) return;
-    const hubs = await cloud.listDirectoryHubs();
-    setDirectoryHubs(hubs);
-  }, [cloud, setDirectoryHubs]);
-
-  /** Shows a Hub just paired as the active one. */
-  const showPairedHub = async (hubId: string) => {
-    writeLastChosenHubId(hubId);
-    setPairings(await loadPairings(useMobileStore.getState().account?.id ?? null));
-    if (hubId !== useMobileStore.getState().activeHubId) {
+  /** The pairing may have been cancelled, removed or replaced while
+   * loading the list. Only connect the record still installed for this user. */
+  const showPairedHub = async (pairing: HubPairingRecord, signal: AbortSignal) => {
+    const updated = await loadPairings(account?.id ?? null);
+    const current = updated.find((p) => samePairing(p, pairing));
+    if (signal.aborted || useMobileStore.getState().account !== account || !current) throw new DOMException('Aborted', 'AbortError');
+    const { hubId } = current;
+    writeLastChosenHubId(hubId, current.nsKey);
+    setPairings(updated);
+    if (!isSelected(useMobileStore.getState(), current)) {
       disconnectActiveHub(false);
-      opsRef.current?.dropQueued('hub_changed');
-      opsRef.current?.replaceUncertainActions([]);
-      setActiveHub(hubId);
+      ops.dropQueued('hub_changed');
+      ops.replaceUncertainActions([]);
+      setActiveHub(hubId, current.nsKey);
     }
+    return current;
   };
 
-  const handlePair = async (raw: string, deviceName: string, onProgress: (progress: PairingProgress) => void) => {
-    pairingAbortRef.current?.abort();
+  const pairWithCloud = async (qr: QrPairingPayload, deviceName: string, onProgress: ReportProgress, signal: AbortSignal) => {
+    if (!cloud) {
+      throw new DirectPairingError(DirectPairingErrorCode.CloudUnavailable, 'Cloud is not configured on this app');
+    }
+    if (!account) {
+      throw new DirectPairingError(DirectPairingErrorCode.SignInRequired, 'a cloud QR payload needs a signed-in account');
+    }
+    onProgress({ stage: CloudPairingStage.Claiming });
+    const claimed = await claimQrPairing({
+      signal,
+      cloud,
+      store: storage,
+      accountId: account.id,
+      qr,
+      deviceName,
+    });
+    signal.throwIfAborted();
+
+    if (qr.directoryWindow) {
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => finish('pairing_aborted');
+        const timer = setTimeout(() => finish('pairing_expired'), Math.max(0, qr.expiresAt - Date.now()));
+        const finish = (error?: string) => {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', abort);
+          if (error) reject(new QrPairingError(error, error));
+          else resolve();
+        };
+        signal.addEventListener('abort', abort, { once: true });
+        onProgress({
+          stage: 'verify',
+          expiresAt: qr.expiresAt,
+          hubFingerprint: hubKeyFingerprint(qr.hubPubkey),
+          fingerprint: hubKeyFingerprint(claimed.deviceKeys.noisePublicKeyB64Url),
+          confirm: () => finish(),
+        });
+      });
+      signal.throwIfAborted();
+    }
+    let confirmedSession = claimed.session;
+    if (confirmedSession.status !== 'confirmed') {
+      onProgress({ stage: CloudPairingStage.WaitingConfirm });
+      confirmedSession = await waitForPairingConfirmation({
+        cloud,
+        sessionId: qr.sessionId,
+        expiresAt: qr.expiresAt,
+        ...(pairingPollIntervalMs !== undefined ? { pollIntervalMs: pairingPollIntervalMs } : {}),
+        signal,
+      });
+    }
+    signal.throwIfAborted();
+
+    // The QR payload names no Hub: the directory does, for a published one.
+    const listed = (await cloud.listDirectoryHubs(signal).catch(() => [])).find(
+      (h) => h.hubId === qr.hubId && h.hubPubkey === qr.hubPubkey,
+    );
+    signal.throwIfAborted();
+    return finalizeConfirmedPairing({
+      store: storage,
+      accountId: account.id,
+      qr,
+      confirmedSession,
+      deviceName,
+      ...(listed ? { hubName: listed.name } : {}),
+      previous: claimed.previous,
+      devicePublicKey: claimed.deviceKeys.noisePublicKeyB64Url,
+      signal,
+      pushPubkey: claimed.pushKey.publicKeyB64Url,
+    });
+  };
+
+  const handlePair = async (raw: string | CloudDirectoryHub, deviceName: string, onProgress: ReportProgress): Promise<HubPairingRecord> => {
+    const previous = pairingAbortRef.current;
     const ac = new AbortController();
     pairingAbortRef.current = ac;
-
+    previous?.abort();
+    const { signal } = ac;
     try {
-      const input = readPairingInput(raw, Date.now());
-      if (input.kind === PairingInputKind.Offer) {
-        const pairing = await pairWithOffer({
-          offer: input.offer,
-          store: storage,
-          deviceName,
-          signal: ac.signal,
-          onProgress,
-          connect: connectWss,
-        });
-        if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-        await showPairedHub(pairing.hubId);
-        void connectToHub(pairing);
-        return;
+      let pairing: HubPairingRecord;
+      if (typeof raw === 'string') {
+        const input = readPairingInput(raw, Date.now());
+        pairing =
+          input.kind === PairingInputKind.Offer
+            ? await pairWithOffer({ offer: input.offer, store: storage, deviceName, signal, onProgress, connect: connectWss })
+            : await pairWithCloud(input.qr, deviceName, onProgress, signal);
+      } else {
+        if (!account || !cloud || useMobileStore.getState().account !== account)
+          throw new DirectPairingError(DirectPairingErrorCode.SignInRequired, 'Cloud sign-in required');
+        onProgress({ stage: CloudPairingStage.Claiming });
+        const qr = directoryPayload(raw, account.id, await cloud.beginDirectoryPairing(raw, signal));
+        try {
+          pairing = await pairWithCloud(qr, deviceName, onProgress, signal);
+        } catch (e) {
+          void cloud.cancelDirectoryPairing(qr.sessionId).catch(() => {});
+          throw e;
+        }
       }
-
-      if (!cloud) {
-        throw new DirectPairingError(DirectPairingErrorCode.CloudUnavailable, 'Cloud is not configured on this app');
-      }
-      if (!account) {
-        throw new DirectPairingError(DirectPairingErrorCode.SignInRequired, 'a cloud QR payload needs a signed-in account');
-      }
-      const qr = input.qr;
-      onProgress({ stage: CloudPairingStage.Claiming });
-      const claimed = await claimQrPairing({
-        cloud,
-        store: storage,
-        accountId: account.id,
-        qr,
-        deviceName,
-      });
-      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-
-      let confirmedSession = claimed.session;
-      if (confirmedSession.status !== 'confirmed') {
-        onProgress({ stage: CloudPairingStage.WaitingConfirm });
-        confirmedSession = await waitForPairingConfirmation({
-          cloud,
-          sessionId: qr.sessionId,
-          expiresAt: qr.expiresAt,
-          ...(pairingPollIntervalMs !== undefined ? { pollIntervalMs: pairingPollIntervalMs } : {}),
-          signal: ac.signal,
-        });
-      }
-      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-
-      // The QR payload names no Hub: the directory does, for a published one.
-      const listed = (await cloud.listDirectoryHubs().catch(() => [])).find((h) => h.hubId === qr.hubId && h.hubPubkey === qr.hubPubkey);
-      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      const finalized = await finalizeConfirmedPairing({
-        store: storage,
-        accountId: account.id,
-        qr,
-        confirmedSession,
-        deviceName,
-        ...(listed ? { hubName: listed.name } : {}),
-        pushPubkey: claimed.pushKey.publicKeyB64Url,
-      });
-      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      await showPairedHub(qr.hubId);
-      onProgress({ stage: CloudPairingStage.Confirmed });
-      if (canAttemptConnect(finalized, account, cloud, false)) {
-        void connectToHub(finalized);
-      }
+      signal.throwIfAborted();
+      const current = await showPairedHub(pairing, signal);
+      signal.throwIfAborted();
+      if (canAttemptConnect(current, account, cloud, false)) void connectToHub(current);
+      return current;
     } finally {
-      if (pairingAbortRef.current === ac) {
-        pairingAbortRef.current = null;
-      }
+      if (pairingAbortRef.current === ac) pairingAbortRef.current = null;
     }
   };
-
-  const handleCancelPair = useCallback(() => {
-    pairingAbortRef.current?.abort();
-  }, [pairingAbortRef]);
 
   /** Names a paired Hub on this phone; an empty name shows the Hub's own again. */
   const handleRenameHub = async (pairing: HubPairingRecord, name: string) => {
     const customName = customHubName(name);
-    const updated = await storage.renamePairing(pairing.accountId, pairing.hubId, { customName: customName || null });
+    const updated = await storage.renamePairing(pairing.accountId, pairing.hubId, { customName: customName || null }, pairing);
     if (updated) showPairing(updated);
   };
 
   const effectiveVapidPublicKey = vapidPublicKey ?? cloudInfo?.vapid_public_key ?? null;
 
-  /** Forgets a pairing on this phone: the Hub, its keys, its places and its
-   * lock-screen notifications (push/forget.ts). The Hub still lists the
-   * phone among its devices until it is revoked there. Resolves once the
-   * pairing is gone from the lists; its notifications are ended after. */
-  const handleRemovePairing = async (pairing: HubPairingRecord) => {
+  /** The Hub must confirm it revoked this phone before the local state goes,
+   * unless the user explicitly elects to forget the pairing here only. */
+  const handleRemovePairing = async (pairing: HubPairingRecord, localOnly = false) => {
     const { hubId } = pairing;
     // The stored record: the Service Worker may have renewed its routing id.
-    const stored = (await storage.getPairing(pairing.accountId, hubId)) ?? pairing;
-    let hubTold = false;
-    if (activeHubId === hubId) {
-      if (stored.pushRoutingId && connectedTo(hubId)) hubTold = await clearHubTarget(opsRef.current);
+    const stored = await storage.getPairing(pairing.accountId, hubId);
+    if (!stored || !samePairing(stored, pairing)) return;
+    const listed = () => {
+      const state = useMobileStore.getState();
+      return state.account === account && state.pairings.some((p) => samePairing(p, pairing));
+    };
+    const selected = () => listed() && isSelected(useMobileStore.getState(), pairing);
+    if (!listed()) return;
+    if (!localOnly && !(await deps.revokePairing(stored))) return 'unconfirmed' as const;
+    if (!listed()) return;
+    // A revoked device's push target goes with it.
+    const hubTold = !localOnly || (!!stored.pushRoutingId && selected() && connectedTo(hubId) && (await clearHubTarget(ops)));
+    const removed = await storage.purgeHubNamespace(pairing);
+    if (!removed) return;
+    if (selected()) {
       disconnectActiveHub(true);
-      opsRef.current?.replaceUncertainActions([]);
+      ops.replaceUncertainActions([]);
     }
-    await storage.purgeHubNamespace(pairing.accountId, hubId);
-    if (readLastChosenHubId() === hubId) writeLastChosenHubId(null);
-    // What the web UI's modules keep of its terminals and chats (the preview's
-    // forms, drafts, inputs, reading positions) goes with it.
-    forgetClientScope(hubScope(pairing.accountId, hubId));
-    const updated = await loadPairings(account?.id ?? null);
-    setPairings(updated);
-    if (activeHubId === hubId) setActiveHub(updated[0]?.hubId ?? null);
+    // The transaction identified exactly which pairing left. Even a later
+    // account change cannot transfer its generation to another pairing.
+    if (removed.viewScopeVersion === 2) forgetClientScope(hubScope(removed));
+    if (listed()) {
+      const updated = await loadPairings(account?.id ?? null);
+      if (listed()) {
+        const active = selected();
+        if (!updated.some((p) => p.nsKey === removed.nsKey)) {
+          if (preferredPairing(useMobileStore.getState().pairings)?.nsKey === removed.nsKey) writeLastChosenHubId(null);
+          if (removed.viewScopeVersion === undefined) forgetClientScope(hubScope(removed));
+        }
+        setPairings(updated);
+        if (active) setActiveHub(updated[0]?.hubId ?? null, updated[0]?.nsKey);
+      }
+    }
     const vapid = effectiveVapidPublicKey;
     void forgetPairingPush({
       store: storage,
       cloud: cloud && account?.id === pairing.accountId ? cloud : null,
-      pairing: stored,
+      pairing: removed,
       hubTold,
       ...(vapid ? { rotate: () => rotateBrowserSubscription(vapid) } : {}),
       release: () => releaseBrowserSubscription(),
@@ -343,7 +397,9 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       .then(async (outcome) => {
         if (outcome !== 'rotated') return;
         // The other Hubs' routing id changed: the connected one is told now.
-        setPairings(await loadPairings(useMobileStore.getState().account?.id ?? null));
+        const refreshed = await loadPairings(account?.id ?? null);
+        if (useMobileStore.getState().account !== account) return;
+        setPairings(refreshed);
         const now = useMobileStore.getState().activeHubId;
         if (now) await syncPushTarget(now, true);
       })
@@ -367,29 +423,43 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
   const syncPushTarget = useCallback(
     async (hubId: string, onlyOn: boolean) => {
       const state = useMobileStore.getState();
-      const ops = opsRef.current;
-      if (state.activeHubId !== hubId || state.connectionStatus !== 'connected' || !ops?.connected) return;
-      const listed = state.pairings.find((p) => p.hubId === hubId);
+      const link = ops.connectionId;
+      if (state.activeHubId !== hubId || state.connectionStatus !== 'connected' || !link) return;
+      const listed = activeNamespace(state);
+      if (!listed || listed.accountId !== state.account?.id) return;
+      const current = () => {
+        const now = useMobileStore.getState();
+        const active = activeNamespace(now);
+        return (
+          now.account === state.account &&
+          now.connectionStatus === 'connected' &&
+          ops.connectionId === link &&
+          active &&
+          samePushTarget(active, listed)
+        );
+      };
       // The stored record: the Service Worker may have renewed its routing id.
-      const pairing = listed && (await storage.getPairing(listed.accountId, hubId));
-      if (!pairing || (onlyOn && !pairing.pushRoutingId)) return;
+      const pairing = await storage.getPairing(listed.accountId, hubId);
+      if (!pairing || !samePairing(pairing, listed) || !current() || (onlyOn && !pairing.pushRoutingId)) return;
       // A refusal (a Hub of an earlier release, a key it does not know) is
       // said on the Hub's notification switch; a session that ended is not one.
       await reportPushTarget(ops, pairing).then(
-        () => state.setPushRefusal(hubId, null),
+        () => {
+          if (current()) state.setPushRefusal(listed, null);
+        },
         (err: unknown) => {
-          if (err instanceof PushTargetError) state.setPushRefusal(hubId, err.code);
+          if (current() && err instanceof PushTargetError) state.setPushRefusal(listed, err.code);
         },
       );
     },
-    [opsRef, storage],
+    [ops, storage],
   );
 
   // Each session reports it: the routing id may have changed meanwhile (the
   // Service Worker renews a subscription the browser replaced).
   useEffect(() => {
-    if (connectionStatus === 'connected' && activeHubId && account) void syncPushTarget(activeHubId, true);
-  }, [connectionStatus, activeHubId, account, syncPushTarget]);
+    if (connection && connectionStatus === 'connected' && activeHubId && account) void syncPushTarget(activeHubId, true);
+  }, [connection, connectionStatus, activeHubId, account, syncPushTarget]);
 
   // Registrations a removal could not end (the Cloud unreachable, or signed
   // out) are ended once the account is signed in and the phone online.
@@ -402,31 +472,20 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     return () => window.removeEventListener('online', retry);
   }, [cloud, accountId, storage]);
 
-  const handleEnablePush = async (pairing: HubPairingRecord) => {
-    if (!cloud || !account || !effectiveVapidPublicKey || pairing.accountId !== account.id) return;
-    await subscribeWebPush({
-      cloud,
-      store: storage,
-      accountId: account.id,
-      hubId: pairing.hubId,
-      deviceId: pairing.deviceId,
-      vapidPublicKey: effectiveVapidPublicKey,
-    });
-    setNotifyPerm(getNotificationPermission());
-    setPairings(await loadPairings(account.id));
-    await syncPushTarget(pairing.hubId, false);
-  };
-
-  const handleDisablePush = async (pairing: HubPairingRecord) => {
-    if (!cloud || !account || !pairing.pushRoutingId || pairing.accountId !== account.id) return;
-    await unsubscribeWebPush({
-      cloud,
-      store: storage,
-      accountId: account.id,
-      hubId: pairing.hubId,
-      routingId: pairing.pushRoutingId,
-    });
-    setPairings(await loadPairings(account.id));
+  const changePush = async (pairing: HubPairingRecord, enabled: boolean) => {
+    if (!cloud || !account || pairing.accountId !== account.id || useMobileStore.getState().account !== account) return;
+    const route = { pairing, cloud, store: storage, accountId: account.id, hubId: pairing.hubId };
+    if (enabled) {
+      if (!effectiveVapidPublicKey) return;
+      await subscribeWebPush({ ...route, deviceId: pairing.deviceId, vapidPublicKey: effectiveVapidPublicKey });
+      setNotifyPerm(getNotificationPermission());
+    } else {
+      if (!pairing.pushRoutingId) return;
+      await unsubscribeWebPush({ ...route, routingId: pairing.pushRoutingId });
+    }
+    const updated = await loadPairings(account.id);
+    if (useMobileStore.getState().account !== account || !updated.some((p) => samePairing(p, pairing))) return;
+    setPairings(updated);
     await syncPushTarget(pairing.hubId, false);
   };
 
@@ -442,13 +501,13 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     handleVerifyMfa,
     handleOidcLogin,
     handleLogout,
-    handleRefreshDirectoryHubs,
+    handleRefreshDirectoryHubs: refreshDirectoryHubs,
     handlePair,
     handleCancelPair,
     handleRenameHub,
     handleRemovePairing,
-    handleEnablePush,
-    handleDisablePush,
+    handleEnablePush: (pairing: HubPairingRecord) => changePush(pairing, true),
+    handleDisablePush: (pairing: HubPairingRecord) => changePush(pairing, false),
     handleEnableLocalNotifications,
   };
 }

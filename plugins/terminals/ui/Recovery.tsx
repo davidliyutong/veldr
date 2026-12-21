@@ -1,0 +1,116 @@
+import { useEffect, useRef, useState } from 'react';
+import { terms, useTerms } from '@host/terminals';
+import * as L from '@host/layout';
+import { t } from '@host/i18n';
+import { answer, request, errorText } from '@host/http';
+import { agentKind, freshArgv, isSessionIdFor } from '@workspace/client-core/agents';
+import { capturePane } from '@workspace/terminal/panes';
+import { runningProgram } from '@workspace/terminal/protocol';
+import { shortSessionId, type CandidatesAnswer } from '@workspace/session-views/terminalPreview/sessionChoice';
+import { NoticeBar, type NoticeAction } from '@workspace/ui/NoticeBar';
+import { openMenuAt } from '@workspace/ui/contextMenu';
+import { showToast } from '@workspace/ui/toast';
+
+export function RecoveryNotice({ m, terminal }: { m: string; terminal: string }) {
+  const [dismissed, dismiss] = useState<string>();
+  const r = useTerms((s) => s.machines[m]?.terminals[terminal]);
+  const leaf = useTerms((s) => {
+    const layout = s.machines[m]?.layout;
+    const found = layout && L.findLeaf(layout, terminal);
+    return found && L.isTerminalLeaf(found) ? found : undefined;
+  });
+  const program = runningProgram(r);
+  const owner = useRef<HTMLDivElement>(null);
+  const [busy, setBusy] = useState(false);
+  const kind = typeof leaf?.recover === 'string' ? leaf.recover : undefined;
+  const key = JSON.stringify([m, terminal, program?.pid, program?.started, kind, leaf?.session]);
+  const loading = useRef<AbortController>(undefined);
+  useEffect(() => {
+    setBusy(false);
+    return () => loading.current?.abort();
+  }, [key]);
+  if (!program || dismissed === key || leaf?.resume || r?.agent) return null;
+  const close = () => dismiss(key);
+  const agent = agentKind(kind);
+  if (!kind || !agent?.resumeById) {
+    if (!r?.restored_shell && (!leaf?.before || leaf.before === terminal)) return null;
+    return <NoticeBar data-terminal-recovery="" text={t('terminals.recoveredShell')} onDismiss={close} />;
+  }
+  if (program.foreground !== undefined && program.foreground !== program.pid) return null;
+  const cwd = terms.directory(m, terminal);
+  const choose = async () => {
+    const anchor = owner.current;
+    if (!anchor || !cwd || busy) return;
+    const guard = terms.guardProgram(m, terminal);
+    const controller = new AbortController();
+    loading.current = controller;
+    const current = () => !controller.signal.aborted && owner.current === anchor && guard() && cwd === terms.directory(m, terminal);
+    setBusy(true);
+    try {
+      const params = new URLSearchParams({ kind, cwd });
+      const result = await answer<CandidatesAnswer>(
+        await request(`/api/m/${encodeURIComponent(m)}/p/agents/candidates?${params}`, { signal: controller.signal, cache: 'no-store' }),
+      );
+      if (!current() || result.kind !== kind) return;
+      const items = result.candidates
+        .filter((c) => isSessionIdFor(kind, c.id))
+        .map((c) => ({
+          label: c.title || shortSessionId(c.id),
+          hint: c.title ? shortSessionId(c.id) : undefined,
+          run: () => {
+            if (current()) terms.requestResume(m, terminal, { kind, id: c.id });
+          },
+        }));
+      if (items.length) openMenuAt(anchor, items);
+      else showToast(t('terminals.noSessions'));
+    } catch (e) {
+      if (current()) showToast(errorText(e), 'error');
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  };
+  const fresh = async () => {
+    const argv = freshArgv(kind);
+    const pane = capturePane(m, terminal);
+    const current = terms.guardProgram(m, terminal);
+    if (!argv || !pane()?.canSend?.()) return;
+    const claim = await terms.mutateReported(
+      m,
+      (l) =>
+        L.mapTerminals(l, (x) => {
+          if (x.terminal !== terminal || x.recover !== kind) return x;
+          const { recover, session, ...rest } = x;
+          return rest;
+        }),
+      (l) => {
+        const next = L.findLeaf(l, terminal);
+        return !!next && L.isTerminalLeaf(next) && next.recover === undefined && next.resume === undefined;
+      },
+    );
+    if (claim === 'committed' && current() && cwd === terms.directory(m, terminal) && pane()?.canSend?.())
+      pane()?.type(argv.join(' ') + '\r');
+  };
+  const actions: NoticeAction[] = [];
+  const id = leaf?.session;
+  if (isSessionIdFor(kind, id))
+    actions.push({
+      label: t('terminals.resumeLast', { id: shortSessionId(id) }),
+      primary: true,
+      'data-action': 'resume-last',
+      onPress: () => terms.requestResume(m, terminal, { kind, id }),
+    });
+  if (cwd)
+    actions.push({
+      label: t('terminals.chooseSession'),
+      onPress: () => void choose(),
+      disabledReason: busy ? 'running' : undefined,
+      'data-action': 'choose-session',
+    });
+  if (agent.start?.length)
+    actions.push({ label: t('terminals.freshSession'), onPress: () => void fresh(), 'data-action': 'fresh-session' });
+  return (
+    <div ref={owner}>
+      <NoticeBar data-terminal-recovery="" text={t('terminals.recoverAgent', { agent: agent.title })} actions={actions} onDismiss={close} />
+    </div>
+  );
+}

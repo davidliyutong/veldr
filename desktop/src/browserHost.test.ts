@@ -1,16 +1,8 @@
-// Native BrowserHost tests (PLAN.md §13 Step 2 desktop):
-// - Registry keyed by (windowId, viewId), lazy creation on first show, scaled placement & hiding.
-// - Nav state events & favicon capture, keyboard shortcut forwarding (max 64) & Meta/Alt keyUp.
-// - Detach reparenting across windows without reloading.
-// - Lifecycle tiers: hidden -> freeze after 2 min -> unload after 15 min, max 3 unfrozen hidden,
-//   App tabs unload only beyond 6 most recently shown, audio/DevTools/download exemptions,
-//   immediate destroy on tab close and window close.
-// - DevTools window ownership check (`mode: 'detach'`).
-// - Popups: window.open -> new tab in same window inheriting opener profile via createWindow +
-//   outlivesOpener, window.close() refocuses opener, max 3 / 10s rate limit, safeWebUrl, no forwarding.
-// - Uniform session policy & User-Agent rules across default and named profile partitions.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { FakeChild, FakeGuest, nativeFixture, lateDestruction, verifyActivity, verifyPlacement } from './fakeNativeViews';
+import { EventEmitter } from 'node:events';
+import { BrowserVibrancy } from './browser/vibrancy';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import {
@@ -19,14 +11,13 @@ import {
   type BrowserPopupClosed,
   type BrowserPopupOpen,
   type BrowserShortcutEvent,
-  type ViewRect,
-} from '../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 import { channels } from './bridge';
+import { dockNativeViews } from './nativeDock';
 import {
   BrowserHost,
   buildBrowserViewOptions,
   type BrowserDownloadItemLike,
-  type BrowserHostWindowLike,
   type BrowserInputEventLike,
   type BrowserSessionLike,
   type BrowserWebContentsLike,
@@ -43,63 +34,20 @@ const STANDARD_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit
 const EMBEDDED_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36';
 
-class FakeDebugger {
-  attached = false;
-  readonly commands: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  isAttached() {
-    return this.attached;
-  }
-  attach() {
-    this.attached = true;
-  }
-  detach() {
-    this.attached = false;
-  }
-  async sendCommand(method: string, params?: Record<string, unknown>) {
-    this.commands.push({ method, params });
-    return {};
-  }
-}
-
-class FakeWebContents implements BrowserWebContentsLike {
-  readonly debugger = new FakeDebugger();
-  private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+class FakeWebContents extends FakeGuest implements BrowserWebContentsLike {
   windowOpenHandler?: (details: { url: string; frameName: string; disposition: string }) => WindowOpenHandlerResponse;
-  destroyed = false;
-  audible = false;
-  devtoolsOpen = false;
-  url = '';
   title = '';
   back = false;
   forward = false;
-  loadedUrls: string[] = [];
   userAgents: string[] = [];
   devToolsModes: string[] = [];
-  focusCount = 0;
   reloadCount = 0;
   stopCount = 0;
   goBackCount = 0;
   goForwardCount = 0;
-  closeCount = 0;
   readonly findCalls: Array<{ text: string; options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean } }> = [];
   readonly stopFindActions: string[] = [];
 
-  isDestroyed() {
-    return this.destroyed;
-  }
-  isCurrentlyAudible() {
-    return this.audible;
-  }
-  isDevToolsOpened() {
-    return this.devtoolsOpen;
-  }
-  loadURL(url: string) {
-    this.url = url;
-    this.loadedUrls.push(url);
-  }
-  getURL() {
-    return this.url;
-  }
   getTitle() {
     return this.title;
   }
@@ -121,22 +69,6 @@ class FakeWebContents implements BrowserWebContentsLike {
   stop() {
     this.stopCount++;
   }
-  focus() {
-    this.focusCount++;
-  }
-  /** As Electron: `close()` returns before `destroyed` is reported, which
-   * `reportDestroyed()` does then. */
-  lateDestroyed = false;
-  close() {
-    this.closeCount++;
-    if (!this.destroyed) {
-      this.destroyed = true;
-      if (!this.lateDestroyed) this.emit('destroyed');
-    }
-  }
-  reportDestroyed() {
-    this.emit('destroyed');
-  }
   setUserAgent(ua: string) {
     this.userAgents.push(ua);
   }
@@ -154,13 +86,6 @@ class FakeWebContents implements BrowserWebContentsLike {
   setWindowOpenHandler(handler: (details: { url: string; frameName: string; disposition: string }) => WindowOpenHandlerResponse) {
     this.windowOpenHandler = handler;
   }
-  on = ((event: string, listener: (...args: unknown[]) => void) => {
-    if (!this.listeners.has(event)) this.listeners.set(event, []);
-    this.listeners.get(event)!.push(listener);
-  }) as BrowserWebContentsLike['on'];
-  emit(event: string, ...args: unknown[]) {
-    for (const fn of [...(this.listeners.get(event) ?? [])]) fn(...args);
-  }
 }
 
 interface FakeNativeWebContents {
@@ -168,40 +93,19 @@ interface FakeNativeWebContents {
   readonly adapted: FakeWebContents;
 }
 
-class FakeView implements BrowserWebContentsViewLike {
-  readonly webContents: FakeWebContents;
+class FakeView extends FakeChild<FakeWebContents> implements BrowserWebContentsViewLike {
   readonly rawWebContents: FakeNativeWebContents;
-  readonly prefs: WebPreferences;
-  readonly createOpts: CreateBrowserViewOptions;
   readonly adopted: boolean;
-  bounds: ViewRect | null = null;
-  boundsCalls = 0;
-  visible = false;
-  visibleCalls: boolean[] = [];
-  backgroundColor?: string;
 
-  constructor(opts: CreateBrowserViewOptions) {
-    this.createOpts = opts;
-    this.prefs = opts.webPreferences;
-    this.adopted = Boolean(opts.adoptWebContents);
-    if (opts.adoptWebContents && typeof opts.adoptWebContents === 'object' && 'adapted' in opts.adoptWebContents) {
-      this.rawWebContents = opts.adoptWebContents as FakeNativeWebContents;
-      this.webContents = this.rawWebContents.adapted;
-    } else {
-      this.webContents = new FakeWebContents();
-      this.rawWebContents = { native: true, adapted: this.webContents };
-    }
-  }
-  setBounds(rect: ViewRect) {
-    this.bounds = { ...rect };
-    this.boundsCalls++;
-  }
-  setVisible(visible: boolean) {
-    this.visible = visible;
-    this.visibleCalls.push(visible);
-  }
-  setBackgroundColor(color: string) {
-    this.backgroundColor = color;
+  constructor(readonly createOpts: CreateBrowserViewOptions) {
+    const adopted = createOpts.adoptWebContents;
+    const raw =
+      adopted && typeof adopted === 'object' && 'adapted' in adopted
+        ? (adopted as FakeNativeWebContents)
+        : { native: true as const, adapted: new FakeWebContents() };
+    super(raw.adapted, createOpts.webPreferences);
+    this.adopted = Boolean(adopted);
+    this.rawWebContents = raw;
   }
 }
 
@@ -254,38 +158,6 @@ class FakeSession implements BrowserSessionLike {
   }
 }
 
-class FakeHostWindow implements BrowserHostWindowLike {
-  destroyed = false;
-  scaleFactor = 1;
-  readonly children: FakeView[] = [];
-  readonly sent: Array<{ channel: string; payload: unknown }> = [];
-  onSend?: (channel: string, payload: unknown) => void;
-  focusContentsCount = 0;
-
-  constructor(readonly id: string) {}
-  isDestroyed() {
-    return this.destroyed;
-  }
-  getScaleFactor() {
-    return this.scaleFactor;
-  }
-  addChildView(view: BrowserWebContentsViewLike) {
-    const v = view as FakeView;
-    if (!this.children.includes(v)) this.children.push(v);
-  }
-  removeChildView(view: BrowserWebContentsViewLike) {
-    const i = this.children.indexOf(view as FakeView);
-    if (i >= 0) this.children.splice(i, 1);
-  }
-  focusContents() {
-    this.focusContentsCount++;
-  }
-  send(channel: string, payload: unknown) {
-    this.sent.push({ channel, payload });
-    this.onSend?.(channel, payload);
-  }
-}
-
 interface FixtureOptions {
   apps?: Array<Record<string, unknown>>;
   blockWebAuthn?: boolean;
@@ -293,30 +165,34 @@ interface FixtureOptions {
 }
 
 async function createFixture(initialProfiles: string[] = ['work', 'personal'], o: FixtureOptions = {}) {
-  let clock = 10_000;
+  const { windows, activities, advanceFor, deps } = nativeFixture('detached:local\nv1');
   let activeApps = [...(o.apps ?? [])];
-  let scheduled: { at: number; fn: () => void } | undefined;
   let activeProfiles = [...initialProfiles];
-  const windows = new Map<string, FakeHostWindow>([
-    ['main', new FakeHostWindow('main')],
-    ['detached:local\nv1', new FakeHostWindow('detached:local\nv1')],
-  ]);
   const sessions = new Map<string, FakeSession>();
   const createdViews: FakeView[] = [];
   let popupCounter = 0;
 
   const profiles = new ProfileWhitelist({
-    hub: {
-      fetch: async () => ({
-        ok: true,
-        json: async () => ({ version: 1, apps: activeApps, profiles: activeProfiles.map((id) => ({ id, name: id, color: 'blue' })) }),
+    catalog: {
+      snapshot: () => ({
+        version: 1,
+        apps: activeApps.map((a) => ({
+          id: String(a.id),
+          name: String(a.name ?? a.id),
+          url: String(a.url),
+          ...(typeof a.profile === 'string' && { profile: a.profile }),
+          ...(a.userAgent === 'embedded' && { userAgent: 'embedded' as const }),
+        })),
+        profiles: activeProfiles.map((id) => ({ id, name: id, color: 'blue' })),
+        rev: 0,
+        digest: 'f'.repeat(64),
       }),
     },
     userDataDir: '',
     onProfileRemoved: (id) => host.clearProfile(id),
     onAppsSynced: () => host.applyUserAgentModes(),
   });
-  const favicons = new FaviconCache({ now: () => clock });
+  const favicons = new FaviconCache({ now: deps.now });
 
   const host = new BrowserHost({
     origin: APP_ORIGIN,
@@ -324,9 +200,9 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
     appSlug: SLUG,
     blockWebAuthn: o.blockWebAuthn,
     onAppFavicon: o.onAppFavicon,
+    ...deps,
     profiles,
     favicons,
-    getWindow: (id) => windows.get(id),
     getSession: (part) => {
       let s = sessions.get(part);
       if (!s) sessions.set(part, (s = new FakeSession()));
@@ -338,30 +214,11 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
       return v;
     },
     nextPopupId: () => `popup-${++popupCounter}`,
-    now: () => clock,
-    setTimer: (fn, ms) => {
-      const entry = { at: clock + ms, fn };
-      scheduled = entry;
-      return () => {
-        if (scheduled === entry) scheduled = undefined;
-      };
-    },
   });
 
-  await profiles.sync();
+  profiles.sync();
 
-  const advance = async (ms: number) => {
-    clock += ms;
-    if (scheduled && scheduled.at <= clock) {
-      const run = scheduled.fn;
-      scheduled = undefined;
-      run();
-    } else {
-      host.sweepLifecycle();
-    }
-    await Promise.resolve();
-  };
-
+  const advance = advanceFor(host);
   return {
     host,
     profiles,
@@ -369,16 +226,13 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
     windows,
     sessions,
     createdViews,
+    activities,
     advance,
     setProfiles: (ids: string[]) => {
       activeProfiles = [...ids];
     },
     setApps: (apps: Array<Record<string, unknown>>) => {
       activeApps = [...apps];
-    },
-    getClock: () => clock,
-    setClock: (v: number) => {
-      clock = v;
     },
   };
 }
@@ -400,7 +254,10 @@ test('view registry lazily creates WebContentsView on first show, scales bounds,
   main.scaleFactor = 1.25;
 
   // Rejects unsafe URLs and unknown profiles.
-  assert.deepEqual(f.host.create('main', { viewId: 'bad1', url: `${APP_ORIGIN}/api/settings` }), { ok: false, error: 'invalid_url' });
+  assert.deepEqual(f.host.create('main', { viewId: 'bad1', url: `${APP_ORIGIN}/api/backend/settings` }), {
+    ok: false,
+    error: 'invalid_url',
+  });
   assert.deepEqual(f.host.create('main', { viewId: 'bad2', url: `https://local.code.local.${APP_HOST}/` }), {
     ok: false,
     error: 'invalid_url',
@@ -462,8 +319,7 @@ test('nav state events, favicon capture (bounded 32 KiB), view focus, and shortc
 
   // Serve valid small PNG favicon.
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-  let resolveHugeFetch!: () => void;
-  const hugeFetched = new Promise<void>((r) => (resolveHugeFetch = r));
+  const { promise: hugeFetched, resolve: resolveHugeFetch } = Promise.withResolvers<void>();
   ses.fetchImpl = async (url) => {
     if (url === 'https://example.com/favicon.png') {
       return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
@@ -472,8 +328,7 @@ test('nav state events, favicon capture (bounded 32 KiB), view focus, and shortc
     return new Response(new Uint8Array(32 * 1024 + 1), { status: 200, headers: { 'content-type': 'image/png' } });
   };
 
-  let resolveFaviconSent!: () => void;
-  const faviconSent = new Promise<void>((r) => (resolveFaviconSent = r));
+  const { promise: faviconSent, resolve: resolveFaviconSent } = Promise.withResolvers<void>();
   main.onSend = (ch, payload) => {
     if (ch === channels.browserNavState && (payload as BrowserNavState).favicon) resolveFaviconSent();
   };
@@ -574,7 +429,8 @@ test('detach reparenting moves WebContentsView across windows without reloading 
   const main = f.windows.get('main')!;
   const det = f.windows.get('detached:local\nv1')!;
 
-  f.host.create('main', { viewId: 'v1', url: 'https://example.com/doc' });
+  const page = { viewId: 'v1', url: 'https://example.com/doc', isApp: true, app: 'docs' };
+  f.host.create('main', page);
   f.host.place('main', 'v1', { x: 0, y: 0, width: 600, height: 400 });
   const view = f.createdViews[0]!;
   assert.deepEqual(view.webContents.loadedUrls, ['https://example.com/doc']);
@@ -586,8 +442,19 @@ test('detach reparenting moves WebContentsView across windows without reloading 
   assert.equal(f.host.openDevTools('main', 'v1'), true);
   assert.deepEqual(view.webContents.devToolsModes, ['detach']);
 
-  // Reparent from main to detached: same WebContentsView instance moves without reload.
-  assert.equal(f.host.reparent('main', 'v1', 'detached:local\nv1'), true);
+  view.webContents.url = 'https://example.com/edited';
+  view.webContents.emit('did-navigate', {}, view.webContents.url);
+  const adopt = { ...page, adopt: true };
+  for (const other of [page, { ...adopt, profile: 'work' }, { ...adopt, isApp: false }, { ...adopt, app: 'other' }])
+    assert.deepEqual(f.host.create(det.id, other), { ok: false, error: 'not_found' });
+  assert.deepEqual(main.children, [view]);
+  assert.equal(view.visible, true);
+  assert.deepEqual(f.host.create(det.id, adopt), { ok: true });
+  assert.deepEqual(f.host.create(det.id, adopt), { ok: true });
+  assert.equal(f.host.inspect(page.viewId)?.url, 'https://example.com/edited');
+  assert.equal(dockNativeViews(det.id, main.id, [f.host, undefined]), true);
+  assert.deepEqual(main.children, [view]);
+  assert.deepEqual(f.host.create(det.id, adopt), { ok: true });
   assert.equal(main.children.length, 0);
   assert.deepEqual(det.children, [view]);
   assert.equal(f.createdViews.length, 1);
@@ -600,58 +467,39 @@ test('detach reparenting moves WebContentsView across windows without reloading 
   assert.equal(f.host.openDevTools('detached:local\nv1', 'v1'), true);
   assert.deepEqual(view.webContents.devToolsModes, ['detach', 'detach']);
 
+  // Ordinary same-owner creation still changes the URL.
+  assert.deepEqual(f.host.create(det.id, page), { ok: true });
+  assert.deepEqual(view.webContents.loadedUrls, [page.url, page.url]);
+
   // Detached window closing immediately destroys its reparented view.
   f.host.destroyWindow('detached:local\nv1');
   assert.equal(view.webContents.isDestroyed(), true);
   assert.equal(f.host.inspect('v1'), undefined);
 });
 
-test('a view the host closed is reported destroyed later: an unloaded view comes back, and one opened again under its id stays', async () => {
+test('a late destroyed event leaves the replacement intact, and a guest can close itself', async () => {
   const f = await createFixture();
+  const view = await lateDestruction(f, f.createdViews, 'v1', () =>
+    assert.deepEqual(f.host.create('main', { viewId: 'v1', url: 'https://example.com/1' }), { ok: true }),
+  );
   const main = f.windows.get('main')!;
-  const showRect = { x: 0, y: 0, width: 500, height: 400 };
-
-  // Unloaded after 15 min hidden; Electron reports its WebContents destroyed afterwards.
-  f.host.create('main', { viewId: 'v1', url: 'https://example.com/1' });
-  f.host.place('main', 'v1', showRect);
-  const first = f.createdViews[0]!;
-  first.webContents.lateDestroyed = true;
-  f.host.place('main', 'v1', null);
-  await f.advance(UNLOAD_AFTER_MS);
-  assert.equal(f.host.inspect('v1')?.state, 'unloaded');
-  first.webContents.reportDestroyed();
-  assert.equal(f.host.inspect('v1')?.state, 'unloaded', 'the entry stays, to be shown again');
-  assert.equal(f.host.place('main', 'v1', showRect), true);
-  const second = f.createdViews[1]!;
-  assert.equal(second.webContents.url, 'https://example.com/1');
-  assert.equal(f.host.inspect('v1')?.hasLiveView, true);
-
-  // Shown again before the report: the new view is not taken for the one that went.
-  second.webContents.lateDestroyed = true;
-  f.host.place('main', 'v1', null);
-  await f.advance(UNLOAD_AFTER_MS);
-  assert.equal(f.host.inspect('v1')?.state, 'unloaded');
-  assert.equal(f.host.place('main', 'v1', showRect), true);
-  const third = f.createdViews[2]!;
-  second.webContents.reportDestroyed();
-  assert.equal(f.host.inspect('v1')?.hasLiveView, true);
-  assert.equal(f.host.inspect('v1')?.visible, true);
-  assert.ok(main.children.includes(third), 'the view shown stays in the window');
-  assert.equal(third.webContents.isDestroyed(), false);
-
-  // Closed and opened again under the same id (Undo Close) before the report.
-  third.webContents.lateDestroyed = true;
-  assert.equal(f.host.destroy('main', 'v1'), true);
-  assert.deepEqual(f.host.create('main', { viewId: 'v1', url: 'https://example.com/1' }), { ok: true });
-  assert.equal(f.host.place('main', 'v1', showRect), true);
-  const fourth = f.createdViews[3]!;
-  third.webContents.reportDestroyed();
-  assert.equal(f.host.inspect('v1')?.hasLiveView, true);
-  assert.ok(main.children.includes(fourth));
-  assert.equal(f.host.place('main', 'v1', showRect), true, 'still registered in its window');
-
-  // A page that closes itself (window.close()) still takes its view away.
-  fourth.webContents.close();
+  main.sent.length = 0;
+  const events: string[] = [];
+  f.host.onAutomationEvent((ev) => events.push(ev.kind));
+  for (const { webContents: old } of f.createdViews.slice(0, -1)) {
+    old.emit('did-start-loading');
+    old.emit('did-navigate', {}, 'https://example.com/stale');
+    old.emit('page-title-updated', {}, 'Stale');
+    old.emit('found-in-page', {}, { activeMatchOrdinal: 1, matches: 1, finalUpdate: true });
+    old.emit('before-input-event', {}, { type: 'keyDown', key: 'x' });
+    old.emit('input-event', {}, { type: 'mouseDown' });
+    old.emit('devtools-opened');
+    assert.equal(old.windowOpenHandler!({ url: 'https://example.com/', frameName: '', disposition: 'new-window' }).action, 'deny');
+  }
+  assert.deepEqual(main.sent, []);
+  assert.deepEqual(events, []);
+  assert.equal(f.host.inspect('v1')?.url, 'https://example.com/1');
+  view.webContents.close();
   assert.equal(f.host.inspect('v1'), undefined);
 });
 
@@ -771,7 +619,7 @@ test('popups inherit opener profile via createWindow + outlivesOpener, window.cl
   const openHandler = openerView.webContents.windowOpenHandler!;
 
   // Unsafe URLs are denied.
-  assert.equal(openHandler({ url: `${APP_ORIGIN}/api/settings`, frameName: '', disposition: 'new-window' }).action, 'deny');
+  assert.equal(openHandler({ url: `${APP_ORIGIN}/api/backend/settings`, frameName: '', disposition: 'new-window' }).action, 'deny');
   assert.equal(openHandler({ url: 'javascript:alert(1)', frameName: '', disposition: 'new-window' }).action, 'deny');
   assert.equal(openHandler({ url: 'file:///etc/passwd', frameName: '', disposition: 'new-window' }).action, 'deny');
   assert.equal(openHandler({ url: 'https://user:pw@example.com/', frameName: '', disposition: 'new-window' }).action, 'deny');
@@ -804,6 +652,14 @@ test('popups inherit opener profile via createWindow + outlivesOpener, window.cl
     },
   ]);
   assert.equal(f.host.inspect('popup-1')?.partition, 'persist:profile-work');
+  assert.equal(f.host.inspect('popup-1')?.openerViewId, 'opener');
+  const popup = { viewId: 'popup-1', url: popupEvents[0]!.url, profile: 'work', adopt: true };
+  assert.deepEqual(f.host.create('detached:local\nv1', popup), { ok: false, error: 'not_found' });
+  assert.equal(f.host.inspect('popup-1')?.windowId, 'main');
+  const det = f.windows.get('detached:local\nv1')!;
+  assert.equal(dockNativeViews(main.id, det.id, [f.host]), true);
+  assert.deepEqual(det.children, [openerView, popup1View]);
+  assert.equal(dockNativeViews(det.id, main.id, [f.host]), true);
   assert.equal(f.host.inspect('popup-1')?.openerViewId, 'opener');
   // A popup (even to accounts.google.com) keeps the app-wide standard user agent, its opener's here.
   assert.deepEqual(prewiredWc.userAgents, [STANDARD_UA]);
@@ -955,13 +811,13 @@ test("an embedded Web App's profile has Electron's token (never the app's name) 
 
   // The option changes in the settings: the session and its live views take the new one.
   f.setApps([{ ...chat, userAgent: undefined }]);
-  await f.profiles.sync();
+  f.profiles.sync();
   assert.equal(work.ua, STANDARD_UA);
   assert.deepEqual(wc.userAgents, [STANDARD_UA]);
   assert.deepEqual(f.createdViews[1]!.webContents.userAgents, [], 'other partitions are left alone');
   assert.deepEqual(f.createdViews[2]!.webContents.userAgents, []);
   // A sync without a change sets nothing.
-  await f.profiles.sync();
+  f.profiles.sync();
   assert.deepEqual(work.userAgentsSet, [EMBEDDED_UA, STANDARD_UA]);
 });
 
@@ -995,10 +851,22 @@ test("a Web App view's favicon is offered as the app's icon; other views' are no
   f.host.place('main', 'app', { x: 0, y: 0, width: 400, height: 300 });
   f.host.create('main', { viewId: 'tab', url: 'https://other.example.com/', app: 'ignored' });
   f.host.place('main', 'tab', { x: 0, y: 0, width: 400, height: 300 });
-  f.createdViews[0]!.webContents.emit('page-favicon-updated', {}, [icon]);
+  const app = f.createdViews[0]!.webContents;
+  app.emit('page-favicon-updated', {}, [icon]);
+  app.emit('did-navigate', {}, app.url); // A reload replaces the page even at the same URL.
+  await Promise.resolve();
+  assert.deepEqual(offered, []);
+  app.emit('page-favicon-updated', {}, [icon]);
+  app.emit('page-favicon-updated', {}, [icon]);
   f.createdViews[1]!.webContents.emit('page-favicon-updated', {}, [icon]);
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(offered, [['chat', icon]]);
+  const adopt = { url: 'https://other.example.com/', adopt: true, app: 'other' };
+  assert.deepEqual(f.host.create('main', { ...adopt, viewId: 'tab' }), { ok: true });
+  assert.equal(f.createdViews[1]!.webContents.isDestroyed(), false);
+  assert.deepEqual(f.host.create('main', { ...adopt, viewId: 'app', isApp: true }), { ok: true });
+  assert.equal(f.createdViews[0]!.webContents.isDestroyed(), true);
+  assert.equal(f.host.inspect('app')?.state, 'lazy');
 });
 
 test('findInPage and stopFindInPage enforce window ownership, validate bounds, and relay found-in-page updates', async () => {
@@ -1075,41 +943,105 @@ test('hidden browser view ignores focus, frozen view awaits unfreeze before visi
   const workSes = f.sessions.get('persist:profile-work')!;
   const reloadsBefore = visView!.webContents.reloadCount;
   const defReloadsBefore = defView!.webContents.reloadCount;
-  await f.host.clearPartitionData('work');
+  assert.equal(await f.host.clearPartitionData('work'), true);
   assert.equal(workSes.storageCleared, 1);
   assert.equal(workSes.cacheCleared, 1);
   assert.equal(f.host.inspect('hid')?.state, 'unloaded', 'hidden view in cleared profile is unloaded');
   assert.equal(visView!.webContents.reloadCount, reloadsBefore + 1, 'visible view in cleared profile is reloaded');
   assert.equal(defView!.webContents.reloadCount, defReloadsBefore, 'other partition view is untouched');
+
+  workSes.clearStorageData = async () => {
+    throw new Error('storage unavailable');
+  };
+  assert.equal(await f.host.clearPartitionData('work'), false);
+  assert.equal(workSes.cacheCleared, 2, 'still attempts to clear cache');
+  workSes.clearStorageData = async () => {};
+  workSes.clearCache = async () => {
+    throw new Error('cache unavailable');
+  };
+  assert.equal(await f.host.clearPartitionData('work'), false);
 });
 
 test('deduplicates unchanged setBounds and redundant setVisible calls and updates view background colors', async () => {
   const f = await createFixture();
-  const rect = { x: 10, y: 20, width: 900, height: 700 };
   f.host.create('main', { viewId: 'chatgpt', url: 'https://chatgpt.com/', isApp: true });
+  verifyPlacement(f, f.createdViews, 'chatgpt');
+});
 
-  // First show materializes (initial setVisible(false) + setBounds + setVisible(true)).
-  f.host.place('main', 'chatgpt', rect);
-  const view = f.createdViews[0]!;
-  assert.equal(view.boundsCalls, 1);
-  assert.deepEqual(view.visibleCalls, [false, true]);
+test('browser view reports user activity only while visible', async () => {
+  const f = await createFixture();
+  f.host.create('main', { viewId: 'b1', url: 'https://example.com' });
+  f.host.place('main', 'b1', { x: 0, y: 0, width: 640, height: 480 });
+  verifyActivity(f, 'b1', f.createdViews[0]!.webContents);
+});
 
-  // Repeating identical show rect does NOT call setBounds or setVisible again.
-  f.host.place('main', 'chatgpt', rect);
-  assert.equal(view.boundsCalls, 1);
-  assert.deepEqual(view.visibleCalls, [false, true]);
+test('browser vibrancy isolates each guest document only while glass is enabled', async () => {
+  const glass = new BrowserVibrancy();
+  const inserted: string[] = [];
+  const removed: string[] = [];
+  const page = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    insertCSS: async (css: string, options: { cssOrigin: 'user' }) => {
+      inserted.push(options.cssOrigin + ' ' + css);
+      return String(inserted.length);
+    },
+    removeInsertedCSS: async (key: string) => {
+      removed.push(key);
+    },
+  });
+  glass.track(page);
+  page.emit('dom-ready');
+  assert.equal(inserted.length, 0);
+  glass.setEnabled(true);
+  glass.setEnabled(true);
+  assert.equal(inserted.length, 1);
+  assert.match(inserted[0]!, /^user\s+:root.*will-change: opacity/);
+  assert.match(inserted[0]!, /\[popover\]/);
+  assert.match(inserted[0]!, /::backdrop.*backdrop-filter: none !important/);
+  page.emit('dom-ready');
+  assert.equal(inserted.length, 2);
+  glass.setEnabled(false);
+  await Promise.resolve();
+  assert.deepEqual(removed, ['2']);
+  page.emit('destroyed');
+  glass.setEnabled(true);
+  assert.equal(inserted.length, 2);
+});
 
-  // Repeated hide calls setVisible(false) only once.
-  f.host.place('main', 'chatgpt', null);
-  f.host.place('main', 'chatgpt', null);
-  assert.deepEqual(view.visibleCalls, [false, true, false]);
+test('clearPartitionData tracks sessions for later clearProfile, clearProfile propagates failure, and recreated profile updates UA', async () => {
+  const f = await createFixture(['work'], {
+    apps: [{ id: 'a1', url: 'https://a.example.com/', profile: 'work', userAgent: 'embedded' }],
+  });
 
-  // Switching back to the same rect skips redundant setBounds and calls setVisible(true) once.
-  f.host.place('main', 'chatgpt', rect);
-  assert.equal(view.boundsCalls, 1);
-  assert.deepEqual(view.visibleCalls, [false, true, false, true]);
+  // Clearing partition data without opening a view still registers the session so clearProfile clears it.
+  assert.equal(await f.host.clearPartitionData('work'), true);
+  const workSes = f.sessions.get('persist:profile-work')!;
+  assert.equal(workSes.storageCleared, 1);
+  assert.equal(workSes.cacheCleared, 1);
 
-  // Theme background color propagates to live views.
-  f.host.applyBackgroundColor('#111214');
-  assert.equal(view.backgroundColor, '#111214');
+  // If clearStorageData fails, clearProfile returns false and keeps the session tracked for retry.
+  workSes.clearStorageData = async () => {
+    throw new Error('locked');
+  };
+  assert.equal(await f.host.clearProfile('work'), false);
+  assert.equal(workSes.cacheCleared, 2);
+
+  // Retry succeeds and untracks the session; a subsequent clearProfile with no tracked session is a no-op returning true.
+  workSes.clearStorageData = async () => {
+    workSes.storageCleared++;
+  };
+  assert.equal(await f.host.clearProfile('work'), true);
+  assert.equal(workSes.storageCleared, 2);
+  assert.equal(workSes.cacheCleared, 3);
+  assert.equal(await f.host.clearProfile('work'), true);
+  assert.equal(workSes.storageCleared, 2, 'does not re-clear untracked session');
+
+  // Reconfiguring a previously configured session after profile recreation with a new UA mode updates its UA.
+  f.host.configureSession('persist:profile-work');
+  assert.equal(workSes.getUserAgent(), f.host.userAgentFor('embedded'));
+  assert.equal(await f.host.clearProfile('work'), true);
+  f.setApps([]);
+  f.profiles.sync();
+  f.host.configureSession('persist:profile-work');
+  assert.equal(workSes.getUserAgent(), f.host.userAgentFor('standard'));
 });

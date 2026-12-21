@@ -1,6 +1,7 @@
 // Multiplexed sessions to machines' agents, which machines' nodes serve:
 // Yamux over the node's socket (local.ts) or ssh stdio (ssh.ts), or QUIC
 // via QuicMux after a hitless transport upgrade.
+import { SessionPackages } from '../package-sync.ts';
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { MAX_BODY, Op, readBody, readLine, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
@@ -44,9 +45,12 @@ export class AgentError extends Error {
 export class Session {
   private readonly mux: StreamMux;
   readonly transport: TransportKind;
-  readonly sendDatagram?: (data: Uint8Array) => boolean;
-  readonly onDatagram?: (fn: (data: Uint8Array) => void) => () => void;
   private ended = false;
+  private readonly retirement = new AbortController();
+  /** Operations tied to the current peer must stop on replacement, even
+   * while ordinary streams on this session are allowed to drain. */
+  readonly retired = this.retirement.signal;
+  readonly packages = new SessionPackages(this);
   private lostSuppressed = false;
   private reason: Error | null = null;
   private waiters: Array<() => void> = [];
@@ -64,14 +68,6 @@ export class Session {
     this.lost = lost;
     this.mux = isStreamMux(conn) ? conn : new Yamux(conn, true);
     this.transport = this.mux.kind;
-    if (this.mux.sendDatagram) {
-      const send = this.mux.sendDatagram.bind(this.mux);
-      this.sendDatagram = (data: Uint8Array) => (this.ended ? false : send(data));
-    }
-    if (this.mux.onDatagram) {
-      const on = this.mux.onDatagram.bind(this.mux);
-      this.onDatagram = (fn: (data: Uint8Array) => void) => on(fn);
-    }
     this.mux.onClose(() => void this.finish(new Error('agent session closed'), this.lostSuppressed ? undefined : lost));
   }
 
@@ -79,6 +75,7 @@ export class Session {
    * the underlying transport drops while draining. */
   suppressLost(): void {
     this.lostSuppressed = true;
+    this.retirement.abort();
   }
 
   /** Ends the session once; before runs only for the call that ends it. */
@@ -86,6 +83,7 @@ export class Session {
     if (this.ended) return;
     this.ended = true;
     this.reason = err;
+    this.retirement.abort();
     if (before) await before();
     this.mux.close();
     this.closer?.();

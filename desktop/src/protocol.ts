@@ -2,7 +2,7 @@
 //
 // 1. App session (`serveApp`) and remote hub windows' sessions
 //    (`serveRemoteHub`): intercept the window's origin; the UI's static files
-//    (`isShellAsset` of backend/kernel/ownership.ts) are the shell's own
+//    (paths.ts) are the shell's own
 //    (uiAssets.ts, or the Vite dev proxy in development), every other request
 //    goes to the hub (a remote one's through its router); requests to other
 //    hosts go to the network as without the handler.
@@ -23,8 +23,9 @@
 // read the answer, CORS or not. The main process therefore checks
 // `initiatorOrigin` (which the page cannot forge) and passes the verified
 // Origin to the hub.
-import type { ChannelHead } from '../../backend/hosts/desktop/bridge';
-import { isShellAsset } from '../../backend/kernel/ownership';
+import type { ChannelHead } from '../../backend/shared/proto/hublink/bridge';
+import { badPath, requestPath, windowPath } from './paths';
+import { workbenchRoutes } from '@workspace/desktop-contract/shellPaths';
 import { APP_HOST, APP_ORIGIN, parseRemoteHubOrigin } from './origin';
 import type { ShellAssets } from './uiAssets';
 
@@ -62,15 +63,6 @@ export interface ServeAppOptions {
   assets: ShellAssets;
 }
 
-/** Whether a request of a window's origin is for the UI's static files. */
-function forAssets(req: Request): boolean {
-  try {
-    return isShellAsset(req.method, new URL(req.url).pathname);
-  } catch {
-    return false;
-  }
-}
-
 /** Intercepts https in ses: of the app's origin, the UI's files are the
  * shell's (options.assets) and every other request goes to hub with the
  * origin of the page that made it. */
@@ -82,7 +74,9 @@ export function serveApp(
   const bypass = (req: Request) => ses.fetch(req, { bypassCustomProtocolHandlers: true });
   ses.protocol.handle('https', (req: InterceptedRequest) => {
     if (!forHub(req.url)) return bypass(req);
-    if (forAssets(req)) return options.assets(req, { origin: APP_ORIGIN, bypass });
+    const target = requestPath(req);
+    if (!target) return badPath();
+    if (target === 'navigation' || target === 'file') return options.assets(req, { origin: APP_ORIGIN, bypass });
     return hub.request(req, req.initiatorOrigin);
   });
 }
@@ -113,7 +107,9 @@ export function serveRemoteHub(
       return new Response('bad request', { status: 400 });
     }
     if (u.protocol === 'https:' && u.host.toLowerCase() === expectedHost) {
-      if (isShellAsset(req.method, u.pathname)) return options.assets(req, { origin: hubOrigin, bypass });
+      const target = requestPath(req);
+      if (!target) return badPath();
+      if (target === 'navigation' || target === 'file') return options.assets(req, { origin: hubOrigin, bypass });
       return router.request(req, req.initiatorOrigin);
     }
     if (isReservedAppHost(u.hostname)) {
@@ -132,14 +128,16 @@ export function windowChannelHead(
   protocols: unknown,
 ): ChannelHead | undefined {
   if (frameOrigin !== expectedOrigin) return undefined;
-  if (typeof path !== 'string' || path.length > 8192 || !path.startsWith('/') || path.startsWith('//')) return undefined;
+  if (typeof path !== 'string' || path.length > 8192 || path.includes('#')) return undefined;
+  const target = windowPath('GET', path.split('?')[0], true);
+  if (!target) return undefined;
   let u: URL;
   try {
     u = new URL(path, expectedOrigin);
   } catch {
     return undefined;
   }
-  if (u.origin !== expectedOrigin) return undefined;
+  if (u.origin !== expectedOrigin || windowPath('GET', u.pathname, true) !== target) return undefined;
   if (
     !Array.isArray(protocols) ||
     protocols.length > 16 ||
@@ -204,28 +202,16 @@ function hasUnsafePathSegments(pathname: string): boolean {
  * Rejects path traversal (raw or percent-encoded), double-slash port proxy paths,
  * other machines, and every other Hub route. */
 export function isAllowedCodePath(pathname: string, method: string, machineId: string, websocketOnly = false): boolean {
-  if (!pathname.startsWith('/') || pathname.includes('\\')) return false;
-  let normalized: string;
-  try {
-    const u = new URL(pathname, APP_ORIGIN);
-    if (u.origin !== APP_ORIGIN) return false;
-    normalized = u.pathname;
-  } catch {
-    return false;
-  }
-  if (hasUnsafePathSegments(normalized)) return false;
-
+  if (windowPath(method, pathname, websocketOnly) !== 'backend' || hasUnsafePathSegments(pathname)) return false;
   const encodedId = encodeURIComponent(machineId);
-  const codeBase = `/m/${encodedId}/code`;
-  if (normalized === codeBase || normalized.startsWith(`${codeBase}/`)) {
-    const below = normalized.slice(codeBase.length) || '/';
-    return !isPortProxySubpath(below);
-  }
-  if (websocketOnly) return false;
-  const upper = method.toUpperCase();
-  if (upper === 'GET' && normalized === `/api/m/${encodedId}/code/status`) return true;
-  if (upper === 'POST' && normalized === `/api/m/${encodedId}/code/start`) return true;
-  return false;
+  return workbenchRoutes.some(({ method: required, path, target }) => {
+    if (required !== 'ALL' && method.toUpperCase() !== required) return false;
+    if (websocketOnly && target !== 'proxy') return false;
+    const granted = path.replace(':id', () => encodedId);
+    if (!granted.endsWith('/*')) return pathname === granted;
+    const base = granted.slice(0, -2);
+    return pathname.startsWith(base + '/') && !isPortProxySubpath(pathname.slice(base.length));
+  });
 }
 
 /** Rewrites an intercepted request from an isolated VS Code origin to the
@@ -297,30 +283,9 @@ export function codeChannelHead(
   path: unknown,
   protocols: unknown,
 ): ChannelHead | undefined {
-  if (frameOrigin !== binding.origin) return undefined;
-  if (typeof path !== 'string' || path.length > 8192 || !path.startsWith('/') || path.startsWith('//')) return undefined;
-  let u: URL;
-  try {
-    u = new URL(path, binding.origin);
-  } catch {
-    return undefined;
-  }
-  if (u.origin !== binding.origin) return undefined;
+  const head = windowChannelHead(frameOrigin, binding.origin, path, protocols);
+  if (!head) return undefined;
+  const u = new URL(head.url);
   if (!isAllowedCodePath(u.pathname, 'GET', binding.machineId, true)) return undefined;
-  if (
-    !Array.isArray(protocols) ||
-    protocols.length > 16 ||
-    !protocols.every((p) => typeof p === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/.test(p))
-  ) {
-    return undefined;
-  }
-  const hubUrl = new URL(u.pathname + u.search, APP_ORIGIN);
-  const headers: [string, string][] = [
-    ['host', APP_HOST],
-    ['origin', APP_ORIGIN],
-    ['upgrade', 'websocket'],
-    ['connection', 'Upgrade'],
-  ];
-  if (protocols.length) headers.push(['sec-websocket-protocol', protocols.join(', ')]);
-  return { url: hubUrl.href, headers };
+  return windowChannelHead(APP_ORIGIN, APP_ORIGIN, u.pathname + u.search, protocols);
 }

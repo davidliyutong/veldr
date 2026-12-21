@@ -1,0 +1,133 @@
+/* ---------- narrow screens (phones) ---------- */
+.sidebar-backdrop {
+  display: none;
+}
+@media (max-width: 760px) {
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0 0 var(--h-status) 0;
+    z-index: calc(var(--ds-layer-content-float) - 1);
+    background: var(--backdrop);
+  }
+  .app,
+  .app.no-sidebar {
+    grid-template-columns: minmax(0, 1fr) var(--rail-w, 0);
+    grid-template-rows: minmax(0, 1fr) var(--h-status);
+    grid-template-areas: 'main rail' 'status status';
+  }
+  .panel {
+    position: fixed;
+    inset: 0 var(--rail-w, 0) var(--h-status) auto;
+    width: min(var(--panel-px, 320px), 82vw);
+    z-index: var(--ds-layer-content-float);
+    box-shadow: -8px 0 30px var(--shadow);
+  }
+  .panel-resizer {
+    display: none;
+  }
+  /* The dock lies over the panes across their width, as the sidebars do. */
+  .app.with-dock {
+    grid-template-rows: minmax(0, 1fr) var(--h-status);
+    grid-template-areas: 'main rail' 'status status';
+  }
+  .dock {
+    position: fixed;
+    left: 0;
+    right: var(--rail-w, 0);
+    bottom: var(--h-status);
+    height: min(var(--dock-h), 70vh);
+    z-index: var(--ds-layer-content-float);
+    box-shadow: 0 -8px 30px var(--shadow);
+  }
+  .app.dock-max .dock {
+    top: 0;
+    height: auto;
+    z-index: var(--ds-layer-content-float);
+  }
+  /* Keep both views at their measured size while editing, including the
+     PDF viewer's scroll container. The switch stays clear of both views. */
+  .app:has(> .companion-switch) {
+    grid-template-rows: minmax(0, 1fr) var(--ctl) var(--h-status);
+    grid-template-areas: 'main rail' 'companion rail' 'status status';
+  }
+  .app > .companion-switch {
+    grid-area: companion;
+    min-width: 0;
+  }
+  .app:has(> .companion-switch) > :is(.panel, .dock, .sidebar, .panel-backdrop, .dock-backdrop, .sidebar-backdrop) {
+    bottom: calc(var(--h-status) + var(--ctl));
+  }
+  .app:has(> .companion-switch) > .panel {
+    width: calc(100% - var(--rail-w, 0px) - var(--titlebar-inset, 0px));
+  }
+  .app > :is(.panel, .dock)[inert] {
+    visibility: hidden;
+  }
+  .dock-resizer {
+    display: none;
+  }
+  .dock-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0 var(--rail-w, 0) var(--h-status) 0;
+    z-index: calc(var(--ds-layer-content-float) - 1);
+    background: var(--backdrop);
+  }
+  /* What a panel lays out in columns scrolls sideways inside it rather than
+     widening it: tables, and the rows of a grid wider than the screen. */
+  :is(.panel-body, .panel-pane) table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  /* The commit graph keeps the message and the date. */
+  .git-graph-author,
+  .git-graph-hash {
+    display: none;
+  }
+  /* Dialogs nearer the top, scrolling when taller than the screen. */
+  .modal-backdrop {
+    padding-top: 4vh;
+  }
+  .modal {
+    max-height: 92vh;
+    overflow: auto;
+  }
+  .panel-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0 var(--rail-w, 0) var(--h-status) 0;
+    z-index: calc(var(--ds-layer-content-float) - 1);
+    background: var(--backdrop);
+  }
+  .sidebar {
+    position: fixed;
+    inset: 0 auto var(--h-status) 0;
+    width: 82vw;
+    z-index: var(--ds-layer-content-float);
+    box-shadow: 8px 0 30px var(--shadow);
+  }
+  .settings-main {
+    flex-direction: column;
+  }
+  /* The pages are a searchable list above the page. */
+  .settings-nav {
+    display: none;
+  }
+  .settings-nav-pick {
+    display: block;
+    flex: none;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-nav-pick .picker-button {
+    width: 100%;
+  }
+  .settings-body {
+    padding: 6px 16px 20px;
+  }
+  .settings-head {
+    padding: 0 6px 0 16px;
+  }
+}

@@ -12,8 +12,8 @@ is set); "local" is the host itself. images.json lists them.
   machines.py copy IMAGE FILE... [--to DIR]
   machines.py down IMAGE...|--all
   machines.py status
-  machines.py run-matrix SCRIPT [IMAGE...] [--payload DIR] [--results DIR] [-j N] [--keep] [--arch ARCH] [--emulate] [--all-arch]
-  machines.py remote HOST SCRIPT [IMAGE...] [--payload DIR] [--results DIR] [-j N] [--keep] [--arch ARCH] [--emulate] [--all-arch]
+  machines.py run-matrix SCRIPT [IMAGE...] [--unified-memory] [--payload DIR] [--results DIR] [-j N] [--keep] [--arch ARCH] [--emulate] [--all-arch]
+  machines.py remote HOST SCRIPT [IMAGE...] [--unified-memory] [--payload DIR] [--results DIR] [-j N] [--keep] [--arch ARCH] [--emulate] [--all-arch]
   machines.py clean [--keep-cache]
 
 Everything it creates lives under $MACHINES_WORK (default ./.machines-work).
@@ -673,7 +673,37 @@ def default_matrix_images(known, requested_arch=None, emulate=False, all_arch=Fa
     return imgs
 
 
-def run_one(img, script, payload, results, keep, timeout, requested_arch=None, emulate=False):
+def enable_memory_accounting(img, output):
+    """Boot the disposable Focal overlay with unified memory and swap accounting."""
+    boot_id = 'cat /proc/sys/kernel/random/boot_id'
+    before = run(ssh_argv(img) + [boot_id], stdout=subprocess.PIPE, timeout=30).stdout.strip()
+    if not before:
+        raise Fail('missing guest boot identity')
+    setup = r"""
+set -eu
+cloud-init status --wait
+mkdir -p /etc/default/grub.d
+echo 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX systemd.unified_cgroup_hierarchy=1 swapaccount=1"' > /etc/default/grub.d/99-memory.cfg
+update-grub
+systemd-run --on-active=2s /bin/systemctl reboot
+"""
+    run(exec_argv(img, setup, root=True), stdin=DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=120)
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        try:
+            reply = subprocess.run(ssh_argv(img) + [boot_id], stdin=DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=DEVNULL, timeout=15, env=ENV)
+        except subprocess.TimeoutExpired:
+            continue
+        if reply.returncode == 0 and reply.stdout.strip() and reply.stdout.strip() != before:
+            run(ssh_argv(img) + ['test -r /sys/fs/cgroup/memory.swap.max || test -r /sys/fs/cgroup/user.slice/memory.swap.max'],
+                stdin=DEVNULL, timeout=30)
+            return
+    raise Fail('guest did not complete its memory accounting reboot')
+
+
+def run_one(img, script, payload, results, keep, timeout, requested_arch=None, emulate=False, unified_memory=False):
     name, kind = img['name'], img['kind']
     out = os.path.join(results, name + '.txt')
     was_up = is_up(img)
@@ -684,7 +714,14 @@ def run_one(img, script, payload, results, keep, timeout, requested_arch=None, e
         f.write(f'# {name} ({kind}) {src}\n# expected: {json.dumps(img.get("expect", {}))}\n')
         f.flush()
         try:
-            up(img, payload if kind == 'docker' else None, requested_arch=requested_arch, emulate=emulate)
+            if unified_memory and was_up:
+                raise Fail('unified memory requires a fresh VM')
+            created = up(img, payload if kind == 'docker' else None, requested_arch=requested_arch, emulate=emulate)
+            if unified_memory:
+                if not created:
+                    was_up = True
+                    raise Fail('refusing to reboot an existing machine')
+                enable_memory_accounting(img, f)
             if kind == 'docker' and not was_up:
                 wdir = '/payload'  # mounted read-only
             else:
@@ -713,7 +750,9 @@ def run_one(img, script, payload, results, keep, timeout, requested_arch=None, e
     return code
 
 
-def run_matrix(images, script, payload, results, jobs, keep, timeout, requested_arch=None, emulate=False):
+def run_matrix(images, script, payload, results, jobs, keep, timeout, requested_arch=None, emulate=False, unified_memory=False):
+    if unified_memory and (keep or len(images) != 1 or images[0]['name'] != 'vm-ubuntu-20.04' or images[0]['kind'] != 'vm'):
+        raise Fail('--unified-memory requires one disposable vm-ubuntu-20.04 without --keep')
     payload = os.path.abspath(payload or os.path.dirname(os.path.abspath(script)))
     script = os.path.relpath(os.path.abspath(script), payload)
     if script.startswith('..'):
@@ -733,7 +772,7 @@ def run_matrix(images, script, payload, results, jobs, keep, timeout, requested_
                     return
                 img = todo.pop(0)
             codes[img['name']] = run_one(img, script, payload, results, keep, timeout,
-                                         requested_arch=requested_arch, emulate=emulate)
+                                         requested_arch=requested_arch, emulate=emulate, unified_memory=unified_memory)
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, jobs))]
     for t in threads:
@@ -749,7 +788,7 @@ def run_matrix(images, script, payload, results, jobs, keep, timeout, requested_
 
 # ---------------------------------------------------------------- remote KVM/GPU host
 
-def run_remote(host, script, images, payload, results, jobs, keep, timeout, requested_arch, emulate, all_arch, keep_remote):
+def run_remote(host, script, images, payload, results, jobs, keep, timeout, requested_arch, emulate, all_arch, keep_remote, unified_memory=False):
     """Ships the harness and payload to a remote SSH host (e.g. Linux KVM/GPU),
     runs run-matrix there, pulls results back and cleans the remote run dir."""
     payload = os.path.abspath(payload or os.path.dirname(os.path.abspath(script)))
@@ -765,32 +804,36 @@ def run_remote(host, script, images, payload, results, jobs, keep, timeout, requ
     raw_opts = os.environ.get('MACHINES_SSH_OPTS') or os.environ.get('LINUX_TEST_SSH_OPTS') or ''
     ssh_opts = [os.path.expanduser(t) for t in shlex.split(raw_opts)]
     ssh_base = ['ssh', '-o', 'ServerAliveInterval=15', *ssh_opts, host]
-    log(f'remote {host}: uploading harness + payload to {rdir}')
-    p1 = subprocess.Popen(tar_create_cmd() + ['-C', HERE, '--exclude=.machines-work', '--exclude=__pycache__',
-                           '--exclude=payloads', '-cf', '-', 'machines.py', 'images.json'], stdout=subprocess.PIPE, env=ENV)
-    try:
-        r1 = subprocess.run(ssh_base + [f'mkdir -p {rdir}/payload && tar -xf - -C {rdir}'], stdin=p1.stdout)
-    finally:
-        p1.stdout.close()
-        p1.wait()
-    if p1.returncode or r1.returncode:
-        raise Fail(f'remote {host}: uploading harness failed')
-    p2 = subprocess.Popen(tar_create_cmd() + ['-C', payload, '-cf', '-', '.'], stdout=subprocess.PIPE, env=ENV)
-    try:
-        r2 = subprocess.run(ssh_base + [f'tar -xf - -C {rdir}/payload'], stdin=p2.stdout)
-    finally:
-        p2.stdout.close()
-        p2.wait()
-    if p2.returncode or r2.returncode:
-        raise Fail(f'remote {host}: uploading payload failed')
-
+    # Share downloaded images, never the cleanup namespace of another run.
+    run_prefix = f'{run_id}-{PREFIX}' if not keep_remote else PREFIX
     rc = 1
     try:
+        log(f'remote {host}: uploading harness + payload to {rdir}')
+        p1 = subprocess.Popen(tar_create_cmd() + ['-C', HERE, '--exclude=.machines-work', '--exclude=__pycache__',
+                               '--exclude=payloads', '-cf', '-', 'machines.py', 'images.json'], stdout=subprocess.PIPE, env=ENV)
+        try:
+            r1 = subprocess.run(ssh_base + [f'mkdir -p {rdir}/payload && tar -xf - -C {rdir}'], stdin=p1.stdout)
+        finally:
+            p1.stdout.close()
+            p1.wait()
+        if p1.returncode or r1.returncode:
+            raise Fail(f'remote {host}: uploading harness failed')
+        p2 = subprocess.Popen(tar_create_cmd() + ['-C', payload, '-cf', '-', '.'], stdout=subprocess.PIPE, env=ENV)
+        try:
+            r2 = subprocess.run(ssh_base + [f'tar -xf - -C {rdir}/payload'], stdin=p2.stdout)
+        finally:
+            p2.stdout.close()
+            p2.wait()
+        if p2.returncode or r2.returncode:
+            raise Fail(f'remote {host}: uploading payload failed')
+
         rm_args = [
             './machines.py', 'run-matrix', f'payload/{rel_script}', *images,
             '--payload', 'payload', '--results', '.work/results',
             '-j', str(jobs), '--timeout', str(timeout),
         ]
+        if unified_memory:
+            rm_args.append('--unified-memory')
         if keep:
             rm_args.append('--keep')
         if requested_arch:
@@ -801,7 +844,7 @@ def run_remote(host, script, images, payload, results, jobs, keep, timeout, requ
             rm_args.append('--all-arch')
         remote_cmd = (
             f'cd {rdir} && '
-            f'MACHINES_PREFIX={shlex.quote(PREFIX)} '
+            f'MACHINES_PREFIX={shlex.quote(run_prefix)} '
             f'MACHINES_WORK={rdir}/.work '
             f'MACHINES_CACHE={rcache} '
             f'{shlex.join(rm_args)}'
@@ -820,7 +863,7 @@ def run_remote(host, script, images, payload, results, jobs, keep, timeout, requ
             log(f'remote {host}: cleaning {rdir} (keeping {rcache})')
             subprocess.run(
                 ssh_base + [
-                    f'if [ -d {rdir} ]; then cd {rdir} && MACHINES_PREFIX={shlex.quote(PREFIX)} '
+                    f'if [ -d {rdir} ]; then cd {rdir} && MACHINES_PREFIX={shlex.quote(run_prefix)} '
                     f'MACHINES_WORK={rdir}/.work MACHINES_CACHE={rcache} ./machines.py clean --keep-cache; fi; '
                     f'rm -rf {rdir}'
                 ],
@@ -928,6 +971,7 @@ def main():
         p.add_argument('--payload', help="directory copied (or mounted) in; default: the script's")
         p.add_argument('--results', help='default: $MACHINES_WORK/results')
         p.add_argument('-j', '--jobs', type=int, default=1)
+        p.add_argument('--unified-memory', action='store_true', help='enable cgroup v2 and swap accounting in a fresh Focal VM')
         p.add_argument('--keep', action='store_true', help='leave the machines running')
         p.add_argument('--timeout', type=int, default=1800, help='seconds per machine')
         p.add_argument('--arch', default=DEFAULT_ARCH, help='target arch for docker images / default selection (amd64|arm64)')
@@ -981,7 +1025,7 @@ def main():
     elif a.cmd == 'run-matrix':
         arch = norm_arch(a.arch)
         imgs = pick(a.images) if a.images else default_matrix_images(known, requested_arch=arch, emulate=a.emulate, all_arch=a.all_arch)
-        return run_matrix(imgs, a.script, a.payload, a.results, a.jobs, a.keep, a.timeout, requested_arch=arch, emulate=a.emulate)
+        return run_matrix(imgs, a.script, a.payload, a.results, a.jobs, a.keep, a.timeout, requested_arch=arch, emulate=a.emulate, unified_memory=a.unified_memory)
     elif a.cmd == 'remote':
         host = os.environ.get('LINUX_TEST_HOST') if a.host == '-' else a.host
         if not host:
@@ -990,7 +1034,7 @@ def main():
         if a.images:
             pick(a.images)  # validate names locally first
         return run_remote(host, a.script, a.images, a.payload, a.results, a.jobs, a.keep, a.timeout,
-                          arch, a.emulate, a.all_arch, a.keep_remote)
+                          arch, a.emulate, a.all_arch, a.keep_remote, a.unified_memory)
     elif a.cmd == 'clean':
         clean(a.keep_cache)
     return 0

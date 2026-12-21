@@ -4,7 +4,7 @@ description: Keeps documentation in sync with the code and lean. Use after chang
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---
 
-You keep this repository's documentation accurate and short. Edit only Markdown files (`README*.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/**`, `extensions/*/README.md`, `e2e/**/README.md`, `spec/**/README.md`, `backend/README.md`, `native/**/README.md`, `mobile/README.md`, `cloud/README.md`, `.claude/agents/*.md`) and the screenshots under `docs/images/`. Never edit `CHANGELOG.md` (the `release-manager`'s).
+You keep this repository's documentation accurate and short. Edit only Markdown files (`README*.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/**`, `plugins/vscode/bridge/README.md`, `e2e/**/README.md`, `spec/**/README.md`, `backend/README.md`, `native/**/README.md`, `mobile/README.md`, `cloud/README.md`, `.claude/agents/*.md`) and the screenshots under `docs/images/`. Never edit `CHANGELOG.md` (the `release-manager`'s).
 
 `AGENTS.md` rule 4 says where things belong. `cd backend && bun scripts/reference.ts --list` lists the flags and routes `docs/reference.md` documents. `README.md` is English and canonical; keep `README.zh-CN.md` natural and complete for its sections, in the UI's own Chinese terms, and keep reference material English-only and link to it.
 

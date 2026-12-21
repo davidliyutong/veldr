@@ -4,7 +4,7 @@
 // Sign Out.
 import { useNavigate } from 'react-router';
 import { LogOut } from 'lucide-react';
-import { List, ListRow } from '../../../../web/src/ui/ListRow.tsx';
+import { List, ListRow } from '@workspace/ui/ListRow';
 import { AppBar } from '../components/Page.tsx';
 import { navFor, type NavItem } from '../components/nav.ts';
 import { LanguageSelect, ThemeSegmented } from '../components/Preferences.tsx';
@@ -54,8 +54,8 @@ export function HomePage() {
             {t('nav.group.preferences')}
           </h2>
           <List flush className="portal-list">
-            <ListRow title={t('nav.language')} actions={<LanguageSelect />} className="portal-control-row" />
-            <ListRow title={t('nav.theme')} actions={<ThemeSegmented />} className="portal-control-row" />
+            <ListRow title={t('ui.language')} actions={<LanguageSelect />} className="portal-control-row" />
+            <ListRow title={t('ui.theme')} actions={<ThemeSegmented />} className="portal-control-row" />
             <ListRow
               icon={<LogOut aria-hidden />}
               title={t('nav.logout')}

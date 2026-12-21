@@ -1,0 +1,18 @@
+[
+  {"file":"x.d.ts","id":"typescript"},
+  {"file":"component.TSX","id":"tsx"},
+  {"file":"Dockerfile.dev","id":"dockerfile"},
+  {"file":"scripts/runner","first":"#!/usr/bin/env -S python3 -u","id":"python"},
+  {"file":"scripts/runner","first":"#!/usr/bin/env -S PATH=/opt/node python3.12 -u","id":"python"},
+  {"file":"scripts/runner","first":"#!/usr/bin/env -S -i -u ruby MODE=prod /bin/bash","id":"shell"},
+  {"file":"runner","first":"#!/usr/bin/env -S -C /path/to/node -- ruby","id":"ruby"},
+  {"file":"runner","first":"#!/usr/bin/env -S VAR=/bin/bash","id":null},
+  {"file":"runner","first":"#!/usr/bin/env\rnode","id":null},
+  {"file":"runner","first":"\ufeff#!/usr/bin/env node","id":"javascript"},
+  {"file":"Makefile.in","id":"makefile"},
+  {"file":"tsconfig.json","id":"jsonc"},
+  {"file":"report.tex","id":"latex"},
+  {"file":"app.test.mjs","first":"#!/bin/bash","id":"javascript"},
+  {"file":".gitignore","id":"ignore"},
+  {"file":"binary.unknown","id":null}
+]

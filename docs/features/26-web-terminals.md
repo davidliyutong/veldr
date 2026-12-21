@@ -1,6 +1,6 @@
 # 26 · Web terminals
 
-The web UI emulates terminals itself: it parses each terminal's raw output, keeps the scrollback, encodes keys and mouse for the program's modes, and answers programs as a desktop terminal would.
+Desktop and mobile use the same emulator for drawing, selection, search and input. Program replies belong to the [holder](21-terminal-core.md).
 
 ## Context
 
@@ -8,9 +8,13 @@ The terminal core hands each viewer a terminal's raw output and takes the bytes 
 
 ## Decisions
 
+The desktop and mobile renderers use the same terminal package for mounted pane handles and scrollback preludes. An input callback belongs to the mount that released it from the wait queue. A replacement can reuse the handle object during a callback. Its predecessor therefore loses delivery and disposal rights even when the object still compares equal. Desktop focus rules and unsaved document guards stay with the workbench.
+
+The desktop terminal package registers its renderer before the workspace mounts. It owns the pane, formula hover card and tab decoration. A tab can outlive its mounted pane, so the decoration reads the shared terminal records directly. Emulator state, input encoding and the terminal stream stay shared with the Mobile PWA. Unmounting a desktop component releases the view without ending the terminal.
+
 ### Ghostty's emulator as WebAssembly
 
-The emulator is Ghostty's libghostty-vt built as WebAssembly in its own repository, pinned by SHA-256 in `backend/scripts/deps.ts` and fetched, so building the product needs no zig. xterm.js was rejected for its own parsing and key encodings; Ghostty's library brings a desktop terminal's emulation and encoders. Rendering on the machine (or reading screens with `terminal.read`) was rejected: scrollback, selection and find would each need a round trip, and nothing could answer programs or encode keys for their modes. `web/src/vt/module.ts` reads struct layouts from the library's own type description (`ghostty_type_json`), so no offset is hard-coded.
+The holder and WebAssembly replicas build from the same pinned Ghostty revision. A snapshot must agree on both the record format and the behavior of future writes. Screen text alone cannot restore keyboard, mouse, colors or parser state. Local rendering keeps selection, search and input independent of network latency. The runtime reads C layouts from Ghostty’s own type description.
 
 ### One WebGL2 canvas per window
 
@@ -18,15 +22,19 @@ Each window (main or detached) draws every visible terminal on one WebGL2 canvas
 
 ### Output is acknowledged once drawn
 
-Credit goes back only for bytes the page has drawn, so a program floods only as fast as the page draws, and a page far behind gets a fresh paint.
+Return credit after drawing live changes. Invalidate the visible canvas after page restoration or compositor loss, even when no program bytes arrive.
 
-### The first paint waits for the bulk to pause
+### The first paint follows a validated boundary
 
-The protocol has no end-of-paint mark, so nothing is drawn until the bulk output after an attach pauses or a deadline passes; small frames such as an agent's spinner do not extend the wait. Drawing the first paint as it arrives was rejected: the history visibly scrolls past before the screen stands.
+A stream number is local to a connection. The first frame or even a close can arrive before the attach promise settles. A delayed reply must never detach a replacement that reused the number.
+
+Ghostty’s [incremental decoder](https://lib.ghostty.org/vt/guide-snapshots.html) validates the active screens and modes at READY. Keep the previous frame until then. FINISH validates the remaining history. A short replay with the same epoch is usable once the core confirms its end. Only herdr-core’s unmarked initial paint needs a quiet interval.
+
+Window measurements request a size. Apply it only in PTY order. A replica never pulls rows from its private scrollback into the active area. If the authoritative resize did, the core supplies the resulting state. Clear therefore affects only local scrollback on these streams.
 
 ### Saved output from before a restart is untrusted
 
-Output saved from before a terminal's program was replaced (the prelude, [36](36-terminal-history.md)) is written into each new emulator before the stream, so it stays above the terminal's history. Its answers and side effects are dropped and a complete reset follows.
+Parse [saved output](36-terminal-history.md) in a separate emulator without effects. Copy only its primary history pages ahead of the current program’s history. Resetting selected modes would let an unanticipated escape sequence change the live session.
 
 ### Recently shown terminals stay attached
 
@@ -44,19 +52,19 @@ A pinch over a terminal changes that pane's font by 1 px a step, within the font
 
 F6, in any combination, moves between the window's regions ([04](04-layout-and-keyboard.md#keybindings)); React Aria's landmark manager takes it in the capture phase, before the pane, and the desktop app's terminal drops it too when no region is there to go to (`terminalKey`), so a program never gets it there. The pane's encoder still has its bytes (`vt-keys.json`) for the Mobile PWA, which has no regions and sends it.
 
-### Undo and the key hints leave the program its keys
+### Undo in terminals
 
-The window's Undo is bound where a terminal does not have the keyboard ([04](04-layout-and-keyboard.md#closing-and-undo)): `ctrl+z` stays the program's suspend and `cmd+z` the browser's (nothing is sent), as their rows in `vt-keys.json` say. The key hints start from ⌘ or Ctrl held alone, a press the pane encodes as it always did (nothing, outside the kitty protocol's report of every key); while they show, the letters they take stop at the window, their release too, before the pane sees them, and any other key hides them and reaches the program as before. A link the key underlines tells the client (`linkShown` of `vt/host.ts`), so the key held over a link is the link's and no gesture. Taking them in the pane's own handler was rejected: the window's capture phase is the one place that sees them first in every pane and field alike.
+[Window Undo](04-layout-and-keyboard.md#closing-and-undo) leaves Ctrl+Z to the foreground program. Command+Z stays with the browser.
 
 ### The pane belongs to no client
 
-The emulator, its pane and its renderers import nothing of the desktop app. What a pane needs from its client (the context menu, opening links, programs' clipboard writes) comes through `web/src/vt/host.ts`, which the desktop app fills at start; a client that fills nothing gets the browser's menu, web links opened as the browser does, and clipboard writes ignored. The Mobile PWA ([53](53-mobile-pwa.md)) uses the same pane, which can also leave sizing to another client (attaching at 0 × 0 and showing the size the terminal has), take history on demand, and take keys, wheel and selections from the page's own controls.
+The terminal package ships its emulator, fonts and renderers together so both clients use the same binary and key encodings. The emulator, its pane and its renderers import nothing of the desktop app. What a pane needs from its client (the context menu, opening links, programs' clipboard writes) comes through `packages/terminal/src/vt/host.ts`, which the desktop app fills at start; a client that fills nothing gets the browser's menu, web links opened as the browser does, and clipboard writes ignored. The Mobile PWA ([53](53-mobile-pwa.md)) uses the same pane, which can also leave sizing to another client (attaching at 0 × 0 and showing the size the terminal has), take history on demand, and take keys, wheel and selections from the page's own controls.
 
 ## Invariants
 
 - `libghostty-vt`'s functions read and write wasm memory, whose buffer may change after any call: take views again after each one.
-- A keydown that sent bytes is cancelled, else the browser's keypress and input events send the text again; every key the UI translates or leaves to the browser has a row in `web/src/__tests__/testdata/vt-keys.json` with its bytes in each mode.
-- A slot covers exactly the device pixels its transparent host is painted at, each edge rounded rather than the size (`deviceRect` of `web/src/vt/slotTracker.ts`); otherwise panes at fractional positions leave a hairline of the page behind the canvas beside a divider.
+- A keydown that sent bytes is cancelled, else the browser's keypress and input events send the text again; every key the UI translates or leaves to the browser has a row in `spec/vectors/vt-keys.json` with its bytes in each mode.
+- A slot covers exactly the device pixels its transparent host is painted at, each edge rounded rather than the size (`deviceRect` of `packages/terminal/src/vt/slotTracker.ts`); otherwise panes at fractional positions leave a hairline of the page behind the canvas beside a divider.
 - Under a see-through window material, only the terminal's own background is drawn at `window.opacity`; colors programs gave cells, the selection, matches and the cursor stay opaque ([24](24-design-tokens.md#materials)).
 
 ## Security

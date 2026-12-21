@@ -7,9 +7,10 @@
 // and the decoded values of a line; and it ends with its signal.
 import { TranscriptLimits, transcriptSeq, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
 import { AgyRun } from './agy.ts';
-import { parseClaude, parseClaudeSDK } from './claude.ts';
+import { parseClaude, parseClaudeSDK, type ClaudeSource } from './claude.ts';
 import { CODEX_BACK_BYTES, CODEX_BACK_LINES, CodexForm, CodexRun, codexEvidence, codexTurnModel } from './codex.ts';
 import { LineOut, NOTICE_SKIPPED, bounds, type Limits } from './events.ts';
+import { PiRun, piRecord } from './pi.ts';
 import { parseGrokLine } from './grok.ts';
 import { parseKimiLine } from './kimi.ts';
 
@@ -30,7 +31,7 @@ export { kimiFrame, parseKimiLine } from './kimi.ts';
 export { mapOpenCodeMessage, parseOpenCodeSession, type OpenCodeMessageInput } from './opencode.ts';
 
 /** JSONL transcript formats read from a file. */
-export type JsonlTranscriptFormat = 'claude' | 'codex' | 'agy' | 'kimi' | 'grok';
+export type JsonlTranscriptFormat = 'claude' | 'codex' | 'agy' | 'kimi' | 'grok' | 'pi';
 
 /** The longest line read: a longer one is skipped with a notice. Claude
  * Code keeps pasted images in its lines as base64, so lines of several
@@ -299,7 +300,7 @@ export async function eachClaude(
   from: number,
   size: number,
   lim: Limits,
-  fn: (off: number, f: Frame) => boolean,
+  fn: (off: number, f: Frame, source: ClaudeSource) => boolean,
   signal?: AbortSignal,
 ): Promise<void> {
   const l = bounds(lim);
@@ -307,12 +308,13 @@ export async function eachClaude(
     // The rest of a line that began before from.
     if (line.cont) continue;
     const o = new LineOut(l);
+    const source: ClaudeSource = {};
     if (line.long) o.notice(NOTICE_SKIPPED, { bytes: line.open ? line.n : line.n - 1 });
     else {
       const text = trimLine(line.b!);
-      if (text.length > 0) parseClaude(decoder.decode(text), o);
+      if (text.length > 0) parseClaude(decoder.decode(text), o, source);
     }
-    if (!fn(line.off, frameOf(o))) return;
+    if (!fn(line.off, frameOf(o), source)) return;
   }
 }
 
@@ -355,6 +357,7 @@ function parseLineWithFormat(
   o: LineOut,
   codexRun: CodexRun | null,
   agyRun: AgyRun | null,
+  piRun: PiRun | null,
 ): void {
   switch (format) {
     case 'claude':
@@ -369,6 +372,9 @@ function parseLineWithFormat(
     case 'kimi':
       parseKimiLine(text, off, o);
       break;
+    case 'pi':
+      piRun!.parse(text, o);
+      break;
     case 'grok':
       parseGrokLine(text, off, o);
       break;
@@ -381,8 +387,17 @@ function estimateEventBytes(evs: readonly TranscriptEvent[]): number {
   return n;
 }
 
-/** Reads a bounded forward or backward page from a JSONL transcript of any of
- * the 5 file-based formats (claude, codex, agy, kimi, grok). */
+async function piAt(r: ReadAt, off: number, signal?: AbortSignal) {
+  if (off > 0)
+    for await (const line of linesBack(r, off, Math.max(0, off - MAX_LINE - 1), CHUNK, signal)) {
+      const row = line.b ? piRecord(decoder.decode(line.b)) : undefined;
+      if (row?.type !== 'session' && typeof row?.id === 'string') return new PiRun(row.id);
+      break;
+    }
+  return new PiRun();
+}
+
+/** Reads a bounded forward or backward page from a JSONL transcript. */
 export async function tailJsonlTranscript(
   format: JsonlTranscriptFormat,
   r: ReadAt,
@@ -392,11 +407,24 @@ export async function tailJsonlTranscript(
   maxBytes: number = TranscriptLimits.maxTailBytes,
   lim?: Limits,
   signal?: AbortSignal,
+  expectedSession?: string,
 ): Promise<JsonlTailResult> {
   const l = bounds(lim);
   const budget = Math.min(Math.max(maxBytes, 4096), TranscriptLimits.maxTailBytes);
   if (size <= 0) return { events: [], first: 0, next: 0, more: false, unknown: 0, title: '' };
 
+  if (format === 'pi') {
+    const header = (await lines(r, 0, Math.min(size, CHUNK), signal).next()).value;
+    if (!header || header.open) return { events: [], first: 0, next: 0, more: false, unknown: 0, title: '' };
+    const row = header.b ? piRecord(decoder.decode(header.b)) : undefined;
+    if (expectedSession && row?.id !== expectedSession) return { events: [], first: 0, next: 0, more: false, unknown: 1, title: '' };
+    if (row?.type !== 'session' || row.version !== 3) {
+      const o = new LineOut(l);
+      o.notice('unsupported_session_version');
+      const events = back || from === 0 ? o.made.map(({ ev }) => ({ ...ev, seq: transcriptSeq(0, 0) })) : [];
+      return { events, first: 0, next: size, more: false, unknown: 0, title: '' };
+    }
+  }
   if (back) {
     const end = from <= 0 || from > size ? size : from;
     const rawLines: Array<{ off: number; n: number; text: string | null; long: boolean }> = [];
@@ -419,6 +447,7 @@ export async function tailJsonlTranscript(
     }
     rawLines.reverse();
 
+    const piRun = format === 'pi' ? await piAt(r, firstOff, signal) : null;
     const codexRun = format === 'codex' ? await lookBackCodex(r, firstOff, signal) : null;
     if (codexRun) {
       codexRun.prepare(rawLines.map((x) => x.text ?? ''));
@@ -439,7 +468,7 @@ export async function tailJsonlTranscript(
     for (const item of rawLines) {
       const o = new LineOut(l);
       if (item.long) o.notice(NOTICE_SKIPPED, { bytes: Math.max(item.n - 1, 0) });
-      else if (item.text && item.text.length > 0) parseLineWithFormat(format, item.text, item.off, o, codexRun, agyRun);
+      else if (item.text && item.text.length > 0) parseLineWithFormat(format, item.text, item.off, o, codexRun, agyRun, piRun);
       if (o.over) o.unknown++;
       const evs = o.made.map((m, idx) => ({ ...m.ev, seq: transcriptSeq(item.off, idx) }));
       parsed.push({
@@ -481,6 +510,7 @@ export async function tailJsonlTranscript(
 
   // Forward read starting at `from`.
   const start = Math.min(Math.max(from, 0), size);
+  const piRun = format === 'pi' ? await piAt(r, start, signal) : null;
   const codexRun = format === 'codex' ? await lookBackCodex(r, start, signal) : null;
   const agyRun = format === 'agy' ? new AgyRun() : null;
   const events: TranscriptEvent[] = [];
@@ -507,7 +537,7 @@ export async function tailJsonlTranscript(
     }
     const o = new LineOut(l);
     if (line.long) o.notice(NOTICE_SKIPPED, { bytes: line.open ? line.n : line.n - 1 });
-    else if (text.length > 0) parseLineWithFormat(format, text, line.off, o, codexRun, agyRun);
+    else if (text.length > 0) parseLineWithFormat(format, text, line.off, o, codexRun, agyRun, piRun);
     if (o.over) o.unknown++;
     const evs = o.made.map((m, idx) => ({ ...m.ev, seq: transcriptSeq(line.off, idx) }));
     const evBytes = estimateEventBytes(evs);

@@ -2,10 +2,12 @@
 // /tmp: macOS limits unix socket paths to 104 bytes), an agent on it, and
 // the hub's side of a session with it (the kernel's Session, so the tests
 // speak the wire as the hub does).
-import { realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { dirsOf, makeDirs, type Dirs } from '#shared/host/hostdirs.ts';
-import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
+import { DATA_DIR_NAME, SLUG } from '#shared/lib/brand.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
@@ -13,12 +15,35 @@ import type { Machine } from '#kernel/machines/machine.ts';
 import { Agent } from './agent.ts';
 import type { MachineSide } from './feature.ts';
 import type { FsCalls } from './fsops.ts';
+import type { WatchDir } from './dirwatch.ts';
 
 /** A temporary home directory, removed by its remove(), or else when the
  * test run ends. */
 export function tempHome(): { home: string; remove(): void } {
   const home = realpathSync(tempDir('/tmp/hm-'));
   return { home, remove: () => rmSync(home, { recursive: true, force: true, maxRetries: 5 }) };
+}
+
+// Each registration has an independent lifetime, even for the same path.
+export function fakeWatch() {
+  const live = new Set<{ dir: string; fire(name: string | null): void }>();
+  let opened = 0;
+  const watch: WatchDir = (dir, fire) => {
+    opened++;
+    const entry = { dir, fire };
+    live.add(entry);
+    return { close: () => void live.delete(entry) };
+  };
+  return {
+    watch,
+    fire(dir: string, name: string | null) {
+      for (const entry of [...live]) if (entry.dir === dir) entry.fire(name);
+    },
+    watching: (dir?: string) => (dir === undefined ? live.size : [...live].filter((entry) => entry.dir === dir).length),
+    get opened() {
+      return opened;
+    },
+  };
 }
 
 /** Runs f with $HOME set to a temporary home, restored after. */
@@ -86,11 +111,46 @@ export async function rig(
     session,
     connect,
     async close() {
-      for (const s of sessions) s.close();
-      await agent.close();
-      h.remove();
+      try {
+        for (const s of sessions) s.close();
+        await agent.close();
+      } finally {
+        h.remove();
+      }
     },
   };
+}
+
+// Integration tests opt in with HC_TEST_BIN. Both commands must use the
+// same isolated home and socket, even if startup only partially succeeded.
+export async function herdrRig(bin: string, feature: MachineSide): Promise<Rig> {
+  const r = await rig({ features: [feature] });
+  const env = {
+    HOME: r.home,
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    HC_SESSION: `${SLUG}-it`,
+    HC_SOCKET: r.agent.hc.socket,
+    XDG_STATE_HOME: join(r.home, 's'),
+    XDG_CONFIG_HOME: join(r.home, 'c'),
+  };
+  const server = (action: 'start' | 'stop') => execFileSync(bin, ['server', action, '--json'], { env, stdio: 'pipe', timeout: 45_000 });
+  const close = async () => {
+    try {
+      server('stop');
+    } finally {
+      await r.close();
+    }
+  };
+  try {
+    for (const dir of [env.XDG_STATE_HOME, env.XDG_CONFIG_HOME]) mkdirSync(dir, { mode: 0o700 });
+    server('start');
+    return { ...r, close };
+  } catch (error) {
+    await close().catch((cleanup) => {
+      throw new AggregateError([error, cleanup], 'test core startup and cleanup failed');
+    });
+    throw error;
+  }
 }
 
 /** Waits until cond holds, at most ms. */

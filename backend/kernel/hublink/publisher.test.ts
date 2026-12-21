@@ -4,63 +4,30 @@
 // the remote.* settings (client.sock in a temporary directory, the WSS
 // endpoint on 127.0.0.1, a free port).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import type { NetworkInterfaceInfo } from 'node:os';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { discard } from '#shared/lib/log.ts';
-import { keyFingerprint } from '#shared/proto/hublink/pairing.ts';
+import { keyFingerprint } from '#shared/proto/pairing/request.ts';
 import { generateSelfSignedCert } from '#shared/proto/hublink-transports/cert.ts';
 import { connectWssTransport } from '#shared/proto/hublink-transports/wss.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { Access, DEFAULT_GRANTS } from '../access/index.ts';
-import { auditLog } from '../audit.ts';
-import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
 import { RemoteKey } from '../config/remote.ts';
-import { Settings } from '../config/settings/index.ts';
-import { PairedDevices, ephemeralHubIdentity } from '../devices/index.ts';
-import { createHub } from '../hub.ts';
-import { Guard } from '../http/guard.ts';
-import { Machines } from '../machines/manager.ts';
-import { Registry } from '../machines/registry.ts';
 import { waitFor } from '../testing.ts';
 import { authorizedKeysPrefix, HubPublisher, offerUrlsFor, type PublisherHost, type PublisherSystem } from './publisher.ts';
 import { RemoteErrorCode } from './remote-types.ts';
-import { HublinkServer } from './server.ts';
+import { testHublink } from './testing.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
 
-const tempDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'hl-pub-'));
-  cleanups.push(() => rmSync(d, { recursive: true, force: true }));
-  return d;
-};
-
-const features = describedFeatures();
-
 function rig(o: { flags?: Record<string, string>; host?: Partial<PublisherHost>; system?: Partial<PublisherSystem> } = {}) {
-  const records: Array<Record<string, unknown>> = [];
-  const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-  const access = new Access(DEFAULT_GRANTS);
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const settings = new Settings('', { modules: hubModules(features), flags: o.flags ?? {} });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit,
-    access,
-    logger: discard,
-    machines: new Machines({ specs: [], registry: Registry.memory(), logger: discard, dial: () => Promise.reject(new Error('offline')) }),
-    settings,
-    features,
-  });
-  const hublink = new HublinkServer({ hub, identity, devices, access, audit, settings, logger: discard });
-  const dir = tempDir();
+  const link = testHublink({ flags: o.flags });
+  const { records, audit, access, identity, settings, server: hublink } = link;
+  const dir = tempDir('hl-pub-');
   const publisher = new HubPublisher({
     hublink,
     settings,
@@ -80,20 +47,7 @@ function rig(o: { flags?: Record<string, string>; host?: Partial<PublisherHost>;
       ...o.system,
     },
   });
-  const stopRoutes = hostRoutes(hub, {
-    settings,
-    keybindings: new Keybindings(''),
-    identity,
-    devices,
-    remote: publisher,
-    online: () => hublink.onlineDeviceIds(),
-    sshLogin: false,
-  });
-  cleanups.push(async () => {
-    await publisher.close();
-    await hublink.close();
-    stopRoutes();
-  });
+  cleanups.push(link.mount(publisher));
   return { access, identity, settings, hublink, publisher, records, dir };
 }
 
@@ -275,7 +229,12 @@ describe('the endpoints follow the settings', () => {
     expect(r.hublink.socketPath).toBeUndefined();
     expect(existsSync(sock)).toBe(false);
     expect(r.publisher.offerEndpoints()).toEqual({});
-    expect(r.records.filter((x) => x.event === 'remote.publish').map((x) => x.state)).toEqual(['listening', 'stopped']);
+    expect(
+      r
+        .records()
+        .filter((x) => x.event === 'remote.publish')
+        .map((x) => x.state),
+    ).toEqual(['listening', 'stopped']);
   });
 
   test.skipIf(process.platform === 'win32')('SSH of a headless hub: client.sock always; off refuses relays', async () => {
@@ -293,7 +252,7 @@ describe('the endpoints follow the settings', () => {
     await r.publisher.start();
     const kinds: string[] = [];
     r.access.onChange((ev) => kinds.push(ev.kind));
-    const { view } = r.access.issuePairCode({ user: 'owner', deviceClass: 'desktop', issuer: 'x' });
+    const { view } = r.access.issuePairCode({ deviceClass: 'desktop', issuer: 'x' });
     r.settings.set(RemoteKey.PairingCode, '', false);
     r.settings.set(RemoteKey.PairingRequests, '', false);
     await r.publisher.reconcile();
@@ -352,7 +311,7 @@ describe('the endpoints follow the settings', () => {
     r.settings.set(RemoteKey.WssListen, '', '127.0.0.1:0');
     await r.publisher.start();
     const url = r.publisher.status().wss.bound!;
-    const reloaded = () => r.records.filter((x) => x.event === 'remote.publish' && x.state === 'cert_reloaded');
+    const reloaded = () => r.records().filter((x) => x.event === 'remote.publish' && x.state === 'cert_reloaded');
     // The certificate files changed (wss.ts certChanged): Bun's TLS server
     // cannot swap it, so the endpoint starts again.
     const internals = r.publisher as unknown as { wss: { certChanged(): boolean } };

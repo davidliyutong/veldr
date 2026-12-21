@@ -169,6 +169,21 @@ importers:
       '@types/node':
         specifier: 26.6.6
         version: 26.6.6
+      '@workspace/desktop-contract':
+        specifier: link:../packages/desktop-contract
+        version: link:../packages/desktop-contract
+      '@workspace/hub-contract':
+        specifier: link:../packages/hub-contract
+        version: link:../packages/hub-contract
+      '@workspace/input':
+        specifier: link:../packages/input
+        version: link:../packages/input
+      '@workspace/redaction':
+        specifier: link:../packages/redaction
+        version: link:../packages/redaction
+      '@workspace/services':
+        specifier: link:../packages/services
+        version: link:../packages/services
       electron:
         specifier: 45.4.1
         version: 45.4.1(supports-color@7.2.0)

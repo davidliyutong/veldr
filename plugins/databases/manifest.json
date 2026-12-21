@@ -1,0 +1,200 @@
+{
+  "id": "databases",
+  "version": "1.0.2",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "entrypoints": {
+    "hub": "hub/index.ts",
+    "machine": "machine/index.ts",
+    "ui": "ui/package.ts"
+  },
+  "order": 68,
+  "ui": "lazy",
+  "hub": {
+    "host": "extension",
+    "reload": false,
+    "defaultOff": true
+  },
+  "operation": "databases",
+  "machine": true,
+  "machineOrder": 165,
+  "shortcuts": [
+    {
+      "id": "databases.open",
+      "section": "tab",
+      "order": 60
+    }
+  ],
+  "contributes": {
+    "routes": [
+      {
+        "method": "GET",
+        "path": "/connections"
+      },
+      {
+        "method": "POST",
+        "path": "/connections",
+        "events": [
+          "databases.connection_create"
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/connections/:connId",
+        "events": [
+          "databases.connection_update"
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/connections/:connId",
+        "events": [
+          "databases.connection_delete"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/connections/:connId/test",
+        "events": [
+          "databases.connection_test"
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/connections/:connId/session",
+        "events": [
+          "databases.session_close"
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/connections/:connId/schema"
+      },
+      {
+        "method": "GET",
+        "path": "/connections/:connId/rows"
+      },
+      {
+        "method": "POST",
+        "path": "/connections/:connId/cell"
+      },
+      {
+        "method": "POST",
+        "path": "/connections/:connId/rows",
+        "events": [
+          "databases.row_insert"
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/connections/:connId/rows",
+        "events": [
+          "databases.row_update"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/connections/:connId/rows/delete",
+        "events": [
+          "databases.row_delete"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/connections/:connId/rows/delete-many",
+        "events": [
+          "databases.rows_delete"
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/sqlite/schema",
+        "machine": true
+      },
+      {
+        "method": "GET",
+        "path": "/sqlite/rows",
+        "machine": true
+      },
+      {
+        "method": "POST",
+        "path": "/sqlite/cell",
+        "machine": true
+      },
+      {
+        "method": "POST",
+        "path": "/sqlite/rows",
+        "machine": true,
+        "events": [
+          "databases.sqlite_insert"
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/sqlite/rows",
+        "machine": true,
+        "events": [
+          "databases.sqlite_update"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/sqlite/rows/delete",
+        "machine": true,
+        "events": [
+          "databases.sqlite_delete"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/sqlite/rows/delete-many",
+        "machine": true,
+        "events": [
+          "databases.sqlite_rows_delete"
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/sqlite/session",
+        "machine": true,
+        "events": [
+          "databases.sqlite_close"
+        ]
+      }
+    ],
+    "actions": [
+      "schema",
+      "rows",
+      "cell",
+      "insert",
+      "update",
+      "delete",
+      "deleteMany",
+      "close"
+    ],
+    "settings": {
+      "databases.sessionIdle": 10,
+      "databases.maxSessions": 16
+    },
+    "sectionOrder": 67,
+    "rules": {
+      "databases.sessionIdle": {
+        "owner": "backend",
+        "order": 10,
+        "min": 1,
+        "max": 1440,
+        "integer": true
+      },
+      "databases.maxSessions": {
+        "owner": "backend",
+        "order": 20,
+        "min": 1,
+        "max": 64,
+        "integer": true
+      }
+    }
+  }
+}

@@ -20,18 +20,34 @@
 // JSON (an ACP session update, a tool call) is handed on as the adapter made
 // it (`unknown` members here).
 import { randomBytes } from 'node:crypto';
+import {
+  type AgentStatus,
+  type Chat,
+  type ChatError,
+  type ChatState,
+  type CommandOp,
+  type Delivery,
+  EventType,
+  type HostSessionInfo,
+  type HostSettings,
+  MODES,
+  MAX_CHATS_MAX,
+  Mode,
+  type ModelOption,
+  type Options,
+  type Outcome,
+  type PermissionOption,
+  type Question,
+  type Session,
+  State,
+  Status,
+  type TrustedFolder,
+  type Usage,
+} from '../../../../packages/hub-contract/src/chat.ts';
+export * from '../../../../packages/hub-contract/src/chat.ts';
 
-/** The protocol's version, stated in the host's Hello. */
-export const PROTO = 2;
 /** The longest line either side sends or takes, in bytes without its newline. */
 export const MAX_LINE = 16 << 20;
-/** The most content a prompt may carry: the JSON of its content blocks, in bytes. */
-export const MAX_PROMPT = 8 << 20;
-/** The most bytes an image block of a prompt may carry, its data decoded. */
-export const MAX_IMAGE = 5 << 20;
-/** The most bytes of an agent's standard error a ChatError carries
- * (ChatError.stderr): its end. */
-export const MAX_STDERR = 2 << 10;
 /** The most bytes of a stored event's JSON. The host cuts what is longer: a
  * tool call's output to its first and last TOOL_OUTPUT_END bytes, anything
  * else to a notice that it was left out. */
@@ -66,6 +82,9 @@ export interface HostInfo {
   proto: number;
   version: string;
   pid: number;
+  /** Permission modes (MODES) this chat host accepts; omitted by hosts of
+   * earlier builds (which accept default, acceptEdits, plan and full only). */
+  modes?: Mode[];
 }
 
 /** The operations of a Request. */
@@ -89,6 +108,9 @@ export const Op = {
    * State.Closed, until the host's limits remove it. A closed chat takes
    * prompts again: the host resumes its session. */
   Close: 'close',
+  /** Close only a live chat whose workspace and managed version still
+   * match. A stale observation cannot stop a replacement agent. */
+  CloseManaged: 'close_managed',
   /** Forgets Request.chat and its log, ending its agent process first. The
    * agent's own session files stay. */
   Delete: 'delete',
@@ -174,81 +196,6 @@ export const Op = {
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
-/** How a prompt sent while a turn runs is delivered. */
-export const Delivery = {
-  /** Wait in the FIFO queue until the running turn completes (default). */
-  Queue: 'queue',
-  /** Inject into the running turn where the agent supports mid-turn steering. */
-  Steer: 'steer',
-  /** Cancel only the active turn (preserving unrelated queued messages) and
-   * run this prompt immediately. */
-  Interrupt: 'interrupt',
-} as const;
-export type Delivery = (typeof Delivery)[keyof typeof Delivery];
-
-/** The operations of a Command. Each is answered by an EventType.Ack. */
-export const CommandOp = {
-  /** Sends Command.content to the agent. While a turn runs, Command.delivery
-   * selects queuing (default), mid-turn steering or interrupt-and-send
-   * (EventType.Queued); a chat in State.Sleeping or State.Closed is resumed
-   * first, unless another process runs its session (Code.InTerminal). A
-   * prompt with the clientId of one of the chat's last 256 prompts its log
-   * has (EventType.User, EventType.Queued) is that one sent again by a client
-   * that did not get its ack: it is acked OK and not sent again; one with the
-   * clientId of a prompt still being taken gets that one's ack. */
-  Prompt: 'prompt',
-  /** Cancels the turn, every permission and question that waits, and the
-   * queued messages. */
-  Cancel: 'cancel',
-  /** Answers the permission Command.request with Command.option, or with
-   * Command.cancelled. */
-  Permission: 'permission',
-  /** Answers the question Command.request with Command.answers, or skips it
-   * with Command.cancelled. */
-  Answer: 'answer',
-  /** Sets the configuration option Command.config (a ConfigOption's id) to
-   * Command.value, one of its values: the model, the effort, the mode and the
-   * agents' own options. */
-  SetConfig: 'set_config',
-  /** Withdraws the queued message Command.message before the agent took it. */
-  CancelQueued: 'cancel_queued',
-  /** Promotes the queued message Command.message to be sent immediately via
-   * Command.delivery ('steer' or 'interrupt', defaulting to 'steer'). */
-  SteerQueued: 'steer_queued',
-  /** Compacts (summarizes) the conversation's context, optionally guided by
-   * Command.instructions. */
-  Compact: 'compact',
-  /** Sets the chat's title to Command.title. */
-  Rename: 'rename',
-  /** Ends the agent process so that its session can continue in a
-   * terminal: the chat is then Chat.handedOff. Refused with Code.Busy while a
-   * turn runs. */
-  Handoff: 'handoff',
-  /** Terminates a running background task or subagent named by Command.task
-   * (BackgroundTask.id). */
-  StopTask: 'stop_task',
-  /** Rewinds an idle chat to just before the EventType.User at Command.seq,
-   * optionally restoring file checkpoints (Command.restoreFiles) and
-   * immediately sending edited Command.content. */
-  Rewind: 'rewind',
-} as const;
-export type CommandOp = (typeof CommandOp)[keyof typeof CommandOp];
-
-/** What a new chat starts with; left out, each is the agent's default (for
- * mode, HostSettings.defaultMode). Each is a value of the chat's
- * ConfigOption of that category, which the host checks once the agent listed
- * them. */
-export interface Options {
-  model?: string;
-  effort?: string;
-  mode?: string;
-  /** The models to start with when the agent does not offer model (or none
-   * is given), in the order they are tried (at most MAX_START_MODELS): the
-   * first the agent lists is used; none of them leaves the agent's own.
-   * A model the agent no longer offers never reaches it. */
-  models?: string[];
-}
-
 /** The most Options.models of a new chat. */
 export const MAX_START_MODELS = 64;
 
@@ -260,22 +207,13 @@ export function startModels(o: Options): string[] {
   return out;
 }
 
-/** The permission modes of the host's settings (HostSettings.defaultMode,
- * the setting chat.permissionMode): each adapter maps them to its agent's. */
-export const Mode = {
-  /** Asks before edits and commands. */
-  Default: 'default',
-  /** Makes edits in the working directory without asking. */
-  AcceptEdits: 'acceptEdits',
-  /** Plans first and asks to approve the plan. */
-  Plan: 'plan',
-  /** Asks for nothing: full access. */
-  Full: 'full',
-} as const;
-export type Mode = (typeof Mode)[keyof typeof Mode];
-
-/** The permission modes, Mode.Default first. */
-export const MODES = [Mode.Default, Mode.AcceptEdits, Mode.Plan, Mode.Full] as const;
+/** Hub-authoritative managed configuration state attached to every request or
+ * command that may start or wake an agent. When absent (older hub) or
+ * enabled is false, the node loads zero managed config content (fail closed). */
+export interface ManagedConfigState {
+  enabled: boolean;
+  version: string;
+}
 
 /** The one line a client sends after the host's Hello. */
 export interface Request {
@@ -303,6 +241,14 @@ export interface Request {
    * agent session of the chat's id, at each start; the host keeps it with
    * the chat. A host of an earlier build ignores it. */
   collab?: boolean;
+  /** Workspace identity persisted with the chat (never the managed-config
+   * toggle; the hub supplies Request.managed / Command.managed on each
+   * start/wake). */
+  workspaceId?: string;
+  /** Hub-authoritative managed config state for starting or waking an agent
+   * (Op.New, Op.Fork, Op.Switch, Op.Collab, Op.Attach). Absent or
+   * enabled: false means zero managed content is loaded. */
+  managed?: ManagedConfigState;
   /** The chat of Op.Attach, Op.Close, Op.Delete, Op.Archive, Op.Unarchive,
    * Op.Seen and Op.Collab. */
   chat?: string;
@@ -324,11 +270,6 @@ export interface Request {
   after?: number;
   /** Maximum number of events for Op.Events (clamped to 1..MAX_EVENTS_LIMIT). */
   limit?: number;
-  /** Op.Attach starts nothing on the machine. An attach brings what a handed
-   * off chat's session did in a terminal into its log, which may run the
-   * agent's program to ask; a reader who may not change the chat attaches
-   * without it. */
-  noCatchUp?: boolean;
   /** What Op.Seen tells the user saw. */
   seq?: number;
   /** The nextCursor of the page before, for Op.Sessions. */
@@ -442,94 +383,13 @@ export interface Response {
   data?: ChatExport;
 }
 
-/** A model offered by an agent kind (Op.Models). */
-export interface ModelOption {
-  value: string;
-  name: string;
-  description?: string;
-  /** Effort / thought-level values supported by this model, when known. */
-  efforts?: string[];
-  defaultEffort?: string;
-  /** Whether the model accepts image inputs, when known. */
-  images?: boolean;
-}
-
-/** The kind of a running or recent background task (BackgroundTask.kind). */
-export const TaskKind = {
-  Shell: 'shell',
-  Subagent: 'subagent',
-  Monitor: 'monitor',
-  Workflow: 'workflow',
-  Other: 'other',
-} as const;
-export type TaskKind = (typeof TaskKind)[keyof typeof TaskKind];
-
-/** The lifecycle state of a background task (BackgroundTask.status). */
-export const TaskStatus = {
-  Running: 'running',
-  Pending: 'pending',
-  Completed: 'completed',
-  Failed: 'failed',
-  Stopped: 'stopped',
-} as const;
-export type TaskStatus = (typeof TaskStatus)[keyof typeof TaskStatus];
-
-/** A background task or subagent tracked by a live chat session (Chat.tasks). */
-export interface BackgroundTask {
-  id: string;
-  kind: TaskKind;
-  status: TaskStatus;
-  description: string;
-  command?: string;
-  agentType?: string;
-  /** Tool call id in the conversation timeline that spawned this task. */
-  toolCallId?: string;
-  parentTaskId?: string;
-  /** OS process id, when known. */
-  pid?: number;
-  /** True when detached/running in the background. */
-  backgrounded?: boolean;
-  /** True when CommandOp.StopTask can terminate this task. */
-  stoppable?: boolean;
-  /** RFC 3339. */
-  startedAt?: string;
-  tokens?: number;
-  toolUses?: number;
-  durationMs?: number;
-}
-
-/** A directory the user trusted on the machine (Op.Trusted). */
-export interface TrustedFolder {
-  cwd: string;
-  /** RFC 3339. */
-  at: string;
-}
-
-/** A chat whose agent process runs or is starting on the chat host
- * (Op.HostStatus). */
-export interface HostSessionInfo {
-  chat: string;
-  kind: string;
-  title: string;
-  cwd: string;
-  sessionId: string;
-  state: string;
-  status: string;
-  pid?: number;
-  starting?: boolean;
-  /** RFC 3339. */
-  idleSince?: string;
-  /** RFC 3339. */
-  updated: string;
-  bytes: number;
-  agentVersion?: string;
-}
-
 /** A running chat host process and its active sessions (Op.HostStatus). */
 export interface HostStatus {
   proto: number;
   version: string;
   pid: number;
+  /** Permission modes this host supports (HostInfo.modes). */
+  modes?: Mode[];
   terminalId?: string;
   /** RFC 3339. */
   startedAt: string;
@@ -540,6 +400,8 @@ export interface HostStatus {
   liveAgents: number;
   totalChats: number;
   totalBytes: number;
+  /** Whether shutdown would be refused, including work not yet visible in sessions. Older hosts omit this. */
+  busy?: boolean;
   ending: number;
   settings: HostSettings;
   sessions: HostSessionInfo[];
@@ -554,62 +416,6 @@ export const Reason = {
   Unsupported: 'unsupported',
 } as const;
 
-/** Whether an agent kind can be started. */
-export interface AgentStatus {
-  kind: string;
-  available: boolean;
-  /** The program's version, when it tells. */
-  version?: string;
-  /** Why the agent is not available. */
-  reason?: string;
-}
-
-/** A session an agent kept for a directory. */
-export interface Session {
-  sessionId: string;
-  cwd: string;
-  title?: string;
-  /** The time of the session's last activity (RFC 3339). */
-  updatedAt?: string;
-  /** The host's chat that has this session; left out for none. */
-  chat?: string;
-}
-
-/** The states of a chat (Chat.state). */
-export const State = {
-  /** The agent is being started and the session made. */
-  Starting: 'starting',
-  /** The agent process runs; no turn does. */
-  Idle: 'idle',
-  /** A turn runs. */
-  Working: 'working',
-  /** A turn waits for a permission or a question nobody answered yet. */
-  Waiting: 'waiting',
-  /** No agent process (stopped when idle, or by a host that ended); the
-   * next prompt resumes the session by its id. */
-  Sleeping: 'sleeping',
-  /** The agent could not start or ended unexpectedly; Chat.error says why. */
-  Failed: 'failed',
-  /** The user closed the chat (Op.Close). */
-  Closed: 'closed',
-  /** No state of a Chat: Op.Watch's last ChatState line of a chat that is no
-   * more (Op.Delete, or the host's limits removed it), with Status.Idle. */
-  Deleted: 'deleted',
-} as const;
-
-/** The statuses of a chat (Chat.status): what notifications and the UIs'
- * dots show, the vocabulary of the agents in terminals. */
-export const Status = {
-  /** A turn runs (State.Working). */
-  Working: 'working',
-  /** A permission or a question waits (State.Waiting). */
-  Blocked: 'blocked',
-  /** A turn ended after what the user saw (Chat.seen), and nobody saw it yet. */
-  Done: 'done',
-  /** Anything else. */
-  Idle: 'idle',
-} as const;
-
 /** The status of a chat in state whose last turn ended at the sequence
  * number turnEnd (0 for none) and that the user saw up to seen. */
 export function statusOf(state: string, turnEnd: number, seen: number): string {
@@ -619,64 +425,8 @@ export function statusOf(state: string, turnEnd: number, seen: number): string {
   return Status.Idle;
 }
 
-/** The form of the host's chat ids. */
-const chatID = /^c[0-9a-f]{16}$/;
-
-/** Whether s is a chat id as the host makes them: "c" and 16 lower-case
- * hexadecimal digits. */
-export const validChatID = (s: string): boolean => chatID.test(s);
-
 /** A new random chat id. */
 export const newChatID = (): string => 'c' + randomBytes(8).toString('hex');
-
-/** A conversation with an agent, as the host knows it. */
-export interface Chat {
-  id: string;
-  /** The agent's kind (agentkinds). */
-  kind: string;
-  title: string;
-  cwd: string;
-  /** The agent's id of the session; "" until it exists. */
-  sessionId: string;
-  state: string;
-  status: string;
-  /** Why the chat is in State.Failed. */
-  error?: ChatError;
-  /** RFC 3339. */
-  created: string;
-  /** The time of the chat's last stored event (RFC 3339). */
-  updated: string;
-  /** The sequence number of the chat's last stored event. */
-  seq: number;
-  /** The last sequence number the user saw (Op.Seen). */
-  seen: number;
-  /** When the chat was closed (State.Closed, RFC 3339); the host's retention
-   * counts from it. */
-  closed?: string;
-  /** When the chat was archived (Op.Archive, RFC 3339); left out while it is
-   * not. The host's retention of an archived chat counts from the later of
-   * it and closed. */
-  archived?: string;
-  /** The session went on in a terminal (Op.Handoff); what it did there is
-   * brought into the log when the chat takes a prompt again. */
-  handedOff?: boolean;
-  /** The chat is a side chat of that chat (Op.Fork with Request.side): a
-   * chat of its own in every other way; the chat it names may be gone. */
-  sideOf?: string;
-  /** The version of the agent's program. */
-  agentVersion?: string;
-  /** The session's configuration options with their current values: model,
-   * effort, mode and the agent's own. */
-  config?: ConfigOption[];
-  /** The slash commands the agent offers. */
-  commands?: SlashCommand[];
-  /** The session's context and cost, once known. */
-  usage?: Usage;
-  /** Running background tasks and subagents while the agent process is live. */
-  tasks?: BackgroundTask[];
-  /** What the chat's agent can do. */
-  capabilities: Capabilities;
-}
 
 /** What Op.Watch tells of the chat: its members that are empty (seen 0,
  * not unread, not archived) left out. */
@@ -695,137 +445,9 @@ export function stateOf(c: Chat): ChatState {
     sessionId: c.sessionId,
     ...(c.archived ? { archived: true } : {}),
     ...(c.sideOf ? { sideOf: c.sideOf } : {}),
+    ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}),
+    ...(c.managedVersion ? { managedVersion: c.managedVersion } : {}),
   };
-}
-
-/** What Op.Watch tells of a chat. Its state is a chat's, or State.Deleted
- * once the chat is no more. */
-export interface ChatState {
-  id: string;
-  kind: string;
-  title: string;
-  cwd: string;
-  state: string;
-  status: string;
-  /** RFC 3339. */
-  updated: string;
-  seq: number;
-  seen?: number;
-  unread?: boolean;
-  stale?: boolean;
-  sessionId: string;
-  /** The chat was archived (Op.Archive). */
-  archived?: boolean;
-  /** The chat is a side chat of that chat (Chat.sideOf). */
-  sideOf?: string;
-}
-
-/** What a chat's agent can do, for the UIs to offer. */
-export interface Capabilities {
-  /** Prompts may carry image blocks. */
-  images: boolean;
-  /** CommandOp.Compact. */
-  compact: boolean;
-  /** CommandOp.Prompt while a turn runs (EventType.Queued). */
-  queue: boolean;
-  /** The agent plans and asks to approve the plan (PermissionKind.Plan). */
-  plan: boolean;
-  /** The agent asks the user questions (EventType.Question). */
-  questions: boolean;
-  /** effort and model: the chat has a ConfigOption of that category. */
-  effort: boolean;
-  model: boolean;
-  /** CommandOp.CancelQueued. */
-  cancelQueued: boolean;
-  /** Mid-turn steering via Delivery.Steer (CommandOp.Prompt / SteerQueued). */
-  steer?: boolean;
-  /** CommandOp.StopTask for running background tasks/subagents. */
-  stopTask?: boolean;
-  /** Native session fork (Op.Fork; host falls back to context-seeded fork when false). */
-  fork?: boolean;
-  /** CommandOp.Rewind (truncate conversation history to an earlier user turn). */
-  rewind?: boolean;
-  /** CommandOp.Rewind with restoreFiles: true (file checkpoints). */
-  rewindFiles?: boolean;
-}
-
-/** The categories of a ConfigOption the UIs know; others are the agents'. */
-export const Category = {
-  Mode: 'mode',
-  Model: 'model',
-  ThoughtLevel: 'thought_level',
-} as const;
-
-/** The type of a ConfigOption with values to choose from, the only one
- * there is. */
-export const CONFIG_SELECT = 'select';
-
-/** A session configuration option, in the shape of the Agent Client
- * Protocol's: the effort is the category thought_level. Values of an
- * agent's grouped options are listed one after the other. */
-export interface ConfigOption {
-  id: string;
-  name: string;
-  description?: string;
-  /** Category.Mode, Category.Model, Category.ThoughtLevel or an agent's own. */
-  category?: string;
-  type: string;
-  currentValue: string;
-  options: ConfigValue[];
-}
-
-/** A value of a ConfigOption. */
-export interface ConfigValue {
-  value: string;
-  name: string;
-  description?: string;
-  /** Marks the value of a mode option that gives the agent full access
-   * (Mode.Full, an agent's yolo): the host refuses it while
-   * HostSettings.allowFull is off. */
-  full?: boolean;
-}
-
-/** A command the agent takes as a prompt "/<name> ...". */
-export interface SlashCommand {
-  name: string;
-  description?: string;
-  argumentHint?: string;
-}
-
-/** A session's context window and cost. */
-export interface Usage {
-  /** used and size are the context window's tokens in use and in all; size
-   * is 0 while unknown. */
-  used: number;
-  size: number;
-  /** The agent's own measure of the context in use, when it gives one; else
-   * used/size. */
-  percentage?: number;
-  /** True after manual compaction until the agent reports fresh context usage. */
-  stale?: boolean;
-  /** The session's cost so far. */
-  cost?: Cost;
-  /** The subscription's rate limit windows the agent reports. */
-  limits?: Limit[];
-}
-
-/** An amount of money. */
-export interface Cost {
-  amount: number;
-  currency: string;
-}
-
-/** A rate limit window of the agent's subscription. */
-export interface Limit {
-  id: string;
-  label?: string;
-  /** How much of the window's allowance is used, 0 to 100. */
-  usedPercent: number;
-  /** When the window starts again, in seconds since the epoch; left out when
-   * unknown. */
-  resetsAt?: number;
-  /** The window's length. */
-  windowMinutes?: number;
 }
 
 // The bounds of HostSettings: their defaults, and the least and the most
@@ -839,7 +461,6 @@ export const MAX_LIVE_MIN = 1;
 export const MAX_LIVE_MAX = 32;
 export const MAX_CHATS_DEFAULT = 500;
 export const MAX_CHATS_MIN = 50;
-export const MAX_CHATS_MAX = 2000;
 export const RETENTION_DAYS_DEFAULT = 30;
 export const RETENTION_DAYS_MIN = 1;
 export const RETENTION_DAYS_MAX = 365;
@@ -849,42 +470,22 @@ export const MAX_TOTAL_MB_MAX = 2048;
 export const MAX_CHAT_MB_DEFAULT = 64;
 export const MAX_CHAT_MB_MIN = 8;
 export const MAX_CHAT_MB_MAX = 256;
-
-/** The hub's settings for a machine's chat host (Op.Configure). A member
- * left out (or 0) means its default. */
-export interface HostSettings {
-  /** An agent process with no turn and nothing waiting for this long is
-   * ended; its chat sleeps. */
-  idleStopMinutes?: number;
-  /** The most agent processes at once; one more ends the one idle the
-   * longest. */
-  maxLive?: number;
-  /** The most chats kept; the oldest closed ones go first. */
-  maxChats?: number;
-  /** A closed chat is kept this long. */
-  retentionDays?: number;
-  /** The most bytes of every chat's log together; the oldest closed chats
-   * go first. */
-  maxTotalBytes?: number;
-  /** The most bytes of a chat's log; its oldest events go first. */
-  maxChatBytes?: number;
-  /** The permission mode of a chat whose Options name none (MODES). */
-  defaultMode?: string;
-  /** Optional per-agent-kind permission mode overrides (each in MODES);
-   * takes precedence over defaultMode when Options.mode is omitted. */
-  defaultModes?: Record<string, string>;
-  /** Allows full access (Mode.Full, a ConfigValue.full): without it the
-   * host refuses a chat or a configuration that asks for it, and a chat that
-   * had it starts its agent again in Mode.Default (the notice
-   * full_access_off). */
-  allowFull?: boolean;
-}
+export const CONTEXT_WINDOW_TOKENS_DEFAULT = 0;
+export const CONTEXT_WINDOW_TOKENS_MIN = 1_000;
+export const CONTEXT_WINDOW_TOKENS_MAX = 10_000_000;
+export const AUTO_COMPACT_RATIO_DEFAULT = 0;
+export const AUTO_COMPACT_RATIO_MIN = 0.1;
+export const AUTO_COMPACT_RATIO_MAX = 0.95;
+export const GLOBAL_INSTRUCTIONS_MAX_BYTES = 4096;
 
 /** HostSettings as clampHostSettings returns them: every member set except
- * allowFull (present only when true) and defaultModes (present only when
- * non-empty). */
-export type ClampedHostSettings = Required<Omit<HostSettings, 'allowFull' | 'defaultModes'>> &
-  Pick<HostSettings, 'allowFull' | 'defaultModes'>;
+ * allowFull (present only when true), defaultModes (present only when
+ * non-empty), and optional core harness config fields (present only when
+ * configured). */
+export type ClampedHostSettings = Required<
+  Omit<HostSettings, 'allowFull' | 'defaultModes' | 'contextWindowTokens' | 'autoCompactRatio' | 'globalInstructions'>
+> &
+  Pick<HostSettings, 'allowFull' | 'defaultModes' | 'contextWindowTokens' | 'autoCompactRatio' | 'globalInstructions'>;
 
 const MIB = 1 << 20;
 
@@ -922,7 +523,33 @@ export function clampHostSettings(s: HostSettings): ClampedHostSettings {
     if (Object.keys(perKind).length > 0) out.defaultModes = perKind;
   }
   if (allowFull) out.allowFull = true;
+  if (typeof s.contextWindowTokens === 'number' && Number.isFinite(s.contextWindowTokens) && s.contextWindowTokens > 0) {
+    out.contextWindowTokens = Math.min(CONTEXT_WINDOW_TOKENS_MAX, Math.max(CONTEXT_WINDOW_TOKENS_MIN, Math.trunc(s.contextWindowTokens)));
+  }
+  if (typeof s.autoCompactRatio === 'number' && Number.isFinite(s.autoCompactRatio) && s.autoCompactRatio > 0) {
+    const r = Math.min(AUTO_COMPACT_RATIO_MAX, Math.max(AUTO_COMPACT_RATIO_MIN, s.autoCompactRatio));
+    out.autoCompactRatio = Math.round(r * 10_000) / 10_000;
+  }
+  if (typeof s.globalInstructions === 'string') {
+    const trimmed = s.globalInstructions.replace(/\r\n?/g, '\n').trim();
+    if (trimmed) {
+      out.globalInstructions = sliceUtf8Bytes(trimmed, GLOBAL_INSTRUCTIONS_MAX_BYTES);
+    }
+  }
   return out;
+}
+
+function sliceUtf8Bytes(s: string, maxBytes: number): string {
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > maxBytes) break;
+    bytes += b;
+    end += ch.length;
+  }
+  return s.slice(0, end);
 }
 
 function clamp(v: unknown, def: number, lo: number, hi: number): number {
@@ -932,83 +559,11 @@ function clamp(v: unknown, def: number, lo: number, hi: number): number {
   return Math.trunc(v);
 }
 
-/** The types of an Event. */
-export const EventType = {
-  /** A session update in the shape of the Agent Client Protocol's (the
-   * update member of a session/update's params), in Event.update. */
-  Update: 'update',
-  /** A prompt as the host accepted it, in Event.content, with the page's
-   * Event.clientId. */
-  User: 'user',
-  /** A turn started, ended (Event.stopReason) or failed (Event.error);
-   * Event.state is TurnState.Start, End or Error. */
-  Turn: 'turn',
-  /** The agent asks the permission Event.id, of Event.kind, for
-   * Event.toolCall, to be answered with one of Event.options. */
-  Permission: 'permission',
-  /** The permission Event.id was answered with Event.outcome, by Event.by. */
-  PermissionDone: 'permission_done',
-  /** The agent asks the user Event.questions, together as the question
-   * Event.id. */
-  Question: 'question',
-  /** The question Event.id was answered with Event.answers, by Event.by; no
-   * answers when it was skipped or cancelled. */
-  QuestionDone: 'question_done',
-  /** A message sent while a turn ran, Event.message with Event.content and
-   * the page's Event.clientId, is in Event.state: QueuedState.Waiting, Taken
-   * or Cancelled. */
-  Queued: 'queued',
-  /** The chat is in Event.state now, for Event.error. */
-  State: 'state',
-  /** The chat as it is now, in Event.chat: once the session exists, and
-   * when the host changed what a Chat states. */
-  Info: 'info',
-  /** Something of the session that is no session update, in Event.method
-   * (an extension method, "_<product slug>/<name>", as agentproto's
-   * noticeMethod makes them) and Event.params. */
-  Notice: 'notice',
-  /** The answer to the Command Event.id, with Event.error when it was
-   * refused. Acks have no sequence number and are not stored. */
-  Ack: 'ack',
-  /** The chat's log was rewound/truncated to Event.seq; live clients reload
-   * from the truncated head. Never stored. */
-  Reset: 'reset',
-} as const;
-export type EventType = (typeof EventType)[keyof typeof EventType];
-
 /** The states of an EventType.Turn. */
 export const TurnState = {
   Start: 'start',
   End: 'end',
   Error: 'error',
-} as const;
-
-/** The states of an EventType.Queued. */
-export const QueuedState = {
-  /** The message waits for the turn to take it. */
-  Waiting: 'queued',
-  /** The agent took the message, into the running turn or as the next one. */
-  Taken: 'taken',
-  /** The message was withdrawn (CommandOp.CancelQueued, CommandOp.Cancel)
-   * and never reached the agent. */
-  Cancelled: 'cancelled',
-} as const;
-
-/** The kinds of a permission (Event.kind). */
-export const PermissionKind = {
-  /** A tool call of another kind. */
-  Tool: 'tool',
-  /** A command to run. */
-  Command: 'command',
-  /** A change of files. */
-  File: 'file',
-  /** The approval of a plan; its options name the mode to go on in (the
-   * chat adapters' plan option prefix). */
-  Plan: 'plan',
-  /** A tool of an MCP server. */
-  MCP: 'mcp',
-  /** Anything else. */
-  Other: 'other',
 } as const;
 
 /** Who answered a permission or a question (Event.by). */
@@ -1104,59 +659,6 @@ export interface Event {
   params?: unknown;
 }
 
-/** The kinds of a PermissionOption. */
-export const OptionKind = {
-  AllowOnce: 'allow_once',
-  AllowAlways: 'allow_always',
-  RejectOnce: 'reject_once',
-  RejectAlways: 'reject_always',
-} as const;
-
-/** An answer a user may give to a permission. */
-export interface PermissionOption {
-  optionId: string;
-  name: string;
-  /** OptionKind.AllowOnce, AllowAlways, RejectOnce or RejectAlways. */
-  kind: string;
-}
-
-/** The outcomes of a permission (Outcome.outcome). */
-export const OutcomeKind = {
-  Selected: 'selected',
-  Cancelled: 'cancelled',
-} as const;
-
-/** How a permission was answered. */
-export interface Outcome {
-  outcome: string;
-  optionId?: string;
-}
-
-/** One question of an EventType.Question. */
-export interface Question {
-  id: string;
-  /** A short label of the question (a chip, a tab). */
-  header?: string;
-  question: string;
-  /** More than one option may be chosen. */
-  multiSelect?: boolean;
-  /** An answer of the user's own words may be given. */
-  allowOther?: boolean;
-  /** The answer is not to be shown as typed (a password). */
-  secret?: boolean;
-  /** The user may submit without answering this question. */
-  optional?: boolean;
-  options?: QuestionOption[];
-}
-
-/** An answer to choose. Answers name options by label. */
-export interface QuestionOption {
-  label: string;
-  description?: string;
-  /** What choosing it would look like (Markdown). */
-  preview?: string;
-}
-
 /** A line a client sends while attached. id is the client's, and comes
  * back in the command's ack. */
 export interface Command {
@@ -1197,74 +699,9 @@ export interface Command {
   restoreFiles?: boolean;
   /** CommandOp.Compact: optional compaction guidance. */
   instructions?: string;
-}
-
-/** The codes of a ChatError. */
-export const Code = {
-  /** The request, the command or the chat's directory is not what the
-   * protocol asks for. */
-  BadRequest: 'bad_request',
-  /** The host has no such chat. */
-  UnknownChat: 'unknown_chat',
-  /** The host keeps as many chats as its settings allow and none can go. */
-  TooMany: 'too_many',
-  /** A turn runs, the chat still starts, or a chat works or waits
-   * (Op.Shutdown). */
-  Busy: 'busy',
-  /** Too many session listings or model probes run at once. */
-  ProbeBusy: 'probe_busy',
-  /** The agent's program, the session, the permission or the question is
-   * not there. */
-  NotFound: 'not_found',
-  /** The agent did not start or made no session. */
-  StartFailed: 'start_failed',
-  /** The agent speaks another version of its protocol. */
-  Protocol: 'protocol',
-  /** The agent wants the user to sign in first. */
-  AuthRequired: 'auth_required',
-  /** The agent lacks the capability. */
-  Unsupported: 'unsupported',
-  /** A line longer than MAX_LINE, a prompt over MAX_PROMPT or an image over
-   * MAX_IMAGE. */
-  TooLarge: 'too_large',
-  /** The chat's agent is gone. */
-  Ended: 'ended',
-  /** The agent answered with an error, or not at all. */
-  Failed: 'failed',
-  /** Another process of the agent (a terminal's) runs the session; two
-   * processes do not write one session. */
-  InTerminal: 'in_terminal',
-  /** The chat's session went on in a terminal (CommandOp.Handoff) and the
-   * command needs its agent process. */
-  HandedOff: 'handed_off',
-  /** The chat has no agent process (State.Sleeping, State.Closed) and the
-   * command needs one; a prompt resumes it. */
-  Sleeping: 'sleeping',
-  /** The machine's settings do not allow it: full access while
-   * HostSettings.allowFull is off. */
-  NotAllowed: 'not_allowed',
-  /** Op.Trust of a directory that may not be trusted (see Op.Trust). */
-  UnsafeFolder: 'unsafe_folder',
-  /** The agent's adapter runs on a library the machine does not have and
-   * could not get (Claude Code's adapter: Anthropic's
-   * Agent SDK, fetched on use). */
-  SdkUnavailable: 'sdk_unavailable',
-} as const;
-
-/** Why a request, a command, a turn or a chat failed. message is for logs and for a reader who wants the detail;
- * programs go by code. */
-export interface ChatError {
-  code: string;
-  message: string;
-  /** The end of what the agent wrote to its standard error, at most
-   * MAX_STDERR bytes, for a chat or a turn that failed. It may tell what the
-   * agent's environment holds: the host never stores it. It is on the chat's
-   * error while the host runs, and on the events that carry an error
-   * (EventType.State, EventType.Turn) and the Chat of an EventType.Info as
-   * they are sent live; replayed, they have none. A client that shows a chat
-   * to a reader who may not change it leaves it out (redactedChat,
-   * redactedEvent). */
-  stderr?: string;
+  /** Hub-authoritative managed config state for wake-capable commands
+   * (Prompt, SetConfig, Compact, Rewind). */
+  managed?: ManagedConfigState;
 }
 
 /** A ChatError as text: "<code>: <message>". */
@@ -1297,16 +734,14 @@ export function withoutStderr(e: ChatError | undefined): ChatError | undefined {
   return { code: e.code, message: e.message };
 }
 
-/** A copy of the chat without what only a reader who may change it sees:
- * its error's stderr. */
+/** A chat without the agent's transient stderr. */
 export function redactedChat(c: Chat): Chat {
   const r = { ...c };
   if (c.error) r.error = withoutStderr(c.error);
   return r;
 }
 
-/** A copy of the event without what only a reader who may change the chat
- * sees: the stderr of its error and of its chat's. */
+/** Omit transient stderr when fitting an event into a bounded frame. */
 export function redactedEvent(ev: Event): Event {
   const r = { ...ev };
   if (ev.error) r.error = withoutStderr(ev.error);

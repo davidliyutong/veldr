@@ -4,9 +4,11 @@
 // VSIX the hub's executable embeds; scripts/build.sh).
 //
 //   bun backend/scripts/zipnorm.ts FILE
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import yauzl from 'yauzl';
+import { readFileSync } from 'node:fs';
+import { buffer } from 'node:stream/consumers';
+import { fromBufferPromise } from 'yauzl';
 import { ZipFile } from 'yazl';
+import { runScriptMain, writeFileAtomic } from './script-utils.ts';
 
 /** The time every entry gets: the DOS date's epoch, whatever the time zone. */
 const EPOCH = new Date(1980, 0, 1, 0, 0, 0);
@@ -19,35 +21,24 @@ interface Entry {
 }
 
 /** The entries of the zip archive zip, decompressed. */
-function read(zip: Buffer): Promise<Entry[]> {
-  return new Promise((resolve, reject) => {
-    yauzl.fromBuffer(zip, { lazyEntries: true }, (err, z) => {
-      if (err || !z) return reject(err ?? new Error('not a zip archive'));
-      const out: Entry[] = [];
-      z.on('error', reject);
-      z.on('end', () => resolve(out));
-      z.on('entry', (e: yauzl.Entry) => {
-        // Unix modes are kept; others' files are plain files.
-        const unix = e.versionMadeBy >> 8 === 3 && e.externalFileAttributes >>> 16 !== 0;
-        const mode = unix ? e.externalFileAttributes >>> 16 : e.fileName.endsWith('/') ? 0o40755 : 0o100644;
-        if (e.fileName.endsWith('/')) {
-          out.push({ name: e.fileName, compressed: false, mode, body: Buffer.alloc(0) });
-          return z.readEntry();
-        }
-        z.openReadStream(e, (err2, s) => {
-          if (err2 || !s) return reject(err2 ?? new Error(`${e.fileName}: unreadable`));
-          const chunks: Buffer[] = [];
-          s.on('data', (c: Buffer) => chunks.push(c));
-          s.on('error', reject);
-          s.on('end', () => {
-            out.push({ name: e.fileName, compressed: e.compressionMethod !== 0, mode, body: Buffer.concat(chunks) });
-            z.readEntry();
-          });
-        });
+async function read(bytes: Buffer): Promise<Entry[]> {
+  const zip = await fromBufferPromise(bytes);
+  const entries: Entry[] = [];
+  try {
+    for await (const e of zip.eachEntry()) {
+      const directory = e.fileName.endsWith('/');
+      const unix = e.versionMadeBy >> 8 === 3 && e.externalFileAttributes >>> 16 !== 0;
+      entries.push({
+        name: e.fileName,
+        mode: unix ? e.externalFileAttributes >>> 16 : directory ? 0o40755 : 0o100644,
+        compressed: !directory && e.compressionMethod !== 0,
+        body: directory ? Buffer.alloc(0) : await buffer(await zip.openReadStreamPromise(e)),
       });
-      z.readEntry();
-    });
-  });
+    }
+    return entries;
+  } finally {
+    zip.close();
+  }
 }
 
 /** entries as a zip archive in the order given. */
@@ -59,12 +50,7 @@ function write(entries: Entry[]): Promise<Buffer> {
     else z.addBuffer(e.body, e.name, { ...o, compress: e.compressed });
   }
   z.end();
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    z.outputStream.on('data', (c: Buffer) => chunks.push(c));
-    z.outputStream.on('error', reject);
-    z.outputStream.on('end', () => resolve(Buffer.concat(chunks)));
-  });
+  return buffer(z.outputStream);
 }
 
 /** The archive zip normalized. */
@@ -80,17 +66,11 @@ if (import.meta.main) {
     console.error('usage: bun backend/scripts/zipnorm.ts FILE');
     process.exit(2);
   }
-  try {
-    const out = await normalize(readFileSync(file));
-    const tmp = `${file}.${process.pid}.tmp`;
-    try {
-      writeFileSync(tmp, out, { mode: 0o644 });
-      renameSync(tmp, file);
-    } finally {
-      rmSync(tmp, { force: true });
-    }
-  } catch (e) {
-    console.error(`zipnorm: ${(e as Error).message}`);
-    process.exit(1);
-  }
+  await runScriptMain(
+    async () => {
+      const out = await normalize(readFileSync(file));
+      writeFileAtomic(file, out, 0o644);
+    },
+    { prefix: 'zipnorm' },
+  );
 }

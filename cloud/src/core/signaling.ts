@@ -7,12 +7,12 @@ import {
   type SignalingRole,
   type TurnCredentials,
 } from '../types';
-import { hmacBase64, randomId, randomToken, sha256Hex, timingSafeEqualString } from './crypto';
+import { hmacBase64, randomId, randomToken, sha256Hex } from './crypto';
 import { getDeviceById } from './devices';
-import { getHubById } from './directory';
+import { getHubById, requireOwnedHub } from './directory';
 import { assertCloudSessionAuthorized, issueSessionLease, MAX_LEASE_TTL_MS } from './leases';
 import { assertRateLimit, resolveRateLimits } from './rateLimit';
-import { getUserById } from './users';
+import { requireActiveUserById } from './users';
 
 export const DEFAULT_TICKET_TTL_MS = 60_000;
 export const MAX_TICKET_TTL_MS = 120_000;
@@ -302,23 +302,6 @@ async function resolveIceCredentials(
 }
 
 /**
- * Verifies a TURN REST API username/credential pair (useful for TURN server checks and tests).
- */
-export async function verifyTurnCredentials(
-  config: CloudConfig,
-  input: { username: string; credential: string; now: number },
-): Promise<boolean> {
-  if (!config.turnSharedSecret) return false;
-  const colonIdx = input.username.indexOf(':');
-  if (colonIdx <= 0) return false;
-  const expSec = Number(input.username.slice(0, colonIdx));
-  if (!Number.isFinite(expSec) || expSec <= Math.floor(input.now / 1000)) return false;
-  const alg = config.turnHmacAlgorithm ?? 'SHA-1';
-  const expected = await hmacBase64(config.turnSharedSecret, input.username, alg);
-  return timingSafeEqualString(expected, input.credential);
-}
-
-/**
  * Issues a single-use signaling WebSocket connection ticket plus short-lived TURN credentials.
  * For client connections, enforces device non-revocation, Hub publication, and issues a <=5 min lease.
  */
@@ -328,6 +311,7 @@ export async function issueSignalingTicket(
     accountId: string;
     hubId: string;
     role: SignalingRole;
+    registrationId?: string;
     deviceId?: string | null;
     requirePairing?: boolean;
     leaseTtlMs?: number;
@@ -378,14 +362,8 @@ export async function issueSignalingTicket(
       requirePairing: input.requirePairing,
     });
   } else {
-    const user = await getUserById(ctx.db, input.accountId);
-    if (!user || user.status !== 'active') {
-      throw new CloudError(403, 'account_disabled', 'Account is disabled');
-    }
-    const hub = await getHubById(ctx.db, input.hubId);
-    if (!hub || hub.accountId !== input.accountId) {
-      throw new CloudError(404, 'hub_not_found', 'Hub not found');
-    }
+    await requireActiveUserById(ctx.db, input.accountId);
+    const hub = await requireOwnedHub(ctx.db, input.accountId, input.hubId);
     if (!hub.published) {
       throw new CloudError(403, 'hub_unpublished', 'Hub must be published before connecting to cloud signaling');
     }
@@ -397,12 +375,28 @@ export async function issueSignalingTicket(
   const ticketTtlMs = Math.min(ctx.config.ticketTtlMs ?? DEFAULT_TICKET_TTL_MS, MAX_TICKET_TTL_MS);
   const expiresAt = now + ticketTtlMs;
 
-  await ctx.db.run(
+  const issued = await ctx.db.run(
     `INSERT INTO signaling_tickets (
        id, ticket_hash, account_id, hub_id, device_id, role, lease_id, expires_at, redeemed_at, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-    [ticketId, ticketHash, input.accountId, input.hubId, deviceId, input.role, leaseBundle?.lease.id ?? null, expiresAt, now],
+     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?
+       WHERE ? IS NULL OR EXISTS (SELECT 1 FROM hub_registrations r JOIN hub_directory h ON h.hub_id=r.hub_id
+         WHERE r.id=? AND r.hub_id=? AND h.published=1)`,
+    [
+      ticketId,
+      ticketHash,
+      input.accountId,
+      input.hubId,
+      deviceId,
+      input.role,
+      leaseBundle?.lease.id ?? null,
+      expiresAt,
+      now,
+      input.registrationId ?? null,
+      input.registrationId ?? null,
+      input.hubId,
+    ],
   );
+  if (!issued.changes) throw new CloudError(401, 'registration_revoked', 'Hub registration is inactive');
 
   const turn: TurnCredentials = await resolveIceCredentials(ctx, {
     subject: deviceId ? `${input.hubId}:${deviceId}` : `${input.hubId}:hub`,
@@ -438,10 +432,7 @@ export async function issueTurnCredentialsForAccount(
       deviceId: input.deviceId,
     });
   } else {
-    const hub = await getHubById(ctx.db, input.hubId);
-    if (!hub || hub.accountId !== input.accountId) {
-      throw new CloudError(404, 'hub_not_found', 'Hub not found');
-    }
+    const hub = await requireOwnedHub(ctx.db, input.accountId, input.hubId);
     if (!hub.published) {
       throw new CloudError(403, 'hub_unpublished', 'Hub is not published');
     }

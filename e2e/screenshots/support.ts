@@ -5,7 +5,7 @@ import type { CapturedChildView, Desktop } from '../harness/desktop';
 import type { Instance } from '../harness/instance';
 import { ALIAS } from '../harness/sshd';
 import type { TermClient } from '../harness/term';
-import { terminalOfPane } from '../harness/ui';
+import { renameLocalMachine, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 import { costReport, metrics, processes, sourceFiles, usageSnapshot } from './demo';
 import { HEIGHT, imagePath, type Locale, type SceneName, WIDTH } from './manifest';
@@ -21,12 +21,15 @@ export async function seedWorkspace(home: { work: string }) {
 /** Prepares the demo Hub machine label and dark/opaque English UI settings on
  * the Electron desktop's local built-in Hub, verifying exact 2000×1141 @1x. */
 export async function prepare(page: Page, instance: Instance) {
-  await instance.api('PUT', '/api/m/local/label', { label: 'workstation' });
+  await renameLocalMachine(instance, 'workstation');
   await page.evaluate(async () => {
     const setUi = async (key: string, value: unknown) => {
       const r = await fetch('/api/ui/settings', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Settings-Defs-Rev': String((await (await fetch('/api/ui/settings')).json()).defsRev),
+        },
         body: JSON.stringify({ key, value, machine: '' }),
       });
       if (!r.ok) throw new Error(`PUT /api/ui/settings ${key}: ${r.status} ${await r.text()}`);
@@ -157,7 +160,7 @@ export async function installMonitorData(page: Page) {
 /** The usage panel's data, dated around demo.ts's day: for an app on the
  * demo clock (appOptions.fixedTime). */
 export async function installUsageData(page: Page, instance: Instance) {
-  await instance.api('PUT', '/api/settings', { key: 'usage.refresh', value: 'manual' });
+  await instance.api('PUT', '/api/backend/settings', { key: 'usage.refresh', value: 'manual' });
   await installJsonFetchMock(page, [
     { pattern: '^/api/p/usage$', body: usageSnapshot },
     { pattern: '^/api/p/usage/cost$', body: costReport },

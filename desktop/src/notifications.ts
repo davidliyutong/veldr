@@ -4,16 +4,13 @@
 import {
   CONTRACT_LIMITS,
   decodeNotificationOptions,
-  decodeNotificationTarget,
   type DesktopNotificationOptions,
   type NotificationTarget,
-} from '../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 
 export const MAX_NOTIFY_TITLE = CONTRACT_LIMITS.maxNotifyTitle;
 export const MAX_NOTIFY_BODY = CONTRACT_LIMITS.maxNotifyBody;
 export const MAX_NOTIFY_TAG = CONTRACT_LIMITS.maxNotifyTag;
-export const MAX_NOTIFY_ID = CONTRACT_LIMITS.maxNotifyId;
-export const MAX_NOTIFY_AGENT = CONTRACT_LIMITS.maxNotifyAgent;
 export const MAX_ACTIVE_NOTIFICATIONS = 100;
 export const MAX_BADGE_COUNT = CONTRACT_LIMITS.maxBadgeCount;
 
@@ -28,11 +25,6 @@ export function sanitizeTag(v: unknown, max = MAX_NOTIFY_TAG): string | undefine
   if (typeof v !== 'string' || !v || v.length > max) return undefined;
   if (/[\u0000-\u001f\u007f-\u009f]/.test(v)) return undefined;
   return v;
-}
-
-/** Validates and copies a notification click target; returns undefined for anything malformed. */
-export function parseNotificationTarget(v: unknown): NotificationTarget | undefined {
-  return decodeNotificationTarget(v);
 }
 
 /** Validates and normalizes notification options into a fresh plain object. */

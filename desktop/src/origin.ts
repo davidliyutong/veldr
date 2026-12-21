@@ -19,13 +19,12 @@ export const HUB_DIR_PREFIX = 'hub-';
 export const CODE_PARTITION_PREFIX = 'persist:code-';
 
 /** RFC 1123 lowercase DNS label (1..63 chars, alphanumeric + interior hyphens). */
-export const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const DNS_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+export const DNS_LABEL_RE = new RegExp(`^${DNS_LABEL}$`);
 
 const ESCAPED_APP_HOST = APP_HOST.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const REMOTE_HUB_ORIGIN_RE = new RegExp(`^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\\.hub\\.${ESCAPED_APP_HOST}$`);
-const CODE_ORIGIN_RE = new RegExp(
-  `^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\\.code\\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\\.${ESCAPED_APP_HOST}$`,
-);
+const REMOTE_HUB_ORIGIN_RE = new RegExp(`^https://(${DNS_LABEL})\\.hub\\.${ESCAPED_APP_HOST}$`);
+const CODE_ORIGIN_RE = new RegExp(`^https://(${DNS_LABEL})\\.code\\.(${DNS_LABEL})\\.${ESCAPED_APP_HOST}$`);
 
 export interface ParsedRemoteHubOrigin {
   readonly hubId: string;
@@ -41,11 +40,6 @@ export function parseRemoteHubOrigin(origin: string): ParsedRemoteHubOrigin | un
 /** Whether `origin` is a valid remote hub window origin for this app. */
 export function isRemoteHubOrigin(origin: string): boolean {
   return parseRemoteHubOrigin(origin) !== undefined;
-}
-
-/** Whether `origin` is either the local app origin or a valid remote hub origin. */
-export function isAppOrRemoteHubOrigin(origin: string): boolean {
-  return origin === APP_ORIGIN || isRemoteHubOrigin(origin);
 }
 
 /** Builds the remote hub window host `<hubId>.hub.<slug>.localhost`. */

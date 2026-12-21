@@ -1,27 +1,15 @@
-// The browser control channels of paired remote hubs (docs/features/48):
-// once the app's hublink session to a hub is up (RemoteHubManager's
-// onConnected), it opens one channel to that hub's BROWSER_CONTROL_PATH over
-// the session and attaches it to DesktopBrowserBridge as that hub, which
-// then reaches only the browser views of that hub's windows. The hub sends
-// its `read_browser` / `browser_act` / takeover calls on it, the app answers
-// them and pushes its takeover events (DesktopControlMessage of
-// backend/hosts/desktop/bridge.ts, whose desktopControlOverChannel is the
-// hub's side).
-//
-// Only a hub whose hello offers BROWSER_CONTROL_CAPABILITY gets one (an
-// earlier hub has no such route). One channel per hub, owned by its
-// session: it closes, and the hub is detached, when the session goes
-// (disconnect, revocation, removal) or the hub closes it (a refusal: a user
-// below operate). Nothing is retried until the next session.
-import type { ChannelClient, DesktopControlMessage, DesktopRpcRequest } from '../../backend/hosts/desktop/bridge';
-import type { HublinkSession } from '../../backend/shared/proto/hublink/index';
+// Browser control is bound to one hub session. Disconnecting that session
+// detaches the bridge and only the next session can reconnect it.
+import type { DesktopControlMessage, DesktopRpcRequest } from '../../backend/hosts/desktop/control';
+import type { ChannelClient } from '../../backend/shared/proto/hublink/bridge';
+import { BROWSER_CONTROL_CAPABILITY, type HublinkSession } from '../../backend/shared/proto/hublink/index';
 import type { DesktopBrowserBridge } from './hubBridge';
 import { openHublinkChannel } from './remoteRouter';
 
-/** The hub's route a paired desktop attaches its browser to (backend/features/collab/hub.ts). */
+/** The hub's route a paired desktop attaches its browser to (plugins/collab/hub/index.ts). */
 export const BROWSER_CONTROL_PATH = '/api/p/collab/desktop';
 /** The hello capability of a hub that serves it (backend/kernel/hublink/server.ts). */
-export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
+export { BROWSER_CONTROL_CAPABILITY };
 
 /** The largest call the app takes from a hub: calls carry a view id, an
  * action and its few parameters. */

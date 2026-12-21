@@ -1,0 +1,58 @@
+{
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/api/p/deps/check",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/deps/doctor",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/deps/override",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/deps/override/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/deps/status",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [],
+    "out": []
+  },
+  "errorCodes": [
+    "bad_request",
+    "cancelled",
+    "channel_pinned",
+    "confirmation_required",
+    "invalid_tarball",
+    "manifest_bad_signature",
+    "manifest_cache_invalid",
+    "manifest_downgrade",
+    "manifest_expired",
+    "manifest_fetch_failed",
+    "manifest_invalid_json",
+    "manifest_invalid_schema",
+    "manifest_redirect_refused",
+    "manifest_too_large",
+    "manifest_untrusted",
+    "manifest_url_refused",
+    "offline",
+    "overrides_changed",
+    "overrides_invalid",
+    "registry_fetch_failed"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

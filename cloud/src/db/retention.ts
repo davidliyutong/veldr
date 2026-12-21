@@ -13,6 +13,7 @@ export async function pruneExpiredRecords(db: SqlDatabase, now: number): Promise
       sql: 'DELETE FROM sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)',
       params: [now, cutoffRevoked],
     },
+    { sql: 'DELETE FROM hub_sessions WHERE expires_at <= ?', params: [now] },
     { sql: 'DELETE FROM device_codes WHERE expires_at <= ?', params: [now] },
     { sql: 'DELETE FROM pairing_sessions WHERE expires_at <= ? AND status != ?', params: [now, 'confirmed'] },
     { sql: 'DELETE FROM session_leases WHERE expires_at <= ?', params: [now] },

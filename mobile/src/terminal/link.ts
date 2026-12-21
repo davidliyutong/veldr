@@ -1,4 +1,4 @@
-// The terminal view's stream (web/src/vt/pane.ts TermLink) over the phone's
+// The terminal view's stream (packages/terminal/src/vt/pane.ts TermLink) over the phone's
 // operation set: an attach is `terminal.subscribe`, the output comes as the
 // operations' events (`terminal.attached`, then `terminal.output`), what was
 // drawn is acknowledged with `terminal.ack`, the emulator's own answers to the
@@ -10,10 +10,10 @@
 // A session that ends ends every stream as `disconnected`, as the Hub's
 // channel would; the view attaches again when one is back, or when the
 // machine's terminal core is ready again (onConnection).
-import type { AttachOptions, StreamHandler } from '../../../web/src/term/connection.ts';
-import { TermError } from '../../../web/src/term/protocol.ts';
-import type { TermLink } from '../../../web/src/vt/pane/types.ts';
-import type { MobileOpsClient, MobileWireEvent } from '../ops/index.ts';
+import type { AttachOptions, StreamHandler } from '@workspace/terminal/connection';
+import { TermError, isSyncKind, type Display } from '@workspace/terminal/protocol';
+import type { TermLink } from '@workspace/terminal/vt/pane';
+import { terminalPayload, type MobileOpsClient, type MobileWireEvent } from '../ops/index.ts';
 
 /** What one write carries at most: a large paste goes in parts, each of
  * which the terminal queue takes (ops/client.ts). */
@@ -39,6 +39,7 @@ function quietly(run: () => { readonly promise: Promise<unknown> }): void {
 
 export class PhoneTermLink implements TermLink {
   private readonly ops: MobileOpsClient;
+  private lifetime = Symbol();
   private readonly streams = new Map<number, Bound>();
   /** Views whose attach has not been answered, by terminal. */
   private readonly pending = new Map<string, Bound>();
@@ -72,12 +73,21 @@ export class PhoneTermLink implements TermLink {
   }
 
   attach(o: AttachOptions, handler: StreamHandler): Promise<number> {
+    const lifetime = this.lifetime;
     const k = key(o.machine, o.terminal);
     const bound: Bound = { m: o.machine, terminal: o.terminal, handler };
     this.pending.set(k, bound);
     let reply;
     try {
-      reply = this.ops.subscribeTerminal(o.machine, o.terminal, { cols: o.cols, rows: o.rows, history: o.history ?? 0 }).promise;
+      reply = this.ops.call('terminal.subscribe', {
+        machineId: o.machine,
+        terminal: o.terminal,
+        cols: o.cols,
+        rows: o.rows,
+        history: o.history ?? 0,
+        ...(o.sync ? { sync: o.sync } : {}),
+        ...(o.display ? { display: o.display } : {}),
+      }).promise;
     } catch (err) {
       this.pending.delete(k);
       return Promise.reject(new TermError('busy', err instanceof Error ? err.message : String(err)));
@@ -85,11 +95,14 @@ export class PhoneTermLink implements TermLink {
     return reply.then(
       (r) => {
         if (this.pending.get(k) === bound) this.pending.delete(k);
+        if (lifetime !== this.lifetime) throw new TermError('disconnected');
         if (!r.ok) throw new TermError(r.error ?? 'unavailable');
         const s = (r.result as { stream?: unknown } | undefined)?.stream;
         if (typeof s !== 'number') throw new TermError('protocol');
         // Bound when the answer came (terminal.attached), unless it was not told.
-        if (!this.streams.has(s)) this.streams.set(s, bound);
+        const owner = this.streams.get(s);
+        if (owner && owner !== bound) throw new TermError('disconnected');
+        if (!owner) this.streams.set(s, bound);
         return s;
       },
       (err: unknown) => {
@@ -106,12 +119,14 @@ export class PhoneTermLink implements TermLink {
       if (!automatic) this.onInputError?.('not_connected');
       return;
     }
-    if (automatic) return quietly(() => this.ops.answerTerminal(b.m, b.terminal, stream, data));
+    if (automatic) {
+      return quietly(() => this.ops.call('terminal.answer', { machineId: b.m, terminal: b.terminal, s: stream, ...terminalPayload(data) }));
+    }
     for (let i = 0; i < data.length; i += INPUT_CHUNK) {
       const part = data.length > INPUT_CHUNK ? data.slice(i, i + INPUT_CHUNK) : data;
       try {
         void this.ops
-          .sendTerminalInput(b.m, b.terminal, part)
+          .call('terminal.input', { machineId: b.m, terminal: b.terminal, ...terminalPayload(part) })
           .promise.then((r) => {
             if (!r.ok) this.onInputError?.(r.error);
           })
@@ -126,12 +141,17 @@ export class PhoneTermLink implements TermLink {
 
   ack(stream: number, count: number): void {
     const b = this.streams.get(stream);
-    if (b && count > 0) quietly(() => this.ops.ackTerminal(b.m, b.terminal, stream, count));
+    if (b && count > 0) quietly(() => this.ops.call('terminal.ack', { machineId: b.m, terminal: b.terminal, s: stream, n: count }));
+  }
+
+  facts(stream: number, display: Display): void {
+    const b = this.streams.get(stream);
+    if (b) quietly(() => this.ops.call('terminal.facts', { machineId: b.m, terminal: b.terminal, s: stream, display }));
   }
 
   resize(stream: number, cols: number, rows: number): void {
     const b = this.streams.get(stream);
-    if (b) quietly(() => this.ops.resizeTerminal(b.m, b.terminal, cols, rows));
+    if (b) quietly(() => this.ops.call('terminal.resize', { machineId: b.m, terminal: b.terminal, cols, rows }));
   }
 
   /** The phone's page shown is its focus: the attach tells the Hub so, and
@@ -142,11 +162,12 @@ export class PhoneTermLink implements TermLink {
     const b = this.streams.get(stream);
     if (!b) return;
     this.streams.delete(stream);
-    quietly(() => this.ops.unsubscribeTerminal(b.m, b.terminal));
+    quietly(() => this.ops.call('terminal.unsubscribe', { machineId: b.m, terminal: b.terminal }));
   }
 
   /** Stops listening; the streams' views are disposed of by their owner. */
   dispose(): void {
+    this.lifetime = Symbol();
     for (const off of this.off.splice(0)) off();
     this.streams.clear();
     this.pending.clear();
@@ -163,10 +184,15 @@ export class PhoneTermLink implements TermLink {
         if (!bound) return;
         this.pending.delete(k);
         this.streams.set(d.s, bound);
+        if (typeof d.epoch === 'string') bound.handler.synchronized?.(d.epoch);
         return;
       }
       case 'terminal.output':
-        if (typeof d.s === 'number' && ArrayBuffer.isView(d.data)) this.streams.get(d.s)?.handler.output(d.data as Uint8Array);
+        if (typeof d.s === 'number' && ArrayBuffer.isView(d.data)) {
+          const handler = this.streams.get(d.s)?.handler;
+          if (typeof d.kind === 'number' && isSyncKind(d.kind)) handler?.output(d.data as Uint8Array, d.kind);
+          else handler?.output(d.data as Uint8Array);
+        }
         return;
       case 'terminal.resize':
         if (typeof d.s === 'number' && typeof d.cols === 'number' && typeof d.rows === 'number')
@@ -195,6 +221,7 @@ export class PhoneTermLink implements TermLink {
 
   /** The session ended: every stream with it. */
   private lost(): void {
+    this.lifetime = Symbol();
     const ended = [...this.streams.values()];
     this.streams.clear();
     this.pending.clear();

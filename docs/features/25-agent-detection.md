@@ -10,11 +10,11 @@ The terminal core ([21](21-terminal-core.md)) knows only what a program reports 
 
 ### herdr's rules, unchanged, with amendments beside them
 
-herdr's manifests are embedded exactly as herdr ships them ([licenses/herdr-detect](../../licenses/herdr-detect/README.md)), so a newer herdr's files replace them as they are; rules of our own, or herdr's converted, were rejected because herdr's follow each agent's releases. Screens herdr's rules do not know get amendments in the same format (`backend/features/agents/machine/detect/amendments`), whose rules are added after those of herdr's manifest of the same id. herdr's timing carries over too: working→idle is confirmed by repeated reads, since a spinner between two frames reads as idle. The expressions run as RE2 (re2js, linear time), so no rule can stall the node.
+herdr's manifests are embedded exactly as herdr ships them ([licenses/herdr-detect](../../licenses/herdr-detect/README.md)), so a newer herdr's files replace them as they are; rules of our own, or herdr's converted, were rejected because herdr's follow each agent's releases. Screens herdr's rules do not know get amendments in the same format (`plugins/agents/machine/detect/amendments`), whose rules are added after those of herdr's manifest of the same id. herdr's timing carries over too: working→idle is confirmed by repeated reads, since a spinner between two frames reads as idle. The expressions run as RE2 (re2js, linear time), so no rule can stall the node.
 
 ### A program's own report first
 
-A program's own OSC 7501 status applies at once and suspends screen reads for that agent.
+A program's OSC 7501 report takes precedence over screen-derived status. Identifying a conversation can still require the visible screen.
 
 ### Detection runs next to the terminal core
 
@@ -30,13 +30,15 @@ A client's focus on the terminal turns `done` into `idle`, as herdr does. Markin
 
 ### The end of detection is not news
 
-When detection ends (its stream or connection lost, the sessions switched, the hub no longer following the machine), nobody is told anything: what the hub knows of each agent stands, unconfirmed, and the next detection settles it, telling only what changed. An agent is gone, and clients told so with `agent_left`, only once the next detection does not report it within a short grace, or the hub could not observe the machine for a minute. Observation ends whenever nobody follows the machine, so clients must not take its end for agents gone.
+When detection ends, the hub clears the session binding immediately. It keeps the last activity status until detection resumes or the grace period expires. An agent is gone, and clients told so with `agent_left`, only once the next detection does not report it within a short grace, or the hub could not observe the machine for a minute. Observation ends whenever nobody follows the machine, so clients must not take its end for agents gone.
 
 ### When a status began is the hub's clock
 
 `agent_status_ms` is when the hub saw the agent's status begin: the node's lines carry no time, and a node knows no more than the hub, whose detection runs only while the stream is open. An agent found again with the status clients were told of keeps its time.
 
 ## Invariants
+
+Pi identification alone cannot identify the session. A quiet process can close the file between writes, so preview needs an explicit UUID and a matching transcript header.
 
 - What herdr's manifests and the amendments parse to is pinned by `testdata/manifests.json` of the detector; after a deliberate change, regenerate it as [AGENTS.md](../../AGENTS.md) describes and review the diff.
 - Hidden terminals are never read; a chat's agents report through the chat host ([37](37-agent-chats.md)).

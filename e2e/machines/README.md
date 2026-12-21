@@ -21,12 +21,21 @@ e2e/machines/machines.py clean                           # also the work directo
 
 `run-matrix` copies the script's directory into each machine, runs the script there and writes one result file per machine; without image names it takes every image this host runs natively. Everything the harness makes is under `$MACHINES_WORK`. It stops what it started when it exits, except what `up` leaves running, which stops itself after `$MACHINES_TTL`. `ssh` passes its standard input through, so give it `</dev/null` in a script unless you pipe something in.
 
+## Packaged terminal migration
+
+On macOS or Linux, use the Stage 1 executable for the current host with both terminal helpers embedded. Each run creates a private temporary home and a random `e2e-` instance. The launcher accepts only the executable path. The Linux archive check runs the same exercise on its verified member before upload.
+
+```sh
+bun --no-env-file --no-install e2e/machines/payloads/machine-node/driver.ts --transition /path/to/machine-executable
+```
+
 ## On a remote KVM or GPU host
 
-`machines.py remote` uploads the harness and the payload to a Linux host, runs `run-matrix` there with a persistent image cache, brings the results back and removes its run directory. Give it an SSH alias, or `-` for `LINUX_TEST_HOST` of the root `.env` ([`.env.example`](../../.env.example)):
+`machines.py remote` uploads the harness and the payload to a Linux host, runs `run-matrix` there with a persistent image cache and a separate VM and container prefix for each disposable run, brings the results back and removes its run directory. Give it an SSH alias, or `-` for `LINUX_TEST_HOST` of the root `.env` ([`.env.example`](../../.env.example)):
 
 ```sh
 e2e/machines/payloads/machine-node/build.sh
+e2e/machines/machines.py remote - e2e/machines/payloads/ripgrep/run.sh docker-debian-12-rg13
 e2e/machines/machines.py remote - e2e/machines/payloads/machine-node/run.sh vm-centos-7 vm-ubuntu-18.04 docker-centos-7 -j 3
 make test-remote SUITE=doctor                            # the repository's own suites on LINUX_TEST_HOST
 ```
@@ -51,7 +60,7 @@ With `WINVM_GCE_PROJECT`, `WINVM_GCE_ZONE` and `WINVM_GCE_INSTANCE` in `.env` an
 
 - **No external address**, since an organization may forbid one and none is needed: downloads leave through a Cloud NAT, and ssh and RDP come only through IAP, with a firewall rule refusing everyone else.
 - **Every step of the startup script checks for itself**, so a step added later reaches a prepared host at its next boot; `gce update-script` sends a changed script.
-- **Cost**: `make test-win` starts the host when stopped and stops it afterwards (`--keep` leaves it running), a host left running stops itself after `WINVM_GCE_MAX_RUN`, and a stopped host bills only its disk. `gce delete` removes the host, its firewall rules and the NAT it made; its key and ssh block stay.
+- **Cost**: `make test-win` starts the host when stopped and stops it even if preparation or SSH fails after startup (`--keep` leaves it running), a host left running stops itself after `WINVM_GCE_MAX_RUN`, and a stopped host bills only its disk. `gce delete` removes the host, its firewall rules and the NAT it made; its key and ssh block stay.
 
 ## Adding an image
 

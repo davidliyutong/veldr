@@ -7,7 +7,7 @@
 // elsewhere; nothing when there is none.
 import type { ReactNode } from 'react';
 import { ChevronLeft, MoreHorizontal } from 'lucide-react';
-import { IconButton } from '../../../web/src/ui/IconButton.tsx';
+import { IconButton } from '@workspace/ui/IconButton';
 import { t } from '../i18n/index.ts';
 import './appBar.css';
 
@@ -42,7 +42,7 @@ export function AppBar({
 
 /** Back to where the user came from. */
 export function BackButton({ onBack, label }: { readonly onBack: () => void; readonly label?: string }) {
-  return <IconButton icon={<ChevronLeft aria-hidden />} label={label ?? t('nav.back')} onPress={onBack} data-back="" />;
+  return <IconButton icon={<ChevronLeft aria-hidden />} label={label ?? t('ui.back')} onPress={onBack} data-back="" />;
 }
 
 /** The "⋯" of a page: its menu. */

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ACK_MS, closeGuard, confirmAll, isCloseAnswer, parseUnsaved, type CloseGuard, type CloseGuardHost } from './closeGuard';
+import { ACK_MS, closeGuard, type CloseGuardHost } from './closeGuard';
 
 function host(confirmNative?: () => Promise<boolean>) {
   const log: string[] = [];
@@ -118,26 +118,6 @@ test('a new page (or none) cancels a quit waiting on the old one, and its fallba
   assert.deepEqual(log, ['ask', 'cancelled'], 'a reset without a question cancels nothing');
 });
 
-test('only well-formed messages count', () => {
-  for (const v of ['asking', 'close', 'stay']) assert.ok(isCloseAnswer(v));
-  for (const v of ['', 'quit', 1, null, undefined, {}]) assert.equal(isCloseAnswer(v), false);
-  assert.equal(parseUnsaved(0), 0);
-  assert.equal(parseUnsaved(12), 12);
-  for (const v of [-1, 1.5, 10001, '3', NaN, null]) assert.equal(parseUnsaved(v), undefined);
-});
-
-test('alwaysAsk asks even with zero unsaved changes so detached windows can close their tab', () => {
-  const { h, log } = host();
-  const g = closeGuard(h);
-  assert.equal(g.onClose(false, true), false);
-  assert.deepEqual(log, ['ask']);
-  g.answer('asking');
-  g.answer('close');
-  assert.deepEqual(log, ['ask', 'close']);
-  assert.equal(g.onClose(false, true), true);
-  assert.equal(g.onClose(true, true), true, 'shutdown still never waits');
-});
-
 // A hub switch replaces the window: the page is asked first, and the window
 // is never closed by the question (the switch replaces it, or nothing does).
 
@@ -250,39 +230,11 @@ test('the window closing, or its page going, while a switch asks: no switch', as
   assert.deepEqual(log, ['ask:switch', 'ask:switch'], 'a reset during a switch cancels no quit');
 });
 
-test('confirmAll asks one page at a time, those with unsaved changes first, and stops at the first that stays', async () => {
-  const pages = ['clean', 'dirty', 'dirty2'].map((name) => {
-    const { h, log } = host();
-    const g = closeGuard(h);
-    if (name !== 'clean') g.setUnsaved(1);
-    return { name, g, log };
-  });
-  const asked = () => pages.filter((p) => p.log.length > 0).map((p) => p.name);
-  const all = confirmAll(pages.map((p) => p.g));
-  await settled(all);
-  assert.deepEqual(asked(), ['dirty'], 'one question at a time, a dirty page first');
-  pages[1]!.g.answer('close');
-  await settled(all);
-  assert.deepEqual(asked(), ['dirty', 'dirty2']);
-  pages[2]!.g.answer('stay');
-  assert.equal(await all, false);
-  // Every page let go: true.
-  const again = confirmAll(pages.map((p) => p.g));
-  await settled(again);
-  pages[1]!.g.answer('close');
-  await settled(again);
-  pages[2]!.g.answer('close');
-  assert.equal(await again, true);
-  assert.equal(await confirmAll([] as CloseGuard[]), true);
-});
-
-test('a run without a person lets unsaved changes go without asking the page, except a detached window that must close its tab', async () => {
+test('a run without a person lets unsaved changes go without asking the page', async () => {
   const { h, log } = host();
   const g = closeGuard({ ...h, unattended: () => true });
   g.setUnsaved(1);
   assert.equal(await g.confirm(), true);
   assert.equal(g.onClose(), true);
   assert.deepEqual(log, []);
-  assert.equal(g.onClose(false, true), false);
-  assert.deepEqual(log, ['ask']);
 });

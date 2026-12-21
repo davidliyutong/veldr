@@ -10,6 +10,7 @@
 //     fresh verify key; stale verifiers are immediately discarded.
 //   - Never falls back to the local built-in Hub's verifyKey for a remote window.
 import { deriveSessionVerifyKey } from '../../backend/shared/proto/hublink/index';
+import { defaultRedactor } from '@workspace/redaction';
 import { APP_ORIGIN } from './origin';
 import { sendHublinkRequest, type RemoteSessionProvider } from './remoteRouter';
 import { verifier, type Verifier, type VerifyDeps } from './verify';
@@ -28,6 +29,7 @@ export interface RemoteVaultRouterOptions {
 interface CachedRemoteVerifier {
   readonly verifyKey: string;
   readonly verifier: Verifier;
+  readonly unregisterSecret: () => void;
 }
 
 /** Routes vault biometric proof / unlock / enroll IPC calls to either the local
@@ -45,21 +47,22 @@ export class RemoteVaultRouter {
     if (hubId === 'local') {
       return this.opts.localVerifier();
     }
-    const snap = this.opts.sessions.snapshot(hubId);
-    const session = snap.session;
-    if (snap.state !== 'connected' || !session || !session.encrypted || !session.handshakeHash) {
-      this.cache.delete(hubId);
+    const { state, session } = this.opts.sessions.snapshot(hubId);
+    if (state !== 'connected' || !session.encrypted || !session.handshakeHash) {
+      this.invalidate(hubId);
       return undefined;
     }
     const derivedKey = deriveSessionVerifyKey(session.handshakeHash);
     if (session.verifyKey && session.verifyKey !== derivedKey) {
-      this.cache.delete(hubId);
+      this.invalidate(hubId);
       return undefined;
     }
     const existing = this.cache.get(hubId);
     if (existing && existing.verifyKey === derivedKey) {
       return existing.verifier;
     }
+    existing?.unregisterSecret();
+    const unregisterSecret = defaultRedactor.register(derivedKey, `remote-verify-${hubId}`);
     const v = verifier(derivedKey, {
       ...this.opts.baseDeps,
       purpose: async (nonce: string) => {
@@ -73,13 +76,17 @@ export class RemoteVaultRouter {
         return res.ok ? await res.json() : undefined;
       },
     });
-    this.cache.set(hubId, { verifyKey: derivedKey, verifier: v });
+    this.cache.set(hubId, { verifyKey: derivedKey, verifier: v, unregisterSecret });
     return v;
   }
 
   /** Evicts any cached verifier for `hubId` (called on disconnect, revoke, or removal). */
   invalidate(hubId: string): void {
-    this.cache.delete(hubId);
+    const existing = this.cache.get(hubId);
+    if (existing) {
+      existing.unregisterSecret();
+      this.cache.delete(hubId);
+    }
   }
 
   async available(hubId: string): Promise<'touchid' | 'hello' | null> {

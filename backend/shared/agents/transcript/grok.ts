@@ -5,25 +5,28 @@
 //     params: { sessionId, update: { sessionUpdate: ... }, _meta?: { agentTimestampMs? } } }
 // Also handles plain update objects { sessionUpdate: ... } or { type, ... } defensively.
 // Images are replaced with imageBlock() placeholders; raw base64 is never forwarded.
-import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
-import { plain } from './claude.ts';
-import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
-import { valid } from './json.ts';
-
-const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
-const asObj = (v: unknown): Obj | null => (isObj(v) ? v : null);
-const sval = (v: unknown): string => (typeof v === 'string' ? v : '');
+import {
+  LineOut,
+  MAX_ITEMS,
+  MAX_TITLE,
+  asObj,
+  cutMiddle,
+  cutText,
+  decodeLineObject,
+  imageBlock,
+  plain,
+  planEntries,
+  runLineFrame,
+  setMeta,
+  sval,
+  type Limits,
+  type Obj,
+} from './events.ts';
 
 function setTimestamp(params: Obj | null, root: Obj, o: LineOut): void {
   const meta = asObj(params?._meta);
-  const raw = meta?.agentTimestampMs ?? params?.timestamp ?? root.timestamp;
-  if (typeof raw === 'string') {
-    o.setTime(raw);
-  } else if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    const ms = raw < 1e12 ? Math.trunc(raw * 1000) : Math.trunc(raw);
-    o.at = formatRFC3339(new Date(ms));
-  }
+  o.setTimeValue(meta?.agentTimestampMs ?? params?.timestamp ?? root.timestamp);
 }
 
 function sanitizeContentBlock(raw: unknown, o: LineOut): Obj | null {
@@ -87,16 +90,8 @@ function sanitizeLocations(raw: unknown): Obj[] | undefined {
 
 /** Parses one line of Grok's updates.jsonl into o. */
 export function parseGrokLine(line: string, off: number, o: LineOut): void {
-  if (!valid(line)) {
-    o.unknown++;
-    return;
-  }
-  const { v, ok } = o.decode(line);
-  const root = asObj(v);
-  if (!ok || !root) {
-    o.unknown++;
-    return;
-  }
+  const root = decodeLineObject(line, o);
+  if (!root) return;
 
   const method = sval(root.method);
   const params = asObj(root.params);
@@ -187,20 +182,8 @@ export function parseGrokLine(line: string, off: number, o: LineOut): void {
     }
 
     case 'plan': {
-      if (!Array.isArray(upd.entries)) return;
-      const entries: Obj[] = [];
-      for (const item of upd.entries.slice(0, MAX_ITEMS)) {
-        const m = asObj(item);
-        if (!m) continue;
-        const st = sval(m.status);
-        const pr = sval(m.priority);
-        entries.push({
-          content: o.text(sval(m.content))[0],
-          status: ['pending', 'in_progress', 'completed'].includes(st) ? st : 'pending',
-          priority: ['high', 'medium', 'low'].includes(pr) ? pr : 'medium',
-        });
-      }
-      o.update({ sessionUpdate: 'plan', entries });
+      const entries = planEntries(upd.entries, 'content', o);
+      if (entries) o.update({ sessionUpdate: 'plan', entries });
       break;
     }
 
@@ -259,9 +242,5 @@ export function parseGrokLine(line: string, off: number, o: LineOut): void {
 }
 
 export function grokFrame(line: string, off = 0, lim?: Limits) {
-  const o = new LineOut(bounds(lim));
-  const trimmed = line.trim();
-  if (trimmed.length > 0) parseGrokLine(trimmed, off, o);
-  if (o.over) o.unknown++;
-  return { events: o.made.map((m) => m.ev), unknown: o.unknown };
+  return runLineFrame(line, lim, (trimmed, o) => parseGrokLine(trimmed, off, o));
 }

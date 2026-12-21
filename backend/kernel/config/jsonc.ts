@@ -5,11 +5,7 @@
 // a line of its own beside its neighbours, removed with its line, and a
 // value replaced in place (jsonc-parser's modify); nothing else moves.
 //
-// Edits made by hand are noticed by watching the file's parent directory
-// (userfile.watchFile), which sees atomic rename-on-save replacements with
-// zero idle polling and compares the file's Sig (mtime + size) to reload
-// only on actual external changes; it falls back to polling only when
-// filesystem watching is unavailable, and ends on an AbortSignal.
+// Watch the parent directory so an editor's rename keeps working.
 import {
   applyEdits,
   createScanner,
@@ -22,6 +18,7 @@ import {
   type ParseError,
 } from 'jsonc-parser';
 import * as userfile from '#shared/host/userfile.ts';
+import { ConfigFail, saveFailed } from './fail.ts';
 
 /** Two spaces to a level, as the files are written new. */
 const INDENT = '  ';
@@ -202,7 +199,7 @@ function removeChild(text: string, child: Node): string {
  * ("" keeps nothing on disk). */
 export class UserFile {
   readonly path: string;
-  #sig: userfile.Sig | undefined;
+  #sig: userfile.Sig = userfile.missing;
 
   constructor(path: string) {
     this.path = path;
@@ -211,9 +208,7 @@ export class UserFile {
   /** Whether someone else changed the file since it was last read or
    * written. */
   changed(): boolean {
-    if (!this.path) return false;
-    const now = userfile.stat(this.path);
-    return this.#sig ? !userfile.sameSig(now, this.#sig) : now.exists;
+    return userfile.changedOnDisk(this.path, this.#sig);
   }
 
   /** The file's text ("" when missing); throws when it cannot be read. */
@@ -224,8 +219,16 @@ export class UserFile {
     return data ? data.toString('utf8') : '';
   }
 
-  /** Replaces the file (atomically, mode 0600). */
+  /** A hand edit during staging invalidates the text we prepared. */
   write(text: string): void {
-    if (this.path) this.#sig = userfile.write(this.path, text);
+    if (!this.path) return;
+    try {
+      this.#sig = userfile.write(this.path, text, {
+        expected: this.#sig,
+        changed: () => new ConfigFail('conflict', 409, 'configuration changed while saving'),
+      });
+    } catch (e) {
+      throw e instanceof ConfigFail ? e : saveFailed(e);
+    }
   }
 }

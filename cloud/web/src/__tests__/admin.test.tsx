@@ -48,6 +48,38 @@ describe('Admin Users and System Settings', () => {
     expect(mounted.container.querySelector('[aria-current="page"]')?.textContent).toBe('Profile');
   });
 
+  it('returns to the first page after deleting the last user on page two', async () => {
+    let total = 26;
+    const offsets: number[] = [];
+    const mock = installFetchMock(({ method, path, search }) => {
+      if (path === '/api/info') return { json: BASE_INFO };
+      if (path === '/api/auth/me') return { json: { user: ADMIN_USER, mfa_pending: false } };
+      if (method === 'DELETE' && path === '/api/admin/users/usr_alice') {
+        total = 25;
+        return { status: 204 };
+      }
+      if (path === '/api/admin/users') {
+        const offset = Number(new URLSearchParams(search).get('offset'));
+        offsets.push(offset);
+        return { json: { total, users: offset === 0 ? [ADMIN_USER] : total === 26 ? [NORMAL_USER] : [] } };
+      }
+      return { status: 404 };
+    });
+    restoreFetch = mock.restore;
+    mounted = await mountPortal('/admin/users');
+    await until(() => !!button('Next', mounted!.container));
+    await advanceTimers(250);
+    await click(button('Next', mounted.container)!);
+    await until(() => !!row('alice@example.test'));
+    await openRowCommands('alice@example.test');
+    await runCommand('Delete…');
+    await until(() => dialog() !== null);
+    await confirmDialog();
+    await until(() => !!row('admin@example.test'));
+    expect(offsets.slice(-3)).toEqual([25, 25, 0]);
+    expect(button('Next', mounted.container)).toBeFalsy();
+  });
+
   it('manages users: create, toggle role, reset MFA, disable, and delete', async () => {
     let users: User[] = [ADMIN_USER, { ...NORMAL_USER, totp_enabled: true }];
 

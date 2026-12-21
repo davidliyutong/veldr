@@ -1,15 +1,7 @@
 // The UI's static files, which the shell serves itself to its windows: the
-// built web UI (web/dist) from its own resources (app.asar/ui packaged,
-// <repo>/web/dist unpackaged; platform.ts uiDir), for every request of a
-// window's origin that is no route of a hub (isShellAsset of
-// backend/kernel/ownership.ts; protocol.ts). The hubs carry no UI: a
-// remote hub's windows get the same files at their own origin.
-//
-// A path names a file only when every segment is made of
-// [A-Za-z0-9._@~+-], is not "." or "..", and the file it resolves to is a
-// regular file below the root (no symbolic link leads out). A missing file
-// below assets/ is 404; any other path gets the app shell (index.html),
-// whose client-side routes (`/`, `/window/tab`, `/m/:id/gui/:win`) it is.
+// built web UI (renderer/dist) from its own resources. Only declared navigation
+// paths receive index.html. Every file must resolve below the root.
+import { requestPath } from './paths';
 import * as fs from 'node:fs';
 import { join, sep } from 'node:path';
 import { SECURITY_HEADERS } from '../../backend/shared/lib/securityHeaders';
@@ -100,25 +92,17 @@ export function dirAssets(root: string): ShellAssets {
     }
     const method = req.method.toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') return refusal(405, 'method_not_allowed', 'method not allowed');
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(new URL(req.url).pathname);
-    } catch {
-      return refusal(400, 'bad_request', 'invalid path');
-    }
-    let name = fileOf(decoded);
-    let body = name ? await read(name) : undefined;
-    if (!body) {
-      if (decoded.startsWith('/assets/')) return refusal(404, 'not_found', 'no such file');
-      name = 'index.html';
-      body = await read(name);
-      if (!body) return refusal(404, 'not_found', 'the UI is not built');
-    }
+    const target = requestPath(req);
+    if (!target) return refusal(400, 'bad_request', 'invalid path');
+    if (target !== 'navigation' && target !== 'file') return refusal(404, 'not_found', 'no such file');
+    const name = target === 'navigation' ? 'index.html' : fileOf(decodeURIComponent(new URL(req.url).pathname));
+    const body = name && (await read(name));
+    if (!name || !body) return refusal(404, 'not_found', 'no such file');
     const headers = new Headers({
-      'Content-Type': mimeOf(name!),
+      'Content-Type': mimeOf(name),
       'Content-Length': String(body.byteLength),
       'Content-Security-Policy': appCSP(),
-      'Cache-Control': name!.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'Cache-Control': name.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
       ...SECURITY_HEADERS,
     });
     return new Response(method === 'HEAD' ? null : new Uint8Array(body), { status: 200, headers });

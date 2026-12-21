@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appWindowMenu, browserViewMenu, isWebAddress, type ContextEntry, type ContextParams } from './contextMenu';
-import { shellEn } from '../../web/src/i18n/shell.en';
-import { shellZhCN } from '../../web/src/i18n/shell.zh-CN';
+import { shellEn } from '@workspace/desktop-contract/shell.en';
+import { shellZhCN } from '@workspace/desktop-contract/shell.zh-CN';
 
 const none = { canUndo: false, canRedo: false, canCut: false, canCopy: false, canPaste: false, canSelectAll: false };
 const params = (p: Partial<ContextParams> = {}): ContextParams => ({

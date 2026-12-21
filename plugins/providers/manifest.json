@@ -1,0 +1,21 @@
+{
+  "id": "providers",
+  "order": 0,
+  "ui": "core",
+  "publicContract": true,
+  "hub": {
+    "toggle": false,
+    "stateWorker": true,
+    "provides": [
+      "registry"
+    ]
+  },
+  "operation": "ai",
+  "exports": {
+    "hub": [
+      "hub/contract.ts",
+      "shared/types.ts",
+      "shared/purpose.ts"
+    ]
+  }
+}

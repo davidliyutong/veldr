@@ -3,9 +3,9 @@
 // slot until the worker returns, bounding the queue during a stall.
 import type { Worker } from 'node:worker_threads';
 import { parentPort } from 'node:worker_threads';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Fail } from './fail.ts';
 import type { Logger } from './log.ts';
+import { failFromSystemError } from './syserr.ts';
 
 type Operations = Record<string, (signal: AbortSignal, ...args: never[]) => unknown>;
 type Args<F> = F extends (signal: AbortSignal, ...args: infer A) => unknown ? A : never;
@@ -15,13 +15,15 @@ type WorkerLog = { log: string };
 export const stateLog: Logger = (log) => parentPort!.postMessage({ log } satisfies WorkerLog);
 
 type Request = { id: number; op: string; args: unknown[] } | { id: number; cancel: true };
-type Reply = { id: number; ok: true; value: unknown } | { id: number; ok: false; code: string; status: number; message: string };
+type Reply =
+  { id: number; ok: true; value: unknown } | { id: number; ok: false; code: string; status: number; message: string; detail?: string };
 
 export class StateWorker<M extends Operations> {
   private thread: Worker | null = null;
   private next = 0;
   private readonly pending = new Map<number, (r: Reply | Error) => void>();
-  private closed = false;
+  private closing?: Promise<void>;
+  private stopping?: Promise<void>;
   private readonly openWorker: () => Worker;
   private readonly onLog?: Logger;
 
@@ -30,16 +32,34 @@ export class StateWorker<M extends Operations> {
     this.onLog = onLog;
   }
 
-  async request<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: Args<M[K]>): Promise<Awaited<ReturnType<M[K]>>> {
+  request<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: Args<M[K]>) {
+    return this.send(false, op, signal, args);
+  }
+
+  /** A retiring machine must keep its write lease until the worker has
+   * acknowledged completion or actually exited, even on cancellation. */
+  write<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: Args<M[K]>) {
+    return this.send(true, op, signal, args);
+  }
+
+  private async send<K extends keyof M & string>(
+    write: boolean,
+    op: K,
+    signal: AbortSignal,
+    args: Args<M[K]>,
+  ): Promise<Awaited<ReturnType<M[K]>>> {
     signal.throwIfAborted();
-    if (this.closed) throw new Fail('io', 500, 'the state worker has closed');
+    if (this.stopping) throw new Fail('io', 500, 'the state worker is stopping');
+    if (this.closing) throw new Fail('io', 500, 'the state worker has closed');
     if (this.pending.size >= 16) throw new Fail('busy', 409, 'the state worker is busy');
     const worker = (this.thread ??= this.start());
     const id = ++this.next;
     return new Promise<Awaited<ReturnType<M[K]>>>((resolve, reject) => {
       const abort = () => {
-        this.pending.set(id, () => {});
-        reject(signal.reason);
+        if (!write) {
+          this.pending.set(id, () => {});
+          reject(signal.reason);
+        }
         try {
           worker.postMessage({ id, cancel: true } satisfies Request);
         } catch {
@@ -48,9 +68,10 @@ export class StateWorker<M extends Operations> {
       };
       const done = (r: Reply | Error) => {
         signal.removeEventListener('abort', abort);
-        if (r instanceof Error) reject(r);
+        if (signal.aborted) reject(signal.reason);
+        else if (r instanceof Error) reject(r);
         else if (r.ok) resolve(r.value as Awaited<ReturnType<M[K]>>);
-        else reject(new Fail(r.code, r.status, r.message));
+        else reject(new Fail(r.code, r.status, r.message, r.detail ? { detail: r.detail } : {}));
       };
       this.pending.set(id, done);
       signal.addEventListener('abort', abort, { once: true });
@@ -75,26 +96,31 @@ export class StateWorker<M extends Operations> {
       done?.(r);
     });
     const failed = () => {
-      if (this.thread === worker) void this.end(new Fail('io', 500, 'the state worker stopped'))?.catch(() => {});
+      if (this.thread === worker)
+        void this.end(new Fail('io', 500, 'the state worker stopped')).catch((error) => this.onLog?.(String(error)));
     };
     worker.on('error', failed).on('exit', failed);
     worker.unref();
     return worker;
   }
 
-  private end(error: Error): Promise<number> | undefined {
+  private end(error: Error): Promise<void> {
+    if (this.stopping) return this.stopping;
     const worker = this.thread;
+    if (!worker) return Promise.resolve();
     this.thread = null;
-    for (const done of this.pending.values()) done(error);
-    this.pending.clear();
-    return worker?.terminate();
+    this.stopping = worker.terminate().then(() => {
+      for (const done of this.pending.values()) done(error);
+      this.pending.clear();
+      this.stopping = undefined;
+    });
+    return this.stopping;
   }
 
-  async close(): Promise<void> {
-    this.closed = true;
-    const ended = this.end(new Fail('io', 500, 'the state worker has closed'));
-    // Termination can wait on a thread in a filesystem syscall.
-    if (ended) await Promise.race([ended, delay(250, undefined, { ref: false })]);
+  close(): Promise<void> {
+    // The lifecycle owner bounds its wait. Only termination proves that a
+    // previous writer can no longer race its successor.
+    return (this.closing ??= this.end(new Fail('io', 500, 'the state worker has closed')));
   }
 }
 
@@ -115,8 +141,16 @@ export function serveStateWorker(ops: Operations): void {
       const value = await run(ac.signal, ...m.args);
       port.postMessage({ id: m.id, ok: true, value } satisfies Reply);
     } catch (e) {
-      const err = e instanceof Fail ? e : new Fail('io', 500, 'the state worker could not complete the operation');
-      port.postMessage({ id: m.id, ok: false, code: err.code, status: err.status, message: err.message } satisfies Reply);
+      const err = failFromSystemError(e, 'io', 500);
+      stateLog(`state-worker ${m.op} failed (${err.code}): ${err.message}`);
+      port.postMessage({
+        id: m.id,
+        ok: false,
+        code: err.code,
+        status: err.status,
+        message: err.message,
+        ...(err.detail ? { detail: err.detail } : {}),
+      } satisfies Reply);
     } finally {
       active.delete(m.id);
     }

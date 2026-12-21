@@ -15,7 +15,7 @@ import { HUB_BIN, NAME } from '#shared/lib/brand.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import {
   MAX_OPEN_FILES,
-  MAX_OPEN_POSITION,
+  openFile,
   OPEN_SOCK,
   OpenCode,
   readLine,
@@ -89,12 +89,10 @@ export function workingDir(io: Pick<OpenIO, 'env' | 'cwd' | 'stat'>): string {
 
 /** PATH[:LINE[:COL]] as -g takes it; the path alone when it ends in no
  * number. */
-export function parseGoto(arg: string): { path: string; line?: number; col?: number } {
+export function parseGoto(arg: string): OpenFile {
   const m = /^(.*?):(\d+)(?::(\d+))?$/.exec(arg);
   if (!m || m[1] === '') return { path: arg };
-  const line = Number(m[2]);
-  const col = m[3] === undefined ? undefined : Number(m[3]);
-  return { path: m[1], ...(line >= 1 ? { line } : {}), ...(line >= 1 && col !== undefined && col >= 1 ? { col } : {}) };
+  return openFile(m[1], false, Number(m[2]), Number(m[3]));
 }
 
 /** p, relative to dir, as the file system resolves it: a ".." leaves the
@@ -139,13 +137,8 @@ export function resolveFiles(
       if (code === 'EACCES') return `${arg}: permission denied`;
       return `${arg}: ${(e as Error).message}`;
     }
-    const at = (n?: number) => (n !== undefined && n <= MAX_OPEN_POSITION ? n : undefined);
-    if (st.isDirectory()) files.push({ path, dir: true });
-    else if (st.isFile()) {
-      const line = at(g.line);
-      const col = line !== undefined ? at(g.col) : undefined;
-      files.push({ path, ...(line !== undefined ? { line } : {}), ...(col !== undefined ? { col } : {}) });
-    } else return `${arg}: not a file or folder`;
+    if (st.isDirectory() || st.isFile()) files.push(openFile(path, st.isDirectory(), g.line, g.col));
+    else return `${arg}: not a file or folder`;
   }
   return files;
 }

@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { HUB_BIN } from '../../lib/brand';
 import { extended } from '../../testdata/extended';
-import { ByteStreamFramer, FramingError, encodeLengthPrefixed } from './framing';
+import { ByteStreamFramer, FramingError, byteStreamTransport, encodeLengthPrefixed } from './framing';
 import { createMemoryTransportPair } from './memory';
 import { DIAL_RELAY_MAGIC, canUseSocketOwner, connectSocket, isSocketOwnerOp, listenSocket } from './socket';
-import { remoteDialCommand, shQuote, sshControlArgs, sshDialArgs, sshTransport } from './ssh';
+import { remoteHubCommand, shQuote, sshControlArgs, sshHubArgs, sshTransport } from './ssh';
 import { stdioTransport } from './stdio';
-import { MIN_MAX_MESSAGE, isSinglePipe } from './transport';
+import { MIN_MAX_MESSAGE, isSinglePipe, firstControl } from './transport';
 
 const toHex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 
@@ -40,6 +40,58 @@ describe('L0 ByteStreamFramer', () => {
 });
 
 describe('L0 stdio transport', () => {
+  test('a closed stream releases its owner and listeners even before a receiver is installed', async () => {
+    for (const side of ['readable', 'writable']) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      if (side === 'readable') input.destroy();
+      else output.end();
+      const reasons: string[] = [];
+      const transport = stdioTransport(input, output, { onDestroy: (reason) => reasons.push(reason) });
+      const closed = new Promise<string>((resolve) => transport.onClose(resolve));
+      transport.close('again');
+      expect(await closed).toBe('stream closed');
+      expect(reasons).toEqual(['stream closed']);
+      expect(transport.lanes.control.send(Buffer.alloc(0))).toBe(false);
+      for (const stream of [input, output]) {
+        for (const event of ['data', 'error', 'close', 'drain']) expect(stream.listenerCount(event)).toBe(0);
+      }
+    }
+  });
+
+  test('pauses a raw batch, then honors receiver replacement, reentrant input and close in wire order', () => {
+    const input = new PassThrough();
+    const frame = (value: string) => encodeLengthPrefixed(Buffer.from(value));
+    const transport = byteStreamTransport(input, new PassThrough(), {
+      kind: 'socket',
+      initialBytes: Buffer.concat([frame('hello'), frame(''), frame('second')]),
+    });
+    const { control } = transport.lanes;
+    const received: string[] = [];
+    expect(input.isPaused()).toBe(true);
+    control.onMessage((msg) => {
+      received.push(Buffer.from(msg).toString());
+      control.onMessage((next) => {
+        const value = Buffer.from(next).toString();
+        received.push(value);
+        if (value === 'third') transport.close();
+      });
+      input.emit('data', Buffer.concat([frame('third'), frame('late')]));
+    });
+    expect(received).toEqual(['hello', '', 'second', 'third']);
+    expect(input.listenerCount('data')).toBe(0);
+  });
+
+  test('bounds empty frames while a handshake waits to install a receiver', async () => {
+    const transport = byteStreamTransport(new PassThrough(), new PassThrough(), {
+      kind: 'socket',
+      initialBytes: Buffer.alloc(MIN_MAX_MESSAGE),
+    });
+    const first = await firstControl(transport, { timeoutMs: 0, timeoutReason: 'timeout', error: (reason) => new Error(reason) });
+    expect(first.message.byteLength).toBe(0);
+    expect(() => first.resume()).toThrow('pre_handler_overflow');
+  });
+
   test('exchanges messages bidirectionally as a single-pipe transport', async () => {
     const a2b = new PassThrough();
     const b2a = new PassThrough();
@@ -80,14 +132,18 @@ describe('L0 stdio transport', () => {
 });
 
 describe('L0 socket transport & socket-owner scope', () => {
-  test('socket-owner is strictly limited to pair and devices on direct non-relayed client.sock', () => {
+  test('socket-owner is strictly limited to management on direct non-relayed client.sock', () => {
     expect(isSocketOwnerOp('pair')).toBe(true);
     expect(isSocketOwnerOp('devices')).toBe(true);
     expect(isSocketOwnerOp('request')).toBe(false);
     expect(isSocketOwnerOp('dial')).toBe(false);
     expect(isSocketOwnerOp('vault')).toBe(false);
 
-    // Direct local client.sock: allowed for pair & devices only
+    expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'cloud')).toBe(true);
+    expect(canUseSocketOwner({ kind: 'socket', relayed: true, encrypted: false }, 'cloud')).toBe(false);
+    expect(canUseSocketOwner({ kind: 'rtc', relayed: false, encrypted: true }, 'cloud')).toBe(false);
+    expect(canUseSocketOwner({ kind: 'wss', relayed: false, encrypted: true }, 'cloud')).toBe(false);
+    // Direct local client.sock
     expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'pair')).toBe(true);
     expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'devices')).toBe(true);
     expect(canUseSocketOwner({ kind: 'socket', relayed: false, encrypted: false }, 'terminal')).toBe(false);
@@ -156,7 +212,7 @@ describe('L0 socket transport & socket-owner scope', () => {
 
 describe('L0 ssh transport', () => {
   test('builds safe ssh arguments with ControlMaster, -- separator, and instance quoting', () => {
-    const args = sshDialArgs({ target: 'dev@box.example', instance: 'lab-1', controlDir: '/tmp/ctl' });
+    const args = sshHubArgs('dial', { target: 'dev@box.example', instance: 'lab-1', controlDir: '/tmp/ctl' });
     expect(args[0]).toBe('-T');
     expect(args).toContain('ControlMaster=auto');
     expect(args).toContain(`ControlPath=${join('/tmp/ctl', '%C')}`);
@@ -180,12 +236,20 @@ describe('L0 ssh transport', () => {
     expect(plain).not.toContain('ControlMaster=auto');
     expect(plain).toEqual(expect.arrayContaining(['ForwardAgent=no', 'ForwardX11=no', 'ClearAllForwardings=yes']));
     expect(plain).toContain('BatchMode=no');
-    expect(remoteDialCommand({ bin: 'custom-bin' })).toContain(`exec 'custom-bin' dial`);
-    expect(remoteDialCommand({ bin: 'custom-bin' })).not.toContain('--instance');
+    expect(remoteHubCommand('dial', { bin: 'custom-bin' })).toContain(`exec 'custom-bin' dial`);
+    expect(remoteHubCommand('dial', { bin: 'custom-bin' })).not.toContain('--instance');
 
-    // Rejects invalid target / instance
-    expect(() => sshDialArgs({ target: 'bad\nhost' })).toThrow();
-    expect(() => remoteDialCommand({ instance: 'BAD_INST' })).toThrow();
+    // Shared hub subcommand builder covers both `dial` and `pair`
+    expect(remoteHubCommand('pair', { bin: 'custom-bin', instance: 'lab-1' })).toContain(`exec 'custom-bin' pair --instance 'lab-1'`);
+    const pairArgs = sshHubArgs('pair', { target: 'dev@box.example', instance: 'lab-1', controlDir: '/tmp/ctl' });
+    expect(pairArgs.slice(0, -1)).toEqual(args.slice(0, -1));
+    expect(pairArgs.at(-1)).toContain('pair --instance');
+
+    // Rejects invalid target / instance / bin
+    expect(() => sshHubArgs('dial', { target: 'bad\nhost' })).toThrow();
+    expect(() => sshHubArgs('pair', { target: 'bad\nhost' })).toThrow();
+    expect(() => remoteHubCommand('dial', { instance: 'BAD_INST' })).toThrow();
+    expect(() => remoteHubCommand('pair', { bin: 'bad\nbin' })).toThrow();
     expect(shQuote("a'b")).toBe(`'a'"'"'b'`);
   });
 

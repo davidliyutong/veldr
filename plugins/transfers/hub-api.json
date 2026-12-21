@@ -1,0 +1,77 @@
+{
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/api/m/:id/copy-from",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/download",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/file",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/list",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/upload",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/uploads/:uploadId",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/uploads/:uploadId",
+      "kind": "http"
+    }
+  ],
+  "proxies": [],
+  "wsEvents": {
+    "in": [
+      "download.cancel",
+      "download.watch"
+    ],
+    "out": [
+      "download"
+    ]
+  },
+  "errorCodes": [
+    "bad_params",
+    "bad_regex",
+    "bad_request",
+    "busy",
+    "cancelled",
+    "conflict",
+    "denied",
+    "exists",
+    "failed",
+    "invalid_result",
+    "is_dir",
+    "no_space",
+    "not_dir",
+    "not_found",
+    "offline",
+    "offset_mismatch",
+    "outdated",
+    "partial_write",
+    "reveal_failed",
+    "reveal_unavailable",
+    "stat",
+    "too_large",
+    "transport",
+    "trash_unavailable"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

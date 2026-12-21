@@ -1,5 +1,5 @@
 // The settings of the user interface: the web UI (also inside the desktop
-// app) reads them from the hub (/api/settings), so every client of a hub
+// app) reads them from the hub (/api/ui/settings), so every client of a hub
 // looks and behaves the same and the values survive browsers, profiles and
 // reinstalls. See docs/features/13-settings-and-appearance.md.
 import * as agentkinds from '#shared/agents/kinds.ts';
@@ -36,7 +36,7 @@ export const AGENTS: readonly string[] = agentkinds
   .sort();
 
 /** The terminal color schemes the UIs offer; "default" is the design
- * tokens' colors of the theme in use (web/src/terminal/schemes.ts has the
+ * tokens' colors of the theme in use (renderer/src/core/schemes.ts has the
  * colors of the others). */
 export const SCHEMES = [
   'default',
@@ -265,5 +265,14 @@ export const UI = defineModule({
     'notifications.system': bool({ owner: 'ui', default: true, section: 'notifications', order: 20 }),
     'notifications.badge': bool({ owner: 'ui', default: true, section: 'notifications', order: 30 }),
     'notifications.mutedAgents': stringList({ owner: 'ui', default: ['droid'], options: AGENTS, section: 'notifications', order: 40 }),
+    // Whether paired phones receive lock-screen push notifications while the
+    // desktop app is in use (carried on /ws presence heartbeats so remote hubs
+    // honor the local UI preference too).
+    'notifications.mobileWhenDesktop': enumOf(['suppress_active', 'suppress_open', 'always'], {
+      owner: 'ui',
+      default: 'suppress_active',
+      section: 'notifications',
+      order: 50,
+    }),
   },
 });

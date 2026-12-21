@@ -4,7 +4,7 @@
 // one call through the phone's operations, a few at a time (the kit's
 // runBatch), a failure of one not stopping the others, and none tried once
 // the session ended; what came of it is said once.
-import { runBatch, type BatchResult } from '../../../web/src/ui/runBatch.ts';
+import { runBatch, type BatchResult } from '@workspace/ui/runBatch';
 import { t } from '../i18n/index.ts';
 import type { HubChatState, WorkspaceAgentItem, WorkspaceTerminalItem } from '../model/workspaces.ts';
 import { HubOpError, type MobileOpsClient, type MobileWireReply } from '../ops/index.ts';
@@ -49,7 +49,9 @@ export interface BatchTargets {
   readonly end: readonly TerminalTarget[];
 }
 
-const RUNNING = new Set(['starting', 'working', 'waiting']);
+export const chatRunning = (chat: HubChatState | undefined) =>
+  chat?.state === 'starting' || chat?.state === 'working' || chat?.state === 'waiting';
+export const agentAtWork = (status: unknown) => status === 'working' || status === 'blocked';
 
 /** What each action applies to: archiving only where the list holds chats
  * in no pane (`archive`), as a row's sheet offers it. */
@@ -73,14 +75,14 @@ export function batchTargets(
           machineId: r.machineId,
           terminal: r.terminal,
           title: r.title,
-          atWork: r.status === 'working' || r.status === 'blocked',
+          atWork: agentAtWork(r.status),
         });
       }
       continue;
     }
     if (!r.chatId) continue;
     const chat = chats[r.machineId]?.[r.chatId];
-    const target: ChatTarget = { machineId: r.machineId, chatId: r.chatId, title: r.title, running: RUNNING.has(chat?.state ?? '') };
+    const target: ChatTarget = { machineId: r.machineId, chatId: r.chatId, title: r.title, running: chatRunning(chat) };
     if (r.status === 'done' && r.seq !== undefined) seen.push({ machineId: r.machineId, chatId: r.chatId, seq: r.seq });
     if (archive && chat && !r.inPane) archived.push(target);
     if (chat && chat.state !== 'closed') stop.push(target);
@@ -119,13 +121,16 @@ export function runOnRows<T>(
   items: readonly T[],
   call: (item: T) => { readonly promise: Promise<MobileWireReply> },
 ): Promise<BatchResult<T>> {
+  const id = ops.connectionId;
+  const current = () => id !== null && id === ops.connectionId;
   return runBatch(
     items,
     async (item) => {
+      if (!current()) throw new HubOpError('not_connected');
       const reply = await call(item).promise;
       if (!reply.ok) throw new HubOpError(reply.error ?? 'failed');
     },
-    { concurrency: 3, stop: () => !ops.connected },
+    { concurrency: 3, stop: () => !current() },
   );
 }
 

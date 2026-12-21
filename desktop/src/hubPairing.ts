@@ -1,41 +1,24 @@
-// Pairing the desktop app with a hub by a one-time code
-// (docs/features/46-remote-mode.md, "Desktop client"). The administrator
-// shows a pairing offer (backend/shared/proto/pairing/offer.ts) as a QR code
-// and as text to copy; its text names the hub's id and static key, the code,
-// and where to reach the hub. Without an offer, a bare code with an SSH target and the
-// hub's key does: Noise IK needs the hub's key before its first message.
-//
-// The flow: reach the hub (the offer's WSS endpoints raced, each pinned to
-// its certificate when the offer pins it; else SSH running `<slug> dial`),
-// run the Noise IK handshake with the hub's key pinned, and in the
-// pairing-only mode send the code (submitPairCode). The hub answers
-// `pending` while an administrator compares this device's key fingerprint
-// with the one on their screen, then approves or rejects. A transport that
-// drops while waiting is dialed again until the decision's deadline: the hub
-// resumes the same claim for the same key. Once approved the hub is stored
-// in hubs.json (its address, key and id) and connected for a normal session.
-// A handshake that opens a normal session means this device is paired
-// already: the hub is stored and connected the same way.
-//
-// The manager (hubs.ts RemoteHubManager.pairOffer) supplies the dialing,
-// storing and connecting; this module imports only types from it.
+// Desktop offers can race pinned WSS endpoints and fall back to SSH.
+// The pairing stream and its retry deadline are shared with the phone.
+import { waitForResource, waitForResult } from '../../backend/shared/lib/wait';
+import { PairingClaim } from '../../backend/shared/proto/pairing/claim';
+import {
+  openClientSession,
+  type Hello,
+  type HublinkSession,
+  type Transport,
+  type X25519KeyPair,
+} from '../../backend/shared/proto/hublink/index';
 import {
   keyFingerprint,
   normalizePairingCode,
-  openClientSession,
   PAIRING_CODE_CAPABILITY,
   PairingErrorCode,
   PairStreamError,
   PairStreamErrorCode,
   PairReplyStatus,
-  submitPairCode,
-  type Hello,
-  type HublinkSession,
   type PairReply,
-  type PairReplyPending,
-  type Transport,
-  type X25519KeyPair,
-} from '../../backend/shared/proto/hublink/index';
+} from '../../backend/shared/proto/pairing/request';
 import { PairingOfferError, parsePairingOffer } from '../../backend/shared/proto/pairing/offer';
 import {
   CONTRACT_LIMITS,
@@ -48,7 +31,7 @@ import {
   type PairedHubSummary,
   type PairOfferArgs,
   type PairOfferResult,
-} from '../../web/src/host/contract';
+} from '@workspace/desktop-contract';
 import type { StoredHubRecord } from './hubs';
 import { isValidHubId } from './policy';
 
@@ -85,13 +68,6 @@ const FINAL_HANDSHAKE_CODES: ReadonlySet<string> = new Set([
 ]);
 
 const DEFAULT_WSS_TIMEOUT_MS = 5_000;
-/** The final reply's wait: the hub's approval window after a claim (5 minutes) and a minute's grace. */
-const DEFAULT_SUBMIT_TIMEOUT_MS = 6 * 60_000;
-const SUBMIT_GRACE_MS = 60_000;
-const DEFAULT_RETRY_MIN_MS = 1_000;
-const DEFAULT_RETRY_MAX_MS = 8_000;
-/** The longest a decision may take from a pending reply on (the hub's window is 5 minutes). */
-const MAX_DECIDE_MS = 15 * 60_000;
 /** A request id fit to show (HubPairProgress `requestId`). */
 const REQUEST_ID_RE = new RegExp(`^[\\x21-\\x7e]{1,${CONTRACT_LIMITS.maxPairRequestIdLen}}$`);
 const MAX_STDERR = CONTRACT_LIMITS.maxHubStderrLen;
@@ -218,108 +194,73 @@ export function planOfferPairing(args: PairOfferArgs, now: number): OfferPairing
   };
 }
 
-/** Resolves after ms, or false at once when signal aborts. */
-function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(true);
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
+async function dialOffer(plan: OfferPairingPlan, deps: OfferPairingDeps, signal: AbortSignal, onStderr: (line: string) => void) {
+  const dial = (address: KnownHubAddress, stop: AbortSignal) => {
+    const timeoutMs = address.kind === 'wss' ? (deps.wssTimeoutMs ?? DEFAULT_WSS_TIMEOUT_MS) : (deps.handshakeTimeoutMs ?? 15_000);
+    return waitForResource(
+      () => deps.dial(address, { signal: stop, timeoutMs, onStderr }),
+      stop,
+      (late) => late.close('superseded'),
+    );
+  };
 
-/** The first of the endpoints to connect, the others given up. Rejects with
- * the most telling failure: a certificate's before a plain dial's. */
-async function raceWss(
-  endpoints: OfferPairingPlan['wss'],
-  deps: OfferPairingDeps,
-  signal: AbortSignal,
-  onStderr: (line: string) => void,
-): Promise<{ transport: Transport; address: KnownHubAddress }> {
-  const ctrl = new AbortController();
-  const onAbort = () => ctrl.abort();
-  signal.addEventListener('abort', onAbort, { once: true });
+  let certificateError: unknown;
+  if (plan.wss.length) {
+    const owners = plan.wss.map(() => new AbortController());
+    try {
+      return await Promise.any(
+        plan.wss.map(async (address, index) => {
+          const stop = AbortSignal.any([signal, owners[index].signal]);
+          const transport = await dial(address, stop);
+          // Several dials may already have resolved before the first continuation runs.
+          if (stop.aborted) {
+            transport.close('superseded');
+            stop.throwIfAborted();
+          }
+          for (const owner of owners) if (owner !== owners[index]) owner.abort();
+          return { address, transport };
+        }),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof AggregateError)) throw error;
+      certificateError = error.errors.find((e) => codeOf(e)?.startsWith('tls_'));
+      if (!plan.ssh) throw certificateError ?? error.errors[0];
+    }
+  }
+  if (!plan.ssh) throw new OfferPairingFailure(OfferPairingErrorCode.SshTargetRequired, 'no way to reach the hub');
   try {
-    return await new Promise((resolve, reject) => {
-      let left = endpoints.length;
-      let won = false;
-      const errors: unknown[] = [];
-      for (const address of endpoints) {
-        deps.dial(address, { signal: ctrl.signal, timeoutMs: deps.wssTimeoutMs ?? DEFAULT_WSS_TIMEOUT_MS, onStderr }).then(
-          (transport) => {
-            if (won || signal.aborted) {
-              transport.close('superseded');
-              return;
-            }
-            won = true;
-            ctrl.abort();
-            resolve({ transport, address });
-          },
-          (err: unknown) => {
-            errors.push(err);
-            if (--left === 0 && !won) reject(errors.find((e) => codeOf(e)?.startsWith('tls_')) ?? errors[0]);
-          },
-        );
-      }
-    });
-  } finally {
-    signal.removeEventListener('abort', onAbort);
+    return { address: plan.ssh, transport: await dial(plan.ssh, signal) };
+  } catch (error) {
+    // A certificate that failed its check says more than SSH's failure.
+    throw certificateError ?? error;
   }
 }
 
-/** Reaches the hub (its WSS endpoints first, then SSH) and runs the Noise IK
- * handshake with its key pinned. */
+/** Run the Noise IK handshake with the offer's key pinned. */
 async function openPairingSession(
   plan: OfferPairingPlan,
   deps: OfferPairingDeps,
   signal: AbortSignal,
   onStderr: (line: string) => void,
 ): Promise<{ session: HublinkSession; address: KnownHubAddress }> {
-  let picked: { transport: Transport; address: KnownHubAddress } | undefined;
-  let wssError: unknown;
-  if (plan.wss.length > 0) {
-    try {
-      picked = await raceWss(plan.wss, deps, signal, onStderr);
-    } catch (err) {
-      if (!plan.ssh || signal.aborted) throw err;
-      wssError = err;
-    }
-  }
-  if (!picked && plan.ssh) {
-    try {
-      picked = {
-        transport: await deps.dial(plan.ssh, { signal, timeoutMs: deps.handshakeTimeoutMs ?? 15_000, onStderr }),
-        address: plan.ssh,
-      };
-    } catch (err) {
-      // A certificate that failed its check says more than SSH's failure.
-      throw codeOf(wssError)?.startsWith('tls_') ? wssError : err;
-    }
-  }
-  if (!picked) throw new OfferPairingFailure(OfferPairingErrorCode.SshTargetRequired, 'no way to reach the hub');
-
-  const { transport, address } = picked;
-  const onAbort = () => transport.close('cancelled');
-  signal.addEventListener('abort', onAbort, { once: true });
+  const { transport, address } = await dialOffer(plan, deps, signal, onStderr);
   let session: HublinkSession;
   try {
-    session = await openClientSession(transport, {
-      hello: deps.hello,
-      staticKeyPair: deps.keyPair,
-      serverStaticPubKey: plan.hubKey,
-      handshakeTimeoutMs: deps.handshakeTimeoutMs,
-    });
+    session = await waitForResource(
+      () =>
+        openClientSession(transport, {
+          hello: deps.hello,
+          staticKeyPair: deps.keyPair,
+          serverStaticPubKey: plan.hubKey,
+          handshakeTimeoutMs: deps.handshakeTimeoutMs,
+        }),
+      signal,
+      (late) => late.close('cancelled'),
+    );
   } catch (err) {
-    transport.close('pairing handshake failed');
+    transport.close(signal.aborted ? 'cancelled' : 'pairing handshake failed');
     throw err;
-  } finally {
-    signal.removeEventListener('abort', onAbort);
   }
   // Noise IK already proved the key; compare it again before trusting the session.
   const peer = session.peerStaticPubKey;
@@ -350,7 +291,7 @@ export async function runOfferPairing(args: OfferPairingArgs, deps: OfferPairing
   };
 
   const finish = (stage: HubPairStage, code: string, message?: string, withStderr = false): PairOfferResult => {
-    report({ stage, error: code, ...(waiting ? { hubId: waiting.hubId } : {}) });
+    report({ stage, error: code, ...(claim.waiting ? { hubId: claim.waiting.hubId } : {}) });
     return { ok: false, error: code, ...(message ? { message } : {}), ...(withStderr && stderr ? { stderr } : {}) };
   };
   const cancelled = () => {
@@ -363,7 +304,7 @@ export async function runOfferPairing(args: OfferPairingArgs, deps: OfferPairing
     return finish(HubPairStage.Error, code, message, true);
   };
 
-  let waiting: { hubId: string; requestId: string; decideBy: number } | undefined;
+  const claim = new PairingClaim(now, signal, deps.retryMinMs, deps.retryMaxMs);
 
   let plan: OfferPairingPlan;
   try {
@@ -376,7 +317,8 @@ export async function runOfferPairing(args: OfferPairingArgs, deps: OfferPairing
 
   /** Stores the paired hub and connects it for a normal session. */
   const complete = async (hubId: string, address: KnownHubAddress, deviceId?: string): Promise<PairOfferResult> => {
-    if (!isValidHubId(hubId) || (plan.hubId && hubId !== plan.hubId) || (waiting && hubId !== waiting.hubId)) {
+    if (signal.aborted) return cancelled();
+    if (!isValidHubId(hubId) || (plan.hubId && hubId !== plan.hubId) || (claim.waiting && hubId !== claim.waiting.hubId)) {
       return finish(HubPairStage.Error, OfferPairingErrorCode.InvalidReply, `the hub's id ${hubId} is not the one expected`);
     }
     try {
@@ -389,22 +331,21 @@ export async function runOfferPairing(args: OfferPairingArgs, deps: OfferPairing
         ...(deviceId ? { deviceId } : {}),
       });
     } catch (err) {
+      if (signal.aborted) return cancelled();
       const code = codeOf(err) === OfferPairingErrorCode.KeyMismatch ? OfferPairingErrorCode.KeyMismatch : OfferPairingErrorCode.SaveFailed;
       return finish(HubPairStage.Error, code, err instanceof Error ? err.message : String(err));
     }
-    const hub = await deps.connect(hubId);
+    if (signal.aborted) return cancelled();
+    let hub: PairedHubSummary | undefined;
+    try {
+      hub = await waitForResult(deps.connect(hubId), signal);
+    } catch (err) {
+      return signal.aborted ? cancelled() : failed(err);
+    }
+    if (signal.aborted) return cancelled();
     if (!hub) return finish(HubPairStage.Error, OfferPairingErrorCode.SaveFailed, 'the paired hub is gone');
     report({ stage: HubPairStage.Approved, hubId });
     return { ok: true, status: 'paired', hub };
-  };
-
-  let delay = deps.retryMinMs ?? DEFAULT_RETRY_MIN_MS;
-  /** Waits before dialing again while the administrator still decides; false when the wait is over. */
-  const retryWait = async (): Promise<boolean> => {
-    if (!waiting || now() >= waiting.decideBy) return false;
-    const ms = Math.min(delay, Math.max(0, waiting.decideBy - now()));
-    delay = Math.min(delay * 2, deps.retryMaxMs ?? DEFAULT_RETRY_MAX_MS);
-    return await sleep(ms, signal);
   };
 
   for (;;) {
@@ -414,18 +355,29 @@ export async function runOfferPairing(args: OfferPairingArgs, deps: OfferPairing
       opened = await openPairingSession(plan, deps, signal, onStderr);
     } catch (err) {
       if (signal.aborted) return cancelled();
-      if (!FINAL_HANDSHAKE_CODES.has(codeOf(err) ?? '') && (await retryWait())) continue;
+      if (!FINAL_HANDSHAKE_CODES.has(codeOf(err) ?? '') && (await claim.retry())) continue;
       if (signal.aborted) return cancelled();
-      if (waiting && now() >= waiting.decideBy) return finish(HubPairStage.Expired, OfferPairingErrorCode.Timeout);
+      if (claim.waiting && now() >= claim.waiting.until) return finish(HubPairStage.Expired, OfferPairingErrorCode.Timeout);
       return failed(err);
     }
     const { session, address } = opened;
+    if (signal.aborted) {
+      session.close('cancelled');
+      return cancelled();
+    }
 
     // A normal session: the key is paired already (or was approved while
     // this device was reconnecting).
     if (session.mode === 'normal') {
-      const hubId = waiting?.hubId ?? plan.hubId ?? (await deps.lookupHubId(session));
-      session.close('pairing done');
+      let hubId: string | undefined;
+      try {
+        hubId = claim.waiting?.hubId ?? plan.hubId ?? (await waitForResult(deps.lookupHubId(session), signal));
+      } catch (err) {
+        return signal.aborted ? cancelled() : failed(err);
+      } finally {
+        session.close('pairing done');
+      }
+      if (signal.aborted) return cancelled();
       if (!hubId) return finish(HubPairStage.Error, OfferPairingErrorCode.AlreadyPaired);
       return await complete(hubId, address);
     }
@@ -437,37 +389,28 @@ export async function runOfferPairing(args: OfferPairingArgs, deps: OfferPairing
 
     let reply: PairReply;
     try {
-      reply = await submitPairCode(
+      reply = await claim.submit(
         session,
         { t: 'pair_request', deviceName, deviceClass: 'desktop', code: plan.code },
-        {
-          signal,
-          timeoutMs: waiting
-            ? Math.max(1_000, waiting.decideBy - now() + SUBMIT_GRACE_MS)
-            : (deps.submitTimeoutMs ?? DEFAULT_SUBMIT_TIMEOUT_MS),
-          onPending: (p: PairReplyPending) => {
-            // The hub's deadline bounds the retries: never past MAX_DECIDE_MS from now.
-            const decideBy = Math.round(Math.min(p.request.decideBy, now() + MAX_DECIDE_MS));
-            waiting = { hubId: p.hubId, requestId: p.request.id, decideBy };
-            delay = deps.retryMinMs ?? DEFAULT_RETRY_MIN_MS;
-            report({
-              stage: HubPairStage.Waiting,
-              ...(isValidHubId(p.hubId) ? { hubId: p.hubId } : {}),
-              ...(decideBy > 0 ? { decideBy } : {}),
-              fingerprint,
-              ...(REQUEST_ID_RE.test(p.request.id) ? { requestId: p.request.id } : {}),
-            });
-          },
+        (p, decideBy) => {
+          report({
+            stage: HubPairStage.Waiting,
+            ...(isValidHubId(p.hubId) ? { hubId: p.hubId } : {}),
+            ...(decideBy > 0 ? { decideBy } : {}),
+            fingerprint,
+            ...(REQUEST_ID_RE.test(p.request.id) ? { requestId: p.request.id } : {}),
+          });
         },
+        deps.submitTimeoutMs,
       );
     } catch (err) {
       session.close('pairing ended');
       if (signal.aborted || codeOf(err) === PairStreamErrorCode.Aborted) return cancelled();
       if (codeOf(err) === PairStreamErrorCode.Timeout) return finish(HubPairStage.Expired, OfferPairingErrorCode.Timeout);
-      // The stream or the transport dropped: dial again while the administrator decides.
-      if (await retryWait()) continue;
+      // The stream or the transport dropped: dial again while the hub owner decides.
+      if (await claim.retry()) continue;
       if (signal.aborted) return cancelled();
-      if (waiting) return finish(HubPairStage.Expired, OfferPairingErrorCode.Timeout);
+      if (claim.waiting) return finish(HubPairStage.Expired, OfferPairingErrorCode.Timeout);
       const code =
         err instanceof PairStreamError && err.code === PairStreamErrorCode.BadReply
           ? OfferPairingErrorCode.InvalidReply
@@ -475,19 +418,14 @@ export async function runOfferPairing(args: OfferPairingArgs, deps: OfferPairing
       return finish(HubPairStage.Error, code, err instanceof Error ? err.message : String(err));
     }
     session.close('pairing done');
+    if (signal.aborted) return cancelled();
 
     if (!reply.ok) {
       if (reply.error === PairingErrorCode.Rejected) return finish(HubPairStage.Rejected, reply.error, reply.message);
       if (reply.error === PairingErrorCode.CodeExpired) return finish(HubPairStage.Expired, reply.error, reply.message);
       return finish(HubPairStage.Error, reply.error, reply.message);
     }
-    if ('status' in reply && reply.status === PairReplyStatus.Approved) return await complete(reply.hubId, address, reply.device.id);
-    if ('status' in reply && reply.status === PairReplyStatus.Pending) {
-      // The hub ended the stream after pending replies: ask again.
-      if (await retryWait()) continue;
-      if (signal.aborted) return cancelled();
-      return finish(HubPairStage.Expired, OfferPairingErrorCode.Timeout);
-    }
+    if (reply.status === PairReplyStatus.Approved) return await complete(reply.hubId, address, reply.device.id);
     // A queued request without a code's answer: the hub ignored the code.
     return finish(HubPairStage.Error, PairingErrorCode.CodeUnsupported);
   }

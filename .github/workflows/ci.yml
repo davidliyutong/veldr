@@ -50,15 +50,17 @@ jobs:
       - run: diff dist/native-linux/SHA256SUMS dist/native/SHA256SUMS
 
   # Runs ALL repository checks, typechecks, formatting checks, web import-cycle
-  # checks, and ALL Linux unit+extended test suites (backend, web, desktop,
-  # site, mobile, cloud, cloud-web, scripts) without stopping on the first
-  # failure, publishing a consolidated Markdown summary and uploading structured
-  # JSON/JUnit test reports.
+  # checks, and ALL Linux unit+extended test suites (backend, packages, web,
+  # desktop, site, mobile, cloud, cloud-web, scripts) without stopping on the
+  # first failure, publishing a consolidated Markdown summary and uploading
+  # structured JSON/JUnit test reports.
   check:
     runs-on: ubuntu-24.04
     needs: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native
@@ -67,13 +69,18 @@ jobs:
         run: chmod +x dist/native/* 2>/dev/null || true
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          package_json_file: web/package.json
+          package_json_file: renderer/package.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: |
-            web/pnpm-lock.yaml
+            packages/ui/pnpm-lock.yaml
+            packages/session-i18n/pnpm-lock.yaml
+            packages/terminal/pnpm-lock.yaml
+            packages/conversation/pnpm-lock.yaml
+            packages/session-views/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
@@ -81,7 +88,7 @@ jobs:
             cloud/pnpm-lock.yaml
             cloud/web/pnpm-lock.yaml
             mobile/pnpm-lock.yaml
-            extensions/*/pnpm-lock.yaml
+            plugins/vscode/bridge/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
@@ -91,6 +98,8 @@ jobs:
           SKIP_AI_RUNTIME: 1
       - name: Static checks, typecheck and formatting (all packages)
         id: checks
+        env:
+          ALLOWLIST_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
         continue-on-error: true
         run: >
           bun scripts/check-all.ts
@@ -142,7 +151,12 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: |
-            web/pnpm-lock.yaml
+            packages/ui/pnpm-lock.yaml
+            packages/session-i18n/pnpm-lock.yaml
+            packages/terminal/pnpm-lock.yaml
+            packages/conversation/pnpm-lock.yaml
+            packages/session-views/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
             backend/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -158,7 +172,8 @@ jobs:
       - name: Install test dependencies
         run: |
           pnpm -C backend install --frozen-lockfile
-          pnpm -C web install --frozen-lockfile
+          bash scripts/install-client-packages.sh
+          pnpm -C renderer install --frozen-lockfile
           pnpm -C desktop install --frozen-lockfile
           bun backend/scripts/fetch-deps.ts --only vt
         env:
@@ -166,10 +181,10 @@ jobs:
       - name: Run platform unit and extended tests (flaky retry-once)
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            suites="backend:hub,web,desktop,scripts"
+            suites="backend:hub,packages,web,desktop,scripts"
             title="Windows Test Summary"
           else
-            suites="backend,web,desktop,scripts"
+            suites="backend,packages,web,desktop,scripts"
             title="macOS Test Summary"
           fi
           bun scripts/test-all.ts \
@@ -235,7 +250,12 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: |
-            web/pnpm-lock.yaml
+            packages/ui/pnpm-lock.yaml
+            packages/session-i18n/pnpm-lock.yaml
+            packages/terminal/pnpm-lock.yaml
+            packages/conversation/pnpm-lock.yaml
+            packages/session-views/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
@@ -246,12 +266,19 @@ jobs:
         run: |
           pnpm -C desktop install --frozen-lockfile
           pnpm -C e2e install --frozen-lockfile
-          # Playwright drives Electron: no browser to download, only the
-          # system libraries Chromium (and so Electron) needs.
-          pnpm -C e2e exec playwright install-deps chromium
+          # The UI fixtures need a standalone browser and the same fonts
+          # across runs. Electron exercises the desktop windows separately.
+          pnpm -C e2e exec playwright install --with-deps chromium
           if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v dbus-daemon >/dev/null 2>&1 || ! command -v gnome-keyring-daemon >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb dbus gnome-keyring
           fi
+      - name: Check synthetic UI geometry in Chromium
+        id: playground
+        continue-on-error: true
+        run: |
+          bash scripts/install-client-packages.sh
+          pnpm -C renderer install --frozen-lockfile
+          make playground PLAYGROUND_ARGS='--check --extended --evidence'
       - name: Run E2E under Xvfb
         run: xvfb-run -a -s "-screen 0 2200x1300x24" make e2e
         env:
@@ -265,6 +292,19 @@ jobs:
         with:
           name: e2e-results
           path: dist/e2e/results
+      - name: Upload synthetic UI geometry and screenshots
+        if: always() && steps.playground.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-playground
+          path: |
+            dist/playground/report.json
+            dist/playground/*.png
+          if-no-files-found: error
+          retention-days: 7
+      - name: Fail on UI geometry regressions
+        if: "!cancelled() && steps.playground.outcome == 'failure'"
+        run: exit 1
 
   # Stage 1 cross-compilation of all 6 POSIX archives + Windows hub executable.
   # Runs in parallel with `check` and `test-platforms` so build/bundle/packaging
@@ -282,13 +322,18 @@ jobs:
         run: chmod +x dist/native/* 2>/dev/null || true
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          package_json_file: web/package.json
+          package_json_file: renderer/package.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: |
-            web/pnpm-lock.yaml
+            packages/ui/pnpm-lock.yaml
+            packages/session-i18n/pnpm-lock.yaml
+            packages/terminal/pnpm-lock.yaml
+            packages/conversation/pnpm-lock.yaml
+            packages/session-views/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
@@ -296,7 +341,7 @@ jobs:
             cloud/pnpm-lock.yaml
             cloud/web/pnpm-lock.yaml
             mobile/pnpm-lock.yaml
-            extensions/*/pnpm-lock.yaml
+            plugins/vscode/bridge/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
@@ -309,6 +354,8 @@ jobs:
           WITH_WINDOWS: 1
           SKIP_AI_RUNTIME: 1
           SKIP_NATIVE: 1
+      - name: Run the packaged Linux node and terminal
+        run: bash e2e/machines/payloads/machine-node/archive.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-packages
@@ -323,8 +370,8 @@ jobs:
         with:
           name: ui
           path: |
-            web/dist
-            !web/dist/**/*.map
+            renderer/dist
+            !renderer/dist/**/*.map
           if-no-files-found: error
 
   # Stage 2 desktop directory packaging on Linux, macOS and Windows, consuming

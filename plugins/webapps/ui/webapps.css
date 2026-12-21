@@ -1,0 +1,284 @@
+/* ---------- Web Apps panel ---------- */
+.webapps-panel,
+.webapps-panel-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+/* A row's content (the kit's List draws the row): the App's mark, its
+   name, where it is, and a dot while a tab shows it. */
+.webapps-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding-left: 8px;
+  color: var(--fg-dim);
+  font-size: var(--fs-base);
+}
+.ui-collection-row:hover .webapps-item {
+  color: var(--fg);
+}
+.webapps-item-name {
+  flex: 0 1 auto;
+  min-width: 2em;
+}
+.webapps-item-place {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+/* The dot's place when no tab shows the App, so names line up. */
+.webapps-item-dot {
+  flex: none;
+  width: 8px;
+}
+/* An app's name edited in place. */
+.webapps-item-rename {
+  margin: 2px 12px 2px 8px;
+}
+.webapps-item-icon {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+  color: var(--fg-mute);
+}
+/* An app's icon, its profile's color as a dot on its corner. */
+.webapps-item-mark {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.webapps-item-profile {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 0 1.5px var(--bg-1);
+}
+
+.webapps-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  container-type: inline-size;
+}
+.webapps-settings-desc {
+  margin: 0;
+}
+/* The list on one side, the one chosen on the other; stacked when narrow. */
+.webapps-md {
+  display: grid;
+  grid-template-columns: minmax(15rem, 2fr) minmax(0, 3fr);
+  gap: 20px;
+  align-items: start;
+}
+@container (max-width: 40rem) {
+  .webapps-md {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.webapps-master {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.webapps-master .ui-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.webapps-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--field);
+  color: var(--fg-mute);
+}
+.webapps-search:focus-within {
+  border-color: var(--focus-ring);
+}
+.webapps-search > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.webapps-search input {
+  flex: 1;
+  min-width: 0;
+  height: 1.75rem;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+}
+.webapps-count {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+.webapps-no-match {
+  margin: 4px 0;
+  font-size: var(--fs-sm);
+}
+/* A row of the lists (the kit's List): its mark, name and meta; the one
+   chosen is the list's current row. */
+.webapps-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.webapps-list .ui-collection-row[aria-current='true'] {
+  background: var(--bg-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.webapps-detail {
+  container: webapps-detail / inline-size;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+}
+.webapps-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.webapps-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.webapps-detail-title {
+  flex: 1;
+  min-width: 4rem;
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+/* The chosen one's actions: they fold into "⋯" before the name is cut. */
+.webapps-detail-actions {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.webapps-saving {
+  font-size: var(--fs-sm);
+}
+/* A profile's apps: names that flow onto more lines (ui-flow). */
+.webapps-users {
+  gap: 4px 12px;
+}
+.webapps-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.webapps-form-title {
+  font-weight: 600;
+  font-size: var(--fs-lg);
+}
+/* The one chosen's fields, and a form's, are setting rows (SettingItem):
+   in a detail too narrow for a name beside its control, the control goes
+   under it, as on a narrow settings page. */
+.webapps-detail .settings-input {
+  width: 16rem;
+}
+@container webapps-detail (max-width: 30rem) {
+  .webapps-detail .setting-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .webapps-detail .setting-end {
+    justify-content: flex-start;
+    margin-top: 4px;
+    max-width: none;
+  }
+}
+/* A profile's colors: swatches that flow onto more lines (ui-flow). */
+.webapps-swatches {
+  align-items: center;
+  gap: 6px;
+}
+.webapps-swatch {
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+}
+.webapps-swatch.selected {
+  border-color: var(--fg);
+}
+/* A Web App's icon: how it is chosen, a preview, and the symbols to pick from. */
+.webapps-icon-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.webapps-icon-preview {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--ic-sm) + 10px);
+  height: calc(var(--ic-sm) + 10px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.webapps-icon-grid {
+  display: grid;
+  align-self: stretch;
+  grid-template-columns: repeat(auto-fill, minmax(28px, 1fr));
+  gap: 2px;
+  max-height: 136px;
+  overflow: auto;
+}
+/* A symbol to pick: an option of the grid, a small control square. */
+.webapps-icon-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 2px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+.webapps-icon-option > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+@media (hover: hover) {
+  .webapps-icon-option:hover:not(:disabled) {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
+}
+.webapps-icon-grid .selected {
+  background: var(--bg-3);
+  color: var(--accent);
+}
+.webapps-detail .webapps-color-input {
+  width: 96px;
+  font-family: var(--mono);
+}
+.webapps-form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}

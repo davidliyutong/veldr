@@ -20,7 +20,7 @@ export interface PushTargetOps {
   ): { readonly promise: Promise<{ readonly ok: boolean; readonly error?: string }> };
 }
 
-/** The Hub refused to keep the phone's push target (its code: `push_key_mismatch`, `push_unavailable`, `device_class_denied` of a Hub of an earlier release, …). */
+/** The Hub refused to keep the phone's push target (its code: `push_key_mismatch`, `push_unavailable`, …). */
 export class PushTargetError extends Error {
   readonly code: string;
 
@@ -92,6 +92,7 @@ export async function renewPushSubscription(input: {
   const p256dh = sub?.getKey('p256dh');
   const auth = sub?.getKey('auth');
   let renewed = 0;
+  const retire = new Set<string>();
   for (const pairing of pairings) {
     let routingId: string | null = null;
     if (sub && p256dh && auth && input.cloud) {
@@ -107,13 +108,20 @@ export async function renewPushSubscription(input: {
         routingId = null;
       }
     }
-    // The old registration ends either way: a Hub that still holds it is
-    // refused by the Cloud and disables it.
-    if (routingId !== pairing.pushRoutingId) {
-      await input.cloud?.unregisterPushSubscription(pairing.pushRoutingId!).catch(() => {});
-    }
-    await input.store.savePairing({ ...pairing, pushRoutingId: routingId });
-    if (routingId) renewed++;
+    const saved = await input.store.changePushRoute(pairing, routingId);
+    if (saved) {
+      if (routingId !== pairing.pushRoutingId) retire.add(pairing.pushRoutingId!);
+      if (routingId) renewed++;
+    } else if (routingId) retire.add(routingId);
   }
+  // Registrations may be shared across hubs. Settle every local write
+  // before retiring superseded routes or an unused late registration.
+  if (input.cloud) await retireUnusedRoutes(input.store, input.cloud, retire);
   return renewed;
+}
+
+export async function retireUnusedRoutes(store: MobileNamespaceStore, cloud: PushSubscriptionApi, ids: ReadonlySet<string>) {
+  if (!ids.size) return;
+  const used = new Set((await store.listAllPairings()).map((p) => p.pushRoutingId));
+  for (const id of ids) if (!used.has(id)) await cloud.unregisterPushSubscription(id).catch(() => {});
 }

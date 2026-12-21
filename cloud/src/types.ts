@@ -142,6 +142,7 @@ export interface EndpointCandidate {
 }
 
 export interface HubDirectoryRecord {
+  registrationId?: string;
   hubId: string;
   accountId: string;
   name: string;
@@ -156,6 +157,7 @@ export interface HubDirectoryRecord {
 }
 
 export interface PairingSessionRecord {
+  directoryWindow?: string;
   id: string;
   hubId: string;
   accountId: string;

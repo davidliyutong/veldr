@@ -22,14 +22,12 @@
 // others), and files belong to the user.
 import { createHash, randomBytes, type BinaryToTextEncoding } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rm, truncate } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
-import { extract, type ReadEntry } from 'tar';
+import { entryMode, refusal, unpackTarGzSafe } from '#shared/artifacts/downloader.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { subprocessProxyEnv } from '#shared/lib/proxy.ts';
 import { downloadURLRefusal, redactURLs, shownURL } from '#shared/lib/urls.ts';
 import { lastN, lookPath, run, runError } from './programs.ts';
 
@@ -111,6 +109,46 @@ function wgetNoConfig(wget: string, env: Record<string, string>): Promise<boolea
   return p;
 }
 
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function parseWgetRedirect(output: string): { status: number; location: string } | null {
+  let status = 0;
+  let location = '';
+  for (const raw of output.split(/\r?\n/)) {
+    const statusMatch = /^\s*HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i.exec(raw);
+    if (statusMatch) {
+      status = Number(statusMatch[1]);
+      location = '';
+      continue;
+    }
+    if (status !== 0 && location === '') {
+      const locMatch = /^\s*location:\s*(.+)$/i.exec(raw);
+      if (locMatch) location = locMatch[1]!.trim();
+    }
+  }
+  return REDIRECT_STATUSES.has(status) && location ? { status, location } : null;
+}
+
+function nextHttpsRedirect(current: URL, location: string, shown: string): URL {
+  if (/[\r\n\0]/.test(location)) {
+    throw new Error(`download ${shown}: refused malformed redirect`);
+  }
+  let next: URL;
+  try {
+    next = new URL(location, current.href);
+  } catch {
+    throw new Error(`download ${shown}: refused invalid redirect`);
+  }
+  if (next.protocol !== 'https:') {
+    throw new Error(`download ${shown}: refused redirect downgrade to ${shownURL(next.href)}`);
+  }
+  if (!next.hostname || next.username !== '' || next.password !== '') {
+    throw new Error(`download ${shown}: refused redirect to ${shownURL(next.href)}`);
+  }
+  return next;
+}
+
 /** Fetches url with the machine's curl, else wget (their proxy variables
  * and certificate authorities apply, the user's configuration files of
  * either do not), into a file beside the versions, at most max bytes within
@@ -121,9 +159,14 @@ export async function download(
   o: { env: Record<string, string>; signal: AbortSignal; max: number; timeoutMs: number },
 ): Promise<Staged> {
   const u = downloadURL(url);
+  const shown = shownURL(u.href);
   const curl = await lookPath('curl', o.env.PATH);
   const wget = curl ? null : await lookPath('wget', o.env.PATH);
   if (!curl && !wget) throw new Error('neither curl nor wget is available on the machine');
+  const gnuWget = wget ? await wgetNoConfig(wget, o.env) : false;
+  if (wget && !gnuWget && u.protocol === 'https:') {
+    throw new Error(`download ${shown}: BusyBox wget cannot enforce HTTPS-only redirects; install curl or GNU wget`);
+  }
   await mkdir(l.root, { recursive: true, mode: 0o755 });
   const file = staged(l, 'download');
   await (await open(file, 'wx', 0o600)).close();
@@ -149,18 +192,59 @@ export async function download(
     );
   }, 1000);
   try {
-    // curl -q first: no .curlrc; wget: an empty WGETRC, and GNU wget's
-    // --no-config where it has it (BusyBox's has neither file nor flag).
-    const args = curl
-      ? ['-q', '-fsSL', '--retry', '2', '--proto', '=http,https', '--proto-redir', '=http,https', '-o', file, u.href]
-      : [...((await wgetNoConfig(wget!, o.env)) ? ['--no-config'] : []), '-q', '-O', file, u.href];
-    const env = curl ? o.env : { ...o.env, WGETRC: rc };
-    const r = await run(curl ?? wget!, args, { env, timeoutMs: o.timeoutMs, signal: ac.signal });
-    // What is said of it names the URL by its origin and path only.
-    const shown = shownURL(u.href);
-    if (tooLarge) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
-    const err = runError(r);
-    if (err) throw new Error(redactURLs(`download ${shown}: ${err} ${lastN(r.out, 400)}`.trim()));
+    // curl -q first: no .curlrc; pin protocol & redirect protocol so an https://
+    // download can never downgrade to cleartext http:// on redirect.
+    // wget: an empty WGETRC, and GNU wget's --no-config. For HTTPS downloads,
+    // disable wget automatic redirects (--max-redirect=0 -S) and validate each
+    // Location hop in Node so an https:// download can never downgrade to http://.
+    const baseEnv = subprocessProxyEnv(o.env);
+    const env = curl ? baseEnv : { ...baseEnv, WGETRC: rc };
+    if (curl || u.protocol !== 'https:') {
+      const proto = u.protocol === 'https:' ? '=https' : '=http,https';
+      const args = curl
+        ? [
+            '-q',
+            '-fsSL',
+            '--retry',
+            '2',
+            '--max-redirs',
+            String(MAX_REDIRECTS),
+            '--connect-timeout',
+            '10',
+            '--proto',
+            proto,
+            '--proto-redir',
+            proto,
+            '-o',
+            file,
+            u.href,
+          ]
+        : [...(gnuWget ? ['--no-config', `--max-redirect=${MAX_REDIRECTS}`, '-t', '3'] : []), '-q', '-T', '10', '-O', file, u.href];
+      const r = await run(curl ?? wget!, args, { env, timeoutMs: o.timeoutMs, signal: ac.signal });
+      if (tooLarge) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
+      const err = runError(r);
+      if (err) throw new Error(redactURLs(`download ${shown}: ${err} ${lastN(r.out, 400)}`.trim()));
+    } else {
+      const deadline = Date.now() + o.timeoutMs;
+      let current = u;
+      for (let hops = 0; ; hops++) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw new Error(`download ${shown}: timed out`);
+        const args = ['--no-config', '--max-redirect=0', '-S', '-t', '3', '-q', '-T', '10', '-O', file, current.href];
+        const r = await run(wget!, args, { env, timeoutMs: remainingMs, signal: ac.signal });
+        if (tooLarge) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
+        if (r.code === 0 && !r.failure) break;
+        const redirect = !r.failure && !ac.signal.aborted ? parseWgetRedirect(r.out) : null;
+        if (redirect) {
+          if (hops >= MAX_REDIRECTS) throw new Error(`download ${shown}: too many redirects`);
+          current = nextHttpsRedirect(current, redirect.location, shown);
+          await truncate(file, 0);
+          continue;
+        }
+        const err = runError(r);
+        throw new Error(redactURLs(`download ${shown}: ${err} ${lastN(r.out, 400)}`.trim()));
+      }
+    }
     const st = await lstat(file);
     if (st.size > o.max) throw new Error(`download ${shown}: larger than ${o.max} bytes`);
     return { file, digest: await sha256Of(file) };
@@ -175,78 +259,15 @@ export async function download(
 }
 
 /** Why an entry of a tarball refuses the archive, "" when it may be
- * unpacked. name is its path in the archive, whose first component (the
- * archive's own directory) is stripped. */
-export function refusal(name: string, type: string, linkpath = ''): string {
-  if (name.startsWith('/')) return `${name}: an absolute path`;
-  const parts = name.split('/');
-  if (parts.includes('..')) return `${name}: a path with ".."`;
-  const rel = parts.slice(1).join('/');
-  switch (type) {
-    case 'Directory':
-    case 'File':
-    case 'OldFile':
-    case 'ContiguousFile':
-      return '';
-    case 'SymbolicLink': {
-      if (linkpath.startsWith('/')) return `${name}: a link to an absolute path`;
-      const target = posix.normalize(posix.join(posix.dirname(rel), linkpath));
-      if (target === '..' || target.startsWith('../')) return `${name}: a link leaving the release`;
-      return '';
-    }
-    case 'Link':
-      // A hard link names its target from the archive's root.
-      if (linkpath.startsWith('/') || linkpath.split('/').includes('..')) return `${name}: a link leaving the release`;
-      return '';
-  }
-  return `${name}: an entry of type ${type}`;
-}
-
-/** The mode an entry is written with: the owner's bits (and the owner may
- * always read and write it), others' read and execute bits. */
-export const entryMode = (mode: number, dir: boolean): number => (mode & 0o755) | (dir ? 0o700 : 0o600);
+ * unpacked (canonical implementation in #shared/artifacts/downloader.ts). */
+export { entryMode, refusal };
 
 /** Unpacks a gzipped tarball into dest (which exists), its top directory
  * stripped; throws when an entry refuses it (refusal) or it unpacks to more
  * than maxUnpacked bytes. With keep, only the entries whose path below the
  * top directory it takes are written (every entry is still checked). */
 export async function unpack(tarball: string, dest: string, maxUnpacked: number, keep?: (rel: string) => boolean): Promise<void> {
-  let refused: Error | null = null;
-  let n = 0;
-  const x = extract({
-    cwd: dest,
-    strip: 1,
-    strict: true,
-    preservePaths: false,
-    preserveOwner: false,
-    noMtime: true,
-    filter: (path: string, entry: unknown) => {
-      if (refused) return false;
-      const e = entry as ReadEntry;
-      const why = refusal(path, e.type, e.linkpath ?? '');
-      if (why) {
-        refused = new Error(`the tarball has ${why}`);
-        x.abort(refused);
-        return false;
-      }
-      if (keep && !keep(path.split('/').slice(1).join('/'))) return false;
-      if (typeof e.mode === 'number') e.mode = entryMode(e.mode, e.type === 'Directory');
-      return true;
-    },
-  });
-  const count = new Transform({
-    transform(b: Buffer, _enc, cb) {
-      n += b.length;
-      if (n > maxUnpacked) cb(new Error(`the tarball unpacks to more than ${maxUnpacked} bytes`));
-      else cb(null, b);
-    },
-  });
-  try {
-    await pipeline(createReadStream(tarball, { highWaterMark: 256 << 10 }), createGunzip(), count, x);
-  } catch (e) {
-    throw refused ?? e;
-  }
-  if (refused) throw refused;
+  await unpackTarGzSafe(tarball, dest, maxUnpacked, { strip: 1, keep });
 }
 
 /** Removes the entries of l's directory other than keep unused for

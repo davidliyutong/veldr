@@ -9,30 +9,14 @@
 // (a page that does not answer), goes to that native question at once.
 // A system shutdown never waits.
 //
-// Switching the main window to another hub replaces the app's windows
-// without closing them the usual way (their pages go with them): the
-// switch asks each page first (confirm, reason 'switch'), one at a time
-// (confirmAll), and happens only once every page has let go. A page that
-// stays (Cancel, a failed save, Show) cancels the whole switch, and every
-// window stays as it was.
+// A hub switch replaces the entire workbench. Only its opener owns drafts.
 
-import { decodeEndpointParams, type CloseAnswer } from '../../web/src/host/contract';
+import type { CloseAnswer } from '@workspace/desktop-contract';
 
 /** How long the page has to say it shows the question. */
 export const ACK_MS = 3000;
 
 export type { CloseAnswer };
-
-export function isCloseAnswer(v: unknown): v is CloseAnswer {
-  return decodeEndpointParams('closeConfirm.answer', v).ok;
-}
-
-/** The page's count of panes with unsaved changes, when it is one:
- * an integer from 0 to 10000. */
-export function parseUnsaved(v: unknown): number | undefined {
-  const res = decodeEndpointParams('closeConfirm.setUnsaved', v);
-  return res.ok ? res.value : undefined;
-}
 
 /** What the question is for: closing the window (also quitting), or a hub
  * switch replacing it. */
@@ -59,12 +43,8 @@ export interface CloseGuard {
   setUnsaved(n: number): void;
   /** Whether the page currently reports any unsaved changes. */
   hasUnsaved(): boolean;
-  /** The window's close event: true lets it close now (on to the page's
-   * objection to unloading, if any); false prevents it while the page
-   * asks. With alwaysAsk, asks even when unsaved is 0 (for detached tab
-   * windows that must close their tab before the window closes). A shutdown
-   * is never held. */
-  onClose(shutdown?: boolean, alwaysAsk?: boolean): boolean;
+  /** A system shutdown never waits. */
+  onClose(shutdown?: boolean): boolean;
   /** Asks the page whether a hub switch may replace its window, without
    * closing it: true at once without unsaved changes, else once the page
    * answers Close (it saved them, or the user let them go); false when it
@@ -104,7 +84,7 @@ export function closeGuard(host: CloseGuardHost): CloseGuard {
     hasUnsaved() {
       return unsaved > 0;
     },
-    onClose(shutdown = false, alwaysAsk = false) {
+    onClose(shutdown = false) {
       if (switching) {
         // Closed while the page is asked about a switch: no switch, and the
         // close goes on to the native question, as a second close does.
@@ -113,8 +93,8 @@ export function closeGuard(host: CloseGuardHost): CloseGuard {
         settle(false);
         return true;
       }
-      if (shutdown || (!alwaysAsk && unsaved === 0)) return true;
-      if (!alwaysAsk && host.unattended?.()) return true;
+      if (shutdown || unsaved === 0) return true;
+      if (host.unattended?.()) return true;
       if (through) {
         through = false;
         return true;
@@ -182,14 +162,4 @@ export function closeGuard(host: CloseGuardHost): CloseGuard {
       asking = acked = through = false;
     },
   };
-}
-
-/** Asks the pages of the windows a hub switch replaces, one at a time and
- * those with unsaved changes first, whether they may go: true once every
- * one has let go; false at the first that stays, without asking the rest
- * (the switch does not happen). */
-export async function confirmAll(guards: readonly CloseGuard[]): Promise<boolean> {
-  const order = [...guards].sort((a, b) => Number(b.hasUnsaved()) - Number(a.hasUnsaved()));
-  for (const g of order) if (!(await g.confirm())) return false;
-  return true;
 }

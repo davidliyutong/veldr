@@ -1,0 +1,687 @@
+import { expect, test } from 'bun:test';
+import { rejects } from 'node:assert/strict';
+import { buffer } from 'node:stream/consumers';
+import { join } from 'node:path';
+import { existsSync, readdirSync, renameSync, statSync, readFileSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { publicBytes, signPlugin, signatureFile } from '#shared/plugins/signing.ts';
+import { ZipFile } from 'yazl';
+import { runDir } from '#shared/host/hostdirs.ts';
+import { write } from '#shared/host/userfile.ts';
+import { tempDir, removeAtEnd } from '#shared/testdata/tempdir.ts';
+import { extended } from '#shared/testdata/extended.ts';
+import { digest, readPackage } from '#shared/plugins/archive.ts';
+import { installationStore } from '#shared/plugins/installed.ts';
+import { running, testHub, testPeer, TEST_HOST, TEST_ORIGIN } from '#kernel/testing.ts';
+import { testExtensionHost } from '#kernel/plugins/extensions/testing.ts';
+import { PackageFailure } from '#kernel/plugins/packages/management.ts';
+import { restartRequest, packageRoutes, type PackageChange, type PackageSnapshot } from '../../../packages/hub-contract/src/plugins.ts';
+import { PluginPackages } from '../common/plugin-packages.ts';
+import { requestPackages, servePackages } from '../common/plugin-control.ts';
+import { pluginPaths } from '#shared/plugins/storage.ts';
+import { initPlugin } from './plugin-cli.ts';
+import { checkModule, packPlugin, openSigningKey, generateSigningKey } from './plugin-build.ts';
+
+const publisher = generateKeyPairSync('ed25519').privateKey;
+const archive = (
+  version: string,
+  options: {
+    key?: KeyObject | null;
+    damage?: 'key' | 'signature' | 'manifest' | 'module' | 'missing';
+    id?: string;
+    host?: string;
+    dependencies?: Record<string, string>;
+    reload?: boolean;
+    code?: string;
+    routes?: string[];
+    capabilities?: string[];
+  } = {},
+) => {
+  const zip = new ZipFile();
+  const code = Buffer.from(
+    options.code ??
+      `export function activate(ctx) {
+    ctx.http.api.get('/', (c) => c.json({ version: '${version}', setting: ctx.settings.bool('sample.enabled') }));
+  }`,
+  );
+  const key = options.key === undefined ? publisher : options.key;
+  const manifest = {
+    signingKey: (key && options.damage !== 'key' && publicBytes(key).toString('base64')) || undefined,
+    format: 1,
+    id: options.id ?? 'sample',
+    version,
+    engines: { host: options.host ?? '^1' },
+    dependencies: options.dependencies,
+    hub: { host: 'extension', reload: options.reload ?? false },
+    entrypoints: { hub: 'dist/hub.mjs' },
+    integrity: { hub: digest(code) },
+    contributes: {
+      capabilities: options.capabilities,
+      routes: (options.routes ?? ['/']).map((path) => ({ method: 'GET', path })),
+      settings: { [(options.id ?? 'sample') + '.enabled']: true },
+    },
+  };
+  const raw = Buffer.from(JSON.stringify(manifest));
+  zip.addBuffer(options.damage === 'manifest' ? Buffer.concat([raw, Buffer.from(' ')]) : raw, 'manifest.json', { compress: false });
+  if (key && options.damage !== 'missing')
+    zip.addBuffer(options.damage === 'signature' ? Buffer.alloc(64) : signPlugin(raw, key), signatureFile, { compress: false });
+  zip.addBuffer(options.damage === 'module' ? Buffer.from('export function activate() {}') : code, manifest.entrypoints.hub, {
+    compress: false,
+  });
+  const result = buffer(zip.outputStream);
+  zip.end();
+  return result;
+};
+
+const manager = (base: string) => new PluginPackages(base, [], checkModule);
+async function live(base: string, headless = false) {
+  const packages = manager(base);
+  const fixture = testHub({
+    packages: { manager: packages, headless },
+    catalog: [],
+    storage: { hubId: 'test', settingsPath: join(base, 'settings.json') },
+    extensionHost: testExtensionHost(new Map()),
+  });
+  const { hub } = fixture;
+  const close = running(hub);
+  try {
+    await hub.ready;
+    const warnings: unknown[] = [];
+    await packages.restore(hub.plugins, (e) => warnings.push(e));
+    return { ...fixture, packages, close, warnings, read: async () => (await fixture.request('GET', '/api/p/sample')).json() };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+test('unsigned approval belongs to one archive, while the verified signing key survives restarts and pending updates', async () => {
+  const base = tempDir('pkg-signer-');
+  const offline = manager(base);
+  const unsigned = await archive('1.0.0', { key: null, reload: true });
+  await rejects(offline.run({ action: 'install' }, unsigned), new RegExp('--allow-unsigned ' + digest(unsigned)));
+  await rejects(offline.run({ action: 'install', unsigned: digest(unsigned) }, await archive('1.0.1', { key: null })), {
+    issue: 'unsigned',
+  });
+  for (const damage of ['key', 'signature', 'manifest', 'module', 'missing'] as const) {
+    const altered = await archive('1.0.0', { damage });
+    await rejects(offline.run({ action: 'install', unsigned: digest(altered) }, altered), damage === 'module' ? /mismatched/ : /signature/);
+  }
+  await rejects(offline.run({ action: 'install', unsigned: digest(unsigned) }, await archive('1.0.1')), { issue: 'changed' });
+  expect(installationStore(base).list()).toHaveLength(0);
+  await offline.run({ action: 'install', unsigned: digest(unsigned) }, unsigned);
+  const signed = await archive('2.0.0', { reload: true });
+  const fingerprint = digest(publicBytes(publisher));
+  const candidates = [await archive('3.0.0', { key: null }), await archive('3.0.0', { key: generateKeyPairSync('ed25519').privateKey })];
+  const liveHub = await live(base);
+  try {
+    const pending = await liveHub.packages.run({ action: 'update' }, signed);
+    expect(pending.plugins[0]).toMatchObject({ signer: null, nextSigner: fingerprint, pending: 'replace' });
+    for (const bytes of candidates)
+      await rejects(liveHub.packages.run({ action: 'update', unsigned: digest(bytes) }, bytes), { issue: 'signer_changed' });
+  } finally {
+    await liveHub.close();
+  }
+  const cold = await live(base);
+  try {
+    expect(cold.warnings).toEqual([]);
+    expect(cold.packages.installed()[0]).toMatchObject({ version: '2.0.0', signer: fingerprint });
+    for (const bytes of candidates)
+      await rejects(cold.packages.run({ action: 'update', unsigned: digest(bytes) }, bytes), { issue: 'signer_changed' });
+    expect(await cold.read()).toMatchObject({ version: '2.0.0' });
+  } finally {
+    await cold.close();
+  }
+});
+
+test('a paired session cannot approve desktop code, and a stale review cannot replace the bytes the user saw', async () => {
+  const base = tempDir('pkg-review-');
+  const { hub, request, packages, close } = await live(base);
+  try {
+    const zip = await archive('1.0.0', { key: null });
+    const hash = digest(zip);
+    const read = async () => (await (await request('GET', packageRoutes.device, { desktop: true })).json()) as PackageSnapshot;
+    const { hubId, bootId, catalogRevision } = await read();
+    const initial: PackageChange = {
+      hubId,
+      bootId,
+      catalogRevision,
+      id: 'sample',
+      previous: null,
+      pending: null,
+      digest: hash,
+      action: 'install',
+      unsigned: hash,
+    };
+    const send = (path: string, review: PackageChange, desktop: boolean, body = zip) =>
+      hub.fetch(
+        new Request(TEST_ORIGIN + path, {
+          method: 'POST',
+          body,
+          headers: { Host: TEST_HOST, 'X-Plugin-Review': JSON.stringify(review), 'X-Same-Host': 'true' },
+        }),
+        testPeer({ desktop }),
+      );
+    expect((await request('GET', packageRoutes.device)).status).toBe(404);
+    expect(await (await request('GET', packageRoutes.workspace)).json()).toMatchObject({ canChange: false });
+    for (const path of Object.values(packageRoutes)) expect((await send(path, initial, false)).status).toBe(404);
+    const addDirectory = (path: string, desktop: boolean, revision: number) =>
+      request('POST', path + '/sources', {
+        desktop,
+        body: JSON.stringify({ hubId, bootId, catalogRevision: revision, request: { action: 'addSource', directory: base } }),
+      });
+    for (const path of [packageRoutes.device, packageRoutes.workspace]) {
+      expect((await addDirectory(path, false, catalogRevision)).status).toBe(404);
+      expect((await addDirectory(path, true, catalogRevision + 1)).status).toBe(409);
+    }
+    expect(await packages.sources({ action: 'sources' })).toEqual([]);
+    expect(await (await send(packageRoutes.inspect, initial, true)).json()).toMatchObject({ signer: null, digest: hash });
+    expect(await (await send(packageRoutes.device, { ...initial, unsigned: undefined }, true)).json()).toEqual({ error: 'unsigned' });
+    for (const review of [
+      { ...initial, id: 'other' },
+      { ...initial, bootId: 'prior' },
+      { ...initial, hubId: 'elsewhere' },
+      { ...initial, pending: 'remove' },
+      { ...initial, previous: hash },
+    ])
+      expect(await (await send(packageRoutes.device, review, true)).json()).toEqual({ error: 'changed' });
+    expect(await (await send(packageRoutes.device, initial, true, await archive('1.1.0'))).json()).toEqual({ error: 'changed' });
+    expect(packages.installed()).toEqual([]);
+    expect(await (await send(packageRoutes.workspace, initial, true)).json()).toEqual({ ok: true });
+    expect(await (await send(packageRoutes.device, initial, true)).json()).toEqual({ error: 'changed' });
+    const review: PackageChange = {
+      hubId,
+      bootId,
+      catalogRevision: (await read()).catalogRevision,
+      id: 'sample',
+      previous: hash,
+      pending: null,
+      digest: null,
+      action: 'uninstall',
+    };
+    await packages.run({ action: 'install' }, await archive('1.0.0', { id: 'additional' }));
+    expect(await (await send(packageRoutes.device, review, true)).json()).toEqual({ error: 'changed' });
+    expect(packages.installed().map((p) => p.id)).toEqual(['additional', 'sample']);
+  } finally {
+    await close();
+  }
+});
+
+test('offline admission rejects unsupported hosts, reserved claims and route conflicts before writing', async () => {
+  const offline = manager(tempDir('pkg-admission-'));
+  await rejects(offline.run({ action: 'install' }, await archive('1.0.0', { id: 'chat' })), { issue: 'reserved' });
+  await rejects(offline.run({ action: 'install' }, await archive('1.0.0', { host: '>=2' })), { issue: 'incompatible' });
+  await rejects(offline.run({ action: 'install' }, await archive('1.0.0', { routes: ['/:a', '/:b'] })), /takes the requests/);
+  const reserved = await archive('1.0.0', { id: 'pairing', capabilities: ['pairing.request'] });
+  await rejects(offline.run({ action: 'install' }, reserved), /reserved capability/);
+  expect((await offline.run({ action: 'list' })).plugins).toEqual([]);
+});
+
+test('incompatible updates leave the serving release intact and failed activation rolls back', async () => {
+  const base = tempDir('pkg-install-');
+  const first = await archive('1.0.0');
+  await manager(base).run({ action: 'install' }, first);
+  const { hub, packages, read, warnings, close } = await live(base);
+  try {
+    expect(warnings).toEqual([]);
+    expect(await read()).toEqual({ version: '1.0.0', setting: true });
+    const before = hub.plugins.document();
+    await rejects(packages.run({ action: 'install' }, first), { issue: 'exists' });
+    for (const candidate of [
+      first,
+      await archive('0.9.9'),
+      await archive('2.0.0', { host: '<1' }),
+      await archive('1.1.0', { routes: ['/', '/'] }),
+      await archive('1.1.0', { code: 'export const invalid = 42;' }),
+      await archive('1.1.0', { code: 'export {activate} from "./missing.mjs";' }),
+    ])
+      await rejects(packages.run({ action: 'update' }, candidate));
+    expect(hub.plugins.document()).toEqual(before);
+    const fail = await archive('1.1.0', { code: 'export function activate() { throw Error("broken"); }' });
+    await rejects(packages.run({ action: 'update' }, fail), { issue: 'activation' });
+    expect(await read()).toEqual({ version: '1.0.0', setting: true });
+    expect(installationStore(base).read('sample')?.digest).toBe(digest(first));
+    expect(installationStore(base).pending()).toEqual([]);
+  } finally {
+    await close();
+  }
+});
+
+test('a new build upgrades its defaults, keeps replacements and respects deliberate uninstalls', async () => {
+  const base = tempDir('pkg-defaults-');
+  const build = async (version: string, check = checkModule) => {
+    const archives = await Promise.all(
+      ['follow', 'custom', 'removed'].map(async (id) => ({ id, bytes: await archive(version, { id }), defaultInstall: true })),
+    );
+    return new PluginPackages(base, [], check, async () => archives);
+  };
+  const first = await build('1.0.0');
+  expect((await first.run({ action: 'list' })).plugins).toHaveLength(3);
+  const unsigned = await archive('1.2.0', { id: 'follow', key: null });
+  const untrusted = new PluginPackages(base, [], checkModule, async () => [{ id: 'follow', bytes: unsigned, defaultInstall: true }]);
+  expect((await untrusted.run({ action: 'list' })).plugins.find((p) => p.id === 'follow')).toMatchObject({
+    version: '1.0.0',
+    signer: digest(publicBytes(publisher)),
+  });
+  await first.run({ action: 'update' }, await archive('1.2.0', { id: 'custom' }));
+  await first.run({ action: 'uninstall', id: 'removed' });
+  const next = await build('1.3.0', (side, code, manifest) => {
+    if (manifest.version !== '1.3.0') throw new PackageFailure('incompatible', 'unsupported API in ' + manifest.id);
+    checkModule(side, code, manifest);
+  });
+  const result = await next.run({ action: 'list' });
+  expect(result.warnings).toEqual(['Error: unsupported API in custom']);
+  expect(result.plugins.map(({ id, version }) => [id, version])).toEqual([
+    ['custom', '1.2.0'],
+    ['follow', '1.3.0'],
+  ]);
+});
+
+test('reload keeps the approved ZIP until the matching restart and retains explicit removals through a cold start', async () => {
+  const base = tempDir('pkg-reload-');
+  const first = await archive('1.0.0', { reload: true });
+  const second = await archive('2.0.0', { reload: true });
+  const store = installationStore(base);
+  const { packages, hub, read, close, setSetting } = await live(base);
+  try {
+    await packages.run({ action: 'install' }, first);
+    await setSetting('sample.enabled', false);
+    const before = restartRequest(hub.plugins.document());
+    const status = await packages.run({ action: 'update' }, second);
+    expect(status.plugins[0]).toMatchObject({ version: '1.0.0', pending: 'replace', nextVersion: '2.0.0' });
+    expect(hub.plugins.restart(before)).toEqual({ error: 'plugins_changed' });
+    expect(store.read('sample')?.digest).toBe(digest(first));
+    expect(await read()).toEqual({ version: '1.0.0', setting: false });
+    expect(hub.plugins.restart(restartRequest(hub.plugins.document()))).toHaveProperty('restart');
+    await hub.plugins.idle();
+    expect(store.read('sample')?.digest).toBe(digest(second));
+    expect(await read()).toEqual({ version: '2.0.0', setting: false });
+    const remove = await packages.run({ action: 'uninstall', id: 'sample' });
+    expect(remove.plugins[0]).toMatchObject({ pending: 'remove' });
+    expect(await read()).toMatchObject({ version: '2.0.0' });
+  } finally {
+    await close();
+  }
+  const cold = await live(base);
+  try {
+    expect(cold.warnings).toEqual([]);
+    expect(await cold.read()).toMatchObject({ error: 'not_found' });
+    expect(store.list()).toEqual([]);
+    await cold.packages.run({ action: 'install' }, first);
+    expect(await cold.read()).toEqual({ version: '1.0.0', setting: false });
+  } finally {
+    await cold.close();
+  }
+});
+
+test('startup isolates a damaged approved ZIP and leaves it removable', async () => {
+  const base = tempDir('pkg-damaged-');
+  const store = installationStore(base);
+  const first = await archive('1.0.0');
+  await manager(base).run({ action: 'install' }, first);
+  store.install([{ id: 'broken', record: { id: 'broken', version: '1.0.0', digest: digest(first), archive: new Uint8Array([0]) } }]);
+  const { close, read, warnings, packages } = await live(base);
+  try {
+    expect(warnings.map(String).join()).toContain('damaged installed plugin');
+    expect(await read()).toMatchObject({ version: '1.0.0' });
+    const replacement = await archive('1.1.0', { id: 'broken', code: 'export function activate() { throw Error("broken"); }' });
+    await rejects(packages.run({ action: 'update' }, replacement), { issue: 'activation' });
+    expect(store.read('broken')?.version).toBe('1.0.0');
+    expect(store.pending()).toEqual([]);
+    const state = await packages.run({ action: 'uninstall', id: 'broken' });
+    expect(state.plugins.map((p) => p.id)).toEqual(['sample']);
+  } finally {
+    await close();
+  }
+});
+
+extended('pack bundles imports in a standalone tree without running the package or shipping source', async () => {
+  const root = tempDir('pkg-build-');
+  initPlugin(root, 'example');
+  const file = join(root, 'hub/index.ts');
+  writeFileSync(join(root, 'hub/value.ts'), 'export const hello: string = "value";');
+  writeFileSync(file, 'import {hello} from "./value";throw Error(hello);' + readFileSync(file, 'utf8'));
+  const first = await packPlugin(root);
+  const pack = await readPackage(first.bytes, checkModule);
+  expect(Object.values(pack.manifest.entrypoints)).toEqual(['dist/hub.mjs', 'dist/extension.mjs', 'dist/ui.mjs', 'dist/machine.mjs']);
+  expect(digest((await packPlugin(root)).bytes)).toBe(pack.digest);
+  expect(() => initPlugin(root, 'example')).toThrow('not empty');
+  const fileName = join(tempDir('pkg-keys-'), 'key.pem');
+  const key = generateSigningKey(fileName);
+  if (process.platform !== 'win32') expect(statSync(fileName).mode & 0o777).toBe(0o600);
+  expect(() => generateSigningKey(fileName)).toThrow();
+  const signed = await packPlugin(root, await openSigningKey(fileName));
+  expect((await readPackage(signed.bytes, checkModule)).signer).toBe(key.signer);
+  expect(signed.bytes).toEqual((await packPlugin(root, await openSigningKey(fileName))).bytes);
+});
+
+extended('a workbench package cannot require unavailable libraries or private host modules', async () => {
+  const dir = tempDir('pkg-sdk-');
+  const file = join(dir, 'manifest.json');
+  const manifest = {
+    id: 'example',
+    api: 'workbench',
+    version: '1.0.0',
+    engines: { host: '^1' },
+    entrypoints: { ui: 'entry.ts' },
+    ui: 'startup',
+  };
+  writeFileSync(file, JSON.stringify(manifest));
+  const entry = join(dir, 'entry.ts');
+  writeFileSync(entry, "import * as bad from '@host/owned/private';export const plugin={id:'example',bad};");
+  await expect(packPlugin(dir)).rejects.toThrow('unknown workbench export');
+  writeFileSync(file, JSON.stringify({ ...manifest, libraries: ['unpublished'] }));
+  writeFileSync(entry, "export const plugin={id:'example'};");
+  await expect(packPlugin(dir)).rejects.toThrow('unknown workbench library');
+});
+
+extended('panel icons are checked at pack time and a named icon does not ship the entire collection', async () => {
+  const dir = tempDir('pkg-icons-');
+  const manifest = {
+    id: 'sample',
+    api: 'workbench',
+    version: '1.0.0',
+    engines: { host: '^1' },
+    entrypoints: { ui: 'panel.mjs' },
+    panel: 'Telescope',
+  };
+  const file = join(dir, 'manifest.json');
+  const entry = join(dir, 'panel.mjs');
+  writeFileSync(file, JSON.stringify(manifest));
+  writeFileSync(entry, "import {TerminalSquare} from 'lucide-react'; export const loadPanel = async () => TerminalSquare;");
+  const one = await packPlugin(dir);
+  expect(one.manifest.imports).not.toContain('lucide-react');
+  writeFileSync(entry, "import {icons} from 'lucide-react'; export const loadPanel = async () => icons[location.hash.slice(1)];");
+  const all = await packPlugin(dir);
+  expect(one.bytes.length).toBeLessThan(all.bytes.length);
+  writeFileSync(file, JSON.stringify({ ...manifest, panel: 'NonexistentPanelIcon' }));
+  await expect(packPlugin(dir)).rejects.toThrow('NonexistentPanelIcon');
+});
+
+extended('a build-only installation choice cannot change a signed release or its imported manifest', async () => {
+  const dir = tempDir('pkg-policy-');
+  const path = join(dir, 'manifest.json');
+  const source = {
+    id: 'example',
+    api: 'workbench',
+    version: '1.0.0',
+    engines: { host: '^1' },
+    entrypoints: { ui: 'entry.ts' },
+    ui: 'startup',
+  };
+  writeFileSync(join(dir, 'entry.ts'), "import {manifest} from './manifest.gen.ts';export const plugin=manifest;");
+  writeFileSync(path, JSON.stringify(source));
+  const first = await packPlugin(dir, publisher);
+  writeFileSync(path, JSON.stringify({ ...source, defaultInstall: true }));
+  const second = await packPlugin(dir, publisher);
+  expect(second.manifest).not.toHaveProperty('defaultInstall');
+  expect(second.bytes).toEqual(first.bytes);
+});
+
+test('Extension Host gives each id persistent SQLite state and disposable cache space', async () => {
+  const base = tempDir('pkg-state-');
+  const { packages, request, close } = await live(base);
+  const code = `export function activate(ctx){
+    const value=(ctx.state.get('runs')??0)+1;
+    ctx.state.set('runs',value);
+    ctx.http.api.get('/',c=>c.json({value,cachePath:ctx.cachePath,storagePath:ctx.storagePath}));
+  }`;
+  const get = async (id: string) =>
+    (await request('GET', '/api/p/' + id)).json() as Promise<{ value: number; cachePath: string; storagePath: string }>;
+  try {
+    for (const id of ['sample', 'example']) {
+      await packages.run({ action: 'install' }, await archive('1.0.0', { id, code }));
+      expect(await get(id)).toMatchObject({ value: 1 });
+    }
+    const original = await get('sample');
+    expect(original.cachePath).not.toBe((await get('example')).cachePath);
+    const paths = pluginPaths(base, 'sample')!;
+    expect(existsSync(paths.database)).toBe(true);
+    writeFileSync(join(paths.storagePath, 'large'), 'data');
+    writeFileSync(join(paths.cachePath, 'computed'), 'cache');
+    await packages.run({ action: 'update' }, await archive('1.1.0', { code }));
+    expect(await get('sample')).toEqual({ ...original, value: 2 });
+    await packages.run({ action: 'uninstall', id: 'sample' });
+    expect(existsSync(paths.cachePath)).toBe(false);
+    expect(readFileSync(join(paths.storagePath, 'large'), 'utf8')).toBe('data');
+    await packages.run({ action: 'install' }, await archive('1.1.0', { code }));
+    expect(await get('sample')).toEqual({ ...original, value: 3 });
+  } finally {
+    await close();
+  }
+});
+
+extended('the local manager rejects an incorrect credential before touching the catalog', async () => {
+  const base = tempDir('pkg-cli-');
+  const dir = removeAtEnd(runDir(base));
+  const key = join(dir, 'pkg.key');
+  const packages = manager(base);
+  const close = await servePackages(base, packages);
+  try {
+    const secret = readFileSync(key);
+    if (process.platform !== 'win32') {
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      expect(statSync(join(dir, 'pkg.sock')).mode & 0o777).toBe(0o600);
+      expect(statSync(key).mode & 0o777).toBe(0o600);
+    }
+    const zip = await archive('1.0.0');
+    write(key, '0'.repeat(64));
+    await expect(requestPackages(base, { action: 'install' }, zip)).rejects.toThrow();
+    write(key, secret);
+    expect((await requestPackages(base, { action: 'list' })).plugins).toEqual([]);
+    const installed = await requestPackages(base, { action: 'install' }, zip);
+    expect(installed.plugins[0]).toMatchObject({ id: 'sample', version: '1.0.0' });
+  } finally {
+    await close();
+  }
+  expect(existsSync(key)).toBe(false);
+});
+test('directory sources discover independently, bind every ZIP to the review and never own installed copies', async () => {
+  const base = tempDir('pkg-sources-');
+  const a = tempDir('pkg-one-');
+  const b = tempDir('pkg-two-');
+  const app = await archive('2.3.0', { id: 'sample', dependencies: { helper: '^1', format: '^1' } });
+  const helper = await archive('1.0.0', { id: 'helper', dependencies: { shared: '*' } });
+  const format = await archive('1.1.0', { id: 'format', dependencies: { shared: '^1' } });
+  const shared = await archive('1.1.0', { id: 'shared', key: null });
+  writeFileSync(join(a, 'app.zip'), app);
+  writeFileSync(join(a, 'helper.zip'), helper);
+  writeFileSync(join(a, 'other.zip'), await archive('2.0.0', { id: 'shared' }));
+  writeFileSync(join(b, 'one.ZIP'), shared);
+  writeFileSync(join(b, 'format.zip'), format);
+  writeFileSync(join(b, 'broken.zip'), await archive('2.1.0', { damage: 'signature' }));
+  const offline = manager(base);
+  await offline.run({ action: 'addSource', directory: a });
+  await offline.run({ action: 'addSource', directory: join(a, '.') });
+  expect((await offline.run({ action: 'addSource', directory: b })).plugins).toEqual([]);
+  const { packages, setSetting, hub, read, close } = await live(base);
+  try {
+    const sources = await packages.sources({ action: 'sources' });
+    expect(sources).toHaveLength(2);
+    expect(sources[1]?.rejected).toEqual([{ file: 'broken.zip', issue: 'signature' }]);
+    const spec = await packages.inspect(app);
+    const select = { action: 'install', id: spec.id, source: sources[0]!.id, digest: spec.digest } as const;
+    await rejects(packages.run(select), /helper@1\.0\.0[\s\S]*shared@1\.1\.0[\s\S]*--allow-unsigned/);
+    const plan = await packages.plan(spec);
+    expect(plan.add.map((p) => p.id).sort()).toEqual(['format', 'helper', 'shared']);
+    expect(plan.add.find((p) => p.id === 'shared')?.digest).toBe(digest(shared));
+    await rejects(packages.run({ ...select, approval: plan.approval }), { issue: 'unsigned' });
+    const accept = { ...select, approval: plan.approval, unsigned: plan.approval };
+    writeFileSync(join(b, 'one.ZIP'), await archive('1.2.0', { id: 'shared', key: null }));
+    await rejects(packages.run(accept), { issue: 'changed' });
+    expect(installationStore(base).list()).toEqual([]);
+    writeFileSync(join(b, 'one.ZIP'), shared);
+    const result = await packages.run(accept);
+    expect(result.plugins.map((p) => p.state)).toEqual(['active', 'active', 'active', 'active']);
+    expect(await read()).toEqual({ version: '2.3.0', setting: true });
+    expect(
+      hub.plugins
+        .document()
+        .plugins.find((p) => p.id === 'shared')
+        ?.requiredBy?.slice()
+        .sort(),
+    ).toEqual(['format', 'helper']);
+    expect(() => setSetting('plugins.shared.enabled', false)).toThrow(/plugin required/);
+    await rejects(packages.run({ action: 'uninstall', id: 'helper' }), { issue: 'dependency' });
+    await rejects(packages.run({ action: 'update' }, await archive('2.0.0', { id: 'helper' })), /sample -> helper@\^1/);
+    await setSetting('plugins.sample.enabled', false);
+    await setSetting('plugins.helper.enabled', false);
+    await rejects(packages.run({ action: 'uninstall', id: 'helper' }), { issue: 'dependency' });
+    await setSetting('plugins.sample.enabled', true);
+    expect(hub.plugins.document().plugins.find((p) => p.id === 'sample')?.state).toEqual({ kind: 'blocked', by: { plugin: 'helper' } });
+    await setSetting('plugins.helper.enabled', true);
+    const src = await packages.sources({ action: 'removeSource', source: sources[0]!.id });
+    expect(src.map((s) => s.id)).toEqual([sources[1]!.id]);
+    expect(existsSync(join(a, 'app.zip'))).toBe(true);
+    renameSync(join(b, 'format.zip'), join(b, 'format.hidden'));
+    expect((await packages.sources({ action: 'sources' }))[0]?.packages.map((p) => p.id)).toEqual(['shared']);
+    expect(await read()).toMatchObject({ version: '2.3.0' });
+  } finally {
+    await close();
+  }
+});
+
+test('a required package that cannot activate rolls back the batch including a newly active reload release', async () => {
+  const base = tempDir('pkg-batch-');
+  const src = tempDir('pkg-releases-');
+  writeFileSync(join(src, 'support.zip'), await archive('1.0.0', { id: 'support', reload: true }));
+  const failing = await archive('1.0.0', {
+    id: 'failed',
+    reload: true,
+    dependencies: { support: '*' },
+    code: 'export function activate(){throw Error("failed")}',
+  });
+  writeFileSync(join(src, 'failed.zip'), failing);
+  const root = await archive('1.0.0', { dependencies: { failed: '*' } });
+  const { packages, hub, close } = await live(base);
+  try {
+    await packages.sources({ action: 'addSource', directory: src });
+    const { approval } = await packages.plan(await packages.inspect(root));
+    await rejects(packages.run({ action: 'install', approval }, root), { issue: 'activation' });
+    expect(hub.plugins.document().plugins).toEqual([]);
+    expect(installationStore(base).list()).toEqual([]);
+    expect(installationStore(base).pending()).toEqual([]);
+    expect(installationStore(base).removed().size).toBe(0);
+    await packages.run({ action: 'install' }, await archive('1.0.0', { reload: true }));
+    await packages.run({ action: 'update' }, await archive('1.1.0', { reload: true }));
+    const next = await archive('1.2.0', { reload: true, dependencies: { failed: '*' } });
+    const retry = await packages.plan(await packages.inspect(next));
+    await rejects(packages.run({ action: 'update', approval: retry.approval }, next), { issue: 'activation' });
+    expect(
+      installationStore(base)
+        .pending()
+        .map((p) => [p.id, p.version]),
+    ).toEqual([['sample', '1.1.0']]);
+    expect((await packages.run({ action: 'restart' })).plugins.map((p) => [p.id, p.version])).toEqual([['sample', '1.1.0']]);
+  } finally {
+    await close();
+  }
+});
+
+test('only explicit defaults follow the application source, honoring removals and existing dependents across builds', async () => {
+  const base = tempDir('pkg-default-source-');
+  const source = async (version: string, withClient = false) => {
+    const files = [
+      { id: 'reader', defaultInstall: true, bytes: await archive(version, { id: 'reader' }) },
+      { id: 'tool', defaultInstall: false, bytes: await archive('1.0.0', { id: 'tool' }) },
+    ];
+    if (withClient)
+      files.push({ id: 'client', defaultInstall: true, bytes: await archive('1.0.0', { id: 'client', dependencies: { reader: '*' } }) });
+    return new PluginPackages(base, [], checkModule, async () => files);
+  };
+  const manager = await source('1.0.0');
+  const { sources, plugins } = await manager.run({ action: 'sources' });
+  const builtin = sources![0]!;
+  expect(builtin.id).toBe('builtin');
+  expect(builtin.packages.map((p) => p.defaultInstall)).toEqual([true, false]);
+  expect(plugins.map((p) => p.id)).toEqual(['reader']);
+  await manager.run({ action: 'install', id: 'tool' });
+  const readerPath = () =>
+    join(
+      builtin.location,
+      readdirSync(builtin.location).find((p) => p.startsWith('plugin-reader-'))!,
+    );
+  const path = readerPath();
+  writeFileSync(path, await archive('9.0.0', { id: 'reader' }));
+  await manager.run({ action: 'install' }, await archive('1.0.0', { dependencies: { reader: '^1' } }));
+  const replacement = await source('2.0.0');
+  const warnings: unknown[] = [];
+  const fixture = testHub({
+    catalog: [],
+    storage: { hubId: 'test', settingsPath: join(base, 'settings.json') },
+    extensionHost: testExtensionHost(new Map()),
+  });
+  const close = running(fixture.hub);
+  try {
+    await fixture.hub.ready;
+    await replacement.restore(fixture.hub.plugins, (err) => warnings.push(err));
+    expect(warnings.map(String).join()).toContain('sample -> reader@^1');
+    expect(replacement.installed().find((p) => p.id === 'reader')?.version).toBe('1.0.0');
+    expect(existsSync(path)).toBe(false);
+    expect((await readPackage(readFileSync(readerPath()))).manifest.version).toBe('2.0.0');
+    await replacement.run({ action: 'uninstall', id: 'sample' });
+    await replacement.run({ action: 'uninstall', id: 'reader' });
+  } finally {
+    await close();
+  }
+  const other = tempDir('pkg-shadow-');
+  writeFileSync(join(other, 'reader.zip'), await archive('2.9.0', { id: 'reader' }));
+  const updated = await source('2.0.1', true);
+  await updated.sources({ action: 'addSource', directory: other });
+  expect((await updated.run({ action: 'list' })).plugins.map((p) => p.id)).toEqual(['tool']);
+  const review = await updated.plan((await updated.sources({ action: 'sources' }))[0]!.packages.find((p) => p.id === 'client')!);
+  expect(review.add.map((p) => [p.id, p.source, p.version])).toEqual([['reader', 'builtin', '2.0.1']]);
+  const approved = readFileSync(readerPath());
+  writeFileSync(readerPath(), await archive('2.0.1', { id: 'reader', key: null }));
+  await rejects(updated.run({ action: 'install', id: 'client', approval: review.approval }), { issue: 'changed' });
+  writeFileSync(readerPath(), approved);
+  await updated.run({ action: 'install', id: 'client', approval: review.approval });
+  expect((await (await source('2.1.0', true)).run({ action: 'list' })).plugins.find((p) => p.id === 'reader')?.version).toBe('2.1.0');
+});
+
+test('a conflicting default cannot suppress an unrelated package or leave a dependent half installed', async () => {
+  const base = tempDir('pkg-conflict-');
+  const defaults = await Promise.all(
+    ['reader', 'client', 'independent'].map(async (id) => ({
+      id,
+      defaultInstall: true,
+      bytes: await archive('1.0.0', {
+        id,
+        routes: id === 'reader' ? ['/:a', '/:b'] : undefined,
+        dependencies: id === 'client' ? { reader: '*' } : undefined,
+      }),
+    })),
+  );
+  const packages = new PluginPackages(base, [], checkModule, async () => defaults);
+  const result = await packages.run({ action: 'list' });
+  expect(result.plugins.map((p) => p.id)).toEqual(['independent']);
+  expect(result.warnings?.join()).toContain('takes the requests');
+});
+
+test('missing, cyclic and pending dependencies are rejected before writing to the plugin store', async () => {
+  const base = tempDir('pkg-graph-');
+  const dir = tempDir('pkg-graph-source-');
+  const { packages, close } = await live(base);
+  try {
+    const root = await archive('1.0.0', { dependencies: { reader: '^1' } });
+    await rejects(packages.run({ action: 'install' }, root), /missing: sample -> reader/);
+    await packages.sources({ action: 'addSource', directory: dir });
+    writeFileSync(join(dir, 'reader.zip'), await archive('1.0.0', { id: 'reader', dependencies: { sample: '*' } }));
+    await rejects(packages.run({ action: 'install' }, root), /cycle/);
+    expect(installationStore(base).list()).toEqual([]);
+    const provider = await archive('1.0.0', { id: 'reader', reload: true });
+    await packages.run({ action: 'install' }, provider);
+    await packages.run({ action: 'update' }, await archive('2.0.0', { id: 'reader', reload: true }));
+    await rejects(packages.run({ action: 'install' }, root), /version/);
+    await rejects(packages.run({ action: 'install' }, await archive('1.0.0', { dependencies: { reader: '^2' } })), /version/);
+    await packages.run({ action: 'uninstall', id: 'reader' });
+    await rejects(packages.run({ action: 'install' }, root), /pending/);
+    expect(
+      installationStore(base)
+        .list()
+        .map((p) => p.id),
+    ).toEqual(['reader']);
+  } finally {
+    await close();
+  }
+});

@@ -69,11 +69,13 @@ async function endRegistration(cloud: PushSubscriptionApi | null, routingId: str
 
 /** Keeps a registration to be ended later, within the bounds. */
 async function defer(store: MobileNamespaceStore, entry: PendingPushUnregistration): Promise<void> {
-  const list = (await store.getPendingPushUnregistrations()).filter(
-    (e) => !(e.accountId === entry.accountId && e.routingId === entry.routingId) && entry.since - e.since < PENDING_DAYS * DAY_MS,
-  );
-  list.push(entry);
-  await store.savePendingPushUnregistrations(list.slice(-PENDING_MAX));
+  await store.updatePendingPushUnregistrations((current) => {
+    const list = current.filter(
+      (e) => !(e.accountId === entry.accountId && e.routingId === entry.routingId) && entry.since - e.since < PENDING_DAYS * DAY_MS,
+    );
+    list.push({ ...entry, generation: crypto.randomUUID() });
+    return list.slice(-PENDING_MAX);
+  });
 }
 
 export interface ForgetPushInput {
@@ -140,11 +142,13 @@ export async function forgetAccountPush(input: {
 }): Promise<number> {
   const { store, accountId } = input;
   if (accountId === LOCAL_ACCOUNT_ID) return 0;
-  const routed = (await store.listPairingsForAccount(accountId)).filter((p) => p.pushRoutingId);
-  const ids = new Set(routed.map((p) => p.pushRoutingId!));
-  for (const p of routed) {
-    const { nsKey: _nsKey, ...rest } = p;
-    await store.savePairing({ ...rest, pushRoutingId: null });
+  const ids = new Set<string>();
+  for (const pairing of await store.listPairingsForAccount(accountId)) {
+    const removed = await store.clearPushForSignOut(pairing);
+    if (removed) ids.add(removed);
+  }
+  for (const current of await store.listPairingsForAccount(accountId)) {
+    if (current.pushRoutingId) ids.delete(current.pushRoutingId);
   }
   let deferred = 0;
   for (const routingId of ids) {
@@ -175,16 +179,25 @@ export async function retryPendingUnregistrations(input: {
   const inUse = new Set(
     (await input.store.listAllPairings()).filter((p) => p.accountId === input.accountId && p.pushRoutingId).map((p) => p.pushRoutingId!),
   );
-  const left: PendingPushUnregistration[] = [];
+  const done: PendingPushUnregistration[] = [];
   for (const e of pending) {
-    if (now - e.since >= PENDING_DAYS * DAY_MS) continue;
-    if (e.accountId !== input.accountId) {
-      left.push(e);
-      continue;
-    }
-    if (inUse.has(e.routingId)) continue;
-    if (!(await endRegistration(input.cloud, e.routingId))) left.push(e);
+    if (
+      now - e.since >= PENDING_DAYS * DAY_MS ||
+      (e.accountId === input.accountId && (inUse.has(e.routingId) || (await endRegistration(input.cloud, e.routingId))))
+    )
+      done.push(e);
   }
-  await input.store.savePendingPushUnregistrations(left);
-  return left.length;
+  // An offline removal may enqueue the same route again during the network call.
+  return input.store.updatePendingPushUnregistrations((current) =>
+    current.filter(
+      (entry) =>
+        !done.some(
+          (e) =>
+            e.accountId === entry.accountId &&
+            e.routingId === entry.routingId &&
+            e.since === entry.since &&
+            e.generation === entry.generation,
+        ),
+    ),
+  );
 }

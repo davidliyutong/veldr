@@ -23,7 +23,7 @@ import { URL } from 'node:url';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 
 import { generateSelfSignedCert, verifyPeerCertSpki, type SelfSignedCertOptions } from './cert';
-import { MIN_MAX_MESSAGE, type Lane, type Transport } from './transport';
+import { DEFAULT_PENDING_BYTES, LaneReceiver, MIN_MAX_MESSAGE, type Lane, type Transport } from './transport';
 
 export type WssErrorCode =
   | 'wss_disabled'
@@ -140,10 +140,7 @@ export function wrapWebSocketTransport(ws: WebSocket, opts: WrapWsOptions): Tran
 
   const drainListeners = new Set<() => void>();
   const closeListeners = new Set<(reason: string) => void>();
-  let messageHandler: ((msg: Uint8Array) => void) | undefined;
-  const preQueue: Uint8Array[] = [];
-  let preQueueBytes = 0;
-  const preQueueCap = Math.max(maxMessage * 16, 4 << 20);
+  const inbox = new LaneReceiver(() => finish('pre_handler_overflow', 1008), Math.max(maxMessage * 16, DEFAULT_PENDING_BYTES));
   let paused = false;
   let closed = false;
   let closeReason = '';
@@ -152,10 +149,8 @@ export function wrapWebSocketTransport(ws: WebSocket, opts: WrapWsOptions): Tran
     if (closed) return;
     closed = true;
     closeReason = reason;
-    preQueue.length = 0;
-    preQueueBytes = 0;
+    inbox.close();
     drainListeners.clear();
-    messageHandler = undefined;
     if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
       try {
         if (closeCode !== undefined) {
@@ -203,16 +198,7 @@ export function wrapWebSocketTransport(ws: WebSocket, opts: WrapWsOptions): Tran
       finish('message_too_large', 1009);
       return;
     }
-    if (messageHandler) {
-      messageHandler(msg);
-      return;
-    }
-    if (preQueueBytes + msg.byteLength > preQueueCap) {
-      finish('pre_handler_overflow', 1008);
-      return;
-    }
-    preQueue.push(msg);
-    preQueueBytes += msg.byteLength;
+    inbox.push(msg);
   });
 
   ws.on('close', (code, reasonBuf) => {
@@ -253,15 +239,7 @@ export function wrapWebSocketTransport(ws: WebSocket, opts: WrapWsOptions): Tran
       if (closed) return;
       drainListeners.add(fn);
     },
-    onMessage(fn: (msg: Uint8Array) => void): void {
-      messageHandler = fn;
-      if (closed) return;
-      while (preQueue.length > 0 && !closed && messageHandler) {
-        const next = preQueue.shift()!;
-        preQueueBytes -= next.byteLength;
-        messageHandler(next);
-      }
-    },
+    onMessage: inbox.onMessage,
   };
 
   return {

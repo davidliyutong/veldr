@@ -7,4 +7,4 @@ wrangler.local.toml
 *.db
 *.db-shm
 *.db-wal
-web/dist/
+renderer/dist/

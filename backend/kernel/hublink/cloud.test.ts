@@ -2,9 +2,9 @@
 // device-code login, signaling WS, lazy WebRTC answerer bridge into HublinkServer
 // (with real Noise IK handshake), bidirectional revocation and Cloud QR pairing.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { nativeDevDir } from '#shared/lib/nativedev.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
@@ -12,24 +12,14 @@ import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
-import { keyFingerprint } from '#shared/proto/hublink/pairing.ts';
+import { keyFingerprint } from '#shared/proto/pairing/request.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import type { Transport } from '#shared/proto/hublink/transport.ts';
 import type { RtcOpenInfo, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import type { RtcIceCandidate, RtcSessionDescription } from '#shared/proto/hublink-transports/rtcProto.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { Access, DEFAULT_GRANTS } from '../access/index.ts';
-import { auditLog } from '../audit.ts';
-import { Keybindings } from '../config/keybindings/index.ts';
-import { hubModules } from '../config/registry.ts';
-import { Settings } from '../config/settings/index.ts';
-import { ephemeralHubIdentity, PairedDevices } from '../devices/index.ts';
-import { createHub } from '../hub.ts';
-import { Guard } from '../http/guard.ts';
-import { Machines } from '../machines/manager.ts';
-import { Registry } from '../machines/registry.ts';
+import { PairedDevices } from '../devices/index.ts';
 import { waitFor } from '../testing.ts';
-import { sendHublinkRequest } from './bridge.ts';
+import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import {
   HubCloudConnector,
   hubPubkeyBase64Url,
@@ -37,26 +27,21 @@ import {
   removeCloudCredentials,
   resolveRtcBinary,
   saveCloudCredentials,
-  type CloudCredentials,
+  type HubRegistration,
   type CloudFetch,
   type CloudRtcHelper,
   type CloudWebSocketLike,
   type CloudWebSocketOptions,
 } from './cloud.ts';
-import { cloudSignalingWsUrl, cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
+import { hubSignalingWsUrl } from '#shared/cloud/http.ts';
+import { cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints } from './remote-types.ts';
-import { HublinkServer } from './server.ts';
+import { testHublink } from './testing.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
-
-const tempDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'hl-cloud-'));
-  cleanups.push(() => rmSync(d, { recursive: true, force: true }));
-  return d;
-};
 
 const waitUntil = (pred: () => boolean, timeoutMs = 2_000, label = 'condition'): Promise<void> => waitFor(label, pred, timeoutMs);
 
@@ -185,7 +170,7 @@ class FakeRtcHelper implements CloudRtcHelper {
       },
       onStateChange() {},
       onIceRestart() {},
-      onMediaReady() {},
+      onError: () => () => {},
       close(reason = 'closed') {
         finishClose(reason);
       },
@@ -207,7 +192,7 @@ class FakeRtcHelper implements CloudRtcHelper {
       markOpen: () => {
         if (opened || closed) return;
         opened = true;
-        resolveOpen?.({ maxMessage: pair.server.maxMessage, lanes: ['control', 'events', 'bulk'], media: false });
+        resolveOpen?.({ maxMessage: pair.server.maxMessage, lanes: ['control', 'events', 'bulk'] });
       },
       isClosed: () => closed,
       closeReasons,
@@ -223,11 +208,10 @@ class FakeRtcHelper implements CloudRtcHelper {
   }
 }
 
-const features = describedFeatures();
-
 function makeHarness(
   opts: {
     fetch?: CloudFetch;
+    exchange?: CloudFetch;
     endpoints?: () => OfferEndpoints;
     credentialsFile?: string;
     rtcHelper?: CloudRtcHelper;
@@ -235,26 +219,13 @@ function makeHarness(
     now?: () => number;
     reconnectBaseMs?: number;
     pingIntervalMs?: number;
+    offline?: boolean;
   } = {},
 ) {
-  const dir = tempDir();
-  const records: Array<Record<string, unknown>> = [];
-  const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
-  const access = new Access(DEFAULT_GRANTS);
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit,
-    access,
-    logger: discard,
-    machines: new Machines({ specs: [], registry: Registry.memory(), logger: discard, dial: () => Promise.reject(new Error('offline')) }),
-    settings,
-    features,
-  });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
-  const hublink = new HublinkServer({ hub, identity, devices, access, audit, settings, logger: discard });
+  const dir = tempDir('hl-cloud-');
+  const rig = testHublink();
+  cleanups.push(rig.mount());
+  const { records, audit, access, identity, devices, hub, server: hublink } = rig;
   const sockets: FakeWebSocket[] = [];
   const rtcHelper = opts.rtcHelper ?? new FakeRtcHelper();
   let stateChanges = 0;
@@ -263,7 +234,6 @@ function makeHarness(
   const cloud = new HubCloudConnector({
     hublink,
     identity,
-    devices,
     access,
     audit,
     logger: discard,
@@ -275,7 +245,16 @@ function makeHarness(
       stateChanges++;
       access.notify('remote');
     },
-    fetch: opts.fetch ?? (async () => new Response('{}', { status: 404 })),
+    fetch: async (input, init) => {
+      if (input.endsWith('/session')) {
+        if (opts.exchange) return opts.exchange(input, init);
+        const secret = new Headers(init?.headers).get('authorization')?.slice(7);
+        return jsonRes({ token: 'access_' + secret, expiresAt: (opts.now?.() ?? Date.now()) + 900000 });
+      }
+      if (input.endsWith('/registration'))
+        return jsonRes({ registration: 'grant_1', registrationId: 'reg', accountId: 'usr_9', hubId: identity.hubId });
+      return opts.fetch?.(input, init) ?? new Response('{}', { status: 404 });
+    },
     createWebSocket: (url, options) => {
       const ws = new FakeWebSocket(url, options);
       sockets.push(ws);
@@ -286,13 +265,10 @@ function makeHarness(
     reconnectBaseMs: opts.reconnectBaseMs ?? 20,
     reconnectMaxMs: 60,
     pingIntervalMs: opts.pingIntervalMs ?? 60_000,
+    offline: opts.offline,
   });
 
-  cleanups.push(async () => {
-    await cloud.close();
-    await hublink.close();
-    stopRoutes();
-  });
+  cleanups.push(() => cloud.close());
 
   return {
     dir,
@@ -348,23 +324,22 @@ describe('cloud URL validation and derivation', () => {
     expect(isLoopbackCloudUrl('http://127.0.0.1:8787')).toBe(true);
     expect(isLoopbackCloudUrl('http://localhost:8787')).toBe(true);
     expect(isLoopbackCloudUrl('https://cloud.example.com')).toBe(false);
-    expect(cloudSignalingWsUrl('https://cloud.example.com/', 'hub_1', 'tkt_abc')).toBe(
-      'wss://cloud.example.com/v1/signal/hub_1?ticket=tkt_abc',
-    );
-    expect(cloudSignalingWsUrl('http://127.0.0.1:8787', 'hub_1', 'tkt_abc')).toBe('ws://127.0.0.1:8787/v1/signal/hub_1?ticket=tkt_abc');
+    expect(hubSignalingWsUrl('https://cloud.example.com/base/', 'hub_1')).toBe('wss://cloud.example.com/base/v1/signal/hub_1');
+    expect(hubSignalingWsUrl('http://127.0.0.1:8787', 'hub_1')).toBe('ws://127.0.0.1:8787/v1/signal/hub_1');
   });
 });
 
 describe('cloud credentials store (hub-cloud.json)', () => {
   test('saves atomically with mode 0600, loads cleanly, and refuses symlinks', () => {
-    const dir = tempDir();
+    const dir = tempDir('hl-cloud-');
     const file = join(dir, 'hub-cloud.json');
-    const sample: CloudCredentials = {
+    const sample: HubRegistration = {
       url: 'https://cloud.example.com/',
-      token: 'tok_secret_123',
+      registrationId: 'reg',
+      registration: 'tok_secret_123',
       user: { id: 'usr_1', username: 'alice', email: 'alice@example.com', displayName: 'Alice' },
       savedAt: 1_700_000_000_000,
-      cloudDevices: { ['a'.repeat(64)]: 'dev_cloud_1' },
+      cloudDevices: { ['a'.repeat(64)]: { id: 'dev_cloud_1', pairingId: 'old' } },
     };
 
     saveCloudCredentials(file, sample);
@@ -397,11 +372,12 @@ describe('cloud credentials store (hub-cloud.json)', () => {
   });
 
   test('clearing or changing remote.cloud.url invalidates credentials bound to another URL', async () => {
-    const dir = tempDir();
+    const dir = tempDir('hl-cloud-');
     const credFile = join(dir, 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud-a.example.com',
-      token: 'tok_a',
+      registrationId: 'reg',
+      registration: 'tok_a',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: 1_700_000_000_000,
     });
@@ -460,6 +436,77 @@ describe('resolveRtcBinary', () => {
 });
 
 describe('device-code login & logout', () => {
+  test('verification stays on the configured service and uses the displayed code', async () => {
+    const url = 'https://cloud.example.com/team';
+    const verification_url = url + '/device';
+    let complete = 'https://other.example.com/device?code=TEST-1234';
+    const h = makeHarness({
+      fetch: async () => jsonRes({ device_code: 'private', user_code: 'TEST-1234', verification_url, verification_url_complete: complete }),
+    });
+    await h.cloud.reconcile({ url, publish: false, locked: false, endpoints: {} });
+    await expect(h.cloud.startLogin()).rejects.toMatchObject({ code: 'upstream_error' });
+    complete = verification_url + '?code=TEST-9876';
+    await expect(h.cloud.startLogin()).rejects.toMatchObject({ code: 'upstream_error' });
+    expect(h.cloud.status().pendingLogin).toBeUndefined();
+    complete = verification_url + '?code=TEST-1234';
+    expect((await h.cloud.startLogin()).verificationUrlComplete).toBe(complete);
+    h.cloud.cancelLogin();
+  });
+
+  test('a replaced or cancelled login cannot start polling after a late device code', async () => {
+    const replies: ((response: Response) => void)[] = [];
+    const signals: AbortSignal[] = [];
+    const h = makeHarness({
+      fetch: async (_url, init) => {
+        signals.push(init!.signal!);
+        return new Promise<Response>((resolve) => replies.push(resolve));
+      },
+    });
+    await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
+    const old = h.cloud.startLogin().catch((e) => e.code);
+    const next = h.cloud.startLogin().catch((e) => e.code);
+    expect(signals[0].aborted).toBe(true);
+    h.cloud.cancelLogin();
+    expect(signals[1].aborted).toBe(true);
+    for (const reply of replies)
+      reply(jsonRes({ device_code: 'test', user_code: 'ABC', verification_url: 'https://cloud.example.com/device' }));
+    expect(await Promise.all([old, next])).toEqual(['cancelled', 'cancelled']);
+    expect(h.cloud.status().pendingLogin).toBeUndefined();
+    expect(signals.length).toBe(2);
+  });
+
+  test('revalidates the durable registration when only its short service session was rejected', async () => {
+    const url = 'https://cloud.example.com';
+    const credentialsFile = join(tempDir('hub-access-'), 'hub-cloud.json');
+    saveCloudCredentials(credentialsFile, {
+      url,
+      registrationId: 'reg',
+      registration: 'durable',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+    });
+    const exchanged: string[] = [];
+    const h = makeHarness({
+      credentialsFile,
+      exchange: async (_url, init) => {
+        exchanged.push(new Headers(init?.headers).get('authorization')!);
+        return exchanged.length === 1
+          ? jsonRes({ token: 'first', expiresAt: Date.now() + 900000 })
+          : jsonRes({ error: 'registration_revoked' }, 401);
+      },
+      fetch: async () => jsonRes({ error: 'publisher_session_expired' }, 401),
+    });
+    const desired = { url, publish: true, locked: false, endpoints: {} };
+    await h.cloud.reconcile(desired);
+    expect(h.cloud.status()).toMatchObject({ signedIn: true, published: false });
+    expect(h.cloud.pushRelay()).toBeNull();
+    expect(existsSync(credentialsFile)).toBe(true);
+    await h.cloud.reconcile(desired);
+    expect(exchanged).toEqual(['Bearer durable', 'Bearer durable']);
+    expect(h.cloud.status()).toMatchObject({ signedIn: false, error: RemoteErrorCode.CloudAuthExpired });
+    expect(existsSync(credentialsFile)).toBe(false);
+  });
+
   test('polls authorization_pending -> slow_down -> 200, persists 0600 credentials and notifies /ws', async () => {
     const calls: Array<{ url: string; method: string; body: unknown; auth: string | null }> = [];
     let polls = 0;
@@ -510,7 +557,8 @@ describe('device-code login & logout', () => {
     expect(st.user).toEqual({ id: 'usr_9', username: 'alice', email: 'alice@example.com', displayName: 'Alice Chen' });
     expect(JSON.stringify(st)).not.toContain('bearer_live_token');
     expect(existsSync(h.credFile)).toBe(true);
-    expect(readFileSync(h.credFile, 'utf8')).toContain('bearer_live_token');
+    expect(readFileSync(h.credFile, 'utf8')).not.toContain('bearer_live_token');
+    expect(readFileSync(h.credFile, 'utf8')).toContain('grant_1');
     expect(h.stateChanges()).toBeGreaterThanOrEqual(2);
 
     // Logout clears credentials and calls Cloud /api/auth/logout best-effort.
@@ -559,6 +607,44 @@ describe('device-code login & logout', () => {
 });
 
 describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise IK', () => {
+  test('disabling Cloud retires an in-flight publication before its late response', async () => {
+    const credentialsFile = join(tempDir('hl-cloud-'), 'hub-cloud.json');
+    const url = 'https://cloud.example.com';
+    saveCloudCredentials(credentialsFile, {
+      url,
+      registrationId: 'reg',
+      registration: 'fixture',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+    });
+    let reply!: (response: Response) => void;
+    let signal!: AbortSignal;
+    let unpublishes = 0;
+    const h = makeHarness({
+      credentialsFile,
+      fetch: async (input, init) => {
+        if (init?.method === 'PUT') {
+          signal = init.signal!;
+          return new Promise<Response>((resolve) => {
+            reply = resolve;
+          });
+        }
+        if (input.endsWith('/publish')) unpublishes++;
+        return jsonRes({ ok: true });
+      },
+    });
+    const disabled = { url, publish: false, locked: false, endpoints: {} };
+    await h.cloud.reconcile(disabled);
+    const pending = h.cloud.reconcile({ ...disabled, publish: true });
+    await h.cloud.reconcile(disabled);
+    expect(signal.aborted).toBe(true);
+    reply(jsonRes({ error: 'unauthenticated' }, 401));
+    await pending;
+    expect(h.cloud.status()).toMatchObject({ signedIn: true, published: false, connected: false });
+    expect(h.sockets).toHaveLength(0);
+    expect(unpublishes).toBe(1);
+  });
+
   test('registers hub with base64url pubkey, relays SDP/ICE, accepts real Noise IK session, handles ICE restart & revocation', async () => {
     const httpCalls: Array<{ method: string; url: string; body: unknown; auth: string | null }> = [];
     const h = makeHarness({
@@ -591,7 +677,7 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
             201,
           );
         }
-        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
+        if (input.includes('/pairings/') && init?.method === 'DELETE') {
           return jsonRes({ ok: true });
         }
         if (input.endsWith('/publish')) {
@@ -618,12 +704,13 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     });
     saveCloudCredentials(h.credFile, {
       url: 'http://127.0.0.1:8787',
-      token: 'hub_tok_1',
+      registrationId: 'reg',
+      registration: 'hub_tok_1',
       user: { id: 'u1', username: 'owner', email: null, displayName: null },
       savedAt: Date.now(),
       cloudDevices: {
-        [pairedMobile.pubkey]: 'dev_cloud_mobile_1',
-        [pairedMobile2.pubkey]: 'dev_cloud_mobile_2',
+        [pairedMobile.pubkey]: { id: 'dev_cloud_mobile_1', pairingId: 'old' },
+        [pairedMobile2.pubkey]: { id: 'dev_cloud_mobile_2', pairingId: 'old' },
       },
     });
 
@@ -791,7 +878,6 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     expect(clientSession.mode).toBe('normal');
     expect(h2.hublink.onlineDeviceIds()).toEqual([pairedOnH2.id]);
 
-    // Paired mobile over WebRTC can call mobile-allowed endpoints and is blocked from admin routes.
     const host = `${h2.identity.hubId}.hub.${SLUG}.localhost`;
     const statesRes = await sendHublinkRequest(clientSession, {
       method: 'GET',
@@ -835,17 +921,17 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     expect(h2.devices.get(pairedOnH2.id)).toBeUndefined();
     expect(h2.devices.isRevoked(mobileKp.publicKey)).toBe(true);
     expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[pairedOnH2.pubkey]).toBeUndefined();
-    expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[paired2OnH2.pubkey]).toBe('dev_cloud_mobile_2');
-    expect(httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_1/revoke'))).toBe(false);
+    expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[paired2OnH2.pubkey]?.id).toBe('dev_cloud_mobile_2');
+    expect(httpCalls.some((c) => c.url.endsWith('/pairings/dev_cloud_mobile_1/old'))).toBe(false);
 
-    // Local PairedDevices revoke fires best-effort POST /v1/devices/:cloudId/revoke.
+    // Local revocation is scoped to this pairing, including its generation.
     h2.devices.revoke(paired2OnH2.id);
-    await waitUntil(() => httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_2/revoke')), 2_000, 'cloud revoke notify');
-    expect(httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_1/revoke'))).toBe(false);
+    await waitUntil(() => httpCalls.some((c) => c.url.endsWith('/pairings/dev_cloud_mobile_2/old')), 2_000, 'cloud revoke notify');
+    expect(httpCalls.some((c) => c.url.endsWith('/pairings/dev_cloud_mobile_1/old'))).toBe(false);
   });
 
   test('Cloud device_revoked signaling revokes local PairedDevices, kicks direct sessions, and never echoes Cloud HTTP revoke', async () => {
-    const dir = tempDir();
+    const dir = tempDir('hl-cloud-');
     const credFile = join(dir, 'hub-cloud.json');
     const phoneKp = generateX25519KeyPair();
     const revokeHttpCalls: string[] = [];
@@ -859,10 +945,11 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     });
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'tok_rev',
+      registrationId: 'reg',
+      registration: 'tok_rev',
       user: { id: 'u1', username: 'owner', email: null, displayName: null },
       savedAt: Date.now(),
-      cloudDevices: { [seededDev.pubkey]: 'dev_cloud_lost_1' },
+      cloudDevices: { [seededDev.pubkey]: { id: 'dev_cloud_lost_1', pairingId: 'old' } },
     });
 
     const h = makeHarness({
@@ -883,7 +970,7 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
             201,
           );
         }
-        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
+        if (input.includes('/pairings/') && init?.method === 'DELETE') {
           revokeHttpCalls.push(input);
           return jsonRes({ ok: true });
         }
@@ -933,13 +1020,15 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     expect(h.hublink.onlineDeviceIds()).toEqual([]);
     expect(loadCloudCredentials(credFile)?.cloudDevices).toBeUndefined();
     expect(
-      h.records.some(
-        (r) =>
-          r.event === 'device.revoke' &&
-          r.device === localDev.id &&
-          r.cloud_device_id === 'dev_cloud_lost_1' &&
-          r.via === 'cloud_revocation',
-      ),
+      h
+        .records()
+        .some(
+          (r) =>
+            r.event === 'device.revoke' &&
+            r.device === localDev.id &&
+            r.cloud_device_id === 'dev_cloud_lost_1' &&
+            r.via === 'cloud_revocation',
+        ),
     ).toBe(true);
 
     // Give any accidental async HTTP revoke call a chance to fire and confirm none did.
@@ -948,8 +1037,150 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
   });
 });
 
+describe('directory pairing', () => {
+  test.each(['request changed', 'receipt changed', 'window closed', 'deadline passed'] as const)(
+    'rejects a Cloud acknowledgement after %s',
+    async (cause) => {
+      const url = 'https://cloud.example.com/selfhost';
+      const credentialsFile = join(tempDir('directory-'), 'hub-cloud.json');
+      let now = 1000000;
+      saveCloudCredentials(credentialsFile, {
+        url,
+        registrationId: 'reg',
+        registration: 'secret',
+        user: { id: 'u', username: 'alice', email: null, displayName: null },
+        savedAt: now,
+      });
+      const grant = Promise.withResolvers<Response>();
+      const started = Promise.withResolvers<void>();
+      const key = Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
+      const request = {
+        id: 'pair_1',
+        directoryWindow: 'win',
+        hubId: '',
+        hubPubkey: '',
+        accountId: 'u',
+        challenge: 'original',
+        status: 'claimed',
+        claimedDeviceClass: 'desktop',
+        claimedDeviceName: 'Lab',
+        claimedDevicePubkey: key,
+        claimedPopVerified: true,
+        expiresAt: now + 300000,
+      };
+      const h = makeHarness({
+        credentialsFile,
+        now: () => now,
+        fetch: async (input, init) => {
+          if (input.endsWith('/pairing-window')) return jsonRes({ windowId: 'win', expiresAt: request.expiresAt });
+          if (input.endsWith('/pairing-window/win')) return jsonRes({ sessions: [request] });
+          if (input.endsWith('/v1/signal/tickets')) return jsonRes({ ticket: 'ticket' });
+          if (init?.method === 'PUT') return jsonRes({ hub: { hubId: request.hubId, published: true } });
+          if (input.endsWith('/confirm')) {
+            started.resolve();
+            return grant.promise;
+          }
+          return jsonRes({ session: request });
+        },
+      });
+      request.hubId = h.identity.hubId;
+      request.hubPubkey = hubPubkeyBase64Url(h.identity);
+      await h.cloud.reconcile({ url, publish: true, locked: false, endpoints: {} });
+      const w = await h.cloud.openWindow();
+      expect(w.windowId).not.toBe(request.directoryWindow);
+      const { claim } = await h.cloud.readWindow(w.windowId);
+      expect(claim?.devicePubkey).toBe(key);
+      await expect(h.cloud.confirmCloudPair(request.id, { deviceClass: 'desktop', expectedDevicePubkey: key })).rejects.toMatchObject({
+        code: 'conflict',
+      });
+      await expect(h.cloud.decideWindow(w.windowId, request.id, 'different', true)).rejects.toMatchObject({ code: 'conflict' });
+      if (cause === 'request changed') request.challenge = 'changed';
+      const accept = h.cloud.decideWindow(w.windowId, request.id, key, true);
+      if (cause !== 'request changed') {
+        await started.promise;
+        expect(h.devices.list()).toEqual([]);
+        if (cause === 'window closed') await h.cloud.closeWindow(w.windowId);
+        if (cause === 'deadline passed') now = request.expiresAt;
+        if (cause === 'receipt changed') request.challenge = 'changed';
+        grant.resolve(jsonRes({ session: { ...request, status: 'confirmed', confirmedDeviceId: 'device_1' } }));
+      }
+      await expect(accept).rejects.toBeDefined();
+      expect(h.devices.list()).toEqual([]);
+      expect(loadCloudCredentials(credentialsFile)?.cloudDevices).toBeUndefined();
+      if (cause === 'window closed') {
+        const replacement = await h.cloud.openWindow();
+        await h.cloud.readWindow(replacement.windowId);
+        await expect(h.cloud.decideWindow(w.windowId, request.id, key, true)).rejects.toMatchObject({ code: 'pairing_code_expired' });
+        expect(h.devices.list()).toEqual([]);
+      }
+    },
+  );
+});
+
 describe('Cloud QR pairing lifecycle', () => {
-  test('starts QR session with trusted WSS directEndpoints, shows fingerprint, confirms and rolls back cleanly on Cloud failure', async () => {
+  test.each(['mismatched receipt', 'logout', 'local revocation', 'Cloud revocation'] as const)(
+    'a delayed Cloud acknowledgement cannot pair after %s',
+    async (cause) => {
+      const credFile = join(tempDir('hl-cloud-'), 'hub-cloud.json');
+      const url = 'https://cloud.example.com';
+      saveCloudCredentials(credFile, {
+        url,
+        registrationId: 'reg',
+        registration: 'example',
+        user: { id: 'u', username: 'alice', email: null, displayName: null },
+        savedAt: Date.now(),
+      });
+      const pubkey = Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
+      const started = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<Response>();
+      const session = {
+        id: 'pair_1',
+        hubId: '',
+        claimedDevicePubkey: pubkey,
+        claimedPopVerified: true,
+        claimedDeviceClass: 'mobile',
+        expiresAt: Date.now() + 300000,
+      };
+      const h = makeHarness({
+        credentialsFile: credFile,
+        fetch: async (input, init) => {
+          expect(init?.redirect).toBe('error');
+          if (input.endsWith('/confirm')) {
+            started.resolve();
+            return response.promise;
+          }
+          if (input.endsWith('/v1/signal/tickets'))
+            return jsonRes(
+              { ticketId: 'tkt_rev', ticket: 'rev-ticket', hubId: session.hubId, role: 'hub', expiresAt: session.expiresAt },
+              201,
+            );
+          if (init?.method === 'PUT') return jsonRes({ hub: { hubId: session.hubId, published: true } });
+          if (input.endsWith('/logout')) return new Response(null, { status: 204 });
+          return jsonRes({ session: { ...session, status: 'claimed' } });
+        },
+      });
+      session.hubId = h.identity.hubId;
+      await h.cloud.reconcile({ url, publish: cause === 'Cloud revocation', locked: false, endpoints: {} });
+      const ws = h.sockets[0];
+      ws?.open();
+      const pending = h.cloud.confirmCloudPair(session.id, { expectedDevicePubkey: pubkey });
+      await started.promise;
+      expect(h.devices.list()).toEqual([]);
+      if (cause === 'logout') await h.cloud.logout();
+      if (cause === 'Cloud revocation') ws!.deliver({ type: 'revoked', deviceId: 'dev_new', reason: 'device_revoked' });
+      if (cause === 'local revocation') {
+        const other = h.devices.register({ pubkey, name: 'Existing phone', deviceClass: 'mobile' });
+        h.devices.revoke(other.id);
+      }
+      const id = cause === 'mismatched receipt' ? 'pair_2' : session.id;
+      response.resolve(jsonRes({ session: { ...session, id, confirmedDeviceId: 'dev_new', status: 'confirmed' } }));
+      if (cause === 'logout') await expect(pending).rejects.toBeDefined();
+      else await expect(pending).rejects.toMatchObject({ code: 'conflict' });
+      expect(h.devices.list()).toEqual([]);
+    },
+  );
+
+  test('starts QR session with trusted WSS directEndpoints, shows fingerprint and registers only after Cloud confirmation', async () => {
     const phoneKp = generateX25519KeyPair();
     const phonePubB64 = Buffer.from(phoneKp.publicKey).toString('base64url');
     const phonePushB64 = Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
@@ -959,7 +1190,19 @@ describe('Cloud QR pairing lifecycle', () => {
     let createBody: Record<string, unknown> | undefined;
     const revokeCalls: string[] = [];
 
+    const oldRevoke = Promise.withResolvers<Response>();
+    const credFile = join(tempDir('hl-cloud-'), 'hub-cloud.json');
+    saveCloudCredentials(credFile, {
+      url: 'https://cloud.example.com',
+      registrationId: 'reg',
+      registration: 'tok_pair',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+      cloudDevices: { [Buffer.from(phoneKp.publicKey).toString('hex')]: { id: 'dev_old', pairingId: 'old' } },
+    });
+
     const h = makeHarness({
+      credentialsFile: credFile,
       endpoints: () => ({
         wss: [{ url: 'wss://pinned.local:8443/hublink', pin: 'sha256/PINNED' }, { url: 'wss://hub.tail.ts.net:8443/hublink' }],
       }),
@@ -999,6 +1242,7 @@ describe('Cloud QR pairing lifecycle', () => {
               claimedDevicePubkey: sessionStatus === 'open' ? null : phonePubB64,
               claimedDeviceClass: sessionStatus === 'open' ? null : 'mobile',
               claimedDeviceName: sessionStatus === 'open' ? null : 'Pixel 9',
+              claimedPushPubkey: sessionStatus === 'open' ? null : phonePushB64,
               claimedPopVerified: sessionStatus !== 'open',
               confirmedDeviceId: sessionStatus === 'confirmed' ? 'dev_cloud_42' : null,
               expiresAt: Date.now() + 300_000,
@@ -1007,6 +1251,10 @@ describe('Cloud QR pairing lifecycle', () => {
         }
         if (input.endsWith('/v1/pairing/sessions/pair_1/confirm') && init?.method === 'POST') {
           if (failConfirm) return jsonRes({ error: 'internal_error', message: 'cloud down' }, 500);
+          // Neither signaling updates nor another device's pairing invalidate this claim.
+          h.access.notify('remote');
+          const other = h.devices.register({ pubkey: generateX25519KeyPair().publicKey, name: 'Other' });
+          h.devices.revoke(other.id);
           sessionStatus = 'confirmed';
           return jsonRes({
             session: {
@@ -1024,118 +1272,32 @@ describe('Cloud QR pairing lifecycle', () => {
             pairing: { deviceId: 'dev_cloud_42', devicePubkey: phonePubB64 },
           });
         }
-        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
+        if (input.includes('/pairings/') && init?.method === 'DELETE') {
           revokeCalls.push(input);
-          return jsonRes({ ok: true });
+          return oldRevoke.promise;
         }
         return jsonRes({ error: 'not_found' }, 404);
       },
     });
-
-    // Save signed-in credentials & reconcile.
-    saveCloudCredentials(h.credFile, {
-      url: 'https://cloud.example.com',
-      token: 'tok_pair',
-      user: { id: 'u1', username: 'alice', email: null, displayName: null },
-      savedAt: Date.now(),
-    });
-    const loadedCreds = loadCloudCredentials(h.credFile)!;
-    // Construct a fresh connector picking up saved credentials.
-    const h2 = makeHarness({
-      credentialsFile: h.credFile,
-      endpoints: () => ({
-        wss: [{ url: 'wss://pinned.local:8443/hublink', pin: 'sha256/PINNED' }, { url: 'wss://hub.tail.ts.net:8443/hublink' }],
-      }),
-      fetch: async (input, init) => {
-        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
-        if (input.includes('/v1/hubs/') && init?.method === 'PUT') {
-          return jsonRes({ hub: { hubId: h2.identity.hubId, published: false } });
-        }
-        if (input.endsWith('/v1/pairing/sessions') && init?.method === 'POST') {
-          createBody = body;
-          const expiresAt = Date.now() + 300_000;
-          return jsonRes(
-            {
-              session: { id: 'pair_1', hubId: h2.identity.hubId, status: 'open', expiresAt },
-              credential: 'cred_secret_1',
-              qrPayload: {
-                v: 1,
-                sessionId: 'pair_1',
-                hubId: h2.identity.hubId,
-                hubPubkey: hubPubkeyBase64Url(h2.identity),
-                credential: 'cred_secret_1',
-                challenge: 'chal_1',
-                expiresAt,
-                directEndpoints: body?.directEndpoints,
-              },
-            },
-            201,
-          );
-        }
-        if (input.endsWith('/v1/pairing/sessions/pair_1') && (init?.method ?? 'GET') === 'GET') {
-          return jsonRes({
-            session: {
-              id: 'pair_1',
-              hubId: h2.identity.hubId,
-              status: sessionStatus,
-              claimedDeviceId: null,
-              claimedDevicePubkey: sessionStatus === 'open' ? null : phonePubB64,
-              claimedDeviceClass: sessionStatus === 'open' ? null : 'mobile',
-              claimedDeviceName: sessionStatus === 'open' ? null : 'Pixel 9',
-              claimedPushPubkey: sessionStatus === 'open' ? null : phonePushB64,
-              claimedPopVerified: sessionStatus !== 'open',
-              confirmedDeviceId: sessionStatus === 'confirmed' ? 'dev_cloud_42' : null,
-              expiresAt: Date.now() + 300_000,
-            },
-          });
-        }
-        if (input.endsWith('/v1/pairing/sessions/pair_1/confirm') && init?.method === 'POST') {
-          if (failConfirm) return jsonRes({ error: 'internal_error', message: 'cloud down' }, 500);
-          sessionStatus = 'confirmed';
-          return jsonRes({
-            session: {
-              id: 'pair_1',
-              hubId: h2.identity.hubId,
-              status: 'confirmed',
-              claimedDeviceId: null,
-              claimedDevicePubkey: phonePubB64,
-              claimedDeviceClass: 'mobile',
-              claimedDeviceName: 'Pixel 9',
-              claimedPopVerified: true,
-              confirmedDeviceId: 'dev_cloud_42',
-              expiresAt: Date.now() + 300_000,
-            },
-            pairing: { deviceId: 'dev_cloud_42', devicePubkey: phonePubB64 },
-          });
-        }
-        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
-          revokeCalls.push(input);
-          return jsonRes({ ok: true });
-        }
-        return jsonRes({ error: 'not_found' }, 404);
-      },
-    });
-    expect(loadedCreds.token).toBe('tok_pair');
 
     // The push relay is the configured Cloud's, and only once signed in to it.
     expect(h.cloud.pushRelay()).toBeNull();
-    expect(h2.cloud.pushRelay()).toBeNull();
-    await h2.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
-    expect(h2.cloud.pushRelay()).toEqual({ url: 'https://cloud.example.com/v1/push/relay', token: 'tok_pair' });
+    await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
+    expect(h.cloud.pushRelay()).toEqual({ url: 'https://cloud.example.com/v1/push/relay', token: 'access_tok_pair' });
 
-    const started = await h2.cloud.startCloudPair({ user: 'owner', deviceClass: 'mobile' });
+    const started = await h.cloud.startCloudPair({ deviceClass: 'mobile' });
     expect(started.sessionId).toBe('pair_1');
     expect(JSON.parse(started.qrText)).toEqual(started.qrPayload);
     // Only trusted (non-pinned) WSS endpoint is sent as directEndpoints.
     expect(createBody?.directEndpoints).toEqual([{ kind: 'wss', url: 'wss://hub.tail.ts.net:8443/hublink', priority: 10 }]);
 
     // Before claim: status is open without fingerprint, confirm fails pairing_code_not_claimed.
-    expect(await h2.cloud.getCloudPair('pair_1')).toMatchObject({ sessionId: 'pair_1', status: 'open' });
-    await expect(h2.cloud.confirmCloudPair('pair_1')).rejects.toMatchObject({ code: 'pairing_code_not_claimed' });
+    expect(await h.cloud.getCloudPair('pair_1')).toMatchObject({ sessionId: 'pair_1', status: 'open' });
+    await expect(h.cloud.confirmCloudPair('pair_1')).rejects.toMatchObject({ code: 'pairing_code_not_claimed' });
 
     // After mobile claims: getCloudPair computes exact fingerprint!
     sessionStatus = 'claimed';
-    const claimed = await h2.cloud.getCloudPair('pair_1');
+    const claimed = await h.cloud.getCloudPair('pair_1');
     expect(claimed).toMatchObject({
       sessionId: 'pair_1',
       status: 'claimed',
@@ -1148,44 +1310,49 @@ describe('Cloud QR pairing lifecycle', () => {
     // Wrong expectedDevicePubkey is refused before local registration.
     const wrongKp = generateX25519KeyPair();
     await expect(
-      h2.cloud.confirmCloudPair('pair_1', { expectedDevicePubkey: Buffer.from(wrongKp.publicKey).toString('base64url') }),
+      h.cloud.confirmCloudPair('pair_1', { expectedDevicePubkey: Buffer.from(wrongKp.publicKey).toString('base64url') }),
     ).rejects.toMatchObject({ code: 'conflict' });
-    expect(h2.devices.list()).toEqual([]);
+    expect(h.devices.list()).toEqual([]);
 
-    // Cloud confirm failure rolls back local PairedDevices cleanly without calling Cloud revoke!
+    // A refused confirmation creates no local device and needs no Cloud revocation.
     failConfirm = true;
-    await expect(h2.cloud.confirmCloudPair('pair_1', { expectedDevicePubkey: phonePubB64 })).rejects.toMatchObject({
+    await expect(h.cloud.confirmCloudPair('pair_1', { expectedDevicePubkey: phonePubB64 })).rejects.toMatchObject({
       code: 'upstream_error',
     });
-    expect(h2.devices.list()).toEqual([]);
+    expect(h.devices.list()).toEqual([]);
     expect(revokeCalls).toEqual([]);
 
-    // Retry succeeds: creates owner user, registers device locally, confirms on Cloud, audits via: 'cloud_qr'.
+    // Retry succeeds: registers device locally, confirms on Cloud, audits via: 'cloud_qr'.
+    const old = h.devices.register({ pubkey: phonePubB64, name: 'Old', deviceClass: 'mobile' });
+    h.devices.revoke(old.id);
     failConfirm = false;
-    const confirmed = await h2.cloud.confirmCloudPair('pair_1', { expectedDevicePubkey: phonePubB64 });
+    const confirmed = await h.cloud.confirmCloudPair('pair_1', { expectedDevicePubkey: phonePubB64 });
     expect(confirmed.device).toMatchObject({ name: 'Pixel 9', user: 'owner', deviceClass: 'mobile' });
     expect(confirmed.session.status).toBe('confirmed');
-    expect(h2.access.getUser('owner')).toBeDefined();
-    expect(h2.devices.list()).toHaveLength(1);
-    expect(h2.records.find((r) => r.event === 'device.pair')).toMatchObject({
+    expect(h.devices.list()).toHaveLength(1);
+    expect(h.records().find((r) => r.event === 'device.pair')).toMatchObject({
       subject: 'owner',
       device: confirmed.device.id,
       device_class: 'mobile',
       session_id: 'pair_1',
       via: 'cloud_qr',
     });
-    // Persisted mapping remembers cloud device id for future Hub->Cloud revocation.
-    expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[confirmed.device.pubkey]).toBe('dev_cloud_42');
+    // A delayed revoke response for the old pairing must not erase the new mapping.
+    oldRevoke.resolve(jsonRes({ ok: true }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(revokeCalls).toEqual([expect.stringContaining('/pairings/dev_old/old')]);
+    expect(loadCloudCredentials(credFile)?.cloudDevices?.[confirmed.device.pubkey]?.id).toBe('dev_cloud_42');
     // The phone's claimed push key is kept for its notifications; its routing id comes from the phone itself.
-    expect(h2.devices.pushOf(confirmed.device.id)).toEqual({ pushPubkey: phonePushB64, routingId: null, enabled: false });
+    expect(h.devices.pushOf(confirmed.device.id)).toEqual({ pushPubkey: phonePushB64, routingId: null, enabled: false });
   });
 
-  test('prevents Cloud QR deviceClass privilege escalation (409 conflict) and ignores untrusted claimedDeviceClass overrides', async () => {
-    const dir = tempDir();
+  test('rejects a Cloud QR device class different from the one selected for pairing', async () => {
+    const dir = tempDir('hl-cloud-');
     const credFile = join(dir, 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'tok_esc',
+      registrationId: 'reg',
+      registration: 'tok_esc',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: Date.now(),
     });
@@ -1196,7 +1363,7 @@ describe('Cloud QR pairing lifecycle', () => {
     let confirmCalls = 0;
 
     const makeFetch =
-      (hubId: string): CloudFetch =>
+      (hubId: string, hubPubkey: string): CloudFetch =>
       async (input, init) => {
         if (input.includes('/v1/hubs/') && init?.method === 'PUT') {
           return jsonRes({ hub: { hubId, published: false } });
@@ -1211,7 +1378,7 @@ describe('Cloud QR pairing lifecycle', () => {
                 v: 1,
                 sessionId: 'pair_esc',
                 hubId,
-                hubPubkey: 'A'.repeat(43),
+                hubPubkey,
                 credential: 'cred_esc',
                 challenge: 'chal_esc',
                 expiresAt,
@@ -1259,22 +1426,22 @@ describe('Cloud QR pairing lifecycle', () => {
 
     const h = makeHarness({
       credentialsFile: credFile,
-      fetch: async (input, init) => makeFetch(h.identity.hubId)(input, init),
+      fetch: async (input, init) => makeFetch(h.identity.hubId, hubPubkeyBase64Url(h.identity))(input, init),
     });
     await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
 
     // Admin creates a mobile Cloud QR session; malicious client claims it with deviceClass: 'desktop'.
-    await h.cloud.startCloudPair({ user: 'owner', deviceClass: 'mobile' });
+    await h.cloud.startCloudPair({ deviceClass: 'mobile' });
     await expect(
-      h.cloud.confirmCloudPair('pair_esc', { user: 'owner', deviceClass: 'mobile', expectedDevicePubkey: attackerPubB64 }),
+      h.cloud.confirmCloudPair('pair_esc', { deviceClass: 'mobile', expectedDevicePubkey: attackerPubB64 }),
     ).rejects.toMatchObject({ code: 'conflict', status: 409 });
     // Even if opts.deviceClass is omitted or 'desktop', cached session class ('mobile') enforces rejection!
-    await expect(h.cloud.confirmCloudPair('pair_esc', { user: 'owner', expectedDevicePubkey: attackerPubB64 })).rejects.toMatchObject({
+    await expect(h.cloud.confirmCloudPair('pair_esc', { expectedDevicePubkey: attackerPubB64 })).rejects.toMatchObject({
       code: 'conflict',
       status: 409,
     });
     await expect(
-      h.cloud.confirmCloudPair('pair_esc', { user: 'owner', deviceClass: 'desktop', expectedDevicePubkey: attackerPubB64 }),
+      h.cloud.confirmCloudPair('pair_esc', { deviceClass: 'desktop', expectedDevicePubkey: attackerPubB64 }),
     ).rejects.toMatchObject({ code: 'conflict', status: 409 });
     expect(h.devices.list()).toEqual([]);
     expect(confirmCalls).toBe(0);
@@ -1282,7 +1449,7 @@ describe('Cloud QR pairing lifecycle', () => {
     // Without pendingPairs cache (e.g. after Hub restart), expectedClass defaults to opts.deviceClass ?? 'mobile'.
     const hRestarted = makeHarness({
       credentialsFile: credFile,
-      fetch: async (input, init) => makeFetch(hRestarted.identity.hubId)(input, init),
+      fetch: async (input, init) => makeFetch(hRestarted.identity.hubId, hubPubkeyBase64Url(hRestarted.identity))(input, init),
     });
     await hRestarted.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
     await expect(hRestarted.cloud.confirmCloudPair('pair_esc', { expectedDevicePubkey: attackerPubB64 })).rejects.toMatchObject({
@@ -1293,18 +1460,17 @@ describe('Cloud QR pairing lifecycle', () => {
     expect(confirmCalls).toBe(0);
 
     // If admin explicitly confirms with deviceClass: 'desktop' when no cached session exists, desktop matches desktop.
+    const previous = hRestarted.devices.register({ pubkey: attackerPubB64, name: 'Old laptop', user: 'legacy' });
     const confirmedDesktop = await hRestarted.cloud.confirmCloudPair('pair_esc', {
-      user: 'owner',
       deviceClass: 'desktop',
       expectedDevicePubkey: attackerPubB64,
     });
-    expect(confirmedDesktop.device.deviceClass).toBe('desktop');
+    expect(confirmedDesktop.device).toMatchObject({ id: previous.id, user: 'legacy', deviceClass: 'desktop' });
     expect(confirmCalls).toBe(1);
 
     // When claimedDeviceClass is null/omitted on a mobile session, Hub registers strictly as 'mobile'.
     claimedClass = null;
     const confirmedMobile = await h.cloud.confirmCloudPair('pair_esc', {
-      user: 'owner',
       deviceClass: 'mobile',
       expectedDevicePubkey: attackerPubB64,
     });
@@ -1314,10 +1480,11 @@ describe('Cloud QR pairing lifecycle', () => {
   });
 
   test('closes and reconnects a half-open signaling WebSocket after missed pongs', async () => {
-    const credFile = join(tempDir(), 'hub-cloud.json');
+    const credFile = join(tempDir('hl-cloud-'), 'hub-cloud.json');
     saveCloudCredentials(credFile, {
       url: 'https://cloud.example.com',
-      token: 'hubtok_pong',
+      registrationId: 'reg',
+      registration: 'hubtok_pong',
       user: { id: 'u1', username: 'alice', email: null, displayName: null },
       savedAt: Date.now(),
     });
@@ -1355,5 +1522,38 @@ describe('Cloud QR pairing lifecycle', () => {
     ws2.open();
     ws2.deliver({ type: 'welcome', hubId: h.identity.hubId });
     expect(h.cloud.status().connected).toBe(true);
+  });
+
+  test('offline mode blocks Cloud publishing, pushRelay, login, pairing, and remote logout with zero network calls', async () => {
+    const credFile = join(tempDir('hl-cloud-offline-'), 'hub-cloud.json');
+    saveCloudCredentials(credFile, {
+      url: 'https://cloud.example.com',
+      registrationId: 'reg',
+      registration: 'hubtok_offline',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+    });
+    let fetches = 0;
+    const h = makeHarness({
+      credentialsFile: credFile,
+      offline: true,
+      fetch: async () => {
+        fetches++;
+        return jsonRes({ ok: true });
+      },
+    });
+    await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: true, locked: false, endpoints: {} });
+    expect(h.cloud.status()).toMatchObject({ signedIn: true, published: false, connected: false });
+    expect(h.cloud.pushRelay()).toBeNull();
+    expect(h.sockets).toHaveLength(0);
+    await expect(h.cloud.startLogin()).rejects.toMatchObject({ code: 'offline' });
+    await expect(h.cloud.startCloudPair()).rejects.toMatchObject({ code: 'offline' });
+    await expect(h.cloud.getCloudPair('s1')).rejects.toMatchObject({ code: 'offline' });
+    await expect(h.cloud.confirmCloudPair('s1')).rejects.toMatchObject({ code: 'offline' });
+    // Local logout still clears credentials without touching network
+    await h.cloud.logout();
+    expect(h.cloud.status().signedIn).toBe(false);
+    expect(fetches).toBe(0);
+    expect(h.sockets).toHaveLength(0);
   });
 });

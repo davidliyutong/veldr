@@ -1,3 +1,4 @@
+import { workbench } from '../harness/workbench';
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Desktop } from '../harness/desktop';
@@ -18,28 +19,7 @@ test.use({
 /** Finds the isolated VS Code WebContentsView for the local machine, waits for
  * Monaco workbench to mount, opens `train.py`, and verifies its source text. */
 async function ensureVscodeShowsTrainPy(desktop: Desktop, expectedSnippet: string) {
-  const codeId = await waitFor(
-    async () =>
-      desktop.app.evaluate(({ webContents }) => {
-        for (const wc of webContents.getAllWebContents()) {
-          const u = wc.getURL();
-          if (u.includes('.code.') && u.includes('/m/local/code/')) return wc.id;
-        }
-        return undefined;
-      }),
-    { what: 'isolated VS Code WebContentsView to load', timeout: 180_000 },
-  );
-
-  await waitFor(
-    async () =>
-      desktop.app.evaluate(async ({ webContents }, id) => {
-        const wc = webContents.fromId(id);
-        if (!wc) return false;
-        return (await wc.executeJavaScript(`Boolean(document.querySelector('.monaco-workbench'))`).catch(() => false)) as boolean;
-      }, codeId),
-    { what: 'isolated VS Code workbench to mount', timeout: 180_000 },
-  );
-
+  const codeId = await workbench(desktop);
   await waitFor(
     async () =>
       desktop.app.evaluate(

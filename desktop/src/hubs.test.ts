@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, readFile, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  bytes as asBytes,
-  serveChannel,
-  serveRequest,
+  asBytes,
+  serveHublinkChannel as serveChannel,
+  serveHublinkRequest as serveRequest,
   type ChannelHead,
   type Port,
   type RequestHead,
-} from '../../backend/hosts/desktop/bridge';
+} from '../../backend/shared/proto/hublink/bridge';
 import {
   acceptServerSession,
   CancelCode,
@@ -27,9 +27,8 @@ import {
   type Transport,
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
-import type { SafeStorage } from './unlockStore';
+import { writeAtomic, type SafeStorage } from './unlockStore';
 import {
-  cleanupOrphanedHubDirs,
   DEVICE_KEY_FILE,
   DeviceKeyStore,
   formatRemoteAgentNotification,
@@ -40,17 +39,17 @@ import {
   runSystemSshPair,
   type SshPairCommandResult,
 } from './hubs';
+import { CloudStore, cloudRouteId } from './hubs/cloudStore';
 import { channels } from './bridge';
 import { extended } from './extended';
 import { createIpcRouter, type IpcEventLike, type IpcWebContentsLike } from './ipcContract';
-import { APP_ORIGIN, remoteHubOrigin } from './origin';
-import { hubPartition, HUB_DIR_PREFIX } from './policy';
+import { APP_ORIGIN, HUB_DIR_PREFIX, remoteHubOrigin, remoteHubPartition } from './origin';
 import { serveRemoteHub } from './protocol';
 import { openRelay, relayKey } from './relay';
 import { RemoteForwardsManager } from './remoteForwards';
 import { AUX_JSON } from '../../backend/shared/proto/hublink/bridgewire';
 import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
-import { RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
+import { RemoteWindowRouter, sendHublinkRequest, type RemoteSessionSnapshot } from './remoteRouter';
 import { RemoteVaultRouter } from './remoteVault';
 import { proofMac, verifier } from './verify';
 import { HUB_BIN } from '../../backend/shared/lib/brand';
@@ -84,11 +83,11 @@ interface MockRemoteHub {
   readonly keyPair: X25519KeyPair;
   readonly pubkeyHex: string;
   readonly requests: Array<{ method: string; path: string; headers: Record<string, string>; body: string }>;
-  readonly channels: Array<{ path: string; send: (msg: unknown) => void; close: () => void }>;
+  readonly channels: Array<{ path: string; received: string[]; send: (msg: unknown) => void; close: () => void }>;
   readonly forwardRequests: Array<{ m: string; port: number }>;
   readonly pairRequests: Array<Record<string, unknown>>;
   lastServerSession?: HublinkSession;
-  waitForChannel(path: string): Promise<{ path: string; send: (msg: unknown) => void; close: () => void }>;
+  waitForChannel(path: string): Promise<{ path: string; received: string[]; send: (msg: unknown) => void; close: () => void }>;
   acceptTransport(
     transport: Transport,
     opts?: {
@@ -129,7 +128,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
         staticKeyPair: keyPair,
         lookupDevice: (peerPub) => {
           const decision = opts?.authorize?.(peerPub) ?? 'normal';
-          if (decision === 'revoked') return { status: 'revoked', deviceId: 'dev-1' };
+          if (decision === 'revoked') return { status: 'revoked' };
           if (decision === 'pairing') {
             authMode = 'pairing';
             return { status: 'unknown', allowPairing: true };
@@ -189,6 +188,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                 upgrade((ch) => {
                   const entry = {
                     path,
+                    received: [] as string[],
                     send: (m: unknown) => ch.send(typeof m === 'string' ? m : JSON.stringify(m)),
                     close: () => ch.close(),
                   };
@@ -199,8 +199,10 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                   }
                   return {
                     message: (data) => {
-                      if (typeof data === 'string') ch.send(`${hubId}:${data}`);
-                      else ch.send(asBytes(data));
+                      if (typeof data === 'string') {
+                        entry.received.push(data);
+                        ch.send(`${hubId}:${data}`);
+                      } else ch.send(asBytes(data));
                     },
                   };
                 }),
@@ -529,6 +531,7 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
     await writeFile(store.file, JSON.stringify(initial, null, 2), { mode: 0o600 });
 
     const loaded = await store.load();
+    assert.equal(store.connectionRecord('hub-ssh'), undefined);
     assert.deepEqual(
       loaded.map((h) => h.id),
       ['hub-ssh', 'hub-wss', 'hub-rtc', 'hub-future'],
@@ -541,6 +544,11 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
       extraFlag: true,
     });
 
+    await assert.rejects(store.patchMetadata('hub-ssh', { notifications: false }));
+    await writeFile(store.file, JSON.stringify({ version: 1, hubs: loaded }));
+    await store.load();
+    assert.deepEqual(store.connectionRecord('hub-ssh'), store.get('hub-ssh'));
+    assert.equal(store.connectionRecord('hub-future'), undefined);
     // Mutate another hub and save: unknown future hub & fields MUST remain untouched, file mode stays 0600.
     await store.patchMetadata('hub-ssh', { notifications: false });
     if (process.platform !== 'win32') {
@@ -569,17 +577,222 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
       (err: unknown) => err instanceof HubKeyMismatchError,
     );
     assert.equal(reloaded.get('hub-ssh')?.pubkey, pk1);
+    await assert.rejects(
+      () =>
+        reloaded.upsert({
+          id: 'hub-rtc',
+          name: 'Different route',
+          address: { kind: 'ssh', target: 'dev@box' },
+          pubkey: pk3,
+        }),
+      HubKeyMismatchError,
+    );
+    assert.equal(reloaded.get('hub-rtc')?.address.kind, 'rtc');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 // ---------------------------------------------------------------------------
-// 3. Orphaned hub-* partition cleanup on startup
+// 3. Catalog integrity and explicit hub partition cleanup
 // ---------------------------------------------------------------------------
-test('cleanupOrphanedHubDirs removes unlisted hub-* partition dirs while preserving listed hubs and ignoring symlinks', async () => {
+test('startup preserves partitions and refuses writes with an incomplete hub catalog', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh', target: 'work' }, notifications: true };
+  const partial = JSON.stringify({ version: 1, hubs: [work, { ...work, pubkey: 'bb'.repeat(32) }] });
+  for (const raw of ['{', '{"version":2,"hubs":[]}', '{"version":1,"hubs":[{}]}', partial, ' '.repeat(262145), undefined]) {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-incomplete-'));
+    const dials: string[] = [];
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      dialTransport: (_address, { hubId }) => {
+        dials.push(hubId);
+        throw new Error('unexpected dial');
+      },
+    });
+    try {
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+      if (raw !== undefined) await writeFile(mgr.store.file, raw);
+      await mgr.start();
+      const { catalogError, hubs } = await mgr.listSnapshot('local');
+      assert.equal(catalogError, true);
+      if (raw === partial) {
+        assert.equal(hubs[0]?.name, work.name);
+        assert.equal(hubs[0]?.supportedAddress, true);
+        assert.equal(mgr.store.connectionRecord(work.id), undefined);
+        mgr.attachWindow('main', work.id);
+        assert.equal((await mgr.connect(work.id)).state, 'disconnected');
+        assert.equal(await mgr.reconnect(work.id), false);
+        assert.equal(await mgr.setNotifications(work.id, false), false);
+        assert.equal(await mgr.removeHub(work.id), false);
+      }
+      assert.deepEqual(dials, []);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+      await assert.rejects(mgr.store.upsert(work));
+      if (raw !== undefined) assert.equal(await readFile(mgr.store.file, 'utf8'), raw);
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a new pairing cannot claim a retained partition or the contents of a linked parent', async () => {
+  for (const scenario of ['unlisted', 'late', 'alias', 'linked-parent'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), 'pair-origin-'));
+    try {
+      const store = new HubsStore(dir);
+      const parent = join(dir, 'Partitions');
+      const original = '{"version":1,"hubs":[]}';
+      if (scenario !== 'late') await writeFile(store.file, original);
+      await store.load();
+      const outside = join(dir, 'other');
+      await mkdir(outside);
+      const link = async (name: string) => symlink(outside, name, process.platform === 'win32' ? 'junction' : 'dir');
+      if (scenario === 'linked-parent') await link(parent);
+      else {
+        await mkdir(parent);
+        const part = join(parent, 'hub-work');
+        if (scenario === 'alias') await link(part);
+        else await mkdir(part);
+        await writeFile(join(part, 'sentinel'), 'kept');
+      }
+      await assert.rejects(
+        store.upsert({
+          id: scenario === 'late' ? 'another' : 'work',
+          name: 'New',
+          pubkey: 'aa'.repeat(32),
+          address: { kind: 'ssh', target: 'work' },
+        }),
+      );
+      if (scenario !== 'linked-parent') assert.equal(await readFile(join(parent, 'hub-work', 'sentinel'), 'utf8'), 'kept');
+      if (scenario === 'late') await assert.rejects(stat(store.file));
+      else assert.equal(await readFile(store.file, 'utf8'), original);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('cleanup decisions count outcomes without recording hub identity, paths or exceptions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hub-decisions-'));
+  try {
+    const observations: unknown[] = [];
+    const store = new HubsStore(dir, (entry) => {
+      observations.push(entry);
+      throw new Error('observer');
+    });
+    for (const id of ['sensitive-a', 'sensitive-b', 'sensitive-c']) {
+      await store.upsert({ id, name: id, pubkey: 'ab'.repeat(32), address: { kind: 'ssh', target: id } });
+      await mkdir(join(dir, 'Partitions', 'hub-' + id), { recursive: true });
+      await store.remove(id, {
+        detach: async () => {},
+        clear: async () => {
+          if (id !== 'sensitive-c') throw new Error(id);
+        },
+      });
+    }
+    assert.deepEqual(observations, [
+      { catalog: 'complete', outcome: 'cleanup_failed', count: 1 },
+      { catalog: 'complete', outcome: 'cleanup_failed', count: 2 },
+      { catalog: 'complete', outcome: 'removed', count: 1 },
+    ]);
+    assert.doesNotMatch(JSON.stringify(observations), /sensitive|hub-decisions/);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+test('re-pairing or replacing the catalog while windows close revokes cleanup', async () => {
+  for (const change of ['pair', 'disk']) {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-reuse-'));
+    try {
+      const store = new HubsStore(dir);
+      const rec = await store.upsert({ id: 'work', name: 'Work', pubkey: 'ab'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+      const partition = join(dir, 'Partitions', 'hub-work');
+      await mkdir(partition, { recursive: true });
+      await writeFile(join(partition, 'sentinel'), 'kept');
+      let cleared = false;
+      await store.remove('work', {
+        detach: async () => {
+          if (change === 'pair') await store.upsert(rec);
+          else await writeFile(store.file, '{');
+        },
+        clear: async () => {
+          cleared = true;
+        },
+      });
+      assert.equal(cleared, false);
+      assert.equal(store.writable, change === 'pair');
+      assert.equal(await readFile(join(partition, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a removal prepared before a same-id pairing cannot remove the newer record', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-repeat-'));
+  try {
+    const store = new HubsStore(dir);
+    const record = await store.upsert({ id: 'work', name: 'Work', pubkey: 'ab'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+    const removal = store.prepareRemoval(record.id)!;
+    await store.upsert(record);
+    assert.equal(removal.current(), false);
+    assert.equal(await removal.commit(), false);
+    assert.equal(store.get(record.id)?.pubkey, record.pubkey);
+    assert.equal((await store.load()).length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unpair never clears a replacement directory at the same path', async () => {
+  for (const phase of ['detach', 'clear', 'alias']) {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-swap-'));
+    try {
+      const store = new HubsStore(dir);
+      await store.upsert({ id: 'work', name: 'Work', pubkey: 'cd'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      const swap = async () => {
+        await rename(part, join(dir, 'original'));
+        await mkdir(part);
+        await writeFile(join(part, 'sentinel'), 'kept');
+      };
+      if (phase === 'alias') {
+        await rename(part, join(dir, 'original'));
+        await writeFile(join(dir, 'original', 'sentinel'), 'kept');
+        await symlink(join(dir, 'original'), part, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      let cleared = 0;
+      await store.remove('work', {
+        detach: async () => {
+          if (phase === 'detach') await swap();
+        },
+        clear: async () => {
+          cleared++;
+          if (phase === 'clear') await swap();
+        },
+      });
+      assert.equal(cleared, phase === 'clear' ? 1 : 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('explicit hub partition removal preserves other hubs and refuses symlinks', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hubs-orphan-'));
   try {
+    const store = new HubsStore(dir);
+    for (const id of ['symlink-escape', 'stale-hub']) {
+      await store.upsert({ id, name: id, pubkey: 'aa'.repeat(32), address: { kind: 'ssh', target: 'work' } });
+    }
     const partDir = join(dir, 'Partitions');
     await mkdir(join(partDir, `${HUB_DIR_PREFIX}kept-hub`), { recursive: true });
     await mkdir(join(partDir, `${HUB_DIR_PREFIX}stale-hub`), { recursive: true });
@@ -590,8 +803,19 @@ test('cleanupOrphanedHubDirs removes unlisted hub-* partition dirs while preserv
     await mkdir(outside, { recursive: true });
     await symlink(outside, join(partDir, `${HUB_DIR_PREFIX}symlink-escape`), process.platform === 'win32' ? 'junction' : 'dir');
 
-    const removed = cleanupOrphanedHubDirs(dir, new Set(['kept-hub']), 'linux');
-    assert.deepEqual(removed, [`${HUB_DIR_PREFIX}stale-hub`]);
+    const cleared: string[] = [];
+    for (const id of ['symlink-escape', 'stale-hub']) {
+      assert.equal(
+        await store.remove(id, {
+          detach: async () => {},
+          clear: async () => {
+            cleared.push(id);
+          },
+        }),
+        true,
+      );
+    }
+    assert.deepEqual(cleared, ['stale-hub']);
 
     await stat(join(partDir, `${HUB_DIR_PREFIX}kept-hub`));
     await stat(join(partDir, 'app'));
@@ -603,10 +827,475 @@ test('cleanupOrphanedHubDirs removes unlisted hub-* partition dirs while preserv
   }
 });
 
+test('unreadable hub catalog (permission error, symlink, invalid UTF-8, or mid-cleanup corruption) preserves partitions', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh' as const, target: 'work' } };
+  const modes: Array<'symlink' | 'dir' | 'invalid-utf8' | 'eacces'> =
+    process.platform === 'win32' ? ['dir', 'invalid-utf8'] : ['symlink', 'dir', 'invalid-utf8'];
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) modes.push('eacces');
+
+  for (const mode of modes) {
+    const dir = await mkdtemp(join(tmpdir(), `hubs-unreadable-${mode}-`));
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+    });
+    try {
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      if (mode === 'symlink') {
+        const target = join(dir, 'real-hubs.json');
+        await writeFile(target, JSON.stringify({ version: 1, hubs: [work] }));
+        await symlink(target, mgr.store.file);
+      } else if (mode === 'dir') {
+        await mkdir(mgr.store.file);
+      } else if (mode === 'invalid-utf8') {
+        await writeFile(mgr.store.file, Buffer.from([0xff, 0xfe, 0xfd]));
+      } else {
+        await writeFile(mgr.store.file, JSON.stringify({ version: 1, hubs: [work] }));
+        await chmod(mgr.store.file, 0o000);
+      }
+
+      await mgr.start();
+      assert.equal(mgr.store.status, 'unreadable', mode);
+      assert.equal(mgr.store.writable, false, mode);
+      assert.equal((await mgr.listSnapshot('local')).catalogError, true, mode);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept', mode);
+      await assert.rejects(mgr.store.upsert(work));
+    } finally {
+      if (mode === 'eacces') await chmod(mgr.store.file, 0o600).catch(() => {});
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Catalog becoming unreadable between session clear and directory removal must retain the partition.
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-unreadable-clear-'));
+  try {
+    const observations: Array<{ catalog: string; outcome: string }> = [];
+    const store = new HubsStore(dir, (d) => observations.push({ catalog: d.catalog, outcome: d.outcome }));
+    await store.upsert(work);
+    const part = join(dir, 'Partitions', 'hub-work');
+    await mkdir(part, { recursive: true });
+    await writeFile(join(part, 'sentinel'), 'kept');
+    let cleared = 0;
+    await store.remove('work', {
+      detach: async () => {},
+      clear: async () => {
+        cleared++;
+        await writeFile(store.file, Buffer.from([0xff, 0xfe, 0xfd]));
+      },
+    });
+    assert.equal(cleared, 1);
+    assert.equal(store.status, 'unreadable');
+    assert.equal(store.writable, false);
+    assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    assert.ok(observations.some((o) => o.outcome === 'catalog_changed' && o.catalog === 'unreadable'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stale HubsStore writer and identical-bytes external replacement cannot overwrite newer hubs or reclaim partitions', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh' as const, target: 'work' } };
+  const lab = { id: 'lab', name: 'Lab', pubkey: 'bb'.repeat(32), address: { kind: 'ssh' as const, target: 'lab' } };
+  const other = { id: 'other', name: 'Other', pubkey: 'cc'.repeat(32), address: { kind: 'ssh' as const, target: 'other' } };
+
+  // 1. Two-writer stale snapshot: storeB cannot overwrite storeA's newer active hub or reclaim partitions.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-stale-writer-'));
+    try {
+      const storeA = new HubsStore(dir);
+      const storeB = new HubsStore(dir);
+      await storeA.upsert(work);
+      await storeB.load();
+
+      await storeA.upsert(lab);
+      await mkdir(join(dir, 'Partitions', 'hub-work'), { recursive: true });
+      await mkdir(join(dir, 'Partitions', 'hub-lab'), { recursive: true });
+      await writeFile(join(dir, 'Partitions', 'hub-work', 'sentinel'), 'work-kept');
+      await writeFile(join(dir, 'Partitions', 'hub-lab', 'sentinel'), 'lab-kept');
+
+      await assert.rejects(storeB.upsert(other), /hub catalog unavailable or changed/);
+      assert.equal(storeB.writable, false);
+      await assert.rejects(storeB.patchMetadata('work', { name: 'Stale' }));
+      assert.equal(await storeB.remove('work', { detach: async () => {}, clear: async () => {} }), false);
+
+      const verify = new HubsStore(dir);
+      const records = await verify.load();
+      assert.deepEqual(
+        records.map((r) => r.id),
+        ['work', 'lab'],
+      );
+      assert.equal(await readFile(join(dir, 'Partitions', 'hub-work', 'sentinel'), 'utf8'), 'work-kept');
+      assert.equal(await readFile(join(dir, 'Partitions', 'hub-lab', 'sentinel'), 'utf8'), 'lab-kept');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. External atomic replacement with IDENTICAL JSON bytes (new inode) right after rename (before read-back)
+  //    or during detach/clear revokes cleanup and invalidates the catalog snapshot.
+  for (const phase of ['before-readback', 'detach', 'clear'] as const) {
+    const dir = await mkdtemp(join(tmpdir(), `hubs-same-bytes-${phase}-`));
+    try {
+      const observations: string[] = [];
+      let armBeforeReadback = false;
+      const replaceWithIdenticalBytes = async () => {
+        const bytes = await readFile(store.file, 'utf8');
+        const tmp = `${store.file}.external`;
+        await writeFile(tmp, bytes, { mode: 0o600 });
+        await rename(tmp, store.file);
+      };
+      const store = new HubsStore(
+        dir,
+        (d) => observations.push(d.outcome),
+        phase === 'before-readback'
+          ? async (file, body, random, beforeCommit) => {
+              const written = await writeAtomic(file, body, random, beforeCommit);
+              if (armBeforeReadback) await replaceWithIdenticalBytes();
+              return written;
+            }
+          : undefined,
+      );
+      await store.upsert(work);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+      armBeforeReadback = true;
+
+      let cleared = 0;
+      await store.remove('work', {
+        detach: async () => {
+          if (phase === 'detach') await replaceWithIdenticalBytes();
+        },
+        clear: async () => {
+          cleared++;
+          if (phase === 'clear') await replaceWithIdenticalBytes();
+        },
+      });
+      assert.equal(cleared, phase === 'clear' ? 1 : 0, phase);
+      assert.equal(store.writable, false, phase);
+      assert.equal(store.status, 'invalid', phase);
+      assert.ok(observations.includes('catalog_changed'), phase);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept', phase);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Superseded in-flight pairSsh racing with removeHub cannot write a stale record back.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-stale-pair-'));
+    const { promise: pairHold, resolve: releasePair } = Promise.withResolvers<void>();
+    const { promise: pairEntered, resolve: markPairEntered } = Promise.withResolvers<void>();
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      runSshPair: async () => {
+        markPairEntered();
+        await pairHold;
+        return { code: 0, stdout: JSON.stringify({ hubId: 'work', pubkey: work.pubkey }), stderr: '' };
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      const stalePair = mgr.pairSsh({ target: 'dev@work', name: 'Stale' });
+      await pairEntered;
+      assert.equal(await mgr.removeHub('work'), true);
+      releasePair();
+      const pairRes = await stalePair;
+      assert.equal(pairRes.ok, false);
+      assert.equal(mgr.store.get('work'), undefined);
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('disposing RemoteHubManager or failing detach during removeHub retains partition, and re-pairing during onRemoved blocks cleanup', async () => {
+  const work = { id: 'work', name: 'Work', pubkey: 'aa'.repeat(32), address: { kind: 'ssh' as const, target: 'work' } };
+  const other = { id: 'other', name: 'Other', pubkey: 'bb'.repeat(32), address: { kind: 'ssh' as const, target: 'other' } };
+
+  // 1. Disposing while removeHub commit is queued behind another store edit aborts before writing hubs.json or touching partition.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-dispose-queued-'));
+    let onRemovedCalls = 0;
+    let clearCalls = 0;
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      onRemoved: () => {
+        onRemovedCalls++;
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      await mgr.store.upsert(other);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      const pendingEdit = mgr.store.patchMetadata('other', { name: 'Other Updated' });
+      const removing = mgr.removeHub('work');
+      mgr.dispose();
+      await pendingEdit;
+
+      assert.equal(await removing, false);
+      assert.equal(onRemovedCalls, 0);
+      assert.equal(clearCalls, 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+      const reloaded = await new HubsStore(dir).load();
+      assert.ok(
+        reloaded.some((r) => r.id === 'work'),
+        'hubs.json still contains work',
+      );
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Disposing during onRemoved skips clearHubSession and retains partition.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-dispose-detach-'));
+    let clearCalls = 0;
+    const observations: string[] = [];
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      onPartitionDecision: (d) => observations.push(d.outcome),
+      onRemoved: async () => {
+        mgr.dispose();
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      await mgr.removeHub('work');
+      assert.equal(clearCalls, 0);
+      assert.ok(observations.includes('cleanup_failed'));
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Throwing in onRemoved aborts before clearHubSession and retains partition.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-detach-throw-'));
+    let clearCalls = 0;
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      onRemoved: async () => {
+        throw new Error('window close failed');
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert(work);
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      await assert.rejects(mgr.removeHub('work'), /window close failed/);
+      assert.equal(clearCalls, 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Re-pairing the same hub via RemoteHubManager.pairSsh during onRemoved revokes partition cleanup.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'hubs-repair-onremoved-'));
+    const remote = createMockRemoteHub('work');
+    let clearCalls = 0;
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: 'test',
+      runSshPair: async () => ({
+        code: 0,
+        stdout: JSON.stringify({ hubId: remote.hubId, pubkey: remote.pubkeyHex }),
+        stderr: '',
+      }),
+      dialTransport: async () => {
+        const { client, server } = createMemoryTransportPair();
+        void remote.acceptTransport(server, { authorize: () => 'normal' }).catch(() => {});
+        return client;
+      },
+      onRemoved: async () => {
+        const rePaired = await mgr.pairSsh({ target: 'dev@work', name: 'Work Re-paired' });
+        assert.equal(rePaired.ok, true);
+      },
+      clearHubSession: () => {
+        clearCalls++;
+      },
+    });
+    try {
+      await mgr.start();
+      await mgr.store.upsert({ ...work, pubkey: remote.pubkeyHex });
+      const part = join(dir, 'Partitions', 'hub-work');
+      await mkdir(part, { recursive: true });
+      await writeFile(join(part, 'sentinel'), 'kept');
+
+      await mgr.removeHub('work');
+      assert.equal(clearCalls, 0);
+      assert.equal(await readFile(join(part, 'sentinel'), 'utf8'), 'kept');
+      assert.equal(mgr.store.get('work')?.pubkey, remote.pubkeyHex);
+    } finally {
+      mgr.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. SSH Pairing, MITM pubkey mismatch rejection, P6 dial-only pair request,
 //    Multi-hub background notifications, & Hub removal cleanup
 // ---------------------------------------------------------------------------
+test('Cloud tries trusted WSS in order with its own Noise key. Removing it never disturbs the direct session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-cloud-'));
+  const remote = createMockRemoteHub('lab');
+  const session = {
+    url: 'https://example.org/self',
+    user: { id: 'u', username: 'ann', email: null, displayName: null },
+    savedAt: 1,
+    token: 'private-account-token',
+  };
+  const id = cloudRouteId(session, remote.hubId);
+  const device = generateX25519KeyPair();
+  const key = Buffer.from(device.publicKey).toString('hex');
+  const secret = Buffer.from(device.privateKey).toString('hex');
+  const peers = new Map<string, string>();
+  const dials: string[] = [];
+  let acknowledged = false;
+  let cloudRequests = 0;
+  let reject = false;
+  let advertisedId = remote.hubId;
+  const opts = {
+    userDataDir: dir,
+    appVersion: 'test',
+    safeStorage: fakeSafeStorage(),
+    cloudNetwork: {
+      fetch: async () => {
+        cloudRequests++;
+        return Response.json({}, { status: 401 });
+      },
+    },
+  };
+  const manager = new RemoteHubManager({
+    ...opts,
+    dialTransport: (address, { hubId }) => {
+      if (address.kind !== 'wss') throw new Error('Only WSS expected');
+      dials.push(address.url);
+      assert.equal(address.spkiPin, undefined);
+      if (address.url.includes('offline')) throw new Error('unreachable');
+      const { client, server } = createMemoryTransportPair();
+      void remote
+        .acceptTransport(server, {
+          authorize: (pub) => {
+            peers.set(hubId, Buffer.from(pub).toString('hex'));
+            return reject ? 'revoked' : 'normal';
+          },
+          onHttp: ({ method, path }) => {
+            if (method === 'GET' && path === '/api/devices')
+              return Response.json({ hubId: advertisedId, devices: [{ id: 'registered', pubkey: key }] });
+            return Response.json({ ok: acknowledged }, { status: acknowledged ? 200 : 409 });
+          },
+        })
+        .catch(() => {});
+      return Object.assign(client, { kind: 'wss' as const });
+    },
+  });
+  try {
+    const store = new CloudStore(opts);
+    store.save('account', session);
+    store.save(id, {
+      secret,
+      hubKey: remote.pubkeyHex,
+      route: id,
+      deviceId: 'cloud-device',
+      pairingId: 'ps1',
+      endpoints: [
+        { kind: 'wss', priority: 20, url: 'wss://reachable.test/hublink' },
+        { kind: 'wss', priority: 10, url: 'wss://offline.test/hublink' },
+        { kind: 'wss', priority: 1, url: 'wss://user:password@unsafe.test/hublink' },
+        { kind: 'wss', priority: 30, url: 'wss://unused.test/hublink' },
+      ],
+    });
+    await manager.start();
+    const record = { name: 'Lab', pubkey: remote.pubkeyHex, notifications: false };
+    await manager.store.upsert({ ...record, id: remote.hubId, address: { kind: 'wss', url: 'wss://direct.test/hublink' } });
+    await manager.store.upsert({ ...record, id, address: { kind: 'rtc', cloudUrl: session.url, hubId: remote.hubId } });
+    const direct = await manager.ensureConnected('lab');
+    assert.equal(direct.state, 'connected');
+    assert.equal((await manager.ensureConnected(id)).state, 'connected');
+    assert.deepEqual(dials, ['wss://direct.test/hublink', 'wss://offline.test/hublink', 'wss://reachable.test/hublink']);
+    assert.equal(peers.get(id), key);
+    assert.notEqual(peers.get('lab'), key);
+    const snap = await manager.listSnapshot('lab');
+    assert.equal(snap.hubs.length, 2);
+    assert.equal(snap.hubs[1]?.transport, 'wss');
+    const manifest = await readFile(join(dir, 'hubs.json'), 'utf8');
+    assert.ok(!manifest.includes(secret) && !manifest.includes(session.token));
+    if (process.platform !== 'win32') {
+      for (const file of ['cloud-account.bin', 'cloud-' + id + '.bin']) assert.equal((await stat(join(dir, file))).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(await manager.cloudCommand({ action: 'remove', id }), { phase: 'error', error: 'cloud_revoke_failed' });
+    assert.ok(manager.store.get(id));
+    assert.deepEqual(JSON.parse(remote.requests.at(-1)!.body), { deviceId: 'cloud-device', pairingId: 'ps1' });
+    manager.snapshot(id).session!.close('idle');
+    advertisedId = 'another-hub';
+    assert.equal((await manager.ensureConnected(id)).state, 'key_mismatch');
+    advertisedId = remote.hubId;
+    reject = true;
+    assert.equal((await manager.ensureConnected(id)).state, 'revoked');
+    assert.ok(!dials.some((url) => url.includes('unused')));
+    assert.equal(cloudRequests, 0);
+    reject = false;
+    acknowledged = true;
+    assert.deepEqual(await manager.cloudCommand({ action: 'remove', id }), { phase: 'removed' });
+    assert.equal(manager.snapshot('lab').session, direct.session);
+    assert.deepEqual(
+      manager.store.list().map((h) => h.id),
+      ['lab'],
+    );
+    assert.equal(direct.session!.mux.closed, false);
+    assert.ok(await store.account());
+    await assert.rejects(store.device(id, remote.pubkeyHex), { code: 'pairing_changed' });
+  } finally {
+    manager.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair request, notifications, and full removal cleanup', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hubs-mgr-'));
   try {
@@ -636,8 +1325,7 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
       { mode: 0o600 },
     );
 
-    let resolveAgentEvent!: () => void;
-    const gotAgentEvent = new Promise<void>((r) => (resolveAgentEvent = r));
+    const { promise: gotAgentEvent, resolve: resolveAgentEvent } = Promise.withResolvers<void>();
 
     const mgr = new RemoteHubManager({
       userDataDir: dir,
@@ -695,10 +1383,12 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     });
 
     const started = await mgr.start();
-    assert.deepEqual(started.removedPartitions, [`${HUB_DIR_PREFIX}orphan-1`]);
+    assert.deepEqual(started.removedPartitions, []);
+    await stat(join(dir, 'Partitions', 'hub-orphan-1'));
 
     // Future unknown kind hub is flagged as unsupported_address ("Update desktop app").
     const before = await mgr.listSnapshot('local');
+    assert.equal(before.catalogError, undefined);
     const futureSummary = before.hubs.find((h) => h.id === 'future-hub');
     assert.ok(futureSummary);
     assert.equal(futureSummary.supportedAddress, false);
@@ -751,11 +1441,16 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     // Restore genuine server and reconnect.
     dialMitm = false;
     assert.equal(await mgr.reconnect('lab-hub'), true);
-    assert.equal(mgr.snapshot('lab-hub').state, 'connected');
+    const original = mgr.snapshot('lab-hub').session!;
+    const replacement = await mgr.pairSsh({ target: 'dev@lab-new', binary: '/opt/hub/bin/hub' });
+    assert.equal(replacement.ok && replacement.status === 'paired' && replacement.hub.state, 'connected');
+    assert.ok(original.mux.closed);
+    assert.notEqual(mgr.snapshot('lab-hub').session, original);
 
     // P6 restricted-SSH dial-only pairing request flow.
+    await mkdir(join(dir, 'guest'));
     const p6Mgr = new RemoteHubManager({
-      userDataDir: dir,
+      userDataDir: join(dir, 'guest'),
       safeStorage: fakeSafeStorage(true),
       appVersion: '1.0.0-test',
       defaultDeviceName: 'Test Desktop',
@@ -781,8 +1476,8 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     const removed = await mgr.removeHub('lab-hub');
     assert.equal(removed, true);
     assert.equal(revokedOnServer, true);
-    assert.deepEqual(clearedPartitions, [hubPartition('lab-hub')]);
-    assert.deepEqual(removeOrder, ['onRemoved:start:lab-hub', 'onRemoved:end:lab-hub', `clearSession:${hubPartition('lab-hub')}`]);
+    assert.deepEqual(clearedPartitions, [remoteHubPartition('lab-hub')]);
+    assert.deepEqual(removeOrder, ['onRemoved:start:lab-hub', 'onRemoved:end:lab-hub', `clearSession:${remoteHubPartition('lab-hub')}`]);
     assert.equal(mgr.store.get('lab-hub'), undefined);
     await assert.rejects(() => stat(join(dir, 'Partitions', `${HUB_DIR_PREFIX}lab-hub`)));
 
@@ -863,7 +1558,7 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
     remote.acceptTransport(server),
   ]);
 
-  let currentSnap: { state: 'connected' | 'revoked' | 'upgrade_required'; session?: HublinkSession } = {
+  let currentSnap: RemoteSessionSnapshot = {
     state: 'connected',
     session: clientSession,
   };
@@ -900,17 +1595,17 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   assert.ok(protocolHandler);
 
   // The UI's files are the shell's own, at the remote window's origin: no hub serves them.
-  for (const path of ['/', '/assets/main.js', '/window/tab', '/m/local/gui/3']) {
+  for (const path of ['/', '/assets/main.js', '/m/local/gui/3']) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(((await res.json()) as { hub: string }).hub, 'shell', path);
   }
   assert.deepEqual(
     shellAssets,
-    ['/', '/assets/main.js', '/window/tab', '/m/local/gui/3'].map((p) => [p, hubOrigin]),
+    ['/', '/assets/main.js', '/m/local/gui/3'].map((p) => [p, hubOrigin]),
   );
 
   // ui-owned routes MUST go to local built-in Hub (rewritten to APP_ORIGIN).
-  for (const path of ['/api/ui/settings', '/api/ui/config', '/api/keybindings', '/api/web-apps']) {
+  for (const path of ['/api/ui', '/api/ui/new', '/api/ui/settings', '/api/ui/config', '/api/ui/keybindings', '/api/ui/capabilities']) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(res.status, 200, `expected 200 for ${path}`);
     const body = (await res.json()) as { hub: string; path: string };
@@ -920,13 +1615,28 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   assert.ok(local.requests.every((r) => r.origin === APP_ORIGIN));
 
   // Backend-owned routes & code-server proxies MUST route over remote hublink!
-  for (const path of ['/api/machines', '/api/backend/settings', '/api/devices', '/m/local/code/index.html']) {
+  for (const path of [
+    '/api/machines',
+    '/api/backend/settings',
+    '/api/devices',
+    '/m/local/code/index.html',
+    '/api/uiX',
+    '/api/unknown',
+    '/new',
+    '/m/local/gui/0',
+  ]) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(res.status, 200, `expected 200 for ${path}`);
     const body = (await res.json()) as { hub: string; path: string };
     assert.equal(body.hub, 'prod-hub', `${path} must route to remote Hub`);
   }
-  assert.equal(remote.requests.length, 4);
+  assert.equal(remote.requests.length, 8);
+  for (const path of ['/%61pi/ui/settings', '/api/%75i/settings', '/api/ui%2Fplugins/restart', '/%61ssets/x.js', '/ws%zz', '//host']) {
+    const res: Response = await protocolHandler(new Request(hubOrigin + path));
+    assert.equal(res.status, 400, path);
+  }
+  assert.equal(remote.requests.length, 8);
+  assert.equal(local.requests.length, 6);
 
   // Cross-origin requests (APP_ORIGIN or another remote hub) MUST be refused with 403.
   const crossLocal = await protocolHandler(new Request(`${APP_ORIGIN}/api/machines`));
@@ -934,7 +1644,7 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
   const crossOtherHub = await protocolHandler(new Request(`${remoteHubOrigin('other-hub')}/api/machines`));
   assert.equal(crossOtherHub.status, 403);
 
-  // WebSocket ownership dispatch: /api/ui/ws and /api/p/ai/speech/ws -> local; /ws and /api/v1/term -> remote hublink!
+  // WebSocket ownership dispatch: /api/ui/ws and /api/ui/p/ai/speech/ws -> local; /ws and /api/v1/term -> remote hublink!
   const checkWs = async (path: string, expectedPrefix: string) => {
     const [pagePort, hostPort] = makeFakePortPair();
     void router.connectChannel({ url: `${hubOrigin}${path}`, headers: [] }, hostPort);
@@ -956,10 +1666,12 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
     assert.equal(reply, `${expectedPrefix}:ping`, `WS ${path} routed to wrong hub`);
   };
 
+  await checkWs('/api/ui/future', 'local-hub');
   await checkWs('/api/ui/ws', 'local-hub');
-  await checkWs('/api/p/ai/speech/ws', 'local-hub');
+  await checkWs('/api/ui/p/ai/speech/ws', 'local-hub');
   await checkWs('/ws', 'prod-hub');
   await checkWs('/api/v1/term', 'prod-hub');
+  await checkWs('/assets/main.js', 'prod-hub');
 
   // Revoked state -> backend returns 401 device_revoked, while UI routes STILL work locally!
   currentSnap = { state: 'revoked' };
@@ -986,7 +1698,7 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
   const remoteOrigin = remoteHubOrigin('prod-hub');
   const localMainSender: IpcWebContentsLike = { mainFrame: { origin: APP_ORIGIN, url: `${APP_ORIGIN}/` } };
   const remoteMainSender: IpcWebContentsLike = { mainFrame: { origin: remoteOrigin, url: `${remoteOrigin}/` } };
-  const remoteDetachedSender: IpcWebContentsLike = { mainFrame: { origin: remoteOrigin, url: `${remoteOrigin}/` } };
+  const target = { id: 'det-1' };
 
   const fakeIpc = {
     handle: () => {},
@@ -996,12 +1708,11 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
   const router = createIpcRouter(fakeIpc, {
     origin: APP_ORIGIN,
     platform: 'darwin',
-    resolveWindow: (s) => {
-      if (s === localMainSender) return { window: 'main', mode: 'local' };
-      if (s === remoteMainSender) return { window: 'main', mode: 'remote' };
-      if (s === remoteDetachedSender) return { window: 'detached', mode: 'remote', detached: { id: 'det-1' } };
-      return undefined;
+    mainMode(s) {
+      if (s === localMainSender) return 'local';
+      if (s === remoteMainSender) return 'remote';
     },
+    resolveTarget: (id) => (id === target.id ? target : undefined),
     allowOrigin: (frame, mainFrame, resolved) => {
       const expected = resolved.mode === 'remote' ? remoteOrigin : APP_ORIGIN;
       return frame === mainFrame && frame.origin === expected;
@@ -1044,7 +1755,7 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
   assert.equal(remoteHubs.allowed, true);
 
   // Detached remote window: hubs.list BLOCKED (main-only), forwards.list ALLOWED!
-  const detachedHubs = await router.dispatch(channels.hubsList, 'call', ev(remoteDetachedSender));
+  const detachedHubs = await router.dispatch(channels.hubsList, 'call', ev(remoteMainSender), undefined, target);
   assert.equal(detachedHubs.allowed, false);
   assert.equal(detachedHubs.code, 'window_not_allowed');
   // Pairing by code: the main window only, its arguments decoded before the handler runs.
@@ -1052,23 +1763,23 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
     called.push(`hubs.pairOffer:${args.offer}`);
     return { ok: false as const, error: 'cancelled' };
   });
-  const offerFromDetached = await router.dispatch(channels.hubsPairOffer, 'call', ev(remoteDetachedSender), { offer: 'ABCDE-FGHJK' });
+  const offerFromDetached = await router.dispatch(channels.hubsPairOffer, 'call', ev(remoteMainSender), { offer: 'ABCDE-FGHJK' }, target);
   assert.equal(offerFromDetached.code, 'window_not_allowed');
   const badOffer = await router.dispatch(channels.hubsPairOffer, 'call', ev(localMainSender), { offer: 'x', binary: 'relative/hub' });
   assert.equal(badOffer.code, 'invalid_params');
   const goodOffer = await router.dispatch(channels.hubsPairOffer, 'call', ev(localMainSender), { offer: '  ABCDE-FGHJK\n' });
   assert.equal(goodOffer.allowed, true);
   assert.ok(called.includes('hubs.pairOffer:ABCDE-FGHJK'));
-  const detachedForwards = await router.dispatch(channels.forwardsList, 'call', ev(remoteDetachedSender));
+  const detachedForwards = await router.dispatch(channels.forwardsList, 'call', ev(remoteMainSender), undefined, target);
   assert.equal(detachedForwards.allowed, true);
 });
 
 // ---------------------------------------------------------------------------
-// 7. Remote Loopback Port Forwarding (grant isolation, forward.stream cap,
+// 7. Remote Loopback Port Forwarding (hub isolation, forward.stream cap,
 //    disconnect keeps listener / rejects conns / resumes on reconnect,
 //    revoke & stop close listeners immediately, idle expiry, port_in_use)
 // ---------------------------------------------------------------------------
-test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async () => {
+test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async () => {
   const hubA = createMockRemoteHub('hub-a');
   const hubB = createMockRemoteHub('hub-b');
   const devKey = generateX25519KeyPair();
@@ -1089,7 +1800,7 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
   let sessionA = await connectHub(hubA);
   let sessionB = await connectHub(hubB);
 
-  const sessions = new Map<string, { state: 'connected' | 'disconnected' | 'revoked'; session?: HublinkSession }>([
+  const sessions = new Map<string, RemoteSessionSnapshot>([
     ['hub-a', { state: 'connected', session: sessionA }],
     ['hub-b', { state: 'connected', session: sessionB }],
   ]);
@@ -1102,13 +1813,11 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     },
     getDeviceId: (id) => `dev-${id}`,
     idleMs: () => 60_000,
-    reapEveryMs: 60_000,
     now: () => nowMs,
   });
 
   try {
-    // Open forwards to the SAME machineId ('local') and remote port (8080) on BOTH hubs:
-    // grants & entries MUST be isolated per (hubId, deviceId, machineId, port).
+    // The same machine and port on two hubs need independent listeners.
     const openA = await mgr.open('hub-a', { m: 'local', port: 8080 });
     const openB = await mgr.open('hub-b', { m: 'local', port: 8080 });
     assert.equal(openA.ok, true);
@@ -1118,9 +1827,6 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     assert.notEqual(openA.forward.local, openB.forward.local);
     assert.equal(mgr.list('hub-a').forwards.length, 1);
     assert.equal(mgr.list('hub-b').forwards.length, 1);
-    assert.equal(mgr.hasGrant('hub-a', 'dev-hub-a', 'local', 8080), true);
-    assert.equal(mgr.hasGrant('hub-b', 'dev-hub-b', 'local', 8080), true);
-    assert.equal(mgr.hasGrant('hub-a', 'dev-hub-b', 'local', 8080), false);
 
     // Traffic to A's local port reaches hub-a; traffic to B's reaches hub-b.
     assert.equal(await tcpExchange(openA.forward.local, 'hello'), '[hub-a]hello');
@@ -1146,16 +1852,19 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     sessionA.close('transient drop');
     mgr.onHubDisconnected('hub-a');
 
-    assert.equal(mgr.inspectEntry('hub-a', 'dev-hub-a', 'local', 8080)?.suspended, true);
-    assert.equal(mgr.inspectEntry('hub-a', 'dev-hub-a', 'local', 8080)?.listening, true);
-    assert.equal(mgr.list('hub-a').forwards[0]?.local, savedPort);
-    await assert.rejects(() => tcpExchange(savedPort, 'during-drop'));
+    const suspended = mgr.list('hub-a').forwards[0];
+    assert.equal(suspended?.suspended, true);
+    assert.equal(suspended?.local, savedPort);
+    await assert.rejects(
+      () => tcpExchange(savedPort, 'during-drop'),
+      (err: NodeJS.ErrnoException) => err.code !== 'ECONNREFUSED',
+    );
 
     // Reconnect hub-a with a fresh session -> forwarding resumes on the SAME local port!
     sessionA = await connectHub(hubA);
     sessions.set('hub-a', { state: 'connected', session: sessionA });
     mgr.onHubReconnected('hub-a', sessionA);
-    assert.equal(mgr.inspectEntry('hub-a', 'dev-hub-a', 'local', 8080)?.suspended, false);
+    assert.equal(mgr.list('hub-a').forwards[0]?.suspended, undefined);
     assert.equal(await tcpExchange(savedPort, 'after-reconnect'), '[hub-a]after-reconnect');
 
     // Auto vs manual idle expiry: switch hub-b to manual, advance clock past 1 minute.
@@ -1166,12 +1875,11 @@ test('RemoteForwardsManager binds loopback, isolates grants by hub, preserves li
     assert.equal(mgr.list('hub-a').forwards.length, 0, 'auto forward should expire after idle timeout');
     assert.equal(mgr.list('hub-b').forwards.length, 1, 'manual forward must NOT expire on idle');
 
-    // Revocation on hub-b MUST close the loopback listener and delete grants immediately!
+    // Revocation closes the loopback listener immediately.
     const portB = openB.forward.local;
     sessions.set('hub-b', { state: 'revoked' });
     mgr.onHubRevoked('hub-b');
     assert.equal(mgr.list('hub-b').forwards.length, 0);
-    assert.equal(mgr.hasGrant('hub-b', 'dev-hub-b', 'local', 8080), false);
     await assert.rejects(
       () => tcpExchange(portB, 'after-revoke'),
       (err: NodeJS.ErrnoException) => err.code === 'ECONNREFUSED' || err.message === 'closed_without_data',
@@ -1238,7 +1946,7 @@ test('RemoteVaultRouter signs proofs & relays with Noise-derived session verifyK
   };
 
   let { cSession, sSession } = await connect();
-  let current: { state: 'connected' | 'disconnected'; session?: HublinkSession } = {
+  let current: RemoteSessionSnapshot = {
     state: 'connected',
     session: cSession,
   };
@@ -1384,7 +2092,6 @@ test('formatRemoteAgentNotification parses AgentStatusEvent payloads with per-pa
 test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocation without leaving a dead connected session', async () => {
   assert.equal(parseRevokedCloseReason('device_revoked'), 'device_revoked');
   assert.equal(parseRevokedCloseReason('goaway(4): device_revoked'), 'device_revoked');
-  assert.equal(parseRevokedCloseReason('goaway(0): user_disabled'), 'user_disabled');
   assert.equal(parseRevokedCloseReason('EOF'), undefined);
 
   const dir = await mkdtemp(join(tmpdir(), 'hubs-early-close-'));
@@ -1394,10 +2101,8 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     const revokedEvents: string[] = [];
     const disconnectedEvents: string[] = [];
 
-    let resolveRevoked!: () => void;
-    const gotRevoked = new Promise<void>((r) => (resolveRevoked = r));
-    let resolveDisconnected!: () => void;
-    const gotDisconnected = new Promise<void>((r) => (resolveDisconnected = r));
+    const { promise: gotRevoked, resolve: resolveRevoked } = Promise.withResolvers<void>();
+    const { promise: gotDisconnected, resolve: resolveDisconnected } = Promise.withResolvers<void>();
 
     const mgr = new RemoteHubManager({
       userDataDir: dir,
@@ -1457,6 +2162,7 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     assert.ok(disconnectedEvents.length >= 1);
 
     mgr.dispose();
+    await mgr.store.whenIdle();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1598,6 +2304,7 @@ test('RemoteHubManager client keepAlive and onSystemResume recover half-open and
     assert.equal(dials, dialsBeforeWake + 1);
 
     mgr.dispose();
+    await mgr.store.whenIdle();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1672,11 +2379,29 @@ test('RemoteHubManager onSystemResume resets stale backoff during an in-flight p
     assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
 
     t.mock.timers.tick(1_000);
-    await settle(12);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connecting');
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
     assert.equal(dials, 7);
-    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+
+    // A dialer that ignores cancellation cannot overwrite a later explicit connection.
+    await mgr.setNotifications(remote.hubId, false);
+    mode = 'hang';
+    mgr.attachWindow('last', remote.hubId);
+    const abandoned = mgr.connect(remote.hubId);
+    await settle();
+    assert.equal(dials, 8);
+    mgr.detachWindow('last');
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+    mode = 'succeed';
+    const manual = await mgr.connect(remote.hubId);
+    rejectInFlight!(new Error('late dial failure'));
+    await settle();
+    assert.equal((await abandoned).state, 'disconnected');
+    assert.equal(manual.state, 'connected');
+    assert.equal(mgr.snapshot(remote.hubId).session, manual.session);
 
     mgr.dispose();
+    await mgr.store.whenIdle();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1684,4 +2409,83 @@ test('RemoteHubManager onSystemResume resets stale backoff during an in-flight p
 
 extended('HublinkStreamPort closes both ends so >1024 sequential requests leave zero open mux streams', async () => {
   await assertSequentialRequestsLeaveZeroStreams(1100);
+});
+
+test('RemoteHubManager.sendPresence feeds background /ws channels and sends urgent screenLocked even with attached window', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-presence-'));
+  try {
+    const settle = async (turns = 10) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+    };
+    const remote = createMockRemoteHub('bg-presence-hub');
+    const { promise: paused, resolve: release } = Promise.withResolvers<void>();
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
+      onAgentEvent: () => {},
+      dialTransport: async () => {
+        await paused;
+        const { client, server } = createMemoryTransportPair();
+        void remote.acceptTransport(server).catch(() => {});
+        return client;
+      },
+    });
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'BG Presence Hub',
+      address: { kind: 'ssh', target: 'dev@bg-presence' },
+      pubkey: remote.pubkeyHex,
+      notifications: false,
+    });
+
+    // Seed presence before connect so channel open delivers initial presence immediately.
+    mgr.sendPresence({ idleMs: 1200, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' }, false);
+    const connecting = mgr.connect(remote.hubId);
+    await mgr.setNotifications(remote.hubId, true);
+    release();
+    await connecting;
+    const ws = await remote.waitForChannel('/ws');
+    await settle();
+
+    const parsed = () => ws.received.map((s) => JSON.parse(s) as Record<string, unknown>);
+    assert.deepEqual(parsed(), [
+      { t: 'active', idle: 1200, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' },
+    ]);
+
+    // Routine update while no window is attached pushes over background /ws.
+    mgr.sendPresence({ idleMs: 0, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' }, false);
+    await settle();
+    assert.equal(ws.received.length, 2);
+
+    // Attach a window: routine non-urgent updates skip background /ws (renderer owns its own /ws).
+    mgr.attachWindow('win-1', remote.hubId);
+    mgr.sendPresence({ idleMs: 500, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' }, false);
+    await settle();
+    assert.equal(ws.received.length, 2, 'routine update skipped while window attached');
+
+    // Urgent OS lock screen ALWAYS pushes over background /ws even while a window is attached.
+    mgr.sendPresence({ idleMs: 500, focused: false, screenLocked: true, mobilePolicy: 'suppress_when_desktop_active' }, true);
+    await settle();
+    assert.equal(ws.received.length, 3);
+    assert.deepEqual(parsed().at(-1), {
+      t: 'active',
+      idle: 500,
+      focused: false,
+      screenLocked: true,
+      mobilePolicy: 'suppress_when_desktop_active',
+    });
+
+    // Detaching the window immediately resumes background /ws updates with the latest snapshot.
+    mgr.detachWindow('win-1');
+    await settle();
+    assert.equal(ws.received.length, 4);
+
+    mgr.dispose();
+    await mgr.store.whenIdle();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

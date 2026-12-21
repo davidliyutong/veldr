@@ -1,64 +1,51 @@
 # 45 · Desktop Web Apps and identity pools
 
-In the desktop app, browser tabs are native views of the main process, and users keep long-lived web tools (chat assistants, consoles, dashboards, development servers) as Web Apps, each opened under any of several identity profiles, so work and personal sign-ins stay apart and several stay signed in side by side.
-
 ## Context
 
-A browser pane shows any web page, not the app: whatever the app grants a page it grants without a prompt, since the app has none. Electron's `<webview>` ties a page's lifecycle, popups and focus to a renderer's DOM node. Workspace layouts live on nodes and are written by pages' scripts, so they cannot be trusted with addresses or storage names.
+Several profiles can keep independent sign-ins to the same site. Those sign-ins are cookies and storage in partitions of the computer the desktop app runs on, so the apps and profiles belong to that computer, not to a hub. The desktop shell keeps the catalog (`web-apps.json` beside the built-in hub's settings), and every window reads and saves it there, whichever hub it shows; it stays manageable when the browser plugin is off. A hub plugin cannot hold it: a window of a remote hub would list that hub's profiles, which this computer's partitions do not have, and the catalog would be unavailable whenever the plugin restarted. A shared layout can name an app and profile by ID but cannot supply their address, credentials or partition path.
 
 ## Decisions
 
 ### Views and where things live
 
-- **Tabs are `WebContentsView`s managed by the main process** (`desktop/src/browserHost.ts`). Rejected: `<webview>` (deprecated architecture; no reparenting across windows without a reload, no `createWindow` with `outlivesOpener` for popups, a guest's lifecycle tied to the renderer's DOM).
-- **Definitions are the UI side's, sign-ins the shell's.** Web Apps and profiles are a file of the built-in hub (`web-apps.json`, served to the desktop client only); cookies and storage stay in the shell's partitions on that computer. Non-goals: syncing either across computers, and Web Apps or profiles outside the desktop app.
-- **Layouts store ids only**, never an app's address, a profile's name or a credential, so a layout written elsewhere cannot point a view at another address or storage.
-- **Partitions exist only for profiles the built-in hub lists**: the main process refuses an unknown or deleted profile id, so neither a layout nor a script can make partitions without bound. Rejected: accepting any `persist:profile-*` from the renderer. The sweep of orphaned partition directories runs only after a successful sync, so a hub that fails at startup deletes nothing.
-- **Profiles and apps are many-to-many**: an app names a default profile and opens under any other.
+Let the main process own native views so a tab can move between windows without reloading or losing its popups. Preserve a page only for a matching app and partition. A view ID can be reused. A popup must remain a popup.
+
+Move all views of a returning tab together, including hidden ones. Closing the source after a partial transfer would destroy the pages left behind. Bind placement measurements and delayed destruction events to the original registration. Browser and [VS Code](05-vscode-panes.md) views share these rules.
+
+### Profile lifetime
+
+Validate the complete catalog and use its normalized digest and file signature to guard edits across windows, external disk changes and restarts. A successful save retires earlier reads, and an external replacement invalidates any pending removal receipt. The shell updates its profile whitelist before it answers a save and tells every window that the catalog changed, so a profile just created opens at once. After a failed refresh, settings can retain the last good list and unsaved edits but must withdraw the write precondition and disable access to named profiles. An unavailable or vanished catalog cannot establish that a profile was removed.
+
+Recreating a profile can restore the exact catalog contents. Bind confirmation to remove a profile or clear its site data to the catalog revision as well as the digest. Recheck the affected tabs before pinning an inherited profile because a pane can move between windows or open a different page during confirmation.
+
+Losing a profile closes its views. Absence from a list cannot authorize deletion of site data because even a valid empty catalog could follow data loss.
+
+The shell needs a single-use receipt for the specific committed removal. Consume it before clearing the session, even if cleanup fails, and remember consumed receipts across later removals. Electron lowercases partition directory names on all platforms, so case variants share one directory: suppress removal receipts while a case alias remains active, serialize clears and reclamation by normalized profile key, and require the exact directory entry name. Recheck the removal, session clear, and ancestor/target identities around each wait, then stage the directory by atomic rename and verify the staged inode before recursive deletion. Write a record of the verified identity before the first rename: a removal interrupted after it is finished at the next startup, but only for a staging directory that still matches the record, creation time included, because a name alone cannot tell the verified partition from a replacement, and device and inode alone can be reused by a directory created later. A later registration can reuse the same path, and a failed clear or a replacement can leave a directory to inspect manually. [Retention](../deployment.md#remote-resources) favors preserving unverified data.
 
 ### What a page may do
 
-- **Only what a browser grants every page without asking**: full screen and sanitized clipboard writes (`GUEST_PERMISSIONS`, `desktop/src/policy.ts`). Rejected: denying clipboard writes too, which broke every site's Copy button while keyboard copy and `execCommand('copy')` still wrote; granting clipboard reads, which would let a page read whatever the user copied elsewhere (passwords, keys). A page sees the clipboard only when the user pastes.
-- **The app's shortcuts never take a page's editing keys**: no default binding is among the strokes a view gives up to the app, so copy, cut, paste and select-all reach the page.
-- **Passkeys are refused at once on macOS and Linux** with a Permissions-Policy appended to every document of a browser view: Electron 45 shows no WebAuthn UI of its own, so a request waited with nothing on screen past its own timeout, while a refusal lets the site fall back to passwords. Windows keeps them, through the system's WebAuthn dialog. Rejected: Chromium feature flags (Chromium 156 has none that turns hybrid off); disabling WebAuthn app-wide (it would leave the app's own windows without it).
-- **Popups keep `window.opener`** for sign-in flows, open under the opener's profile, and are rate-limited and checked like any address; a popup never grants a port forward.
+Keep guest pages sandboxed and context-isolated without Node or an app preload. Refuse navigation to hub and app origins. Allow fullscreen and sanitized clipboard writes so sites can support Copy. Clipboard reads would expose unrelated data. Leave the page its editing keys.
+
+On macOS and Linux, deny WebAuthn in guest documents so sites can offer a fallback when Electron has no prompt. Windows uses the system dialog. Keep this restriction local to guests because [vault authentication](30-variable-vault.md#authenticators) needs WebAuthn.
+
+Sign-in popups need their opener and its profile. Recheck profile eligibility, limit popup creation and validate destinations. Opening a popup cannot authorize a [port forward](32-browser-and-ports.md).
 
 ### One User-Agent per session
 
-- **A session has one User-Agent for every page, frame, redirect, request and popup**, never chosen per address. Rejected: a User-Agent per address (`Electron/…` kept for Google's sign-in only), which changed the User-Agent within one sign-in flow and made headers, `navigator.userAgent` and frames disagree (seen as a Cloudflare challenge loop on ChatGPT's "Continue with Google" with a stale `Electron/` in `navigator.userAgent`). Rejected: rewriting only the request header, which leaves the page's `navigator.userAgent` another value.
-- **`standard` by default**: Chromium's own string without `Electron/…` and the app's name. Sites outside Google refuse or degrade browsers they see as embedded, and popups and service workers can have only the app-wide fallback User-Agent, which must be what most sessions have. `embedded` (keeping `Electron/…`) is for a site that asks the browser to say what it is, on that app's own profile; the Default profile is always `standard`.
-- **The option is a Web App's**, not a profile's: it belongs to the app whose site needs it, and a profile has the value its apps agree on.
+Changing identity by address can make headers and page APIs disagree during redirects and cause sign-in loops. Use the profile's mode for regular pages, frames and requests. Apps sharing a profile must agree on it.
+
+Some sites need Chromium's standard identity and others expect an embedded browser. Keep the default profile standard. Electron can create a popup with the application fallback before the shell can override it. Preserve that standard identity throughout the popup's life, even when its opener uses an embedded profile.
 
 ### Views on screen
 
-- **A view gives way to a toast instead of hiding** (`besideFloat`, `web/src/lib/nativeViews.ts`): a native view is drawn over the page, so it hides under any other float, but a toast shows for seconds unasked (Undo Close, a failure), and hiding blanked the page each time and kept a view not yet created from loading until the toast left.
-- **Hidden views freeze and then unload in tiers**, except views playing audio, with DevTools open or downloading; the bounds are in [deployment](../deployment.md#remote-resources).
+Place incoming native views first to avoid blank frames. Hide them under interactive overlays and move them clear of temporary notices. Hidden pages can freeze and unload to save memory. Preserve ongoing audio, downloads, debugging and [active automation](48-agent-browser-cdp.md).
 
-### A pane's profile
-
-- **A dropdown in the pane's address row**, since profiles are added ([52](52-ui-components.md#choosing-a-control)), Default first, each with its color, which is also the dot on the pane's tab (the Default has none). Manage Profiles is in the pane's menu rather than a row of the list: the wheel steps through the list's rows and would open Settings on reaching it.
-- **A page whose profile is gone** (deleted, or not this computer's) offers the profiles there are and opens it with the one chosen, Default first, rather than only with the Default.
-
-### The sidebar's section
-
-- **Its title row is a panel's header**: "+", Select and "⋯" where every panel has them, and its empty space's menu offers the same. "+" asks for a name and an address in place; the profile, the icon and the rest stay in Settings, where an App is edited.
-- **A row says where its App is and whether a tab shows it**: the address's host and port beside the name ("localhost:3000"), and a dot while a tab is open on it, which a click focuses instead of opening another. An App is an address this computer opens, not a machine's port, so the dot does not say whether something listens there: the sidebar would have to fetch every App's address, the profile's cookies with it, to know.
-
-### Settings
-
-- **The App or profile chosen, and the forms that add one, are setting rows** ([13](13-settings-and-appearance.md)), as every other field in Settings: a name and what it does, the control at the row's end, the symbols to pick from and the swatches under it, why a text is no value as the row's note. The detail is narrower than the page, so its rows put a control under its name by the detail's own width (a container of its own), not by the page's.
+On macOS a guest's backdrop filter can leave traces of another tab under vibrancy. Isolate backdrop effects and suppress filters in top-layer dialogs and popovers, which escape that isolation.
 
 ### Icons
 
-- **An `auto` icon is fetched through the app's own profile session**, the profile's cookies sent only to the app's own site, the local machine and network reached only for an app that is itself there, every fetch bounded (`desktop/src/webAppIcons.ts`).
-- **Only raster images typed by their bytes** (PNG, JPEG, ICO, WebP of at most 32 KiB) become icons or are stored in `web-apps.json`; never SVG, which may carry script.
+A sidebar indicator reports an open tab. Probing every app for reachability could send profile cookies without a visit.
 
-## Invariants
+Fetch icons through the app's profile. Send credentials only to its own site and allow local destinations only for local apps. Bound downloads, check dimensions before decoding and store small raster images identified by their bytes. SVG can contain executable content. A live update or removal wins over an earlier icon snapshot.
 
-- `webviewTag` is off on every window; browser views run sandboxed, context-isolated, without a preload.
-- A `WebContents` that Electron reports destroyed takes its entry away only when it is still the entry's own and the host did not close it: Electron reports a closed one after `close()` returns, when the entry may already hold another (`browser/viewWiring.ts`).
-- No address a page or a definition gives reaches the hub's own origin or a `*.<slug>.localhost` origin (`safeWebUrl`).
-
-## Security
-
-[SECURITY.md](../../SECURITY.md) has the rows for browser panes, desktop IPC and `/api/web-apps`.
+See [desktop security](../../SECURITY.md#desktop-and-web-content) for the isolation boundary.

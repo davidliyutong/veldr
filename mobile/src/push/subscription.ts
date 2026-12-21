@@ -3,7 +3,8 @@
 
 import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import type { CloudPushSubscription, MobileCloudClient } from '../auth/cloudClient.ts';
-import type { MobileNamespaceStore } from '../storage/idb.ts';
+import { samePairing, type HubPairingRecord, type MobileNamespaceStore } from '../storage/idb.ts';
+import { retireUnusedRoutes } from './hubTarget.ts';
 
 export type PushSupportState = 'ready' | 'needs_ios_homescreen' | 'permission_denied' | 'unsupported';
 
@@ -78,6 +79,7 @@ export interface SubscribeWebPushInput {
   readonly cloud: MobileCloudClient;
   readonly store: MobileNamespaceStore;
   readonly accountId: string;
+  readonly pairing?: HubPairingRecord;
   readonly hubId: string;
   readonly deviceId: string;
   readonly vapidPublicKey: string;
@@ -101,11 +103,15 @@ export async function subscribeWebPush(input: SubscribeWebPushInput): Promise<Cl
       return Notification.requestPermission();
     });
 
-  const perm = await askPerm();
+  // Request permission within the user gesture and capture the pairing
+  // before waiting for the user or the network.
+  const [perm, initial] = await Promise.all([askPerm(), input.store.getPairing(input.accountId, input.hubId)]);
   if (perm !== 'granted') {
     throw new Error(`push_permission_${perm}`);
   }
 
+  if (!initial || initial.revoked || initial.deviceId !== input.deviceId || (input.pairing && !samePairing(input.pairing, initial)))
+    throw new Error('push_pairing_changed');
   const getReg =
     input.getRegistration ??
     (async () => {
@@ -141,12 +147,9 @@ export async function subscribeWebPush(input: SubscribeWebPushInput): Promise<Cl
     keys: { p256dh, auth },
   });
 
-  const existing = await input.store.getPairing(input.accountId, input.hubId);
-  if (existing) {
-    await input.store.savePairing({
-      ...existing,
-      pushRoutingId: registered.routingId,
-    });
+  if (!(await input.store.changePushRoute(initial, registered.routingId))) {
+    await retireUnusedRoutes(input.store, input.cloud, new Set([registered.routingId]));
+    throw new Error('push_pairing_changed');
   }
 
   return registered;
@@ -187,21 +190,18 @@ export async function unsubscribeWebPush(input: {
   readonly cloud: MobileCloudClient;
   readonly store: MobileNamespaceStore;
   readonly accountId: string;
+  readonly pairing?: HubPairingRecord;
   readonly hubId: string;
   readonly routingId: string;
   readonly getRegistration?: () => Promise<ServiceWorkerRegistrationLike>;
 }): Promise<void> {
+  const initial = await input.store.getPairing(input.accountId, input.hubId);
+  if (!initial || initial.pushRoutingId !== input.routingId || (input.pairing && !samePairing(input.pairing, initial))) return;
   await input.cloud.unregisterPushSubscription(input.routingId);
-  if (input.getRegistration) {
+  if (!(await input.store.changePushRoute(initial, null))) return;
+  if (input.getRegistration && !(await input.store.listAllPairings()).some((p) => p.pushRoutingId)) {
     const reg = await input.getRegistration();
     const sub = await reg.pushManager.getSubscription();
     if (sub) await sub.unsubscribe();
-  }
-  const existing = await input.store.getPairing(input.accountId, input.hubId);
-  if (existing && existing.pushRoutingId === input.routingId) {
-    await input.store.savePairing({
-      ...existing,
-      pushRoutingId: null,
-    });
   }
 }

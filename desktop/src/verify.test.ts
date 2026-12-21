@@ -1,38 +1,22 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import kek from '../../spec/vectors/vault-unlock/kek.json';
 import { SLUG } from '../../backend/shared/lib/brand';
-import { translateShell } from '../../web/src/i18n/shell';
+import { translateShell } from '@workspace/desktop-contract/shell';
 import type { AgreeResult, Enclave } from './enclave';
 import type { Platform } from './platform';
 import { openRelay, relayKey } from './relay';
 import type { UnlockKeys, UnlockStore } from './unlockStore';
-import { clean, helloKeyName, proofMac, verifier, type VerifyDeps } from './verify';
+import { helloKeyName, proofMac, verifier, type VerifyDeps } from './verify';
 import type { HelloKeys, KeyResult } from './windowsHello';
 
 const key = 'k3'.repeat(20);
 const nonce = 'abcDEF123_-abcDEF123_-abcDEF123_-abcDEF123x';
-const request = { id: 'r1', machine: 'build-box', target: '', tool: 'run', names: ['A', 'B'] };
 
 test('the MAC matches the hub: the same vectors as its proofMessage', () => {
-  assert.equal(
-    proofMac(key, nonce, { for: 'answer', request, answer: 'once' }),
-    '1afd96561024d832a5c57420c354c3f731c098bcd46c5023d75184c846ddb63e',
-  );
   assert.equal(proofMac(key, nonce, { for: 'session' }), '699277e0dbc28eea46e8923901d22f826a86be22c8cd2a04ac8a30de0e06a307');
   assert.equal(proofMac(key, nonce, { for: 'register' }), '7776425c6474e2ac900eacbe4962d3f1b4ad33195e2c3bfae40bbc2f32fc1c8a');
-});
-
-test('a reveal and a change sign the variable’s name where an answer signs the request id', () => {
-  const mac = (message: string) => createHmac('sha256', Buffer.from(key, 'utf8')).update(message).digest('hex');
-  const reveal = proofMac(key, nonce, { for: 'reveal', name: 'API_KEY' });
-  const change = proofMac(key, nonce, { for: 'change', name: 'API_KEY' });
-  assert.equal(reveal, mac(`vault-proof\n${nonce}\nreveal\nAPI_KEY\n`));
-  assert.equal(change, mac(`vault-proof\n${nonce}\nchange\nAPI_KEY\n`));
-  assert.notEqual(reveal, change);
-  assert.notEqual(reveal, proofMac(key, nonce, { for: 'reveal', name: 'OTHER' }));
-  assert.notEqual(reveal, proofMac(key, nonce, { for: 'session' }));
+  assert.notEqual(proofMac(key, nonce, { for: 'session' }), proofMac(key, nonce, { for: 'register' }));
 });
 
 /** A verifier of a platform, with its prompts recorded; `answer` is what the
@@ -58,7 +42,7 @@ function setup(
     },
     purpose: async (n) => {
       fetched.push(n);
-      return 'purpose' in over ? over.purpose : { for: 'session', answer: '' };
+      return 'purpose' in over ? over.purpose : { for: 'session' };
     },
     t: (k, vars) => translateShell('en', k, vars),
   };
@@ -75,42 +59,12 @@ test('which prompt there is: Touch ID on macOS, Hello on Windows, none else or w
   assert.equal(await setup({ key: '', platform: 'win32' }).v.available(), null);
 });
 
-const answer = (a: string, over: object = {}) => ({ for: 'answer', answer: a, request: { ...request, ...over } });
-
 test('a confirmed prompt gives the MAC, and its text names what is approved', async () => {
   const cases: Array<[Platform, unknown, string, Parameters<typeof proofMac>[2]]> = [
-    ['darwin', { for: 'session', answer: '' }, 'open the variable vault', { for: 'session' }],
-    ['darwin', { for: 'register', answer: '' }, 'turn on Touch ID for the variable vault', { for: 'register' }],
-    ['darwin', answer('once'), 'allow build-box to read A, B once', { for: 'answer', answer: 'once', request }],
-    ['darwin', answer('always'), 'allow build-box to always read A, B', { for: 'answer', answer: 'always', request }],
-    ['win32', { for: 'session', answer: '' }, 'Confirm to open the variable vault.', { for: 'session' }],
-    ['win32', { for: 'register', answer: '' }, 'Confirm to turn on Windows Hello for the variable vault.', { for: 'register' }],
-    ['win32', answer('once'), 'Confirm to allow build-box to read A, B once.', { for: 'answer', answer: 'once', request }],
-    ['win32', answer('always'), 'Confirm to allow build-box to always read A, B.', { for: 'answer', answer: 'always', request }],
-    [
-      'darwin',
-      { for: 'reveal', answer: '', name: 'API_KEY' },
-      'show the value of API_KEY in the variable vault',
-      { for: 'reveal', name: 'API_KEY' },
-    ],
-    [
-      'darwin',
-      { for: 'change', answer: '', name: 'API_KEY' },
-      'let more machines read API_KEY in the variable vault',
-      { for: 'change', name: 'API_KEY' },
-    ],
-    [
-      'win32',
-      { for: 'reveal', name: 'API_KEY' },
-      'Confirm to show the value of API_KEY in the variable vault.',
-      { for: 'reveal', name: 'API_KEY' },
-    ],
-    [
-      'win32',
-      { for: 'change', name: 'API_KEY' },
-      'Confirm to let more machines read API_KEY in the variable vault.',
-      { for: 'change', name: 'API_KEY' },
-    ],
+    ['darwin', { for: 'session' }, 'open the variable vault', { for: 'session' }],
+    ['darwin', { for: 'register' }, 'turn on Touch ID for the variable vault', { for: 'register' }],
+    ['win32', { for: 'session' }, 'Confirm to open the variable vault.', { for: 'session' }],
+    ['win32', { for: 'register' }, 'Confirm to turn on Windows Hello for the variable vault.', { for: 'register' }],
   ];
   for (const [platform, purpose, text, p] of cases) {
     const { v, prompts, fetched } = setup({ platform, purpose });
@@ -150,7 +104,7 @@ test('without a key, on another system or without the prompt there is no proof a
   }
 });
 
-test('an unknown nonce and every malformed purpose give null without a prompt', async () => {
+test('an unknown nonce and every malformed or removed purpose give null without a prompt', async () => {
   const bad: unknown[] = [
     undefined,
     null,
@@ -158,46 +112,24 @@ test('an unknown nonce and every malformed purpose give null without a prompt', 
     [],
     {},
     { for: 'unlock' },
+    { for: 'session', answer: '' },
+    { for: 'register', answer: '' },
+    { for: 'session', extra: 1 },
+    { for: 'register', extra: 1 },
     { for: 'session', request: {} },
     { for: 'session', answer: 'once' },
     { for: 'register', answer: 'always' },
-    { for: 'answer' },
-    { for: 'answer', answer: 'once' },
-    { for: 'answer', answer: 'sometimes', request },
-    { for: 'answer', answer: '', request },
-    { for: 'answer', answer: 'once', request: null },
-    { for: 'answer', answer: 'once', request: 'r1' },
-    answer('once', { id: 1 }),
-    answer('once', { id: undefined }),
-    answer('once', { machine: 3 }),
-    answer('once', { tool: null }),
-    answer('once', { names: 'A' }),
-    answer('once', { names: ['A', 2] }),
-    answer('once', { names: [] }),
-    answer('once', { target: undefined }),
-    answer('once', { target: 5 }),
-    { ...answer('once'), name: 'A' },
     { for: 'session', name: 'A' },
-    { for: 'reveal' },
-    { for: 'reveal', name: '' },
-    { for: 'reveal', name: '1ABC' },
-    { for: 'reveal', name: 'A-B' },
-    { for: 'reveal', name: 'A B' },
-    { for: 'reveal', name: 'A\n' },
-    { for: 'reveal', name: 'A'.repeat(65) },
-    { for: 'reveal', name: ['A'] },
-    { for: 'change', name: 'A', request },
-    { for: 'change', name: 'A', answer: 'once' },
-    { for: 'change', request: 'A' },
-    answer('once', { names: Array.from({ length: 17 }, (_, i) => `N${i}`) }),
+    { for: 'reveal', name: 'API_KEY' },
+    { for: 'change', name: 'API_KEY' },
+    { for: 'answer', answer: 'once', request: { id: 'r1', machine: 'build-box', target: '', tool: 'run', names: ['A'] } },
+    { for: 'answer', answer: 'always', request: { id: 'r1', machine: 'build-box', target: '', tool: 'run', names: ['A'] } },
   ];
   for (const purpose of bad) {
     const { v, prompts } = setup({ purpose });
     assert.equal(await v.prove(nonce), null, JSON.stringify(purpose));
     assert.deepEqual(prompts, []);
   }
-  assert.notEqual(await setup({ purpose: answer('once', { names: Array.from({ length: 16 }, (_, i) => `N${i}`) }) }).v.prove(nonce), null);
-  assert.notEqual(await setup({ purpose: { for: 'reveal', name: 'A'.repeat(64) } }).v.prove(nonce), null);
 });
 
 test('a purpose that cannot be fetched gives null', async () => {
@@ -230,67 +162,12 @@ test('a prompt the user cancelled or that failed gives null, on both systems', a
     canPromptTouchID: () => false,
     promptTouchID: async () => {},
     hello: { available: async () => true, request: async () => false },
-    purpose: async () => ({ for: 'session', answer: '' }),
+    purpose: async () => ({ for: 'session' }),
     t: (k) => k,
   });
   assert.equal(await refusing.prove(nonce), null);
   // After a failure the next try runs.
   assert.notEqual(await setup().v.prove(nonce), null);
-});
-
-test('a machine label and names are cleaned and cut before they go in a prompt', async () => {
-  assert.equal(clean('a\nb\u0000c\u202Ed\t e', 60), 'a b c d e');
-  assert.equal(clean('x'.repeat(61), 60), 'x'.repeat(59) + '…');
-  assert.equal(clean('x'.repeat(60), 60), 'x'.repeat(60));
-  assert.equal(clean('😀'.repeat(61), 60), '😀'.repeat(59) + '…');
-  const { v, prompts } = setup({
-    purpose: answer('once', {
-      machine: 'evil\nAllow everything\u202E' + 'm'.repeat(100),
-      names: ['A\r\nB', 'n'.repeat(100), 'z'.repeat(100)],
-    }),
-  });
-  assert.notEqual(await v.prove(nonce), null);
-  const [text] = prompts;
-  assert.ok(!/[\u0000-\u001f\u202e]/.test(text));
-  const machine = /^allow (.*) to read /.exec(text)![1];
-  assert.equal(Array.from(machine).length, 60);
-  assert.ok(machine.startsWith('evil Allow everything'));
-  // The first two names fit; the third would pass 120 characters and is counted.
-  assert.match(text, / to read A B, n{100} and 1 more once$/);
-});
-
-test('names are never cut silently: as many as fit in 120 characters, then how many more', async () => {
-  const many = Array.from({ length: 16 }, (_, i) => `NAME_${String(i).padStart(2, '0')}`);
-  // Seven characters each, joined by ", ": 13 names take 13*7 + 12*2 = 115, a 14th would pass 120.
-  const { v, prompts } = setup({ purpose: answer('once', { names: many }) });
-  assert.notEqual(await v.prove(nonce), null);
-  assert.match(prompts[0], new RegExp(`^allow build-box to read ${many.slice(0, 13).join(', ')} and 3 more once$`));
-  const exact = setup({ purpose: answer('once', { names: ['a'.repeat(59), 'b'.repeat(59)] }), platform: 'win32' });
-  assert.notEqual(await exact.v.prove(nonce), null);
-  assert.equal(exact.prompts[0], `Confirm to allow build-box to read ${'a'.repeat(59)}, ${'b'.repeat(59)} once.`);
-  const over = setup({ purpose: answer('once', { names: ['a'.repeat(60), 'b'.repeat(60)] }) });
-  assert.notEqual(await over.v.prove(nonce), null);
-  assert.equal(over.prompts[0], `allow build-box to read ${'a'.repeat(60)} and 1 more once`);
-  // One name longer than the room is cut with the mark, and the rest counted.
-  const long = setup({ purpose: answer('once', { names: ['c'.repeat(200), 'd'] }) });
-  assert.notEqual(await long.v.prove(nonce), null);
-  assert.equal(long.prompts[0], `allow build-box to read ${'c'.repeat(119)}… and 1 more once`);
-});
-
-test('the machine is its label, then its ssh address in parentheses when that differs', async () => {
-  const text = async (platform: Platform, machine: string, target: string) => {
-    const { v, prompts } = setup({ platform, purpose: answer('once', { machine, target }) });
-    assert.notEqual(await v.prove(nonce), null);
-    return prompts[0];
-  };
-  assert.equal(await text('darwin', 'build-box', ''), 'allow build-box to read A, B once');
-  assert.equal(await text('darwin', 'build-box', 'build-box'), 'allow build-box to read A, B once');
-  assert.equal(await text('darwin', 'build-box', 'me@10.0.0.5'), 'allow build-box (me@10.0.0.5) to read A, B once');
-  assert.equal(await text('win32', 'prod', 'root@evil.example'), 'Confirm to allow prod (root@evil.example) to read A, B once.');
-  // Both are cleaned: a label that says another address cannot hide the real one.
-  assert.equal(await text('darwin', 'me@safe\nhost', 'me@evil.example\u202E'), 'allow me@safe host (me@evil.example) to read A, B once');
-  const long = await text('darwin', 'x'.repeat(100), 'y'.repeat(100));
-  assert.equal(long, `allow ${'x'.repeat(59)}… (${'y'.repeat(59)}…) to read A, B once`);
 });
 
 test('a call while a prompt is open gives null; the next one after it runs', async () => {
@@ -333,8 +210,8 @@ const helloEntry = (id: string, inst: string) => ({
   install: inst,
   hello: { keyName: helloKeyName(inst), challenge: challenge.toString('base64url') },
 });
-const sessionLocked = (...unlock: object[]) => ({ for: 'session', answer: '', unlock });
-const register = { for: 'register', answer: '', register: { challenge: challenge.toString('base64url') } };
+const sessionLocked = (...unlock: object[]) => ({ for: 'session', unlock });
+const register = { for: 'register', register: { challenge: challenge.toString('base64url') } };
 
 interface UnlockOver {
   platform?: Platform;
@@ -527,11 +404,12 @@ test('unlock takes only a session nonce of a locked vault with entries of exactl
   const own = enclaveEntry(ownId, install);
   const bad: unknown[] = [
     undefined,
-    { for: 'session', answer: '' },
+    { for: 'session' },
+    { for: 'session', answer: '', unlock: [own] },
     register,
-    { for: 'register', answer: '', unlock: [own] },
-    { for: 'session', answer: '', unlock: own },
-    { for: 'session', answer: '', unlock: [own], register: register.register },
+    { for: 'register', unlock: [own] },
+    { for: 'session', unlock: own },
+    { for: 'session', unlock: [own], register: register.register },
     { for: 'session', answer: 'once', unlock: [own] },
     sessionLocked({ ...own, id: 'E'.repeat(21) }),
     sessionLocked({ ...own, id: 'E'.repeat(23) }),
@@ -550,7 +428,7 @@ test('unlock takes only a session nonce of a locked vault with entries of exactl
       enclave: { ...own.enclave, ephPub: Buffer.concat([Buffer.from([2]), ephPub.subarray(1)]).toString('base64url') },
     }),
     sessionLocked({ ...own, enclave: { ...own.enclave, ephPub: ephPub.toString('base64') } }),
-    { for: 'session', answer: '', unlock: [own, 'entry'] },
+    { for: 'session', unlock: [own, 'entry'] },
     sessionLocked(
       own,
       enclaveEntry(otherId, otherInstall),
@@ -657,8 +535,9 @@ test('enroll gives null when the user says no, a key cannot be made, or the purp
     assert.ok(!s.log.some((l) => l.startsWith('touch') || l.includes('create')), JSON.stringify(s.log));
   }
   for (const purpose of [
-    { for: 'register', answer: '' },
-    { for: 'session', answer: '' },
+    { for: 'register' },
+    { for: 'register', answer: '', register: register.register },
+    { for: 'session' },
     sessionLocked(enclaveEntry(ownId, install)),
     { ...register, register: { challenge: Buffer.alloc(16).toString('base64url') } },
     { ...register, register: { challenge: challenge.toString('base64url'), extra: 1 } },
@@ -670,7 +549,7 @@ test('enroll gives null when the user says no, a key cannot be made, or the purp
     assert.ok(!s.log.some((l) => l.startsWith('touch')), JSON.stringify(s.log));
   }
   // A register purpose without the challenge still gives a proof.
-  assert.equal(await unlockSetup({ purpose: { for: 'register', answer: '' } }).v.prove(nonce), proofMac(key, nonce, { for: 'register' }));
+  assert.equal(await unlockSetup({ purpose: { for: 'register' } }).v.prove(nonce), proofMac(key, nonce, { for: 'register' }));
 });
 
 test('malformed nonces and a missing key give null before anything is asked', async () => {

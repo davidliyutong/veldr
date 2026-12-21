@@ -18,7 +18,7 @@ export function shellBytes(cols: number): string {
   const lines = [
     `${prompt('~/webherdr')}git status --short`,
     ` ${CSI}31mM${reset} mobile/src/ui/TerminalScreen.tsx`,
-    ` ${CSI}31mM${reset} web/src/vt/pane.ts`,
+    ` ${CSI}31mM${reset} packages/terminal/src/vt/pane.ts`,
     `${CSI}32m??${reset} mobile/src/terminal/keybar.ts`,
     `${prompt('~/webherdr')}ls --color`,
     `${CSI}1;34mbackend${reset}  ${CSI}1;34mdesktop${reset}  ${CSI}1;34mdocs${reset}  ${CSI}1;34mmobile${reset}  ${CSI}1;32mMakefile${reset}  README.md  ${CSI}1;34mweb${reset}`,

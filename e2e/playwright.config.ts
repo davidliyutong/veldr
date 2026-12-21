@@ -8,8 +8,7 @@ import { defineConfig } from '@playwright/test';
 // harness/paths.ts), so runs with their own do not clear each other's.
 const out = process.env.E2E_DIR || '../dist/e2e';
 
-export default defineConfig({
-  testDir: './tests',
+export const base = defineConfig({
   globalSetup: './harness/global-setup.ts',
   timeout: 90_000,
   expect: { timeout: 10_000 },
@@ -23,4 +22,15 @@ export default defineConfig({
     locale: 'en-US',
     timezoneId: 'UTC',
   },
+});
+
+// Playwright walks each testDir before applying testMatch. Keep discovery
+// inside these two trees so it never descends into builds or worktrees.
+export default defineConfig({
+  ...base,
+  respectGitIgnore: true,
+  projects: [
+    { testDir: './tests', testMatch: '**/e2e/tests/*.spec.ts' },
+    { testDir: '../plugins', testMatch: '**/plugins/*/tests/*.spec.ts' },
+  ],
 });

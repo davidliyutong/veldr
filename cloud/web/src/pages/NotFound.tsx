@@ -1,5 +1,5 @@
 import { useNavigate } from 'react-router';
-import { EmptyState } from '../../../../web/src/ui/States.tsx';
+import { EmptyState } from '@workspace/ui/States';
 import { Page } from '../components/Page.tsx';
 import { HOME } from '../components/nav.ts';
 import { useI18n } from '../i18n/index.tsx';

@@ -8,9 +8,10 @@ import { posix } from 'node:path';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { Dirs } from '#shared/host/hostdirs.ts';
-import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { raceTimeout } from '#shared/lib/process-lifecycle.ts';
 import { Reader } from '#shared/lib/streamio.ts';
+import { waitForResource } from '#shared/lib/wait.ts';
 import {
   Op,
   VERSION,
@@ -25,6 +26,8 @@ import {
 import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
+import { NodePackages, reapPackages } from './package-sync.ts';
+import { expandPath } from './paths.ts';
 import { cleanEnv } from './env.ts';
 import type { ActionContext, MachineEnv, MachineSession, MachineSide, OpHandler } from './feature.ts';
 import { FS_CALLS, serveArchive, serveFS, type FsCalls } from './fsops.ts';
@@ -34,6 +37,7 @@ import { pipeUnix } from './pipe.ts';
 import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
 import { boundLogs } from './logbound.ts';
+import { serveLogs } from './logs.ts';
 import { linkCLI, serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
 import { serveTransportUpgrade } from './quic.ts';
@@ -42,6 +46,7 @@ import { defaultShell } from './shell.ts';
 import type { Conn } from './stream.ts';
 import { onMusl } from './sys/libc.ts';
 import { hostKeyFingerprints } from './hostkeys.ts';
+import { LeasedUploadStore } from './uploads.ts';
 
 /** How long a stream's header may take. */
 const HEADER_MS = 30_000;
@@ -71,6 +76,7 @@ export const unknownPlugin = (id: string): Reply => ({
 
 /** One hub's session of the agent. */
 export class AgentSession implements MachineSession {
+  readonly packages = new NodePackages();
   readonly id: number;
   /** Names the hub (its process), the same for its sessions after
    * reconnects. */
@@ -87,11 +93,6 @@ export class AgentSession implements MachineSession {
     this.mux = mux;
     this.client = client;
     this.sshConn = sshConn;
-  }
-
-  /** Alias for mux kept for callers inspecting the session multiplexer. */
-  get ys(): StreamMux {
-    return this.mux;
   }
 
   get live(): boolean {
@@ -121,23 +122,34 @@ export class AgentSession implements MachineSession {
   /** Opens a stream towards the hub with header h and reads its reply
    * within timeoutMs; the stream and its reader after the reply. */
   async ask(h: Header, timeoutMs: number, signal?: AbortSignal): Promise<{ conn: Conn; reply: Reply }> {
-    const stream = await this.mux.open();
-    // Avoid unhandled 'error' events if the peer resets or timeout/abort
-    // destroys the stream after reader.release().
-    stream.on('error', () => {});
-    const reader = new Reader(stream);
-    const kill = () => stream.destroy(new Error('no answer'));
-    const t = setTimeout(kill, timeoutMs);
-    signal?.addEventListener('abort', kill, { once: true });
+    const deadline = new AbortController();
+    const t = setTimeout(() => deadline.abort(new Error('no answer')), timeoutMs);
+    const active = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+    let stream: MuxStream | undefined;
+    const stop = () => stream?.destroy();
     try {
+      // A mux may still grant a stream after the caller has gone. Reset it
+      // before sending any header, including at the handoff to this method.
+      stream = await waitForResource(
+        () => this.mux.open(),
+        active,
+        (late) => late.on('error', () => {}).destroy(),
+      );
+      stream.on('error', () => {}); // A peer reset can arrive after reader.release().
+      active.throwIfAborted();
+      active.addEventListener('abort', stop, { once: true });
+      const reader = new Reader(stream);
       await writeLine(stream, h);
-      return { conn: { stream, reader }, reply: await readLine<Reply>(reader) };
+      const reply = await readLine<Reply>(reader);
+      active.throwIfAborted();
+      return { conn: { stream, reader }, reply };
     } catch (e) {
-      stream.destroy();
+      stop();
+      active.throwIfAborted();
       throw e;
     } finally {
       clearTimeout(t);
-      signal?.removeEventListener('abort', kill);
+      active.removeEventListener('abort', stop);
     }
   }
 }
@@ -192,6 +204,8 @@ export class Agent {
   private readonly stop = new AbortController();
   private readonly running = new Set<Promise<unknown>>();
   private readonly sessions = new Set<AgentSession>();
+  // Draining sessions still hold their package files until worker shutdown.
+  private readonly packageSessions = () => [...this.sessions];
   private seq = 0;
   private privacyOp: Promise<unknown> = Promise.resolve();
   private readonly fs: FsCalls;
@@ -203,6 +217,8 @@ export class Agent {
   private readonly quicBind?: string;
   private readonly onSessionEnd?: () => void;
   private readonly closeMs: number;
+  private readonly logPaths: readonly string[];
+  readonly uploads: LeasedUploadStore;
 
   constructor(o: AgentOptions) {
     this.instance = o.instance;
@@ -212,6 +228,7 @@ export class Agent {
     this.closeMs = o.closeMs ?? CLOSE_MS;
     this.quicBin = o.quicBin;
     this.quicBind = o.quicBind;
+    this.uploads = new LeasedUploadStore({ hostDir: o.dirs.host, baseDir: o.dirs.base, logger: o.logger });
     this.hc = new TerminalCore(o.instance, o.dirs, {
       carryHC: o.carryHC,
       carryPtyHolder: o.carryPtyHolder,
@@ -235,12 +252,20 @@ export class Agent {
         logger: o.logger,
         signal,
         everyMs: o.housekeepMs,
-        extra: [...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
+        isUploadActive: this.uploads.isActive,
+        extra: [
+          async (now) => {
+            await Promise.all(this.liveSessions().map((session) => session.packages.housekeep(now)));
+          },
+          (now) => reapPackages(this.dirs.host, this.packageSessions, now),
+          ...[...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
+        ],
       }),
     );
     // The node's log (dial.ts startNode) and the logs of what features
     // start in sessions of their own grow while those run.
     const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
+    this.logPaths = logs;
     this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
     this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
@@ -272,7 +297,7 @@ export class Agent {
     this.stop.abort();
     this.termEnvs.clear();
     for (const s of this.sessions) s.mux.close();
-    await Promise.race([Promise.allSettled([...this.running]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
+    await raceTimeout(Promise.allSettled(this.running), DRAIN_MS);
     const open = new Set<string>();
     const ends = [...this.features].map(async ([id, f]) => {
       open.add(id);
@@ -284,10 +309,10 @@ export class Agent {
         open.delete(id);
       }
     });
-    if (!(await within(Promise.all(ends), this.closeMs)))
+    if (!(await raceTimeout(Promise.all(ends), this.closeMs)))
       this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
     const core = this.hc.close().catch((e) => this.logger(`termcore: close: ${(e as Error).message}`));
-    if (!(await within(core, this.closeMs))) this.logger(`termcore: close: did not end within ${this.closeMs / 1000} s`);
+    if (!(await raceTimeout(core, this.closeMs))) this.logger(`termcore: close: did not end within ${this.closeMs / 1000} s`);
   }
 
   /** How many sessions it serves, those that came another way than its
@@ -300,14 +325,8 @@ export class Agent {
     return this.stop.signal;
   }
 
-  /** p with "~" resolved and made absolute relative to the home directory. */
-  expand(p: string): string {
-    if (!p || p.includes('\0')) throw new Fail('bad_params', 400, 'empty path');
-    const home = this.dirs.home;
-    if (p === '~') return home;
-    if (p.startsWith('~/')) return posix.join(home, p.slice(2));
-    if (!p.startsWith('/')) return posix.join(home, p);
-    return posix.normalize(p).replace(/(.)\/+$/, '$1');
+  expand(p: string) {
+    return expandPath(this.dirs.home, p);
   }
 
   /** What the machine sides of features get. */
@@ -335,6 +354,7 @@ export class Agent {
       killHidden: (name, argv, kill, signal) => killHidden(name, argv, kill, hidden(signal)),
       sessions: () => this.liveSessions(),
       signal: this.stop.signal,
+      uploads: this.uploads,
     };
   }
 
@@ -346,6 +366,7 @@ export class Agent {
       // as the environment says
     }
     return {
+      pid: process.pid,
       version: VERSION,
       os: process.platform,
       arch: process.arch === 'x64' ? 'amd64' : process.arch,
@@ -400,7 +421,7 @@ export class Agent {
       ended.abort();
       mux.close();
       this.stop.signal.removeEventListener('abort', onStop);
-      await Promise.race([Promise.allSettled([...requests]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
+      await raceTimeout(Promise.allSettled([...requests, s.packages.close(this.packageSessions)]), DRAIN_MS);
       this.sessions.delete(s);
       this.onSessionEnd?.();
     }
@@ -424,9 +445,9 @@ export class Agent {
         .catch(() => {});
   }
 
-  private ctx(s: AgentSession, signal: AbortSignal): ActionContext {
+  private ctx(s: AgentSession, signal: AbortSignal, taskTrace?: string): ActionContext {
     const { signal: _, ...env } = this.env();
-    return { ...env, client: s.client, session: s, signal };
+    return { ...env, client: s.client, session: s, signal, taskTrace };
   }
 
   private async handle(s: AgentSession, stream: MuxStream, ended: AbortSignal): Promise<void> {
@@ -458,6 +479,10 @@ export class Agent {
         case Op.FsList:
         case Op.FsRead:
         case Op.FsWrite: {
+          if (h.op === Op.FsWrite && (h.action === 'query' || h.action === 'abort')) {
+            await serveFS(conn, h, '', this.fs, this.dirs.host, this.uploads);
+            break;
+          }
           let path: string;
           try {
             path = this.expand(h.path ?? '');
@@ -465,7 +490,7 @@ export class Agent {
             await fail(e);
             break;
           }
-          await serveFS(conn, h, path, this.fs, this.dirs.host);
+          await serveFS(conn, h, path, this.fs, this.dirs.host, this.uploads);
           break;
         }
         case Op.FsArchive:
@@ -506,9 +531,15 @@ export class Agent {
             serve: (mux, client, sshConn) => this.serve(mux, client, sshConn),
           });
           break;
+        case Op.PluginSync:
+          await s.packages.sync(this.dirs.host, conn, h, new Set(this.features.keys()), this.packageSessions, signal).catch(fail);
+          break;
         case Op.Plugin:
           close = false;
-          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig), signal, this.logger);
+          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig, h.task_trace), signal, this.logger, s.packages);
+          break;
+        case Op.Logs:
+          await serveLogs(conn, h, this.logPaths);
           break;
         default: {
           const op = this.ops.get(h.op);
@@ -549,17 +580,6 @@ export class Agent {
     } finally {
       pipe.closed();
     }
-  }
-}
-
-/** Whether p settled within ms. */
-async function within(p: Promise<unknown>, ms: number): Promise<boolean> {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<false>((r) => (t = setTimeout(() => r(false), ms)));
-  try {
-    return await Promise.race([p.then(() => true), late]);
-  } finally {
-    clearTimeout(t);
   }
 }
 

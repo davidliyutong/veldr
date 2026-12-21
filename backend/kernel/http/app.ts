@@ -1,32 +1,61 @@
-// The hub's HTTP front: Hono, serving the desktop app's built-in stdio bridge
-// and authenticated hublink sessions. Every request passes the guard
-// (guard.ts); errors are Fails (../fail.ts) answered as {error, message}. Each
-// request gets its user's level (../access) from the authenticated transport
-// (never from proxy headers); one without a level is refused; routes that
-// change state are `mutating`: refused below operate and audited with their
-// outcome.
+// Requests arrive over private desktop stdio or a paired hublink session.
+// Both run the same handlers and audit state changes.
+import { classifyPath } from '../../../packages/hub-contract/src/path.ts';
+import { shellPaths } from '../../../packages/desktop-contract/src/shellPaths.ts';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
-import { atLeast, levelAllows, type Access, type DeviceClass, type Level } from '../access/index.ts';
-import { requestTarget } from '../access/target.ts';
+import type { DeviceClass } from '../access/types.ts';
+import type { Operation } from '#shared/plugins/operations.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
+import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import type { Machine } from '../machines/machine.ts';
+import type { DeclaredRoute, EndpointKind, Owner } from './contract.ts';
 import { SECURITY_HEADERS } from '#shared/lib/securityHeaders.ts';
 import type { Guard, RequestFacts } from './guard.ts';
 import type { Ctx, Env } from './env.ts';
 
+/** Host route metadata. Plugin handlers take theirs from the catalog. */
+export interface RouteMeta {
+  readonly owner?: Owner;
+  readonly kind?: EndpointKind;
+  readonly operation?: Operation;
+  readonly subOp?: string;
+  /** Path parameter name carrying the target machine ID (auto-inferred as 'id' for /api/m/:id and /m/:id; null disables). */
+  readonly machineParam?: string | null;
+}
+
+export type { DeclaredRoute } from './contract.ts';
+
+const ROUTE_META_SYM = Symbol('routeMeta');
+
+/** Attaches declarative route metadata in-place on a Hono route registration
+ * without altering handler types (works alongside `jsonBody`, `mutating`, etc.). */
+export function routeMeta(meta: RouteMeta): MiddlewareHandler<Env> {
+  const mw: MiddlewareHandler<Env> = async (_c, next) => {
+    await next();
+  };
+  (mw as unknown as Record<symbol, RouteMeta>)[ROUTE_META_SYM] = meta;
+  return mw;
+}
+
+/** Extracts declarative route metadata attached via `routeMeta`, if any. */
+function routeMetaOf(handler: unknown): RouteMeta | undefined {
+  if (typeof handler !== 'function') return undefined;
+  return (handler as unknown as Record<symbol, RouteMeta | undefined>)[ROUTE_META_SYM];
+}
+
 export interface HttpOptions {
   guard: Guard;
   audit: Audit;
-  /** The grants that give each request its level. */
-  access: Access;
   logger: Logger;
   /** The machine of an id in a path. */
   machine: (id: string) => Machine | undefined;
+  /** Optional bounded diagnostic ring buffer for HTTP 4xx/5xx visibility. */
+  diagnostics?: DiagnosticHub;
 }
 
 /** The facts of a request the guard looks at. */
@@ -50,9 +79,17 @@ function secure(c: Ctx): void {
   }
 }
 
+type AuditEvent = string | { prefix: string; name?: string } | ((c: Ctx) => string);
+function eventName(event: AuditEvent, c: Ctx) {
+  if (typeof event === 'function') return event(c);
+  if (typeof event === 'string') return c.var.event ?? event;
+  return [event.prefix, c.var.event ?? event.name].filter(Boolean).join('.');
+}
+
 export class Http {
   readonly app = new Hono<Env>();
   readonly options: HttpOptions;
+  readonly routeOwners = new Map<string, string>();
 
   constructor(o: HttpOptions) {
     this.options = o;
@@ -77,67 +114,59 @@ export class Http {
       }
       const client = c.env.desktop ? 'desktop' : 'remote';
       const deviceClass: DeviceClass = c.env.desktop ? 'desktop' : (c.env.deviceClass ?? 'desktop');
-      const target = requestTarget(c.req.method, c.req.path, o.access);
-      const decision = o.access.evaluate({
-        user: who,
-        client,
-        deviceClass,
-        resourceTags: target.tags,
-        requiredLevel: 'view',
-        operation: target.operation,
-      });
-      const hubLevel = o.access.levelOf(who, client, []);
-      let level: Level | undefined = decision.allowed ? decision.level : undefined;
-      if (!decision.allowed) {
-        if (decision.reason === 'device_class_denied') {
-          o.audit.log(who, 'denied.device_class', {
-            path: c.req.path,
-            device_class: deviceClass,
-            operation: target.operation,
-          });
-          c.header('Cache-Control', 'no-store');
-          c.res = c.json(new Fail('device_class_denied', 403, 'operation not allowed for this device class').body(), 403);
-          secure(c);
-          return;
-        }
-        if (
-          decision.reason === 'no_grant' &&
-          target.isBootstrapRead &&
-          levelAllows('view', target.operation) &&
-          o.access.hasAnyGrant(who, client)
-        ) {
-          level = 'view';
-        } else {
-          o.audit.log(who, 'denied.access', {
-            path: c.req.path,
-            ...(decision.reason === 'user_disabled' ? { reason: 'user_disabled' } : {}),
-          });
-          c.header('Cache-Control', 'no-store');
-          c.res = c.json(forbidden().body(), 403);
-          secure(c);
-          return;
-        }
+      if (!c.env.desktop && !isHublink) {
+        c.header('Cache-Control', 'no-store');
+        c.res = c.json(forbidden().body(), 403);
+        secure(c);
+        return;
+      }
+      if (!classifyPath(c.req.method, new URL(c.req.url).pathname, shellPaths, !!c.env.upgrade)) {
+        c.header('Cache-Control', 'no-store');
+        c.res = c.json(new Fail('bad_request', 400).body(), 400);
+        secure(c);
+        return;
       }
       c.set('client', client);
       c.set('deviceClass', deviceClass);
-      c.set('level', level!);
-      c.set('hubLevel', hubLevel);
-      c.set('resourceTags', target.tags);
-      // Only the desktop app's built-in hub windows, in process, are on this
-      // host; a paired hublink session never is, nor is any other peer,
-      // whatever address it came from.
-      c.set('sameHost', !isHublink && c.env.desktop);
+      c.set('sameHost', c.env.desktop);
       c.set('trustedOrigin', o.guard.trustedOrigin(facts));
       c.set('who', who);
       c.set('audit', {});
       await next();
       secure(c);
     });
+    const quietRateLimit = new Map<string, number>();
     app.onError((err, c) => {
       const f = failOf(err);
       // The hub's own failures; a machine's or a program's (502, 503,
       // 504) are answers, not faults of the hub.
       if (f.status === 500) o.logger(`${c.req.method} ${c.req.path}: ${f.message}`);
+      if (o.diagnostics) {
+        const isQuiet = f.status === 401 || f.status === 404;
+        let recordIt = true;
+        if (isQuiet) {
+          const key = `${c.req.method} ${c.req.path} ${f.code}`;
+          const now = Date.now();
+          const last = quietRateLimit.get(key) ?? 0;
+          if (now - last < 5_000) recordIt = false;
+          else {
+            if (quietRateLimit.size > 256) quietRateLimit.clear();
+            quietRateLimit.set(key, now);
+          }
+        }
+        if (recordIt) {
+          const mid = c.var.machine?.id;
+          o.diagnostics.record({
+            source: mid ? 'machine' : 'hub',
+            channel: mid ? `machine:${mid}` : 'hub',
+            level: f.status >= 500 ? 'error' : isQuiet ? 'info' : 'warn',
+            ...(mid ? { machineId: mid } : {}),
+            code: f.code,
+            message: `${c.req.method} ${c.req.path} -> ${f.status} ${f.code}: ${f.message}`,
+            ...(f.detail ? { detail: f.detail } : {}),
+          });
+        }
+      }
       c.header('Cache-Control', 'no-store');
       return c.json(f.body(), f.status as 400);
     });
@@ -147,18 +176,34 @@ export class Http {
     });
   }
 
+  /** Snapshot the host registrations with a fresh router. The constructor
+   * installs the guard and error boundary before the host handlers. */
+  fork(): Http {
+    const copy = new Http(this.options);
+    for (const r of this.app.routes.slice(copy.app.routes.length)) copy.app.on(r.method, r.path, r.handler as MiddlewareHandler<Env>);
+    return copy;
+  }
+
+  /** Reserve host paths even when they have several middleware handlers. */
+  hostRoutes() {
+    const routes = new Map<string, Pick<DeclaredRoute, 'method' | 'path' | 'owner'>>();
+    for (const { method, path, handler } of this.app.routes) {
+      if (method === 'ALL' && path === '/*') continue;
+      const key = method + ' ' + path;
+      const owner = routeMetaOf(handler)?.owner ?? routes.get(key)?.owner ?? 'backend';
+      routes.set(key, { method, path, owner });
+    }
+    return [...routes.values()];
+  }
+
   /** Records an event in the audit log for a request. */
   audit(c: Ctx, event: string, fields?: AuditFields): void {
     this.options.audit.log(c.var.who, event, fields);
   }
 
-  /** A route that changes state: refused below need (operate), then
-   * audited as event once the handler answered, with what it acted on
-   * (c.var.audit), the path's parameters and how it ended (status; error,
-   * its code). A success that changed nothing (c.var.unchanged) is not. */
-  mutating(event: string | ((c: Ctx) => string), base: AuditFields = {}, need: Level = 'operate'): MiddlewareHandler<Env> {
+  /** Record the event and outcome unless the handler reported no change. */
+  mutating(event: AuditEvent, base: AuditFields = {}): MiddlewareHandler<Env> {
     return createMiddleware<Env>(async (c, next) => {
-      if (!atLeast(c.var.level, need)) throw forbidden();
       await next();
       const status = c.res.status;
       if (c.var.unchanged && status < 400 && !c.error) return;
@@ -170,15 +215,9 @@ export class Http {
       for (const [k, v] of Object.entries(c.var.audit)) if (!(k in fields)) fields[k] = v;
       fields.status = status;
       if (status >= 400) fields.error = c.error ? failOf(c.error).code : await codeOf(c.res);
-      this.audit(c, typeof event === 'string' ? (c.var.event ?? event) : event(c), fields);
+      this.audit(c, eventName(event, c), fields);
     });
   }
-
-  /** Refuses a request below operate. */
-  readonly writable: MiddlewareHandler<Env> = createMiddleware<Env>(async (c, next) => {
-    if (!atLeast(c.var.level, 'operate')) throw forbidden();
-    await next();
-  });
 
   /** Resolves the machine of the path's :id (c.var.machine). */
   readonly machine: MiddlewareHandler<Env> = createMiddleware<Env>(async (c, next) => {
@@ -201,22 +240,33 @@ async function codeOf(res: Response): Promise<string> {
 }
 
 /** The body of a request, at most limit bytes. */
-export async function readBody(req: Request, limit: number): Promise<Uint8Array> {
+export async function readBody(req: Request, limit: number, signal?: AbortSignal): Promise<Uint8Array> {
+  signal?.throwIfAborted();
   const declared = Number(req.headers.get('Content-Length') ?? '0');
   if (declared > limit) throw new Fail('too_large', 413, `request body over ${limit} bytes`);
   if (!req.body) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let n = 0;
   const reader = req.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    n += value.length;
-    if (n > limit) {
-      await reader.cancel();
-      throw new Fail('too_large', 413, `request body over ${limit} bytes`);
+  const cancel = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      n += value.length;
+      if (n > limit) {
+        await reader.cancel();
+        throw new Fail('too_large', 413, `request body over ${limit} bytes`);
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
   }
   return Buffer.concat(chunks);
 }
@@ -224,9 +274,18 @@ export async function readBody(req: Request, limit: number): Promise<Uint8Array>
 /** Validates a request's JSON body of at most limit bytes (1 MiB) against
  * schema; c.req.valid('json') is then typed. A body that does not parse or
  * match fails with code (bad_request). */
-export function jsonBody<S extends z.ZodType>(schema: S, opts: { limit?: number; code?: string } = {}) {
+export function jsonBody<S extends z.ZodType>(
+  schema: S,
+  opts: {
+    limit?: number;
+    code?: string;
+    /** Capture an owner before reading a body that names it. */
+    capture?: () => (input: z.output<S>, next: () => Promise<void>) => Promise<void>;
+  } = {},
+) {
   const code = opts.code ?? 'bad_request';
-  return createMiddleware<Env, string, { in: { json: z.input<S> }; out: { json: z.output<S> } }>(async (c, next) => {
+  return createMiddleware<{}, string, { in: { json: z.input<S> }; out: { json: z.output<S> } }>(async (c, next) => {
+    const guard = opts.capture?.();
     const bytes = await readBody(c.req.raw, opts.limit ?? 1 << 20);
     let raw: unknown;
     try {
@@ -237,6 +296,7 @@ export function jsonBody<S extends z.ZodType>(schema: S, opts: { limit?: number;
     const r = schema.safeParse(raw);
     if (!r.success) throw new Fail(code, 400, r.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
     c.req.addValidatedData('json', r.data as object);
-    await next();
+    if (guard) await guard(r.data, next);
+    else await next();
   });
 }

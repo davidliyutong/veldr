@@ -39,6 +39,10 @@ function effective(st: State, platform: Platform, command: string): string[] {
   return st.effective[platform].filter((r) => r.command === command).map((r) => `${r.key}@${r.when}`);
 }
 
+function replaceRules(store: Keybindings, rules: readonly unknown[]): void {
+  store.setUser(rules, store.state().revision);
+}
+
 /** The error code fn throws with ("" for none). */
 function errorOf(fn: () => void): string {
   try {
@@ -50,7 +54,7 @@ function errorOf(fn: () => void): string {
   return '';
 }
 
-/** The client's matcher (web/src/keymap.ts's applies and feedStroke), to
+/** The client's matcher (renderer/src/keymap.ts's applies and feedStroke), to
  * run the vectors of strokes against the bindings the hub serves. */
 type KeyContext = 'terminal' | 'shell' | 'vscode' | 'dialog';
 function applies(when: string | undefined, ctx: KeyContext): boolean {
@@ -227,15 +231,10 @@ describe('keybindings', () => {
       ['linux', 'view.zoomReset', ['ctrl+0']],
       // Option/Alt held alone dictates everywhere.
       ...PLATFORMS.map((p): [Platform, string, string[]] => [p, 'ai.pushToTalk', ['alt']]),
-      // Undo is the editors' key, outside terminals; Cmd or Ctrl held alone
-      // shows the key hints.
       ['mac', 'app.undo', ['cmd+z']],
       ['windows', 'app.undo', ['ctrl+z']],
       ['linux', 'app.undo', ['ctrl+z']],
       ['mac', 'app.undoHistory', []],
-      ['mac', 'app.keyHints', ['cmd']],
-      ['windows', 'app.keyHints', ['ctrl']],
-      ['linux', 'app.keyHints', ['ctrl']],
     ];
     for (const [platform, command, keys] of cases) expect(find(platform, command), `${platform} ${command}`).toEqual(keys);
     for (const p of PLATFORMS) {
@@ -289,7 +288,7 @@ describe('keybindings', () => {
       join(vectors, 'sequences.json'),
     );
     const user = new Keybindings();
-    user.setUser(seq.bindings);
+    replaceRules(user, seq.bindings);
     expect(user.state().problems).toEqual([]);
     for (const b of seq.bindings) expect(user.state().effective['mac']).toContainEqual(b);
     for (const c of seq.cases) expect(run(seq.bindings, c.strokes, c.context), c.description).toEqual(c.results);
@@ -299,7 +298,7 @@ describe('keybindings', () => {
   // pane.leave is unbound (otherwise ctrl+b reports a prefix conflict).
   test('user chords', () => {
     const s = new Keybindings(join(tempDir(), 'keybindings.json'));
-    s.setUser([
+    replaceRules(s, [
       { key: 'ctrl+b', command: '-pane.leave' },
       { key: 'ctrl+b c', command: 'tab.new' },
       { key: 'ctrl+b shift+slash', command: 'app.keyboardShortcuts' },
@@ -313,7 +312,7 @@ describe('keybindings', () => {
     expect(effective(st, 'linux', 'app.keyboardShortcuts')).toEqual(['ctrl+shift+slash@terminal', 'ctrl+b shift+slash@terminal']);
     // Keeping ctrl+b bound to pane.leave while adding a ctrl+b chord reports
     // a prefix conflict.
-    s.setUser([{ key: 'ctrl+b c', command: 'tab.new' }]);
+    replaceRules(s, [{ key: 'ctrl+b c', command: 'tab.new' }]);
     const c = s.state().conflicts['mac'];
     expect(c.length).toBe(1);
     expect(c[0]).toMatchObject({ key: 'ctrl+b', prefix: true });
@@ -327,7 +326,7 @@ describe('keybindings', () => {
     s.load();
     let changed = 0;
     s.onChange(() => changed++);
-    s.setUser([
+    replaceRules(s, [
       { key: 'Cmd+Alt+T', command: 'tab.new' },
       { key: 'cmd+t', command: '-tab.new' },
       { command: '-pane.zoom' },
@@ -367,7 +366,7 @@ describe('keybindings', () => {
       new Array(1001).fill({ key: 'ctrl+x', command: 'tab.new' }),
     ]) {
       expect(
-        errorOf(() => s.setUser(bad)),
+        errorOf(() => replaceRules(s, bad)),
         JSON.stringify(bad).slice(0, 80),
       ).toBe('invalid');
     }
@@ -399,9 +398,9 @@ describe('keybindings', () => {
       { index: 2, code: 'invalid', detail: 'not a rule object' },
       { index: 3, code: 'invalid', detail: 'not a rule object' },
     ]);
-    expect(errorOf(() => s.setUser([null]))).toBe('invalid');
+    expect(errorOf(() => replaceRules(s, [null]))).toBe('invalid');
     // What the UI sends: the entries it keeps and the rules it changes.
-    s.setUser([
+    replaceRules(s, [
       { key: 'ctrl+k n', command: 'tab.new', when: null },
       { key: 'ctrl+k z', command: 'pane.zoom' },
       { key: 'ctrl+k <', command: '-tab.new', x: [] },
@@ -420,17 +419,17 @@ describe('keybindings', () => {
 ]
 `);
     expect(s.state().user[2]).toEqual({ key: 'ctrl+k <', command: '-tab.new', x: [] });
-    s.setUser([{ key: 'ctrl+k z', command: 'pane.zoom' }]);
+    replaceRules(s, [{ key: 'ctrl+k z', command: 'pane.zoom' }]);
     expect(readFileSync(path, 'utf8')).toBe(`// my keys
 [
   /* zoom */ {"key": "ctrl+k z", "command": "pane.zoom"},
 ]
 `);
-    s.setUser([]);
+    replaceRules(s, []);
     expect(readFileSync(path, 'utf8')).toBe('// my keys\n[]\n');
     // A new file.
     const fresh = join(tempDir(), 'keybindings.json');
-    new Keybindings(fresh).setUser([{ key: 'ctrl+k n', command: 'tab.new' }]);
+    replaceRules(new Keybindings(fresh), [{ key: 'ctrl+k n', command: 'tab.new' }]);
     expect(readFileSync(fresh, 'utf8')).toBe('[\n  {\n    "key": "ctrl+k n",\n    "command": "tab.new"\n  }\n]\n');
   });
 
@@ -481,7 +480,7 @@ describe('keybindings', () => {
     edit(`[{"key": `);
     expect(effective(s.state(), 'linux', 'tab.new').length).toBe(2);
     expect(s.state().problems[0]).toMatchObject({ index: -1, code: 'parse' });
-    expect(errorOf(() => s.setUser([]))).toBe('file');
+    expect(errorOf(() => replaceRules(s, []))).toBe('file');
     edit(`{"key": "ctrl+k m"}`);
     expect(s.state().problems[0]).toMatchObject({ index: -1, code: 'parse', detail: 'not a JSON array' });
     edit(`[]`);
@@ -489,13 +488,37 @@ describe('keybindings', () => {
     expect(s.state().problems).toEqual([]);
     edit(`null`);
     expect(s.state().problems).toEqual([]);
+    const handEdit = '[{"key":"ctrl+k z","command":"pane.zoom"}]';
+    writeFileSync(path, handEdit);
+    expect(errorOf(() => replaceRules(s, []))).toBe('conflict');
+    expect(readFileSync(path, 'utf8')).toBe(handEdit);
+    const seen = s.state();
+    expect(seen.user).toEqual(JSON.parse(handEdit));
+
+    // Use the current file's comments when only the text changed.
+    const extra = { key: 'ctrl+k x', command: 'future.command', args: { x: 1 } };
+    writeFileSync(path, '// keep\n' + handEdit);
+    s.setUser([...seen.user, extra], seen.revision);
+    expect(readFileSync(path, 'utf8')).toStartWith('// keep\n');
+
+    // Check the revision after loading a hand edit, even if this PUT
+    // happens to contain exactly what the other editor wrote.
+    const before = s.state();
+    const reordered = [extra, ...seen.user];
+    writeFileSync(path, JSON.stringify(reordered));
+    expect(errorOf(() => s.setUser(reordered, before.revision))).toBe('conflict');
+    expect(readFileSync(path, 'utf8')).toBe(JSON.stringify(reordered));
+    const current = s.state();
+    expect(current.revision).not.toBe(before.revision);
+    s.setUser([{ ...extra, args: { x: 2 } }, ...seen.user], current.revision);
+    expect(s.state().revision).not.toBe(current.revision);
   });
 
   test('watch', async () => {
     const path = join(tempDir(), 'keybindings.json');
     const s = new Keybindings(path);
     s.load();
-    const changed = new Promise<void>((resolve) => s.onChange(resolve));
+    const changed = new Promise<void>((resolve) => s.onChange(() => resolve()));
     const ac = new AbortController();
     const done = s.watch(ac.signal, 10);
     writeFileSync(path, `[{"key": "ctrl+k m", "command": "tab.new"}]`);
@@ -517,9 +540,9 @@ describe('keybindings', () => {
         .commands()
         .filter((c) => c.gestures)
         .map((c) => c.id),
-    ).toEqual(['ai.pushToTalk', 'app.keyHints']);
+    ).toEqual(['ai.pushToTalk']);
     expect(s.commands().find((c) => c.id === 'tab.new')).toEqual({ id: 'tab.new', section: 'tab', when: 'terminal' });
-    s.setUser([
+    replaceRules(s, [
       { key: 'alt', command: '-ai.pushToTalk' },
       { key: 'Option Option', command: 'ai.pushToTalk' },
       { key: 'cmd+shift+space', command: 'ai.pushToTalk' },
@@ -528,8 +551,8 @@ describe('keybindings', () => {
       expect(effective(s.state(), p, 'ai.pushToTalk'), p).toEqual(['alt alt@always', 'cmd+shift+space@always']);
       expect(s.state().conflicts[p], p).toEqual([]);
     }
-    expect(errorOf(() => s.setUser([{ key: 'alt alt', command: 'tab.new' }]))).toBe('invalid');
-    expect(errorOf(() => s.setUser([{ key: 'shift', command: '-tab.new' }]))).toBe('');
+    expect(errorOf(() => replaceRules(s, [{ key: 'alt alt', command: 'tab.new' }]))).toBe('invalid');
+    expect(errorOf(() => replaceRules(s, [{ key: 'shift', command: '-tab.new' }]))).toBe('');
     writeFileSync(path, `[{"key": "alt alt", "command": "tab.new"}, {"key": "ctrl", "command": "ai.pushToTalk"}]`);
     const future = new Date(Date.now() + 60_000);
     utimesSync(path, future, future);
@@ -576,9 +599,29 @@ describe('keybindings', () => {
     expect(effective(second, 'mac', 'tab.new')).toEqual(['cmd+t@terminal']);
 
     // Writing new user bindings invalidates the cache immediately.
-    s.setUser([{ key: 'ctrl+k n', command: 'tab.new' }]);
+    replaceRules(s, [{ key: 'ctrl+k n', command: 'tab.new' }]);
     const third = s.state();
     expect(third.user).toEqual([{ key: 'ctrl+k n', command: 'tab.new' }]);
     expect(effective(third, 'mac', 'tab.new')).toEqual(['cmd+t@terminal', 'ctrl+k n@terminal']);
   });
+});
+
+test('a package contributes sections and defaults for precisely its live registration', () => {
+  const keys = new Keybindings('', { packages: true });
+  const before = keys.allDefaults();
+  const command = {
+    id: 'test.quick',
+    section: 'custom',
+    when: 'terminal',
+    defaults: [{ key: 'ctrl+alt+shift+8', platforms: [] }],
+  } as const;
+  const attach = keys.prepareCommands([{ owner: 'test', order: 1, command }], [{ id: 'custom', order: 100 }])!;
+  expect(keys.allDefaults()).toEqual(before);
+  attach()();
+  expect(keys.sections.some((s) => s.id === 'custom')).toBe(true);
+  expect(keys.allDefaults().mac.some((c) => c.command === command.id)).toBe(true);
+  expect(() => keys.prepareCommands([{ owner: 'test', order: 1, command }], [])).toThrow('unknown shortcut section');
+  keys.prepareCommands([], [])!()();
+  expect(keys.sections.some((s) => s.id === 'custom')).toBe(false);
+  expect(keys.allDefaults()).toEqual(before);
 });

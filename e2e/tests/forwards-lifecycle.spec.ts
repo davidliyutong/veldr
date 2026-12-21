@@ -1,3 +1,5 @@
+import { switchHot } from '../harness/settings.ts';
+// @covers-plugin browser machines
 // Kept port-forwards lifecycle & Desktop SSH askpass / saved login secrets:
 //   1. Kept remote forwards (`remote-forwards.json`) across BOTH a real
 //      hublink disconnect/reconnect (`remoteHub.stopHub(false)` + `again()`)
@@ -28,6 +30,7 @@ import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { Page } from '@playwright/test';
+import type { SecretStatus } from '../../plugins/machines/shared/contract';
 import { Desktop, desktopUnavailable } from '../harness/desktop';
 import { expect, test } from '../harness/fixtures';
 import { Instance } from '../harness/instance';
@@ -449,12 +452,12 @@ async function fetchRefused(url: string): Promise<boolean> {
       expect(await (await fetch(`http://127.0.0.1:${localPort}/`)).text()).toBe('HOST1-PAYLOAD');
 
       // 3. Sanity-check positive restore on the SAME host key (browser feature off -> on triggers SavedForwards restore).
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: false });
+      await switchHot(desktop, 'browser', false);
       await waitFor(() => fetchRefused(`http://127.0.0.1:${localPort}/`), {
         what: 'forward closed when browser plugin disabled',
         timeout: 10_000,
       });
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: true });
+      await switchHot(desktop, 'browser', true);
       await waitFor(
         async () => {
           const r = await desktop.api<{ forwards: Array<{ m: string; port: number; local: number }> }>('GET', '/api/p/browser/forwards');
@@ -469,7 +472,7 @@ async function fetchRefused(url: string): Promise<boolean> {
       //    remove host1, launch a BRAND-NEW container host2 on the EXACT SAME port with a fresh
       //    ed25519 host key, update hub known_hosts so SSH connects to host2, wait for host2's
       //    node to report its new Info.host_keys, then re-enable browser plugin to trigger restore!
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: false });
+      await switchHot(desktop, 'browser', false);
       await waitFor(() => fetchRefused(`http://127.0.0.1:${localPort}/`), {
         what: 'forward closed before host swap',
         timeout: 10_000,
@@ -505,7 +508,7 @@ async function fetchRefused(url: string): Promise<boolean> {
 
       // Re-enable browser plugin -> `Forwards.restore()` checks saved `hostKeys` vs live `Info.host_keys`
       // and MUST REFUSE to restore the forward with `error: 'machine_changed'`!
-      await desktop.api('PUT', '/api/settings', { key: 'plugins.browser.enabled', value: true });
+      await switchHot(desktop, 'browser', true);
 
       type ForwardsResp = {
         forwards: Array<{ m: string; port: number; local: number }>;
@@ -589,7 +592,7 @@ async function fetchRefused(url: string): Promise<boolean> {
       await vaultPanel.getByRole('textbox', { name: 'New passphrase' }).fill('askpass vault passphrase');
       await vaultPanel.getByRole('textbox', { name: 'Repeat the passphrase' }).fill('askpass vault passphrase');
       await vaultPanel.getByRole('button', { name: 'Create Vault' }).click();
-      await expect(vaultPanel).toContainText('Unlocked on this page', { timeout: 15_000 });
+      await expect(vaultPanel).toContainText('Unlocked', { timeout: 15_000 });
 
       // 2. Add the password-only SSH machine on the Desktop built-in Hub.
       const added = await desktop.api<{ id: string }>('POST', '/api/machines', { target: alias, label: 'pwd-box' });
@@ -634,9 +637,9 @@ async function fetchRefused(url: string): Promise<boolean> {
       await waitStatus('ready');
 
       // Verify saved-secret API metadata (never leaking the plaintext password).
-      type SecretResp = { saved: { kind: string; updated: string } | null; secrets: Array<{ kind: string }>; vault: string };
-      const secretBefore = await desktop.api<SecretResp>('GET', `/api/m/${encodeURIComponent(sshId)}/auth/secret`);
-      expect(secretBefore.saved?.kind).toBe('password');
+      const status = () => desktop.api<SecretStatus>('GET', `/api/m/${encodeURIComponent(sshId)}/auth/secret`);
+      const secretBefore = await status();
+      expect(secretBefore.secrets.map((entry) => entry.kind)).toEqual(['password']);
       expect(secretBefore.vault).toBe('unlocked');
       expect(JSON.stringify(secretBefore)).not.toContain(password);
 
@@ -680,8 +683,7 @@ async function fetchRefused(url: string): Promise<boolean> {
       await expect(confirmForget).toHaveCount(0);
       await expect(secretRow).toHaveAttribute('data-saved', '');
 
-      const secretAfter = await desktop.api<SecretResp>('GET', `/api/m/${encodeURIComponent(sshId)}/auth/secret`);
-      expect(secretAfter.saved).toBeNull();
+      expect((await status()).secrets).toEqual([]);
     } finally {
       await pwdHost.remove();
     }

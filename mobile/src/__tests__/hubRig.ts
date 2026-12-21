@@ -1,31 +1,24 @@
-// A real Hub in process for the phone's tests: the backend's routes, guards,
-// access store (its one-time pairing codes among them) and hublink server,
-// which the PWA's client stack reaches over an in-memory single-pipe
-// transport of kind `wss`, as the Hub's WSS endpoint hands its connections to
-// the hublink server. An administrator's part (issuing a code, approving or
-// rejecting its claim) goes through the Hub's Access, as its routes do; a
-// Hub of a release before pairing codes is a bare hublink session.
-import { discard } from '../../../backend/shared/lib/log.ts';
+// Exercise the real hub over an in-memory WSS transport. Pairing actions
+// use the same Access instance as the HTTP routes.
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '../../../backend/shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair, type MemoryLinkController } from '../../../backend/shared/proto/hublink/memory.ts';
-import { PAIRING_CODE_CAPABILITY, normalizePairingCode } from '../../../backend/shared/proto/hublink/pairing.ts';
+import { PAIRING_CODE_CAPABILITY, normalizePairingCode } from '../../../backend/shared/proto/pairing/request.ts';
 import { acceptServerSession } from '../../../backend/shared/proto/hublink/session.ts';
 import { encodePairingOffer, type PairingOffer } from '../../../backend/shared/proto/pairing/offer.ts';
 import type { Transport as BackendTransport } from '../../../backend/shared/proto/hublink/transport.ts';
 import { base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
-import { Access, type DeviceClass, type PairCodeView } from '../../../backend/kernel/access/index.ts';
-import { auditLog } from '../../../backend/kernel/audit.ts';
-import { Keybindings } from '../../../backend/kernel/config/keybindings/index.ts';
-import { hubModules } from '../../../backend/kernel/config/registry.ts';
-import { Settings } from '../../../backend/kernel/config/settings/index.ts';
-import { PairedDevices, ephemeralHubIdentity, type PairedDevice } from '../../../backend/kernel/devices/index.ts';
-import { createHub } from '../../../backend/kernel/hub.ts';
-import { Guard } from '../../../backend/kernel/http/guard.ts';
-import { HUBLINK_SERVER_CAPS, HublinkServer, type HublinkServerOptions } from '../../../backend/kernel/hublink/server.ts';
-import { Machines } from '../../../backend/kernel/machines/manager.ts';
-import { Registry } from '../../../backend/kernel/machines/registry.ts';
-import { describedFeatures, hostRoutes } from '../../../backend/hosts/common/compose.ts';
-import type { MobileDeviceKeyBundle } from '../storage/index.ts';
+import { codeDeadline, type DeviceClass, type PairCodeView } from '../../../backend/kernel/access/index.ts';
+import type { PairedDevice } from '../../../backend/kernel/devices/index.ts';
+import type { HublinkServerOptions } from '../../../backend/kernel/hublink/server.ts';
+import { gpu, local, testHublink } from '../../../backend/kernel/hublink/testing.ts';
+import {
+  LOCAL_ACCOUNT_ID,
+  MemoryIndexedDbDriver,
+  MobileNamespaceStore,
+  generateMobileDeviceKeyBundle,
+  type HubPairingRecord,
+  type MobileDeviceKeyBundle,
+} from '../storage/index.ts';
 import { openMobileHublinkSession, type MobileHublinkSession, type Transport } from '../transport/index.ts';
 
 export type Cleanups = Array<() => Promise<void> | void>;
@@ -41,21 +34,16 @@ const asWss = (t: BackendTransport): BackendTransport => ({
 
 export type HubRig = ReturnType<typeof hubRig>;
 
-/** A code the Hub issued, and what the tests do with it as its administrator. */
 export interface CodePairing {
-  /** The code, as the administrator reads it out (normalized). */
   readonly code: string;
   /** Its id on the Hub (`/api/access/pair-codes/:cid`). */
   readonly id: string;
-  /** The code as the administrators' pages see it. */
   view(): PairCodeView;
   /** How often the Hub took the code from a device: a resumed wait counts again. */
   readonly claims: number;
   /** The fingerprint of the claiming device's key, as the Hub's screen shows it. */
   readonly claimFingerprint: string | undefined;
-  /** The administrator approves the claim: the Hub pairs the device. */
   approve(): Promise<PairedDevice>;
-  /** The administrator rejects the claim (or withdraws an unclaimed code). */
   reject(): PairCodeView;
   /** The Hub's clock moves past the claim's deadline (or the code's), which lapses it. */
   expire(): void;
@@ -72,56 +60,18 @@ export function hubRig(
     readonly localLabel?: string;
   } = {},
 ) {
-  const audit: Array<Record<string, unknown>> = [];
   let hubName = opts.hubName === undefined ? 'Lab Hub' : opts.hubName;
   // The Hub's clock: expire() moves it past a deadline.
   let skew = 0;
   const now = () => Date.now() + skew;
-  const access = new Access(undefined, { now });
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const features = describedFeatures();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit: auditLog((line) => audit.push(JSON.parse(line) as Record<string, unknown>)),
-    access,
-    logger: discard,
-    machines: new Machines({
-      specs: [
-        ...(opts.localLabel ? [{ id: 'local', label: opts.localLabel, kind: 'local' as const, enabled: true }] : []),
-        { id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu.example', enabled: true },
-      ],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    }),
-    settings,
-    features,
-  });
-  const stopRoutes = hostRoutes(hub, {
-    settings,
-    keybindings: new Keybindings(''),
-    identity,
-    devices,
-    sshLogin: false,
+  const rig = testHublink({
+    now,
+    specs: opts.localLabel ? [{ ...local, label: opts.localLabel }, gpu] : [gpu],
     hubName: () => hubName ?? '',
+    serverOpts: opts.server,
   });
-
-  const server = new HublinkServer({
-    hub,
-    identity,
-    devices,
-    access,
-    audit: hub.http.options.audit,
-    settings,
-    logger: discard,
-    ...opts.server,
-  });
-  cleanups.push(async () => {
-    await server.close();
-    stopRoutes();
-  });
+  cleanups.push(rig.mount());
+  const { access, identity, devices, hub, server, records } = rig;
 
   /** The Hub's side of the connections still open, and their links. */
   const open = new Set<BackendTransport>();
@@ -161,7 +111,7 @@ export function hubRig(
       hello: {
         proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
         api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
-        caps: HUBLINK_SERVER_CAPS.filter((c) => c !== PAIRING_CODE_CAPABILITY),
+        caps: hub.plugins.capabilities.filter((c) => c !== PAIRING_CODE_CAPABILITY),
         build: 'old-hub',
       },
       staticKeyPair: identity.staticKeyPair,
@@ -198,13 +148,9 @@ export function hubRig(
     ...o,
   });
 
-  /** An administrator issues a code (Access.issuePairCode, as POST
-   * /api/access/pair-codes does) with pairing codes on, as a Hub with its
-   * WSS endpoint published and remote.pairing.code on lets them in. Offers
-   * carry it from then on. */
-  const issueCode = (o: { readonly user?: string; readonly deviceClass?: DeviceClass } = {}): CodePairing => {
+  const issueCode = (o: { readonly deviceClass?: DeviceClass } = {}): CodePairing => {
     server.setPolicy({ pairingCode: true });
-    const { view, secret } = access.issuePairCode({ user: o.user ?? 'owner', deviceClass: o.deviceClass ?? 'mobile', issuer: 'admin' });
+    const { view, secret } = access.issuePairCode({ deviceClass: o.deviceClass ?? 'mobile', issuer: 'admin' });
     const id = view.id;
     offeredCode = normalizePairingCode(secret);
     const current = (): PairCodeView => {
@@ -217,13 +163,13 @@ export function hubRig(
       id,
       view: current,
       get claims() {
-        return audit.filter((a) => a.event === 'pairing.code_claim' && a.code_id === id).length;
+        return records().filter((a) => a.event === 'pairing.code_claim' && a.code_id === id).length;
       },
       get claimFingerprint() {
         return access.pairCodes.get(id)?.claim?.fingerprint;
       },
       async approve() {
-        const { approved } = await access.approvePairCode(id);
+        const { approved } = access.approvePairCode(id);
         const device = devices.get(approved.deviceId);
         if (!device) throw new Error(`device ${approved.deviceId} was not registered`);
         return device;
@@ -231,7 +177,7 @@ export function hubRig(
       reject: () => access.cancelPairCode(id),
       expire() {
         const v = current();
-        skew += Math.max(0, (v.claim?.decideBy ?? v.expiresAt) - now()) + 1;
+        skew += Math.max(0, codeDeadline(v) - now()) + 1;
         access.pairCodes.prune();
       },
     };
@@ -243,7 +189,9 @@ export function hubRig(
     access,
     devices,
     server,
-    audit,
+    get audit() {
+      return records();
+    },
     connect,
     connectTransport,
     connectOldHub,
@@ -260,10 +208,61 @@ export function hubRig(
     drop() {
       for (const t of [...open]) t.close('network lost');
     },
+    // End-to-end tests can deliver the first reply without the next
+    // control message arriving in the same microtask queue.
+    pauseAfterNextReply() {
+      for (const link of links.values())
+        link.intercept((from, lane, message) => {
+          if (from === 'server') link.pause(from, lane);
+          return message;
+        });
+    },
     /** Silences every open connection both ways without closing it, as a
      * phone that locked or left the network leaves its connections. */
     silence() {
       for (const link of links.values()) link.intercept(() => null);
     },
+  };
+}
+
+/** A direct pairing per Hub. Optional connection times can differ from pairing order. */
+export async function pairedPhone(
+  rigs: ReadonlyArray<readonly [name: string, rig: HubRig, connectedAt?: number]>,
+  store = new MobileNamespaceStore(new MemoryIndexedDbDriver()),
+) {
+  const keys = await generateMobileDeviceKeyBundle(LOCAL_ACCOUNT_ID);
+  await store.saveDeviceKeys(keys);
+  const pairings: HubPairingRecord[] = [];
+  for (const [i, [name, rig, connectedAt]] of rigs.entries()) {
+    const dev = rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
+    const rec = await store.savePairing({
+      accountId: LOCAL_ACCOUNT_ID,
+      hubId: rig.identity.hubId,
+      hubName: name,
+      hubPubkey: rig.offer().key,
+      deviceId: dev.id,
+      deviceName: 'Phone',
+      directEndpoints: [{ kind: 'wss', url: `wss://${name}.test/hublink`, priority: 0 }],
+      pushRoutingId: null,
+      pushPubkey: null,
+      pairedAt: 1_000 + i,
+      revoked: false,
+    });
+    pairings.push(rec);
+    if (connectedAt !== undefined) await store.updateSession(rec, { transport: 'wss', connectedAt, leaseExpiresAt: null });
+  }
+  const byUrl = new Map(rigs.map(([name, rig]) => [`wss://${name}.test/hublink`, rig]));
+  let last: Transport | undefined;
+  return {
+    store,
+    pairings,
+    async connectWss(url: string) {
+      const rig = byUrl.get(url);
+      if (!rig) throw new Error(`no rig for ${url}`);
+      const transport = await rig.connectTransport(url);
+      last = transport;
+      return transport;
+    },
+    closeLastTransport: (reason: string) => last?.close(reason),
   };
 }

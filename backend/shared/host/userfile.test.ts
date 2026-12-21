@@ -1,20 +1,26 @@
-import { afterAll, afterEach, describe, expect, jest, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
-import { hooks, poll, read, sameSig, stat, watchFile, watchFiles, write } from './userfile.ts';
+import { COMMIT_LOCK_NAME } from './filelock.ts';
+import {
+  changedOnDisk,
+  hooks,
+  missing,
+  poll,
+  read,
+  readPrivateJson,
+  remove,
+  sameSig,
+  stat,
+  watchFile,
+  watchFiles,
+  write,
+} from './userfile.ts';
 
-const dirs: string[] = [];
-const temp = () => {
-  const d = fs.mkdtempSync(join(tmpdir(), 'userfile-'));
-  dirs.push(d);
-  return d;
-};
-afterAll(() => {
-  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
-});
+const temp = () => tempDir('userfile-');
 const original = { ...hooks };
 afterEach(() => {
   jest.useRealTimers();
@@ -32,13 +38,44 @@ test('a write replaces the file', () => {
     expect(sig.size).toBe(body.length);
     const got = read(path);
     expect(got.data?.toString()).toBe(body);
-    expect(got.sig.size).toBe(sig.size);
-    expect(sameSig(got.sig, sig)).toBe(true);
+    expect(got.sig).toEqual(sig);
   }
-  expect(fs.readdirSync(dir)).toHaveLength(1);
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'settings.json']);
   const gone = read(join(dir, 'missing.json'));
   expect(gone.data).toBeNull();
   expect(gone.sig.exists).toBe(false);
+});
+
+test('creating a file never replaces a concurrent winner, even after validation', () => {
+  const dir = temp();
+  const path = join(dir, 'private.key');
+  const beforeCommit = () => write(path, 'first', { mode: 'create' });
+  expect(() => write(path, 'second', { mode: 'create', beforeCommit })).toThrow(expect.objectContaining({ code: 'EEXIST' }));
+  expect(() => write(path, 'second', { expected: missing })).toThrow('file changed');
+  expect(fs.readFileSync(path, 'utf8')).toBe('first');
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'private.key']);
+});
+
+test('creation neither publishes nor unlinks a substitute at the staging path', () => {
+  const dir = temp();
+  const path = join(dir, 'private.key');
+  const beforeCommit = () => {
+    const staged = join(
+      dir,
+      fs.readdirSync(dir).find((name) => name.startsWith('.private.key-') && !name.endsWith('.lock'))!,
+    );
+    fs.renameSync(staged, join(dir, 'moved'));
+    fs.writeFileSync(staged, 'substitute');
+  };
+  expect(() => write(path, 'original', { mode: 'create', beforeCommit })).toThrow('staged file changed');
+  expect(fs.existsSync(path)).toBe(false);
+  expect(
+    fs
+      .readdirSync(dir)
+      .filter((name) => name !== COMMIT_LOCK_NAME)
+      .map((name) => fs.readFileSync(join(dir, name), 'utf8'))
+      .sort(),
+  ).toEqual(['original', 'substitute']);
 });
 
 // The new content is flushed to disk before it replaces the file, and the
@@ -68,7 +105,7 @@ test('a write is durable', () => {
   };
   expect(() => write(path, '{"a":2}')).toThrow('EINVAL');
   expect(read(path).data?.toString()).toBe('{"a":1}');
-  expect(fs.readdirSync(dir)).toHaveLength(1);
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'vault.json']);
 });
 
 // A directory that cannot be flushed does not fail a write that replaced
@@ -76,21 +113,34 @@ test('a write is durable', () => {
 test('a directory not flushed', () => {
   const path = join(temp(), 'machines.json');
   hooks.syncDir = () => {
+    fs.writeFileSync(path, '{"changed":true}');
     throw new Error('EIO');
   };
-  expect(write(path, '{}').exists).toBe(true);
-  expect(fs.readFileSync(path, 'utf8')).toBe('{}');
+  const installed = write(path, '{}');
+  expect(installed.size).toBe(2);
+  expect(changedOnDisk(path, installed)).toBe(true);
+  expect(fs.readFileSync(path, 'utf8')).toBe('{"changed":true}');
 });
 
-// A signature changes with a write of another size or time, and a file that
-// cannot be read counts as missing.
-test('signatures', () => {
-  const path = join(temp(), 'k.json');
-  expect(stat(path).exists).toBe(false);
-  const a = write(path, '[]');
-  const b = write(path, '[1]');
+test('a replacement can retain size and mtime, including during validation', () => {
+  const dir = temp();
+  const path = join(dir, 'k.json');
+  expect(stat(path)).toEqual(missing);
+  const a = write(path, '[]', { expected: missing });
+  const b = write(path, '[1]', { expected: a });
   expect(sameSig(a, b)).toBe(false);
+  expect(sameSig(b, { ...b, ctimeNs: b.ctimeNs + 1n })).toBe(false);
   expect(sameSig(stat(path), b)).toBe(true);
+  const copy = join(dir, 'incoming');
+  const time = new Date('2026-01-01T12:00:00Z');
+  fs.writeFileSync(copy, '[2]');
+  for (const file of [path, copy]) fs.utimesSync(file, time, time);
+  const { sig: expected } = read(path);
+  const beforeCommit = () => fs.renameSync(copy, path);
+  expect(() => write(path, '[3]', { expected, beforeCommit, changed: () => new Error('stale') })).toThrow('stale');
+  expect(sameSig(stat(path), expected)).toBe(false);
+  expect(read(path).data?.toString()).toBe('[2]');
+  expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'k.json']);
 });
 
 // poll calls check until its signal ends.
@@ -110,6 +160,63 @@ test('poll', async () => {
 });
 
 describe('watchFiles / watchFile', () => {
+  let ac = new AbortController();
+  afterEach(() => {
+    ac.abort();
+    ac = new AbortController();
+  });
+
+  function fakeWatch() {
+    const counts = { opened: 0, closed: 0 };
+    let notify!: Parameters<typeof hooks.watch>[2];
+    let watcher!: fs.FSWatcher;
+    hooks.watch = (_dir, _options, listener) => {
+      counts.opened++;
+      notify = listener;
+      watcher = Object.assign(new EventEmitter(), {
+        close: () => {
+          counts.closed++;
+        },
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      }) as fs.FSWatcher;
+      return watcher;
+    };
+    return {
+      counts,
+      emit: (event: string, filename: string | null) => notify(event, filename),
+      fail: () => watcher.emit('error', new Error('watcher died')),
+    };
+  }
+
+  test.skipIf(process.platform === 'win32')('unreadable targets remain observable without being treated as missing', async () => {
+    jest.useFakeTimers();
+    const dir = temp();
+    const file = join(dir, 'link');
+    fs.symlinkSync(file, file);
+    expect(() => stat(file)).toThrow();
+    expect(() => read(file)).toThrow();
+    const { emit } = fakeWatch();
+    let checks = 0;
+    const done = watchFile(ac.signal, file, () => checks++, { debounceMs: 0 });
+    jest.advanceTimersByTime(100);
+    expect(checks).toBe(1);
+    fs.unlinkSync(file);
+    const target = join(dir, 'ordinary.json');
+    const sig = write(target, '{}');
+    fs.symlinkSync(target, file);
+    emit('rename', 'link');
+    expect(checks).toBe(2);
+    expect(read(file)).toEqual({ data: Buffer.from('{}'), sig });
+    expect(() => readPrivateJson(file)).toThrow();
+    ac.abort();
+    await done;
+  });
+
   test('shares one directory watcher across sibling files, filters filenames, and closes on abort', async () => {
     jest.useFakeTimers();
     const dir = temp();
@@ -118,30 +225,10 @@ describe('watchFiles / watchFile', () => {
     write(a, '{"v":1}');
     write(b, '{"v":1}');
 
-    let opened = 0;
-    let closed = 0;
-    let emit!: (event: string, filename: string | null) => void;
-    hooks.watch = (_d, _o, listener) => {
-      opened++;
-      emit = (ev, name) => listener(ev, name);
-      const ee = Object.assign(new EventEmitter(), {
-        close() {
-          closed++;
-        },
-        ref() {
-          return this;
-        },
-        unref() {
-          return this;
-        },
-      });
-      return ee as unknown as fs.FSWatcher;
-    };
-
-    const ac = new AbortController();
+    const { emit, counts } = fakeWatch();
     let checks = 0;
     const done = watchFiles(ac.signal, [a, b], () => checks++, { debounceMs: 15, fallbackPollMs: 5000 });
-    expect(opened).toBe(1);
+    expect(counts.opened).toBe(1);
 
     // Let post-attach settle timer pass cleanly with no drift.
     jest.advanceTimersByTime(100);
@@ -164,7 +251,7 @@ describe('watchFiles / watchFile', () => {
 
     ac.abort();
     await done;
-    expect(closed).toBe(1);
+    expect(counts.closed).toBe(1);
     emit('rename', 'a.json');
     jest.advanceTimersByTime(50);
     expect(checks).toBe(2);
@@ -200,7 +287,6 @@ describe('watchFiles / watchFile', () => {
         return real;
       };
 
-      const ac = new AbortController();
       let checks = 0;
       const done = watchFiles(ac.signal, [a, b], () => checks++, { debounceMs: 15, fallbackPollMs: 5000 });
       expect(opened).toBe(1);
@@ -237,25 +323,7 @@ describe('watchFiles / watchFile', () => {
     jest.useFakeTimers();
     const dir = temp();
     const a = join(dir, 'settings.json');
-    let emit!: (event: string, filename: string | null) => void;
-    let closed = 0;
-    hooks.watch = (_d, _o, listener) => {
-      emit = (ev, name) => listener(ev, name);
-      const ee = Object.assign(new EventEmitter(), {
-        close() {
-          closed++;
-        },
-        ref() {
-          return this;
-        },
-        unref() {
-          return this;
-        },
-      });
-      return ee as unknown as fs.FSWatcher;
-    };
-
-    const ac = new AbortController();
+    const { emit, counts } = fakeWatch();
     let checks = 0;
     const done = watchFile(ac.signal, a, () => checks++, { debounceMs: 20 });
     emit('change', null);
@@ -273,155 +341,61 @@ describe('watchFiles / watchFile', () => {
 
     ac.abort();
     await done;
-    expect(closed).toBe(1);
+    expect(counts.closed).toBe(1);
   });
 
-  test('falls back to poll when fs.watch throws, emits error, parent dir is missing, or forcePoll is true', async () => {
+  test.each(['throws', 'error', 'forcePoll'])('polls instead of watching on %s', async (reason) => {
     jest.useFakeTimers();
-    // 1. Synchronous throw (e.g. ENOSPC).
-    const dir = temp();
-    const file = join(dir, 'a.json');
-    hooks.watch = () => {
-      throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
-    };
-    {
-      const ac = new AbortController();
-      let checks = 0;
-      const done = watchFile(
-        ac.signal,
-        file,
-        () => {
-          if (++checks >= 2) ac.abort();
-        },
-        { fallbackPollMs: 5 },
-      );
-      jest.advanceTimersByTime(15);
-      await done;
-      expect(checks).toBe(2);
+    const { counts, fail } = fakeWatch();
+    if (reason === 'throws') {
+      hooks.watch = () => {
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      };
     }
+    let checks = 0;
+    const done = watchFile(
+      ac.signal,
+      join(temp(), 'a.json'),
+      () => {
+        if (++checks >= 2) ac.abort();
+      },
+      { fallbackPollMs: 5, forcePoll: reason === 'forcePoll' },
+    );
+    if (reason === 'error') fail();
+    jest.advanceTimersByTime(15);
+    await done;
+    expect(checks).toBe(2);
+    expect(counts.closed).toBe(reason === 'error' ? 1 : 0);
+    if (reason === 'forcePoll') expect(counts.opened).toBe(0);
+  });
 
-    // 2. Async error event from watcher.
-    let fake!: EventEmitter & { close: () => void };
-    let closed = 0;
-    hooks.watch = () => {
-      fake = Object.assign(new EventEmitter(), {
-        close() {
-          closed++;
-        },
-        ref() {
-          return this;
-        },
-        unref() {
-          return this;
-        },
-      });
-      return fake as unknown as fs.FSWatcher;
-    };
-    {
-      const ac = new AbortController();
-      let checks = 0;
-      const done = watchFile(
-        ac.signal,
-        file,
-        () => {
-          if (++checks >= 2) ac.abort();
-        },
-        { fallbackPollMs: 5 },
-      );
-      fake.emit('error', new Error('watcher died'));
-      jest.advanceTimersByTime(15);
-      await done;
-      expect(closed).toBe(1);
-      expect(checks).toBe(2);
-    }
-
-    // 3. Missing parent directory falls back and upgrades once dir exists.
-    let upgradedWatch = 0;
-    let upgradedEmit!: (event: string, filename: string | null) => void;
-    hooks.watch = (_d, _o, listener) => {
-      upgradedWatch++;
-      upgradedEmit = (ev, name) => listener(ev, name);
-      return Object.assign(new EventEmitter(), {
-        close() {},
-        ref() {
-          return this;
-        },
-        unref() {
-          return this;
-        },
-      }) as unknown as fs.FSWatcher;
-    };
-    const missingDir = join(temp(), 'not-yet');
-    const missingFile = join(missingDir, 'cfg.json');
-    {
-      const ac = new AbortController();
-      let checks = 0;
-      const done = watchFile(
-        ac.signal,
-        missingFile,
-        () => {
-          checks++;
-        },
-        { fallbackPollMs: 10, debounceMs: 10 },
-      );
-      jest.advanceTimersByTime(15);
-      expect(checks).toBe(1);
-      expect(upgradedWatch).toBe(0);
-      write(missingFile, '{"ok":true}');
-      jest.advanceTimersByTime(15);
-      expect(checks).toBe(2);
-      expect(upgradedWatch).toBe(1);
-      // Upgraded watcher now delivers events without fallback polling.
-      upgradedEmit('change', 'cfg.json');
-      jest.advanceTimersByTime(15);
-      expect(checks).toBe(3);
-      ac.abort();
-      await done;
-    }
-
-    // 4. forcePoll skips fs.watch entirely.
-    let watchCalls = 0;
-    hooks.watch = (...args) => {
-      watchCalls++;
-      return original.watch(...args);
-    };
-    {
-      const ac = new AbortController();
-      let checks = 0;
-      const done = watchFile(
-        ac.signal,
-        file,
-        () => {
-          if (++checks >= 2) ac.abort();
-        },
-        { fallbackPollMs: 5, forcePoll: true },
-      );
-      jest.advanceTimersByTime(15);
-      await done;
-      expect(watchCalls).toBe(0);
-      expect(checks).toBe(2);
-    }
+  test('a missing directory switches from polling to events once created', async () => {
+    jest.useFakeTimers();
+    const { emit, counts } = fakeWatch();
+    const file = join(temp(), 'not-yet', 'cfg.json');
+    let checks = 0;
+    const done = watchFile(ac.signal, file, () => checks++, { fallbackPollMs: 10, debounceMs: 10 });
+    jest.advanceTimersByTime(15);
+    expect(checks).toBe(1);
+    expect(counts.opened).toBe(0);
+    write(file, '{"ok":true}');
+    jest.advanceTimersByTime(15);
+    expect(checks).toBe(2);
+    expect(counts.opened).toBe(1);
+    emit('change', 'cfg.json');
+    jest.advanceTimersByTime(15);
+    expect(checks).toBe(3);
+    ac.abort();
+    await done;
+    expect(counts.closed).toBe(1);
   });
 
   test('post-attach settle check catches an immediate write missed during async watcher startup without extra checks when idle', async () => {
     jest.useFakeTimers();
     const dir = temp();
     const file = join(dir, 'keybindings.json');
-    // Simulate a watcher that attaches cleanly but drops events occurring right after open (like macOS FSEvents startup).
-    hooks.watch = () => {
-      const ee = Object.assign(new EventEmitter(), {
-        close() {},
-        ref() {
-          return this;
-        },
-        unref() {
-          return this;
-        },
-      });
-      return ee as unknown as fs.FSWatcher;
-    };
-
-    const ac = new AbortController();
+    // The watcher misses a write during startup.
+    fakeWatch();
     let checks = 0;
     const done = watchFile(ac.signal, file, () => checks++, { debounceMs: 10, fallbackPollMs: 5000 });
     fs.writeFileSync(file, '[]');
@@ -459,7 +433,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     } finally {
       fs.closeSync(old);
     }
-    expect(fs.readdirSync(dir)).toHaveLength(1);
+    expect(fs.readdirSync(dir).sort()).toEqual([COMMIT_LOCK_NAME, 'settings.json']);
     expect(read(join(dir, 'missing.json')).data).toBeNull();
   });
 
@@ -481,5 +455,40 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     write(join(link, 'machines.json'), '{}');
     expect(fs.statSync(target).mode & 0o777).toBe(0o755);
     expect(fs.statSync(join(target, 'machines.json')).mode & 0o777).toBe(0o600);
+  });
+
+  test('private stat, changedOnDisk, write, and remove detect symlink swaps even to the same inode', () => {
+    const dir = temp();
+    const secret = join(dir, 'secret.json');
+    const moved = join(dir, 'moved.json');
+    const sig = write(secret, '{"k":1}', { private: true });
+    expect(changedOnDisk(secret, sig, { private: true })).toBe(false);
+
+    // Move the file aside and put a symlink pointing back to the exact same inode.
+    fs.renameSync(secret, moved);
+    fs.symlinkSync(moved, secret);
+
+    // Ordinary stat follows the symlink; private stat & changedOnDisk refuse/detect it.
+    expect(() => stat(secret, { private: true })).toThrow(expect.objectContaining({ code: 'ELOOP' }));
+    expect(changedOnDisk(secret, sig, { private: true })).toBe(true);
+    expect(() => write(secret, '{"k":2}', { expected: sig, private: true })).toThrow(/non-regular file/);
+    expect(() => remove(secret, { private: true })).toThrow(/non-regular file/);
+    expect(fs.readFileSync(moved, 'utf8')).toBe('{"k":1}');
+
+    // Restoring a regular file allows conditional remove and rejects stale expected Sig.
+    fs.unlinkSync(secret);
+    const sig2 = write(secret, '{"k":3}', { private: true });
+    expect(() => remove(secret, { private: true, expected: sig })).toThrow('file changed');
+    expect(remove(secret, { private: true, expected: sig2 })).toBe(true);
+    expect(fs.existsSync(secret)).toBe(false);
+    expect(remove(secret, { private: true })).toBe(false);
+  });
+
+  test('read enforces optional maxBytes bound', () => {
+    const dir = temp();
+    const path = join(dir, 'bounded.json');
+    write(path, '0123456789');
+    expect(read(path, { maxBytes: 10 }).data?.toString()).toBe('0123456789');
+    expect(() => read(path, { maxBytes: 5 })).toThrow(/larger than 5 bytes/);
   });
 });

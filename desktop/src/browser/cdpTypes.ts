@@ -119,8 +119,6 @@ export interface ActiveCdpOp {
   readonly abortController: AbortController;
   readonly expectedSynthetic: Map<SyntheticInputKind, number>;
   expectedSyntheticKey?: string;
-  frameId?: string;
-  isolatedContextId?: number;
 }
 
 export const USER_POINTER_EVENTS = new Set([

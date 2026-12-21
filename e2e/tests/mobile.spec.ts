@@ -4,8 +4,7 @@
 // PWA's own client code (mobile/src: its WebCrypto device keys, WSS
 // transport, Noise IK, hublink multiplexer and operations), run in Node: it
 // lists the local machine's terminals, attaches one, types a command and
-// reads its output from a real terminal core; the Hub refuses it a route
-// outside the mobile operation set.
+// reads its output from a real terminal core, then lists the same machine’s files.
 
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -58,34 +57,40 @@ test('a phone paired as mobile works a terminal of the hub through its WSS endpo
       if (ev.event !== 'terminal.output' || ev.data.terminal !== shell.address) return;
       const data = ev.data.data as Uint8Array;
       output.push(decoder.decode(data, { stream: true }));
-      void ops.ackTerminal('local', shell.address, ev.data.s as number, data.byteLength).promise;
+      void ops.call('terminal.ack', { machineId: 'local', terminal: shell.address, s: ev.data.s as number, n: data.byteLength }).promise;
     },
   });
   ops.attachLink(new HubOpsLink(session, { hubId: instance.hubId, slug: paths.slug }));
   try {
     // The attention inbox: the chats' states.
-    expect((await ops.listInbox().promise).ok).toBe(true);
+    expect((await ops.call('inbox.list').promise).ok).toBe(true);
 
     // The terminal: listed, attached, typed into, its output read.
-    const listed = await ops.listTerminals('local').promise;
+    const listed = await ops.call('terminal.list', { machineId: 'local' }).promise;
     expect(listed.ok).toBe(true);
     const records = (Array.isArray(listed.result) ? listed.result : (listed.result as { terminals: unknown[] }).terminals) as {
       address: string;
     }[];
     expect(records.map((r) => r.address)).toContain(shell.address);
-    expect(await ops.subscribeTerminal('local', shell.address, { cols: 100, rows: 30 }).promise).toMatchObject({ ok: true });
-    expect(await ops.sendTerminalInput('local', shell.address, 'echo mobile-$((6*7))\r').promise).toMatchObject({ ok: true });
+    expect(
+      await ops.call('terminal.subscribe', { machineId: 'local', terminal: shell.address, cols: 100, rows: 30 }).promise,
+    ).toMatchObject({
+      ok: true,
+    });
+    expect(
+      await ops.call('terminal.input', { machineId: 'local', terminal: shell.address, data: 'echo mobile-$((6*7))\r' }).promise,
+    ).toMatchObject({
+      ok: true,
+    });
     await waitFor(() => output.join('').includes('mobile-42'), { what: 'the command output on the phone', timeout: 15_000 });
     // The desktop sees what the phone typed.
     await term.waitScreen(shell.address, /mobile-42/);
 
-    // A route outside the mobile operation set: refused by the hub.
     const files = await hublinkRequest(session.mux, hubHost(instance.hubId, paths.slug), {
       method: 'GET',
       path: '/api/m/local/list?path=/',
     });
-    expect(files.status).toBe(403);
-    expect((files.json() as { error?: string }).error).toBe('device_class_denied');
+    expect(files.status).toBe(200);
 
     expect(ops.getUncertainActions()).toEqual([]);
     expect(session.closed).toBe(false);

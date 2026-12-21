@@ -5,16 +5,16 @@
 
 /** Vault tools (VaultRequest.tool). */
 export const VaultTool = {
-  /** The variables: names, descriptions, flags. */
+  /** The variables: names and descriptions. */
   List: 'list',
-  /** One variable's value (refused for inject-only ones). */
+  /** One variable's value. */
   Get: 'get',
   /** Values to put into a command's environment. */
   Env: 'env',
 } as const;
 
-/** What an MCP server asks for. client, terminal and cwd are shown to the
- * user who approves, not trusted; the process chain is never read from the
+/** What an MCP server asks for. client, terminal and cwd are display hints
+ * recorded in the access log; the process chain is never read from the
  * request but from the stream's header, where the agent put what it saw. */
 export interface VaultRequest {
   tool: string;
@@ -37,14 +37,10 @@ export interface VaultProcess {
 export interface VaultVariable {
   name: string;
   description?: string;
-  inject_only?: boolean;
-  /** Reading it from this machine asks the user first. */
-  approval?: boolean;
 }
 
 /** Answers a VaultRequest. code is one of vault_locked, not_found,
- * inject_only, denied, busy, corrupt, log_failed, plugin_disabled,
- * unavailable, bad_request. */
+ * busy, corrupt, log_failed, plugin_disabled, unavailable, bad_request. */
 export interface VaultResponse {
   ok: boolean;
   code?: string;

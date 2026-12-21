@@ -9,38 +9,41 @@
 import type { CloudDirectoryHub } from '../auth/index.ts';
 import { hostNameOfMachines, hubNameOfConfig, ownHubName } from '../model/hubName.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { levelsOfConfig, useMobileStore } from '../state/mobileStore.ts';
-import type { HubPairingRecord, MobileNamespaceStore } from '../storage/index.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
+import { samePairing, type HubPairingRecord, type MobileNamespaceStore } from '../storage/index.ts';
 import { cleanHubName } from '../../../backend/shared/proto/pairing/offer.ts';
 
 /** Shows a pairing changed in storage in the store's list of pairings. */
 export function showPairing(updated: HubPairingRecord): void {
   const { pairings, setPairings } = useMobileStore.getState();
-  if (!pairings.some((p) => p.nsKey === updated.nsKey)) return;
-  setPairings(pairings.map((p) => (p.nsKey === updated.nsKey ? updated : p)));
+  if (!pairings.some((p) => samePairing(p, updated))) return;
+  setPairings(pairings.map((p) => (samePairing(p, updated) ? updated : p)));
 }
 
 /** Reads what the connected Hub of pairing tells of itself: keeps its name
- * when it changed (nothing when the Hub tells none or the read fails), and
- * the user's levels there (useMobileStore's levels). */
-export async function learnHubName(storage: MobileNamespaceStore, ops: MobileOpsClient, pairing: HubPairingRecord): Promise<void> {
-  const reply = await ops.hubInfo().promise.catch(() => null);
-  if (reply?.ok && useMobileStore.getState().activeHubId === pairing.hubId)
-    useMobileStore.getState().setLevels(levelsOfConfig(reply.result));
+ * when it changed (nothing when the Hub tells none or the read fails). */
+export async function learnHubName(
+  storage: MobileNamespaceStore,
+  ops: MobileOpsClient,
+  pairing: HubPairingRecord,
+  current: () => boolean,
+): Promise<void> {
+  const reply = await ops.call('hub.info').promise.catch(() => null);
+  if (!current()) return;
   const name = reply?.ok ? hubNameOfConfig(reply.result) : undefined;
   if (!name) {
     // A Hub of an earlier release, still nameless: its host's name, kept
     // apart from its own, which replaces it once the Hub tells one.
     if (!reply?.ok || ownHubName(pairing)) return;
-    const machines = await ops.listMachines().promise.catch(() => null);
+    const machines = await ops.call('machines.list').promise.catch(() => null);
     const hostName = machines?.ok ? hostNameOfMachines(machines.result) : undefined;
-    if (!hostName || hostName === pairing.hostName) return;
-    const named = await storage.renamePairing(pairing.accountId, pairing.hubId, { hostName }).catch(() => undefined);
-    if (named) showPairing(named);
+    if (!current() || !hostName || hostName === pairing.hostName) return;
+    const named = await storage.renamePairing(pairing.accountId, pairing.hubId, { hostName }, pairing).catch(() => undefined);
+    if (named && current()) showPairing(named);
     return;
   }
-  const updated = await storage.renamePairing(pairing.accountId, pairing.hubId, { hubName: name }).catch(() => undefined);
-  if (updated) showPairing(updated);
+  const updated = await storage.renamePairing(pairing.accountId, pairing.hubId, { hubName: name }, pairing).catch(() => undefined);
+  if (updated && current()) showPairing(updated);
 }
 
 /** Names the cloud pairings of accountId that have no name of their Hub's
@@ -55,8 +58,8 @@ export async function adoptDirectoryNames(
     if (p.accountId !== accountId || ownHubName(p)) continue;
     const listed = hubs.find((h) => h.hubId === p.hubId && h.hubPubkey === p.hubPubkey);
     const name = listed && cleanHubName(listed.name);
-    if (!name) continue;
-    const updated = await storage.renamePairing(p.accountId, p.hubId, { hubName: name }).catch(() => undefined);
+    if (!name || name === p.hubId) continue;
+    const updated = await storage.renamePairing(p.accountId, p.hubId, { hubName: name, fallback: true }, p).catch(() => undefined);
     if (updated) showPairing(updated);
   }
 }

@@ -312,13 +312,6 @@
 .portal-muted {
   color: var(--fg-dim);
 }
-/* A state: its dot and its name, never a color alone. */
-.portal-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
 .portal-badges {
   display: inline-flex;
   align-items: center;
@@ -553,34 +546,11 @@
 .portal-qr-setup > .ui-field {
   align-self: stretch;
 }
-/* A QR code reads as dark modules on light paper in either theme: the
-   tokens' foreground is the light one in the dark theme, the background in
-   the light theme. */
+/* Shared .ui-qr handles dark-on-light contrast and border; the portal only
+   bounds the responsive width inside narrow dialogs. */
 .portal-qr {
-  padding: 8px;
-  border-radius: var(--radius);
-  background: var(--ds-color-foreground);
-}
-.portal-qr > svg {
-  display: block;
   width: min(12rem, 60vw);
   height: auto;
-}
-.portal-qr-light {
-  fill: var(--ds-color-foreground);
-}
-.portal-qr-dark {
-  fill: var(--ds-color-background);
-}
-:root[data-theme='light'] .portal-qr {
-  border: 1px solid var(--line);
-  background: var(--ds-color-background);
-}
-:root[data-theme='light'] .portal-qr-light {
-  fill: var(--ds-color-background);
-}
-:root[data-theme='light'] .portal-qr-dark {
-  fill: var(--ds-color-foreground);
 }
 
 /* ---- pages of their own: sign-in, setup, a device's code ---- */

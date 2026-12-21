@@ -6,10 +6,9 @@
 //     and can only establish a Noise IK session. Safe for OpenSSH
 //     authorized_keys `command="<slug> dial --instance X",restrict`.
 //
-//   <slug> pair [--instance X] [--pubkey KEY --name NAME [--user U] [--device-class C]]
+//   <slug> pair [--instance X] [--pubkey KEY --name NAME [--device-class C]]
 //     Registers a device's X25519 public key and name via `client.sock`
-//     (`socket-owner`), returning `{hubId, pubkey, device}` as JSON. Also
-//     serves as local owner admin recovery when grants/users were locked out.
+//     (`socket-owner`), returning `{hubId, pubkey, device}` as JSON.
 //     Accepts flags or a single JSON object on stdin.
 //
 //   <slug> devices [--instance X] [list | revoke <id>] [--json]
@@ -26,7 +25,9 @@ import { parseArgs } from 'node:util';
 import { HUB_BIN, validInstance } from '#shared/lib/brand.ts';
 import { DIAL_RELAY_MAGIC } from '#shared/proto/hublink/socket.ts';
 import { isDeviceClass, type DeviceClass } from '#kernel/access/index.ts';
-import { callSocketOwner, clientSocketPath } from '#kernel/hublink/socket-owner.ts';
+import { createInterface } from 'node:readline';
+import { sleep } from '#shared/lib/wait.ts';
+import { type CloudOwnerCommand, callSocketOwner, clientSocketPath } from '#kernel/hublink/socket-owner.ts';
 
 export const EXIT_OK = 0;
 export const EXIT_ERR = 1;
@@ -178,7 +179,7 @@ export async function dialCommand(argv: string[], io: CliIO = {}): Promise<numbe
   });
 }
 
-/** `<slug> pair [--instance X] [--pubkey KEY --name NAME [--user U] [--device-class C]]` */
+/** `<slug> pair [--instance X] [--pubkey KEY --name NAME [--device-class C]]` */
 export async function pairCommand(argv: string[], io: CliIO = {}): Promise<number> {
   const platform = io.platform ?? process.platform;
   if (platform === 'win32') {
@@ -190,8 +191,8 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
     instance: string;
     pubkey: string;
     name: string;
-    user: string;
     'device-class': string;
+    cloud?: boolean;
   };
   try {
     values = parseArgs({
@@ -200,8 +201,8 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
         instance: { type: 'string', default: '' },
         pubkey: { type: 'string', default: '' },
         name: { type: 'string', default: '' },
-        user: { type: 'string', default: '' },
         'device-class': { type: 'string', default: '' },
+        cloud: { type: 'boolean' },
       },
       strict: true,
       allowPositionals: false,
@@ -210,7 +211,7 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
     writeErr(
       io,
       'invalid_args',
-      `${(err as Error).message}; usage: ${HUB_BIN} pair [--instance NAME] [--pubkey KEY --name NAME [--user USER] [--device-class desktop|mobile]]`,
+      `${(err as Error).message}; usage: ${HUB_BIN} pair [--instance NAME] [--pubkey KEY --name NAME [--device-class desktop|mobile]]`,
     );
     return EXIT_USAGE;
   }
@@ -221,12 +222,19 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
     return EXIT_USAGE;
   }
 
+  if (values.cloud) {
+    if (values.pubkey || values.name || values['device-class']) {
+      writeErr(io, 'invalid_args', 'Cloud pairing takes only --instance');
+      return EXIT_USAGE;
+    }
+    return cloudCommand(instance ? ['--instance', instance] : [], io, true);
+  }
+
   let pubkey = values.pubkey.trim();
   let name = values.name.trim();
-  let user = values.user.trim();
   let deviceClassRaw = values['device-class'].trim();
 
-  // Support passing `{ pubkey, name, user?, deviceClass? }` as JSON on stdin
+  // Support passing `{ pubkey, name, deviceClass? }` as JSON on stdin
   // (e.g. desktop pairing over SSH without putting device metadata in argv).
   if (!pubkey) {
     const stdin = io.stdin ?? process.stdin;
@@ -260,7 +268,6 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
     }
     if (typeof obj.pubkey === 'string') pubkey = obj.pubkey.trim();
     if (!name && typeof obj.name === 'string') name = obj.name.trim();
-    if (!user && typeof obj.user === 'string') user = obj.user.trim();
     if (!deviceClassRaw && typeof obj.deviceClass === 'string') deviceClassRaw = obj.deviceClass.trim();
   }
 
@@ -291,7 +298,6 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
       op: 'pair',
       pubkey,
       name,
-      ...(user ? { user } : {}),
       deviceClass,
     });
     if (!res.ok) {
@@ -303,7 +309,7 @@ export async function pairCommand(argv: string[], io: CliIO = {}): Promise<numbe
       JSON.stringify({
         hubId: res.hubId,
         pubkey: res.pubkey,
-        ...(res.device ? { device: res.device } : {}),
+        device: res.device,
       }) + '\n',
     );
     return EXIT_OK;
@@ -376,8 +382,8 @@ export async function devicesCommand(argv: string[], io: CliIO = {}): Promise<nu
       return EXIT_ERR;
     }
 
-    if (sub === 'list') {
-      const devices = res.devices ?? [];
+    if ('devices' in res) {
+      const { devices } = res;
       if (parsed.values.json) {
         writeOut(io, JSON.stringify({ hubId: res.hubId, pubkey: res.pubkey, devices }) + '\n');
       } else if (devices.length === 0) {
@@ -393,9 +399,9 @@ export async function devicesCommand(argv: string[], io: CliIO = {}): Promise<nu
     }
 
     if (parsed.values.json) {
-      writeOut(io, JSON.stringify({ revoked: res.revoked, disconnected: res.disconnected ?? 0 }) + '\n');
+      writeOut(io, JSON.stringify({ revoked: res.revoked, disconnected: res.disconnected }) + '\n');
     } else {
-      writeOut(io, `revoked ${res.revoked} (${res.disconnected ?? 0} active session(s) closed)\n`);
+      writeOut(io, `revoked ${res.revoked} (${res.disconnected} active session(s) closed)\n`);
     }
     return EXIT_OK;
   } catch (err) {
@@ -409,5 +415,150 @@ export async function devicesCommand(argv: string[], io: CliIO = {}): Promise<nu
     }
     writeErr(io, 'devices_failed', (err as Error).message);
     return EXIT_ERR;
+  }
+}
+
+// Names come from the network. A peer must not be able to redraw a prompt.
+const display = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
+
+function approveCloud(io: CliIO, signal: AbortSignal, expiresAt: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const input = io.stdin ?? process.stdin;
+    const lines = createInterface({ input, terminal: false });
+    const close = () => lines.close();
+    const timer = setTimeout(close, Math.max(0, expiresAt - Date.now()));
+    signal.addEventListener('abort', close, { once: true });
+    lines.once('line', (line) => {
+      resolve(!signal.aborted && /^y(es)?$/i.test(line.trim()));
+      close();
+    });
+    lines.once('close', () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', close);
+      input.pause();
+      resolve(false);
+    });
+    writeOut(io, 'Do both fingerprints match? Grant full access? [y/N] ');
+  });
+}
+
+export async function cloudCommand(argv: string[], io: CliIO = {}, pair = false): Promise<number> {
+  if ((io.platform ?? process.platform) === 'win32') {
+    writeErr(io, 'unsupported_platform', 'Cloud management requires a local Hub socket');
+    return EXIT_UNSUPPORTED;
+  }
+  let instance: string;
+  let command: CloudOwnerCommand;
+  let json: boolean;
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      options: {
+        instance: { type: 'string', default: '' },
+        url: { type: 'string' },
+        json: { type: 'boolean', default: false },
+      },
+      allowPositionals: true,
+    });
+    instance = values.instance!;
+    json = !!values.json;
+    const action = pair ? 'open' : positionals[0];
+    if (
+      !validInstance(instance) ||
+      positionals.length !== (pair ? 0 : 1) ||
+      (values.url !== undefined && action !== 'login') ||
+      (json && action !== 'status')
+    )
+      throw new Error();
+    if (action === 'login') command = { action, url: values.url };
+    else if (action === 'status' || action === 'publish' || action === 'unpublish' || action === 'logout' || (action === 'open' && pair))
+      command = { action };
+    else throw new Error();
+  } catch {
+    writeErr(
+      io,
+      'invalid_args',
+      pair
+        ? 'pair --cloud [--instance NAME]'
+        : 'cloud login [--url URL] | publish | unpublish | status [--json] | logout [--instance NAME]',
+    );
+    return EXIT_USAGE;
+  }
+  const controller = new AbortController();
+  const { signal } = controller;
+  const stop = () => controller.abort();
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  if (!io.stdin) for (const name of signals) process.once(name, stop);
+  const request = async (cmd: CloudOwnerCommand) => {
+    const reply = await callSocketOwner(resolveSocketPath(instance, io), { op: 'cloud', command: cmd }, { timeoutMs: 35000 });
+    if (!reply.ok) throw new Error(reply.error);
+    return reply;
+  };
+  let cancel: CloudOwnerCommand | undefined;
+  try {
+    let result = await request(command);
+    if (command.action === 'login') {
+      const pending = result.cloud.pendingLogin;
+      if (!pending) throw new Error('login_unavailable');
+      cancel = { action: 'cancelLogin', userCode: pending.userCode };
+      writeOut(io, 'Open ' + display(pending.verificationUrl) + '\nCode: ' + display(pending.userCode) + '\n');
+      while (!signal.aborted && Date.now() < pending.expiresAt && result.cloud.pendingLogin?.userCode === pending.userCode) {
+        if (!(await sleep(500, signal))) break;
+        result = await request({ action: 'status' });
+      }
+      if (!result.cloud.signedIn || signal.aborted) throw new Error(result.cloud.error ?? 'login_cancelled');
+      cancel = undefined;
+    }
+    if (pair) {
+      const window = result.window!;
+      const { windowId, expiresAt } = window;
+      cancel = { action: 'close', windowId };
+      writeOut(
+        io,
+        'Hub: ' + display(result.name) + '\nHub fingerprint: ' + window.fingerprint + '\nWaiting for a Cloud pairing request…\n',
+      );
+      while (!signal.aborted && Date.now() < expiresAt) {
+        const claim = (await request({ action: 'read', windowId })).window?.claim;
+        if (signal.aborted) break;
+        if (!claim) {
+          if (!(await sleep(1000, signal))) break;
+          continue;
+        }
+        writeOut(
+          io,
+          'Device: ' + display(claim.deviceName ?? '') + ' (' + claim.deviceClass + ')\nDevice fingerprint: ' + claim.fingerprint + '\n',
+        );
+        const approve = await approveCloud(io, signal, Math.min(claim.expiresAt, expiresAt));
+        if (signal.aborted) break;
+        await request({ action: 'decide', windowId, sessionId: claim.sessionId, devicePubkey: claim.devicePubkey, approve });
+        cancel = undefined;
+        writeOut(io, approve ? 'Paired.\n' : 'Rejected.\n');
+        return approve ? EXIT_OK : EXIT_ERR;
+      }
+      throw new Error(signal.aborted ? 'cancelled' : 'pairing_expired');
+    }
+    const cloud = result.cloud;
+    if (json) writeOut(io, JSON.stringify(cloud) + '\n');
+    else
+      writeOut(
+        io,
+        [
+          display(cloud.url),
+          cloud.user ? 'Signed in as ' + display(cloud.user.username) : 'Signed out',
+          cloud.published ? 'Published' : 'Unpublished',
+          cloud.connected ? 'Connected' : 'Disconnected',
+          cloud.error ?? '',
+        ]
+          .filter(Boolean)
+          .join('\n') + '\n',
+      );
+    return command.action === 'publish' && !cloud.published ? EXIT_ERR : EXIT_OK;
+  } catch (err) {
+    const unavailable = isHubUnavailableError(err);
+    writeErr(io, unavailable ? 'hub_not_running' : 'cloud_failed', display((err as Error).message));
+    return unavailable ? EXIT_HUB_NOT_RUNNING : EXIT_ERR;
+  } finally {
+    if (cancel) await request(cancel).catch(() => {});
+    if (!io.stdin) for (const name of signals) process.off(name, stop);
   }
 }

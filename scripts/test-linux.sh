@@ -4,10 +4,10 @@
 #   - default: Linux-only unit/extended/integration tests (sys, /proc
 #     sessions, gpupick LD_PRELOAD, display, real Xvfb GUI integration);
 #   - LINUX_TEST_ALL=1: full backend suite with EXTENDED_TESTS=1;
-#   - arguments: forwarded to `bun test` (e.g. features/gui/machine/pick.test.ts).
+#   - arguments: forwarded to `bun test` (e.g. ../plugins/gui/machine/__tests__/pick.test.ts).
 #
 #   make test-linux
-#   scripts/test-linux.sh features/gui/machine/pick.test.ts
+#   scripts/test-linux.sh ../plugins/gui/machine/__tests__/pick.test.ts
 #   LINUX_TEST_ALL=1 scripts/test-linux.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -35,13 +35,21 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/x" "$tmp/stage"
-(cd "$tmp/stage" && bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target="$target" \
-  "$root/e2e/fakes/xclient.ts" --outfile "$tmp/x/e2e-xclient" >/dev/null)
+if command -v bun >/dev/null 2>&1; then
+  (cd "$tmp/stage" && bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target="$target" \
+    "$root/e2e/fakes/xclient.ts" --outfile "$tmp/x/e2e-xclient" >/dev/null)
+else
+  # Keep the compiler in the test image on Docker-only hosts.
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -w /tmp \
+    -v "$root/e2e/fakes:/src:ro" -v "$tmp/x:/out" oven/bun:1.4.5 \
+    bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target="$target" \
+    /src/xclient.ts --outfile /out/e2e-xclient >/dev/null
+fi
 
 image="${SLUG}-linux-test"
 docker build -q --label "${SLUG}.test-linux=1" -t "$image" - >/dev/null <<'EOF'
 FROM oven/bun:1.4.5
-RUN apt-get update && apt-get install -y --no-install-recommends xvfb git openssh-client ca-certificates curl \
+RUN apt-get update && apt-get install -y --no-install-recommends xvfb git openssh-client ca-certificates curl procps ripgrep \
   && rm -rf /var/lib/apt/lists/* \
   && useradd -m tester
 EOF
@@ -53,9 +61,11 @@ if [[ "$(uname -s)" == Linux && "$(id -u)" != 0 ]]; then
   home_env=(-e HOME=/tmp/linux-test-home)
 fi
 
+runner=test
 if [[ $# -gt 0 ]]; then
   tests=("$@")
 elif [[ "${LINUX_TEST_ALL:-}" == 1 ]]; then
+  runner=scripts/test-backend.ts
   tests=()
 else
   tests=(
@@ -63,11 +73,11 @@ else
     machine/sys/dirnames.test.ts
     machine/agents/sessions.test.ts
     machine/termcore/leaks.test.ts
-    features/chat/machine/groups.test.ts
-    features/browser/machine.test.ts
-    features/gui/machine/pick.test.ts
-    features/gui/machine/display.test.ts
-    features/gui/integration.test.ts
+    ../plugins/chat/machine/__tests__/groups.test.ts
+    ../plugins/browser/machine/__tests__/machine.test.ts
+    ../plugins/gui/machine/__tests__/pick.test.ts
+    ../plugins/gui/machine/__tests__/display.test.ts
+    ../plugins/gui/tests/integration/integration.test.ts
   )
 fi
 
@@ -79,4 +89,4 @@ docker run --rm --init --label "${SLUG}.test-linux=1" \
   -e PTY_HOLDER_BIN="/w/dist/native/pty-holder-linux-${parch}" \
   "${home_env[@]+"${home_env[@]}"}" "${user_args[@]}" \
   -w /w/backend "$image" \
-  sh -c 'mkdir -p "${HOME:-/tmp}" && exec bun test "$@"' -- "${tests[@]+"${tests[@]}"}"
+  sh -c 'mkdir -p "${HOME:-/tmp}" && exec bun "$@"' -- "$runner" "${tests[@]+"${tests[@]}"}"

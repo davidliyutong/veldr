@@ -27,13 +27,13 @@ jobs:
           fetch-depth: 0
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          package_json_file: web/package.json
+          package_json_file: renderer/package.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: |
-            web/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
@@ -41,7 +41,7 @@ jobs:
             cloud/pnpm-lock.yaml
             cloud/web/pnpm-lock.yaml
             mobile/pnpm-lock.yaml
-            extensions/*/pnpm-lock.yaml
+            plugins/vscode/bridge/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
@@ -59,6 +59,10 @@ jobs:
           VERSION: ${{ github.ref_name }}
           WITH_WINDOWS: 1
           SKIP_AI_RUNTIME: 1
+      - name: Verify transition release artifacts
+        run: bun backend/scripts/release-verify.ts --check-repo --release-dir dist/release
+      - name: Run the packaged Linux node and terminal
+        run: bash e2e/machines/payloads/machine-node/archive.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archives
@@ -76,8 +80,8 @@ jobs:
         with:
           name: ui
           path: |
-            web/dist
-            !web/dist/**/*.map
+            renderer/dist
+            !renderer/dist/**/*.map
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -121,6 +125,10 @@ jobs:
           cache-dependency-path: |
             backend/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ matrix.platform == 'mac' }}
+        with:
+          bun-version: 1.4.5
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: archives
@@ -156,6 +164,22 @@ jobs:
           APPLE_ID: ${{ matrix.platform == 'mac' && secrets.MACOS_NOTARY_APPLE_ID || '' }}
           APPLE_TEAM_ID: ${{ matrix.platform == 'mac' && secrets.MACOS_NOTARY_TEAM_ID || '' }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.platform == 'mac' && secrets.MACOS_NOTARY_PASSWORD || '' }}
+      - name: Verify macOS signing and notarization
+        if: ${{ matrix.platform == 'mac' }}
+        env:
+          HAS_SIGN: ${{ secrets.MACOS_SIGN_CERTIFICATE != '' }}
+          HAS_NOTARY: ${{ secrets.MACOS_NOTARY_APPLE_ID != '' }}
+        run: |
+          name=$(sed -n "s/^export const NAME = '\(.*\)';$/\1/p" backend/shared/lib/brand.ts)
+          app="dist/desktop/mac$([[ "$ARCH" == x64 ]] || echo "-$ARCH")/$name.app"
+          args=(--macos-target "$app")
+          if [[ "$HAS_SIGN" == "true" ]]; then
+            args+=(--require-developer-id)
+            if [[ "$HAS_NOTARY" == "true" ]]; then
+              args+=(--require-notarized)
+            fi
+          fi
+          bun backend/scripts/release-verify.ts "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
@@ -176,6 +200,9 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: archives
@@ -199,10 +226,14 @@ jobs:
                 "${slug}-ai-runtime-"*.tar.gz) continue ;;
               esac
               n=${a%.tar.gz}
-              echo "$(tar -xzf "$a" -O "$n/$slug" | shasum -a 256 | cut -d' ' -f1)  $n/$slug"
+              for member in "$slug" "$slug-rtc"; do
+                echo "$(tar -xzf "$a" -O "$n/$member" | shasum -a 256 | cut -d' ' -f1)  $n/$member"
+              done
             done
           } > SHA256SUMS
           cat SHA256SUMS
+      - name: Verify release artifacts
+        run: bun backend/scripts/release-verify.ts --release-dir dist/release --expect-desktop
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: ${{ !github.event.repository.private }}
         with:

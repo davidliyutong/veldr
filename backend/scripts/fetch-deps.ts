@@ -1,7 +1,5 @@
-// Fetches and verifies the pinned native submodule releases (deps.ts) into
-// dist/deps/ and web/src/vt/ (the helpers built from native/ are not
-// fetched: native/build.sh builds them, backend/scripts/native.ts checks them):
-//   - vt:         web/src/vt/{ghostty-vt.wasm,LICENSE}
+// Stages the pinned terminal module and verifies upstream release archives.
+//   - vt:         packages/terminal/src/vt/ghostty-vt.wasm
 //   - encoder:    dist/deps/encoder/encoder-linux-{amd64,arm64}{,-musl}.gz
 //                 dist/deps/licenses/encoder/*
 //   - ai-runtime: dist/deps/ai-runtime/<platform>/* (plus .staged-<platform>.json beside it)
@@ -11,84 +9,40 @@
 //   bun backend/scripts/fetch-deps.ts [--only vt,encoder,ai-runtime] [--platform <plat|host|all>] [--archives-only]
 //   bun backend/scripts/fetch-deps.ts --check
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import {
-  chmodSync,
-  closeSync,
-  copyFileSync,
-  existsSync,
-  linkSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
+import { parseCsvList } from '../../scripts/lib/runner-utils.ts';
 import { detectHostAiRuntimePlatform } from '../shared/ai-runtime/manifest.ts';
 import { sha256File } from '../shared/host/checksum.ts';
 import { SLUG } from '../shared/lib/brand.ts';
 import {
   ALL_SUBMODULES,
+  VT_SHA256,
   ENCODER_LICENSES,
   ENCODER_PLATFORMS,
   MAX_AI_RUNTIME_ARCHIVE,
   MAX_DEP_ARCHIVE,
   MAX_DEP_BINARY,
   MAX_DEP_LICENSE,
-  depUrlOf,
   type AiRuntimePlatform,
   type SubmoduleKind,
   type SubmoduleRelease,
 } from './deps.ts';
+import { pinnedArchive, readArchive, type DownloadTransport } from './download.ts';
 import type { Artifact } from './hcdist.ts';
+import { linkOrCopyAtomic, runScriptMain, sha256Hex, writeFileAtomic } from './script-utils.ts';
 
 const REPO = join(import.meta.dir, '..', '..');
 export const DEPS_DIR = join(REPO, 'dist', 'deps');
 const CACHE_DIR = join(DEPS_DIR, 'cache');
 
-export const CORE_SUBMODULES = ['vt', 'encoder'] as const;
-type CoreSubmoduleKind = (typeof CORE_SUBMODULES)[number];
-
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+const CORE_DEPS = ['vt', 'encoder'] as const;
+type Dependency = SubmoduleKind | 'vt';
 
 /** Streams a regular file from disk into SHA-256 without buffering large archives in RAM. */
 export { sha256File };
-
-function writeAtomic(path: string, data: Uint8Array, mode = 0o644): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, data, { mode });
-    chmodSync(tmp, mode);
-    renameSync(tmp, path);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
-
-function linkOrCopyAtomic(src: string, dest: string): void {
-  mkdirSync(dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    try {
-      linkSync(src, tmp);
-    } catch {
-      copyFileSync(src, tmp);
-    }
-    renameSync(tmp, dest);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
 
 /** Returns the pinned AI runtime platform key for this host, or undefined if unsupported. */
 export function hostAiRuntimePlatform(
@@ -106,7 +60,7 @@ export function resolveAiRuntimePlatforms(
   opts: { explicit?: boolean; hostPlatform?: NodeJS.Platform; hostArch?: string } = {},
 ): string[] {
   const available = Object.keys(rel.artifacts);
-  if (Array.isArray(spec)) {
+  if (spec !== undefined && typeof spec !== 'string') {
     for (const p of spec) {
       if (!(p in rel.artifacts)) throw new Error(`unknown ai-runtime platform "${p}" (expected ${available.join(', ')})`);
     }
@@ -126,10 +80,7 @@ export function resolveAiRuntimePlatforms(
     return [host];
   }
   if (raw === 'all') return available;
-  const items = raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const items = parseCsvList(raw);
   if (items.length === 0) return resolveAiRuntimePlatforms('host', rel, opts);
   const out: string[] = [];
   for (const p of items) {
@@ -145,73 +96,23 @@ export function resolveAiRuntimePlatforms(
   return out;
 }
 
-/** Streams a submodule release archive directly to disk while computing its
- * SHA-256 and enforcing maxBytes; never buffers the whole archive in memory. */
-export async function fetchDepArchiveToFile(
-  rel: SubmoduleRelease,
+/** Core submodules fit in memory for extraction, AI runtime archives stay on disk. */
+export function fetchDepArchiveToFile(
+  release: SubmoduleRelease,
   a: Artifact,
-  opts: {
-    cacheDir?: string;
-    maxBytes?: number;
-    timeoutMs?: number;
-    fetchFn?: typeof fetch;
-  } = {},
+  opts: { cacheDir?: string; maxBytes?: number; timeoutMs?: number; transport?: DownloadTransport } = {},
 ): Promise<string> {
-  const cacheDir = opts.cacheDir ?? CACHE_DIR;
-  const maxBytes = opts.maxBytes ?? MAX_DEP_ARCHIVE;
-  const timeoutMs = opts.timeoutMs ?? 15 * 60_000;
-  const fetchFn = opts.fetchFn ?? fetch;
-  const path = join(cacheDir, `${rel.repo}-v${rel.version}-${a.name}`);
-  if (existsSync(path)) {
-    if ((await sha256File(path)) === a.sha256) return path;
-  }
-  mkdirSync(cacheDir, { recursive: true });
-  const url = depUrlOf(rel, a);
-  const res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
-  if (!res.ok || !res.body) throw new Error(`GET ${url}: ${res.status} ${res.statusText}`);
-  const cl = Number(res.headers.get('content-length') ?? '');
-  if (Number.isFinite(cl) && cl > maxBytes) {
-    await res.body.cancel().catch(() => {});
-    throw new Error(`GET ${url}: more than ${maxBytes} bytes`);
-  }
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  const hash = createHash('sha256');
-  let fd: number | undefined = openSync(tmp, 'w', 0o644);
-  let n = 0;
-  try {
-    for await (const rawChunk of res.body) {
-      const chunk = rawChunk instanceof Uint8Array ? rawChunk : Buffer.from(rawChunk);
-      n += chunk.byteLength;
-      if (n > maxBytes) throw new Error(`GET ${url}: more than ${maxBytes} bytes`);
-      hash.update(chunk);
-      let off = 0;
-      while (off < chunk.byteLength) {
-        off += writeSync(fd, chunk, off, chunk.byteLength - off);
-      }
-    }
-    closeSync(fd);
-    fd = undefined;
-    const got = hash.digest('hex');
-    if (got !== a.sha256) throw new Error(`${a.name}: sha256 ${got} does not match the pinned ${a.sha256}`);
-    chmodSync(tmp, 0o644);
-    renameSync(tmp, path);
-    return path;
-  } catch (err) {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // already closed
-      }
-    }
-    rmSync(tmp, { force: true });
-    throw err;
-  }
+  return pinnedArchive(a, {
+    release,
+    cacheDir: opts.cacheDir ?? CACHE_DIR,
+    maxBytes: opts.maxBytes ?? MAX_DEP_ARCHIVE,
+    timeoutMs: opts.timeoutMs ?? 15 * 60_000,
+    transport: opts.transport,
+  });
 }
 
-async function fetchDepArchive(rel: SubmoduleRelease, a: Artifact, cacheDir = CACHE_DIR, fetchFn?: typeof fetch): Promise<Buffer> {
-  const path = await fetchDepArchiveToFile(rel, a, { cacheDir, maxBytes: MAX_DEP_ARCHIVE, timeoutMs: 5 * 60_000, fetchFn });
-  return readFileSync(path);
+async function fetchDepArchive(rel: SubmoduleRelease, a: Artifact, cacheDir: string, transport?: DownloadTransport): Promise<Buffer> {
+  return readArchive(await fetchDepArchiveToFile(rel, a, { cacheDir, timeoutMs: 5 * 60_000, transport }), MAX_DEP_ARCHIVE);
 }
 
 /** Validates an archive member path before extraction. */
@@ -277,18 +178,6 @@ function unpackArchiveToDir(archivePath: string, destDir: string): void {
       return;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
-    if (process.platform === 'win32') {
-      execFileSync(
-        'powershell',
-        [
-          '-NoProfile',
-          '-Command',
-          `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${destDir.replaceAll("'", "''")}' -Force`,
-        ],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
-      );
-      return;
     }
     execFileSync('python3', ['-c', 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])', archivePath, destDir], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -356,32 +245,14 @@ interface AiRuntimeStamp {
   symlinks: Record<string, string>;
 }
 
-function pinMap(
-  kinds: readonly CoreSubmoduleKind[],
-  submodules: Record<SubmoduleKind, SubmoduleRelease> = ALL_SUBMODULES,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const k of kinds) {
-    const rel = submodules[k];
-    for (const [plat, a] of Object.entries(rel.artifacts)) out[`${k}:${plat}`] = `${rel.version}:${a.sha256}`;
-  }
-  return out;
-}
-
-function stampValid(
-  stampPath: string,
-  kinds: readonly CoreSubmoduleKind[],
-  repoRoot: string,
-  submodules: Record<SubmoduleKind, SubmoduleRelease> = ALL_SUBMODULES,
-): boolean {
+function encoderStampValid(stampPath: string, repoRoot: string, pins: Stamp['pins']): boolean {
   if (!existsSync(stampPath)) return false;
   try {
     const stamp = JSON.parse(readFileSync(stampPath, 'utf8')) as Stamp;
-    const wantPins = pinMap(kinds, submodules);
-    for (const [k, v] of Object.entries(wantPins)) if (stamp.pins?.[k] !== v) return false;
+    for (const [k, v] of Object.entries(pins)) if (stamp.pins?.[k] !== v) return false;
     for (const [relPath, wantHash] of Object.entries(stamp.files ?? {})) {
       const full = join(repoRoot, relPath);
-      if (!existsSync(full) || sha256(readFileSync(full)) !== wantHash) return false;
+      if (!existsSync(full) || sha256Hex(readFileSync(full)) !== wantHash) return false;
     }
     return Object.keys(stamp.files ?? {}).length > 0;
   } catch {
@@ -423,7 +294,7 @@ export async function stageAiRuntime(
     quiet?: boolean;
     submodules?: Record<SubmoduleKind, SubmoduleRelease>;
     archivesOnly?: boolean;
-    fetchFn?: typeof fetch;
+    transport?: DownloadTransport;
     maxBytes?: number;
   } = {},
 ): Promise<void> {
@@ -441,25 +312,21 @@ export async function stageAiRuntime(
     if (!a) throw new Error(`unknown ai-runtime platform "${plat}"`);
     const ext = plat.startsWith('windows-') ? 'zip' : 'tar.gz';
 
+    const archiveDest = join(archivesDir, `${SLUG}-ai-runtime-${plat}.${ext}`);
     if (opts.archivesOnly) {
-      const archiveDest = join(archivesDir, `${SLUG}-ai-runtime-${plat}.${ext}`);
       if (existsSync(archiveDest) && (await sha256File(archiveDest)) === a.sha256) continue;
-      const cached = await fetchDepArchiveToFile(rel, a, {
-        cacheDir,
-        maxBytes: opts.maxBytes ?? MAX_AI_RUNTIME_ARCHIVE,
-        fetchFn: opts.fetchFn,
-      });
+    } else if (await verifyStagedAiRuntimeDir(aiDir, plat, rel, a)) continue;
+
+    const cached = await fetchDepArchiveToFile(rel, a, {
+      cacheDir,
+      maxBytes: opts.maxBytes ?? MAX_AI_RUNTIME_ARCHIVE,
+      transport: opts.transport,
+    });
+    if (opts.archivesOnly) {
       linkOrCopyAtomic(cached, archiveDest);
       if (!opts.quiet) console.log(`    ${rel.repo} ${rel.version} ${plat} (verified archive)`);
       continue;
     }
-
-    if (await verifyStagedAiRuntimeDir(aiDir, plat, rel, a)) continue;
-    const cached = await fetchDepArchiveToFile(rel, a, {
-      cacheDir,
-      maxBytes: opts.maxBytes ?? MAX_AI_RUNTIME_ARCHIVE,
-      fetchFn: opts.fetchFn,
-    });
 
     const entries = listArchiveEntries(cached);
     for (const e of entries) assertSafeArchiveEntry(e, a.name);
@@ -493,7 +360,7 @@ export async function stageAiRuntime(
         files: walked.files,
         symlinks: walked.symlinks,
       };
-      writeAtomic(join(aiDir, `.staged-${plat}.json`), Buffer.from(JSON.stringify(stamp, null, 2) + '\n'));
+      writeFileAtomic(join(aiDir, `.staged-${plat}.json`), Buffer.from(JSON.stringify(stamp, null, 2) + '\n'));
       if (!opts.quiet) {
         console.log(`    ${rel.repo} ${rel.version} ${plat} (verified, ${Object.keys(walked.files).length} files)`);
       }
@@ -503,8 +370,36 @@ export async function stageAiRuntime(
   }
 }
 
+const VT_WASM = 'ghostty-vt.wasm';
+const stagedVt = (root: string) => join(root, 'packages', 'terminal', 'src', 'vt', VT_WASM);
+
+function checkVt(root: string): void {
+  const path = stagedVt(root);
+  if (!existsSync(path)) throw new Error(path + " is missing; run 'make deps'");
+  if (sha256Hex(readFileSync(path)) !== VT_SHA256) throw new Error(path + " does not match pinned Ghostty; run 'make deps'");
+}
+
+function stageVt(root: string): void {
+  const dest = stagedVt(root);
+  if (existsSync(dest) && sha256Hex(readFileSync(dest)) === VT_SHA256) return;
+  // CI builds once with the other helpers. A fresh checkout can build the
+  // module alone. Check the same pinned digest before staging either one.
+  const built = join(root, 'dist', 'native', VT_WASM);
+  let data = existsSync(built) ? readFileSync(built) : undefined;
+  if (!data || sha256Hex(data) !== VT_SHA256) {
+    const prefix = execFileSync('bash', ['native/scripts/vt.sh', 'wasm32-freestanding'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    }).trim();
+    data = readFileSync(join(prefix, 'bin', VT_WASM));
+  }
+  if (sha256Hex(data) !== VT_SHA256) throw new Error('unexpected Ghostty build digest ' + sha256Hex(data));
+  writeFileAtomic(dest, data);
+}
+
 export async function stageDeps(
-  kinds: readonly SubmoduleKind[] = [...CORE_SUBMODULES],
+  kinds: readonly Dependency[] = CORE_DEPS,
   opts: {
     repoRoot?: string;
     quiet?: boolean;
@@ -512,67 +407,50 @@ export async function stageDeps(
     aiRuntimePlatforms?: string | readonly string[];
     explicitAiRuntime?: boolean;
     archivesOnly?: boolean;
-    fetchFn?: typeof fetch;
+    transport?: DownloadTransport;
   } = {},
 ): Promise<void> {
   const root = opts.repoRoot ?? REPO;
   const submodules = opts.submodules ?? ALL_SUBMODULES;
-  const coreKinds = kinds.filter((k): k is CoreSubmoduleKind => k !== 'ai-runtime');
-  const wantsAiRuntime = kinds.includes('ai-runtime');
-
-  if (coreKinds.length > 0) {
-    const vt = submodules.vt;
+  if (kinds.includes('vt')) stageVt(root);
+  if (kinds.includes('encoder')) {
     const encoder = submodules.encoder;
     const depsDir = join(root, 'dist', 'deps');
     const cacheDir = join(depsDir, 'cache');
-    const vtDir = join(root, 'web', 'src', 'vt');
-    const stampPath = join(depsDir, `.staged-${coreKinds.slice().sort().join('_')}.json`);
+    const stampPath = join(depsDir, '.staged-encoder.json');
+    const pins: Stamp['pins'] = {};
+    for (const [plat, artifact] of Object.entries(encoder.artifacts)) pins[`encoder:${plat}`] = `${encoder.version}:${artifact.sha256}`;
 
-    if (!stampValid(stampPath, coreKinds, root, submodules)) {
+    if (!encoderStampValid(stampPath, root, pins)) {
       const { extract } = await import('./fetch-hc.ts');
       const recordedFiles: Record<string, string> = {};
       const record = (absPath: string, data: Uint8Array, mode = 0o644) => {
-        writeAtomic(absPath, data, mode);
+        writeFileAtomic(absPath, data, mode);
         const rel = absPath.slice(root.length + 1).replaceAll('\\', '/');
-        recordedFiles[rel] = sha256(data);
+        recordedFiles[rel] = sha256Hex(data);
       };
 
-      for (const kind of coreKinds) {
-        if (kind === 'vt') {
-          const a = vt.artifacts.wasm!;
-          const archive = await fetchDepArchive(vt, a, cacheDir, opts.fetchFn);
-          const wasm = await extract(a, archive, 'ghostty-vt.wasm', MAX_DEP_BINARY);
-          const lic = await extract(a, archive, 'LICENSE', MAX_DEP_LICENSE);
-          record(join(vtDir, 'ghostty-vt.wasm'), wasm);
-          record(join(vtDir, 'LICENSE'), lic);
-          if (!opts.quiet) console.log(`    ${vt.repo} ${vt.version} (verified, ${Math.floor(wasm.length / 1000)} kB wasm)`);
-        } else if (kind === 'encoder') {
-          for (const [i, key] of ENCODER_PLATFORMS.entries()) {
-            const a = encoder.artifacts[key];
-            if (!a) throw new Error(`${encoder.repo} ${encoder.version}: no archive pinned for ${key}`);
-            const archive = await fetchDepArchive(encoder, a, cacheDir, opts.fetchFn);
-            const bin = await extract(a, archive, 'encoder', MAX_DEP_BINARY);
-            const gz = gzipSync(bin, { level: 9 });
-            record(join(depsDir, 'encoder', `encoder-${key}.gz`), gz);
-            if (i === 0) {
-              for (const name of ENCODER_LICENSES) {
-                const text = await extract(a, archive, name, MAX_DEP_LICENSE);
-                record(join(depsDir, 'licenses', 'encoder', name), text);
-              }
-            }
-            if (!opts.quiet) console.log(`    ${encoder.repo} ${encoder.version} ${key} (verified, ${Math.floor(gz.length / 1000)} kB gz)`);
+      for (const [i, key] of ENCODER_PLATFORMS.entries()) {
+        const a = encoder.artifacts[key];
+        if (!a) throw new Error(`${encoder.repo} ${encoder.version}: no archive pinned for ${key}`);
+        const archive = await fetchDepArchive(encoder, a, cacheDir, opts.transport);
+        const bin = await extract(a, archive, 'encoder', MAX_DEP_BINARY);
+        const gz = gzipSync(bin, { level: 9 });
+        record(join(depsDir, 'encoder', `encoder-${key}.gz`), gz);
+        if (i === 0) {
+          for (const name of ENCODER_LICENSES) {
+            const text = await extract(a, archive, name, MAX_DEP_LICENSE);
+            record(join(depsDir, 'licenses', 'encoder', name), text);
           }
         }
+        if (!opts.quiet) console.log(`    ${encoder.repo} ${encoder.version} ${key} (verified, ${Math.floor(gz.length / 1000)} kB gz)`);
       }
 
-      writeAtomic(
-        stampPath,
-        Buffer.from(JSON.stringify({ pins: pinMap(coreKinds, submodules), files: recordedFiles } satisfies Stamp, null, 2) + '\n'),
-      );
+      writeFileAtomic(stampPath, Buffer.from(JSON.stringify({ pins, files: recordedFiles } satisfies Stamp, null, 2) + '\n'));
     }
   }
 
-  if (wantsAiRuntime) {
+  if (kinds.includes('ai-runtime')) {
     const platforms = resolveAiRuntimePlatforms(opts.aiRuntimePlatforms, submodules['ai-runtime'], {
       explicit: opts.explicitAiRuntime ?? true,
     });
@@ -581,7 +459,7 @@ export async function stageDeps(
       quiet: opts.quiet,
       submodules,
       archivesOnly: opts.archivesOnly,
-      fetchFn: opts.fetchFn,
+      transport: opts.transport,
     });
   }
 }
@@ -589,16 +467,12 @@ export async function stageDeps(
 /** Verifies pinned manifest definitions and ensures the staged vt Wasm and
  * any staged AI runtime directories/archives match their pinned submodule
  * releases. */
-export async function checkDeps(
-  opts: { repoRoot?: string; submodules?: Record<SubmoduleKind, SubmoduleRelease>; fetchFn?: typeof fetch } = {},
-): Promise<void> {
+export async function checkDeps(opts: { repoRoot?: string; submodules?: Record<SubmoduleKind, SubmoduleRelease> } = {}): Promise<void> {
   const root = opts.repoRoot ?? REPO;
   const submodules = opts.submodules ?? ALL_SUBMODULES;
-  const vt = submodules.vt;
   const aiRuntime = submodules['ai-runtime'];
   const depsDir = join(root, 'dist', 'deps');
-  const cacheDir = join(depsDir, 'cache');
-  const vtDir = join(root, 'web', 'src', 'vt');
+  checkVt(root);
 
   const hex64 = /^[0-9a-f]{64}$/;
   for (const [kind, rel] of Object.entries(submodules)) {
@@ -606,24 +480,6 @@ export async function checkDeps(
     for (const [plat, a] of Object.entries(rel.artifacts)) {
       if (!hex64.test(a.sha256)) throw new Error(`deps.ts: ${kind} ${plat} has invalid sha256 "${a.sha256}"`);
     }
-  }
-
-  const { extract } = await import('./fetch-hc.ts');
-  const requireFile = (fullPath: string, label: string): Buffer => {
-    if (!existsSync(fullPath)) {
-      throw new Error(`${label} is missing; run 'make deps' or 'bun backend/scripts/fetch-deps.ts'`);
-    }
-    return readFileSync(fullPath);
-  };
-
-  const wasmBuf = requireFile(join(vtDir, 'ghostty-vt.wasm'), 'web/src/vt/ghostty-vt.wasm');
-  const licBuf = requireFile(join(vtDir, 'LICENSE'), 'web/src/vt/LICENSE');
-  const vtArt = vt.artifacts.wasm!;
-  const vtArchive = await fetchDepArchive(vt, vtArt, cacheDir, opts.fetchFn);
-  const wantWasm = await extract(vtArt, vtArchive, 'ghostty-vt.wasm', MAX_DEP_BINARY);
-  const wantLic = await extract(vtArt, vtArchive, 'LICENSE', MAX_DEP_LICENSE);
-  if (sha256(wasmBuf) !== sha256(wantWasm) || sha256(licBuf) !== sha256(wantLic)) {
-    throw new Error(`web/src/vt/ghostty-vt.wasm does not match pinned ${vt.repo} v${vt.version}; run 'make deps'`);
   }
 
   // Verify any staged AI runtime platform directories on disk without forcing
@@ -669,23 +525,20 @@ if (import.meta.main) {
       check: { type: 'boolean', default: false },
     },
   });
-  try {
+  await runScriptMain(async () => {
     if (o.check) {
       await checkDeps();
     } else {
       const explicitOnly = o.only.trim().length > 0;
       const skipAi = process.env.SKIP_AI_RUNTIME === '1';
-      const kinds: SubmoduleKind[] = explicitOnly
-        ? (o.only
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean) as SubmoduleKind[])
+      const kinds: Dependency[] = explicitOnly
+        ? (parseCsvList(o.only) as Dependency[])
         : skipAi
-          ? [...CORE_SUBMODULES]
-          : [...CORE_SUBMODULES, 'ai-runtime'];
+          ? [...CORE_DEPS]
+          : [...CORE_DEPS, 'ai-runtime'];
       for (const k of kinds) {
-        if (!(k in ALL_SUBMODULES)) {
-          throw new Error(`unknown submodule "${k}" (expected ${Object.keys(ALL_SUBMODULES).join(', ')})`);
+        if (k !== 'vt' && !(k in ALL_SUBMODULES)) {
+          throw new Error(`unknown submodule "${k}" (expected vt, ${Object.keys(ALL_SUBMODULES).join(', ')})`);
         }
       }
       await stageDeps(kinds, {
@@ -694,8 +547,5 @@ if (import.meta.main) {
         archivesOnly: o['archives-only'],
       });
     }
-  } catch (e) {
-    console.error((e as Error).message);
-    process.exit(1);
-  }
+  });
 }

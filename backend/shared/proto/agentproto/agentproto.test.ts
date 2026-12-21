@@ -32,12 +32,9 @@ import {
   readBody,
   readGUI,
   readLine,
-  validHistoryAdopt,
-  validHistoryTerminal,
   writeGUI,
   type DetectEvent,
   type Header,
-  type HistoryEntry,
   type Reply,
   type SessionUsage,
   type TranscriptEvent,
@@ -157,7 +154,7 @@ describe('proto', () => {
     expect(JSON.stringify(ev)).toBe('{"terminal":"t1","agent":"claude","status":"idle"}');
     expect(JSON.stringify({ op: Op.Detect } satisfies Header)).toBe('{"op":"detect"}');
     expect(JSON.stringify({ op: Op.Detect, sessions: true } satisfies Header)).toBe('{"op":"detect","sessions":true}');
-    expect(Object.values(SessionFrom)).toEqual(['argv', 'pid', 'fd', 'start', 'hook', 'guess', 'ambiguous', 'recent', 'user']);
+    expect(Object.values(SessionFrom)).toEqual(['argv', 'pid', 'fd', 'start', 'hook', 'guess', 'ambiguous', 'recent', 'user', 'text']);
     const amb: DetectEvent = { terminal: 't1', agent: 'claude', status: 'idle', session_status: 'ambiguous' };
     expect(JSON.stringify(amb)).toBe('{"terminal":"t1","agent":"claude","status":"idle","session_status":"ambiguous"}');
     const declined: DetectEvent = { terminal: 't1', agent: 'codex', status: 'idle', session_status: 'declined' };
@@ -192,51 +189,6 @@ describe('hidden', () => {
       ['', '', false],
     ];
     for (const [name, value, want] of cases) expect(hidden(name, value)).toBe(want);
-  });
-});
-
-describe('history', () => {
-  test('restored only when set', () => {
-    const e: HistoryEntry = { terminal: 't1', pid: 7, at: 1, lines: 0, bytes: 0, cols: 0, rows: 0 };
-    expect(JSON.stringify(e)).not.toContain('restored');
-    expect(JSON.parse(JSON.stringify({ ...e, restored: true }))).toMatchObject({ restored: true, pid: 7 });
-  });
-
-  test('terminal addresses', () => {
-    const cases: Record<string, boolean> = {
-      t1: true,
-      T: true,
-      '7': true,
-      't-1_x': true,
-      a_: true,
-      ['a'.repeat(64)]: true,
-      '': false,
-      '-a': false,
-      _a: false,
-      '.a': false,
-      'a.b': false,
-      't1.prev': false,
-      '..': false,
-      'a/b': false,
-      'a b': false,
-      'a\n': false,
-      '\x00': false,
-      é: false,
-      ['a'.repeat(65)]: false,
-    };
-    for (const [s, ok] of Object.entries(cases)) expect([s, validHistoryTerminal(s)]).toEqual([s, ok]);
-  });
-
-  test('adopt', () => {
-    expect(validHistoryAdopt({ from: 't1', to: 't2' })).toBe(true);
-    for (const p of [
-      { from: 't1', to: 't1' },
-      { from: '', to: 't2' },
-      { from: 't1', to: '' },
-      { from: '../t1', to: 't2' },
-      { from: 't1', to: 't2.prev' },
-    ])
-      expect(validHistoryAdopt(p)).toBe(false);
   });
 });
 

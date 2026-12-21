@@ -13,7 +13,6 @@
   "ops": [],
   "changed": false,
   "expected": {
-    "version": 2,
     "workspaces": [
       {
         "id": "default",

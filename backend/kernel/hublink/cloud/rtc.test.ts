@@ -6,7 +6,7 @@ import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import type { RtcConnectionStateEvent, RtcOpenInfo, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import { waitFor } from '../../testing.ts';
 import type { HublinkServer } from '../server.ts';
-import type { CloudHttpClient } from './http.ts';
+import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import { CloudRtcBridge } from './rtc.ts';
 import type { CloudRtcHelper } from './types.ts';
 
@@ -50,7 +50,7 @@ function fakeHelper() {
         onIceCandidate() {},
         onStateChange: (fn) => void states.add(fn),
         onIceRestart() {},
-        onMediaReady() {},
+        onError: () => () => {},
         close(reason = 'closed') {
           if (closed.length > 0) return;
           closed.push(reason);
@@ -61,7 +61,7 @@ function fakeHelper() {
       peers.push({
         transport,
         closed,
-        open: () => open({ maxMessage: server.maxMessage, lanes: ['control', 'events', 'bulk'], media: false }),
+        open: () => open({ maxMessage: server.maxMessage, lanes: ['control', 'events', 'bulk'] }),
         state: (connectionState) => {
           for (const fn of states) fn({ connectionState, iceConnectionState: connectionState, iceGatheringState: 'complete' });
         },

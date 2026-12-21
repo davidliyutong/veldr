@@ -1,6 +1,6 @@
 // Command quic-helper is the standalone pure-Go (CGO_ENABLED=0) QUIC transport
 // helper using github.com/quic-go/quic-go for high-performance Hub <-> Node
-// connections over UDP (RFC 9000/9001/9221).
+// connections over UDP (RFC 9000/9001).
 //
 // It communicates exclusively over length-prefixed binary stdio frames and writes
 // all diagnostics strictly to stderr.

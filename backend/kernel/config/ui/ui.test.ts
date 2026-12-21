@@ -70,11 +70,11 @@ describe('ui settings', () => {
   });
 
   // The tokens read from spec/tokens.json are the values backend/scripts/tokens.ts
-  // wrote into the web UI's CSS (web/src/tokens.css): the terminal's colors
+  // wrote into the web UI's CSS (packages/ui/src/tokens.css): the terminal's colors
   // of the dark (:root) and the light theme, and the color themes, the
   // default first (the only one without a selector of its own).
   test('tokens as tokens.css has them', () => {
-    const css = readFileSync(join(REPO_ROOT, 'web/src/tokens.css'), 'utf8');
+    const css = readFileSync(join(REPO_ROOT, 'packages/ui/src/tokens.css'), 'utf8');
     const block = (selector: string) => {
       const start = css.indexOf(`${selector} {\n`);
       expect(start, selector).toBeGreaterThanOrEqual(0);

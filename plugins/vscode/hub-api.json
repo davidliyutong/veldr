@@ -1,0 +1,74 @@
+{
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/api/m/:id/bridge",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/code/start",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/code/status",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/code/stop",
+      "kind": "http"
+    },
+    {
+      "method": "ALL",
+      "path": "/m/:id/code",
+      "kind": "proxy"
+    },
+    {
+      "method": "ALL",
+      "path": "/m/:id/code/*",
+      "kind": "proxy"
+    }
+  ],
+  "proxies": [
+    {
+      "method": "ALL",
+      "path": "/m/:id/code",
+      "kind": "proxy"
+    },
+    {
+      "method": "ALL",
+      "path": "/m/:id/code/*",
+      "kind": "proxy"
+    }
+  ],
+  "wsEvents": {
+    "in": [
+      "theme"
+    ],
+    "out": [
+      "bridge.close",
+      "bridge.download",
+      "bridge.focus",
+      "bridge.leave",
+      "bridge.send"
+    ]
+  },
+  "errorCodes": [
+    "bad_request",
+    "code_server_unavailable",
+    "command_failed",
+    "no_window",
+    "plugin_disabled",
+    "port_proxy_disabled",
+    "refused",
+    "starting",
+    "timeout",
+    "transport",
+    "unavailable",
+    "upgrade_required"
+  ],
+  "capabilities": [],
+  "protocols": {}
+}

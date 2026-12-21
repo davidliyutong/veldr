@@ -103,9 +103,8 @@ describe('settings', () => {
       { sections: [{ id: 'a', order: 2 }] },
     ];
     for (const m of bad) expect(() => new Settings('', { modules: [MODULE, m] }), JSON.stringify(m)).toThrow();
-    // UI-owned settings must have scope 'app'; machine-overridable settings belong to backend.
+    // @ts-expect-error Machine overrides belong to the backend, even for untyped callers.
     expect(() => bool({ owner: 'ui', default: true, scope: 'machine', section: 'a' })).toThrow(/scope 'app'/);
-    expect(() => bool({ owner: 'ui', default: true, scope: 'remote-machine', section: 'a' })).toThrow(/scope 'app'/);
     expect(() => bool({ owner: 'other' as 'ui', default: true, section: 'a' })).toThrow(/invalid owner/);
     expect(
       () =>
@@ -114,6 +113,7 @@ describe('settings', () => {
             MODULE,
             {
               settings: {
+                // @ts-expect-error An untyped module can bypass the setting helpers.
                 'a.badOwner': { ...MODULE.settings['b.on'], owner: 'ui' },
               },
             },
@@ -547,7 +547,7 @@ describe('settings', () => {
   test('machine entries', () => {
     const { s, path } = newStore(`{"[machine:m1]": 5, "[machine:m2]": null, "[machine:]": {}}`);
     expect(s.state().problems).toEqual([
-      { key: '[machine:]', code: 'unknown' },
+      { key: '[machine:]', code: 'unknown', token: expect.any(String) },
       { key: '[machine:m1]', code: 'invalid', detail: 'must be an object of settings' },
     ]);
     expect(codeOf(() => s.set('b.on', 'm1', false))).toBe('file');
@@ -686,4 +686,38 @@ describe('settings', () => {
     expect(s.get('a.size')).toBe(14);
     chmodSync(path, 0o600);
   });
+});
+
+test('module changes preserve disk text, revalidate overrides and flags and invalidate unknown cleanup consent', () => {
+  const path = join(tempDir(), 'settings.json');
+  const source = '{// keep\n"b.on":false,"[machine:box]":{"b.on":true},"a.mode":"x"}';
+  writeFileSync(path, source, { mode: 0o600 });
+  const store = new Settings(path, { flags: { mode: 'y' } });
+  store.load();
+  const tokens = () => store.state().problems.flatMap((p) => (p.code === 'unknown' ? [p.token] : []));
+  const initial = tokens();
+  expect(store.definitions()).toEqual([]);
+  const module = defineModule({
+    sections: MODULE.sections,
+    settings: { 'b.on': MODULE.settings['b.on'], 'a.mode': MODULE.settings['a.mode'] },
+  });
+  // Another writer can edit this key while its previous owner drains.
+  const updated = '{// keep\n"b.on":true,"[machine:box]":{"b.on":false},"a.mode":"x"}';
+  writeFileSync(path, updated);
+  const registration = store.register([module]);
+  expect(store.defsRev('backend')).toBe(1);
+  expect(store.defsRev('ui')).toBe(0);
+  expect(store.state().values['b.on']).toMatchObject({ value: true, machines: { box: false } });
+  expect(store.state().values['a.mode']).toMatchObject({ value: 'y', locked: true });
+  const defs = store.definitions();
+  expect(() => store.register([MODULE])).toThrow();
+  expect(store.definitions()).toEqual(defs);
+  expect(store.defsRev('backend')).toBe(1);
+  registration.dispose();
+  registration.dispose();
+  expect(store.defsRev('backend')).toBe(2);
+  expect(store.definitions()).toEqual([]);
+  expect(tokens()).toHaveLength(initial.length);
+  expect(failOf(() => store.removeUnknown(initial)).code).toBe('conflict');
+  expect(readFileSync(path, 'utf8')).toBe(updated);
 });

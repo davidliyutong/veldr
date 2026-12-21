@@ -15,43 +15,45 @@ export {
   AEAD_KEY_LEN,
   AEAD_NONCE_LEN,
   AEAD_TAG_LEN,
+  CryptoError,
   DH_LEN,
   HASH_LEN,
-  NoiseCryptoError,
-  blake2s256,
-  browserX25519DH,
-  chacha20Poly1305Decrypt,
-  chacha20Poly1305Encrypt,
+  blake2s256Pure,
+  chacha20Poly1305DecryptPure,
+  chacha20Poly1305EncryptPure,
   constantTimeEqual,
-  generateBrowserX25519KeyPair,
-  hmacBlake2s,
-  noiseHkdf2,
+  hmacBlake2sPure,
+  noiseHkdf2Pure,
   zeroize,
-  type BrowserX25519KeyPair,
-} from './noiseCrypto.ts';
+  type CryptoProvider,
+} from '../../../backend/shared/proto/hublink/cryptoCore.ts';
+
+export { ENCRYPTED_OVERHEAD } from '../../../backend/shared/proto/hublink/frame.ts';
+export { HUBLINK_PROLOGUE } from '../../../backend/shared/proto/hublink/hello.ts';
+export {
+  CipherStateCore,
+  MAX_NOISE_MESSAGE,
+  NOISE_PROTOCOL_NAME,
+  type PerLaneCiphers,
+} from '../../../backend/shared/proto/hublink/noiseCore.ts';
 
 export {
-  BrowserCipherState,
-  ENCRYPTED_OVERHEAD,
-  HUBLINK_PROLOGUE,
-  MAX_NOISE_MESSAGE,
   MOBILE_V1_CAPS,
   MobileNoiseError,
-  NOISE_PROTOCOL_NAME,
   handshakeCloseReason,
+  openMobileHublinkSession,
   openMobileNoiseSession,
-  type BrowserPerLaneCiphers,
+  webCryptoProvider,
+  type BrowserX25519KeyPair,
   type HandshakeCloseReason,
   type MobileHandshakeErrorCode,
   type MobileHello,
+  type MobileHublinkSession,
   type MobileNoiseSession,
   type OpenMobileNoiseSessionOptions,
-} from './noiseIk.ts';
-
-export { openMobileHublinkSession, type MobileHublinkSession } from './hublink.ts';
+} from './hublink.ts';
 
 export {
-  ABNORMAL_CLOSE,
   BridgeError,
   hubHost,
   hublinkChannel,

@@ -1,0 +1,341 @@
+{
+  "agents": [
+    {
+      "id": "claude",
+      "title": "Claude Code",
+      "usageProvider": "claude",
+      "usageLimits": true,
+      "start": [
+        "claude"
+      ],
+      "newSession": [
+        "--session-id",
+        "{id}"
+      ],
+      "continueLatest": [
+        "claude",
+        "--continue"
+      ],
+      "resumeById": [
+        "claude",
+        "--resume",
+        "{id}"
+      ],
+      "transcript": "claude",
+      "chat": {
+        "adapter": "claude",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "plan",
+          "full"
+        ],
+        "isolation": "strict"
+      }
+    },
+    {
+      "id": "codex",
+      "title": "Codex",
+      "usageProvider": "codex",
+      "usageLimits": true,
+      "start": [
+        "codex"
+      ],
+      "continueLatest": [
+        "codex",
+        "resume",
+        "--last"
+      ],
+      "resumeById": [
+        "codex",
+        "resume",
+        "{id}"
+      ],
+      "transcript": "codex",
+      "chat": {
+        "adapter": "codex",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "plan",
+          "full"
+        ],
+        "isolation": "strict"
+      }
+    },
+    {
+      "id": "agy",
+      "title": "Antigravity",
+      "usageProvider": "antigravity",
+      "usageLimits": true,
+      "start": [
+        "agy"
+      ],
+      "continueLatest": [
+        "agy",
+        "--continue"
+      ],
+      "resumeById": [
+        "agy",
+        "--resume",
+        "{id}"
+      ],
+      "transcript": "agy",
+      "chat": {
+        "adapter": "acp",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "plan",
+          "auto",
+          "full"
+        ],
+        "isolation": "opt_in"
+      }
+    },
+    {
+      "id": "gemini",
+      "title": "Gemini CLI",
+      "start": [
+        "gemini"
+      ]
+    },
+    {
+      "id": "opencode",
+      "title": "OpenCode",
+      "usageProvider": "opencode",
+      "start": [
+        "opencode"
+      ],
+      "continueLatest": [
+        "opencode",
+        "--continue"
+      ],
+      "resumeById": [
+        "opencode",
+        "--session",
+        "{id}"
+      ],
+      "transcript": "opencode"
+    },
+    {
+      "id": "kimi",
+      "title": "Kimi Code",
+      "usageProvider": "kimi",
+      "usageLimits": true,
+      "start": [
+        "kimi"
+      ],
+      "continueLatest": [
+        "kimi",
+        "--continue"
+      ],
+      "resumeById": [
+        "kimi",
+        "--session",
+        "{id}"
+      ],
+      "transcript": "kimi",
+      "chat": {
+        "adapter": "acp",
+        "modes": [
+          "default",
+          "plan",
+          "auto",
+          "full"
+        ],
+        "isolation": "ephemeral_home"
+      }
+    },
+    {
+      "id": "grok",
+      "title": "Grok",
+      "usageProvider": "grok",
+      "usageLimits": true,
+      "start": [
+        "grok"
+      ],
+      "continueLatest": [
+        "grok",
+        "--continue"
+      ],
+      "resumeById": [
+        "grok",
+        "--resume",
+        "{id}"
+      ],
+      "transcript": "grok",
+      "chat": {
+        "adapter": "acp",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "full"
+        ],
+        "isolation": "ephemeral_home"
+      }
+    },
+    {
+      "id": "cursor",
+      "title": "Cursor",
+      "start": [
+        "cursor"
+      ]
+    },
+    {
+      "id": "copilot",
+      "title": "GitHub Copilot",
+      "start": [
+        "copilot"
+      ]
+    },
+    {
+      "id": "qwen",
+      "title": "Qwen Code",
+      "start": [
+        "qwen"
+      ]
+    },
+    {
+      "id": "amp",
+      "title": "Amp",
+      "start": [
+        "amp"
+      ]
+    },
+    {
+      "id": "cline",
+      "title": "Cline"
+    },
+    {
+      "id": "devin",
+      "title": "Devin"
+    },
+    {
+      "id": "droid",
+      "title": "Droid"
+    },
+    {
+      "id": "hermes",
+      "title": "Hermes"
+    },
+    {
+      "id": "kilo",
+      "title": "Kilo Code"
+    },
+    {
+      "id": "kiro",
+      "title": "Kiro"
+    },
+    {
+      "id": "letta",
+      "title": "Letta Code"
+    },
+    {
+      "id": "maki",
+      "title": "Maki"
+    },
+    {
+      "id": "muse",
+      "title": "Muse"
+    },
+    {
+      "id": "pi",
+      "title": "Pi",
+      "usageProvider": "pi",
+      "start": [
+        "pi"
+      ],
+      "newSession": [
+        "--session-id",
+        "{id}"
+      ],
+      "continueLatest": [
+        "pi",
+        "--continue"
+      ],
+      "resumeById": [
+        "pi",
+        "--session",
+        "{id}"
+      ],
+      "transcript": "pi",
+      "chat": {
+        "adapter": "pi",
+        "modes": [
+          "full"
+        ],
+        "isolation": "strict",
+        "privateSessions": true
+      }
+    },
+    {
+      "id": "qodercli",
+      "title": "Qoder CLI"
+    }
+  ],
+  "settings": {
+    "terminal.bell": "visual",
+    "terminal.boldIsBright": false,
+    "terminal.cjkFontFamily": "",
+    "terminal.colorScheme.dark": "default",
+    "terminal.colorScheme.light": "default",
+    "terminal.colors.dark.background": "#0a0a0a",
+    "terminal.colors.dark.cursor": "#f0f0f0",
+    "terminal.colors.dark.foreground": "#f0f0f0",
+    "terminal.colors.dark.palette": [
+      "#484f58",
+      "#ff7b72",
+      "#3fb950",
+      "#d29922",
+      "#58a6ff",
+      "#bc8cff",
+      "#39c5cf",
+      "#b1bac4",
+      "#6e7681",
+      "#ffa198",
+      "#56d364",
+      "#e3b341",
+      "#79c0ff",
+      "#d2a8ff",
+      "#56d4dd",
+      "#ffffff"
+    ],
+    "terminal.colors.dark.selection": "#3b4a6b",
+    "terminal.colors.light.background": "#ffffff",
+    "terminal.colors.light.cursor": "#0a0a0a",
+    "terminal.colors.light.foreground": "#0a0a0a",
+    "terminal.colors.light.palette": [
+      "#24292f",
+      "#cf222e",
+      "#116329",
+      "#7d4e00",
+      "#0969da",
+      "#8250df",
+      "#1b7c83",
+      "#6e7781",
+      "#57606a",
+      "#a40e26",
+      "#1a7f37",
+      "#9a6700",
+      "#218bff",
+      "#a475f9",
+      "#3192aa",
+      "#8c959f"
+    ],
+    "terminal.colors.light.selection": "#b6d4fe",
+    "terminal.copyOnSelect": false,
+    "terminal.cursorBlink": true,
+    "terminal.cursorStyle": "bar",
+    "terminal.cursorWidth": 1,
+    "terminal.fontFamily": "",
+    "terminal.fontSize": 13,
+    "terminal.fontWeight": "regular",
+    "terminal.lineHeight": 1.05,
+    "terminal.mathHover": true,
+    "terminal.optionIsMeta": false,
+    "terminal.programClipboard": "auto",
+    "terminal.scrollback": 10000,
+    "terminal.sshEnv": true
+  }
+}

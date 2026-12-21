@@ -1,0 +1,65 @@
+{
+  "id": "latex",
+  "version": "1.0.2",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "defaultInstall": true,
+  "dependencies": {
+    "files": "*",
+    "pdf": "^1.0.0"
+  },
+  "entrypoints": {
+    "hub": "hub/index.ts",
+    "machine": "machine/index.ts",
+    "ui": "ui/package.ts"
+  },
+  "order": 90,
+  "panel": "Sigma",
+  "editorExtensions": [
+    "tex",
+    "bib"
+  ],
+  "hub": {
+    "host": "extension",
+    "reload": false
+  },
+  "operation": "files",
+  "machine": true,
+  "contributes": {
+    "routes": [
+      {
+        "method": "GET",
+        "path": "/tools",
+        "machine": true
+      },
+      {
+        "method": "POST",
+        "path": "/source",
+        "machine": true
+      },
+      {
+        "method": "POST",
+        "path": "/reference",
+        "machine": true,
+        "events": [
+          "latex.reference"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/compile",
+        "machine": true,
+        "events": [
+          "latex.compile"
+        ]
+      }
+    ],
+    "actions": [
+      "tools",
+      "source",
+      "compile"
+    ]
+  }
+}

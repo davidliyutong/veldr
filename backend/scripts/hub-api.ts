@@ -1,36 +1,19 @@
-// Machine-readable backend API contract snapshot generator and checker
-// (PLAN.md §6.4, spec/hub-api/snapshot.json):
-//
-// Covers every `backend`-owned HTTP route, WebSocket endpoint, code-server
-// proxy subtree, `/ws` backend event, `/api/v1/term` protocol, `/api/p/chat/ws`
-// protocol, `/m/:id/gui/:win/ws` protocol, hublink `forward` stream, advertised
-// capabilities, and HTTP/protocol error codes. `ui`-owned routes are excluded.
-//
-//   bun scripts/hub-api.ts --write      write spec/hub-api/snapshot.json
-//   bun scripts/hub-api.ts --check      verify snapshot sync & breaking-change API bump
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+// The core and each plugin own separate parts of one API. Both the
+// live and the on-disk snapshot use the same deterministic projection.
+// Run with --write to regenerate or --check to compare.
+import { hostEvents, hostRoutes } from '#hosts/common/host-declarations.ts';
+import { routes as catalogRoutes } from '#hosts/common/catalog.ts';
+import { declarations } from '#hosts/common/declarations.ts';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { discard } from '#shared/lib/log.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { Code as ChatProtoCode } from '#shared/proto/chatproto/index.ts';
-import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
-import { Access } from '#kernel/access/index.ts';
-import { noAudit } from '#kernel/audit.ts';
-import { Keybindings } from '#kernel/config/keybindings/index.ts';
-import { hubModules } from '#kernel/config/registry.ts';
-import { Settings } from '#kernel/config/settings/index.ts';
-import { createHub } from '#kernel/hub.ts';
-import { Guard } from '#kernel/http/guard.ts';
-import { FORWARD_CAPABILITY, HUBLINK_SERVER_CAPS } from '#kernel/hublink/index.ts';
-import { Machines } from '#kernel/machines/manager.ts';
-import { Registry } from '#kernel/machines/registry.ts';
-import { ROUTE_OWNERSHIP, routesByOwner, wsEventsByOwner, type EndpointKind } from '#kernel/ownership.ts';
-import { COMMAND_OPS, HubCode as ChatHubCode, T as ChatOutboundT, chatState, clientMessage } from '#features/chat/wire.ts';
-import { CODEC_PREFERENCE, guiStatus } from '#features/gui/wire.ts';
-import { READ_METHODS, WRITE_METHODS } from '#features/terminals/allowlist.ts';
-import { Code as TermCode, FrameKind as TermFrameKind } from '#features/terminals/messages.ts';
-import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
-import { stripComments } from './ownership.ts';
+import type { WireProtocol } from '#kernel/plugins/declarations.ts';
+import { pluginProtocol } from '../../packages/client-core/src/plugins.ts';
+import { FORWARD_CAPABILITY, HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
+import { KERNEL_ERROR_CODES } from '#kernel/error-codes.ts';
+import { collectCapabilities, coreCapabilities, pluginCapabilities } from '#kernel/hublink/capabilities.ts';
+import type { EndpointKind } from '#kernel/http/contract.ts';
+import { ROUTE_OWNERSHIP } from '#kernel/ownership.ts';
 
 export const SNAPSHOT_REL_PATH = 'spec/hub-api/snapshot.json';
 
@@ -51,40 +34,7 @@ export interface HubApiSnapshot {
     readonly in: readonly string[];
     readonly out: readonly string[];
   };
-  readonly protocols: {
-    readonly term: {
-      readonly path: string;
-      readonly inboundTypes: readonly string[];
-      readonly outboundTypes: readonly string[];
-      readonly inboundFields: readonly string[];
-      readonly readMethods: readonly string[];
-      readonly writeMethods: readonly string[];
-      readonly binaryFrameKinds: Readonly<Record<string, number>>;
-      readonly errorCodes: readonly string[];
-    };
-    readonly chat: {
-      readonly path: string;
-      readonly inboundOps: readonly string[];
-      readonly commandOps: readonly string[];
-      readonly inboundFields: readonly string[];
-      readonly outboundTypes: readonly string[];
-      readonly stateFields: readonly string[];
-      readonly errorCodes: readonly string[];
-    };
-    readonly gui: {
-      readonly path: string;
-      readonly viewerCommands: readonly string[];
-      readonly viewerCommandFields: readonly string[];
-      readonly outboundEvents: readonly string[];
-      readonly statusFields: readonly string[];
-      readonly codecs: readonly string[];
-    };
-    readonly hublinkForward: {
-      readonly lane: string;
-      readonly capability: string;
-      readonly openFields: readonly string[];
-    };
-  };
+  readonly protocols: Readonly<Record<string, WireProtocol>>;
   readonly errorCodes: readonly string[];
 }
 
@@ -98,275 +48,123 @@ export interface HubApiDiff {
 
 const sortUnique = (items: Iterable<string>): string[] => [...new Set(items)].sort();
 
-function collectBackendTsFiles(absPath: string): string[] {
-  let st;
-  try {
-    st = statSync(absPath);
-  } catch {
-    return [];
-  }
-  if (st.isFile()) return absPath.endsWith('.ts') && !absPath.endsWith('.test.ts') ? [absPath] : [];
-  const out: string[] = [];
-  for (const name of readdirSync(absPath)) {
-    if (name === 'node_modules' || name === 'testdata' || name === 'machine') continue;
-    const child = join(absPath, name);
-    const cst = statSync(child);
-    if (cst.isDirectory()) out.push(...collectBackendTsFiles(child));
-    else if (name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'testing.ts' && name !== 'machine.ts') out.push(child);
-  }
-  return out.sort();
-}
-
-function scanTermInboundTypes(root: string): string[] {
-  const src = stripComments(readFileSync(join(root, 'backend/features/terminals/client.ts'), 'utf8'));
-  const m = /private\s+dispatch\([\s\S]*?switch\s*\(m\.t\)\s*\{([\s\S]*?)\n  \}/.exec(src);
-  if (!m) throw new Error('hub-api: failed to locate terminal client dispatch switch');
-  const out = new Set<string>();
-  for (const c of m[1]!.matchAll(/\bcase\s+'([a-z0-9._-]+)'\s*:/g)) out.add(c[1]!);
-  return [...out].sort();
-}
-
-function scanTermOutboundTypes(root: string): string[] {
-  const out = new Set<string>();
-  for (const rel of ['backend/features/terminals/client.ts', 'backend/features/terminals/backend.ts']) {
-    const src = stripComments(readFileSync(join(root, rel), 'utf8'));
-    for (const m of src.matchAll(/\bt:\s*'([a-z0-9._-]+)'/g)) out.add(m[1]!);
-  }
-  return [...out].sort();
-}
-
-function scanTermInboundFields(root: string): string[] {
-  const src = stripComments(readFileSync(join(root, 'backend/features/terminals/messages.ts'), 'utf8'));
-  const m = /export\s+interface\s+Inbound\s*\{([\s\S]*?)\n\}/.exec(src);
-  if (!m) throw new Error('hub-api: failed to locate terminal Inbound interface');
-  const out = new Set<string>();
-  for (const f of m[1]!.matchAll(/^\s*([a-zA-Z0-9_]+)\s*\??:/gm)) out.add(f[1]!);
-  return [...out].sort();
-}
-
-function scanTermErrorCodes(root: string): string[] {
-  const out = new Set<string>(Object.values(TermCode));
-  const src = stripComments(readFileSync(join(root, 'backend/features/terminals/client.ts'), 'utf8'));
-  for (const m of src.matchAll(/\bthis\.fail\([^,]+,\s*'([a-z0-9_]+)'/g)) out.add(m[1]!);
-  return [...out].sort();
-}
-
-function scanChatInboundOps(root: string): string[] {
-  const src = stripComments(readFileSync(join(root, 'backend/features/chat/page.ts'), 'utf8'));
-  const m = /switch\s*\(m\.op\)\s*\{([\s\S]*?)\n    \}/.exec(src);
-  if (!m) throw new Error('hub-api: failed to locate chat page op switch');
-  const out = new Set<string>();
-  for (const c of m[1]!.matchAll(/\bcase\s+'([a-z0-9._-]+)'\s*:/g)) out.add(c[1]!);
-  return [...out].sort();
-}
-
-function scanGuiProtocol(root: string): { viewerCommands: string[]; viewerCommandFields: string[]; outboundEvents: string[] } {
-  const routerSrc = stripComments(readFileSync(join(root, 'backend/features/gui/router.ts'), 'utf8'));
-  const wireSrc = stripComments(readFileSync(join(root, 'backend/features/gui/wire.ts'), 'utf8'));
-
-  const viewerCommands = new Set<string>();
-  const inputSet = /const\s+INPUT\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/.exec(routerSrc);
-  if (inputSet) {
-    for (const m of inputSet[1]!.matchAll(/'([a-z0-9_]+)'/g)) viewerCommands.add(m[1]!);
-  }
-  const cmdSwitch = /switch\s*\(c\.cmd\)\s*\{([\s\S]*?)\n    \}/.exec(routerSrc);
-  if (cmdSwitch) {
-    for (const m of cmdSwitch[1]!.matchAll(/\bcase\s+'([a-z0-9_]+)'\s*:/g)) viewerCommands.add(m[1]!);
-  }
-
-  const outboundEvents = new Set<string>(['child']);
-  const evSwitch = /switch\s*\(ev\.ev\)\s*\{([\s\S]*?)\n    \}/.exec(routerSrc);
-  if (evSwitch) {
-    for (const m of evSwitch[1]!.matchAll(/\bcase\s+'([a-z0-9_]+)'\s*:/g)) outboundEvents.add(m[1]!);
-  }
-
-  const viewerCommandFields = new Set<string>();
-  const vcSchema = /const\s+viewerCommand\s*=\s*z\.object\(\{([\s\S]*?)\}\);/.exec(wireSrc);
-  if (vcSchema) {
-    for (const m of vcSchema[1]!.matchAll(/^\s*([a-zA-Z0-9_]+)\s*:/gm)) viewerCommandFields.add(m[1]!);
-  }
-
-  return {
-    viewerCommands: [...viewerCommands].sort(),
-    viewerCommandFields: [...viewerCommandFields].sort(),
-    outboundEvents: [...outboundEvents].sort(),
-  };
-}
-
-/** Every .ts source under absPath but tests and their data, the machine
- * side's included. */
-function collectAllTsFiles(absPath: string): string[] {
-  const out: string[] = [];
-  for (const name of readdirSync(absPath)) {
-    if (name === 'node_modules' || name === 'testdata') continue;
-    const child = join(absPath, name);
-    if (statSync(child).isDirectory()) out.push(...collectAllTsFiles(child));
-    else if (name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'testing.ts') out.push(child);
-  }
-  return out;
-}
-
-/** The literal values of the members of exported constant objects
- * (`export const Code = { Offline: 'offline' }`), by object and member
- * name; objects of one name in several modules give each value. */
-function codeConstants(sources: readonly string[]): Map<string, Set<string>> {
-  const out = new Map<string, Set<string>>();
-  for (const src of sources) {
-    for (const obj of src.matchAll(/\bexport\s+const\s+(\w+)\s*=\s*\{([\s\S]*?)\n\}/g)) {
-      for (const m of obj[2]!.matchAll(/\b(\w+):\s*'([a-z][a-z0-9_]*)'/g)) {
-        const k = `${obj[1]}.${m[1]}`;
-        out.set(k, (out.get(k) ?? new Set()).add(m[2]!));
-      }
-    }
-  }
-  return out;
-}
-
-/** The codes the hub's failures carry: what its routes and protocols
- * answer with, and what a machine's agent refuses with, which the hub
- * relays (kernel/agent.ts agentFail). A machine-side module counts its
- * Fails only; the hub's its answers' error and code fields too. The web
- * UI has a text for each (web/src/__tests__/api.test.ts). */
-function scanBackendErrorCodes(root: string): string[] {
-  const out = new Set<string>([
-    'proto_mismatch',
-    'api_mismatch',
-    'device_unknown',
-    'device_revoked',
-    'bad_hello',
-    'handshake_failed',
-    'host_not_allowed',
-    'origin_not_allowed',
-    'device_class_denied',
-    'hub_not_running',
-  ]);
-  // Fail and its subclasses (ProviderFail, EngineFail, ConfigFail…).
-  const fails = [/\bnew\s+\w*Fail\(\s*'([a-z][a-z0-9_]*)'/g];
-  const answers = [
-    /\bnew\s+VaultError\(\s*'([a-z][a-z0-9_]*)'/g,
-    /\bnew\s+OpenError\(\s*'([a-z][a-z0-9_]*)'/g,
-    /\berror:\s*'([a-z][a-z0-9_]*)'/g,
-    /\bcode:\s*'([a-z][a-z0-9_]*)'/g,
-  ];
-  const files = ['backend/kernel', 'backend/features', 'backend/machine', 'backend/shared', 'backend/hosts']
-    .flatMap((rel) => collectAllTsFiles(join(root, rel)))
-    .sort()
-    .map((abs) => ({ norm: abs.replaceAll('\\', '/'), src: stripComments(readFileSync(abs, 'utf8')) }))
-    // UI-side-only modules: UI routes are outside the backend API contract.
-    .filter(({ norm }) => !norm.includes('/kernel/ui/') && !norm.includes('/kernel/webapps/') && !norm.includes('/kernel/config/ui/'));
-  const constants = codeConstants(files.map((f) => f.src));
-  for (const { norm, src } of files) {
-    const hubSide = (norm.includes('/backend/kernel/') || norm.includes('/backend/features/')) && !/\/machine(\/|\.ts$)/.test(norm);
-    for (const re of hubSide ? [...fails, ...answers] : fails) {
-      for (const m of src.matchAll(re)) out.add(m[1]!);
-    }
-    // A Fail whose code is a constant's member (Code.Offline, chat.Code.SdkUnavailable).
-    for (const m of src.matchAll(/\bnew\s+\w*Fail\(\s*(?:\w+\.)?(\w+\.\w+)\b/g)) {
-      for (const v of constants.get(m[1]!) ?? []) out.add(v);
-    }
-  }
-  return [...out].sort();
-}
-
 /** Builds the deterministic machine-readable backend API contract snapshot
- * directly from the live composed hub and protocol definitions. */
-export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
-  const features = describedFeatures();
-  const modules = hubModules(features);
-  const settings = new Settings('', { modules });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit: noAudit,
-    access: new Access(),
-    logger: discard,
-    machines: new Machines({
-      specs: [],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('no machines')),
-    }),
-    settings,
-    features,
-  });
-  const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true });
-  stop();
+ * directly from the compiled catalog and declarative protocol definitions. */
+function snapshotParts() {
+  const liveRoutes = catalogRoutes.map(({ route }) => route);
+  const liveMap = new Map(liveRoutes.map((r) => [`${r.method} ${r.path}`, r]));
+  const ownershipMap = new Map(ROUTE_OWNERSHIP.map((r) => [`${r.method} ${r.path}`, r]));
 
-  const liveSet = new Set<string>();
-  for (const r of hub.http.app.routes) {
-    if (r.method === 'ALL' && r.path === '/*') continue;
-    liveSet.add(`${r.method} ${r.path}`);
-  }
-
-  const backendRules = routesByOwner('backend');
-  for (const rule of backendRules) {
-    const k = `${rule.method} ${rule.path}`;
-    if (!liveSet.has(k)) {
-      throw new Error(`hub-api: backend route '${k}' in ROUTE_OWNERSHIP is not registered on the composed hub`);
+  for (const [k, rule] of ownershipMap) {
+    if (!liveMap.has(k)) {
+      throw new Error(`hub-api: route '${k}' in ROUTE_OWNERSHIP is not registered on the composed hub (run \`make tokens\`)`);
+    }
+    const live = liveMap.get(k)!;
+    if (live.owner !== rule.owner || live.kind !== rule.kind) {
+      throw new Error(`hub-api: route '${k}' in ROUTE_OWNERSHIP disagrees with live declaration (run \`make tokens\`)`);
     }
   }
-  const declaredKeys = new Set(ROUTE_OWNERSHIP.map((r) => `${r.method} ${r.path}`));
-  for (const k of liveSet) {
-    if (!declaredKeys.has(k)) {
-      throw new Error(`hub-api: live route '${k}' is missing from ROUTE_OWNERSHIP`);
+  for (const k of liveMap.keys()) {
+    if (!ownershipMap.has(k)) {
+      throw new Error(`hub-api: live route '${k}' is missing from ROUTE_OWNERSHIP (run \`make tokens\`)`);
     }
   }
 
-  const routes: RouteContract[] = backendRules
-    .map(({ method, path, kind }) => ({ method, path, kind }))
-    .sort((a, b) => (a.path !== b.path ? (a.path < b.path ? -1 : 1) : a.method < b.method ? -1 : a.method > b.method ? 1 : 0));
-
-  const proxies = routes.filter((r) => r.kind === 'proxy');
-
-  const backendWsEvents = wsEventsByOwner('backend').filter((e) => e.channel === '/ws');
-  const wsIn = sortUnique(backendWsEvents.filter((e) => e.direction === 'in').map((e) => e.type));
-  const wsOut = sortUnique(backendWsEvents.filter((e) => e.direction === 'out').map((e) => e.type));
-
-  const gui = scanGuiProtocol(root);
-
-  return {
+  const parts = new Map<string, ApiPart>();
+  for (const plugin of declarations) {
+    const events = (plugin.wsEvents ?? []).map((e) => ({ ...e, owner: e.owner ?? plugin.owner ?? 'backend' }));
+    parts.set(plugin.id, {
+      ...part(plugin.routes, events, plugin.errorCodes ?? []),
+      capabilities: pluginCapabilities(plugin),
+      protocols: {
+        ...plugin.protocols,
+        ...(plugin.forward ? { hublinkForward: { lane: 'bulk', capability: FORWARD_CAPABILITY, openFields: ['m', 'port'] } } : {}),
+      },
+    });
+  }
+  const core: HubApiSnapshot = {
     schemaVersion: 1,
     api: HUBLINK_API_VERSION,
     proto: HUBLINK_PROTO_VERSION,
-    capabilities: [...HUBLINK_SERVER_CAPS].sort(),
+    capabilities: coreCapabilities,
+    ...part(
+      hostRoutes,
+      hostEvents.filter((e) => e.channel === '/ws'),
+      KERNEL_ERROR_CODES,
+    ),
+    protocols: { plugins: pluginProtocol() },
+  };
+  return { core, parts };
+}
+
+type ApiPart = Omit<HubApiSnapshot, 'schemaVersion' | 'api' | 'proto'>;
+const compareRoutes = (a: RouteContract, b: RouteContract) =>
+  a.path !== b.path ? (a.path < b.path ? -1 : 1) : a.method < b.method ? -1 : a.method > b.method ? 1 : 0;
+
+function part(
+  input: readonly (RouteContract & { owner: string })[],
+  events: readonly { type: string; direction: string; owner: string }[],
+  errors: readonly string[],
+) {
+  const routes = input
+    .filter((r) => r.owner === 'backend')
+    .map(({ method, path, kind }) => ({ method, path, kind }))
+    .sort(compareRoutes);
+  const names = (direction: string) =>
+    sortUnique(events.filter((e) => e.owner === 'backend' && e.direction === direction).map((e) => e.type));
+  return {
+    routes,
+    proxies: routes.filter((r) => r.kind === 'proxy'),
+    wsEvents: { in: names('in'), out: names('out') },
+    errorCodes: sortUnique(errors),
+  };
+}
+
+function aggregate(core: HubApiSnapshot, parts: Iterable<ApiPart>): HubApiSnapshot {
+  const all = [core, ...parts];
+  const { schemaVersion, api, proto } = core;
+  const capabilities = collectCapabilities(all.map((p) => p.capabilities));
+  const declared = all.flatMap((p) => Object.entries(p.protocols));
+  const protocols = Object.fromEntries(declared.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const routes = all.flatMap((p) => p.routes).sort(compareRoutes);
+  const proxies = all.flatMap((p) => p.proxies).sort(compareRoutes);
+  const names = (direction: 'in' | 'out') => all.flatMap((p) => p.wsEvents[direction]).sort();
+  const wsEvents = { in: names('in'), out: names('out') };
+  for (const keys of [routes.map((r) => r.method + ' ' + r.path), wsEvents.in, wsEvents.out, declared.map(([id]) => id)]) {
+    if (new Set(keys).size !== keys.length) throw Error('duplicate hub API claim');
+  }
+  return {
+    schemaVersion,
+    api,
+    proto,
+    capabilities,
     routes,
     proxies,
-    wsEvents: { in: wsIn, out: wsOut },
-    protocols: {
-      term: {
-        path: '/api/v1/term',
-        inboundTypes: scanTermInboundTypes(root),
-        outboundTypes: scanTermOutboundTypes(root),
-        inboundFields: scanTermInboundFields(root),
-        readMethods: [...READ_METHODS].sort(),
-        writeMethods: [...WRITE_METHODS].sort(),
-        binaryFrameKinds: Object.fromEntries(Object.entries(TermFrameKind).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
-        errorCodes: scanTermErrorCodes(root),
-      },
-      chat: {
-        path: '/api/p/chat/ws',
-        inboundOps: scanChatInboundOps(root),
-        commandOps: [...COMMAND_OPS].sort(),
-        inboundFields: Object.keys(clientMessage.shape).sort(),
-        outboundTypes: sortUnique(Object.values(ChatOutboundT)),
-        stateFields: Object.keys(chatState.shape).sort(),
-        errorCodes: sortUnique([...Object.values(ChatHubCode), ...Object.values(ChatProtoCode)]),
-      },
-      gui: {
-        path: '/m/:id/gui/:win/ws',
-        viewerCommands: gui.viewerCommands,
-        viewerCommandFields: gui.viewerCommandFields,
-        outboundEvents: gui.outboundEvents,
-        statusFields: Object.keys(guiStatus.shape).sort(),
-        codecs: [...CODEC_PREFERENCE],
-      },
-      hublinkForward: {
-        lane: 'bulk',
-        capability: FORWARD_CAPABILITY,
-        openFields: ['m', 'port'],
-      },
-    },
-    errorCodes: scanBackendErrorCodes(root),
+    wsEvents,
+    protocols,
+    errorCodes: sortUnique(all.flatMap((p) => p.errorCodes)),
   };
+}
+
+export function buildHubApiSnapshot(_root = REPO_ROOT): HubApiSnapshot {
+  const { core, parts } = snapshotParts();
+  return aggregate(core, parts.values());
+}
+
+const shard = (id: string) => 'plugins/' + id + '/hub-api.json';
+function readParts(root: string) {
+  const read = (path: string) => JSON.parse(readFileSync(join(root, path), 'utf8'));
+  const core = read(SNAPSHOT_REL_PATH) as HubApiSnapshot;
+  const parts = new Map<string, ApiPart>();
+  for (const entry of readdirSync(join(root, 'plugins'), { withFileTypes: true })) {
+    if (entry.isDirectory() && existsSync(join(root, shard(entry.name)))) parts.set(entry.name, read(shard(entry.name)));
+  }
+  return { core, parts };
+}
+
+export function readHubApiSnapshot(root = REPO_ROOT) {
+  const { core, parts } = readParts(root);
+  return aggregate(core, parts.values());
 }
 
 function diffStringList(label: string, prev: readonly string[], next: readonly string[], breaking: string[], additive: string[]): void {
@@ -409,68 +207,29 @@ export function diffHubApiSnapshots(baseline: HubApiSnapshot, current: HubApiSna
   diffStringList('/ws inbound event', baseline.wsEvents.in, current.wsEvents.in, breaking, additive);
   diffStringList('/ws outbound event', baseline.wsEvents.out, current.wsEvents.out, breaking, additive);
 
-  // Terminal protocol
-  if (baseline.protocols.term.path !== current.protocols.term.path) {
-    breaking.push(`changed term path: ${baseline.protocols.term.path} -> ${current.protocols.term.path}`);
+  // Names and numbers in a protocol are owned by its declaring plugin.
+  // Lists are additive, while removing or reassigning a value is breaking.
+  for (const [name, before] of Object.entries(baseline.protocols)) {
+    const after = current.protocols[name];
+    if (!after) {
+      breaking.push('removed protocol: ' + name);
+      continue;
+    }
+    for (const [key, value] of Object.entries(before)) {
+      const next = after[key];
+      const label = name + '.' + key;
+      if (Array.isArray(value) && Array.isArray(next)) {
+        diffStringList(label, value, next, breaking, additive);
+      } else if (typeof value === 'object' && typeof next === 'object' && !Array.isArray(value) && !Array.isArray(next)) {
+        const names = (map: object) => Object.entries(map).map(([k, v]) => k + '=' + v);
+        diffStringList(label, names(value), names(next), breaking, additive);
+      } else if (value !== next) {
+        breaking.push('changed protocol field: ' + label);
+      }
+    }
+    for (const key of Object.keys(after)) if (!Object.hasOwn(before, key)) additive.push('added protocol field: ' + name + '.' + key);
   }
-  diffStringList('term inbound type', baseline.protocols.term.inboundTypes, current.protocols.term.inboundTypes, breaking, additive);
-  diffStringList('term outbound type', baseline.protocols.term.outboundTypes, current.protocols.term.outboundTypes, breaking, additive);
-  diffStringList('term inbound field', baseline.protocols.term.inboundFields, current.protocols.term.inboundFields, breaking, additive);
-  diffStringList('term read method', baseline.protocols.term.readMethods, current.protocols.term.readMethods, breaking, additive);
-  diffStringList('term write method', baseline.protocols.term.writeMethods, current.protocols.term.writeMethods, breaking, additive);
-  diffStringList('term error code', baseline.protocols.term.errorCodes, current.protocols.term.errorCodes, breaking, additive);
-  for (const [k, v] of Object.entries(baseline.protocols.term.binaryFrameKinds)) {
-    const nv = current.protocols.term.binaryFrameKinds[k];
-    if (nv === undefined) breaking.push(`removed term binary frame kind: ${k}`);
-    else if (nv !== v) breaking.push(`changed term binary frame kind ${k}: ${v} -> ${nv}`);
-  }
-  for (const k of Object.keys(current.protocols.term.binaryFrameKinds)) {
-    if (!(k in baseline.protocols.term.binaryFrameKinds)) additive.push(`added term binary frame kind: ${k}`);
-  }
-
-  // Chat protocol
-  if (baseline.protocols.chat.path !== current.protocols.chat.path) {
-    breaking.push(`changed chat path: ${baseline.protocols.chat.path} -> ${current.protocols.chat.path}`);
-  }
-  diffStringList('chat inbound op', baseline.protocols.chat.inboundOps, current.protocols.chat.inboundOps, breaking, additive);
-  diffStringList('chat command op', baseline.protocols.chat.commandOps, current.protocols.chat.commandOps, breaking, additive);
-  diffStringList('chat inbound field', baseline.protocols.chat.inboundFields, current.protocols.chat.inboundFields, breaking, additive);
-  diffStringList('chat outbound type', baseline.protocols.chat.outboundTypes, current.protocols.chat.outboundTypes, breaking, additive);
-  diffStringList('chat state field', baseline.protocols.chat.stateFields, current.protocols.chat.stateFields, breaking, additive);
-  diffStringList('chat error code', baseline.protocols.chat.errorCodes, current.protocols.chat.errorCodes, breaking, additive);
-
-  // GUI protocol
-  if (baseline.protocols.gui.path !== current.protocols.gui.path) {
-    breaking.push(`changed gui path: ${baseline.protocols.gui.path} -> ${current.protocols.gui.path}`);
-  }
-  diffStringList('gui viewer command', baseline.protocols.gui.viewerCommands, current.protocols.gui.viewerCommands, breaking, additive);
-  diffStringList(
-    'gui viewer command field',
-    baseline.protocols.gui.viewerCommandFields,
-    current.protocols.gui.viewerCommandFields,
-    breaking,
-    additive,
-  );
-  diffStringList('gui outbound event', baseline.protocols.gui.outboundEvents, current.protocols.gui.outboundEvents, breaking, additive);
-  diffStringList('gui status field', baseline.protocols.gui.statusFields, current.protocols.gui.statusFields, breaking, additive);
-  diffStringList('gui video codec', baseline.protocols.gui.codecs, current.protocols.gui.codecs, breaking, additive);
-
-  // Hublink forward stream
-  if (baseline.protocols.hublinkForward.lane !== current.protocols.hublinkForward.lane) {
-    breaking.push(`changed hublink forward lane: ${baseline.protocols.hublinkForward.lane} -> ${current.protocols.hublinkForward.lane}`);
-  }
-  if (baseline.protocols.hublinkForward.capability !== current.protocols.hublinkForward.capability) {
-    breaking.push(
-      `changed hublink forward capability: ${baseline.protocols.hublinkForward.capability} -> ${current.protocols.hublinkForward.capability}`,
-    );
-  }
-  diffStringList(
-    'hublink forward open field',
-    baseline.protocols.hublinkForward.openFields,
-    current.protocols.hublinkForward.openFields,
-    breaking,
-    additive,
-  );
+  for (const name of Object.keys(current.protocols)) if (!Object.hasOwn(baseline.protocols, name)) additive.push('added protocol: ' + name);
 
   // Backend HTTP/protocol error codes
   diffStringList('error code', baseline.errorCodes, current.errorCodes, breaking, additive);
@@ -486,16 +245,23 @@ export function formatSnapshot(snap: HubApiSnapshot): string {
 }
 
 export function checkHubApiSnapshot(root = REPO_ROOT): string[] {
-  const path = join(root, SNAPSHOT_REL_PATH);
+  const errors: string[] = [];
   let baseline: HubApiSnapshot;
   try {
-    baseline = JSON.parse(readFileSync(path, 'utf8')) as HubApiSnapshot;
+    const { core, parts } = readParts(root);
+    const expected = snapshotParts();
+    for (const id of parts.keys()) if (!expected.parts.has(id)) errors.push('orphan ' + shard(id));
+    for (const [id, part] of expected.parts) {
+      if (!parts.has(id)) errors.push('missing ' + shard(id));
+      else if (JSON.stringify(parts.get(id)) !== JSON.stringify(part)) errors.push('stale ' + shard(id));
+    }
+    if (JSON.stringify(core) !== JSON.stringify(expected.core)) errors.push('stale ' + SNAPSHOT_REL_PATH);
+    baseline = aggregate(core, parts.values());
   } catch (e) {
-    return [`${SNAPSHOT_REL_PATH}: missing or unreadable (${(e as Error).message}); run \`cd backend && bun scripts/hub-api.ts --write\``];
+    return [`${SNAPSHOT_REL_PATH}: missing or unreadable (${(e as Error).message}); run \`make tokens\``];
   }
   const current = buildHubApiSnapshot(root);
   const diff = diffHubApiSnapshots(baseline, current);
-  const errors: string[] = [];
   if (diff.apiDecreased) {
     errors.push(`hub-api: HUBLINK_API_VERSION decreased (${baseline.api} -> ${current.api})`);
   }
@@ -508,11 +274,11 @@ export function checkHubApiSnapshot(root = REPO_ROOT): string[] {
   if (!diff.inSync) {
     if (diff.additive.length > 0) {
       errors.push(
-        `hub-api: ${SNAPSHOT_REL_PATH} is out of date with additive changes (register a capability if adding a feature, then run \`cd backend && bun scripts/hub-api.ts --write\`):`,
+        `hub-api: ${SNAPSHOT_REL_PATH} is out of date with additive changes (register a capability if adding a feature, then run \`make tokens\`):`,
       );
       for (const a of diff.additive) errors.push(`  + ${a}`);
     } else if (!diff.requiresApiBump && !diff.apiDecreased) {
-      errors.push(`hub-api: ${SNAPSHOT_REL_PATH} is out of sync; run \`cd backend && bun scripts/hub-api.ts --write\``);
+      errors.push(`hub-api: ${SNAPSHOT_REL_PATH} is out of sync; run \`make tokens\``);
     }
   }
   return errors;
@@ -522,9 +288,11 @@ if (import.meta.main) {
   const write = process.argv.includes('--write');
   const outPath = join(REPO_ROOT, SNAPSHOT_REL_PATH);
   if (write) {
-    const snap = buildHubApiSnapshot(REPO_ROOT);
+    const { core, parts } = snapshotParts();
+    const snap = aggregate(core, parts.values());
     mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, formatSnapshot(snap), 'utf8');
+    for (const [id, part] of parts) writeFileSync(join(REPO_ROOT, shard(id)), JSON.stringify(part, null, 2) + '\n');
+    writeFileSync(outPath, formatSnapshot(core), 'utf8');
     console.log(
       `wrote ${SNAPSHOT_REL_PATH} (api=${snap.api}, proto=${snap.proto}, routes=${snap.routes.length}, errorCodes=${snap.errorCodes.length})`,
     );
