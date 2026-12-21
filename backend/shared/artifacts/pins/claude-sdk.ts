@@ -29,11 +29,11 @@ export interface NpmTarball {
  * devDependency, for its types and the tests, is the same). */
 export const CLAUDE_SDK: NpmTarball = Object.freeze({
   name: '@anthropic-ai/claude-agent-sdk',
-  version: '0.3.322',
-  file: 'claude-agent-sdk-0.3.322.tgz',
-  integrity: 'sha512-r88ij7R3SPV2j3BtFuavgrbWZNE8SVVS42AOQ1KxlS+QnSwNNnUhmVXV3Es2dniZySBYX8ENebL43ffhiB0azw==',
+  version: '0.3.352',
+  file: 'claude-agent-sdk-0.3.352.tgz',
+  integrity: 'sha512-d6P/2pzTa4/RVYmyrPeWpa7fkroI2liXaSu48NxJlRDfC4NcCaU5rutWjGGYVRVSrwHkUukEsTehLwxA4pGF9A==',
   entry: 'sdk.mjs',
-  entrySha256: '1c70356fe073f6c5423fb7138e2f2f6580a790eb055ad247e5d7927f57b53e8b',
+  entrySha256: '84c267985bd9867b74ca89ccf915675b32e3e0e94f3856f93cf58b47156124c8',
   files: Object.freeze(['package.json', 'sdk.mjs', 'LICENSE.md', 'README.md']),
 });
 
@@ -44,7 +44,7 @@ export const NPM_REGISTRY = 'https://registry.npmjs.org';
 /** The tarball's URL in a registry: <registry>/<name>/-/<file>. */
 export const tarballURL = (t: NpmTarball, registry = NPM_REGISTRY): string => `${registry.replace(/\/+$/, '')}/${t.name}/-/${t.file}`;
 
-/** Bounds the tarball (0.3.322's is 1.5 MB) and what is unpacked of it. */
+/** Bounds the tarball and what is unpacked of it. */
 export const MAX_SDK_TARBALL = 32 << 20;
 export const MAX_SDK_UNPACKED = 64 << 20;
 

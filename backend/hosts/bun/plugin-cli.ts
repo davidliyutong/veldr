@@ -1,4 +1,4 @@
-import * as api from '../../../packages/services/src/plugin.ts' with { type: 'text' };
+import api from '../../../packages/services/src/plugin.ts' with { type: 'text' };
 import { mkdirSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -49,9 +49,8 @@ export function initPlugin(directory: string, id = basename(resolve(directory)))
       actions: ['platform'],
     },
   });
-  if (!('default' in api) || typeof api.default !== 'string') throw Error('plugin declarations unavailable');
   const files = {
-    'api.d.ts': api.default.trimEnd(),
+    'api.d.ts': api.trimEnd(),
     'tsconfig.json': JSON.stringify(
       {
         compilerOptions: {

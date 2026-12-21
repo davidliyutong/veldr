@@ -13,10 +13,9 @@ import { createHash, randomBytes, type Hash } from 'node:crypto';
 import { constants, createReadStream, existsSync, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, type FileHandle } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
-import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
-import { extract, type ReadEntry } from 'tar';
+import { extract } from 'tar';
 import { artifactBusy, sameArtifact, withArtifactPaths } from './paths.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { createOutboundFetch } from '#shared/lib/outbound.ts';
@@ -118,42 +117,36 @@ export async function unpackTarGzSafe(
   opts: { strip?: number; keep?: (rel: string) => boolean } = {},
 ): Promise<void> {
   const strip = opts.strip ?? 1;
-  let refused: Error | null = null;
-  let n = 0;
-  const x = extract({
-    cwd: dest,
-    strip,
-    strict: true,
-    preservePaths: false,
-    preserveOwner: false,
-    noMtime: true,
-    filter: (path: string, entry: unknown) => {
-      if (refused) return false;
-      const e = entry as ReadEntry;
-      const why = refusal(path, e.type, e.linkpath ?? '', strip);
-      if (why) {
-        refused = new Error(`the tarball has ${why}`);
-        x.abort(refused);
-        return false;
+  await pipeline(
+    createReadStream(tarball, { highWaterMark: 256 << 10 }),
+    createGunzip(),
+    async function* (source: AsyncIterable<Uint8Array>) {
+      let n = 0;
+      for await (const chunk of source) {
+        n += chunk.byteLength;
+        if (n > maxUnpacked) throw new Error(`the tarball unpacks to more than ${maxUnpacked} bytes`);
+        yield chunk;
       }
-      if (opts.keep && !opts.keep(path.split('/').slice(strip).join('/'))) return false;
-      if (typeof e.mode === 'number') e.mode = entryMode(e.mode, e.type === 'Directory');
-      return true;
     },
-  });
-  const count = new Transform({
-    transform(b: Buffer, _enc, cb) {
-      n += b.length;
-      if (n > maxUnpacked) cb(new Error(`the tarball unpacks to more than ${maxUnpacked} bytes`));
-      else cb(null, b);
-    },
-  });
-  try {
-    await pipeline(createReadStream(tarball, { highWaterMark: 256 << 10 }), createGunzip(), count, x);
-  } catch (e) {
-    throw refused ?? e;
-  }
-  if (refused) throw refused;
+    async (input) =>
+      extract({
+        input,
+        cwd: dest,
+        strip,
+        strict: true,
+        preservePaths: false,
+        preserveOwner: false,
+        noMtime: true,
+        maxDecompressionRatio: 1,
+        filter(path, e) {
+          const why = refusal(path, e.type, e.linkpath ?? '', strip);
+          if (why) throw new Error(`the tarball has ${why}`);
+          if (opts.keep && !opts.keep(path.split('/').slice(strip).join('/'))) return false;
+          if (typeof e.mode === 'number') e.mode = entryMode(e.mode, e.type === 'Directory');
+          return true;
+        },
+      }),
+  );
 }
 
 // ---- Streaming resumable artifact downloader ----
