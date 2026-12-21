@@ -196,13 +196,11 @@ function landscape(on: boolean): void {
     addEventListener() {},
     removeEventListener() {},
   }));
-  // React Aria (the kit's) gives jsdom a screen orientation under test, a
-  // landscape one, which the phone reads before the media query: the side
-  // the phone is on is the test's.
-  Reflect.defineProperty(window.screen, 'orientation', {
-    value: Object.assign(new EventTarget(), { type: on ? 'landscape-primary' : 'portrait-primary' }),
-    configurable: true,
-    writable: true,
+  // A phone in both orientations. jsdom's default screen is tablet-sized.
+  vi.stubGlobal('screen', {
+    width: on ? 844 : 390,
+    height: on ? 390 : 844,
+    orientation: Object.assign(new EventTarget(), { type: on ? 'landscape-primary' : 'portrait-primary' }),
   });
 }
 

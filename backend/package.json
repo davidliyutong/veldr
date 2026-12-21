@@ -40,10 +40,10 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "2.15.0",
     "@modelcontextprotocol/server": "2.6.0",
-    "@noble/hashes": "1.8.0",
+    "@noble/hashes": "2.5.1",
     "@simplewebauthn/server": "14.2.1",
     "execa": "10.2.1",
-    "hono": "5.0.0",
+    "hono": "5.0.3",
     "jsonc-parser": "3.3.1",
     "mongodb": "7.10.1",
     "mysql2": "3.27.0",
