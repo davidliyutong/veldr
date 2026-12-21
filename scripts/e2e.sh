@@ -86,6 +86,7 @@ fake() {
 }
 
 if [[ -z "${SKIP_BUILD:-}" ]]; then
+  pnpm -C backend install --frozen-lockfile >/dev/null
   echo "==> terminal module and encoder"
   bun backend/scripts/fetch-deps.ts
   if [[ -z "${SKIP_NATIVE:-}" ]]; then
@@ -102,7 +103,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   # The Mobile PWA as it is deployed (its static build), which the
   # screenshot generator serves to a phone-sized window.
   echo "==> mobile PWA"
-  (cd mobile && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
+  (cd mobile && pnpm install --frozen-lockfile >/dev/null && pnpm run build)
   rm -rf "$OUT/mobile" && mkdir -p "$OUT" && cp -R mobile/dist "$OUT/mobile"
   platforms="$os/$arch"
   [[ -n "$darch" && "linux/$darch" != "$platforms" ]] && platforms="$platforms linux/$darch"
@@ -126,7 +127,6 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     fake http "$OUT/linux-$darch/e2e-http" "linux-$darch-musl"
   fi
   echo "==> machine builds"
-  (cd backend && pnpm install --frozen-lockfile >/dev/null)
   common=(--hc "$OUT/hc" --encoder dist/deps/encoder --native dist/native)
   # The bridge extension when a build staged it (scripts/build.sh).
   [[ -d dist/payload/ext ]] && common+=(--ext dist/payload/ext)
