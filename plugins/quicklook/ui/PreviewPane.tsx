@@ -147,6 +147,7 @@ function PreviewContent({ generation, m, pane, path, focused, shown = true, onAc
   usePaneZoom(bodyRef, {
     step: (dir) => setScale((s) => zoomStep(s, dir)),
     zoomed: () => scaleRef.current !== 100,
+    percent: () => scaleRef.current,
     reset: () => setScale(100),
   });
   useEffect(() => keepPaneZoom(m, pane, scale === 100 ? undefined : scale), [m, pane, scale]);

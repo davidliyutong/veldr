@@ -22,7 +22,9 @@ import { isHeaderActionEntry, type PluginDef, type TerminalHeaderProps } from '.
 import { PanelPanePlace } from '../plugin-host/panelHeader';
 import { leafView, paneView, pluginName, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugin-host/registry';
 import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
+import { resetPaneZoom, usePaneZoomPercent } from '../core/zoom';
 import {
+  Badge,
   copyWithFeedback,
   PaneHeaderStatus,
   PINNED,
@@ -110,6 +112,14 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   // actions before the pane's own (ui/PaneHeaderSlot.tsx).
   const content = usePaneHeaderContent(usePaneHeaderStore(adapted || L.isPreviewLeaf(leaf) ? paneHeaderKey(m, pane) : undefined));
   const ref = useRef<HTMLDivElement>(null);
+  // The content's own zoom (a pinch, Ctrl with the wheel: zoom.ts) after
+  // that state, on every pane, focused or not.
+  const paneEl = () => ref.current?.closest('.pane[data-pane]');
+  const zoomPercent = usePaneZoomPercent(paneEl);
+  const status =
+    zoomPercent === undefined
+      ? content.status
+      : [...content.status, <PaneZoomLevel key="zoom" percent={zoomPercent} onReset={() => void resetPaneZoom(paneEl())} />];
   const onRename = L.isTerminalLeaf(leaf)
     ? () => startPaneRename(m, pane)
     : adapted
@@ -177,12 +187,12 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
     >
       {L.isTerminalLeaf(leaf) ? (
         <>
-          <TerminalHeading m={m} terminal={pane} home={home} />
+          <TerminalHeading m={m} terminal={pane} home={home} viewStatus={status} />
           <TerminalActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} />
         </>
       ) : adapted ? (
         <PanelPanePlace.Provider value={place ?? null}>
-          <PluginHeading m={m} pane={pane} view={adapted} home={home} contentStatus={content.status} />
+          <PluginHeading m={m} pane={pane} view={adapted} home={home} contentStatus={status} />
         </PanelPanePlace.Provider>
       ) : L.isPreviewLeaf(leaf) ? (
         <>
@@ -195,7 +205,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           >
             {title}
           </FileTitle>
-          <PaneHeaderStatus status={content.status} />
+          <PaneHeaderStatus status={status} />
           <PanePath m={m} path={leaf.preview.path} displayPath={dirname(leaf.preview.path)} home={home} />
         </>
       ) : null}
@@ -203,6 +213,24 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
     </div>
   );
 });
+
+/** How much a pane's content is zoomed on its own; pressing it resets the
+ * zoom, the keyboard staying where it is. */
+function PaneZoomLevel({ percent, onReset }: { percent: number; onReset(): void }) {
+  return (
+    <Tooltip content={t('pane.zoomedHint', { percent })}>
+      <button
+        type="button"
+        className="pane-zoom-level"
+        aria-label={t('pane.resetZoom', { percent })}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onReset}
+      >
+        <Badge tone="accent">{`${percent}%`}</Badge>
+      </button>
+    </Tooltip>
+  );
+}
 
 /** Takes a header's buttons out of the Tab order (the header is the stop). */
 function quiet(el: HTMLElement | null) {
@@ -294,8 +322,19 @@ export function PanePath({
   );
 }
 
-/** A terminal's state, title (renamed by a double click), agent and folder. */
-function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; home?: string }) {
+/** A terminal's state, title (renamed by a double click), agent, its
+ * view's state (viewStatus) and folder. */
+function TerminalHeading({
+  m,
+  terminal,
+  home,
+  viewStatus,
+}: {
+  m: string;
+  terminal: string;
+  home?: string;
+  viewStatus: readonly React.ReactNode[];
+}) {
   const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
   const agent = agentOf(record);
   const status = agentStatus(record);
@@ -306,6 +345,7 @@ function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; h
       {agent && <AgentIcon kind={agent} className="pane-kind" />}
       <PaneTitle m={m} terminal={terminal} title={terminalTitle(record, terminal)} name={paneName(record)} />
       {agent && <span className="pane-agent">{agent}</span>}
+      <PaneHeaderStatus status={viewStatus} />
       <PanePath m={m} path={cwd} terminal={terminal} home={home} />
     </>
   );

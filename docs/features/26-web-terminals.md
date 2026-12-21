@@ -48,6 +48,8 @@ OSC 52 writes go through `terminal.programClipboard`: **Automatic** copies only 
 
 A pinch over a terminal changes that pane's font by 1 px a step, within the font setting's bounds, and fits the terminal's columns and rows again as the setting does, so its program sees a resize; the other panes and the window keep their size. It lasts while the pane is open in this window and is not saved; Reset Zoom puts it back ([04](04-layout-and-keyboard.md#keybindings)). Chromium sends a pinch as a wheel event with Ctrl, so Ctrl with the wheel zooms too and no longer reaches a program that reports the mouse: the two cannot be told apart, and the pinch is what users do.
 
+Ctrl held with the wheel by mistake zooms a pane as well, and resizes its program. So while a pane's content is zoomed on its own (a terminal, an editor, a preview), its header shows how much beside its title, focused or not, and pressing that resets it; a PDF shows its zoom in its own toolbar instead. A hint that shows only while zooming was rejected: a zoom noticed later would have nothing on screen to explain it or undo it.
+
 ### F6 is the window's
 
 F6, in any combination, moves between the window's regions ([04](04-layout-and-keyboard.md#keybindings)); React Aria's landmark manager takes it in the capture phase, before the pane, and the desktop app's terminal drops it too when no region is there to go to (`terminalKey`), so a program never gets it there. The pane's encoder still has its bytes (`vt-keys.json`) for the Mobile PWA, which has no regions and sends it.

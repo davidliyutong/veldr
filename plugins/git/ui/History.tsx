@@ -46,6 +46,10 @@ import {
 export const PAGE = 200;
 /** A lane's width in pixels. */
 const LANE = 12;
+/** The most of a row the lanes take (many branches open at once): the
+ * lanes beyond are cut off, the subject keeps the rest; the graph pane
+ * shows them all. */
+const GRAPH_MAX = '33%';
 /** Persisted branch scope ('all' | 'current') and remote-tracking toggle. */
 export const HISTORY_SCOPE_KEY = 'git.historyScope';
 export const HISTORY_REMOTES_KEY = 'git.historyRemotes';
@@ -258,9 +262,15 @@ export function History({
 
   const graphCell = (l: Line): ReactNode => {
     if (l.kind === 'more') return null;
-    if (l.kind === 'commit')
-      return <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} kind={l.c.hash === head ? 'head' : 'commit'} />;
-    return <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />;
+    return (
+      <span className="git-history-lanes">
+        {l.kind === 'commit' ? (
+          <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} kind={l.c.hash === head ? 'head' : 'commit'} />
+        ) : (
+          <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />
+        )}
+      </span>
+    );
   };
 
   const subjectCell = (l: Line): ReactNode => {
@@ -337,7 +347,7 @@ export function History({
   };
 
   const columns: TableColumn<Line>[] = [
-    { key: 'graph', header: '', width: `${lanes * LANE}px`, cell: graphCell },
+    { key: 'graph', header: '', width: `min(${lanes * LANE}px, ${GRAPH_MAX})`, cell: graphCell },
     { key: 'subject', header: t('git.history.commit'), cell: subjectCell },
     { key: 'when', header: t('git.history.when'), width: '5.5rem', align: 'end', cell: whenCell },
   ];

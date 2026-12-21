@@ -14,10 +14,12 @@ import { isDomElement, commandWindow } from '@workspace/ui/window';
 // usePaneZoom; anywhere else a pinch does nothing, and never zooms the
 // window. Reset Zoom resets the focused pane's own zoom when it has one,
 // else the window's (commands.ts). The zoom lasts while the pane is open and
-// is not saved.
+// is not saved. While a pane is zoomed its header shows how much, and
+// pressing that resets it (PaneHeader.tsx): Ctrl held with the wheel zooms
+// too, so a pane may be zoomed without the user meaning to.
 
 import { paneKey } from './paneKey';
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useRef, useSyncExternalStore, type RefObject } from 'react';
 import { hostCaps } from '../host';
 import { resetSetting, setSetting, settingValue, useSettings } from './settings';
 
@@ -59,6 +61,10 @@ export interface PaneZoom {
   step(dir: 1 | -1): void;
   /** Whether it is zoomed away from its default. */
   zoomed(): boolean;
+  /** Its zoom in percent of its default, which the pane's header shows
+   * while it is zoomed; none from a content that shows its zoom itself (a
+   * PDF's toolbar). */
+  percent?(): number | undefined;
   /** Back to its default. */
   reset(): void;
 }
@@ -79,8 +85,9 @@ const changed = () => {
   for (const fn of [...watchers]) fn();
 };
 
-/** Calls fn after a pane's own zoom changed (the desktop app's Reset Zoom
- * item follows it); returns the stop. */
+/** Calls fn after a pane's own zoom changed, or a pane with one came or
+ * went (the desktop app's Reset Zoom item and the panes' headers follow
+ * it); returns the stop. */
 export function watchPaneZooms(fn: () => void): () => void {
   watchers.add(fn);
   return () => void watchers.delete(fn);
@@ -150,11 +157,14 @@ export function registerPaneZoom(el: HTMLElement, zoom: PaneZoom): () => void {
   zooms.set(el, entry);
   el.setAttribute('data-pane-zoom', '');
   const off = followPinch(el.ownerDocument.defaultView);
+  // A view mounted again may come with the zoom its pane kept.
+  changed();
   return () => {
     off();
     if (zooms.get(el) !== entry) return;
     zooms.delete(el);
     el.removeAttribute('data-pane-zoom');
+    changed();
   };
 }
 
@@ -169,9 +179,14 @@ export function usePaneZoom(ref: RefObject<HTMLElement | null>, zoom: PaneZoom):
     return registerPaneZoom(el, {
       step: (dir) => latest.current.step(dir),
       zoomed: () => latest.current.zoomed(),
+      percent: () => latest.current.percent?.(),
       reset: () => latest.current.reset(),
     });
   }, [ref]);
+  // A step that is state shows in a later render, as does a change of the
+  // setting the zoom is relative to: the header follows what it shows.
+  const percent = zoom.percent?.();
+  useEffect(() => changed(), [percent]);
 }
 
 const zoomsIn = (pane: Element | null | undefined): PaneZoom[] =>
@@ -180,6 +195,21 @@ const zoomsIn = (pane: Element | null | undefined): PaneZoom[] =>
 /** Whether the content of a pane (its element) is zoomed on its own. */
 export function paneZoomed(pane: Element | null | undefined): boolean {
   return zoomsIn(pane).some((z) => z.zoomed());
+}
+
+/** The own zoom of a pane's content its header shows, in percent;
+ * undefined at its default and from a content that shows it itself. */
+export function paneZoomPercent(pane: Element | null | undefined): number | undefined {
+  for (const z of zoomsIn(pane)) {
+    const percent = z.zoomed() ? z.percent?.() : undefined;
+    if (percent !== undefined) return percent;
+  }
+  return undefined;
+}
+
+/** paneZoomPercent of the pane pane() gives, following its changes. */
+export function usePaneZoomPercent(pane: () => Element | null | undefined): number | undefined {
+  return useSyncExternalStore(watchPaneZooms, () => paneZoomPercent(pane()));
 }
 
 /** Resets the own zoom of a pane's content; false when it had none. */
@@ -222,6 +252,11 @@ export function zoomedFont(base: number, steps: number): number {
   const lo = typeof def?.min === 'number' ? def.min : 6;
   const hi = typeof def?.max === 'number' ? def.max : 40;
   return Math.min(hi, Math.max(lo, base + steps));
+}
+
+/** A font zoomed by steps from base, in percent of base. */
+export function fontZoomPercent(base: number, steps: number): number {
+  return base > 0 ? Math.round((zoomedFont(base, steps) / base) * 100) : 100;
 }
 
 /** A font zoom's steps after one more step dir from base, kept within the

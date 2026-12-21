@@ -212,6 +212,8 @@ export const en = {
   'pane.more': 'More Pane Actions',
   'pane.actions': 'Pane actions',
   'pane.copyPathHint': '{path} · click to copy',
+  'pane.zoomedHint': 'Zoomed to {percent}% · click to reset',
+  'pane.resetZoom': 'Reset Zoom ({percent}%)',
   'pane.pathCopied': 'Copied {path}',
 
   'editor.menu.goToDefinition': 'Go to Definition',

@@ -2,7 +2,7 @@
 //
 // A terminal pane's pinch zoom: zooms its own font size by 1 px per step,
 // respects the font setting's bounds, persists across remounts while open,
-// and resets via resetPaneZoom.
+// shows in the pane's header, and resets via resetPaneZoom or the header.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -49,6 +49,7 @@ import { fakeSettingsApi } from '@test/settings';
 import { FakeHub, settle } from '@test/hub';
 import { splitLayout } from '@test/layout';
 import { TerminalView } from '../TerminalView';
+import { PaneHeader } from '../../../../renderer/src/components/PaneHeader';
 
 let t0 = 0;
 function wheel(el: Element, deltaY: number, init: WheelEventInit = {}) {
@@ -130,5 +131,24 @@ describe('TerminalView pinch zoom', () => {
     expect(term('t1').created.fontSize).toBe(15);
     act(() => void resetPaneZoom(ui.host));
     expect(size('t1')).toBe(13);
+  });
+
+  it('shows how much in its header, focused or not, and pressing that resets it', async () => {
+    const pane = (terminal: string, focused: boolean) =>
+      createElement(
+        'div',
+        { className: 'pane', 'data-pane': terminal, 'data-m': 'a' },
+        createElement(PaneHeader, { m: 'a', pane: terminal, leaf: { terminal }, ws: 'w1', focused, zoomed: false }),
+        createElement(TerminalView, { m: 'a', terminal, focused, onActivate: () => {} }),
+      );
+    await ui.renderAsync(createElement('div', null, pane('t1', false), pane('t2', true)));
+    const level = () => ui.host.querySelector<HTMLButtonElement>('.pane-zoom-level');
+    expect(level()).toBeNull();
+    pinch(ui.host.querySelector('.term-host')!, -PINCH_STEP_PX * 2);
+    expect(level()?.closest('.pane')?.getAttribute('data-pane')).toBe('t1');
+    expect(level()?.textContent).toBe('115%');
+    act(() => level()!.click());
+    expect(size('t1')).toBe(13);
+    expect(level()).toBeNull();
   });
 });

@@ -209,6 +209,8 @@ export const zhCN: Messages = {
   'pane.more': '更多窗格操作',
   'pane.actions': '窗格操作',
   'pane.copyPathHint': '{path} · 点击复制',
+  'pane.zoomedHint': '已缩放到 {percent}% · 点击恢复',
+  'pane.resetZoom': '恢复缩放（{percent}%）',
   'pane.pathCopied': '已复制 {path}',
 
   'editor.menu.goToDefinition': '转到定义',

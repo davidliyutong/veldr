@@ -26,7 +26,7 @@ import { notifyMonacoEditorCreated } from './monacoHooks';
 import { attachEditorMenu } from './monacoMenu';
 import { appearanceOf, resolveTheme, useSystemAppearance } from '../core/appearance';
 import { quoteFontFamily } from '@workspace/terminal/fonts';
-import { registerPaneZoom, stepFont, zoomedFont } from '../core/zoom';
+import { fontZoomPercent, registerPaneZoom, stepFont, zoomedFont } from '../core/zoom';
 import { lineTokenizer, type LineTokenizer } from '@workspace/session-views/highlight/highlighter';
 import { LANGS, languageOf } from '@workspace/session-views/highlight/languages';
 import { ROLES, ROLE_STYLE, ROLE_TOKEN } from '@workspace/session-views/highlight/roles';
@@ -339,6 +339,7 @@ export function zoomEditorFont(el: HTMLElement, e: FontFollower) {
       if (next !== steps) set(next);
     },
     zoomed: () => !!fontSteps.get(e),
+    percent: () => fontZoomPercent(fontOptions().fontSize ?? 0, fontSteps.get(e) ?? 0),
     reset: () => set(0),
   });
   e.onDidDispose(off);
