@@ -1,6 +1,7 @@
 // Declarative public /ws events and error codes for the machines feature.
 
 export const WS_EVENTS = [
+  { type: 'reconnect', direction: 'in', owner: 'backend' },
   { type: 'retry', direction: 'in', owner: 'backend' },
   { type: 'stop', direction: 'in', owner: 'backend' },
   { type: 'machines', direction: 'out', owner: 'backend' },

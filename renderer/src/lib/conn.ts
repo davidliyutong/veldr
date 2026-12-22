@@ -305,6 +305,12 @@ class Conn {
     this.send({ t: 'stop', m: machine });
   }
 
+  /** Connects a ready machine again (its transport applies); only while
+   * connected: a reconnect replayed later would drop a newer session. */
+  reconnectMachine(machine: string) {
+    this.sendNow({ t: 'reconnect', m: machine });
+  }
+
   /** Connects at once rather than at the next attempt (the status bar's
    * Retry); nothing while connected or connecting. */
   reconnectNow() {

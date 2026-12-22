@@ -124,6 +124,12 @@ export const machinesPlugin = (options: Partial<MachinesOptions> = {}) =>
       logins.clearQuiet(mc.id);
       mc.wake();
     });
+    // Connects a ready machine again, staying ready meanwhile: a change of
+    // its transport applies at once.
+    pages.on('reconnect', (_p, m) => {
+      const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
+      mc?.reconnect();
+    });
     // Interrupts an in-flight connection attempt or automatic retry wait,
     // parking the machine for manual Retry or Disable.
     pages.on('stop', (_p, m) => {

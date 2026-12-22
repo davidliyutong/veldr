@@ -303,6 +303,100 @@ describe('Machine transport state & hitless upgradeSession', () => {
     await done;
   });
 
+  test('reconnect moves a ready machine to a new session without leaving ready, and a failed dial keeps the current one', async () => {
+    const agents: FakeAgent[] = [];
+    let dials = 0;
+    let refuse = false;
+    const dial: Dialer = async () => {
+      dials++;
+      if (refuse) throw new Error('unreachable');
+      const agent = await makeAgent('yamux');
+      agents.push(agent);
+      return { session: agent.session, platform: 'linux/amd64' };
+    };
+    const states: State[] = [];
+    const logs: string[] = [];
+    const m = new Machine(sshSpec('gpu'), {
+      dial,
+      logger: (l) => void logs.push(l),
+      publish: (st) => void states.push(st),
+      streams: () => undefined,
+      localSupported: true,
+      timing: { drainGraceMs: 20 },
+    });
+    expect(m.reconnect()).toBe(false);
+    const ac = new AbortController();
+    const done = m.run(ac.signal);
+    await waitFor('ready', () => m.ready);
+    // On QUIC, as after an upgrade: the new session is the dial's (yamux).
+    const quic = await makeAgent('quic');
+    expect(m.upgradeSession(quic.session)).toBe(true);
+    states.length = 0;
+
+    expect(m.reconnect()).toBe(true);
+    expect(m.state().reconnect).toBe('running');
+    expect(m.reconnect()).toBe(false);
+    await waitFor('moved to the new session', () => m.live() === agents[1]?.session);
+    expect(m.state().transport).toBe('yamux');
+    expect(m.state().reconnect).toBeUndefined();
+    await quic.session.done();
+    expect(m.ready).toBe(true);
+    expect(states.every((s) => s.status === 'ready')).toBe(true);
+    expect(logs).toContain('machine gpu: reconnected');
+
+    refuse = true;
+    expect(m.reconnect()).toBe(true);
+    await waitFor('the dial failed', () => logs.some((l) => l.includes('asked to reconnect; connecting again failed')));
+    expect(dials).toBe(3);
+    expect(m.state().reconnect).toBe('failed');
+    expect(m.ready).toBe(true);
+    expect(m.live()).toBe(agents[1]!.session);
+    expect(states.every((s) => s.status === 'ready')).toBe(true);
+
+    ac.abort();
+    await done;
+  });
+
+  test('a session upgraded while a reconnect waits for the new node is closed once the reconnect replaces it', async () => {
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    let greeting = false;
+    const agents: FakeAgent[] = [];
+    const m = new Machine(sshSpec('gpu'), {
+      dial: async () => {
+        const agent = await makeAgent('yamux');
+        if (agents.push(agent) === 2) {
+          const request = agent.session.request.bind(agent.session);
+          agent.session.request = async (...args) => {
+            greeting = true;
+            await answered;
+            return request(...args);
+          };
+        }
+        return { session: agent.session, platform: 'linux/amd64' };
+      },
+      logger: () => {},
+      publish: () => {},
+      streams: () => undefined,
+      localSupported: true,
+      timing: { drainGraceMs: 20 },
+    });
+    const ac = new AbortController();
+    const done = m.run(ac.signal);
+    await waitFor('ready', () => m.ready);
+    expect(m.reconnect()).toBe(true);
+    await waitFor('the new node is asked', () => greeting);
+    const quic = await makeAgent('quic');
+    expect(m.upgradeSession(quic.session)).toBe(true);
+    answer();
+    await waitFor('reconnected', () => m.live() === agents[1]!.session);
+    await waitFor('the replaced sessions closed', () => quic.session.closed && agents[0]!.session.closed);
+    expect(m.ready).toBe(true);
+    expect(agents[1]!.session.closed).toBe(false);
+    ac.abort();
+    await done;
+  });
+
   test('old session dying early during drainGraceMs suppresses lost and keeps upgraded session ready', async () => {
     let oldLost = 0;
     let dialCount = 0;

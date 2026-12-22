@@ -7,7 +7,8 @@
 // lists each language in itself then in the UI's language after "Auto
 // (system: …)", a changed setting has a dot and a Reset to Default, the row's
 // menu offers reset, a machine's own value, its id and settings.json, a view
-// only row says why on its control, and settings.json is opened at the
+// only row says why on its control, a setting of a machine's connection
+// says what it uses and reconnects it, and settings.json is opened at the
 // setting's line.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,6 +25,7 @@ import { localeName, locales, systemLocale, t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import { builtinSettingHints, useSettings, type SettingDef } from '../../core/settings';
 import { lineOfSetting } from '../../actions/settingsFile';
+import { conn } from '../../lib/conn';
 import { useStore } from '../../state/store';
 
 const defs: SettingDef[] = [
@@ -97,6 +99,7 @@ afterEach(async () => {
   await ui.unmount();
   useMenu.setState({ menu: undefined });
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('choosing a control', () => {
@@ -253,6 +256,48 @@ describe('a setting row', () => {
       },
     ]);
     expect(useSettings.getState().values['gui.enabled'].machines?.gpu).toBe(false);
+  });
+
+  it('in a machine’s scope, a setting of its connection says what it uses and reconnects it', async () => {
+    const transport: SettingDef = {
+      owner: 'backend',
+      key: 'machines.transport',
+      type: 'enum',
+      enum: ['auto', 'quic', 'yamux'],
+      default: 'yamux',
+      scope: 'remote-machine',
+      section: 'appearance',
+      order: 7,
+      effect: 'reconnect',
+      control: 'select',
+    };
+    const all = [...defs, transport];
+    useSettings.setState({ defs: all });
+    const sent: unknown[] = [];
+    vi.spyOn(conn, 'sendNow').mockImplementation((m) => void sent.push(m));
+    const show = (m?: MachineState) => ui.renderAsync(createElement(SectionView, { id: 'appearance', defs: all, machine: m }));
+    const note = () => row('machines.transport').querySelector<HTMLElement>('[data-connection]');
+
+    await show();
+    expect(note()).toBeNull();
+    const gpu = { id: 'gpu', label: 'gpu-box', kind: 'ssh', target: 'u@gpu', enabled: true } as const;
+    await show({ ...gpu, status: 'ready', transport: 'quic', updated_at: 1 });
+    expect(note()!.textContent).toContain(t('settings.connection.now', { transport: t('settings.connection.quic') }));
+    await act(async () => note()!.querySelector<HTMLButtonElement>('[data-reconnect]')!.click());
+    expect(sent).toEqual([{ t: 'reconnect', m: 'gpu' }]);
+    // As the hub says, whatever else of the machine changes meanwhile.
+    await show({ ...gpu, status: 'ready', transport: 'quic', reconnect: 'running', updated_at: 2 });
+    expect(note()!.querySelector('[data-reconnect]')).toBeNull();
+    expect(note()!.querySelector('[role=status]')!.textContent).toBe(t('settings.connection.reconnecting'));
+    await show({ ...gpu, status: 'ready', transport: 'quic', reconnect: 'failed', updated_at: 3 });
+    expect(note()!.querySelector('[role=status]')!.textContent).toBe(t('settings.connection.failed'));
+    expect(note()!.querySelector('[data-reconnect]')).not.toBeNull();
+    await show({ ...gpu, status: 'ready', transport: 'yamux', updated_at: 4 });
+    expect(note()!.querySelector('[role=status]')).toBeNull();
+    expect(note()!.textContent).toContain(t('settings.connection.yamux'));
+    expect(note()!.querySelector('[data-reconnect]')).not.toBeNull();
+    await show({ ...gpu, status: 'connecting', updated_at: 5 });
+    expect(note()).toBeNull();
   });
 });
 

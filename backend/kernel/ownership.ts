@@ -506,6 +506,7 @@ export const WS_EVENTS = [
   { type: 'files.watch', direction: 'in', owner: 'backend', channel: '/ws' },
   { type: 'git.watch', direction: 'in', owner: 'backend', channel: '/ws' },
   { type: 'ping', direction: 'in', owner: 'backend', channel: '/ws' },
+  { type: 'reconnect', direction: 'in', owner: 'backend', channel: '/ws' },
   { type: 'retry', direction: 'in', owner: 'backend', channel: '/ws' },
   { type: 'stop', direction: 'in', owner: 'backend', channel: '/ws' },
   { type: 'theme', direction: 'in', owner: 'backend', channel: '/ws' },

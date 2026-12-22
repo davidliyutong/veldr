@@ -215,23 +215,28 @@
   background: var(--accent);
 }
 /* Its name and description on the left, its control on the right
-   (SettingItem); on a narrow page the control goes under the text. */
+   (SettingItem, a ui-flow): a control too wide beside the text goes under
+   it, never over it (segments of long labels cannot shrink), and on a
+   narrow page every control does. A dropdown cuts its value instead. */
 .setting-main {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   column-gap: 16px;
+  row-gap: 4px;
 }
 .setting-text {
+  flex: 1 1 16rem;
   min-width: 0;
 }
 .setting-end {
   display: flex;
+  flex: 0 1 auto;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
   min-width: 0;
-  max-width: 28rem;
+}
+.setting-end .picker-button {
+  max-width: min(28rem, 100%);
 }
 /* What needs the row's width: swatches, a preview, a list, a table. */
 .setting-wide {
@@ -239,13 +244,9 @@
   min-width: 0;
 }
 @container settings-content (max-width: 36rem) {
-  .setting-main {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .setting-end {
+    flex-basis: 100%;
     justify-content: flex-start;
-    margin-top: 4px;
-    max-width: none;
   }
 }
 .setting-head {

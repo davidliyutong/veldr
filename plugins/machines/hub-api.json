@@ -89,6 +89,7 @@
   "proxies": [],
   "wsEvents": {
     "in": [
+      "reconnect",
       "retry",
       "stop"
     ],

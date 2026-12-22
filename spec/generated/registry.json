@@ -2487,7 +2487,8 @@
     },
     "machines.transport": {
       "effect": "reconnect",
-      "advanced": true
+      "advanced": true,
+      "control": "select"
     },
     "purpose.ai.commit": {
       "growing": true

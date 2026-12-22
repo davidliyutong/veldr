@@ -31,6 +31,8 @@ export const settings = defineModule({
       order: 55,
       // The connection's own: the next one uses it.
       effect: 'reconnect',
+      // Its options are said in phrases, too long side by side.
+      control: 'select',
       advanced: true,
     }),
   },
