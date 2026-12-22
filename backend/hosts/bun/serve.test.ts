@@ -183,10 +183,9 @@ describe('serve', () => {
     60_000,
   );
 
-  extended(
+  extended.skipIf(process.platform === 'win32')(
     'headless serve binds only client.sock (0600) with no TCP listener',
     async () => {
-      if (process.platform === 'win32') return;
       const inst = `e2e-sock-${process.pid}`;
       const home = serveHome('serve-sock-', inst);
       const { child, ready: readyPromise } = startServe(home, inst);
@@ -224,10 +223,9 @@ describe('serve', () => {
   // --device-class mobile` does), its Noise IK session over WSS and the
   // Hub's answers to it. No machine is connected (--machine names none), so
   // nothing is started on this host.
-  extended(
+  extended.skipIf(process.platform === 'win32')(
     'with --wss-listen a paired mobile device reaches the hub over WSS, the only TCP port it binds',
     async () => {
-      if (process.platform === 'win32') return; // pairing goes through client.sock
       const inst = `e2e-wss-${process.pid}`;
       const home = serveHome('serve-wss-', inst);
       const { child, ready } = startServe(home, inst, ['--wss-listen', '127.0.0.1:0', '--machine', 'none']);
@@ -322,10 +320,9 @@ describe('serve', () => {
   // paired desktop device (over a dial relay on client.sock): the setting
   // starts it, /api/remote reports it, a paired phone reaches it, and
   // clearing the setting stops it. --wss-listen= fixes it off.
-  extended(
+  extended.skipIf(process.platform === 'win32')(
     'an administrator turns the WSS endpoint on and off with PUT /api/backend/settings',
     async () => {
-      if (process.platform === 'win32') return; // pairing goes through client.sock
       const inst = `e2e-remote-${process.pid}`;
       const home = serveHome('serve-remote-', inst);
       const settingsClient = async (admin: Awaited<ReturnType<typeof openClientSession>>, host: string) => {

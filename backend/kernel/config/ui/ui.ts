@@ -274,5 +274,7 @@ export const UI = defineModule({
       section: 'notifications',
       order: 50,
     }),
+    // Whether the desktop app looks for a newer release when it starts.
+    'notifications.updates': bool({ owner: 'ui', default: true, section: 'notifications', order: 60 }),
   },
 });

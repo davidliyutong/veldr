@@ -1,8 +1,9 @@
 name: ci
 
+# Only pull requests: main's branch protection takes changes through one that is
+# up to date with main and passed these jobs, so a run after the merge would test
+# the same content again. The protection names the jobs: rename them together.
 on:
-  push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -13,7 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Security updates target main. Only routine bot PRs to dev use this path.
+  # Only Dependabot's version updates to dev use this path: main's protection
+  # counts the jobs it skips as passed.
   dependencies:
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.base_ref == 'dev'
     runs-on: ubuntu-24.04
@@ -134,7 +136,7 @@ jobs:
       - name: Static checks, typecheck and formatting (all packages)
         id: checks
         env:
-          ALLOWLIST_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+          ALLOWLIST_BASE: ${{ github.event.pull_request.base.sha || 'HEAD^' }}
         continue-on-error: true
         run: >
           bun scripts/check-all.ts

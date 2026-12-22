@@ -239,7 +239,7 @@ export class ArtifactStore {
       let fh: FileHandle | undefined;
       try {
         if (!(await this.directory(namespace))) return null;
-        const opened = await openRegular(dest, { noFollow: true });
+        const opened = await openRegular(dest, { noFollow: true, setTimes: true });
         fh = opened.fh;
         if (opened.stat.size > MAX_ARTIFACT_BYTES) return null;
         const buf = await readHandleMax(fh, MAX_ARTIFACT_BYTES);
@@ -271,7 +271,7 @@ export class ArtifactStore {
     return withArtifactPaths([dest], undefined, async () => {
       try {
         if (!(await this.directory(namespace))) return false;
-        const { fh } = await openRegular(dest, { noFollow: true });
+        const { fh } = await openRegular(dest, { noFollow: true, setTimes: true });
         try {
           const t = new Date(nowMs);
           await fh.utimes(t, t);

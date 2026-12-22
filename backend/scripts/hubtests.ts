@@ -2,7 +2,9 @@
 // relative until the runner switches to backend/ to load its Bun preload.
 import { join, posix } from 'node:path';
 
-const hubRoots = ['shared/agents', 'shared/host', 'shared/lib', 'shared/proto', 'kernel', 'hosts/common', 'hosts/desktop'];
+// Whole trees: a new directory of what the hub runs is tested on Windows
+// without being listed here. Only the machine side stays out.
+const hubRoots = ['shared', 'kernel', 'hosts/bun', 'hosts/common', 'hosts/desktop'];
 
 function tests(root: string, pattern: string, suffix = 'ts') {
   return [...new Bun.Glob(pattern + '/**/*.test.' + suffix).scanSync({ cwd: root })]
@@ -27,7 +29,7 @@ export function pluginTestFiles(root: string, id?: string, hubOnly = false) {
   const dir = pluginDir(id);
   return (
     hubOnly
-      ? tests(root, dir + 'hub/__tests__')
+      ? tests(root, dir + '{hub,shared}/__tests__')
       : [...tests(root, dir + '{hub,machine,shared,scripts}/__tests__'), ...tests(root, dir + 'tests')]
   ).sort();
 }

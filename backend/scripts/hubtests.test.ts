@@ -37,7 +37,9 @@ export function unguardedModeAsserts(text: string): number[] {
         }
         if (!p.isCallExpression()) return false;
         const fn = p.node.callee;
-        return /^(test|it|describe)\.skipIf\(process\.platform\s*===\s*['"]win32['"]\)$/.test(text.slice(fn.start!, fn.end!));
+        return /^(test|it|describe|extended|extendedDescribe)\.skipIf\(process\.platform\s*===\s*['"]win32['"]\)$/.test(
+          text.slice(fn.start!, fn.end!),
+        );
       });
       if (!guarded) out.push(loc.start.line);
     },
@@ -49,11 +51,14 @@ describe('the hub-side tests', () => {
   test('the files test:hub runs', () => {
     const files = hubTestFiles(ROOT);
     expect(files).toContain('shared/host/bundle.test.ts');
+    expect(files).toContain('shared/store/host.test.ts');
+    expect(files).toContain('hosts/bun/serve.test.ts');
     expect(files).toContain('kernel/config/settings/settings.test.ts');
     expect(files).toContain('kernel/machines/machine.test.ts');
     expect(files).toContain('../plugins/vault/hub/__tests__/store.test.ts');
-    expect(files.some((f) => f.startsWith('machine/'))).toBe(false);
-    expect(files.some((f) => f.startsWith('../plugins/') && !f.includes('/hub/__tests__/'))).toBe(false);
+    expect(files).toContain('../plugins/pricing/shared/__tests__/pricing.test.ts');
+    expect(files.some((f) => /^(?:hosts\/)?machine\//.test(f))).toBe(false);
+    expect(files.some((f) => f.startsWith('../plugins/') && !/\/(?:hub|shared)\/__tests__\//.test(f))).toBe(false);
   });
 
   test('assert POSIX modes only off Windows', () => {

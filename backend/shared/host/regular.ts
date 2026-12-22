@@ -58,6 +58,9 @@ export interface OpenRegularOptions {
   noFollow?: boolean;
   /** On POSIX, require `stat.uid === uid` when `uid >= 0` (else NotRegular). */
   uid?: number;
+  /** The handle also sets the file's times, which Windows allows only one
+   * opened for writing. */
+  setTimes?: boolean;
 }
 
 export interface ReadRegularStreamOptions extends OpenRegularOptions {
@@ -65,7 +68,8 @@ export interface ReadRegularStreamOptions extends OpenRegularOptions {
 }
 
 function openFlags(opts: OpenRegularOptions): number {
-  return READ_FLAGS | (opts.noFollow ? (constants.O_NOFOLLOW ?? 0) : 0);
+  const access = WIN32 && opts.setTimes ? constants.O_RDWR : 0;
+  return READ_FLAGS | access | (opts.noFollow ? (constants.O_NOFOLLOW ?? 0) : 0);
 }
 
 function eloopError(path: string): NodeJS.ErrnoException {

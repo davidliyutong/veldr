@@ -59,6 +59,7 @@ export function buildAppMenu(state: MainState, showMain: () => void): void {
     (command) => (_item, focused) => runMenuCommand(state, command, focused, showMain),
     state.platform,
     effectiveDisabled(state),
+    state.updates && (() => void state.updates?.check('asked')),
   );
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }

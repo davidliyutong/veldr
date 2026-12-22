@@ -38,6 +38,7 @@ import { createServer, type Server } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { SUMS } from '#shared/artifacts/release.ts';
 import { AGENT_DIR, HUB_BIN } from '#shared/lib/brand.ts';
 import { dirsFor } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
@@ -47,7 +48,7 @@ import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { archiveMember, archiveName, bareName, buildVersion, type MachineBuild } from './builds.ts';
 import { deployCode } from './errors.ts';
 import { dialNode } from './local.ts';
-import { ownFile, Release, SUMS, type ReleaseOptions } from './release.ts';
+import { ownFile, Release, type ReleaseOptions } from './release.ts';
 import type { Session } from './session.ts';
 import {
   BUILDS_SCRIPT,

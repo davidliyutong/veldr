@@ -81,6 +81,8 @@ The node verifies the recorded identity of a staged upload before resuming or re
 
 The node and hub verify managed downloads against pinned digests or release signatures, and keep local version history to detect rollback. Outbound artifact fetches on both the hub and machines (`curl`, and GNU `wget` via per-hop `Location` validation; BusyBox `wget` refuses HTTPS downloads) refuse `https://` to `http://` redirect downgrades; hub fetches also strip cross-origin credentials, re-evaluate `NO_PROXY` per hop and fail closed on unsupported proxy schemes. A manual override changes the software or data that may be used: install overrides only from a source you trust. [Offline operation](docs/deployment.md#air-gapped-networks) disables managed network fetches.
 
+[Updates](docs/features/58-updates.md) of the command line and the desktop app are installed or opened only when their SHA-256 matches the release's `SHA256SUMS`. Both come from the same release over HTTPS, so this shows damage, not a compromised release: check the provenance with `gh attestation verify` where that matters.
+
 Each [remote resource](docs/deployment.md#remote-resources) has an owner and an end. Removing a machine cannot retract files already copied to it.
 
 ### Terminals and program windows

@@ -18,6 +18,7 @@ export const UI_SHELL_SETTINGS = [
   'appearance.uiFontSize',
   'window.material',
   'notifications.mobileWhenDesktop',
+  'notifications.updates',
 ] as const;
 
 export type MobileWhenDesktopSetting = 'suppress_active' | 'suppress_open' | 'always';
@@ -37,6 +38,8 @@ export interface ShellSettings {
   material: string;
   /** notifications.mobileWhenDesktop: paired-phone push policy while at the desktop. */
   mobileWhenDesktop: MobileWhenDesktopSetting;
+  /** notifications.updates: look for a newer version when the app starts. */
+  updates: boolean;
 }
 
 /** The bindings in effect on platform in a /api/ui/keybindings reply or a
@@ -80,6 +83,7 @@ export function settingsOf(reply: unknown): ShellSettings | undefined {
     uiFontSize: typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize >= 11 && fontSize <= 20 ? fontSize : 13,
     material: typeof material === 'string' && /^[a-zA-Z0-9]{1,32}$/.test(material) ? material : DEFAULT_MATERIAL,
     mobileWhenDesktop: mobileWhenDesktop === 'suppress_open' || mobileWhenDesktop === 'always' ? mobileWhenDesktop : 'suppress_active',
+    updates: read('notifications.updates') !== false,
   };
 }
 

@@ -293,6 +293,7 @@ curl -fsSL https://veldr.app/cli/install.sh | sh
 veldr
 ```
 
+用 `veldr update` 更新到最新版本。
 它不开放任何 TCP 端口：桌面应用通过 SSH 连接它，其他发布方式见[远程访问](#远程访问)。
 在「设置 › 远程访问 › 配对设备」中配对设备，这里会显示一次性配对码及其二维码；有该主机 SSH 登录权限的桌面应用也可以通过 SSH（`veldr pair`）配对。
 在手机上打开你自己部署的 Mobile PWA（[部署说明](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare)），以同样的方式配对。
@@ -348,7 +349,7 @@ tar -xzf "$name.tar.gz"
 
 桌面应用基于 Electron，支持 macOS、Windows 和 Linux；内置的 Hub 在「设置 › 远程访问」中发布之前不开放任何端口，应用也能连接远端 Hub。
 内置 Hub 的状态保存在 `~/.veldr/`，与不带 `--instance` 运行的 `veldr` 相同，所以同一台电脑上两者只能运行其一。
-没有自动更新：把新版本安装到旧版本上即可。
+启动时如有新版本会提示你，你同意后才下载安装包，校验后打开。
 
 - **macOS**：把 DMG 里的应用拖入 Applications。
   如果 macOS 提示无法检查该应用是否包含恶意软件，按住 Control 点按应用并选择「打开」（macOS 15 及以后：在“系统设置 → 隐私与安全性”中选择「仍要打开」）。

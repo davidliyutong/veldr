@@ -56,6 +56,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 55 | [LaTeX Studio](55-latex-studio.md) | Live formula previews, structural hints and local citations in the editor. |
 | 56 | [Diagnostic evidence](56-diagnostic-evidence.md) | Redacted previews, local event ordering and synthetic replay. |
 | 57 | [Model pricing](57-model-pricing.md) | LiteLLM updates, custom model rates and retained charges. |
+| 58 | [Updates](58-updates.md) | How the command line and the desktop app move to a newer, verified release. |
 
 ## Writing a feature document
 

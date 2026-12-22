@@ -4,7 +4,7 @@ The Electron app: the web UI as an installed app on macOS, Windows and Linux, wi
 
 ## Context
 
-Desktop users want an app their system installs and launches, with no terminal to keep open. VS Code webviews need Chromium and a secure origin with service workers. The machine side is POSIX-only, so on Windows the app reaches SSH machines only ([02](02-multi-machine-transport.md)). Deliberately out of scope: serving browsers (browsers reach a hub run by `veldr`), a local machine or ssh login on Windows, Windows on arm64, universal macOS binaries, automatic updates, and signed Windows and Linux packages.
+Desktop users want an app their system installs and launches, with no terminal to keep open. VS Code webviews need Chromium and a secure origin with service workers. The machine side is POSIX-only, so on Windows the app reaches SSH machines only ([02](02-multi-machine-transport.md)). Deliberately out of scope: serving browsers (browsers reach a hub run by `veldr`), a local machine or ssh login on Windows, Windows on arm64, universal macOS binaries, updates that install themselves ([58](58-updates.md)), and signed Windows and Linux packages.
 
 ## Decisions
 

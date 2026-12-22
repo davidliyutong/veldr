@@ -1,6 +1,7 @@
 # GitHub Dependabot configuration (v2 schema).
-# Monthly version updates target `dev`. Security updates follow alerts on
-# the default branch independently of this schedule.
+# Monthly version updates target `dev`. Security updates are off in the
+# repository's settings, since they can only target the default branch: fix the
+# alerts, which stay on, on `dev`.
 # Group minor and patch updates per package and review major bumps separately.
 version: 2
 updates:

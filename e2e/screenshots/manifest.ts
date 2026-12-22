@@ -44,7 +44,7 @@ export const scenes = {
   security: { title: 'Remote access and paired devices', features: ['08'] },
   formula: { title: 'LaTeX formulas in terminal panes', features: ['19'] },
   'terminal-history': { title: 'Workspace restore and terminal history', features: ['33', '36'] },
-  desktop: { title: 'Desktop app with its in-process hub and remote mode', features: ['16', '46'] },
+  desktop: { title: 'Desktop app with its in-process hub and remote mode', features: ['16', '46', '58'] },
   mobile: {
     title: 'Mobile PWA: what needs the user, an agent CLI’s preview, a terminal with its keys, a chat',
     features: ['53'],

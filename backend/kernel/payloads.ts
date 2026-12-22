@@ -80,7 +80,7 @@ export const SUMS_PATH = 'machine/SHA256SUMS';
  * carries (the command line is its own). */
 export const ownExecutablePath = (key: string): string => `machine/${bareName(key)}.gz`;
 
-interface ReleaseInfo {
+export interface ReleaseInfo {
   version: string;
   release?: string;
   key?: string;

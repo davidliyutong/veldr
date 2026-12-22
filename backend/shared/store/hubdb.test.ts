@@ -117,7 +117,8 @@ describe('the hub database', () => {
     }
     const t = tidyHubDBs(join(dir, 'settings.json'));
     expect(t.old).toEqual([]);
-    expect(t.others.sort()).toEqual(['core-otherhost-0a1b2c3d.db', 'hub-otherhost-0a1b2c3d.db']);
+    // On Windows other hosts' databases stay (removeUnheld).
+    expect(t.others.sort()).toEqual(process.platform === 'win32' ? [] : ['core-otherhost-0a1b2c3d.db', 'hub-otherhost-0a1b2c3d.db']);
     for (const k of ['oldDevOther', 'hubDevOther', 'hubMine'] as const) expect(exists(files[k])).toBe(true);
   });
 
