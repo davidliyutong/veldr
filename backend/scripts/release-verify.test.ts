@@ -93,17 +93,14 @@ function buildSyntheticRelease(
   for (const key of MACHINE_KEYS) {
     const base = `${slug}-${key}`;
     const exeBody = `exe-binary-${key}`;
-    const rtcBody = `rtc-binary-${key}`;
     const gz = buildTarGz([
       { path: `${base}/${slug}`, body: exeBody },
-      { path: `${base}/${slug}-rtc`, body: rtcBody },
       { path: `${base}/README.txt`, body: `release ${key}\n` },
     ]);
     const archive = `${base}.tar.gz`;
     files[archive] = gz;
     sumLines.push(`${sha256(gz)}  ${archive}`);
     sumLines.push(`${sha256(exeBody)}  ${base}/${slug}`);
-    sumLines.push(`${sha256(rtcBody)}  ${base}/${slug}-rtc`);
   }
 
   if (opts.withAiRuntimeZip) {
@@ -197,13 +194,13 @@ describe('parseSha256Sums', () => {
 });
 
 describe('verifyReleaseDir', () => {
-  test('verifies Stage 1 archives and embedded <slug> + <slug>-rtc members', async () => {
+  test('verifies Stage 1 archives and their executables', async () => {
     const repo = buildSyntheticRelease({ withAiRuntimeZip: true });
     const res = await verifyReleaseDir(repo.root);
     expect(res.errors).toEqual([]);
     expect(res.ok).toBe(true);
     expect(res.verifiedFiles.length).toBe(7);
-    expect(res.verifiedMembers.length).toBe(12);
+    expect(res.verifiedMembers.length).toBe(6);
   });
 
   test('verifies all 9 desktop installers and rejects missing mac zip or unlisted files even when ai-runtime zip exists', async () => {
@@ -280,13 +277,9 @@ describe('verifyReleaseDir', () => {
     const key = 'linux-amd64';
     const base = `${SLUG}-${key}`;
 
-    // Replace one archive with a PAX-overridden path for <slug>-rtc and valid digests: should pass.
+    // Replace one archive with a PAX-overridden path for the executable and valid digests: should pass.
     const exeBody = 'pax-exe-body';
-    const rtcBody = 'pax-rtc-body';
-    const paxGz = buildTarGz([
-      { path: `${base}/${SLUG}`, body: exeBody },
-      { path: 'short-placeholder', paxPath: `${base}/${SLUG}-rtc`, body: rtcBody },
-    ]);
+    const paxGz = buildTarGz([{ path: 'short-placeholder', paxPath: `${base}/${SLUG}`, body: exeBody }]);
     repo.write(`${base}.tar.gz`, paxGz);
     const updatedSums = repo
       .read('SHA256SUMS')
@@ -294,7 +287,6 @@ describe('verifyReleaseDir', () => {
       .map((line) => {
         if (line.endsWith(`  ${base}.tar.gz`)) return `${sha256(paxGz)}  ${base}.tar.gz`;
         if (line.endsWith(`  ${base}/${SLUG}`)) return `${sha256(exeBody)}  ${base}/${SLUG}`;
-        if (line.endsWith(`  ${base}/${SLUG}-rtc`)) return `${sha256(rtcBody)}  ${base}/${SLUG}-rtc`;
         return line;
       })
       .join('\n');
@@ -304,10 +296,7 @@ describe('verifyReleaseDir', () => {
     expect(paxRes.ok).toBe(true);
 
     // Symlink in place of executable must fail.
-    const symGz = buildTarGz([
-      { path: `${base}/${SLUG}`, type: 'SymbolicLink', linkpath: '/bin/sh' },
-      { path: `${base}/${SLUG}-rtc`, body: rtcBody },
-    ]);
+    const symGz = buildTarGz([{ path: `${base}/${SLUG}`, type: 'SymbolicLink', linkpath: '/bin/sh' }]);
     repo.write(`${base}.tar.gz`, symGz);
     repo.write('SHA256SUMS', updatedSums.replace(new RegExp(`[0-9a-f]{64}  ${base}\\.tar\\.gz`), `${sha256(symGz)}  ${base}.tar.gz`));
     const symRes = await verifyReleaseDir(repo.root);
@@ -318,7 +307,6 @@ describe('verifyReleaseDir', () => {
     const dupGz = buildTarGz([
       { path: `${base}/${SLUG}`, body: exeBody },
       { path: `${base}/${SLUG}`, body: 'evil-override' },
-      { path: `${base}/${SLUG}-rtc`, body: rtcBody },
     ]);
     repo.write(`${base}.tar.gz`, dupGz);
     repo.write('SHA256SUMS', updatedSums.replace(new RegExp(`[0-9a-f]{64}  ${base}\\.tar\\.gz`), `${sha256(dupGz)}  ${base}.tar.gz`));

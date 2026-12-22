@@ -469,7 +469,7 @@ function parseDesktopInstallerVersion(filename: string, productName: string, slu
 }
 
 /** Verifies a release directory's SHA256SUMS, all 6 POSIX machine archives and
- * their embedded executables (<slug>, <slug>-rtc), and optionally all 9 desktop installers. */
+ * their executables, and optionally all 9 desktop installers. */
 export async function verifyReleaseDir(
   releaseDir: string,
   opts: { slug?: string; productName?: string; expectDesktop?: boolean } = {},
@@ -562,13 +562,12 @@ export async function verifyReleaseDir(
     }
   }
 
-  // 3. Ensure all 6 POSIX machine archives and their <slug> + <slug>-rtc members are covered.
+  // 3. Ensure all 6 POSIX machine archives and their executables are covered.
   for (const key of MACHINE_KEYS) {
     const base = `${slug}-${key}`;
     const archive = `${base}.tar.gz`;
     if (!entries.has(archive)) errors.push(`SHA256SUMS is missing machine archive ${archive}`);
     if (!entries.has(`${base}/${slug}`)) errors.push(`SHA256SUMS is missing archive member ${base}/${slug}`);
-    if (!entries.has(`${base}/${slug}-rtc`)) errors.push(`SHA256SUMS is missing archive member ${base}/${slug}-rtc`);
   }
 
   // 4. When publishing desktop installers, ensure every on-disk release file is checksummed,

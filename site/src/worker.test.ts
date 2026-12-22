@@ -1,6 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureConsole } from '../../scripts/__tests__/consoleGuard';
@@ -131,6 +142,7 @@ describe(`${DOMAIN} worker routes`, () => {
     expect(html).toContain('/cli/install.sh');
     expect(html).toContain('src="/copy.js"');
     expect(html).toContain('href="/style.css"');
+    expect(html).toMatch(/href="https:\/\/github\.com\/[^"]+\/releases\/latest"/);
     expect(html).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<]/i);
     expect(html).not.toMatch(/<style[\s>]/i);
 
@@ -163,16 +175,12 @@ extendedDescribe('shared CLI install.sh execution', () => {
       const platform = 'linux-amd64';
       const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-test"; exit 0; fi\nexit 0\n`;
       const member = `${SLUG}-${platform}/${SLUG}`;
-      const rtcMember = `${SLUG}-${platform}/${SLUG}-rtc`;
-      const fakeRtc = '#!/bin/sh\nexit 0\n';
       const archiveName = `${SLUG}-${platform}.tar.gz`;
       const aiArchiveName = `${SLUG}-ai-runtime-${platform}.tar.gz`;
-      const validArchive = await new Bun.Archive({ [member]: fakeCli, [rtcMember]: fakeRtc }, { compress: 'gzip' }).bytes();
-      const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${sha256(fakeRtc)}  ${rtcMember}\n${'a'.repeat(64)}  ${aiArchiveName}\n`;
-      // A release from before the WebRTC helper was packaged: no member, no line.
-      const olderArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
+      const validArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
+      const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${'a'.repeat(64)}  ${aiArchiveName}\n`;
 
-      let mode: 'valid' | 'bad-archive' | 'bad-exe' | 'bad-rtc' | 'older' = 'valid';
+      let mode: 'valid' | 'bad-archive' | 'bad-exe' = 'valid';
       const seenPaths: string[] = [];
 
       const srv = Bun.serve({
@@ -184,14 +192,9 @@ extendedDescribe('shared CLI install.sh execution', () => {
           if (p.endsWith('/SHA256SUMS')) {
             if (mode === 'bad-archive') return new Response(`${'0'.repeat(64)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
             if (mode === 'bad-exe') return new Response(`${sha256(validArchive)}  ${archiveName}\n${'f'.repeat(64)}  ${member}\n`);
-            if (mode === 'bad-rtc')
-              return new Response(
-                `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${'e'.repeat(64)}  ${rtcMember}\n`,
-              );
-            if (mode === 'older') return new Response(`${sha256(olderArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
             return new Response(validSums);
           }
-          if (p.endsWith(`/${archiveName}`)) return new Response(mode === 'older' ? olderArchive : validArchive);
+          if (p.endsWith(`/${archiveName}`)) return new Response(validArchive);
           return new Response('not found', { status: 404 });
         },
       });
@@ -219,9 +222,8 @@ extendedDescribe('shared CLI install.sh execution', () => {
         expect(existsSync(installed)).toBe(true);
         expect(statSync(installed).mode & 0o777).toBe(0o755);
         expect(ok.stdout).toContain(`${SLUG} v0.6.0-test`);
-        // The WebRTC helper beside it, as the release names it.
-        expect(readFileSync(join(binDir, `${SLUG}-rtc`), 'utf8')).toBe(fakeRtc);
-        expect(statSync(join(binDir, `${SLUG}-rtc`)).mode & 0o777).toBe(0o755);
+        // The one file a release installs.
+        expect(readdirSync(binDir)).toEqual([SLUG]);
 
         // 2. Explicit --version normalizes bare semver to v<semver>.
         seenPaths.length = 0;
@@ -244,21 +246,6 @@ extendedDescribe('shared CLI install.sh execution', () => {
         expect(bad2.exitCode).not.toBe(0);
         expect(bad2.stderr).toContain('SHA-256 mismatch');
         expect(existsSync(join(badDir2, SLUG))).toBe(false);
-
-        // 5. A tampered WebRTC helper is rejected before anything is installed.
-        const badDir3 = join(tmp, 'bad3');
-        mode = 'bad-rtc';
-        const bad3 = await runInstall(['--bin-dir', badDir3], baseEnv);
-        expect(bad3.exitCode).not.toBe(0);
-        expect(bad3.stderr).toContain('SHA-256 mismatch');
-        expect([existsSync(join(badDir3, SLUG)), existsSync(join(badDir3, `${SLUG}-rtc`))]).toEqual([false, false]);
-
-        // 6. A release from before the helper was packaged installs the hub alone.
-        const olderDir = join(tmp, 'older');
-        mode = 'older';
-        const older = await runInstall(['--bin-dir', olderDir], baseEnv);
-        expect(older.exitCode).toBe(0);
-        expect([existsSync(join(olderDir, SLUG)), existsSync(join(olderDir, `${SLUG}-rtc`))]).toEqual([true, false]);
       } finally {
         await srv.stop(true);
         rmSync(tmp, { recursive: true, force: true });

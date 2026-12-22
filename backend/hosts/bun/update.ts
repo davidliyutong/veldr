@@ -1,7 +1,5 @@
-// `<slug> update`: replaces the command line's executable, and the WebRTC
-// helper beside it, with a release's (docs/features/58-updates.md). Nothing
-// at the installed paths changes before the new files are verified and the
-// new executable has run.
+// `<slug> update`: replaces the command line's executable with a release's (docs/features/58-updates.md). Nothing
+// at the installed path changes before the new file is verified and has run.
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
@@ -19,7 +17,6 @@ import { MAX_ARCHIVE, MAX_EXECUTABLE, pruneCache } from '#kernel/machines/transp
 import { releaseRecord } from './payloads.ts';
 
 const run = promisify(execFile);
-const RTC = `${HUB_BIN}-rtc`;
 const STAGE_PREFIX = `.${HUB_BIN}-update-`;
 const ANSWER_MS = 15_000;
 const DOWNLOAD_MS = 30 * 60_000;
@@ -43,7 +40,6 @@ export interface UpdateDeps {
   readonly record?: () => Promise<ReleaseInfo | null>;
   readonly fetch?: OutboundFetch;
   readonly services?: (exe: string) => Promise<Service[]>;
-  readonly rename?: (from: string, to: string) => void;
   readonly out?: (line: string) => void;
   readonly err?: (line: string) => void;
 }
@@ -68,37 +64,6 @@ export function installedPath(execPath: string, home: string): string {
     throw new Error(`${dirname(exe)} is not writable: run the update as the user who owns it`);
   }
   return exe;
-}
-
-/** Puts each staged file at its path, all or none: the old ones, kept as
- * links in the staging directory, come back when one cannot be placed. It is
- * synchronous, so that no signal handler runs between two of them. */
-export function swap(
-  files: readonly { from: string; to: string }[],
-  stage: string,
-  rename: (from: string, to: string) => void = fs.renameSync,
-): void {
-  const done: { to: string; old: string | null }[] = [];
-  try {
-    for (const { from, to } of files) {
-      let old: string | null = join(stage, `old-${basename(to)}`);
-      try {
-        fs.linkSync(to, old);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') old = null;
-        // A file system without hard links.
-        else fs.copyFileSync(to, old, fs.constants.COPYFILE_EXCL);
-      }
-      rename(from, to);
-      done.push({ to, old });
-    }
-  } catch (e) {
-    for (const { to, old } of done.reverse()) {
-      if (old) fs.renameSync(old, to);
-      else fs.rmSync(to, { force: true });
-    }
-    throw e;
-  }
 }
 
 /** The user's services whose main process runs exe. A system without
@@ -142,7 +107,6 @@ async function install(o: {
   url: string;
   cache: string;
   send: OutboundFetch;
-  rename?: UpdateDeps['rename'];
   say: (line: string) => void;
 }): Promise<void> {
   const sums = parseSums(await releaseManifest(`${o.url}/${SUMS}`, o.send));
@@ -153,10 +117,7 @@ async function install(o: {
   };
   const name = archiveName(o.key);
   const member = archiveMember(o.key);
-  const want = [
-    { file: RTC, sha256: digest(`${member}-rtc`) },
-    { file: HUB_BIN, sha256: digest(member) },
-  ];
+  const want = digest(member);
   const archive = digest(name);
 
   fs.mkdirSync(o.cache, { recursive: true, mode: 0o700 });
@@ -179,25 +140,19 @@ async function install(o: {
   }
   const stage = fs.mkdtempSync(join(dir, STAGE_PREFIX));
   try {
-    await unpackTarGzSafe(tarball, stage, 2 * MAX_EXECUTABLE, { keep: (rel) => want.some((w) => w.file === rel) });
-    for (const w of want) {
-      const path = join(stage, w.file);
-      if ((await sha256File(path)) !== w.sha256) throw new Error(`${w.file} of ${o.tag} does not match ${SUMS}`);
-      fs.chmodSync(path, 0o755);
-      const fd = fs.openSync(path, 'r');
-      fs.fsyncSync(fd);
-      fs.closeSync(fd);
-    }
-    const said = await run(join(stage, HUB_BIN), ['version'], { timeout: ANSWER_MS }).then(
+    const staged = join(stage, HUB_BIN);
+    await unpackTarGzSafe(tarball, stage, 2 * MAX_EXECUTABLE, { keep: (rel) => rel === HUB_BIN });
+    if ((await sha256File(staged)) !== want) throw new Error(`${HUB_BIN} of ${o.tag} does not match ${SUMS}`);
+    fs.chmodSync(staged, 0o755);
+    const fd = fs.openSync(staged, 'r');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    const said = await run(staged, ['version'], { timeout: ANSWER_MS }).then(
       (r) => r.stdout.trim(),
       (e) => Promise.reject(new Error(`${o.tag} does not run on this system: ${(e as Error).message}`)),
     );
     if (said !== `${HUB_BIN} ${o.tag}`) throw new Error(`the build of ${o.tag} calls itself ${JSON.stringify(said)}`);
-    swap(
-      want.map((w) => ({ from: join(stage, w.file), to: join(dir, w.file) })),
-      stage,
-      o.rename,
-    );
+    fs.renameSync(staged, o.exe);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }
@@ -268,9 +223,9 @@ export async function updateCommand(argv: string[], deps: UpdateDeps = {}): Prom
         say(`${exe} is ${installed} already`);
         return 0;
       }
-      // Before the swap: afterwards the services run a file that is gone.
+      // Before the rename: afterwards the services run a file that is gone.
       services = await (deps.services ?? servicesOf)(exe);
-      await install({ exe, key: record.key, tag, url: `${releases}/download/${tag}`, cache, send, rename: deps.rename, say });
+      await install({ exe, key: record.key, tag, url: `${releases}/download/${tag}`, cache, send, say });
     } finally {
       lock.release();
     }

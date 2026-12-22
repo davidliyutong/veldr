@@ -9,6 +9,16 @@ theirs under Added, Changed and Fixed, after
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-22
+
+- The command line is a single file again: `veldr` contains the WebRTC
+  helper, so a headless hub installed with the command on veldr.app can
+  be published through a Cloud with nothing else to install.
+  `veldr update` of 0.9.0 cannot install this version and says that
+  `SHA256SUMS` does not name `veldr-rtc`: run the install command again
+  instead. Later updates work with `veldr update`. You can then delete
+  the `veldr-rtc` beside `veldr`, if there is one.
+
 ## [0.9.0] - 2026-12-22
 
 - **Breaking:** every paired device, phones included, now has full

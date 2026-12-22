@@ -17,7 +17,8 @@
 // --native (dist/native, built by native/build.sh and checked against its
 // SHA256SUMS) it carries its platform's pty-holder (pty-holder.gz, which the
 // node installs for its own terminal core) and QUIC helper (quic.gz, for the
-// node's side of the QUIC transport and a headless hub's), and a build for
+// node's side of the QUIC transport and a headless hub's) and WebRTC helper
+// (rtc.gz, for a headless hub's Cloud connections), and a build for
 // Linux the GUI helper of its architecture (gui-helper.gz) and the GPU
 // selection library (gpupick.so).
 //
@@ -93,9 +94,10 @@ entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
 if (key && o.native) {
   const sums = readNativeSums(o.native);
-  // musl builds get the static musl pty-holder; Go's QUIC helper is static
-  // on Linux and serves both.
+  // musl builds get the static musl pty-holder; the Go helpers are static
+  // on Linux and serve both.
   extra['pty-holder.gz'] = gzipSync(verified(o.native, nativeFile('pty-holder', key), sums), { level: 9 });
+  extra['rtc.gz'] = gzipSync(verified(o.native, nativeFile('rtc', ownPlatform), sums), { level: 9 });
   extra['quic.gz'] = gzipSync(verified(o.native, nativeFile('quic', ownPlatform), sums), { level: 9 });
   if (ownPlatform.startsWith('linux-')) {
     const arch = ownPlatform.slice('linux-'.length);

@@ -396,40 +396,24 @@ describe('cloud credentials store (hub-cloud.json)', () => {
 });
 
 describe('resolveRtcBinary', () => {
-  test('follows priority: explicit rtcBin -> ENV_PREFIX+RTC_BIN -> executable sibling -> dist/native', () => {
-    const binName = `${SLUG}-rtc`;
+  test('follows priority: explicit rtcBin -> ENV_PREFIX+RTC_BIN -> dist/native', () => {
     expect(resolveRtcBinary({ rtcBin: '/custom/rtc', env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/custom/rtc');
     expect(resolveRtcBinary({ env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/env/rtc');
-    const siblingPath = join('/opt/app', binName);
     const devPath = join('/repo/dist/native', 'rtc-linux-arm64');
     expect(
       resolveRtcBinary({
         env: {},
-        execPath: '/opt/app/veldr',
-        devDir: '/repo/dist/native',
-        platform: 'linux',
-        exists: (p) => p === siblingPath,
-      }),
-    ).toBe(siblingPath);
-    expect(
-      resolveRtcBinary({
-        env: {},
-        execPath: '/usr/bin/bun',
         devDir: '/repo/dist/native',
         platform: 'linux',
         arch: 'arm64',
         exists: (p) => p === devPath,
       }),
     ).toBe(devPath);
-    expect(
-      resolveRtcBinary({ env: {}, execPath: '/usr/bin/bun', devDir: '/repo/dist/native', platform: 'linux', exists: () => false }),
-    ).toBeUndefined();
+    expect(resolveRtcBinary({ env: {}, devDir: '/repo/dist/native', platform: 'linux', exists: () => false })).toBeUndefined();
     // A compiled hub (no dist/native of its own) runs nothing it finds
     // under its working directory: only the repository's, from the sources.
     const planted = (p: string) => p.endsWith('/dist/native/rtc-linux-amd64');
-    expect(
-      resolveRtcBinary({ env: {}, execPath: '/usr/bin/veldr', devDir: null, platform: 'linux', arch: 'x64', exists: planted }),
-    ).toBeUndefined();
+    expect(resolveRtcBinary({ env: {}, devDir: null, platform: 'linux', arch: 'x64', exists: planted })).toBeUndefined();
     expect(nativeDevDir(true)).toBeUndefined();
     expect(nativeDevDir(false)).toBe(join(REPO_ROOT, 'dist', 'native'));
   });

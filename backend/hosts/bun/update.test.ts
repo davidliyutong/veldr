@@ -15,7 +15,6 @@ import { updateCommand, type UpdateDeps } from './update.ts';
 
 const KEY = 'linux-amd64';
 const ARCHIVE = `${HUB_BIN}-${KEY}.tar.gz`;
-const RTC = `${HUB_BIN}-rtc`;
 const sha256 = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const says = (version: string) => `#!/bin/sh\necho ${HUB_BIN} ${version}\n`;
 const OLD = says('v1.1.0');
@@ -33,21 +32,17 @@ await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
 const releases = `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/r/releases`;
 afterAll(() => void server.close());
 
-async function publish(tag: string, exe = says(tag), rtc = `rtc ${tag}`): Promise<void> {
+async function publish(tag: string, exe = says(tag)): Promise<void> {
   const dir = tempDir('update-release-');
   const top = `${HUB_BIN}-${KEY}`;
   fs.mkdirSync(join(dir, top));
   fs.writeFileSync(join(dir, top, HUB_BIN), exe);
-  fs.writeFileSync(join(dir, top, RTC), rtc);
   fs.writeFileSync(join(dir, top, 'LICENSE'), 'text');
   await create({ gzip: true, cwd: dir, file: join(dir, ARCHIVE) }, [top]);
   const archive = fs.readFileSync(join(dir, ARCHIVE));
   const at = `/o/r/releases/download/${tag}/`;
   files.set(at + ARCHIVE, archive);
-  files.set(
-    `${at}SHA256SUMS`,
-    Buffer.from(`${sha256(archive)}  ${ARCHIVE}\n${sha256(exe)}  ${top}/${HUB_BIN}\n${sha256(rtc)}  ${top}/${RTC}\n`),
-  );
+  files.set(`${at}SHA256SUMS`, Buffer.from(`${sha256(archive)}  ${ARCHIVE}\n${sha256(exe)}  ${top}/${HUB_BIN}\n`));
 }
 
 describe.skipIf(process.platform === 'win32')('update', () => {
@@ -87,14 +82,11 @@ describe.skipIf(process.platform === 'win32')('update', () => {
     await publish('v1.2.0');
   });
 
-  test('installs the latest release with its helper, and leaves nothing else behind', async () => {
+  test('installs the latest release, and leaves nothing else behind', async () => {
     fs.mkdirSync(join(bin, `.${HUB_BIN}-update-killed`));
     expect(await update()).toBe(0);
-    expect(installed()).toEqual([
-      [HUB_BIN, says('v1.2.0')],
-      [RTC, 'rtc v1.2.0'],
-    ]);
-    for (const f of [HUB_BIN, RTC]) expect(fs.statSync(join(bin, f)).mode & 0o777).toBe(0o755);
+    expect(installed()).toEqual([[HUB_BIN, says('v1.2.0')]]);
+    expect(fs.statSync(exe).mode & 0o777).toBe(0o755);
     expect(fs.readdirSync(join(home, DATA_DIR_NAME, 'cache', 'update'))).toEqual([]);
     expect(out.join('\n')).toContain('stays at v1.1.0 until you restart it');
   });
@@ -137,22 +129,6 @@ describe.skipIf(process.platform === 'win32')('update', () => {
     expect(err).toHaveLength(4);
     expect(err[0]).toContain('SHA-256 mismatch');
     expect(err[1]).toContain('does not run on this system');
-    untouched();
-  });
-
-  test('brings both files back when the second cannot be placed', async () => {
-    fs.writeFileSync(join(bin, RTC), 'old rtc');
-    const rename = (from: string, to: string) => {
-      if (to === exe) throw new Error('disk trouble');
-      fs.renameSync(from, to);
-    };
-    expect(await update([], { rename })).toBe(1);
-    expect(installed()).toEqual([
-      [HUB_BIN, OLD],
-      [RTC, 'old rtc'],
-    ]);
-    fs.rmSync(join(bin, RTC));
-    expect(await update([], { rename })).toBe(1);
     untouched();
   });
 

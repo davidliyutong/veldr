@@ -87,7 +87,7 @@ The shell and the phone use the [same Cloud pairing and connection policy](featu
 
 The protocol between clients and hubs, in three layers ([46](features/46-remote-mode.md)):
 
-- **L0, transports**: `client.sock`, which `veldr dial` relays over SSH, marking the connection so a relayed client never gets the socket owner's rights; the WSS endpoint; WebRTC DataChannels, run by the `veldr-rtc` helper ([native/rtc](../native/rtc/README.md)).
+- **L0, transports**: `client.sock`, which `veldr dial` relays over SSH, marking the connection so a relayed client never gets the socket owner's rights; the WSS endpoint; WebRTC DataChannels, run by the WebRTC helper the executable carries ([native/rtc](../native/rtc/README.md)).
 - **L1, multiplexer**: bounded streams with flow credit on three lanes (`control`, `events`, `bulk`), so transfers do not hold up input and output. The Mobile PWA runs the multiplexer in a browser. [Layer checks](../backend/scripts/layers.ts) keep concrete transports and native helper framing below the `Transport` interface.
 - **L2, session**: Noise IK authenticates the device against the hub's paired devices and pins the hub's static key; the hello negotiates the protocol, the API version and capabilities. L2 sessions always run over Noise IK (the built-in desktop's `stdio` uses L0+L1 directly without L2).
 

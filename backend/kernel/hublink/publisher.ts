@@ -236,7 +236,6 @@ export class HubPublisher {
       offerEndpoints: () => this.offerEndpoints(),
       onStateChange: () => o.access.notify('remote'),
       platform: this.sys.platform,
-      execPath: this.sys.execPath,
       env: this.sys.env,
       ...(o.host.offline ? { offline: o.host.offline } : {}),
       ...o.cloud,

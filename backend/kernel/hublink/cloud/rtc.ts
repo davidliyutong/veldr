@@ -3,8 +3,8 @@
 // of opened `rtc` Transports straight into HublinkServer for Noise IK.
 import { buildIceServers } from '#shared/cloud/ice.ts';
 import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
+import { join } from 'node:path';
+import { env as brandEnv } from '#shared/lib/brand.ts';
 import { nativeDevDir } from '#shared/lib/nativedev.ts';
 import { nativeDevFile } from '#shared/lib/nativefile.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -26,16 +26,14 @@ import {
 } from './types.ts';
 
 /** Resolves the Go/Pion WebRTC helper binary (`<slug>-rtc[.exe]`) in priority order:
- * 1. Injected `rtcBin` option
+ * 1. Injected `rtcBin` option (the helper a compiled hub carries, or the desktop app's)
  * 2. `${ENV_PREFIX}RTC_BIN` environment variable
- * 3. Sibling of the hub executable
- * 4. `dist/native/rtc-<os>-<arch>[.exe]` (native/build.sh) of the repository, in a run from the
+ * 3. `dist/native/rtc-<os>-<arch>[.exe]` (native/build.sh) of the repository, in a run from the
  *    sources only (nativeDevDir): never a directory of the working directory's
  */
 export function resolveRtcBinary(opts: {
   readonly rtcBin?: string;
   readonly env?: NodeJS.ProcessEnv;
-  readonly execPath?: string;
   /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
   readonly devDir?: string | null;
   readonly platform?: NodeJS.Platform;
@@ -48,15 +46,7 @@ export function resolveRtcBinary(opts: {
   if (fromEnv) return fromEnv;
 
   const platform = opts.platform ?? process.platform;
-  const ext = platform === 'win32' ? '.exe' : '';
-  const binName = `${SLUG}-rtc${ext}`;
   const exists = opts.exists ?? existsSync;
-
-  const execPath = opts.execPath ?? process.execPath;
-  if (execPath) {
-    const sibling = join(dirname(execPath), binName);
-    if (exists(sibling)) return sibling;
-  }
 
   const dev = nativeDevFile('rtc', platform, opts.arch ?? process.arch);
   const devDir = opts.devDir === undefined ? nativeDevDir() : opts.devDir;
@@ -83,7 +73,6 @@ export interface CloudRtcBridgeDeps {
   readonly rtcFailedGraceMs?: number;
   readonly rtcBin?: string;
   readonly env?: NodeJS.ProcessEnv;
-  readonly execPath?: string;
   /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
   readonly devDir?: string | null;
   readonly platform?: NodeJS.Platform;
@@ -358,7 +347,6 @@ export class CloudRtcBridge {
     return resolveRtcBinary({
       rtcBin: this.d.rtcBin,
       env: this.d.env ?? process.env,
-      execPath: this.d.execPath ?? process.execPath,
       devDir: this.d.devDir,
       platform: this.d.platform ?? process.platform,
     });

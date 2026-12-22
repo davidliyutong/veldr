@@ -11,7 +11,7 @@ import { classifySystemError } from '#shared/lib/syserr.ts';
 import { writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { StreamMux } from '#shared/proto/mux.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
-import { carriedFile, ExecutableFile, type Carried } from './exefile.ts';
+import { installCarried } from './exefile.ts';
 import type { Conn } from './stream.ts';
 
 const SPKI_HEX_RE = /^[0-9a-fA-F]{64}$/;
@@ -31,7 +31,7 @@ function isRegularFile(path: string): boolean {
 /** Resolves the node-side QUIC transport helper executable in priority order:
  * 1. Explicit `opts.quicBin`
  * 2. `${ENV_PREFIX}QUIC_BIN` environment variable
- * 3. `<hostDir>/<slug>-quic`, which installCarriedQuic puts there (a run
+ * 3. `<hostDir>/<slug>-quic`, which installCarried puts there (a run
  *    from the sources, which carries none, takes it as it is)
  */
 export function resolveNodeQuicBinary(opts: {
@@ -47,20 +47,6 @@ export function resolveNodeQuicBinary(opts: {
   if (fromEnv) return exists(fromEnv) ? fromEnv : undefined;
   const installed = posix.join(opts.hostDir, `${SLUG}-quic`);
   return exists(installed) ? installed : undefined;
-}
-
-/** Puts the QUIC helper this build carries (quic.gz, native/quic) at path,
- * checked by its SHA-256, unless it is there, and hashes the file again:
- * its path once it is the carried helper; null for a build that carries
- * none (a run from the sources); an error otherwise. A helper that runs
- * keeps the file it started from. */
-export async function installCarriedQuic(path: string, carried?: Carried | null): Promise<string | null> {
-  const c = carried === undefined ? await carriedFile('quic.gz') : carried;
-  if (!c) return null;
-  const f = new ExecutableFile(path);
-  await f.ensure(c);
-  if ((await f.digest(true)) !== c.digest) throw new Error(`${path} is not the helper this build carries`);
-  return path;
 }
 
 function clampAcceptTimeout(ms?: number): number {
@@ -129,7 +115,7 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
     bin = resolveNodeQuicBinary({ quicBin: opts.quicBin, hostDir: opts.hostDir });
   else
     try {
-      bin = (await installCarriedQuic(posix.join(opts.hostDir, `${SLUG}-quic`))) ?? resolveNodeQuicBinary({ hostDir: opts.hostDir });
+      bin = (await installCarried('quic.gz', posix.join(opts.hostDir, `${SLUG}-quic`))) ?? resolveNodeQuicBinary({ hostDir: opts.hostDir });
     } catch (e) {
       installErr = e;
       opts.logger(`quic: install: ${(e as Error).message}`);

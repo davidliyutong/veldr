@@ -151,3 +151,17 @@ export async function carriedFile(name: string): Promise<Carried | null> {
   });
   return { gz, digest: hash.digest('hex') };
 }
+
+/** Puts the helper this build carries as name (quic.gz, rtc.gz) at path,
+ * checked by its SHA-256, unless it is there, and hashes the file again: its
+ * path once it is the carried helper; null for a build that carries none (a
+ * run from the sources); an error otherwise. A helper that runs keeps the
+ * file it started from. */
+export async function installCarried(name: string, path: string, carried?: Carried | null): Promise<string | null> {
+  const c = carried === undefined ? await carriedFile(name) : carried;
+  if (!c) return null;
+  const f = new ExecutableFile(path);
+  await f.ensure(c);
+  if ((await f.digest(true)) !== c.digest) throw new Error(`${path} is not the helper this build carries`);
+  return path;
+}

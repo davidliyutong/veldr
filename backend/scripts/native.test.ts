@@ -24,6 +24,7 @@ describe('native helpers', () => {
         'pty-holder.gz': holder,
         'herdr-core.gz': Buffer.from('legacy'),
         'quic.gz': Buffer.from('quic'),
+        'rtc.gz': Buffer.from('rtc'),
         'gui-helper.gz': Buffer.from('gui'),
         'gpupick.so': Buffer.from('pick'),
       };

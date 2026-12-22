@@ -4,8 +4,7 @@
 # dist/release/<slug>-<platform>.tar.gz, and dist/release/SHA256SUMS: the
 # archives' digests and those of the executables in them
 # (<slug>-<platform>/<slug>, which a hub checks its machines' builds
-# against, as the archives are also what machines download, and
-# <slug>-<platform>/<slug>-rtc, the WebRTC helper install.sh puts beside it).
+# against, as the archives are also what machines download).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SLUG=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.ts)
@@ -44,18 +43,6 @@ for p in $TARGETS; do
   rm -rf "$dir"
   mkdir -p "$dir/licenses/herdr-core" "$dir/licenses/herdr-detect" "$dir/licenses/encoder"
   cp "dist/$name" "$dir/$SLUG"
-  # The WebRTC helper of the Cloud's direct connections, beside the hub where
-  # a compiled hub looks (backend/kernel/hublink/cloud/rtc.ts), as checked
-  # against dist/native/SHA256SUMS (native/build.sh): a static Go program,
-  # so the glibc build serves the musl archives.
-  rtc=rtc-${os}-${arch%-musl}
-  rtc_want=$(awk -v f="$rtc" '$2 == f {print $1}' dist/native/SHA256SUMS 2>/dev/null || true)
-  if [[ ! -f "dist/native/$rtc" || -z "$rtc_want" || "$(sha256_cmd "dist/native/$rtc" | cut -d' ' -f1)" != "$rtc_want" ]]; then
-    echo "dist/native/$rtc is missing or not the one dist/native/SHA256SUMS records; run native/build.sh release rtc" >&2
-    exit 1
-  fi
-  cp "dist/native/$rtc" "$dir/$SLUG-rtc"
-  chmod 755 "$dir/$SLUG-rtc"
   cp LICENSE THIRD_PARTY_NOTICES.md "$dir/"
   cp dist/hc/licenses/LICENSE dist/hc/licenses/THIRD-PARTY-NOTICES "$dir/licenses/herdr-core/"
   cp licenses/herdr-detect/* "$dir/licenses/herdr-detect/"
@@ -64,9 +51,8 @@ for p in $TARGETS; do
 $SLUG release for $p
 
 $SLUG contains the unmodified herdr-core $HC_VERSION executable of its
-platform (https://github.com/herdrdev/herdr-core, Apache-2.0). $SLUG-rtc,
-its WebRTC helper, is built from native/rtc with Pion (THIRD_PARTY_NOTICES.md);
-keep it beside $SLUG.
+platform (https://github.com/herdrdev/herdr-core, Apache-2.0). The WebRTC
+helper in it is built from native/rtc with Pion (THIRD_PARTY_NOTICES.md).
 
 Licenses: LICENSE, THIRD_PARTY_NOTICES.md, licenses/herdr-core/,
 licenses/herdr-detect/, licenses/encoder/.
@@ -112,9 +98,7 @@ fi
       "${SLUG}-ai-runtime-"*.tar.gz) continue ;;
     esac
     n=${a%.tar.gz}
-    for member in "$SLUG" "$SLUG-rtc"; do
-      s=$(tar -xzf "$a" -O "$n/$member" | sha256_cmd | cut -d' ' -f1)
-      echo "$s  $n/$member"
-    done
+    s=$(tar -xzf "$a" -O "$n/$SLUG" | sha256_cmd | cut -d' ' -f1)
+    echo "$s  $n/$SLUG"
   done
 } > SHA256SUMS)

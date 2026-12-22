@@ -29,11 +29,11 @@ export interface NpmTarball {
  * devDependency, for its types and the tests, is the same). */
 export const CLAUDE_SDK: NpmTarball = Object.freeze({
   name: '@anthropic-ai/claude-agent-sdk',
-  version: '0.3.352',
-  file: 'claude-agent-sdk-0.3.352.tgz',
-  integrity: 'sha512-d6P/2pzTa4/RVYmyrPeWpa7fkroI2liXaSu48NxJlRDfC4NcCaU5rutWjGGYVRVSrwHkUukEsTehLwxA4pGF9A==',
+  version: '0.3.353',
+  file: 'claude-agent-sdk-0.3.353.tgz',
+  integrity: 'sha512-hdFaGUX33nWSO+jr3wkwv48JOYfmWsyetA6u6HB5P9ig925ImL1qh613YZDW0Ut/dF5Qi1MX9kyrYA5s/fJ6qw==',
   entry: 'sdk.mjs',
-  entrySha256: '84c267985bd9867b74ca89ccf915675b32e3e0e94f3856f93cf58b47156124c8',
+  entrySha256: 'a6db9677d0a8a90e454565944644b2b6f1ae039a765d357157bcbf2be24abb58',
   files: Object.freeze(['package.json', 'sdk.mjs', 'LICENSE.md', 'README.md']),
 });
 
