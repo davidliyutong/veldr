@@ -5,8 +5,9 @@
 // Security & Air-Gap invariants:
 //   - Zero TOFU: signed manifests are verified against compiled-in Ed25519
 //     public keys (PINNED_MANIFEST_PUBKEYS) with monotonic `seq >= lastSeq`.
-//   - Air-gap default: `deps.channel === 'pinned'` and `deps.autoCheck === false`
-//     produce zero outbound network traffic and arm zero background timers.
+//   - Air-gap default: `deps.channel === 'pinned'`, `deps.autoCheck === false`
+//     and `deps.sdkAutoUpdate === false` produce zero outbound network traffic
+//     and arm zero background timers.
 //   - HTTPS-only manifest mirror fetches, zero redirects, no URL credentials,
 //     and private-IP SSRF guard (unless explicit allowLoopback in tests).
 //   - 0600 overrides & manifest cache files in 0700 directories; 14-day
@@ -52,6 +53,7 @@ import { besideSettings } from '../../../backend/plugin-api/store.ts';
 import { Fail } from '../../../backend/plugin-api/errors.ts';
 import { defineHubPlugin } from '../../../backend/plugin-api/plugin.ts';
 import { jsonBody, readBody } from '../../../backend/plugin-api/http.ts';
+import { isSdkUpdate } from '../../../backend/plugin-api/sdk.ts';
 import { manifest } from '../manifest.gen.ts';
 import { resolver, sdkStatus } from './contract.ts';
 import { registry } from '../../providers/hub/contract.ts';
@@ -63,7 +65,14 @@ import {
   type HubProviderDoctorItem,
   type PinSource,
 } from './doctor.ts';
-import { defaultChannelManifestUrl, fetchSignedManifestPair, resolveClaudeSdkFromRegistry, type FetchLike } from './fetch.ts';
+import {
+  defaultChannelManifestUrl,
+  fetchSignedManifestPair,
+  resolveClaudeSdkFromRegistry,
+  sdkRelease,
+  trySdk,
+  type FetchLike,
+} from './fetch.ts';
 import { OverridesStore, isManagedDepId, type DepOverrideRecord, type RollbackResult, type SetOverrideInput } from './overrides.ts';
 import { DEPS_CHANNELS, DepsKey, type DepsChannel } from './settings.ts';
 
@@ -168,7 +177,10 @@ export interface Dependencies extends DepsResolver {
   /** Effective `@anthropic-ai/claude-agent-sdk` pin (override -> verified manifest -> compiled CLAUDE_SDK). */
   effectiveClaudeSdk(): NpmTarball;
   /** Effective subscription isolation gate table (override -> verified manifest -> compiled defaults). */
-  effectiveSubscriptionGate(): { readonly gates: Readonly<Record<string, SubscriptionGatePin>>; readonly source: PinSource };
+  effectiveSubscriptionGate(): {
+    readonly gates: Readonly<Record<string, SubscriptionGatePin>>;
+    readonly source: PinSource;
+  };
   /** Effective code-server pin (override -> verified manifest -> compiled defaults). */
   effectiveCodeServer(): EffectiveCodeServerPin;
   /** Effective Hub AI runtime pin (override -> verified manifest -> compiled defaults). */
@@ -224,6 +236,11 @@ const overrideRequestSchema = z.object({
   reason: z.string().max(256).optional(),
   resolveFromRegistry: z.boolean().optional(),
   confirmUnverifiedPin: z.boolean().optional(),
+});
+
+const sdkUpdateSchema = z.object({
+  version: z.string().max(64),
+  expectedRevision: z.string().max(64).optional(),
 });
 
 export const depsPlugin = (o: DepsOptions = {}) =>
@@ -510,7 +527,10 @@ export const depsPlugin = (o: DepsOptions = {}) =>
 
     /** Fetches, verifies (Ed25519 + monotonic seq + expiry + strict schema), and caches the manifest. */
     async function performCheck(
-      req: { readonly channel?: ManifestChannel; readonly manifestUrl?: string } = {},
+      req: {
+        readonly channel?: ManifestChannel;
+        readonly manifestUrl?: string;
+      } = {},
       signal?: AbortSignal,
     ): Promise<DepsCheckResponse> {
       if (offline) {
@@ -565,6 +585,51 @@ export const depsPlugin = (o: DepsOptions = {}) =>
       };
     }
 
+    const npm = (signal?: AbortSignal) => ({
+      registry: o.npmRegistry ?? ctx.host.npmRegistry,
+      offline,
+      fetch: o.fetch,
+      allowLoopback: o.allowLoopback,
+      signal,
+    });
+
+    /** The pin of a version of the SDK the registry has, its tarball kept for
+     * the machines. An update must also be what was published, and load. */
+    async function sdkFromRegistry(
+      want: { version: string; reason?: string; update?: true },
+      expected: string,
+      signal?: AbortSignal,
+    ): Promise<SetOverrideInput> {
+      const integrity = want.update ? (await sdkRelease(want.version, npm(signal))).integrity : undefined;
+      const { bytes, ...pin } = await resolveClaudeSdkFromRegistry(want.version, { ...npm(signal), integrity });
+      if (want.update) await trySdk({ version: pin.version, bytes }, signal);
+      if (signal?.aborted) throw new Fail('cancelled', 499);
+      overrides!.requireRevision(expected);
+      if (store!.rootDir) {
+        await store!
+          .put('claude-agent-sdk', pin.file, bytes, {
+            integrity: pin.integrity,
+          })
+          .catch((e) => ctx.logger(`deps: caching resolved SDK tarball failed: ${(e as Error).message}`));
+      }
+      return { ...pin, reason: want.reason, update: want.update };
+    }
+
+    /** The newer version of the SDK to update to, or null. */
+    async function newerSdk(signal?: AbortSignal): Promise<string | null> {
+      const { version } = await sdkRelease(undefined, npm(signal));
+      return isSdkUpdate(version, resolveDep('claude-agent-sdk').pin.version) ? version : null;
+    }
+
+    async function updateSdk(version: string, actor: string, expected: string, signal?: AbortSignal): Promise<DepOverrideRecord> {
+      const input = await sdkFromRegistry({ version, update: true }, expected, signal);
+      if (signal?.aborted) throw new Fail('cancelled', 499);
+      const record = overrides!.setOverride('claude-agent-sdk', input, actor, expected);
+      await pruneUnused().catch(() => {});
+      notify();
+      return record;
+    }
+
     const settingsFile = ctx.settings.path;
     const cacheDir = o.cacheDir !== undefined ? o.cacheDir : settingsFile ? join(dirname(settingsFile), 'artifacts') : '';
     const overridesFile =
@@ -610,6 +675,24 @@ export const depsPlugin = (o: DepsOptions = {}) =>
       return c.json(res);
     });
 
+    ctx.http.api.post('/sdk/check', async (c) => {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ version: await newerSdk(c.req.raw.signal) });
+    });
+
+    ctx.http.api.post('/sdk/update', jsonBody(sdkUpdateSchema), async (c) => {
+      const body = c.req.valid('json');
+      const expected = overrides!.requireRevision(body.expectedRevision);
+      if (!isSdkUpdate(body.version, resolveDep('claude-agent-sdk').pin.version)) {
+        throw new Fail('bad_request', 400, `${body.version} is not an update of the SDK in use`);
+      }
+      const record = await updateSdk(body.version, c.var.who.user ?? c.var.client, expected, c.req.raw.signal);
+      c.var.audit.dep = 'claude-agent-sdk';
+      c.var.audit.version = record.version;
+      c.header('Cache-Control', 'no-store');
+      return c.json({ ok: true, version: record.version });
+    });
+
     ctx.http.api.put('/override', jsonBody(overrideRequestSchema, { limit: 128 << 10 }), async (c) => {
       const body = c.req.valid('json');
       const expected = overrides!.requireRevision(body.expectedRevision);
@@ -632,29 +715,7 @@ export const depsPlugin = (o: DepsOptions = {}) =>
         if (!body.version) {
           throw new Fail('bad_request', 400, 'version is required when resolveFromRegistry is true');
         }
-        const resolved = await resolveClaudeSdkFromRegistry(body.version, {
-          registry: o.npmRegistry ?? ctx.host.npmRegistry,
-          offline,
-          fetch: o.fetch,
-          allowLoopback: o.allowLoopback,
-          signal: c.req.raw.signal,
-        });
-        if (c.req.raw.signal.aborted) throw new Fail('cancelled', 499);
-        overrides!.requireRevision(expected);
-        // Store verified tarball into unified ArtifactStore if disk-backed.
-        if (store!.rootDir) {
-          await store!
-            .put('claude-agent-sdk', resolved.file, resolved.bytes, { integrity: resolved.integrity })
-            .catch((e) => ctx.logger(`deps: caching resolved SDK tarball failed: ${(e as Error).message}`));
-        }
-        input = {
-          version: resolved.version,
-          file: resolved.file,
-          integrity: resolved.integrity,
-          entry: resolved.entry,
-          entrySha256: resolved.entrySha256,
-          reason: body.reason,
-        };
+        input = await sdkFromRegistry({ version: body.version, reason: body.reason }, expected, c.req.raw.signal);
       }
 
       const actor = c.var.who.user ?? c.var.client;
@@ -678,7 +739,13 @@ export const depsPlugin = (o: DepsOptions = {}) =>
         throw new Fail('bad_request', 400, `unknown dependency id: ${id}`);
       }
       const toPrevious = c.req.query('toPrevious') === '1' || c.req.query('toPrevious') === 'true';
-      const res: RollbackResult = overrides!.rollbackOverride(id, { toPrevious, expectedRevision: c.req.query('expectedRevision') });
+      const res: RollbackResult = overrides!.rollbackOverride(id, {
+        toPrevious,
+        expectedRevision: c.req.query('expectedRevision'),
+      });
+      // Going back is a choice an automatic update must not undo.
+      if (res.rolledBack && id === 'claude-agent-sdk' && ctx.settings.bool(DepsKey.SdkAutoUpdate as never))
+        ctx.settings.set(DepsKey.SdkAutoUpdate, '', false);
       if (res.rolledBack) notify();
       c.var.audit.dep = id;
       c.var.audit.mode = res.mode;
@@ -697,58 +764,67 @@ export const depsPlugin = (o: DepsOptions = {}) =>
       return c.json(buildDoctor());
     });
 
-    // Event-driven auto-check timer: STRICTLY armed ONLY when `deps.channel !== 'pinned'`
-    // AND `deps.autoCheck === true` AND `!offline`. Zero network and zero timer on defaults.
-    ctx.start(async (signal) => {
-      let timer: ReturnType<typeof setInterval> | undefined;
-      let checking: Promise<void> | undefined;
-      const intervalMs = Math.max(100, o.autoCheckIntervalMs ?? DEFAULT_AUTO_CHECK_MS);
-
-      const disarm = () => {
-        if (timer !== undefined) {
-          clearInterval(timer);
-          timer = undefined;
-        }
-      };
-
-      const runCheck = () => {
-        if (signal.aborted || checking) return;
-        if (offline || readChannel() === 'pinned' || !readAutoCheck()) return;
-        checking = performCheck({}, signal)
-          .then(() => {})
-          .catch((e) => {
-            if (!signal.aborted) ctx.logger(`deps: scheduled manifest check failed: ${(e as Error).message}`);
-          })
-          .finally(() => {
-            checking = undefined;
-          });
-      };
-
-      const syncTimer = () => {
-        const shouldArm = !offline && readChannel() !== 'pinned' && readAutoCheck();
-        if (shouldArm && timer === undefined) {
-          timer = setInterval(runCheck, intervalMs);
-          timer.unref?.();
-        } else if (!shouldArm && timer !== undefined) {
-          disarm();
-        }
-      };
-
-      syncTimer();
-      const unsub = ctx.settings.onChange((changes) => {
-        if (!changes.some((ch) => ch.key === DepsKey.AutoCheck || ch.key === DepsKey.ManifestUrl || ch.key === DepsKey.Channel)) return;
-        syncTimer();
-        notify();
+    /** Runs job every day while wanted() says so, and with atOnce also when it
+     * starts to; no timer is armed otherwise. */
+    const daily = (keys: readonly string[], wanted: () => boolean, job: (signal: AbortSignal) => Promise<unknown>, atOnce = false) =>
+      ctx.start(async (signal) => {
+        let timer: ReturnType<typeof setInterval> | undefined;
+        let running: Promise<void> | undefined;
+        const run = () => {
+          if (signal.aborted || running || !wanted()) return;
+          running = job(signal)
+            .then(() => {})
+            .catch((e) => {
+              if (!signal.aborted) ctx.logger(`deps: scheduled check failed: ${(e as Error).message}`);
+            })
+            .finally(() => {
+              running = undefined;
+            });
+        };
+        const sync = () => {
+          const on = wanted();
+          if (on && timer === undefined) {
+            timer = setInterval(run, Math.max(100, o.autoCheckIntervalMs ?? DEFAULT_AUTO_CHECK_MS));
+            timer.unref?.();
+            if (atOnce) run();
+          } else if (!on) {
+            clearInterval(timer);
+            timer = undefined;
+          }
+        };
+        sync();
+        const unsub = ctx.settings.onChange((changes) => {
+          if (!changes.some((ch) => keys.includes(ch.key))) return;
+          sync();
+          notify();
+        });
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        unsub();
+        clearInterval(timer);
+        await running;
       });
 
-      await new Promise<void>((resolve) => {
-        if (signal.aborted) return resolve();
-        signal.addEventListener('abort', () => resolve(), { once: true });
-      });
-      unsub();
-      disarm();
-      await checking;
-    });
+    // Zero network and zero timers on the defaults.
+    daily(
+      [DepsKey.AutoCheck, DepsKey.ManifestUrl, DepsKey.Channel],
+      () => !offline && readChannel() !== 'pinned' && readAutoCheck(),
+      (signal) => performCheck({}, signal),
+    );
+    daily(
+      [DepsKey.SdkAutoUpdate],
+      () => !offline && ctx.settings.bool(DepsKey.SdkAutoUpdate as never),
+      async (signal) => {
+        const expected = overrides!.requireRevision();
+        const chosen = overrides!.get('claude-agent-sdk');
+        if (chosen && !chosen.update) return; // pinned by hand
+        const version = await newerSdk(signal);
+        if (version) await updateSdk(version, 'automatic update', expected, signal);
+      },
+      true,
+    );
 
     const dependencies: Dependencies = {
       resolve: <K extends ManagedDepId>(id: K) => resolveDep(id),

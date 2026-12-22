@@ -254,6 +254,7 @@ export const errorsEn = {
   'error.cannot_end_self': 'An agent cannot stop or delete itself.',
   'error.invalid_opening': 'Invalid opening.',
   'error.refused': 'It was refused.',
+  'error.sdk_unusable': 'The new version of the Claude Agent SDK does not load. The current one stays in use.',
   'error.registry_fetch_failed': 'Could not fetch the package metadata or archive from the registry.',
   'error.remote_not_published': 'The Hub is not open to other devices.',
   'error.reveal_failed': 'The file manager could not show it.',

@@ -1,8 +1,8 @@
 // Settings module for managed external dependency update channels (section
 // "deps", advanced).
 //
-// Air-gap default: `deps.channel` defaults to `'pinned'` and `deps.autoCheck`
-// defaults to `false`, so zero outbound network requests occur until an
+// Air-gap default: `deps.channel` defaults to `'pinned'`, and `deps.autoCheck`
+// and `deps.sdkAutoUpdate` default to `false`, so zero outbound network requests occur until an
 // administrator explicitly opts into `'stable'`, `'beta'`, or a custom HTTPS
 // manifest mirror.
 import { bool, defineModule, enumOf, text, type Setting } from '../../../backend/plugin-api/settings.ts';
@@ -19,6 +19,7 @@ export const DepsKey = {
   Channel: 'deps.channel',
   ManifestUrl: 'deps.manifestUrl',
   AutoCheck: 'deps.autoCheck',
+  SdkAutoUpdate: 'deps.sdkAutoUpdate',
 } as const;
 
 function checkManifestUrl(v: string): string | undefined {
@@ -51,6 +52,13 @@ const defs: Record<string, Setting> = {
     section,
     group: 'depsChannel',
     order: 12,
+  }),
+  [DepsKey.SdkAutoUpdate]: bool({
+    owner: 'backend',
+    default: false,
+    section,
+    group: 'depsSdk',
+    order: 20,
   }),
 };
 

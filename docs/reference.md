@@ -324,6 +324,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `deps.channel` | `pinned`, `stable`, `beta` | `"pinned"` | – | – | `backend` |
 | `deps.manifestUrl` | string | `""` | – | – | `backend` |
 | `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |
+| `deps.sdkAutoUpdate` | `true`, `false` | `false` | – | – | `backend` |
 | `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
 | `machines.transport` | `auto`, `quic`, `yamux` | `"yamux"` | – | per remote machine | `backend` |
 | `machines.terminalCore` | `auto`, `internal` | `"auto"` | – | per machine | `backend` |
@@ -822,6 +823,7 @@ The pinned dependencies and their update channel ([SECURITY.md](../SECURITY.md))
 | --- | --- |
 | `GET /api/p/deps/status`, `GET /api/p/deps/doctor` | Channel, verified manifest, overrides, effective pins and health. The doctor report includes the manual pin revision and any cache issue so the panel can display one consistent snapshot. For the model catalog, `sha256` identifies the selected pin and `contentSha256` identifies the parsed model list. If a selected artifact is unusable, the effective pin is the bundled one and Doctor shows the requested version as degraded. |
 | `POST /api/p/deps/check` | Fetches and verifies the channel's signed manifest. An unreadable or incompatible local cache blocks the check with `manifest_cache_invalid`. |
+| `POST /api/p/deps/sdk/check`, `POST /api/p/deps/sdk/update` | The Agent SDK's newer version in the npm registry, within the series the build is tested with (`version`, or null), and the change to it. An update that is not the published tarball or does not load fails with `invalid_tarball` or `sdk_unusable` and changes nothing. |
 | `PUT /api/p/deps/override`, `DELETE /api/p/deps/override/{id}` | Pins a dependency or removes its pin. Send the doctor's `overrideRevision` as `expectedRevision` in the PUT body or DELETE query. A changed or unreadable file returns HTTP 409. With `toPrevious=1`, a missing predecessor leaves the current pin unchanged. |
 
 ### Model pricing

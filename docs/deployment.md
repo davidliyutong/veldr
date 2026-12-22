@@ -196,7 +196,7 @@ Machines need no internet access ([09](features/09-air-gapped-installs.md)):
 - **Machine builds.** With `--offline`, the hub supplies verified local builds over SSH and never requests release files directly, over an SSH tunnel or through a machine download. For a different platform put the matching release’s `SHA256SUMS` and archive in `--agent-dir`. The setting `machines.download` cannot override offline mode.
 - **Connected installations.** A machine that lacks its build downloads its platform's archive from the hub's release itself (curl or wget; `machines.download` or `--machine-download=false` turns this off), else the hub uploads it over ssh from `--agent-dir`, its cache, its own executable (a machine of its platform) or its own download. Either way it is checked against the release's `SHA256SUMS`, which the hub fetches over its own HTTPS (through `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) or, when it cannot reach the release, through the machine over `ssh -W`, which the machine's sshd must allow (`AllowTcpForwarding`).
 - **code-server and its extensions** are resolved on the hub's host and uploaded (`codeServer.install`, or `--code-server-install`, lets machines download them or use an installed code-server instead, falling back to the upload; a change applies when code-server next starts).
-- **Claude Code's chats** need Anthropic's Agent SDK, which no executable carries. For chats that supply MCP servers, use Claude Code 2.1.326 or newer so the SDK can pass server credentials over standard input. A machine may download the pinned version from the npm registry when online. Otherwise the hub uploads a verified copy.
+- **Claude Code's chats** need Anthropic's Agent SDK, which no executable carries. For chats that supply MCP servers, use Claude Code 2.1.326 or newer so the SDK can pass server credentials over standard input. A machine may download the version in use from the npm registry when online. Otherwise the hub uploads a verified copy. **Settings › Dependencies** updates the SDK to a newer version of its series, once or automatically (`deps.sdkAutoUpdate`, off by default), and rolls back to the one the release was tested with, which also turns automatic updates off.
 - AI usage normally reads subscription limits from the machines and public provider status from the hub. Running the hub with `--offline` stops both, including manual refreshes. The panel marks previously saved limits as stale and keeps token counts visible. Offline costs are unknown.
 
 If the Dependencies panel reports invalid manual pins, restore a complete `deps-overrides.json` from a trusted backup, including previous versions. Until the file is readable again, the Hub ignores manual pins and pauses changes to them and expiration of their cached files. Use the panel to remove individual pins. If someone else changes a pin while a dialog is open, refresh the panel before trying again.
@@ -212,11 +212,12 @@ A hub that reaches the internet thus serves machines that do not. When the hub's
 ```bash
 veldr fetch-assets ./bundle                          # code-server and extensions, all platforms
 veldr fetch-assets --platforms linux-amd64 ./bundle  # only what you need
-curl -fsSL -o ./bundle/claude-agent-sdk-0.3.353.tgz \
-  https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.353.tgz
+sdk=X.Y.Z                                            # Settings › Dependencies, Claude Agent SDK
+curl -fsSL -o "./bundle/claude-agent-sdk-$sdk.tgz" \
+  "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-$sdk.tgz"
 ```
 
-The Agent SDK's file is the version your release pins (a chat that cannot get it names the file). Carry `./bundle` over, with a directory holding the release's `SHA256SUMS` and the archives (`veldr-<os>-<arch>[-musl].tar.gz`) of the machines' platforms, and start:
+A chat that cannot get the Agent SDK names the file it needs. Carry `./bundle` over, with a directory holding the release's `SHA256SUMS` and the archives (`veldr-<os>-<arch>[-musl].tar.gz`) of the machines' platforms, and start:
 
 ```bash
 veldr --offline --seed-dir ./bundle --agent-dir ./release

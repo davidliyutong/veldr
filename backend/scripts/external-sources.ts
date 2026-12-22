@@ -13,7 +13,7 @@ import { readBrandSlug } from '../../scripts/lib/runner-utils.ts';
 import { DEFAULT_BASE_URLS } from '../../plugins/providers/shared/contract.ts';
 import { DEFAULT_URLS as USAGE_DEFAULT_URLS } from '../../plugins/usage/machine/env.ts';
 import { MODEL_CATALOG } from '../shared/artifacts/model-catalog.ts';
-import { CLAUDE_SDK, NPM_REGISTRY } from '../shared/artifacts/pins/claude-sdk.ts';
+import { NPM_REGISTRY } from '../shared/artifacts/pins/claude-sdk.ts';
 import {
   ALL_ASSETS as CODE_SERVER_ASSETS,
   DEFAULT_EXTENSIONS as CODE_SERVER_EXTENSIONS,
@@ -762,39 +762,12 @@ export function checkWorkflows(root: string): string[] {
 }
 
 /** Validates embedded artifact pins and static external endpoint constant tables not covered by fetch-deps/native. */
-export function checkEmbeddedPins(root: string): string[] {
+export function checkEmbeddedPins(): string[] {
   const errors: string[] = [];
 
-  // 1. Claude Agent SDK pin + lockstep check with backend/package.json devDependencies.
-  if (!SEMVER.test(CLAUDE_SDK.version)) {
-    errors.push(`claude-sdk.ts: CLAUDE_SDK.version "${CLAUDE_SDK.version}" is not valid semver`);
-  }
-  if (CLAUDE_SDK.file !== `claude-agent-sdk-${CLAUDE_SDK.version}.tgz`) {
-    errors.push(`claude-sdk.ts: CLAUDE_SDK.file "${CLAUDE_SDK.file}" does not match version ${CLAUDE_SDK.version}`);
-  }
-  if (!CLAUDE_SDK.integrity.startsWith('sha512-')) {
-    errors.push('claude-sdk.ts: CLAUDE_SDK.integrity must use sha512- SRI');
-  } else {
-    const decoded = Buffer.from(CLAUDE_SDK.integrity.slice('sha512-'.length), 'base64');
-    if (decoded.byteLength !== 64) {
-      errors.push(`claude-sdk.ts: CLAUDE_SDK.integrity decoded length is ${decoded.byteLength} bytes (expected 64)`);
-    }
-  }
-  if (!HEX_64.test(CLAUDE_SDK.entrySha256)) {
-    errors.push(`claude-sdk.ts: CLAUDE_SDK.entrySha256 "${CLAUDE_SDK.entrySha256}" is not a 64-hex SHA-256`);
-  }
+  // 1. The npm registry. The Agent SDK's pin is read from the lockfile (pins/claude-sdk-tested.ts).
   const npmWhy = strictUrlRefusal(NPM_REGISTRY, { label: 'NPM_REGISTRY' });
   if (npmWhy) errors.push(`claude-sdk.ts: ${npmWhy}`);
-  const pkgPath = join(root, 'backend', 'package.json');
-  if (existsSync(pkgPath)) {
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { devDependencies?: Record<string, string> };
-    const devVer = pkg.devDependencies?.[CLAUDE_SDK.name];
-    if (devVer !== CLAUDE_SDK.version) {
-      errors.push(
-        `claude-sdk.ts: CLAUDE_SDK.version (${CLAUDE_SDK.version}) does not match backend/package.json devDependencies[${CLAUDE_SDK.name}] (${devVer ?? 'missing'})`,
-      );
-    }
-  }
 
   // 2. code-server + default extension pins.
   if (!SEMVER.test(CODE_SERVER_VERSION)) {
@@ -959,7 +932,7 @@ export function checkExternalSources(
   }
   const staleDeclarations = [...declaredKeys].filter((k) => !foundKeys.has(k)).sort();
 
-  const pinErrors = opts.includePins === false ? [] : checkEmbeddedPins(root);
+  const pinErrors = opts.includePins === false ? [] : checkEmbeddedPins();
   const wranglerErrors = opts.includeWrangler === false ? [] : checkWranglerTemplates(root);
   const workflowErrors = opts.includeWorkflows === false ? [] : checkWorkflows(root);
 

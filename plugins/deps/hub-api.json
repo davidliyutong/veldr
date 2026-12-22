@@ -21,6 +21,16 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/p/deps/sdk/check",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/deps/sdk/update",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/p/deps/status",
       "kind": "http"
@@ -51,7 +61,8 @@
     "offline",
     "overrides_changed",
     "overrides_invalid",
-    "registry_fetch_failed"
+    "registry_fetch_failed",
+    "sdk_unusable"
   ],
   "capabilities": [],
   "protocols": {}

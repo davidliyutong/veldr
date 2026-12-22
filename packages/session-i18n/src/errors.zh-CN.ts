@@ -245,6 +245,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.cannot_end_self': '智能体不能停止或删除自己。',
   'error.invalid_opening': '无效的打开记录。',
   'error.refused': '已被拒绝。',
+  'error.sdk_unusable': '新版 Claude Agent SDK 无法加载，继续使用当前版本。',
   'error.registry_fetch_failed': '无法从包仓库拉取元数据或归档。',
   'error.remote_not_published': 'Hub 未对其他设备开放。',
   'error.reveal_failed': '文件管理器无法显示它。',

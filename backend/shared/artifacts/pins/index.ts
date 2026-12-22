@@ -5,6 +5,7 @@ export {
   NPM_REGISTRY,
   SDK_DIR,
   integrityRefusal,
+  isSdkUpdate,
   pinnedSha512,
   sdkDir,
   tarballURL,

@@ -229,6 +229,42 @@ describe('DependenciesPanel', () => {
     vi.unstubAllGlobals();
   });
 
+  it('updates the Agent SDK in one action, asking before a version the app was not tested with', async () => {
+    const answers = { '/api/p/deps/sdk/check': { version: '0.3.355' as string | null }, '/api/p/deps/sdk/update': { ok: true } };
+    const sent: unknown[] = [];
+    const hub = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (!(url in answers)) return hub(url, init);
+      if (typeof init?.body === 'string') sent.push(JSON.parse(init.body));
+      return Response.json(answers[url as keyof typeof answers]);
+    });
+    await ui.renderAsync(<DependenciesPanel />);
+    await flush();
+    const press = async () => {
+      await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-dep-update-btn]')!.click());
+      await flush();
+    };
+    const answer = async (ok: boolean) => {
+      await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(ok));
+      await flush();
+    };
+    const news = () => ui.host.querySelector('[data-deps-sdk-news]')?.textContent;
+
+    await press();
+    expect(useDialog.getState().current).toMatchObject({ message: expect.stringContaining('0.3.322') });
+    await answer(false);
+    expect([sent, news()]).toEqual([[], undefined]);
+
+    await press();
+    await answer(true);
+    expect(sent).toEqual([{ version: '0.3.355', expectedRevision: 'seen' }]);
+    expect(news()).toContain('0.3.355');
+
+    answers['/api/p/deps/sdk/check'].version = null;
+    await press();
+    expect(news()).toContain('0.3.330');
+  });
+
   it('mounts the panel alongside its settings in the system domain', async ({ onTestFinished }) => {
     const settings = useSettings.getState();
     const windowState = useStore.getState();

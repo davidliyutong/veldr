@@ -2,7 +2,7 @@ import { build } from 'esbuild';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 // Use the same relative source names for discovery, building and reporting.
@@ -68,6 +68,17 @@ if (selected.length === 0) {
   console.error(`desktop/test.mjs: no tests matched ${exact ? 'exact ' : ''}filter: ${filter.join(', ')}`);
   process.exit(1);
 }
+// The hub in process has a value that Bun computes when it compiles the hub
+// (a macro), which esbuild cannot: it gets the module computed here.
+const bunMacros = {
+  name: 'bun-macros',
+  setup(b) {
+    b.onLoad({ filter: /pins[\\/]claude-sdk-tested\.ts$/ }, async ({ path }) => {
+      const { testedSdk } = await import(pathToFileURL(path).href);
+      return { contents: `export const testedSdk = () => (${JSON.stringify(testedSdk())});` };
+    });
+  },
+};
 const dir = await mkdtemp(join(tmpdir(), 'desktop-tests-'));
 try {
   await build({
@@ -83,6 +94,7 @@ try {
       // whose main build (UMD) requires its parts at run time; its ES build bundles.
       'jsonc-parser': fileURLToPath(new URL('../backend/node_modules/jsonc-parser/lib/esm/main.js', import.meta.url)),
     },
+    plugins: [bunMacros],
     platform: 'node',
     format: 'cjs',
     outExtension: { '.js': '.cjs' },

@@ -13,15 +13,17 @@
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { useLayoutEffect, useState, useRef } from 'react';
 import { useReport } from './useReport';
-import { AlertTriangle, CheckCircle2, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleArrowUp, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal } from 'lucide-react';
 import { providerName, useProviders } from '@host/providers';
 import { agentKind } from '@workspace/client-core/agents';
 import { ApiError, errorText, knownCodeText } from '@host/http';
 import {
   checkDepsUpdates,
+  checkSdkUpdate,
   getDepsDoctor,
   rollbackDepOverride,
   setDepOverride,
+  updateSdk,
   type DepHealthStatus,
   type DepsChannel,
   type DepsCheckResponse,
@@ -414,7 +416,13 @@ function OverrideDialog({
 export function DependenciesPanel() {
   const [checking, setChecking] = useState(false);
   const [rollingBackId, setRollingBackId] = useState<ManagedDepId | null>(null);
-  const [editing, setEditing] = useState<{ dep: ManagedDepDoctorItem; revision?: string; lifetime: AbortSignal } | null>(null);
+  const [editing, setEditing] = useState<{
+    dep: ManagedDepDoctorItem;
+    revision?: string;
+    lifetime: AbortSignal;
+  } | null>(null);
+  const [updatingSdk, setUpdatingSdk] = useState(false);
+  const [sdkNews, setSdkNews] = useState<string | null>(null);
   const [checkResult, setCheckResult] = useState<DepsCheckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   // The registry's entries name the hub's providers (read, not loaded, here:
@@ -428,6 +436,8 @@ export function DependenciesPanel() {
   useLayoutEffect(() => {
     setChecking(false);
     setRollingBackId(null);
+    setUpdatingSdk(false);
+    setSdkNews(null);
     setEditing(null);
     setCheckResult(null);
     setError(null);
@@ -490,6 +500,39 @@ export function DependenciesPanel() {
     setError(null);
     setEditing({ dep, revision: doctor?.overrideRevision, lifetime });
   };
+  const update = async (dep: ManagedDepDoctorItem) => {
+    const signal = report.signal();
+    if (!signal || signal.aborted || updatingSdk) return;
+    setUpdatingSdk(true);
+    setError(null);
+    setSdkNews(null);
+    try {
+      const version = await checkSdkUpdate(signal);
+      if (signal.aborted) return;
+      if (version === null) {
+        setSdkNews(dt('deps.sdk.upToDate', { version: dep.effectiveVersion }));
+        return;
+      }
+      const ok = await confirmDialog({
+        title: dt('deps.sdk.updateTitle', { version }),
+        message: dt('deps.sdk.updateConfirm', {
+          version,
+          tested: dep.compiledVersion,
+        }),
+        confirm: dt('deps.sdk.updateNow'),
+      });
+      if (!ok || signal.aborted) return;
+      await updateSdk(version, doctor?.overrideRevision, signal);
+      if (signal.aborted) return;
+      setSdkNews(dt('deps.sdk.updated', { version }));
+      report.refresh();
+    } catch (error) {
+      if (!signal.aborted) setError(depsErrorText(error));
+    } finally {
+      if (!signal.aborted) setUpdatingSdk(false);
+    }
+  };
+  const updateReason: DisabledReason | undefined = mutateReason ?? (doctor?.offline ? { text: dt('deps.channel.offlineNote') } : undefined);
   const rollback = async (dep: ManagedDepDoctorItem) => {
     const pinned = dep.override;
     const signal = report.signal();
@@ -497,7 +540,7 @@ export function DependenciesPanel() {
     // The pin, who made it and why are lost: said first.
     const ok = await confirmDialog({
       title: dt('deps.override.rollbackTitle', { dep: depLabel(dep.id) }),
-      message: dt('deps.override.rollbackConfirm', {
+      message: dt(pinned.update ? 'deps.sdk.rollbackConfirm' : 'deps.override.rollbackConfirm', {
         dep: depLabel(dep.id),
         version: dep.effectiveVersion,
         by: pinned.pinnedBy,
@@ -543,7 +586,8 @@ export function DependenciesPanel() {
       cell: (dep) => (
         <div className="deps-cell">
           <span className="ellipsis">
-            <span className="mono">{dep.effectiveVersion}</span> <span className="muted small">({sourceLabel(dep.source)})</span>
+            <span className="mono">{dep.effectiveVersion}</span>{' '}
+            <span className="muted small">({dep.override?.update ? dt('deps.source.update') : sourceLabel(dep.source)})</span>
           </span>
           {/* Where else a version comes from, when it is another one. */}
           <OtherVersions dep={dep} />
@@ -568,6 +612,16 @@ export function DependenciesPanel() {
         const isRollingBack = rollingBackId === dep.id;
         return (
           <span className="deps-actions">
+            {dep.id === 'claude-agent-sdk' && (
+              <IconButton
+                icon={CircleArrowUp}
+                label={dt('deps.sdk.update')}
+                busy={updatingSdk}
+                data-dep-update-btn={dep.id}
+                disabledReason={updateReason ?? (updatingSdk ? 'running' : undefined)}
+                onPress={() => void update(dep)}
+              />
+            )}
             <IconButton
               icon={SlidersHorizontal}
               label={dt('deps.override.button')}
@@ -704,6 +758,13 @@ export function DependenciesPanel() {
         </div>
       )}
 
+      {sdkNews && (
+        <div className="callout" role="status" data-deps-sdk-news>
+          <CheckCircle2 className="deps-done" />
+          <span>{sdkNews}</span>
+        </div>
+      )}
+
       {/* 1. Update Channel Summary */}
       <Card className="deps-card" data-deps-channel-summary="">
         <div className="deps-card-head">
@@ -794,6 +855,17 @@ export function DependenciesPanel() {
             rowMenu={({ items: [dep] }) =>
               dep
                 ? [
+                    ...(dep.id === 'claude-agent-sdk'
+                      ? [
+                          {
+                            label: dt('deps.sdk.update'),
+                            icon: <CircleArrowUp />,
+                            disabled: !!updateReason || updatingSdk,
+                            disabledReason: updateReason,
+                            run: () => void update(dep),
+                          },
+                        ]
+                      : []),
                     {
                       label: dt('deps.override.button'),
                       icon: <SlidersHorizontal />,

@@ -13,6 +13,7 @@ import {
   type DepsManifestV1,
   type ManifestPublicKey,
 } from '../../../../backend/shared/artifacts/manifest.ts';
+import { DEPENDENCY_DESCRIPTOR_MAP } from '../../../../backend/shared/artifacts/descriptors.ts';
 import {
   MODEL_CATALOG,
   RUNTIME_ABI_VERSION,
@@ -43,6 +44,7 @@ import {
   testMachines,
   testPeer,
   type TestHub,
+  waitFor,
 } from '../../../../backend/kernel/testing.ts';
 import { machineOf, rig } from '../../../../backend/machine/testing.ts';
 import { aiPlugin } from '../../../ai/hub/index.ts';
@@ -77,7 +79,10 @@ function tempDir(prefix = 'deps-test-'): string {
   return d;
 }
 
-function makeKeypair(id = 'test-release-key'): { pubkey: ManifestPublicKey; privatePem: string } {
+function makeKeypair(id = 'test-release-key'): {
+  pubkey: ManifestPublicKey;
+  privatePem: string;
+} {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   return {
     pubkey: { id, pem: publicKey.export({ type: 'spki', format: 'pem' }).toString() },
@@ -293,7 +298,9 @@ describe('depsPlugin: channels, signed manifests, overrides, rollback & doctor',
       ok: boolean;
       seq: number;
       changed: Array<{ id: string; from: string; to: string }>;
-      status: { effective: { 'claude-agent-sdk': { version: string; source: string } } };
+      status: {
+        effective: { 'claude-agent-sdk': { version: string; source: string } };
+      };
     };
     expect(body.ok).toBe(true);
     expect(body.seq).toBe(20);
@@ -512,7 +519,12 @@ describe('depsPlugin: channels, signed manifests, overrides, rollback & doctor',
     const put2 = await resolve(true);
     expect(put2.status).toBe(200);
     const put2Body = (await put2.json()) as {
-      override: { version: string; integrity: string; entrySha256: string; previous?: { version: string } };
+      override: {
+        version: string;
+        integrity: string;
+        entrySha256: string;
+        previous?: { version: string };
+      };
     };
     expect(put2Body.override.version).toBe('0.3.350');
     expect(put2Body.override.integrity).toBe(expectedIntegrity);
@@ -532,6 +544,108 @@ describe('depsPlugin: channels, signed manifests, overrides, rollback & doctor',
     expect(rbFull.status).toBe(200);
     expect(((await rbFull.json()) as { mode: string }).mode).toBe('removed');
     expect(deps.effectiveClaudeSdk().version).toBe(CLAUDE_SDK.version);
+  });
+
+  describe('updates of the Agent SDK', () => {
+    const [major, minor, patch] = CLAUDE_SDK.version.split('.').map(Number) as [number, number, number];
+    const next = (n: number) => `${major}.${minor}.${patch + n}`;
+    const works = 'export const query = () => {};\n';
+
+    /** A registry whose latest release is version, with entry as its module. */
+    function registry(version: string, entry = works) {
+      const at = { version, entry, published: undefined as string | undefined };
+      const fetch = async (url: string | URL | Request) => {
+        const path = new URL(String(url)).pathname;
+        const tgz = makeTarGz({ 'package/package.json': '{}', 'package/sdk.mjs': at.entry });
+        if (path.endsWith('.tgz')) return new Response(tgz);
+        return Response.json({ version: at.version, dist: { integrity: at.published ?? sha512Sri(tgz) } });
+      };
+      return { at, fetch: fetch as DepsOptions['fetch'] };
+    }
+    const post = (hub: Awaited<ReturnType<typeof makeDepsHub>>, path: string, body?: unknown) =>
+      hub.req(`/api/p/deps/sdk/${path}`, {
+        method: 'POST',
+        ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      });
+    const error = async (res: Response) => ((await res.json()) as { error: string }).error;
+
+    extended('finds the latest of the series, and uses it once it is the published one and loads', async () => {
+      const { at, fetch } = registry(next(2));
+      const hub = await makeDepsHub({ deps: { fetch } });
+      const version = () => hub.deps.effectiveClaudeSdk().version;
+      expect(await (await post(hub, 'check')).json()).toEqual({ version: next(2) });
+      expect(version()).toBe(CLAUDE_SDK.version);
+
+      at.published = sha512Sri(Buffer.from('another tarball'));
+      expect(await error(await post(hub, 'update', { version: next(2) }))).toBe('invalid_tarball');
+      at.published = undefined;
+      for (const broken of ['export const other = 1;\n', "import './core-gone.mjs';\n" + works]) {
+        at.entry = broken;
+        expect(await error(await post(hub, 'update', { version: next(2) }))).toBe('sdk_unusable');
+      }
+      expect(version()).toBe(CLAUDE_SDK.version);
+
+      at.entry = works;
+      expect((await post(hub, 'update', { version: next(2) })).status).toBe(200);
+      expect(version()).toBe(next(2));
+      const item = hub.deps.doctor().dependencies.find((d) => d.id === 'claude-agent-sdk')!;
+      expect([item.status, item.override?.update]).toEqual(['ok', true]);
+      expect(await (await post(hub, 'check')).json()).toEqual({ version: null });
+
+      const restarted = await makeDepsHub({ deps: { overridesFile: join(hub.root, 'deps-overrides.json') } });
+      expect(restarted.deps.effectiveClaudeSdk().version).toBe(next(2));
+
+      // Another series may speak differently: it is not offered, nor taken.
+      at.version = `${major}.${minor + 1}.0`;
+      expect(await (await post(hub, 'check')).json()).toEqual({ version: null });
+      expect((await post(hub, 'update', { version: at.version })).status).toBe(400);
+    });
+
+    extended('updates by itself once told to, until someone goes back or pins a version', async () => {
+      const { at, fetch } = registry(next(1));
+      const hub = await makeDepsHub({ deps: { fetch, autoCheckIntervalMs: 100 } });
+      const version = () => hub.deps.effectiveClaudeSdk().version;
+      const auto = (on: boolean) => hub.settingsStore.set(DepsKey.SdkAutoUpdate, '', on);
+      auto(true);
+      await waitFor('the first update', () => version() === next(1), 20_000);
+      at.version = next(3);
+      await waitFor('the next one', () => version() === next(3), 20_000);
+
+      expect((await hub.req('/api/p/deps/override/claude-agent-sdk', { method: 'DELETE' })).status).toBe(200);
+      expect(version()).toBe(CLAUDE_SDK.version);
+      expect(hub.settingsStore.bool(DepsKey.SdkAutoUpdate as never)).toBe(false);
+
+      const pin = { id: 'claude-agent-sdk', version: next(1), integrity: CLAUDE_SDK.integrity, entrySha256: CLAUDE_SDK.entrySha256 };
+      await hub.req('/api/p/deps/override', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pin),
+      });
+      let asked = 0;
+      const pinned = await makeDepsHub({
+        deps: { overridesFile: join(hub.root, 'deps-overrides.json'), fetch: async () => (asked++, new Response()) },
+      });
+      pinned.settingsStore.set(DepsKey.SdkAutoUpdate, '', true);
+      expect([pinned.deps.effectiveClaudeSdk().version, asked]).toEqual([next(1), 0]);
+    });
+
+    test('gives way to a build that carries the version or a newer one, while a pin stays', () => {
+      const { resolve } = DEPENDENCY_DESCRIPTOR_MAP['claude-agent-sdk'];
+      const of = (version: string, update?: true) =>
+        resolve({
+          override: {
+            version,
+            integrity: CLAUDE_SDK.integrity,
+            entrySha256: CLAUDE_SDK.entrySha256,
+            pinnedAt: '2026-12-22T00:00:00.000Z',
+            pinnedBy: 'test',
+            update,
+          },
+        });
+      expect(of(next(1), true)).toMatchObject({ source: 'override', pin: { version: next(1) } });
+      expect(of('0.0.1', true).source).toBe('compiled');
+      expect(of('0.0.1')).toMatchObject({ source: 'override', pin: { version: '0.0.1' } });
+    });
   });
 
   test('guards changes from foreign origins', async () => {
@@ -628,7 +742,13 @@ describe('depsPlugin: channels, signed manifests, overrides, rollback & doctor',
     expect(docRes.status).toBe(200);
     const doc = (await docRes.json()) as {
       channel: string;
-      dependencies: Array<{ id: string; compiledVersion: string; effectiveVersion: string; source: string; status: string }>;
+      dependencies: Array<{
+        id: string;
+        compiledVersion: string;
+        effectiveVersion: string;
+        source: string;
+        status: string;
+      }>;
       machines: Array<{
         id: string;
         sdk: { state: string; version?: string };
@@ -740,8 +860,13 @@ describe('depsPlugin: channels, signed manifests, overrides, rollback & doctor',
       expect(provision.url).toContain('0.3.402');
       await provision.ensure(m1, AbortSignal.timeout(15_000));
       expect(existsSync(join(sdkDir(r1.dirs.base, v2.pin), 'sdk.mjs'))).toBe(true);
-      expect(provision.cachedStatus('m-dyn')).toMatchObject({ state: 'ready', version: '0.3.402' });
-      const loaded = (await installedSdk(r1.dirs.base).load()) as unknown as { query: number };
+      expect(provision.cachedStatus('m-dyn')).toMatchObject({
+        state: 'ready',
+        version: '0.3.402',
+      });
+      const loaded = (await installedSdk(r1.dirs.base).load()) as unknown as {
+        query: number;
+      };
       expect(loaded.query).toBe(402);
 
       // Dynamic rollback back to v1 takes effect immediately on the next ensure

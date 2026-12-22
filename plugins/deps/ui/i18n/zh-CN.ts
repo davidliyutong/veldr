@@ -6,6 +6,10 @@ export const zhCN = {
   'settings.deps.channel.pinned': '固定（默认离线安全）',
   'settings.deps.channel.stable': '稳定版（签名清单）',
   'settings.deps.channel.beta': '测试版（签名预览）',
+  'settings.group.depsSdk': 'Claude Agent SDK',
+  'settings.deps.sdkAutoUpdate': '自动更新 Claude Agent SDK',
+  'settings.deps.sdkAutoUpdate.desc':
+    '服务器启动时和每天各检查一次新版本，并用于新的 Claude Code 对话。新版本未与本应用一起测试过。手动固定的版本不会被更新。',
   'settings.deps.manifestUrl': '自定义清单地址',
   'settings.deps.manifestUrl.desc': '可选的自建 deps-manifest.v1.json HTTPS 镜像地址（必须由内置发布公钥签名，禁止重定向与凭据）。',
   'settings.deps.autoCheck': '每日自动检查更新',
@@ -43,6 +47,7 @@ export const zhCN = {
   'deps.dep.model-catalog': '本地模型目录',
   'deps.dep.other': '其他依赖项',
 
+  'deps.source.update': '已更新',
   'deps.source.compiled': '内置',
   'deps.source.manifest': '清单',
   'deps.source.override': '覆盖',
@@ -54,6 +59,13 @@ export const zhCN = {
   'deps.status.degraded': '降级',
   'deps.status.other': '未知状态',
 
+  'deps.sdk.update': '更新…',
+  'deps.sdk.updateTitle': '将 Claude Agent SDK 更新到 {version}？',
+  'deps.sdk.updateConfirm': '新的 Claude Code 对话将使用它。本应用测试时使用的是 {tested}；如果对话无法正常工作，可在此处回滚。',
+  'deps.sdk.updateNow': '更新',
+  'deps.sdk.upToDate': 'Claude Agent SDK {version} 已是最新版本。',
+  'deps.sdk.updated': '新的 Claude Code 对话将使用 Claude Agent SDK {version}。',
+  'deps.sdk.rollbackConfirm': '{dep} 将从 {version} 回到本应用测试时使用的版本，并关闭它的自动更新。',
   'deps.override.button': '手动覆盖…',
   'deps.override.title': '手动覆盖 {dep}',
   'deps.override.inUse': '当前使用：{version}（{source}）',

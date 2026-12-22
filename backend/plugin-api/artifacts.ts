@@ -38,4 +38,4 @@ export {
   summarizeSubscriptionGates,
   validateCatalogModels,
 } from '../shared/artifacts/index.ts';
-export { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, type NpmTarballPin, isValidSemver } from '../shared/artifacts/manifest.ts';
+export { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, type NpmTarballPin, isValidSemver, isValidSha512Sri } from '../shared/artifacts/manifest.ts';

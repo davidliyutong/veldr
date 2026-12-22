@@ -38,7 +38,9 @@ Process ACP notifications in wire order before dispatching later replies. The SD
 
 Use Anthropic's Agent SDK with the user's installed CLI. Redistribution restrictions keep SDK code out of executables, archives and desktop packages. The build checks the compiled executable for accidental inclusion.
 
-Verify both the pinned tarball and its entry module before loading. A machine can use a verified hub upload when it cannot fetch the SDK. The user's npm configuration cannot choose the source. If the selected version is unavailable, leave Claude Code chats unavailable. See [offline installation](../deployment.md#air-gapped-networks).
+Verify both the pinned tarball and its entry module before loading. A machine can use a verified hub upload when it cannot fetch the SDK. The user's npm configuration cannot choose the source. If the selected version is unavailable, leave Claude Code chats unavailable.
+
+The SDK follows Claude Code and is released almost daily, so its version is not tied to a release of the hub. The version a build is tested with is the development dependency's, read when the code is compiled: a second copy of it failed every upgrade. Users can move to a newer version of the same series, by hand or automatically. Automatic updates are off by default because such a version was never tested with the adapter. The hub loads it in a process of its own first, which catches a broken package but not a changed behavior, so rolling back stays one action. An update gives way to a build that carries the same version or a newer one. A version pinned by hand does not. See [offline installation](../deployment.md#air-gapped-networks).
 
 ## Invariants
 

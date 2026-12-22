@@ -416,6 +416,8 @@ export const ROUTE_OWNERSHIP = [
   { method: 'GET', path: '/api/p/deps/doctor', kind: 'http', owner: 'backend', operation: 'settings' },
   { method: 'PUT', path: '/api/p/deps/override', kind: 'http', owner: 'backend', operation: 'settings' },
   { method: 'DELETE', path: '/api/p/deps/override/:id', kind: 'http', owner: 'backend', operation: 'settings' },
+  { method: 'POST', path: '/api/p/deps/sdk/check', kind: 'http', owner: 'backend', operation: 'settings' },
+  { method: 'POST', path: '/api/p/deps/sdk/update', kind: 'http', owner: 'backend', operation: 'settings' },
   { method: 'GET', path: '/api/p/deps/status', kind: 'http', owner: 'backend', operation: 'settings' },
   { method: 'GET', path: '/api/p/pricing', kind: 'http', owner: 'backend', operation: 'pricing' },
   { method: 'POST', path: '/api/p/pricing/check', kind: 'http', owner: 'backend', operation: 'pricing' },

@@ -39,6 +39,7 @@ import {
   CODE_SERVER_DEFAULT_VERSION,
   CODE_SERVER_PINNED,
   type CodeServerPinResolution,
+  isSdkUpdate,
   type NpmTarball,
 } from './pins/index.ts';
 
@@ -74,6 +75,9 @@ export interface DepOverrideSnapshot {
   readonly pinnedAt: string;
   readonly pinnedBy: string;
   readonly reason?: string;
+  /** An update to a newer version, not a pin: it gives way to a build that
+   * carries that version or a newer one, and to the next update. */
+  readonly update?: true;
 }
 
 export interface DepOverrideRecord extends DepOverrideSnapshot {
@@ -93,6 +97,7 @@ export interface SetOverrideInput {
   readonly artifacts?: Readonly<Record<string, AiRuntimeArtifactPin>>;
   readonly models?: readonly CatalogModel[];
   readonly reason?: string;
+  readonly update?: true;
 }
 
 export interface ManagedDepDoctorItem {
@@ -107,6 +112,7 @@ export interface ManagedDepDoctorItem {
     readonly pinnedAt: string;
     readonly pinnedBy: string;
     readonly reason?: string;
+    readonly update?: true;
     readonly hasPrevious: boolean;
   };
 }
@@ -330,7 +336,7 @@ function buildDoctorItem(o: {
   let status: DepHealthStatus = 'ok';
   if (o.degraded) {
     status = 'degraded';
-  } else if (source === 'override') {
+  } else if (source === 'override' && !o.override?.update) {
     status = 'overridden';
   } else if (o.manifestVersion !== null && o.manifestVersion !== effectiveVersion) {
     status = 'update_available';
@@ -350,12 +356,16 @@ function buildDoctorItem(o: {
             pinnedAt: o.override.pinnedAt,
             pinnedBy: o.override.pinnedBy,
             ...(o.override.reason ? { reason: o.override.reason } : {}),
+            ...(o.override.update ? { update: true as const } : {}),
             hasPrevious: Boolean(o.override.previous),
           },
         }
       : {}),
   };
 }
+
+/** The choice, unless it is an update the build has caught up with. */
+const liveUpdate = (o: DepOverrideRecord | undefined) => (o?.update && !isSdkUpdate(o.version, CLAUDE_SDK.version) ? undefined : o);
 
 export const claudeSdkDescriptor: DependencyDescriptor<NpmTarball, 'claude-agent-sdk', EffectiveDepStatusMap['claude-agent-sdk']> = {
   id: 'claude-agent-sdk',
@@ -382,9 +392,11 @@ export const claudeSdkDescriptor: DependencyDescriptor<NpmTarball, 'claude-agent
       integrity: input.integrity,
       entry,
       entrySha256: input.entrySha256,
+      ...(input.update ? { update: true as const } : {}),
     };
   },
-  resolve({ manifest, override }) {
+  resolve({ manifest, override: chosen }) {
+    const override = liveUpdate(chosen);
     if (override && override.integrity && override.entrySha256) {
       const entry = override.entry ?? CLAUDE_SDK.entry;
       return {
@@ -427,7 +439,8 @@ export const claudeSdkDescriptor: DependencyDescriptor<NpmTarball, 'claude-agent
       source,
     };
   },
-  doctor({ manifest, manifestActive, override, machineSdks }) {
+  doctor({ manifest, manifestActive, override: chosen, machineSdks }) {
+    const override = liveUpdate(chosen);
     return buildDoctorItem({
       id: 'claude-agent-sdk',
       compiledVersion: CLAUDE_SDK.version,

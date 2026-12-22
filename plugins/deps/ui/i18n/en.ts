@@ -8,6 +8,10 @@ export const en = {
   'settings.deps.channel.pinned': 'Pinned (air-gap default)',
   'settings.deps.channel.stable': 'Stable (signed manifest)',
   'settings.deps.channel.beta': 'Beta (signed preview)',
+  'settings.group.depsSdk': 'Claude Agent SDK',
+  'settings.deps.sdkAutoUpdate': 'Update the Claude Agent SDK automatically',
+  'settings.deps.sdkAutoUpdate.desc':
+    'Looks for a newer version when the server starts and once a day, and uses it for new Claude Code chats. Newer versions were not tested with this app. A version you pinned stays.',
   'settings.deps.manifestUrl': 'Custom manifest URL',
   'settings.deps.manifestUrl.desc':
     'Optional HTTPS URL to a self-hosted deps-manifest.v1.json mirror (must be signed by a pinned release key; no redirects or credentials).',
@@ -49,6 +53,7 @@ export const en = {
   'deps.dep.model-catalog': 'Local Model Catalog',
   'deps.dep.other': 'Other dependency',
 
+  'deps.source.update': 'Updated',
   'deps.source.compiled': 'Compiled',
   'deps.source.manifest': 'Manifest',
   'deps.source.override': 'Override',
@@ -60,6 +65,14 @@ export const en = {
   'deps.status.degraded': 'Degraded',
   'deps.status.other': 'Unknown state',
 
+  'deps.sdk.update': 'Update…',
+  'deps.sdk.updateTitle': 'Update the Claude Agent SDK to {version}?',
+  'deps.sdk.updateConfirm': 'New Claude Code chats will use it. This app was tested with {tested}; if chats stop working, roll back here.',
+  'deps.sdk.updateNow': 'Update',
+  'deps.sdk.upToDate': 'Claude Agent SDK {version} is up to date.',
+  'deps.sdk.updated': 'New Claude Code chats use Claude Agent SDK {version}.',
+  'deps.sdk.rollbackConfirm':
+    '{dep} goes back from {version} to the version this app was tested with, and automatic updates of it are turned off.',
   'deps.override.button': 'Override…',
   'deps.override.title': 'Override {dep}',
   'deps.override.inUse': 'In use: {version} ({source})',
