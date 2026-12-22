@@ -3,7 +3,8 @@
 // its name and what it does on the left, its control on the right, and
 // what needs the row's width (swatches, a font's preview, a list, a table)
 // on a line of its own below (docs/features/13-settings-and-appearance.md).
-// A narrow page puts the control under the text instead of wrapping it.
+// A control too wide beside the text, and every control on a narrow page,
+// goes under the text instead (settings.css).
 import type { HTMLAttributes, ReactNode, Ref } from 'react';
 
 type Data = { [key: `data-${string}`]: string | number | boolean | undefined };
@@ -46,7 +47,7 @@ export function SettingItem({
 }: SettingItemProps) {
   return (
     <div {...rest} ref={ref} className={['setting', className].filter(Boolean).join(' ')}>
-      <div className="setting-main">
+      <div className="setting-main ui-flow">
         <div className="setting-text">
           <div className="setting-head">
             <span className="setting-title" id={titleId}>

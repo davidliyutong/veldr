@@ -3,8 +3,8 @@
 import { readdirSync } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import { backendSource, sourceProjects } from '../../scripts/lib/workspace.mts';
-import { API, type Project } from 'typescript/unstable/async';
-import * as ts from 'typescript/unstable/ast';
+import { API, type Project } from 'typescript/async';
+import * as ts from 'typescript/ast';
 
 function isExecutableScope(node: ts.Node) {
   return (
@@ -147,9 +147,9 @@ async function inspectProjects<T>(root: string, bases: string[], visit: (project
   const projects = [];
   const api = new API({ cwd: root });
   try {
-    const snapshot = await api.updateSnapshot({ openProjects: configs.map((f) => resolve(root, f)) });
+    const snapshot = await api.createSnapshot({ openProjects: configs.map((f) => resolve(root, f)) });
     for (const config of configs) {
-      const project = snapshot.getProject(resolve(root, config));
+      const project = snapshot.getConfiguredProject(resolve(root, config));
       if (!project) throw Error('Could not open ' + config);
       projects.push(await visit(project, config));
     }
@@ -171,7 +171,7 @@ async function referenceSites(root: string, project: Project, id: ts.Identifier,
     const key = [here.path, here.line, here.column].join(':');
     if (visited.has(key)) continue;
     visited.add(key);
-    const groups = await project.checker.getReferencedSymbolsForNode(symbol, symbol.getStart());
+    const groups = await project.languageService.getReferencedSymbolsForNode(symbol, symbol.getStart());
     for (const group of groups)
       for (const ref of group.references) {
         const node = await ref.resolve();

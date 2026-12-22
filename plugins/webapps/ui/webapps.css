@@ -194,13 +194,9 @@
   width: 16rem;
 }
 @container webapps-detail (max-width: 30rem) {
-  .webapps-detail .setting-main {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .webapps-detail .setting-end {
+    flex-basis: 100%;
     justify-content: flex-start;
-    margin-top: 4px;
-    max-width: none;
   }
 }
 /* A profile's colors: swatches that flow onto more lines (ui-flow). */

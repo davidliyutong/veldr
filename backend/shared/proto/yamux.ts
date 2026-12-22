@@ -5,6 +5,11 @@
 // maxStreamWindow, pings carry SYN and are answered with ACK. An active
 // stream not ACKed within the open timeout or an unanswered keepalive
 // closes the session. Node APIs only: it runs under Bun and in Electron.
+//
+// The sender keeps the data on its way to the peer to what the link needs
+// (Session's sending section): a ssh process takes megabytes from its pipe
+// before the network carries any, so a transfer's window, sent at once,
+// would queue seconds ahead of a terminal's keys on a slow link.
 import { Duplex } from 'node:stream';
 import type { StreamMux } from './mux.ts';
 
@@ -23,8 +28,34 @@ export const INITIAL_WINDOW = 256 * 1024;
 const GOAWAY_NORMAL = 0;
 const GOAWAY_PROTO = 1;
 
+/** A data frame is an eighth of the budget, within these bounds (the
+ * largest is ssh's largest packet): what another stream's frame waits
+ * behind, short on a slow link, few on a fast one. */
+const MIN_FRAME = 4 * 1024;
+const FRAME = 32 * 1024;
+/** The delay that data on its way may add to a round trip (LEDBAT's
+ * target, RFC 6817, lowered for a terminal's echo). */
+const TARGET_QUEUE_MS = 50;
+/** Bounds of the data on its way, unconfirmed: the least still moves a
+ * frame at a time, the most exceeds the windows of the streams that fill
+ * a fast link of long round trips. */
+const MIN_BUDGET = 2 * MIN_FRAME;
+const INITIAL_BUDGET = 64 * 1024;
+const MAX_BUDGET = 32 << 20;
+/** What the budget grows by per round trip once a queue was first seen
+ * (before, it doubles): the same for both directions, so two sessions'
+ * budgets, which see one round trip, even out (AIMD). */
+const BUDGET_STEP = 32 * 1024;
+/** Probes at once: confirmations come about this often per round trip. */
+const PROBES = 4;
+/** How long the least round trip seen is remembered (LEDBAT's base
+ * history), in buckets of a minute: a longer way after a route changes
+ * stops counting as a queue. */
+const BASE_BUCKET_MS = 60_000;
+const BASE_BUCKETS = 10;
+
 export interface Config {
-  /** Default receive window (hashicorp MaxStreamWindowSize) and maximum data frame size. */
+  /** Default receive window (hashicorp MaxStreamWindowSize) and the largest data frame accepted. */
   maxStreamWindow: number;
   /** Streams waiting to be accepted, and SYNs in flight. */
   acceptBacklog: number;
@@ -83,6 +114,8 @@ export class Stream extends Duplex {
   private maxWindow = 0;
   private queue: Buffer[] = [];
   private queued = 0;
+  /** Bytes of this stream's frames written and not yet confirmed (Session). */
+  unconfirmed = 0;
   private reading = false;
   private sendWaiters: Array<() => void> = [];
   private openTimer?: NodeJS.Timeout;
@@ -192,11 +225,10 @@ export class Stream extends Duplex {
         await new Promise<void>((r) => this.sendWaiters.push(r));
         continue;
       }
-      // A larger receive window grants more credit while the frame limit stays fixed.
-      const n = Math.min(this.sendWindow, this.session.config.maxStreamWindow, b.length - off);
+      const n = Math.min(this.sendWindow, this.session.frame(), b.length - off);
       const flags = this.sendFlags();
       this.sendWindow -= n;
-      await this.session.sendData(header(T_DATA, flags, this.id, n), b.subarray(off, off + n));
+      await this.session.sendData(this, header(T_DATA, flags, this.id, n), b.subarray(off, off + n));
       off += n;
     }
   }
@@ -332,6 +364,14 @@ export class Stream extends Duplex {
   }
 }
 
+interface Frame {
+  stream: Stream;
+  h: Buffer;
+  body: Buffer;
+  done(): void;
+  fail(e: Error): void;
+}
+
 export class Session implements StreamMux {
   readonly kind = 'yamux' as const;
   readonly config: Config;
@@ -347,8 +387,22 @@ export class Session implements StreamMux {
   private headerBytes = 0;
   private recvBody?: Buffer;
   private bodyBytes = 0;
-  private drainWaiters: Array<() => void> = [];
-  private blocked = false;
+  private writeTimer?: NodeJS.Timeout;
+  /** Data frames waiting for the budget, one per stream, in turn. */
+  private waiting: Frame[] = [];
+  /** Data bytes written to the connection, and those of them the peer
+   * confirmed having received. */
+  private sent = 0;
+  private confirmed = 0;
+  private budget = INITIAL_BUDGET;
+  private written: Array<{ stream: Stream; end: number; n: number }> = [];
+  private probes = 0;
+  private probedAt = 0;
+  /** A frame waited for the budget since the last confirmation. */
+  private limited = false;
+  /** The budget doubles each round trip until data first queues. */
+  private slowStart = true;
+  private baseRtts: Array<{ since: number; min: number }> = [];
   private pings = new Map<number, { ok: () => void; fail: (err: Error) => void }>();
   private pingId = 0;
   private keepAliveTimer?: NodeJS.Timeout;
@@ -369,12 +423,7 @@ export class Session implements StreamMux {
     if (this.config.maxStreamWindow < INITIAL_WINDOW) throw new Error('maxStreamWindow below 256 KiB');
     this.nextId = client ? 1 : 2;
     conn.on('data', (chunk: Buffer) => this.onData(chunk));
-    conn.on('drain', () => {
-      this.blocked = false;
-      const w = this.drainWaiters;
-      this.drainWaiters = [];
-      for (const f of w) f();
-    });
+    conn.on('drain', () => this.clearWriteTimer());
     conn.on('end', () => this.shutdown());
     conn.on('close', () => this.shutdown());
     conn.on('error', (e) => this.shutdown(e));
@@ -390,40 +439,128 @@ export class Session implements StreamMux {
     return this.streams.size;
   }
 
-  // Sending. Writes go to the connection in call order; data waits while
-  // the connection is backed up, control frames do not.
+  // Sending. Control frames go to the connection at once. A data frame
+  // goes once the data on its way to the peer, unconfirmed, is below the
+  // budget, or at once from a stream with less than a frame on its way (a
+  // terminal's keys, a request); a stream writes its next frame once the
+  // connection took the last, so the frames waiting take turns. Probes,
+  // pings behind the data, confirm what arrived and time the round trip:
+  // the budget grows while the data adds less than TARGET_QUEUE_MS to the
+  // least round trip seen and shrinks when it adds more (LEDBAT), so the
+  // link stays full and what waits ahead of a key stays short, whatever
+  // the pipe, ssh and the network would take. A connection that takes
+  // nothing for the write timeout closes the session.
 
-  sendControl(h: Buffer): void {
-    if (this.closed) return;
-    if (!this.conn.write(h)) this.blocked = true;
+  private write(b: Buffer, cb?: (e?: Error | null) => void): void {
+    // Streams that keep writing may never let the connection drain: each
+    // write it takes counts as progress.
+    const taken = (e?: Error | null) => {
+      this.writeTimer?.refresh();
+      cb?.(e);
+    };
+    if (this.conn.write(b, taken) || this.writeTimer || this.closed) return;
+    this.writeTimer = setTimeout(() => this.shutdown(new YamuxError('connection write timeout', 'ETIMEDOUT')), this.config.writeTimeoutMs);
   }
 
-  async sendData(h: Buffer, body: Buffer): Promise<void> {
-    while (this.blocked && !this.closed) await this.waitDrain();
-    if (this.closed) throw errSessionShutdown();
-    // Queue the whole frame before another stream can write. Keep the
-    // caller's buffer until the transport has finished writing it.
-    const written = new Promise<void>((resolve, reject) => {
+  private clearWriteTimer(): void {
+    clearTimeout(this.writeTimer);
+    this.writeTimer = undefined;
+  }
+
+  sendControl(h: Buffer): void {
+    if (!this.closed) this.write(h);
+  }
+
+  /** The size of the next data frame. */
+  frame(): number {
+    return Math.max(MIN_FRAME, Math.min(FRAME, Math.floor(this.budget / 8)));
+  }
+
+  /** Settles once the connection took the frame: the caller's buffer is
+   * kept until then. */
+  sendData(stream: Stream, h: Buffer, body: Buffer): Promise<void> {
+    if (this.closed) return Promise.reject(errSessionShutdown());
+    return new Promise((done, fail) => {
+      this.waiting.push({ stream, h, body, done, fail });
+      this.pump();
+    });
+  }
+
+  private pump(): void {
+    for (let i = 0; i < this.waiting.length && !this.closed;) {
+      const f = this.waiting[i]!;
+      if (this.sent - this.confirmed >= this.budget && f.stream.unconfirmed >= this.frame()) {
+        this.limited = true;
+        i++;
+        continue;
+      }
+      this.waiting.splice(i, 1);
+      if (f.stream.state === 'reset') {
+        f.fail(errReset());
+        continue;
+      }
+      const n = HEADER + f.body.length;
+      this.sent += n;
+      f.stream.unconfirmed += n;
+      this.written.push({ stream: f.stream, end: this.sent, n });
       this.conn.cork();
       try {
-        this.sendControl(h);
-        if (!this.conn.write(body, (e) => (e ? reject(e) : resolve()))) this.blocked = true;
+        this.write(f.h);
+        this.write(f.body, (e) => (e ? f.fail(e) : f.done()));
       } finally {
         this.conn.uncork();
       }
-    });
-    if (this.blocked) await Promise.all([written, this.waitDrain()]);
-    else await written;
+    }
+    this.probe();
   }
 
-  private waitDrain(): Promise<void> {
-    return new Promise((res) => {
-      const t = setTimeout(() => this.shutdown(new YamuxError('connection write timeout', 'ETIMEDOUT')), this.config.writeTimeoutMs);
-      this.drainWaiters.push(() => {
-        clearTimeout(t);
-        res();
-      });
+  /** A ping behind the data written, a fraction of the budget after the
+   * last: the connection keeps order, so its answer confirms all before it. */
+  private probe(): void {
+    if (this.closed || this.sent === this.confirmed || this.probes >= PROBES) return;
+    if (this.probes > 0 && this.sent - this.probedAt < this.budget / PROBES) return;
+    const at = (this.probedAt = this.sent);
+    const start = this.now();
+    const id = this.pingId++ >>> 0;
+    this.probes++;
+    this.pings.set(id, {
+      ok: () => {
+        this.probes--;
+        this.arrived(at, this.now() - start);
+      },
+      fail: () => {},
     });
+    this.sendControl(header(T_PING, SYN, 0, id));
+  }
+
+  private arrived(at: number, rtt: number): void {
+    const acked = at - this.confirmed;
+    this.confirmed = at;
+    while (this.written.length && this.written[0]!.end <= at) {
+      const w = this.written.shift()!;
+      w.stream.unconfirmed -= w.n;
+    }
+    const off = Math.max(-1, Math.min(1, (TARGET_QUEUE_MS - (rtt - this.baseRtt(rtt))) / TARGET_QUEUE_MS));
+    // Grown only when it held data back: an idle session keeps its budget.
+    let change = 0;
+    if (off < 0) {
+      this.slowStart = false;
+      change = (off * acked) / 2;
+    } else if (this.limited) change = this.slowStart ? off * acked : (off * acked * BUDGET_STEP) / this.budget;
+    this.budget = Math.max(MIN_BUDGET, Math.min(MAX_BUDGET, this.budget + change));
+    this.limited = false;
+    this.pump();
+  }
+
+  /** The least round trip of the base history, with rtt. */
+  private baseRtt(rtt: number): number {
+    const now = this.now();
+    const last = this.baseRtts.at(-1);
+    if (last && now - last.since < BASE_BUCKET_MS) last.min = Math.min(last.min, rtt);
+    else this.baseRtts.push({ since: now, min: rtt });
+    // By age, not by count: an idle session adds no buckets.
+    while (now - this.baseRtts[0]!.since >= BASE_BUCKETS * BASE_BUCKET_MS) this.baseRtts.shift();
+    return Math.min(...this.baseRtts.map((b) => b.min));
   }
 
   // Streams.
@@ -543,7 +680,10 @@ export class Session implements StreamMux {
     this.closeErr = err;
     this.recvBody = undefined;
     clearTimeout(this.keepAliveTimer);
+    this.clearWriteTimer();
     this.conn.destroy();
+    for (const f of this.waiting) f.fail(errSessionShutdown());
+    this.waiting = [];
     for (const s of [...this.streams.values()]) s.forceClose();
     for (const s of this.acceptQueue) s.forceClose();
     this.acceptQueue = [];
@@ -552,7 +692,6 @@ export class Session implements StreamMux {
     for (const p of this.pings.values()) p.fail(err ?? errSessionShutdown());
     this.pings.clear();
     for (const f of this.synWaiters) f();
-    for (const f of this.drainWaiters) f();
     for (const f of this.closeListeners) f(err);
     this.closeListeners = [];
   }

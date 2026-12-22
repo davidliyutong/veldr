@@ -33,7 +33,7 @@ import { ErrorState } from '@workspace/ui/States';
 import { ControlledTooltip } from '@workspace/ui/Tooltip';
 import { takePastedObjects, useDropTarget, type DropTargetOptions } from '@workspace/ui/DropTarget';
 import { isRegionKey } from '@workspace/ui/useRegion';
-import { keepPaneZoom, keptPaneZoom, stepFont, usePaneZoom, zoomedFont } from '@host/zoom';
+import { fontZoomPercent, keepPaneZoom, keptPaneZoom, stepFont, usePaneZoom, zoomedFont } from '@host/zoom';
 
 import type { TerminalViewProps as Props } from '@host/terminalView';
 
@@ -183,6 +183,7 @@ const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, on
   usePaneZoom(hostRef, {
     step: (dir) => setFontSteps((s) => stepFont(getPrefs().termFontSize, s, dir)),
     zoomed: () => fontStepsRef.current !== 0,
+    percent: () => fontZoomPercent(getPrefs().termFontSize, fontStepsRef.current),
     reset: () => setFontSteps(0),
   });
   useEffect(() => keepPaneZoom(m, terminal, fontSteps || undefined), [m, terminal, fontSteps]);

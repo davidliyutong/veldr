@@ -21,6 +21,8 @@ export type MachineStatus = 'connecting' | 'ready' | 'auth_required' | 'error' |
 
 export type MachineTransport = 'local' | 'yamux' | 'quic';
 
+export type MachineReconnect = 'running' | 'failed';
+
 /** The terminal cores a node runs: its own (built-in) or herdr-core (fallback). */
 export type CoreKind = 'internal' | 'herdr-core';
 
@@ -101,11 +103,15 @@ export type MachineConnectionState =
       failure?: never;
       recovery?: never;
       transport?: never;
+      reconnect?: never;
     }
   | {
       status: 'ready';
       /** Active transport when ready ('local', 'yamux', or 'quic'). */
       transport?: MachineTransport;
+      /** A manual Reconnect, which keeps the machine ready: under way, or
+       * the last one failed and the connection stayed. */
+      reconnect?: MachineReconnect;
       deploy?: never;
       code?: never;
       error?: never;
@@ -121,6 +127,7 @@ export type MachineConnectionState =
       failure?: never;
       recovery?: never;
       transport?: never;
+      reconnect?: never;
     }
   | {
       status: 'auth_required';
@@ -131,6 +138,7 @@ export type MachineConnectionState =
       failure?: never;
       recovery?: never;
       transport?: never;
+      reconnect?: never;
     }
   | {
       status: 'error';
@@ -141,6 +149,7 @@ export type MachineConnectionState =
       recovery?: never;
       deploy?: never;
       transport?: never;
+      reconnect?: never;
     }
   | {
       status: 'error';
@@ -153,6 +162,7 @@ export type MachineConnectionState =
       failure?: string;
       deploy?: never;
       transport?: never;
+      reconnect?: never;
     };
 
 /** What the pages see of one machine (the /ws machine messages and GET /api/machines). */
@@ -232,7 +242,12 @@ export function transitionMachineConnection<TInfo extends AgentInfo = AgentInfo>
     case 'connecting':
       return { ...base, status: 'connecting', ...(next.deploy ? { deploy: { ...next.deploy } } : {}) };
     case 'ready':
-      return { ...base, status: 'ready', ...(next.transport !== undefined ? { transport: next.transport } : {}) };
+      return {
+        ...base,
+        status: 'ready',
+        ...(next.transport !== undefined ? { transport: next.transport } : {}),
+        ...(next.reconnect !== undefined ? { reconnect: next.reconnect } : {}),
+      };
     case 'auth_required':
       return { ...base, status: 'auth_required', ...(next.error !== undefined ? { error: next.error } : {}) };
     case 'error':
@@ -265,6 +280,16 @@ export function withMachineTransport<TInfo extends AgentInfo = AgentInfo>(
 ): MachineState<TInfo> | undefined {
   if (prev.status !== 'ready') return undefined;
   return { ...prev, transport, updated_at: now };
+}
+
+/** Updates the manual Reconnect while the machine is `ready`; returns undefined otherwise. */
+export function withMachineReconnect<TInfo extends AgentInfo = AgentInfo>(
+  prev: MachineState<TInfo>,
+  reconnect: MachineReconnect,
+  now = Date.now(),
+): MachineState<TInfo> | undefined {
+  if (prev.status !== 'ready') return undefined;
+  return { ...prev, reconnect, updated_at: now };
 }
 
 export function isMachineRetrying(m: Pick<MachineState, 'status' | 'recovery'>): boolean {

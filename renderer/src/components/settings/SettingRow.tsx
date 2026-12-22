@@ -45,6 +45,7 @@ import {
   useContextMenuTrigger,
   type DisabledReason,
 } from '@workspace/ui';
+import { ConnectionNote } from './ConnectionNote';
 import { FontPicker, type FontPickerKind } from './FontPicker';
 import {
   desc,
@@ -372,6 +373,7 @@ export function SettingRow({
           )}
         </div>
       )}
+      {machine && d.effect === 'reconnect' && <ConnectionNote machine={machine} />}
       {needs && !requirementAbove && <RequirementNote requirement={needs} onGo={goTo} />}
       {!needs && valueNeeds && (
         <div className="setting-note warning small" role="note">

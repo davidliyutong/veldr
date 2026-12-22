@@ -10,11 +10,15 @@ The hub needs concurrent channels to each [node](39-nodes.md). Linux and macOS h
 
 Multiplex streams over one SSH session with [yamux](../architecture.md#hub--node-protocol). Separate SSH channels can exhaust `MaxSessions`, and servers often disable socket forwarding. Increase the receive window for bulk transfers on high-latency links. Count incoming traffic as evidence of liveness because an upload can delay a ping reply on the shared TCP connection.
 
+Bound the data on its way by the delay it adds, not by the windows: ssh takes megabytes from its pipe before the network carries any, so a transfer's window would queue seconds ahead of a terminal's keys on a slow link. The sender confirms delivery with pings behind its data and keeps the queue near 50 ms (LEDBAT). Both directions see one round trip, so a simultaneous upload and download share that delay and each gets less than the link.
+
 A machine without internet access can receive its [verified build](42-typescript-backend.md#the-machine-side) from the hub. An executable digest identifies a build. Check protocol support separately, including while a [node upgrade](39-nodes.md#upgrades-without-interruption) is pending. Connecting to the node must leave a stopped [terminal core](21-terminal-core.md) idle.
 
 ### QUIC upgrade
 
 Only attempt an optional UDP upgrade for a direct SSH destination. `ProxyJump` and `ProxyCommand` can reach a different network. Negotiate temporary key pins and a single-use token over the authenticated SSH session. Limit the UDP listener to one connection and a deadline. A failed upgrade leaves yamux available.
+
+A connection reads its transport when it starts. A machine's page shows the transport in use and offers Reconnect, which dials a new session while the machine stays ready and moves to it as when its node drains. A failed dial keeps the current session and the page says so, so trying a transport never takes a working machine offline.
 
 Streams share the [QUIC helper's](../../native/quic/README.md) stdio pipe. Bound writes by bytes per stream in both directions and charge a minimum per frame. Pausing the shared pipe for one slow consumer would stall sibling streams and cancellation.
 

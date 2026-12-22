@@ -256,7 +256,14 @@
 .git-history .callout {
   margin: 4px 8px;
 }
-/* A commit's subject and its refs; a file of the commit opened. */
+/* The lanes, cut off at their column (GRAPH_MAX of History.tsx). */
+.git-history-lanes {
+  display: flex;
+  min-width: 0;
+  overflow-x: clip;
+}
+/* A commit's subject and its refs; a file of the commit opened. What
+   does not fit is cut off at the cell, never drawn over the time. */
 .git-history-commit,
 .git-history-file {
   display: flex;
@@ -264,11 +271,18 @@
   gap: 6px;
   flex: 1;
   min-width: 0;
+  overflow-x: clip;
   white-space: nowrap;
 }
-.git-history-subject {
+/* In a narrow row the subject keeps a share and its refs shrink to a
+   letter (their names in their tooltips). */
+.git-history-commit .git-history-subject {
   flex: 0 1 auto;
-  min-width: 0;
+  min-width: min(6em, 50%);
+}
+.git-history-commit .git-ref {
+  flex: 0 1 auto;
+  min-width: 1.5em;
 }
 .git-history-meta {
   color: var(--fg-mute);

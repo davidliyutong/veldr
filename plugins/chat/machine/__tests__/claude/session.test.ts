@@ -27,8 +27,8 @@ const inL = (msg: Msg): ScriptLine => ({ dir: 'in', msg });
 const outL = (msg: Msg): ScriptLine => ({ dir: 'out', msg });
 
 /** A start: the adapter's initialize and its answer. */
-const initLines = (resp: unknown = canned().initialize): ScriptLine[] => [
-  inL({ type: 'control_request', request_id: 'req_init', request: { subtype: 'initialize', perTaskStopAffordance: true } }),
+const initLines = (resp: unknown = canned().initialize, extra: Msg = {}): ScriptLine[] => [
+  inL({ type: 'control_request', request_id: 'req_init', request: { subtype: 'initialize', perTaskStopAffordance: true, ...extra } }),
   outL({ type: 'control_response', response: { subtype: 'success', request_id: 'req_init', response: resp } }),
 ];
 const userIn = (text: string) => inL({ type: 'user', uuid: 'u-' + text, message: { role: 'user', content: text } });
@@ -360,14 +360,15 @@ describe('the program', () => {
 
   test("the session's own MCP servers reach the program beside its settings' (a collaborating chat's)", async () => {
     const server = { name: 'test-collab', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: { A: '1' } };
-    const { r, s } = await started(initLines(), { edit: (p) => (p.mcpServers = [server]) });
+    const { name, ...config } = server;
+    const lines = initLines(
+      { ...(canned().initialize as Msg), mcp_servers_applied: true },
+      { mcpServers: { [name]: { type: 'stdio', ...config } } },
+    );
+    const { r, s } = await started(lines, { edit: (p) => (p.mcpServers = [server]) });
     await r.until(s, -1);
     const argv = r.records()[0]!.argv as string[];
-    const i = argv.indexOf('--mcp-config');
-    expect(i).toBeGreaterThan(-1);
-    expect(JSON.parse(argv[i + 1]!)).toEqual({
-      mcpServers: { 'test-collab': { type: 'stdio', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: { A: '1' } } },
-    });
+    expect(argv).not.toContain('--mcp-config');
     // The settings' servers stay: no strict MCP configuration.
     expect(argv).not.toContain('--strict-mcp-config');
   }, 30_000);
@@ -689,6 +690,7 @@ describe('requests', () => {
       subtype: 'error',
       request_id: 'cli-4',
       error: 'Unsupported control request subtype: novel_request',
+      error_code: 'unsupported_request',
     });
     // The SDK answers the request the program cancelled, which it passes
     // over; the user was asked, and the question ended with the cancel.

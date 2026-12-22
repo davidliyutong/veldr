@@ -440,6 +440,14 @@ extendedDescribe('archives that would leave the release', () => {
     expect(entryMode(0o555, true)).toBe(0o755);
   });
 
+  test('padding after the tar end marker counts toward the unpacked limit', async () => {
+    const dir = tempDir();
+    const tgz = posix.join(dir, 'padding.tgz');
+    writeFileSync(tgz, gzipSync(Buffer.concat([tarEntry({ path: `${top}/file`, body: Buffer.from('ok') }), Buffer.alloc(1 << 20)])));
+    mkdirSync(posix.join(dir, 'dest'));
+    await expect(unpack(tgz, posix.join(dir, 'dest'), 64 << 10)).rejects.toThrow('unpacks to more than 65536 bytes');
+  });
+
   test('a tarball that unpacks to more than its bound is refused', async () => {
     const dir = tempDir();
     const tgz = posix.join(dir, 'bomb.tgz');

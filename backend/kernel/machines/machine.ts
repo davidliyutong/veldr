@@ -19,11 +19,13 @@ import {
   transitionMachineConnection,
   validTarget,
   withMachineDeploy,
+  withMachineReconnect,
   withMachineTransport,
   type Deploy,
   type HCState,
   type MachineConnectionState,
   type MachineErrorRecovery,
+  type MachineReconnect,
   type Spec,
   type State,
   type UnusableCode,
@@ -109,6 +111,12 @@ export interface MachineDeps {
   diagnostics?: DiagnosticHub;
 }
 
+/** The session a machine serves; drained resolves when its node drains. */
+interface Served {
+  session: Session;
+  drained: Promise<void>;
+}
+
 type RunPhase = 'idle' | 'running' | 'closed';
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -146,7 +154,10 @@ export class Machine {
   private readonly deps: MachineDeps;
   private readonly timing: Timing;
   /** Active handoff notifier while serve() runs, used by upgradeSession(). */
-  private handoff: ((next: { session: Session; drained: Promise<void> }) => void) | null = null;
+  private handoff: ((next: Served) => void) | null = null;
+  /** Asks serve() for a new session while the machine stays ready
+   * (reconnect()); null while it cannot take one. */
+  private renew: (() => void) | null = null;
   /** Superseded sessions waiting out drainGraceMs before closing. */
   private readonly draining = new Set<{ session: Session; timer: ReturnType<typeof setTimeout> }>();
 
@@ -319,6 +330,22 @@ export class Machine {
     this.resumeRecovery = false;
     this.attempt?.abort(new Error('stopped'));
     this.retry.wake();
+  }
+
+  /** Dials a new session for a ready machine (manual Reconnect), so that
+   * what a connection reads when it starts (its transport) applies: it
+   * stays ready on the current one meanwhile and moves to the new one as
+   * when its node drains; a failed dial keeps the current one. State.reconnect
+   * says how it goes. False when it is not ready or a reconnect is under
+   * way. */
+  reconnect(): boolean {
+    const renew = this.renew;
+    if (this.runPhase === 'closed' || !renew || this.st.status !== 'ready') return false;
+    this.renew = null;
+    const st = withMachineReconnect(this.st, 'running');
+    if (st) this.commit(st);
+    renew();
+    return true;
   }
 
   /** Handles OS wake-from-sleep: probes an open SSH session immediately so a
@@ -670,122 +697,112 @@ export class Machine {
    * from the older one. */
   private async serve(dialed: Dialed, signal: AbortSignal, helloSignal: AbortSignal, onReady: () => void): Promise<void> {
     const never = new Promise<void>(() => {});
-    let sess = dialed.session;
-    await this.hello(sess, dialed.platform, helloSignal);
+    let current = this.adopt(dialed, await this.hello(dialed.session, helloSignal), helloSignal);
     onReady();
-    let drained = this.accept(sess);
     let upgraded = dialed.upgraded ?? never;
-
-    type Handoff = { session: Session; drained: Promise<void> };
-    const pendingHandoffs: Handoff[] = [];
-    let wakeHandoff: ((h: Handoff) => void) | null = null;
-    const nextHandoff = (): Promise<Handoff> => {
-      const queued = pendingHandoffs.shift();
-      if (queued) return Promise.resolve(queued);
-      return new Promise<Handoff>((r) => {
-        wakeHandoff = r;
-      });
-    };
-    this.handoff = (h) => {
-      if (wakeHandoff) {
-        const w = wakeHandoff;
-        wakeHandoff = null;
-        w(h);
-      } else {
-        pendingHandoffs.push(h);
-      }
+    // upgradeSession() replaces the session at any time, also while a move
+    // below dials: current follows it at once.
+    let moved = () => {};
+    this.handoff = (next) => {
+      current = next;
+      moved();
     };
 
     const aborted = new Promise<'aborted'>((r) =>
       signal.aborted ? r('aborted') : signal.addEventListener('abort', () => r('aborted'), { once: true }),
     );
+    // A manual Reconnect (reconnect()), asked again once its move ends.
+    const renewal = () =>
+      new Promise<void>((r) => {
+        this.renew = r;
+      });
+    let renewed = renewal();
 
     try {
       for (;;) {
-        let handoff: Handoff | undefined;
+        if (renewed === never) renewed = renewal();
+        const { session: sess, drained } = current;
         const why = await Promise.race([
-          nextHandoff().then((h) => {
-            handoff = h;
-            return 'handoff' as const;
-          }),
+          new Promise<void>((r) => {
+            moved = r;
+          }).then(() => 'moved' as const),
           sess.done().then(() => 'ended' as const),
           drained.then(() => 'drain' as const),
           upgraded.then(() => 'upgrade' as const),
+          renewed.then(() => 'reconnect' as const),
           aborted,
         ]);
-        wakeHandoff = null;
         if (why === 'aborted') throw signal.reason;
-        if (why === 'handoff') {
-          if (handoff && handoff.session === this.session) {
-            sess = handoff.session;
-            drained = handoff.drained;
-          }
-          continue;
-        }
-        if (why === 'ended') {
-          if (this.session && this.session !== sess) continue;
-          throw sess.err ?? new Error('session ended');
-        }
-        // Each is taken once: a failed move waits for the next session.
-        if (why === 'drain') drained = never;
-        else upgraded = never;
-        const what = why === 'drain' ? 'its node drains' : 'its new build is in place';
+        if (why === 'moved') continue;
+        // What a session that was replaced meanwhile says no longer counts.
+        if ((why === 'ended' || why === 'drain') && current.session !== sess) continue;
+        if (why === 'ended') throw sess.err ?? new Error('session ended');
+        // Each is taken once: a failed move waits for the next session
+        // (a Reconnect, for the next request).
+        if (why === 'drain') current.drained = never;
+        else if (why === 'upgrade') upgraded = never;
+        else renewed = never;
+        const what = why === 'drain' ? 'its node drains' : why === 'upgrade' ? 'its new build is in place' : 'asked to reconnect';
+        const failed = (reason: string) => {
+          this.deps.logger(`machine ${this.label}: ${what}; ${reason}`);
+          const st = why === 'reconnect' ? withMachineReconnect(this.st, 'failed') : undefined;
+          if (st) this.commit(st);
+        };
         let next: Dialed;
         try {
           // The machine stays ready meanwhile: no progress to show.
           next = await this.deps.dial(this.spec(), signal, () => {});
         } catch (e) {
           if (signal.aborted) throw signal.reason;
-          this.deps.logger(`machine ${this.label}: ${what}; connecting again failed: ${errorText(e)}`);
+          failed(`connecting again failed: ${errorText(e)}`);
           continue;
         }
         if (signal.aborted) {
           next.session.close();
           throw signal.reason;
         }
-        const prev = this.session ?? sess;
+        let prev: Session;
         try {
-          await this.hello(next.session, next.platform, signal);
+          const rep = await this.hello(next.session, signal);
+          // The session it replaces now, not the one the move began on.
+          prev = current.session;
+          // A Reconnect asked during another move still follows it.
+          current = this.adopt(next, rep, signal, why !== 'reconnect' && this.st.reconnect === 'running' ? 'running' : undefined);
         } catch (e) {
           if (!signal.aborted && e instanceof SSHTimeoutError) void next.session.finish(e);
           else next.session.close();
           if (signal.aborted) throw signal.reason;
-          this.deps.logger(`machine ${this.label}: ${what}; the new node did not answer: ${errorText(e)}`);
+          failed(`the new node did not answer: ${errorText(e)}`);
           continue;
         }
         this.deps.logger(
-          `machine ${this.label}: ${why === 'drain' ? 'moved to the node that took over' : 'moved to the node of its new build'}`,
+          `machine ${this.label}: ${why === 'drain' ? 'moved to the node that took over' : why === 'upgrade' ? 'moved to the node of its new build' : 'reconnected'}`,
         );
-        if (prev !== next.session) {
-          prev.suppressLost();
-          this.scheduleDrain(prev);
-        }
-        if (sess !== prev && sess !== next.session) {
-          sess.suppressLost();
-          this.scheduleDrain(sess);
-        }
-        pendingHandoffs.length = 0;
-        sess = next.session;
-        drained = this.accept(sess);
+        prev.suppressLost();
+        this.scheduleDrain(prev);
         upgraded = next.upgraded ?? never;
       }
     } finally {
       this.handoff = null;
-      wakeHandoff = null;
+      this.renew = null;
     }
   }
 
-  /** Asks sess's agent for its host and makes it the machine's session:
-   * the machine is ready. */
-  private async hello(sess: Session, platform: string, signal: AbortSignal): Promise<void> {
-    let rep: Reply;
+  /** Asks sess's agent for its host. */
+  private async hello(sess: Session, signal: AbortSignal): Promise<Reply> {
     try {
-      rep = await sess.request({ op: Op.Hello }, { signal, timeoutMs: this.timing.helloTimeoutMs });
+      return await sess.request({ op: Op.Hello }, { signal, timeoutMs: this.timing.helloTimeoutMs });
     } catch (e) {
       const msg = `hello: ${errorText(e)}`;
       if (this.kind === 'ssh' && errorText(e).includes('no reply in time')) throw new SSHTimeoutError(msg);
       throw new Error(msg);
     }
+  }
+
+  /** Makes a session whose agent answered hello the machine's and serves
+   * its streams: the machine is ready. Synchronous, so that neither an
+   * abort nor another replacement of the session comes between. */
+  private adopt({ session: sess, platform }: Dialed, rep: Reply, signal: AbortSignal, reconnect?: MachineReconnect): Served {
     if (signal.aborted) throw signal.reason;
     this.session = sess;
     this.readyAt = performance.now();
@@ -796,12 +813,13 @@ export class Machine {
     this.ssh = rep.ssh ?? '';
     const nextPlatform = platform || (rep.info ? `${rep.info.os}/${rep.info.arch}` : '');
     this.transition(
-      { status: 'ready', transport: this.kind === 'local' ? 'local' : sess.transport },
+      { status: 'ready', transport: this.kind === 'local' ? 'local' : sess.transport, reconnect },
       {
         platform: nextPlatform || null,
         info: rep.info ?? null,
       },
     );
+    return { session: sess, drained: this.accept(sess) };
   }
 
   /** Serves the streams the agent opens towards the hub; resolves when the

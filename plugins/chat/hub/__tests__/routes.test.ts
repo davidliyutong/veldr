@@ -1,3 +1,4 @@
+import { CLAUDE_SDK, tarballURL } from '../../../../backend/shared/artifacts/pins/claude-sdk.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import * as agentkinds from '../../../../backend/shared/agents/kinds.ts';
@@ -363,7 +364,7 @@ describe('routes', () => {
         'download https://u:s3cret@mirror.example/npm/x.tgz?token=t0ken: exit status 22 (https://u:s3cret@mirror.example/a#fr4g)';
       const [status, body] = await r.call('POST', m('new'), '{"kind":"claude","cwd":"/w"}');
       expect([status, body.error]).toEqual([503, chat.Code.SdkUnavailable]);
-      expect(r.host.sdkAsks).toEqual([`${registry}/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.322.tgz`]);
+      expect(r.host.sdkAsks).toEqual([tarballURL(CLAUDE_SDK, registry)]);
       const rec = r.audit.records().filter((a) => a.event === 'chat.sdk_install');
       expect(rec).toEqual([expect.objectContaining({ plugin: 'chat', machine: 'gpu', source: 'download', ok: false })]);
       for (const text of [JSON.stringify(body), JSON.stringify(rec)]) {

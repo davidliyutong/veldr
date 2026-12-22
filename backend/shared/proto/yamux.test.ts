@@ -173,6 +173,203 @@ test('a stream reset just before it is closed fails nothing (its error comes a t
   expect(errors).toEqual([]);
 });
 
+/** One direction of a simulated link: it takes up to `absorb` bytes at once
+ * (an ssh process, whose channel window takes 2 MB from the pipe before
+ * the network has carried any), sends rate bytes per virtual millisecond
+ * and delivers each byte delay milliseconds after it was sent. */
+class Lane {
+  private queue: Buffer[] = [];
+  private queued = 0;
+  private blocked: Array<{ chunk: Buffer; cb: () => void }> = [];
+  private flying: Array<{ at: number; chunk: Buffer }> = [];
+  private readonly o: { rate: number; delay: number; absorb: number };
+  private readonly deliver: (b: Buffer) => void;
+  constructor(o: { rate: number; delay: number; absorb: number }, deliver: (b: Buffer) => void) {
+    this.o = o;
+    this.deliver = deliver;
+  }
+  write(chunk: Buffer, cb: () => void) {
+    if (this.queued >= this.o.absorb) return void this.blocked.push({ chunk, cb });
+    this.queue.push(chunk);
+    this.queued += chunk.length;
+    cb();
+  }
+  step(now: number) {
+    for (let budget = this.o.rate; budget > 0 && this.queue.length;) {
+      const head = this.queue[0]!;
+      const n = Math.min(budget, head.length);
+      this.flying.push({ at: now + this.o.delay, chunk: head.subarray(0, n) });
+      if (n === head.length) this.queue.shift();
+      else this.queue[0] = head.subarray(n);
+      this.queued -= n;
+      budget -= n;
+    }
+    while (this.flying.length && this.flying[0]!.at <= now) this.deliver(this.flying.shift()!.chunk);
+    while (this.blocked.length && this.queued < this.o.absorb) {
+      const { chunk, cb } = this.blocked.shift()!;
+      this.write(chunk, cb);
+    }
+  }
+}
+
+/** Two connected ends over Lanes; time moves only in run(). */
+class Link {
+  now = 0;
+  readonly a: Duplex;
+  readonly b: Duplex;
+  private readonly lanes: Lane[];
+  constructor(o: { rate: number; delay: number; absorb: number }) {
+    const end = (lane: () => Lane) =>
+      new Duplex({
+        read() {},
+        write(chunk: Buffer, _enc, cb) {
+          lane().write(chunk, cb);
+        },
+      });
+    const ab = new Lane(o, (c) => this.b.push(c));
+    const ba = new Lane(o, (c) => this.a.push(c));
+    this.a = end(() => ab);
+    this.b = end(() => ba);
+    this.lanes = [ab, ba];
+  }
+  /** Advances ms virtual milliseconds, or until done. */
+  async run(ms: number, done = () => false) {
+    for (let i = 0; i < ms && !done(); i++) {
+      this.now++;
+      for (const l of this.lanes) l.step(this.now);
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+}
+
+describe('over a slow link', () => {
+  // A file copied to a machine while its terminal echoes a key: the key's
+  // round trip waits behind the transfer's bytes queued on the way (in
+  // the pipe, in ssh, on the network), not behind all of the transfer's
+  // window. 1 MB/s, 20 ms each way, ssh's 2 MB channel window.
+  test('a small write is not queued behind a bulk stream, which still fills the link', async () => {
+    const link = new Link({ rate: 1000, delay: 20, absorb: 2 << 20 });
+    const config = { keepAliveMs: 0, streamOpenTimeoutMs: 0, now: () => link.now };
+    const client = new Session(link.a, true, config);
+    const server = new Session(link.b, false, config);
+    let writing = true;
+    try {
+      const echo = await client.open();
+      echo.write('hi');
+      const echoed: Buffer[] = [];
+      echo.on('data', (c: Buffer) => echoed.push(c));
+      const bulk = await client.open();
+      bulk.write('x');
+      const served = server.accept();
+      await link.run(100);
+      const echoing = await served;
+      echoing.pipe(echoing);
+      const sink = await server.accept();
+      sink.growWindow(4 << 20); // as file copies do (fileCopy.ts)
+      let received = 0;
+      sink.on('data', (c: Buffer) => (received += c.length));
+      await link.run(100, () => echoed.length > 0);
+      expect(Buffer.concat(echoed).toString()).toBe('hi');
+
+      const chunk = Buffer.alloc(64 * 1024, 7);
+      bulk.on('error', () => {}); // the session closes under it at the end
+      void (async () => {
+        while (writing && !bulk.destroyed) if (!bulk.write(chunk)) await new Promise((r) => bulk.once('drain', r));
+      })();
+      await link.run(3000);
+
+      // Steady state: the link is full.
+      const before = received;
+      await link.run(1000);
+      expect(received - before).toBeGreaterThan(0.8 * 1000 * 1000);
+
+      echoed.length = 0;
+      const sent = link.now;
+      echo.write('k');
+      await link.run(5000, () => echoed.length > 0);
+      const roundTrip = link.now - sent;
+      // Two propagation delays and a bounded queue, not seconds of it.
+      expect(roundTrip).toBeLessThan(150);
+    } finally {
+      writing = false;
+      client.close();
+      server.close();
+    }
+  }, 30_000);
+
+  // The least round trip of before is forgotten by its age: an idle
+  // session adds no samples that would push it out.
+  test('after a long idle time, a route of longer round trips still fills the link', async () => {
+    const lane = { rate: 1000, delay: 10, absorb: 2 << 20 };
+    const link = new Link(lane);
+    const config = { keepAliveMs: 0, streamOpenTimeoutMs: 0, now: () => link.now };
+    const client = new Session(link.a, true, config);
+    const server = new Session(link.b, false, config);
+    let writing = true;
+    try {
+      const bulk = await client.open();
+      bulk.on('error', () => {});
+      bulk.write('x');
+      const accepted = server.accept();
+      await link.run(100);
+      const sink = await accepted;
+      sink.growWindow(4 << 20);
+      let received = 0;
+      sink.on('data', (c: Buffer) => (received += c.length));
+      await link.run(100);
+
+      link.now += 60 * 60_000;
+      lane.delay = 60;
+      const chunk = Buffer.alloc(64 * 1024, 7);
+      void (async () => {
+        while (writing && !bulk.destroyed) if (!bulk.write(chunk)) await new Promise((r) => bulk.once('drain', r));
+      })();
+      await link.run(3000);
+      const before = received;
+      await link.run(1000);
+      expect(received - before).toBeGreaterThan(0.8 * 1000 * 1000);
+    } finally {
+      writing = false;
+      client.close();
+      server.close();
+    }
+  }, 30_000);
+});
+
+test('a connection that keeps taking writes without ever draining stays open; one that takes nothing times out', async () => {
+  jest.useFakeTimers();
+  const taken: Array<() => void> = [];
+  const conn = new Duplex({
+    writableHighWaterMark: 1,
+    read() {},
+    write(_chunk, _enc, cb) {
+      taken.push(cb);
+    },
+  });
+  let drains = 0;
+  conn.on('drain', () => drains++);
+  const sess = new Session(conn, true, { keepAliveMs: 0, streamOpenTimeoutMs: 0, writeTimeoutMs: 30_000 });
+  let closeErr: Error | undefined;
+  sess.onClose((e) => (closeErr = e));
+  const tick = () => new Promise<void>((r) => process.nextTick(r));
+  try {
+    sess.sendControl(Buffer.alloc(12));
+    for (let i = 0; i < 6; i++) {
+      sess.sendControl(Buffer.alloc(12));
+      jest.advanceTimersByTime(20_000);
+      taken.shift()!();
+      await tick();
+      expect(sess.closed).toBe(false);
+    }
+    expect(drains).toBe(0);
+    jest.advanceTimersByTime(30_000);
+    expect(closeErr?.message).toBe('connection write timeout');
+  } finally {
+    sess.close();
+    jest.useRealTimers();
+  }
+});
+
 describe('TypeScript to TypeScript', () => {
   test('the receive limit is checked as soon as the data header is complete', () => {
     const conn = new Duplex({
