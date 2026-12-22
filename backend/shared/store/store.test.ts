@@ -251,7 +251,8 @@ test('TestLinksRefused', () => {
 
 // Paths with characters a URI quotes open as themselves.
 test('TestPathsQuoted', () => {
-  const dir = join(temp(), 'a b?c#d%e');
+  // Windows takes no ? in a name.
+  const dir = join(temp(), process.platform === 'win32' ? 'a b#d%e' : 'a b?c#d%e');
   const path = join(dir, 'chat x.db');
   openT(path, v1).close();
   expect(fs.existsSync(path)).toBe(true);

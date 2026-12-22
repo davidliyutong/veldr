@@ -129,8 +129,9 @@ describe('a host whose name changed', () => {
     age(other, MONTH);
     expect(hostFileEntry(dir, MACHINE_DB)).toMatchObject({ path: road, others: [basename(home)] });
     expect(machineFiles(dir, MACHINE_DB)).toEqual([basename(road), basename(home)].sort());
-    // Another host's unused database goes; this machine's are its user's.
-    expect(pruneHostFiles(dir, MACHINE_DB)).toEqual([basename(other)]);
+    // Another host's unused database goes (on Windows, where nothing is
+    // removed, it stays); this machine's are its user's.
+    expect(pruneHostFiles(dir, MACHINE_DB)).toEqual(process.platform === 'win32' ? [] : [basename(other)]);
     expect(fs.existsSync(home)).toBe(true);
     expect(fs.existsSync(road)).toBe(true);
   });

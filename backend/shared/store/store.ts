@@ -415,6 +415,7 @@ function privateDir(dir: string): void {
 /** Creates the database's file 0600 when missing; an existing one must be
  * a regular file of this user and not a link, and is made 0600. */
 function privateFile(path: string): void {
+  if (!NO_FOLLOW) notLink(path);
   try {
     const { O_RDWR, O_CREAT, O_EXCL } = fs.constants;
     fs.closeSync(fs.openSync(path, O_RDWR | O_CREAT | O_EXCL | NO_FOLLOW, 0o600));

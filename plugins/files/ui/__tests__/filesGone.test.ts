@@ -264,6 +264,9 @@ describe('editors of files gone', () => {
   it('offers Reveal in Finder for the hub’s own machine when the hub does', async () => {
     const item = (entries: MenuEntry[]) =>
       entries.filter((e): e is MenuItem => isItem(e)).find((e) => e.label === t('files.revealInFinder'));
+    // The editor's toolbar, loaded lazily, asks the hub whether it does.
+    await act(async () => vi.dynamicImportSettled());
+    await waitUntil(() => useRevealable.getState().m === true);
     // The editor's tab.
     const reveal = item(tabMenu('m', 'wwwwwwww', 1));
     expect(reveal).toBeDefined();

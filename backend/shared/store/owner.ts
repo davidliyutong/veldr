@@ -8,8 +8,9 @@ const windows = process.platform === 'win32';
  * control list keeps its files the user's. */
 export const MODE_BITS = !windows;
 
-/** Makes an open of a link fail (0 on Windows, where an open with O_CREAT
- * and O_EXCL does not follow a link). */
+/** Makes an open of a link fail; 0 on Windows, which has no such flag and
+ * where even O_CREAT with O_EXCL creates the target of a dangling link:
+ * there the path is looked at first. */
 export const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 
 /** Whether st is of a file of this user; on Windows, whether it is not a
