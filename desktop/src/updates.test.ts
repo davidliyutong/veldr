@@ -38,6 +38,7 @@ async function rig(t: TestContext, answers: string[], over: Partial<UpdatesHost>
     rmSync(dir, { recursive: true, force: true });
   });
   const did: string[] = [];
+  const below = (path: string) => path.slice(dir.length).replaceAll('\\', '/');
   const progress: (number | undefined)[] = [];
   const updates = createUpdates({
     version: '1.1.0',
@@ -54,8 +55,8 @@ async function rig(t: TestContext, answers: string[], over: Partial<UpdatesHost>
       return answer === undefined ? o.cancel : o.buttons.indexOf(answer);
     },
     progress: (done) => void progress.push(done),
-    open: async (path) => (did.push(`open ${path.slice(dir.length)}`), ''),
-    show: (path) => void did.push(`show ${path.slice(dir.length)}`),
+    open: async (path) => (did.push(`open ${below(path)}`), ''),
+    show: (path) => void did.push(`show ${below(path)}`),
     openPage: () => void did.push('page'),
     quit: () => void did.push('quit'),
     failed: () => void did.push('failed'),
