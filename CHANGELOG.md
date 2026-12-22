@@ -92,6 +92,15 @@ theirs under Added, Changed and Fixed, after
   create, sign and pack plugins of your own. Changes that need it wait
   for **Restart Plugins**, which leaves terminals running.
 
+- `veldr update` moves an installed command line to the latest release: it
+  checks and tries the new version first and changes nothing if that
+  fails. `--check` only looks, and `--restart` also restarts the systemd
+  or launchd service that runs it. The desktop app looks for a newer
+  version when it starts and in **Check for Updates…**, downloads the
+  installer once you agree, then quits and opens it; **Settings →
+  Notifications** turns the look at startup off. Both work from this
+  version on, so install this one by hand.
+
 - Desktop apps reach hubs through your Cloud too, without SSH or an open
   port: **+ › Cloud** in the hub switcher lists the hubs you published.
   A headless hub signs in, publishes and pairs from its console with
