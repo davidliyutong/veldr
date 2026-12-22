@@ -9,6 +9,206 @@ theirs under Added, Changed and Fixed, after
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+- **Breaking:** every paired device, phones included, now has full
+  access to the hub and all its machines. Users, grants and tags are
+  gone, **Users & Access** with them, and so is the `--user` flag of
+  `veldr pair`; existing pairings stay valid and former viewers become
+  full users. Before upgrading, revoke in **Settings → Remote Access**
+  (or with `veldr devices`) every device whose holder you would not give
+  a shell on every machine. People who should have different access need
+  hubs of their own, under separate accounts.
+
+- **Breaking:** upgrade the hub, the desktop apps and the Mobile PWA
+  together, and reload open PWA tabs: a hub and a client of different
+  versions no longer open a workspace with each other (Hub API 6). If
+  you host a Cloud, apply its new D1 migrations, deploy the Cloud and
+  the PWA again, and sign each publishing hub in once more. The updated
+  PWA converts its data on the phone, which an older PWA then cannot
+  open.
+
+- **Breaking:** an unlocked variable vault is open to use: agents on
+  connected machines read its variables, and paired devices reveal,
+  change and export them, without asking each time. Machine lists per
+  variable, inject-only variables, approvals, exempt apps, **Verify
+  every Allow** and the settings `vault.approvalTimeout`,
+  `vault.sessionIdle` and `vault.sessionMax` are gone. Existing vaults
+  still open. Every release is still written to the access log first;
+  lock the vault, or set `vault.autoLock`, when you do not need it,
+  since locking also stops releases under way.
+
+- **Breaking:** agents of the workspaces where you turned **Agent
+  Collaboration** on message one another without asking, across
+  workspaces and also when the receiver has more permissions. Closing
+  your terminals, ending agents you started, moving the focus and
+  driving a browser tab still ask, in full access too. Leave
+  collaboration off where an agent must not influence a more powerful
+  one.
+
+- **Breaking:** the terminal service can no longer be set to herdr-core:
+  `machines.terminalCore` with that value now means the built-in
+  service. A herdr-core that is running is still adopted with its
+  terminals. To switch such a machine, let its programs and chats
+  finish, disconnect every hub and run `veldr node
+  migrate-terminal-core` there, which keeps the layout and refuses while
+  a terminal is alive; **Check occupancy** in the machine's settings
+  shows what still runs.
+
+- **Breaking:** AI costs use LiteLLM's public price table, which the hub
+  downloads daily, instead of a table shipped with the app; without a
+  first download, as on an offline hub, costs are unknown. Your own
+  prices moved from `usage.prices` to **Settings → Model Pricing**
+  (`pricing.prices`) and are not carried over: enter them again. Costs
+  once recorded no longer change with later prices.
+
+- **Breaking:** the **Scratchpad** is removed. Copy or save what your
+  scratchpads hold before upgrading.
+
+- **Breaking:** ⌘J (Ctrl+Shift+J) now shows and hides the new bottom
+  panel, and opening VS Code has no default key; bind `code.open` to
+  have one again. F6 moves between the window's regions and no longer
+  reaches terminal programs.
+
+- **Breaking:** stopping the hub or restarting plugins now also stops
+  code-server on the machines, unless another hub is using it there, and
+  ends what runs in VS Code's own terminals: finish that work before
+  upgrading or restarting a hub.
+
+- **Breaking:** whiteboards move to a database of their own on first
+  use, which older versions cannot open. Back up the stopped hub before
+  upgrading.
+
+- **Breaking:** Claude Code chats that get MCP servers, as in agent
+  collaboration, need Claude Code 2.1.326 or newer on the machine.
+
+- Plugins can be installed: **Settings → Plugins** adds one from a ZIP
+  or from **Local sources**, lists the dependencies it needs, checks its
+  signature and asks a second time for an unsigned one, and the hub
+  brings its machine side to every node by itself. A plugin has the full
+  access of your account, so install only what you trust. Twelve of the
+  app's own plugins are such packages, which you can remove, replace or
+  export; the `veldr plugin` commands do the same from a shell and
+  create, sign and pack plugins of your own. Changes that need it wait
+  for **Restart Plugins**, which leaves terminals running.
+
+- Desktop apps reach hubs through your Cloud too, without SSH or an open
+  port: **+ › Cloud** in the hub switcher lists the hubs you published.
+  A headless hub signs in, publishes and pairs from its console with
+  `veldr cloud login`, `veldr cloud publish` and `veldr pair --cloud`,
+  and phones can choose a hub from the same list instead of scanning a
+  code. Compare both fingerprints before you approve. The Cloud's portal
+  is redesigned, for narrow windows too.
+
+- Workspaces, tabs and splits are still shared, but each desktop now
+  keeps its own machine, workspace, tab, focused pane and divider
+  positions, so working on one device no longer switches the view on
+  another.
+
+- **Hand to Agent** in the menu of a file, folder, terminal, Git change,
+  commit, process or selected text puts it in a chat, or at the prompt
+  of an agent in a terminal, and leaves the sending to you. The
+  **Context Basket** collects such things from any panel to hand over
+  together, and `@` in a chat or a commit message names a file, a
+  machine or a terminal.
+
+- Chats run **Pi** too, in full access only, and its sessions count in
+  AI Usage. A new **Auto mode** approves safe operations and still asks
+  before risky ones. New settings hold instructions for every agent and
+  set the context window and when it is compacted. A switch to another
+  agent can hand the work over: replies go to the new chat and the old
+  one stays read-only. A pending upgrade of the chat host now happens by
+  itself once all chats are idle.
+
+- **LaTeX Studio** opens beside TeX and BibTeX files with an outline,
+  formula preview and citations from your bibliographies, adds
+  references by DOI or arXiv ID, and builds a PDF with the machine's
+  pdfTeX after you confirm; clicking the PDF finds the source line and
+  back. **Project Statistics** counts a folder's files and lines by
+  language.
+
+- Panels also open in a dock below the panes, and the tabs of a panel
+  can be dragged out into sections stacked one below another. **Settings
+  → Appearance** gains density, contrast and motion, `layout.wrapTabs`
+  wraps the tab bar, and a chord's first key shows the keys that can
+  follow.
+
+- ⌘Z (Ctrl+Z) outside terminals, editors and text fields takes back the
+  last close, move, trash or archive, and **Undo History** lists the
+  earlier ones. The bell in the status bar keeps past notifications and
+  counts those you have not seen.
+
+- Files are copied straight from one machine to another by dragging them
+  onto its explorer or terminal, or by cut and paste. Interrupted
+  uploads and downloads resume, and the status bar lists all transfers.
+  The explorer has Back and Forward and an address bar, and a terminal's
+  menu opens its folder or starts a workspace there.
+
+- An open file is one document in every pane and window of the app, its
+  working-tree diff included, with shared edits and undo. Unsaved edits
+  follow a rename or move made in the app and stay on your device when
+  another one closes the editor; a file deleted meanwhile can be
+  recreated or saved under another name. Saving checks what is on disk
+  first, and a save or replacing upload through a link writes to the
+  file it points to.
+
+- **Source Control**: the staged side of a diff can be edited in place,
+  **Pull** and **Push** have buttons beside the branch, and staging,
+  branches, tags and stashes are in the command palette. Long subjects
+  in the history no longer cover the time column.
+
+- **Whiteboard** sends strokes to the hub as you draw, and every window
+  shows a board live. One window draws at a time; another device takes
+  over with **Draw Here**, and a board is view-only while the hub cannot
+  be reached.
+
+- A machine's settings show the transport in use, with **Reconnect** to
+  apply a changed one at once; the machine stays usable, and a failed
+  attempt keeps the current connection. Large transfers no longer delay
+  typing in terminals on slow links, nor break a connection that is
+  merely busy.
+
+- Reconnecting to a terminal brings back its screen and input modes,
+  such as mouse reporting and bracketed paste, even if its program is
+  silent; a terminal opened before the upgrade must be opened anew for
+  this. After a machine restarts, an agent's terminal offers its last
+  confirmed session, another one or a new one instead of resuming by
+  itself. A pane zoomed on its own shows the zoom in its header; click
+  it to reset.
+
+- **Task Manager** shows disk and network activity with their history,
+  and lists removable storage to mount, unmount and eject safely. Each
+  Task Manager can follow the current machine or stay locked to one.
+
+- Every AI Assistant task but dictation can name a **Backup model**,
+  used when its own is unavailable or fails.
+
+- **Notifications**: phones stay quiet while you are active at a desktop
+  (**Phone notifications while at desktop** changes this). A phone lists
+  actions whose outcome a lost connection left unknown and never repeats
+  them by itself.
+
+- **Port Forwards** can disable a forward and keep its port and label
+  for later. Web Apps and their profiles belong to the computer, so they
+  are the same whichever hub a window shows.
+
+- The **Database Viewer** detects rows changed meanwhile, also when only
+  the case of letters differs, and no longer edits MySQL tables whose
+  engine has no transactions.
+
+- **Output** gathers the logs of the hub, the app and the machines with
+  secrets masked, and **Review Diagnostics…** shows a report before you
+  copy or save it, without log messages unless you include them. A
+  program that starts the desktop app with `--layout-stdio` or
+  `--layout-mcp` can ask to read the window's layout: nothing is shared
+  before you allow it, and sharing ends after a minute at most.
+
+- With `--offline` the hub makes no request to releases, subscription
+  limits or service status and marks saved limits as stale. Online, its
+  downloads also work behind proxies that answer DNS with reserved
+  (fake-IP) addresses and from internal mirrors, and interrupted ones
+  resume.
+
 ## [0.8.0] - 2026-12-09
 
 - **Breaking:** the headless hub (`veldr serve`) no longer serves a web
