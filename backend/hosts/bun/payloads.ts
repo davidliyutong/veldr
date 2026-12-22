@@ -7,7 +7,7 @@
 // scripts/build.sh staged in the repository's dist/payload.
 import { openSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirFiles, layered, payloads, type Files, type Payloads } from '#kernel/payloads.ts';
+import { dirFiles, layered, payloads, RELEASE_PATH, type Files, type Payloads, type ReleaseInfo } from '#kernel/payloads.ts';
 
 /** Characters with special meaning to Bun.Archive's glob matcher (including
  * negation and extglob operators), or path traversal/control characters: none
@@ -42,6 +42,12 @@ function embedded(): Files | null {
   // Encoders, the VSIX and the release's record are read when a machine
   // needs them (kernel/payloads.ts caches parsed metadata and encoders).
   return archiveFiles(new Bun.Archive(blob));
+}
+
+/** What this executable records of its release; null for a run from the sources. */
+export async function releaseRecord(): Promise<ReleaseInfo | null> {
+  const b = await embedded()?.get(RELEASE_PATH);
+  return b ? (JSON.parse(Buffer.from(b).toString('utf8')) as ReleaseInfo) : null;
 }
 
 /** The running executable, opened once: on Linux the running image

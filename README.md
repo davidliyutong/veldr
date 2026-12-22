@@ -189,7 +189,7 @@ curl -fsSL https://veldr.app/cli/install.sh | sh
 veldr
 ```
 
-It opens no TCP port: desktop apps reach it over SSH, and [Remote access](#remote-access) says how to publish it otherwise. Pair a device in **Settings › Remote Access › Pair a Device**, which shows a one-time code and its QR code; a desktop app with an SSH login to the hub's host can also pair over SSH (`veldr pair`). On a phone, open the Mobile PWA you host ([deployment](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare)) and pair it the same way.
+`veldr update` moves it to the latest release. It opens no TCP port: desktop apps reach it over SSH, and [Remote access](#remote-access) says how to publish it otherwise. Pair a device in **Settings › Remote Access › Pair a Device**, which shows a one-time code and its QR code; a desktop app with an SSH login to the hub's host can also pair over SSH (`veldr pair`). On a phone, open the Mobile PWA you host ([deployment](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare)) and pair it the same way.
 
 To build from source you need Bun 1.4.5, Node.js 22.12+ and pnpm (`corepack enable`):
 
@@ -233,7 +233,7 @@ tar -xzf "$name.tar.gz"
 
 An unreadable pairing or Web App configuration leaves stored sessions intact. Keep the desktop app and its built-in hub together when upgrading or restoring. If a refresh fails, Settings keeps the list and your draft visible and pauses saving until it can reload. If another window changes Web Apps while you edit, reload and review your changes before saving. If profile cleanup is interrupted, local sign-in data may remain. The desktop app does not retry an old removal against a replacement folder.
 
-The desktop app (Electron, for macOS, Windows and Linux) has a built-in hub that opens no port until you publish it in **Settings › Remote Access**, and it connects to remote hubs too. The built-in hub keeps its state in `~/.veldr/`, as `veldr` run without `--instance` does, so only one of the two runs on a computer at a time. There are no automatic updates: install a newer release over the old one.
+The desktop app (Electron, for macOS, Windows and Linux) has a built-in hub that opens no port until you publish it in **Settings › Remote Access**, and it connects to remote hubs too. The built-in hub keeps its state in `~/.veldr/`, as `veldr` run without `--instance` does, so only one of the two runs on a computer at a time. When it starts it tells you of a newer release, and after you agree it downloads the installer, checks it and opens it.
 
 - **macOS:** drag the app from the DMG to Applications. If macOS says it cannot check the app for malicious software, Control-click the app and choose **Open** (on macOS 15 and later: **Open Anyway** under System Settings → Privacy & Security). For terminals to open Desktop, Documents, Downloads or external disks, grant Full Disk Access under **Settings › Terminal**; a build signed ad hoc needs the grant again after each update.
 - **Windows:** run the setup; at SmartScreen choose **More info** → **Run anyway**. The app reaches SSH machines only (no local terminals), through Windows' OpenSSH Client, and cannot sign in with a password there: accept each host key once with `Push-Location "$env:USERPROFILE\.veldr"; ssh -F ssh_config <target>; Pop-Location` (the app keeps its own known hosts, apart from yours) and load your key into the ssh agent (`ssh-add`).

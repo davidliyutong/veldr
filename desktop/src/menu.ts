@@ -58,9 +58,9 @@ export type Role =
   | 'front'
   | 'togglefullscreen';
 
-/** An item: a command of the keybindings, one Electron implements, or a
- * separator. */
-export type Item = { command: MenuCommand } | { title: Title; role: Role } | '-';
+/** An item: a command of the keybindings, one Electron implements, the
+ * shell's look for an update, or a separator. */
+export type Item = { command: MenuCommand } | { title: Title; role: Role } | { title: 'checkForUpdates' } | '-';
 
 /** A menu; the Window menu is macOS's (it lists the windows). */
 export type Menu = { title: Title | 'app'; items: Item[]; role?: 'windowMenu' };
@@ -75,6 +75,7 @@ export const menus: Menu[] = [
     title: 'app',
     items: [
       { title: 'about', role: 'about' },
+      { title: 'checkForUpdates' },
       '-',
       { command: 'app.settings' },
       { command: 'app.keyboardShortcuts' },
@@ -179,7 +180,7 @@ export function menusFor(p: Platform): Menu[] {
   };
   // Zoom and Bring All to Front are macOS's.
   const window: Menu = { title: 'window', items: [{ title: 'minimize', role: 'minimize' }] };
-  return [file, ...menus.slice(1, 4), window, { title: 'help', items: [{ title: 'about', role: 'about' }] }];
+  return [file, ...menus.slice(1, 4), window, { title: 'help', items: [{ title: 'checkForUpdates' }, { title: 'about', role: 'about' }] }];
 }
 
 /** The Electron accelerator of a single stroke and whether it holds Cmd
@@ -237,7 +238,8 @@ const EDIT_KEYS: ReadonlySet<string> = new Set([
 
 /** The menu's template of a platform for the bindings in effect: titles
  * from text (with the application's name for {app}), commands run through
- * run, the disabled commands' items disabled. */
+ * run, the disabled commands' items disabled. A build that has no release to
+ * update from has no update and no item for it. */
 export function menuTemplate(
   bindings: readonly Binding[],
   appName: string,
@@ -245,6 +247,7 @@ export function menuTemplate(
   run: (command: string) => MenuItemConstructorOptions['click'],
   platform: Platform,
   disabled: ReadonlySet<string> = new Set(),
+  update?: () => void,
 ): MenuItemConstructorOptions[] {
   const mac = platform === 'darwin';
   const item = (it: Item): MenuItemConstructorOptions => {
@@ -255,6 +258,7 @@ export function menuTemplate(
         label: text(`desktop.menu.${roleTitles[it.role] ?? it.title}`, { app: appName }),
         ...(!mac && { registerAccelerator: false }),
       };
+    if ('title' in it) return { label: text(`desktop.menu.${it.title}`), click: update };
     const bound = bindings.find((b) => b.command === it.command && accelerator(b.key));
     const key = bound && { ...accelerator(bound.key)!, binding: bound.key };
     return {
@@ -270,6 +274,6 @@ export function menuTemplate(
   return menusFor(platform).map(({ title, items, role }) => ({
     label: title === 'app' ? appName : text(`desktop.menu.${title}`),
     ...(mac && role && { role }),
-    submenu: items.map(item),
+    submenu: items.filter((it) => update || it === '-' || !('title' in it) || it.title !== 'checkForUpdates').map(item),
   }));
 }

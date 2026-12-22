@@ -108,6 +108,8 @@ module.exports = {
     version: appVersion(),
     homepage: homepage(),
     desktopName: `${slug}.desktop`,
+    // Where the release serves its files; only its builds look for updates.
+    releaseUrl: process.env.RELEASE_URL || undefined,
   },
   extraResources: [
     { from: `${STAGE}/licenses/herdr-core`, to: 'licenses/herdr-core' },

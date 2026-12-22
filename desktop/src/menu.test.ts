@@ -224,3 +224,22 @@ test('titles follow the language', () => {
   // Items of commands are named as the commands are everywhere else.
   assert.equal(template[1].submenu.find((it) => it.id === 'tab.new')?.label, '新建标签页');
 });
+
+test('only a build that can be updated offers to look for an update', () => {
+  const labels = (platform: Platform, update?: () => void) =>
+    (
+      menuTemplate(
+        [],
+        'App',
+        (key, vars) => translateShell('en', key, vars),
+        () => () => {},
+        platform,
+        new Set(),
+        update,
+      ) as Built[]
+    ).flatMap((m) => m.submenu.map((it) => it.label));
+  for (const platform of ['darwin', 'win32', 'linux'] as const) {
+    assert.ok(labels(platform, () => {}).includes('Check for Updates…'), platform);
+    assert.ok(!labels(platform).includes('Check for Updates…'), platform);
+  }
+});

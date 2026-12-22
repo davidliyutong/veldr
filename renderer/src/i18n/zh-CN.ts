@@ -529,6 +529,8 @@ export const zhCN: Messages = {
   'settings.notifications.mobileWhenDesktop.suppress_active': '电脑活跃时暂停（推荐）',
   'settings.notifications.mobileWhenDesktop.suppress_open': '电脑端打开时禁用',
   'settings.notifications.mobileWhenDesktop.always': '始终发送',
+  'settings.notifications.updates': '应用新版本',
+  'settings.notifications.updates.desc': '桌面应用每次启动时检查是否有新版本，只在你选择后才下载。',
   'command.section.app': '应用',
   'command.section.workspace': '工作区',
   'command.section.tab': '标签页',

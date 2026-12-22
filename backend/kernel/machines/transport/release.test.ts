@@ -24,7 +24,8 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { archiveMember, archiveName, bareName } from './builds.ts';
 import { tunnelGet } from './tunnel.ts';
 import { deployCode } from './errors.ts';
-import { CACHE_RETENTION_MS, ownFile, ownGz, parseSums, Release, SUMS, unreachable, type OwnExecutable } from './release.ts';
+import { parseSums, SUMS } from '#shared/artifacts/release.ts';
+import { CACHE_RETENTION_MS, ownFile, ownGz, Release, unreachable, type OwnExecutable } from './release.ts';
 
 const dirs: string[] = [];
 const servers: Server[] = [];

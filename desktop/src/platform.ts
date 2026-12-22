@@ -4,7 +4,7 @@
 import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DOMAIN, SLUG } from '../../backend/shared/lib/brand';
+import { DOMAIN, NAME, SLUG } from '../../backend/shared/lib/brand';
 import type { OpenedFolders } from '@workspace/desktop-contract';
 
 export type Platform = 'darwin' | 'win32' | 'linux';
@@ -61,6 +61,21 @@ export function hubResources(
  * unpackaged from desktop/. */
 export function uiDir(appPath: string, packaged: boolean): string {
   return packaged ? join(appPath, 'ui') : join(appPath, '..', 'renderer', 'dist');
+}
+
+/** The release's installer for this system (electron-builder.cjs
+ * artifactName, with electron-builder's names of Linux's architectures). An
+ * AppImage is followed by an AppImage. */
+export function installerName(version: string, p: Platform, arch: string, appImage: boolean): string {
+  const kind =
+    p === 'darwin'
+      ? `mac-${arch}.dmg`
+      : p === 'win32'
+        ? `win-${arch}.exe`
+        : appImage
+          ? `linux-${arch === 'x64' ? 'x86_64' : arch}.AppImage`
+          : `linux-${arch === 'x64' ? 'amd64' : arch}.deb`;
+  return `${NAME}-${version}-${kind}`;
 }
 
 /** Whether closing the main window quits: everywhere but macOS, where the

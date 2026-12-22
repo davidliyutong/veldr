@@ -97,6 +97,7 @@ import {
   hubOfWindow,
   type MainState,
 } from './state';
+import { appUpdates } from './updates';
 import type { WindowController } from './windows';
 
 function disposeRuntimeServices(state: MainState): void {
@@ -648,6 +649,8 @@ export async function bootApp(
   if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'assets', 'icon.png'));
   // Windows and Linux show these in About (macOS reads its bundle).
   app.setAboutPanelOptions({ applicationName: NAME, applicationVersion: app.getVersion() });
+  state.updates = appUpdates(state);
+  let lookedForUpdate = false;
   const rebuildMenu = () => buildAppMenu(state, windows.showMain);
   rebuildMenu();
   const gate = startupGate(() => {
@@ -657,7 +660,13 @@ export async function bootApp(
   state.bootGate = gate;
   const followCallbacks = {
     bindings: (b: Parameters<typeof applyBindings>[1]) => applyBindings(state, b, rebuildMenu),
-    settings: (s: Parameters<typeof applySettings>[1]) => applySettings(state, s, rebuildMenu),
+    settings: (s: Parameters<typeof applySettings>[1]) => {
+      applySettings(state, s, rebuildMenu);
+      // Once a run, in the language and with the choice of the settings.
+      if (lookedForUpdate) return;
+      lookedForUpdate = true;
+      if (s.updates) void state.updates?.check('startup');
+    },
   };
   state.stopFollowing = followHub(host, state.keys, followCallbacks);
   windows.createWindow();

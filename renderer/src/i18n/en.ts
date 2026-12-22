@@ -546,6 +546,9 @@ export const en = {
   'settings.notifications.mobileWhenDesktop.suppress_active': 'Pause while active (recommended)',
   'settings.notifications.mobileWhenDesktop.suppress_open': 'Disable while desktop is open',
   'settings.notifications.mobileWhenDesktop.always': 'Always send',
+  'settings.notifications.updates': 'New versions of the app',
+  'settings.notifications.updates.desc':
+    'The desktop app looks for a newer version each time it starts, and downloads it only when you choose to.',
   'command.section.app': 'Application',
   'command.section.workspace': 'Workspaces',
   'command.section.tab': 'Tabs',

@@ -42,9 +42,9 @@ import {
   downloadArtifactResumable,
   pruneArtifactCache,
 } from '#shared/artifacts/downloader.ts';
+import { MAX_SUMS, parseSums, releaseManifest, SUMS } from '#shared/artifacts/release.ts';
 import { createOutboundFetch, type OutboundFetch } from '#shared/lib/outbound.ts';
-import { discardResponse, receiveResponse, readResponseBody } from '#shared/lib/response-body.ts';
-import { shownURL, redactURLs } from '#shared/lib/urls.ts';
+import { redactURLs } from '#shared/lib/urls.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
 import { archiveMember, archiveName, bareName, type BuildDigests, type BuildPayload } from './builds.ts';
 import { DeployCode, Unsupported } from './errors.ts';
@@ -53,37 +53,15 @@ import { tunnelGet, type OpenStream } from './tunnel.ts';
 /** Bounds an archive and an executable (they are about 55 and 120 MB). */
 export const MAX_ARCHIVE = 256 << 20;
 export const MAX_EXECUTABLE = 512 << 20;
-/** Bounds the manifest. */
-export const MAX_SUMS = 1 << 20;
-/** The manifest's name in a release and in --agent-dir. */
-export const SUMS = 'SHA256SUMS';
 /** How long a cached archive or manifest is kept after its last use. */
 export const CACHE_RETENTION_MS = 14 * 24 * 60 * 60_000;
 /** How long a failed fetch of the manifest keeps the hub from trying
  * again. */
 const FETCH_RETRY_MS = 10 * 60_000;
-/** How long the hub's downloads may take in all (the manifest is small:
- * a release that does not answer within this is unreachable). */
-const SUMS_TIMEOUT_MS = 15_000;
 const ARCHIVE_TIMEOUT_MS = 10 * 60_000;
 
 const gzipAsync = promisify(gzip);
 const HEX64 = /^[0-9a-f]{64}$/;
-
-/** The lines of a manifest: name to SHA-256 (sha256sum's format, text or
- * binary mode); other lines are ignored. Two lines that name a file with
- * different digests make it no manifest. */
-export function parseSums(text: string): Map<string, string> {
-  const m = new Map<string, string>();
-  for (const line of text.split('\n')) {
-    const r = /^([0-9a-fA-F]{64}) [ *](.+)$/.exec(line.trimEnd());
-    if (!r) continue;
-    const d = r[1].toLowerCase();
-    if (m.has(r[2]) && m.get(r[2]) !== d) throw new Error(`${SUMS} names ${r[2]} twice, with different digests`);
-    m.set(r[2], d);
-  }
-  return m;
-}
 
 /** A failed fetch's message, with its cause's. */
 const errorText = (e: unknown): string => {
@@ -206,25 +184,6 @@ async function gunzipDigest(gz: Buffer): Promise<string> {
     h.update(c);
   }
   return h.digest('hex');
-}
-
-// A manifest must be complete. Once headers arrive we have reached
-// the host, so a body failure cannot authorize retry through a machine.
-async function releaseManifest(url: string, send: OutboundFetch): Promise<string> {
-  const signal = AbortSignal.timeout(SUMS_TIMEOUT_MS);
-  const response = await receiveResponse(() => send(url, { signal, redirect: 'follow', credentials: 'omit' }), signal);
-  if (response.status !== 200 || !response.body) {
-    discardResponse(response);
-    throw new Error(shownURL(url) + ' returned HTTP ' + response.status);
-  }
-  const tooLarge = new Error(shownURL(url) + ' exceeds the release manifest limit');
-  try {
-    const bytes = await readResponseBody(response, MAX_SUMS, () => tooLarge, signal);
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch (error) {
-    if (error === tooLarge) throw error;
-    throw new Error('Incomplete or invalid release manifest');
-  }
 }
 
 /** Applies the cache's retention: unused cached archives/manifests go after

@@ -43,6 +43,7 @@ test('the theme, language, zoom, UI font size, material and mobile push settings
     uiFontSize: 13,
     material: 'opaque',
     mobileWhenDesktop: 'suppress_active',
+    updates: true,
   };
   assert.deepEqual(settingsOf(values('dark', 'zh-CN', 125, 15, 'glass', 'suppress_open')), {
     theme: 'dark',
@@ -51,6 +52,7 @@ test('the theme, language, zoom, UI font size, material and mobile push settings
     uiFontSize: 15,
     material: 'glass',
     mobileWhenDesktop: 'suppress_open',
+    updates: true,
   });
   assert.deepEqual(settingsOf(values('light', 'auto')), { ...defaults, theme: 'light' });
   for (const theme of ['Dark', 'auto', 1, null, { toString: () => 'dark' }]) assert.deepEqual(settingsOf(values(theme, 3)), defaults);
@@ -65,6 +67,7 @@ test('the theme, language, zoom, UI font size, material and mobile push settings
   for (const policy of [1, null, '', 'invalid'])
     assert.equal(settingsOf(values('dark', 'en', 100, 13, 'opaque', policy))?.mobileWhenDesktop, 'suppress_active', String(policy));
   assert.equal(settingsOf(values('dark', 'en', 100, 13, 'opaque', 'always'))?.mobileWhenDesktop, 'always');
+  assert.equal(settingsOf({ values: { 'notifications.updates': { value: false } } })?.updates, false);
   assert.deepEqual(settingsOf({ values: {} }), defaults);
   assert.equal(settingsOf(null), undefined);
 
@@ -91,6 +94,7 @@ test('the theme, language, zoom, UI font size, material and mobile push settings
     'appearance.uiFontSize',
     'window.material',
     'notifications.mobileWhenDesktop',
+    'notifications.updates',
   ]);
 });
 
@@ -140,7 +144,7 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
   await settle();
   assert.deepEqual(fetched.sort(), ['/api/ui/keybindings', '/api/ui/settings']);
   assert.deepEqual(got.settings, [
-    { theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque', mobileWhenDesktop: 'suppress_active' },
+    { theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque', mobileWhenDesktop: 'suppress_active', updates: true },
   ]);
   assert.deepEqual(got.bindings, [[{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }]]);
 
@@ -160,6 +164,7 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
     uiFontSize: 13,
     material: 'opaque',
     mobileWhenDesktop: 'suppress_active',
+    updates: true,
   });
   assert.equal(got.settings.length, 2);
   assert.equal(got.bindings.length, 2);

@@ -43,6 +43,7 @@ import type { Verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, type VscodeHost } from '../vscodeHost';
 import type { WebAppIcons } from '../webAppIcons';
 import type { ProfileWhitelist } from '../webApps';
+import type { Updates } from '../updates';
 import type { WebAppsCatalog } from '../webAppsCatalog';
 import type { ElectronAdapters } from './adapters';
 
@@ -102,6 +103,8 @@ export interface MainState {
   remoteForwards?: RemoteForwardsManager;
   remoteVault?: RemoteVaultRouter;
   presence?: DesktopPresenceMonitor;
+  /** The app's updates; none in a build of no release. */
+  updates?: Updates;
   verify?: Verifier;
   /** Where the app's windows saved their downloads (downloads.ts). */
   downloads?: DownloadRecords;
