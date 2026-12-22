@@ -218,7 +218,11 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     elif [[ "$os" == win && -f "$archives_dir/$slug-ai-runtime-$ai_plat.zip" ]]; then
       echo "==> staging Hub AI runtime from $archives_dir/$slug-ai-runtime-$ai_plat.zip"
       mkdir -p "$stage/ai-runtime"
-      if command -v unzip >/dev/null 2>&1; then
+      if [[ "$host" == win ]]; then
+        # Windows' own bsdtar reads zip. Git Bash's tar does not, and its unzip
+        # is not on every machine.
+        "$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/tar.exe" -xf "$archives_dir/$slug-ai-runtime-$ai_plat.zip" -C "$stage/ai-runtime"
+      elif command -v unzip >/dev/null 2>&1; then
         unzip -q "$archives_dir/$slug-ai-runtime-$ai_plat.zip" -d "$stage/ai-runtime"
       else
         tar -xf "$archives_dir/$slug-ai-runtime-$ai_plat.zip" -C "$stage/ai-runtime"
