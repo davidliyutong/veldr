@@ -7,7 +7,7 @@ The helpers in this tree share wire protocols or ABIs with the hub. Ghostty is b
 | `pty-holder/` | C11 PTY owner with a native Ghostty terminal ([21](../docs/features/21-terminal-core.md)) | darwin, linux (glibc 2.17 and musl), amd64 and arm64 | embedded per platform in the hub's executable |
 | `vt/` | Ghostty with helpers for isolated scrollback and reflow | WebAssembly | embedded in the machine executable and bundled with both clients |
 | `quic/` | Go QUIC transport between hub and node ([02](../docs/features/02-multi-machine-transport.md)) | darwin, linux, windows-amd64 | embedded per platform for nodes; beside the hub in the desktop app |
-| `rtc/` | Go/Pion WebRTC transport of hublink ([46](../docs/features/46-remote-mode.md)) | darwin, linux, windows-amd64 | beside the hub: in each release archive (the glibc build in the musl ones) and in the desktop app |
+| `rtc/` | Go/Pion WebRTC transport of hublink ([46](../docs/features/46-remote-mode.md)) | darwin, linux, windows-amd64 | embedded per platform for headless hubs (the glibc build in the musl ones); beside the hub in the desktop app |
 | `gui-helper/` | Zig window manager, capture, compositor and keeper of program windows ([14](../docs/features/14-gui-windows.md)) | linux amd64 and arm64, static | embedded in Linux executables |
 | `gpupick/` | C `LD_PRELOAD` library choosing NVIDIA GPUs ([14](../docs/features/14-gui-windows.md)) | linux amd64 and arm64, glibc 2.17 | embedded in Linux executables |
 

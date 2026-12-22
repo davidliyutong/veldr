@@ -118,7 +118,6 @@ export class HubCloudConnector implements HubCloudActions {
       rtcOpenTimeoutMs,
       rtcBin: opts.rtcBin,
       env: opts.env,
-      execPath: opts.execPath,
       devDir: opts.devDir,
       platform: opts.platform,
       rtcHelper: opts.rtcHelper,

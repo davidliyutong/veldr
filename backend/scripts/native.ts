@@ -55,7 +55,7 @@ export const NATIVE_MATRIX: readonly MatrixEntry[] = (Object.keys(NATIVE_PLATFOR
 /** Verify the staged bytes actually reached the compiled POSIX binary.
  * An input checksum alone cannot detect a missing compiler argument. */
 export function missingEmbeddedHelper(image: Buffer, platform: string, extra: Readonly<Record<string, Uint8Array>>): string | undefined {
-  const required = ['pty-holder.gz', 'quic.gz'];
+  const required = ['pty-holder.gz', 'quic.gz', 'rtc.gz'];
   if ('herdr-core.gz' in extra) required.push('herdr-core.gz');
   if (platform.startsWith('linux-')) required.push('gui-helper.gz', 'gpupick.so');
   return required.find((name) => {

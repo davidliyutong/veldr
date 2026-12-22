@@ -99,7 +99,6 @@ export interface HubCloudConnectorOptions {
   /** Notifies listeners (e.g. Access.notify('remote')) when cloud state changes. */
   readonly onStateChange: () => void;
   readonly platform?: NodeJS.Platform;
-  readonly execPath?: string;
   /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
   readonly devDir?: string | null;
   readonly env?: NodeJS.ProcessEnv;

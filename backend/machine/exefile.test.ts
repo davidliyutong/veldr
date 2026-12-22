@@ -7,8 +7,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { ExecutableFile } from './exefile.ts';
-import { installCarriedQuic } from './quic.ts';
+import { ExecutableFile, installCarried } from './exefile.ts';
 import { tempHome } from './testing.ts';
 
 const h = tempHome();
@@ -88,11 +87,11 @@ describe('ExecutableFile', () => {
   });
 });
 
-describe('the QUIC helper the build carries', () => {
+describe('a helper the build carries', () => {
   test('installed and hashed again before it runs; a build without one has none', async () => {
     const path = join(h.home, 'q', 'helper');
     const v = exe('quic');
-    expect(await installCarriedQuic(path, v)).toBe(path);
-    expect(await installCarriedQuic(path, null)).toBeNull();
+    expect(await installCarried('quic.gz', path, v)).toBe(path);
+    expect(await installCarried('quic.gz', path, null)).toBeNull();
   });
 });

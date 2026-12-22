@@ -16,7 +16,7 @@ A hub and its clients speak one [Hub API version](46-remote-mode.md), so an upda
 ### The command line
 
 - **The new executable runs before it is installed.** A digest proves that the file is the release's, not that this system can run it (C library, processor). The staged executable must state the release's version first.
-- **All files or none.** The executable and `veldr-rtc` are one version. They are staged in the same directory, since only a rename within a file system is atomic, and the old ones return when either cannot be placed. A kill between the two renames leaves the new helper beside the old executable, which the next `veldr update` completes: a journal for that instant was rejected.
+- **One file.** The executable carries its helpers, QUIC's and WebRTC's alike, so an update is one rename in its directory, which is atomic: no version of one part can meet another's. A helper beside the executable was rejected: an installer that did not know of it left hubs without Cloud connections.
 - **No downgrade**, also when a version is named: the older hub could not open the migrated databases.
 - **Someone else's copy is refused**: a machine's build belongs to the hub, the desktop app's to the app, whose signature a replaced file would break.
 - **A running hub is not restarted unasked.** It keeps running the old file, and a restart ends VS Code's terminals ([05](05-vscode-panes.md)). `--restart` restarts the systemd and launchd services whose main process is this executable. They are found by the process, because the user names the service. A hub started by hand is left alone: nothing would start it again.

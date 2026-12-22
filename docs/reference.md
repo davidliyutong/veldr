@@ -16,7 +16,7 @@ The hub's executable is also the machine build of its platform ([42](features/42
 - `veldr devices [--instance NAME] [list | revoke ID] [--json]`: lists paired devices or revokes one.
 - `veldr fetch-assets [flags] DIR`: downloads code-server releases and extensions for an offline site ([deployment](deployment.md#air-gapped-networks)); `--help` lists its flags.
 - `veldr plugin` builds and manages [plugin packages](#plugin-packages).
-- `veldr update [--check] [--version vX.Y.Z] [--restart]`: replaces this executable and `veldr-rtc` beside it with the latest release or the named newer one ([58](features/58-updates.md)). `--check` only tells whether there is one; `--restart` also restarts the user's systemd or launchd services that run it.
+- `veldr update [--check] [--version vX.Y.Z] [--restart]`: replaces this executable with the latest release or the named newer one ([58](features/58-updates.md)). `--check` only tells whether there is one; `--restart` also restarts the user's systemd or launchd services that run it.
 - `veldr version`: the version.
 - `veldr node [--instance NAME] [--takeover]`: a machine's node ([39](features/39-nodes.md)), started by the hubs and ending after the last one leaves; `--takeover` replaces the running node.
 - `veldr node dial [--instance NAME] [--client ID]`: what a hub runs over ssh: connects to the node, starting one if none answers.
