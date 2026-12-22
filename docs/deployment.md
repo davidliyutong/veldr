@@ -212,8 +212,8 @@ A hub that reaches the internet thus serves machines that do not. When the hub's
 ```bash
 veldr fetch-assets ./bundle                          # code-server and extensions, all platforms
 veldr fetch-assets --platforms linux-amd64 ./bundle  # only what you need
-curl -fsSL -o ./bundle/claude-agent-sdk-0.3.352.tgz \
-  https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.352.tgz
+curl -fsSL -o ./bundle/claude-agent-sdk-0.3.353.tgz \
+  https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.353.tgz
 ```
 
 The Agent SDK's file is the version your release pins (a chat that cannot get it names the file). Carry `./bundle` over, with a directory holding the release's `SHA256SUMS` and the archives (`veldr-<os>-<arch>[-musl].tar.gz`) of the machines' platforms, and start:
