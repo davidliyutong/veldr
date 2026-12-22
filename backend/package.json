@@ -46,7 +46,7 @@
     "hono": "4.13.21",
     "jsonc-parser": "3.3.1",
     "mongodb": "7.9.1",
-    "mysql2": "3.24.6",
+    "mysql2": "3.25.0",
     "pg": "8.23.1",
     "re2js": "2.9.1",
     "reflect-metadata": "0.2.2",
