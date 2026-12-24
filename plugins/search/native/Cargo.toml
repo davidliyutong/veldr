@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 grep-matcher = "0.1"
+grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 napi = { version = "3.18.0", default-features = false, features = ["napi4", "dyn-symbols"] }

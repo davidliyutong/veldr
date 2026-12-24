@@ -838,4 +838,42 @@ mod tests {
             assert_eq!(out2.files[0].path, "ok.txt");
         }
     }
+
+    #[test]
+    fn regex_with_newline_classes_stays_strictly_linear() {
+        let mut chunk = Vec::with_capacity(32_760 * 2 + 7);
+        for _ in 0..32_760 {
+            chunk.extend_from_slice(b"a\n");
+        }
+        chunk.extend_from_slice(b"NEEDLE\n");
+        let mut big = Vec::with_capacity(chunk.len() * 4);
+        for _ in 0..4 {
+            big.extend_from_slice(&chunk);
+        }
+        let t = TempTree::new(&[("big.txt", &big)]);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        for (query, max_results, expected_matches) in [
+            (r"(?s)a.*NEEDLE", 100, 0),
+            (r"[^z]+", 5000, 5000),
+            (r"a*", 5000, 5000),
+            (r"^", 5000, 0),
+        ] {
+            let mut opts = t.opts(query);
+            opts.regex = true;
+            opts.max_results = max_results;
+            opts.timeout_ms = 3000;
+            let t0 = Instant::now();
+            let out = run_search(&opts, &cancel).unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(
+                out.match_count, expected_matches,
+                "unexpected match count for {query}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "query {query} took {elapsed:?}, expected strictly linear (< 500ms)"
+            );
+        }
+    }
 }

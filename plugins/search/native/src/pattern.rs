@@ -1,8 +1,9 @@
-// Query regex compilation (linear-time RE2/Rust regex semantics with Unicode
-// UAX #18 whole-word boundaries) and VS Code-style include/exclude glob
-// compilation.
+// Query regex compilation (linear-time ripgrep/Rust regex semantics with
+// native single-line `\n` exclusion and Unicode UAX #18 whole-word boundaries)
+// and VS Code-style include/exclude glob compilation.
 use grep_matcher::{LineTerminator, Match, Matcher as GrepMatcher, NoCaptures, NoError};
-use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use regex::bytes::RegexBuilder as BytesRegexBuilder;
 use regex::Regex;
 
 use crate::excerpt::decode_rune;
@@ -13,14 +14,27 @@ pub const VCS_DIRS: &[&str] = &[".git", ".hg", ".svn", ".bzr", ".jj", "CVS"];
 /// Non-VCS folders skipped by default unless `noIgnore` is true.
 pub const DEFAULT_IGNORED_DIRS: &[&str] = &["node_modules"];
 
-/// Compiled query matcher implementing `grep_matcher::Matcher` so `grep-searcher`
-/// runs directly against our linear-time regex while skipping zero-length matches.
+/// Compiled query matcher implementing `grep_matcher::Matcher` on top of
+/// `grep-regex` (`line_terminator(Some(b'\n'))`), guaranteeing strictly linear
+/// SIMD-prefiltered matching that never crosses `\n` while skipping zero-length
+/// matches.
 #[derive(Clone)]
 pub struct QueryMatcher {
-    re: BytesRegex,
+    inner: RegexMatcher,
 }
 
 impl QueryMatcher {
+    fn build_matcher(expr: &str, case_sensitive: bool) -> Result<RegexMatcher, String> {
+        RegexMatcherBuilder::new()
+            .case_insensitive(!case_sensitive)
+            .unicode(true)
+            .multi_line(true)
+            .crlf(true)
+            .line_terminator(Some(b'\n'))
+            .build(expr)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn compile(
         query: &str,
         is_regex: bool,
@@ -28,22 +42,24 @@ impl QueryMatcher {
         whole_word: bool,
     ) -> Result<Self, String> {
         let expr = if is_regex {
+            // Validate the standalone expression first because both `grep-regex`
+            // (which wraps patterns in `(?:...)`) and our whole-word wrapper would
+            // otherwise mask unbalanced syntax such as `a)(b`.
+            BytesRegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .unicode(true)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .map_err(|e| e.to_string())?;
             query.to_string()
         } else {
             regex::escape(query)
         };
-        // Validate the standalone expression first so unbalanced syntax such as
-        // `a)(b` cannot be masked by the whole-word boundary wrapper.
-        let standalone = BytesRegexBuilder::new(&expr)
-            .case_insensitive(!case_sensitive)
-            .unicode(true)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let standalone = Self::build_matcher(&expr, case_sensitive)?;
 
         if !whole_word {
-            return Ok(Self { re: standalone });
+            return Ok(Self { inner: standalone });
         }
 
         // Ripgrep 14+ zero-width half-word assertions in Unicode UAX #18 mode
@@ -53,83 +69,25 @@ impl QueryMatcher {
         // separator-delimited words (`a,a,a`), combining marks (`cafe\u0301`),
         // CJK punctuation, emoji, and regex alternations (`foo|foobar`).
         let wrapped = format!(r"(?u:\b{{start-half}})(?:{expr})(?u:\b{{end-half}})");
-        let re = BytesRegexBuilder::new(&wrapped)
-            .case_insensitive(!case_sensitive)
-            .unicode(true)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self { re })
+        let inner = Self::build_matcher(&wrapped, case_sensitive)?;
+        Ok(Self { inner })
     }
 
-    /// Finds the next non-empty match within a single stripped line starting at
-    /// or after `at`, preserving full lookbehind context before `at`.
-    fn find_non_empty_in_line(&self, line: &[u8], at: usize) -> Option<(usize, usize)> {
+    /// Finds the next non-empty match starting at or after `at`. Because the
+    /// underlying `grep-regex` matcher excludes `\n` at the HIR/automaton level,
+    /// every match stays on a single line in strictly `O(N)` time.
+    fn find_non_empty(&self, haystack: &[u8], at: usize) -> Option<(usize, usize)> {
         let mut pos = at;
-        while pos <= line.len() {
-            let m = self.re.find_at(line, pos)?;
+        while pos <= haystack.len() {
+            let m = self.inner.find_at(haystack, pos).ok()??;
             if m.end() > m.start() {
                 return Some((m.start(), m.end()));
             }
-            if m.start() >= line.len() {
+            if m.start() >= haystack.len() {
                 break;
             }
-            let (_, w) = decode_rune(line, m.start());
+            let (_, w) = decode_rune(haystack, m.start());
             pos = m.start() + w.max(1);
-        }
-        None
-    }
-
-    /// Finds the next non-empty single-line match starting at or after `at` in
-    /// `haystack`, strictly guaranteeing the returned span never contains or
-    /// crosses `\n` (satisfying `grep_matcher::Matcher::line_terminator`).
-    fn find_non_empty_single_line(&self, haystack: &[u8], at: usize) -> Option<(usize, usize)> {
-        let mut pos = at;
-        while pos <= haystack.len() {
-            let m = self.re.find_at(haystack, pos)?;
-            let slice = &haystack[m.start()..m.end()];
-            if !slice.contains(&b'\n') {
-                if m.end() > m.start() {
-                    return Some((m.start(), m.end()));
-                }
-                if m.start() >= haystack.len() {
-                    break;
-                }
-                let (_, w) = decode_rune(haystack, m.start());
-                pos = m.start() + w.max(1);
-                continue;
-            }
-
-            // Match touched or crossed `\n` (e.g. `foo\s*`, `[^x]+`, `\s+foo`, `(?s)foo.bar`).
-            // Restrict to the single line containing `m.start()` (stripping trailing `\r`).
-            let line_start = haystack[..m.start()]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |i| i + 1);
-            let line_end = haystack[m.start()..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(haystack.len(), |i| m.start() + i);
-            let eff_end = if line_end > line_start && haystack[line_end - 1] == b'\r' {
-                line_end - 1
-            } else {
-                line_end
-            };
-
-            let rel_at = pos.max(line_start).saturating_sub(line_start);
-            if rel_at <= eff_end - line_start {
-                if let Some((s, e)) =
-                    self.find_non_empty_in_line(&haystack[line_start..eff_end], rel_at)
-                {
-                    return Some((line_start + s, line_start + e));
-                }
-            }
-
-            if line_end >= haystack.len() {
-                break;
-            }
-            pos = line_end + 1;
         }
         None
     }
@@ -140,7 +98,7 @@ impl QueryMatcher {
         let mut out = Vec::new();
         let mut pos = 0;
         while out.len() < max && pos <= line.len() {
-            let Some((s, e)) = self.find_non_empty_in_line(line, pos) else {
+            let Some((s, e)) = self.find_non_empty(line, pos) else {
                 break;
             };
             out.push((s, e));
@@ -156,7 +114,7 @@ impl GrepMatcher for QueryMatcher {
 
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, Self::Error> {
         Ok(self
-            .find_non_empty_single_line(haystack, at)
+            .find_non_empty(haystack, at)
             .map(|(s, e)| Match::new(s, e)))
     }
 
@@ -165,7 +123,7 @@ impl GrepMatcher for QueryMatcher {
     }
 
     fn line_terminator(&self) -> Option<LineTerminator> {
-        Some(LineTerminator::byte(b'\n'))
+        self.inner.line_terminator()
     }
 }
 

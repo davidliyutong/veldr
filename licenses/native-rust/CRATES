@@ -102,6 +102,7 @@ ghash 0.5.1
 ghash 0.6.0
 globset 0.4.22
 grep-matcher 0.1.10
+grep-regex 0.1.15
 grep-searcher 0.1.18
 group 0.14.0
 hashbrown 0.16.1
