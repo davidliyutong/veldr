@@ -4,6 +4,9 @@ members = [
     "crates/native-addon",
     "crates/net-hublink",
     "crates/net-rtc",
+    "crates/net-quic",
+    "crates/net-yamux",
+    "crates/net-splice",
 ]
 
 [workspace.package]

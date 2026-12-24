@@ -1,0 +1,5 @@
+windows_aarch64_msvc 0.52.6
+License: MIT OR Apache-2.0
+Authors: Microsoft
+Repository: https://github.com/microsoft/windows-rs
+No license text file was included in the published crate archive; see declared SPDX license above.
