@@ -387,7 +387,6 @@ pub fn openPty(cols: u16, rows: u16) ?struct { master: c_int, slave: c_int } {
         // Direct /dev/ptmx open: zero libutil dependency on glibc 2.17 and static musl.
         const master = c.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
         if (master < 0) return null;
-        errdefer _ = c.close(master);
 
         var unlock: c_int = 0;
         if (ioctlVal(master, c.T.IOCSPTLCK, @intFromPtr(&unlock)) != 0) {

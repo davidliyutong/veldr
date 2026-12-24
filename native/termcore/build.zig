@@ -101,10 +101,17 @@ fn createVtModule(
     ghostty_src: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    uucode_mod: *std.Build.Module,
+    uucode_tables: std.Build.LazyPath,
+    uucode_config: std.Build.LazyPath,
     unicode_tables: UnicodeTables,
     features: VtFeatures,
 ) *std.Build.Module {
+    const uucode_mod = b.dependency("uucode", .{
+        .target = target,
+        .optimize = optimize,
+        .tables_path = uucode_tables,
+        .build_config_path = uucode_config,
+    }).module("uucode");
     const general_options = b.addOptions();
     general_options.addOption(bool, "simd", false);
     general_options.addOption(bool, "wasm_shared", false);
@@ -186,11 +193,12 @@ fn addBinary(
     static_link: bool,
     ghostty_src: []const u8,
     sqlite_src: ?[]const u8,
-    uucode_mod: *std.Build.Module,
+    uucode_tables: std.Build.LazyPath,
+    uucode_config: std.Build.LazyPath,
     unicode_tables: UnicodeTables,
     features: VtFeatures,
 ) *std.Build.Step.Compile {
-    const vt_mod = createVtModule(b, ghostty_src, target, optimize, uucode_mod, unicode_tables, features);
+    const vt_mod = createVtModule(b, ghostty_src, target, optimize, uucode_tables, uucode_config, unicode_tables, features);
     const mod = b.createModule(.{
         .root_source_file = b.path(root_src),
         .target = target,
@@ -221,10 +229,6 @@ pub fn build(b: *std.Build) void {
     const uucode_tables = b.dependency("uucode", .{
         .build_config_path = uucode_config,
     }).namedLazyPath("tables.zig");
-    const uucode_mod = b.dependency("uucode", .{
-        .tables_path = uucode_tables,
-        .build_config_path = uucode_config,
-    }).module("uucode");
     const unicode_tables = UnicodeTables.init(b, ghostty_src, uucode_tables, uucode_config);
 
     const build_holder = only == .all or only == .@"pty-holder";
@@ -251,7 +255,8 @@ pub fn build(b: *std.Build) void {
                 static_host,
                 ghostty_src,
                 null,
-                uucode_mod,
+                uucode_tables,
+                uucode_config,
                 unicode_tables,
                 holder_features,
             ));
@@ -268,7 +273,8 @@ pub fn build(b: *std.Build) void {
                 static_host,
                 ghostty_src,
                 sql,
-                uucode_mod,
+                uucode_tables,
+                uucode_config,
                 unicode_tables,
                 core_features,
             ));
@@ -287,7 +293,8 @@ pub fn build(b: *std.Build) void {
                     p.static_link,
                     ghostty_src,
                     null,
-                    uucode_mod,
+                    uucode_tables,
+                    uucode_config,
                     unicode_tables,
                     holder_features,
                 ));
@@ -304,7 +311,8 @@ pub fn build(b: *std.Build) void {
                     p.static_link,
                     ghostty_src,
                     sql,
-                    uucode_mod,
+                    uucode_tables,
+                    uucode_config,
                     unicode_tables,
                     core_features,
                 ));
@@ -313,7 +321,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Run Zig unit tests for pty-holder and termcore");
-    const host_vt = createVtModule(b, ghostty_src, b.graph.host, .debug, uucode_mod, unicode_tables, core_features);
+    const host_vt = createVtModule(b, ghostty_src, b.graph.host, .debug, uucode_tables, uucode_config, unicode_tables, core_features);
 
     const holder_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/holder.zig"),

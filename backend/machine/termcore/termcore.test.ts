@@ -550,6 +550,41 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
       await conn.call('terminal.rm', { terminal: term.address });
       const list = await conn.call<{ terminals: Terminal[] }>('terminal.list');
       expect(list.terminals).toEqual([]);
+
+      // auto_rm (rm: true) exiting with >256 KiB unread output removes itself from terminal.list
+      // immediately while letting attached streams drain the full buffered output before Exit.
+      const autoTerm = await conn.call<Terminal>('terminal.run', {
+        argv: [
+          '/bin/sh',
+          '-c',
+          'sleep 0.15; awk "BEGIN{for(i=0;i<4500;i++) printf \\"%079d\\\\n\\", i}"; printf "AUTO_RM_DONE\\n"; exit 3',
+        ],
+        cwd: dirs.home,
+        size: { cols: 80, rows: 24 },
+        rm: true,
+      });
+      const { stream: autoStream } = await conn.attach({ terminal: autoTerm.address, cols: 80, rows: 24 });
+      // Wait for the terminal to exit and disappear from terminal.list BEFORE acking stream credit.
+      await waitFor(
+        async () => (await conn.call<{ terminals: Terminal[] }>('terminal.list')).terminals.length === 0,
+        5000,
+        'auto_rm terminal removed from list on exit',
+      );
+      let autoBytes = 0;
+      let autoTail = '';
+      const autoSig = AbortSignal.timeout(8000);
+      for (;;) {
+        const out = await autoStream.recv(autoSig);
+        if (out === null) break;
+        if ('data' in out) {
+          autoBytes += out.data.length;
+          autoTail = (autoTail + out.data.toString('utf8')).slice(-256);
+          autoStream.ack(out.data.length);
+        }
+      }
+      expect(autoBytes).toBeGreaterThan(WINDOW);
+      expect(autoTail).toContain('AUTO_RM_DONE');
+      expect(autoStream.exit()).toEqual({ reason: 'exited', exit_code: 3, signal: null });
     } finally {
       conn.close();
     }

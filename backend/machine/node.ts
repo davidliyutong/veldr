@@ -257,12 +257,18 @@ export async function runNode(o: NodeOptions): Promise<void> {
     // keeps standalone termcore running so active terminal viewers never disconnect.
     if (next.build !== me.build && agent) {
       const budgetMs = Math.min(Math.floor(t.takeoverWaitMs / 2), 3000);
+      const ac = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          agent.hc.close().catch((e) => log(`termcore: ${(e as Error).message}`)),
+          agent.hc.close(ac.signal).catch((e) => {
+            if (!ac.signal.aborted) log(`termcore: ${(e as Error).message}`);
+          }),
           new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, budgetMs);
+            timer = setTimeout(() => {
+              ac.abort(new Error('takeover detach timed out'));
+              resolve();
+            }, budgetMs);
             timer.unref?.();
           }),
         ]);

@@ -248,9 +248,10 @@ pub const Store = struct {
         _ = c.chmod(path_z.ptr, 0o600);
 
         var self: Store = .{ .alloc = alloc, .db = db, .path = path_z };
-        try self.execSqlRetryBusy("PRAGMA journal_mode=WAL;", 5000);
-        try self.execSql("PRAGMA synchronous=NORMAL;");
         try self.execSql("PRAGMA foreign_keys=ON;");
+        try self.execSql("PRAGMA synchronous=NORMAL;");
+        try self.execSql("PRAGMA auto_vacuum=INCREMENTAL;");
+        try self.execSqlRetryBusy("PRAGMA journal_mode=WAL;", 5000);
 
         if (sys.bufPrintZ(&side_buf, "{s}-wal", .{db_path})) |wal| _ = c.chmod(wal.ptr, 0o600) else |_| {}
         if (sys.bufPrintZ(&side_buf, "{s}-shm", .{db_path})) |shm| _ = c.chmod(shm.ptr, 0o600) else |_| {}
@@ -260,8 +261,6 @@ pub const Store = struct {
         const ver = try self.queryInt64("PRAGMA user_version;") orelse 0;
         if (ver > 1) return error.UnsupportedSchemaVersion;
         if (ver == 0) {
-            // Configure incremental auto-vacuum on fresh databases before creating tables.
-            _ = self.execSql("PRAGMA auto_vacuum=INCREMENTAL;") catch {};
             try self.execSql("BEGIN IMMEDIATE;");
             errdefer self.execSql("ROLLBACK;") catch {};
             const cur = try self.queryInt64("PRAGMA user_version;") orelse 0;
@@ -860,6 +859,8 @@ test "Store schema v1, watermark, docs CAS, terminals, recordTermination, saveRe
 
     var s = try Store.open(a, db_path);
     defer s.close();
+
+    try std.testing.expectEqual(@as(?i64, 2), try s.queryInt64("PRAGMA auto_vacuum;"));
 
     const cid = try s.getCoreId();
     defer a.free(cid);

@@ -257,7 +257,6 @@ pub const EventSubscription = struct {
                     self.inflight = next;
                     self.inflight_off = 0;
                 } else if (self.missed_pending) {
-                    self.missed_pending = false;
                     var w = json.Writer.init(self.alloc);
                     defer w.deinit();
                     w.beginObject() catch break;
@@ -276,6 +275,7 @@ pub const EventSubscription = struct {
                     w.newline() catch break;
                     self.inflight = w.toOwnedSlice() catch break;
                     self.inflight_off = 0;
+                    self.missed_pending = false;
                 } else {
                     break;
                 }
@@ -345,7 +345,11 @@ pub const EventBus = struct {
             self.max_bytes,
             self.heartbeat_ms,
         );
-        errdefer sub.destroy();
+        errdefer {
+            // Caller retains ownership of `filter` on error so no double-free or leak occurs.
+            sub.filter = .{};
+            sub.destroy();
+        }
         try self.subs.append(self.alloc, sub);
         return sub;
     }

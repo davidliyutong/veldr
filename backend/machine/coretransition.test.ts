@@ -2,13 +2,27 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, existsSync, mkdirSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { connect } from 'node:net';
 import { join, posix } from 'node:path';
 import { dirsFor, dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { env as brandEnv } from '#shared/lib/brand.ts';
+import { Fail } from '#shared/lib/fail.ts';
 import {
   CHAT_HOST_NAME,
+  HCCode,
   HIDDEN_LABEL,
   HIDDEN_CHAT_HOST,
   NodeOp,
@@ -29,11 +43,13 @@ import { dialNodeSocket, nodeSocket } from '#shared/host/nodedial.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '#shared/testdata/ptyHolder.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
+import type { Agent } from './agent.ts';
 import { TerminalCore } from './core.ts';
 import { serveHC } from './coreop.ts';
 import { holdNodeLease, withDrainedNodes } from './corelease.ts';
 import { confirmExit, migrateTerminalCore, type MigrateHooks, type MigrateOptions } from './coremigration.ts';
 import { runNode } from './node.ts';
+import { tryLock } from './sys/fs.ts';
 import { startToken } from './sys/proc.ts';
 import { InternalCore } from './termcore/backend.ts';
 import { newPersistedTerminal, TermcoreStore, termcoreDbPath } from './termcore/store.ts';
@@ -41,6 +57,33 @@ import { attachHolderV1, spawnHolderV1 } from './termcore/testdata/holderV1.ts';
 import { FakeCore } from './testdata/fakehc.ts';
 import { dialUnix, listenUnix } from './sockets.ts';
 import { until, withHome } from './testing.ts';
+
+async function callHC(tc: TerminalCore, header: Header): Promise<Reply> {
+  const [a, b] = duplexPair();
+  const cli = new Yamux(a, true);
+  const srv = new Yamux(b, false);
+  const task = (async () => {
+    const st = await srv.accept();
+    const reader = new Reader(st);
+    const h = await readLine<Header>(reader);
+    await serveHC({ stream: st, reader }, h, tc, AbortSignal.timeout(10_000));
+    reader.release();
+    closeStream(st);
+  })();
+  try {
+    const st = await cli.open();
+    const reader = new Reader(st);
+    await writeLine(st, header);
+    const rep = await readLine<Reply>(reader);
+    reader.release();
+    closeStream(st);
+    await task;
+    return rep;
+  } finally {
+    cli.close();
+    srv.close();
+  }
+}
 
 function isolatedCore() {
   const dirs = dirsOf(join(tempDir('/tmp/hct-'), '.state'));
@@ -612,33 +655,6 @@ if (process.platform !== 'win32')
       const sock = join(dirs.run, 'hc.sock');
       const dbPath = termcoreDbPath(dirs.base);
 
-      const callHC = async (tc: TerminalCore, header: Header): Promise<Reply> => {
-        const [a, b] = duplexPair();
-        const cli = new Yamux(a, true);
-        const srv = new Yamux(b, false);
-        const task = (async () => {
-          const st = await srv.accept();
-          const reader = new Reader(st);
-          const h = await readLine<Header>(reader);
-          await serveHC({ stream: st, reader }, h, tc, AbortSignal.timeout(10_000));
-          reader.release();
-          closeStream(st);
-        })();
-        try {
-          const st = await cli.open();
-          const reader = new Reader(st);
-          await writeLine(st, header);
-          const rep = await readLine<Reply>(reader);
-          reader.release();
-          closeStream(st);
-          await task;
-          return rep;
-        } finally {
-          cli.close();
-          srv.close();
-        }
-      };
-
       const dial = async () => {
         const s = connect(sock);
         s.on('error', () => {});
@@ -908,8 +924,9 @@ extended(
         }
       });
 
-      // Part 2: InternalCore.stop() throws 409 on occupied-unknown socket, and TerminalCore.stop()
-      // cleans up orphan pty-exec holders even when hc.sock is absent and pty/ is empty.
+      // Part 2: TerminalCore.stop(), serveHC(stop), and InternalCore.stop() all reject with 409
+      // on an occupied-unknown socket even when hasHolders() is false; TerminalCore.stop() also
+      // cleans up orphan pty-exec holders when hc.sock is absent and pty/ is empty.
       const dirs2 = dirsOf(posix.join(tmp, 's2'));
       makeDirs(dirs2);
       const tc2 = new TerminalCore('it', dirs2, { ptyHolderBin: holderBin, termcoreBin: coreBin });
@@ -923,7 +940,20 @@ extended(
         })
       ).server;
       try {
+        expect(await tc2.internal.hasHolders()).toBe(false);
         await expect(tc2.internal.stop()).rejects.toThrow(/occupied/);
+        let stopErr: unknown;
+        try {
+          await tc2.stop();
+        } catch (e) {
+          stopErr = e;
+        }
+        expect(stopErr).toBeInstanceOf(Fail);
+        expect((stopErr as Fail).code).toBe(HCCode.StopFailed);
+        expect((stopErr as Fail).status).toBe(409);
+        const stopReply = await callHC(tc2, { op: Op.HC, action: 'stop' });
+        expect(stopReply.ok).toBe(false);
+        expect(stopReply.code).toBe(HCCode.StopFailed);
       } finally {
         for (const s of badSockets) s.destroy();
         await new Promise<void>((r) => badServer.close(() => r()));
@@ -957,6 +987,183 @@ extended(
         'orphan pty-exec child ended',
         5000,
       );
+
+      // Part 3: Cross-build takenOver() timeout aborts agent.hc.close(signal) BEFORE releasing
+      // node.lock so a late-unblocking serialized() op on the outgoing node never SIGTERMs the
+      // successor node's live termcore.
+      await withHome(async () => {
+        const dirs = dirsFor('');
+        const nSock = nodeSocket(dirs.run);
+        const b1: NodeInfo = { build: 'build-old-timeout', version: '1.0.0', exe_time: 1, pid: process.pid };
+        const b2: NodeInfo = { build: 'build-new-timeout', version: '2.0.0', exe_time: 2, pid: process.pid };
+        const ac1 = new AbortController();
+        const ac2 = new AbortController();
+        let agent1: Agent | undefined;
+        let releaseBlocked: (() => void) | undefined;
+        const n1 = runNode({
+          instance: '',
+          logger: discard,
+          features: [],
+          timing: { idleMs: 300, takeoverWaitMs: 600, drainMaxMs: 5000, buildCheckMs: 60_000 },
+          me: b1,
+          signal: ac1.signal,
+          onAgent: (a) => (agent1 = a),
+        });
+        let n2: Promise<void> | undefined;
+        let s1: NodeSession | undefined;
+        let s2: NodeSession | undefined;
+        try {
+          await until(() => existsSync(nSock) && agent1 !== undefined, 'node 1 ready for timeout test');
+          const d1 = await dialNodeSocket(nSock, { op: NodeOp.Serve });
+          s1 = new NodeSession(d1.conn, () => d1.conn.destroy());
+          const r1 = await s1.request({ op: Op.HC, action: 'ensure' });
+          expect([r1.ok, r1.hc?.kind, r1.hc_action]).toEqual([true, 'internal', 'start']);
+          const core1Pid = JSON.parse(readFileSync(posix.join(dirs.run, 'termcore.meta'), 'utf8')).pid;
+
+          // Hold agent1.hc.serialized() past takenOver()'s budgetMs (300ms) while keeping
+          // s1 open so node 1 stays alive draining after releasing node.lock.
+          const blockedStarted = new Promise<void>((res) => {
+            void agent1!.hc.serialized(async () => {
+              res();
+              await new Promise<void>((done) => (releaseBlocked = done));
+            });
+          });
+          await blockedStarted;
+
+          n2 = runNode({
+            instance: '',
+            logger: discard,
+            features: [],
+            timing: { idleMs: 300, takeoverWaitMs: 5000, drainMaxMs: 5000, buildCheckMs: 60_000 },
+            me: b2,
+            takeover: true,
+            signal: ac2.signal,
+          });
+          await until(async () => {
+            try {
+              const d = await dialNodeSocket(nSock, { op: NodeOp.Serve });
+              const build = d.node?.build;
+              d.conn.destroy();
+              return build === 'build-new-timeout';
+            } catch {
+              return false;
+            }
+          }, 'node 2 serving after node 1 detach timeout');
+
+          // Node 2 spawns a brand-new standalone termcore (restart replaces core1Pid).
+          const d2 = await dialNodeSocket(nSock, { op: NodeOp.Serve });
+          s2 = new NodeSession(d2.conn, () => d2.conn.destroy());
+          const r2 = await s2.request({ op: Op.HC, action: 'ensure', restart: true });
+          expect([r2.ok, r2.hc?.kind, r2.hc_action]).toEqual([true, 'internal', 'restart']);
+          const core2Pid = JSON.parse(readFileSync(posix.join(dirs.run, 'termcore.meta'), 'utf8')).pid;
+          expect(core2Pid).not.toBe(core1Pid);
+
+          // Now unblock node 1's queued hc.serialized() work: the cancelled agent1.hc.close()
+          // must NOT SIGTERM node 2's live core2Pid.
+          releaseBlocked?.();
+          releaseBlocked = undefined;
+          await Bun.sleep(200);
+          expect(() => process.kill(core2Pid, 0)).not.toThrow();
+          expect(JSON.parse(readFileSync(posix.join(dirs.run, 'termcore.meta'), 'utf8')).pid).toBe(core2Pid);
+
+          const stopped = await s2.request({ op: Op.HC, action: 'stop' });
+          expect(stopped.ok).toBe(true);
+        } finally {
+          releaseBlocked?.();
+          s1?.close();
+          s2?.close();
+          ac1.abort();
+          ac2.abort();
+          await n1.catch(() => {});
+          await n2?.catch(() => {});
+        }
+      });
+
+      // Part 4: Gen-2 legacy-ts node keeping its PID alive while detaching hc.sock + termcore.lock.
+      // InternalCore.stop() waits for BOTH hc.sock closure AND termcore.lock release, then runs
+      // --stop-all promptly without timing out for STOP_WAIT_MS.
+      const dirs3 = dirsOf(posix.join(tmp, 's3'));
+      makeDirs(dirs3);
+      const tc3 = new TerminalCore('it', dirs3, { ptyHolderBin: holderBin, termcoreBin: coreBin });
+      mkdirSync(tc3.internal.ptyDir, { recursive: true, mode: 0o700 });
+      const legacyHolderSock = posix.join(tc3.internal.ptyDir, 't1.sock');
+      const legacyHolder = await spawnHolderV1(holderBin, {
+        sockPath: legacyHolderSock,
+        argv: ['/bin/sleep', '30'],
+        cols: 80,
+        rows: 24,
+        cwd: dirs3.home,
+        terminal: true,
+      });
+      const legacyHolderPid = legacyHolder.info.pid;
+      legacyHolder.disconnect();
+
+      let lockFd: number | undefined = openSync(tc3.internal.lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+      expect(tryLock(lockFd)).toBe(true);
+      const legacySockets = new Set<import('node:net').Socket>();
+      const legacyServer = (
+        await listenUnix(tc3.socket, (s) => {
+          legacySockets.add(s);
+          s.on('close', () => legacySockets.delete(s));
+          s.on('error', () => {});
+          const r = new Reader(s);
+          void r
+            .line(1 << 20)
+            .then(() => {
+              s.write(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 0,
+                  result: { generation: 1, version: 'internal-0.9.0', framed: true, core: { id: 'gen2-legacy', name: 'internal' } },
+                }) + '\n',
+              );
+            })
+            .catch(() => s.destroy());
+        })
+      ).server;
+      let serverClosed = false;
+      const closeLegacyServer = async () => {
+        if (serverClosed) return;
+        serverClosed = true;
+        for (const s of legacySockets) s.destroy();
+        await new Promise<void>((r) => legacyServer.close(() => r()));
+        rmSync(tc3.socket, { force: true });
+      };
+      try {
+        let stopResolved = false;
+        const t0 = Date.now();
+        const stopPromise = tc3.stop().then((v) => {
+          stopResolved = true;
+          return v;
+        });
+        await Bun.sleep(80);
+        // Unlink hc.sock first while STILL holding termcore.lock (PID stays alive): stop must wait.
+        await closeLegacyServer();
+        await Bun.sleep(100);
+        expect(stopResolved).toBe(false);
+
+        // Now release termcore.lock (PID still alive!): stop completes promptly and kills holders.
+        closeSync(lockFd);
+        lockFd = undefined;
+        expect(await stopPromise).toBe(true);
+        expect(Date.now() - t0).toBeLessThan(5000);
+        await until(() => !existsSync(legacyHolderSock), 'legacy-ts holder socket removed', 5000);
+        await until(
+          () => {
+            try {
+              process.kill(legacyHolderPid, 0);
+              return false;
+            } catch {
+              return true;
+            }
+          },
+          'legacy-ts holder child ended',
+          5000,
+        );
+      } finally {
+        await closeLegacyServer();
+        if (lockFd !== undefined) closeSync(lockFd);
+      }
     } finally {
       if (origHolderEnv === undefined) delete process.env[holderEnv];
       else process.env[holderEnv] = origHolderEnv;
@@ -965,5 +1172,145 @@ extended(
       rmSync(tmp, { recursive: true, force: true });
     }
   },
-  HOLDER_BUILD_TIMEOUT_MS + 30_000,
+  HOLDER_BUILD_TIMEOUT_MS + 40_000,
 );
+
+test('TerminalCore.stop() and serveHC(stop) reject with 409 on occupied-unknown hc.sock when hasHolders() is false', async () => {
+  const core = isolatedCore();
+  const sockets = new Set<import('node:net').Socket>();
+  const { server } = await listenUnix(core.socket, (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
+    s.write('not-json\n');
+    s.end();
+  });
+  try {
+    expect(await core.internal.hasHolders()).toBe(false);
+    let err: unknown;
+    try {
+      await core.stop();
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(Fail);
+    expect((err as Fail).code).toBe(HCCode.StopFailed);
+    expect((err as Fail).status).toBe(409);
+
+    const rep = await callHC(core, { op: Op.HC, action: 'stop' });
+    expect(rep.ok).toBe(false);
+    expect(rep.code).toBe(HCCode.StopFailed);
+    expect(rep.error).toMatch(/occupied/);
+  } finally {
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(core.socket, { force: true });
+  }
+});
+
+test('TerminalCore.close(signal) and InternalCore.detach(signal) never SIGTERM after abort', async () => {
+  const core = isolatedCore();
+
+  // 1. Aborting while queued behind core.serialized() skips internal.detach() completely.
+  let releaseBlocker!: () => void;
+  let blockerEntered!: () => void;
+  const entered = new Promise<void>((r) => (blockerEntered = r));
+  const blocker = core.serialized(async () => {
+    blockerEntered();
+    await new Promise<void>((r) => (releaseBlocker = r));
+  });
+  await entered;
+  let detachCalls = 0;
+  const origDetach = core.internal.detach.bind(core.internal);
+  core.internal.detach = async (sig) => {
+    detachCalls++;
+    return origDetach(sig);
+  };
+  const ac1 = new AbortController();
+  const closing = core.close(ac1.signal);
+  ac1.abort(new Error('budget elapsed'));
+  releaseBlocker();
+  await blocker;
+  await closing;
+  expect(detachCalls).toBe(0);
+  core.internal.detach = origDetach;
+
+  // 2. Aborting mid-probeCoreTakeover does not fall through to signalling trackedPid.
+  const ac2 = new AbortController();
+  const stalledSockets = new Set<import('node:net').Socket>();
+  const { server } = await listenUnix(core.socket, (s) => {
+    stalledSockets.add(s);
+    s.on('close', () => stalledSockets.delete(s));
+    ac2.abort(new Error('probe aborted'));
+  });
+  const internals = core.internal as unknown as { daemonPid: number | null; daemonStartToken: string | null };
+  internals.daemonPid = process.pid;
+  internals.daemonStartToken = startToken(process.pid);
+  const kills: Array<[number, string | number | undefined]> = [];
+  const origKill = process.kill;
+  process.kill = ((pid: number, sig?: string | number) => {
+    kills.push([pid, sig]);
+    return true;
+  }) as typeof process.kill;
+  try {
+    await core.internal.detach(ac2.signal);
+    expect(kills).toEqual([]);
+  } finally {
+    process.kill = origKill;
+    internals.daemonPid = null;
+    internals.daemonStartToken = null;
+    for (const s of stalledSockets) s.destroy();
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(core.socket, { force: true });
+  }
+});
+
+test('InternalCore.stop() on Gen-2 legacy-ts completes promptly when live PID unlinks hc.sock and releases termcore.lock', async () => {
+  const core = isolatedCore();
+  let lockFd: number | undefined = openSync(core.internal.lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  expect(tryLock(lockFd)).toBe(true);
+  const sockets = new Set<import('node:net').Socket>();
+  const { server } = await listenUnix(core.socket, (s) => {
+    sockets.add(s);
+    s.on('error', () => {});
+    s.on('close', () => sockets.delete(s));
+    const r = new Reader(s);
+    void r
+      .line(1 << 20)
+      .then(() => {
+        s.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 0,
+            result: { generation: 1, version: 'internal-0.9.0', framed: true, core: { id: 'gen2-live', name: 'internal' } },
+          }) + '\n',
+        );
+      })
+      .catch(() => s.destroy());
+  });
+  let serverClosed = false;
+  const closeServer = async () => {
+    if (serverClosed) return;
+    serverClosed = true;
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(core.socket, { force: true });
+  };
+  try {
+    const state = await core.takeoverState();
+    expect(state.phase).toBe('adopted-internal');
+    if (state.phase !== 'adopted-internal') return;
+    expect(state.pid).toBe(process.pid);
+    expect(await core.internal.inspectRunning(state)).toBe('legacy-ts');
+
+    // Simulate Gen-2 detaching hc.sock + releasing termcore.lock while its Bun node PID stays alive.
+    await closeServer();
+    closeSync(lockFd);
+    lockFd = undefined;
+
+    await core.internal.stop(undefined, state);
+    expect(existsSync(core.socket)).toBe(false);
+  } finally {
+    await closeServer();
+    if (lockFd !== undefined) closeSync(lockFd);
+  }
+});

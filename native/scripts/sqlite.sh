@@ -44,6 +44,6 @@ if [[ ! -f "$src/sqlite3.c" || ! -f "$src/sqlite3.h" ]]; then
   stage="$tmp/$ver"
   mv "$top" "$stage"
   # Publish atomically so concurrent builds race safely.
-  mv "$stage" "$src" 2>"$tmp/error" || [[ -f "$src/sqlite3.c" ]] || { cat "$tmp/error" >&2; exit 1; }
+  mv "$stage" "$dir/" 2>"$tmp/error" || [[ -f "$src/sqlite3.c" ]] || { cat "$tmp/error" >&2; exit 1; }
 fi
 if command -v cygpath >/dev/null 2>&1; then cygpath -m "$src"; else echo "$src"; fi

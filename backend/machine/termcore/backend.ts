@@ -118,12 +118,41 @@ function devInoOf(socketId: string | null): string | null {
   return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
 }
 
+async function socketGoneOrRefused(socketPath: string, beforeDevIno: string | null): Promise<boolean> {
+  const st = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
+  // Socket gone or already replaced by a successor daemon.
+  if (!st) return true;
+  if (beforeDevIno !== null && `${st.dev}/${st.ino}` !== beforeDevIno) return true;
+  // If the exiting daemon died leaving a stale refused socket of the same inode,
+  // prepareCoreSocket will unlink it safely; do not hang for STOP_WAIT_MS.
+  return await probeRefusedOrGone(socketPath);
+}
+
+function lockReleased(lockPath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(lockPath, constants.O_RDWR | constants.O_NOFOLLOW);
+    return tryLock(fd);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 async function waitDaemonExit(
   pid: number,
   token: string | null,
   socketPath: string,
   beforeSocketId: string | null,
   signal?: AbortSignal,
+  legacyLockPath?: string,
 ): Promise<void> {
   const timeout = AbortSignal.timeout(STOP_WAIT_MS);
   const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -136,13 +165,11 @@ async function waitDaemonExit(
     }
     if (!exited && !pidAlive(pid)) exited = true;
     if (exited) {
-      const st = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
-      // Socket gone or already replaced by a successor daemon.
-      if (!st) return;
-      if (beforeDevIno !== null && `${st.dev}/${st.ino}` !== beforeDevIno) return;
-      // If the exiting daemon died leaving a stale refused socket of the same inode,
-      // prepareCoreSocket will unlink it safely; do not hang for STOP_WAIT_MS.
-      if (await probeRefusedOrGone(socketPath)) return;
+      if (await socketGoneOrRefused(socketPath, beforeDevIno)) return;
+    } else if (legacyLockPath !== undefined) {
+      // Generation-2 in-node TS server detaches hc.sock and releases termcore.lock
+      // while the Bun node process stays alive draining hub sessions.
+      if ((await socketGoneOrRefused(socketPath, beforeDevIno)) && lockReleased(legacyLockPath)) return;
     }
     sig.throwIfAborted();
     await waitMs(25, sig);
@@ -382,6 +409,7 @@ export class InternalCore {
       }
       if (rel === 'mismatch-standalone' || (rel === 'match' && forceRestart)) {
         await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
+        signal?.throwIfAborted();
         await this.start(signal);
         return 'restart';
       }
@@ -400,6 +428,7 @@ export class InternalCore {
    * `pty-holder`s (both C11 v1 and Zig v1). Acquires `<run>/termcore.lock`
    * and hands the open locked FD atomically to `termcore --lock-fd 3`. */
   async start(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     if (this.running) return;
     makeRun(this.o.dirs.run);
     const lockFd = await this.acquireLock(signal);
@@ -564,22 +593,23 @@ export class InternalCore {
   /** Restarts the standalone termcore daemon; terminals keep running and are adopted again. */
   async restart(signal?: AbortSignal): Promise<void> {
     await this.detach(signal);
+    signal?.throwIfAborted();
     await this.start(signal);
   }
 
   /** Stops the standalone termcore daemon and ends every terminal (including
    * any orphan pty-holders when termcore is not running). */
-  async stop(signal?: AbortSignal): Promise<void> {
+  async stop(signal?: AbortSignal, initialState?: CoreTakeoverState): Promise<void> {
     this.daemonPid = null;
     this.daemonStartToken = null;
-    const state = await probeCoreTakeover(this.o.socket, { signal });
+    const state = initialState ?? (await probeCoreTakeover(this.o.socket, { signal }));
     if (state.phase === 'adopted-internal') {
       const rel = await this.inspectRunning(state);
       let fellBackToStopAll = false;
       if (rel === 'legacy-ts') {
-        // Generation-2 in-node TS server has no core.stop RPC; wait for it to close hc.sock
-        // (e.g. after stopNodes()) then clean up remaining holders with --stop-all.
-        await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal);
+        // Generation-2 in-node TS server has no core.stop RPC and may keep its
+        // Bun node alive draining hub sessions after detaching hc.sock + termcore.lock.
+        await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal, this.lockPath);
         fellBackToStopAll = true;
       } else {
         try {
@@ -601,7 +631,14 @@ export class InternalCore {
           const isUnsupported = err instanceof HCError && (err.kind === 'unsupported' || err.code === -32601);
           const isGone = code === 'ENOENT' || code === 'ECONNREFUSED';
           if (isUnsupported || isGone) {
-            await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal);
+            await waitDaemonExit(
+              state.pid,
+              state.startToken,
+              this.o.socket,
+              state.socketId,
+              signal,
+              isUnsupported ? this.lockPath : undefined,
+            );
             fellBackToStopAll = true;
           } else {
             throw err;
@@ -672,13 +709,15 @@ export class InternalCore {
    * (clean `SIGTERM`, closing `hc.sock` and releasing `termcore.lock`, leaving
    * every `pty-holder` alive for the successor core to adopt). */
   async detach(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return;
     const trackedPid = this.daemonPid;
     const trackedToken = this.daemonStartToken;
-    this.daemonPid = null;
-    this.daemonStartToken = null;
 
     const meta = this.readMeta();
     const state = await probeCoreTakeover(this.o.socket, { signal }).catch(() => null);
+    if (signal?.aborted) return;
+    this.daemonPid = null;
+    this.daemonStartToken = null;
     if (state?.phase === 'adopted-internal' && meta) {
       const [sockDev = '', sockIno = ''] = state.socketId.split('/');
       const matchesMeta =
@@ -698,6 +737,7 @@ export class InternalCore {
   }
 
   private async detachVerified(pid: number, token: string | null, socketId: string | null, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return;
     if (this.daemonPid === pid) {
       this.daemonPid = null;
       this.daemonStartToken = null;
@@ -709,6 +749,7 @@ export class InternalCore {
         return;
       }
     }
+    if (signal?.aborted) return;
     try {
       process.kill(pid, 'SIGTERM');
     } catch (e) {

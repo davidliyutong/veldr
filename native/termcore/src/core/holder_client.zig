@@ -166,6 +166,9 @@ pub const HolderConn = struct {
                 self.failWith("listener changed");
                 return;
             }
+        } else if (!sys.verifyPeerUid(self.fd)) {
+            self.failWith("peer uid mismatch");
+            return;
         }
         self.phase = .await_hello;
     }

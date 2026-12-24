@@ -401,8 +401,9 @@ pub const StatusTracker = struct {
                     }
                 }
             } else {
-                const new_status = parsed.status.?;
+                var new_status = parsed.status.?;
                 parsed.status = null;
+                errdefer new_status.deinit(self.alloc);
                 if (self.records.getPtr(scope)) |existing| {
                     existing.deinit(self.alloc);
                     existing.* = new_status;

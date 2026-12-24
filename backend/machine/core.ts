@@ -13,10 +13,11 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 import { LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';
 import { SLUG } from '#shared/lib/brand.ts';
+import { Fail } from '#shared/lib/fail.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import * as hostid from '#shared/host/hostid.ts';
 import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
-import type { CoreChoice, CoreKind, HCStatus } from '#shared/proto/agentproto/index.ts';
+import { HCCode, type CoreChoice, type CoreKind, type HCStatus } from '#shared/proto/agentproto/index.ts';
 import { coreKindOf, probe, type Hello } from '#shared/proto/hc/index.ts';
 import type { Carried } from './exefile.ts';
 import { HerdrCore } from './herdrcore.ts';
@@ -204,18 +205,29 @@ export class TerminalCore {
     // Acts on what the run directory holds: only the user's own (a command
     // line's stop has not been through a node's checks).
     makeRun(this.dirs.run);
-    const now = await this.running(signal);
-    if (now === 'herdr-core') {
-      // This is an explicit stop. A broken layout must not prevent an
-      // administrator from shutting down a running legacy core.
-      await this.carryOver(signal).catch((e) => this.logger(`termcore: carry over herdr-core's layout: ${(e as Error).message}`));
-      signal?.throwIfAborted();
-      await this.herdr.stop(signal);
-      return true;
+    const state = await this.takeoverState(signal);
+    switch (state.phase) {
+      case 'adopted-legacy':
+        // This is an explicit stop. A broken layout must not prevent an
+        // administrator from shutting down a running legacy core.
+        await this.carryOver(signal).catch((e) => this.logger(`termcore: carry over herdr-core's layout: ${(e as Error).message}`));
+        signal?.throwIfAborted();
+        await this.herdr.stop(signal);
+        return true;
+      case 'absent':
+        if (!state.hasHolders) return false;
+        await this.internal.stop(signal, state);
+        return true;
+      case 'occupied-unknown':
+        throw new Fail(HCCode.StopFailed, 409, `terminal core socket is occupied (${state.reason})`);
+      case 'adopted-internal':
+        await this.internal.stop(signal, state);
+        return true;
+      default: {
+        const _exhaustive: never = state;
+        return _exhaustive;
+      }
     }
-    if (now === null && !(await this.internal.hasHolders())) return false;
-    await this.internal.stop(signal);
-    return true;
   }
 
   /** Before herdr-core stops for good: its layout document goes to the
@@ -253,7 +265,11 @@ export class TerminalCore {
 
   /** Lets go of the node's own core without ending its terminals (the node
    * ends or hands over). Serialized against in-flight ensure/start/stop. */
-  async close(): Promise<void> {
-    await this.serialized(() => this.internal.detach());
+  async close(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return;
+    await this.serialized(async () => {
+      if (signal?.aborted) return;
+      await this.internal.detach(signal);
+    });
   }
 }

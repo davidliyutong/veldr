@@ -219,6 +219,7 @@ const ManagedTerminal = struct {
 };
 
 const PendingRun = struct {
+    id: u64,
     client_id: u64,
     req_id_json: []u8,
     address: []u8,
@@ -281,6 +282,7 @@ const PendingStop = struct {
 };
 
 const PendingExec = struct {
+    id: u64,
     client_id: u64,
     req_id_json: []u8,
     sock_path: []u8,
@@ -347,11 +349,13 @@ pub const Server = struct {
     meta_written: bool = false,
 
     terminals: std.StringArrayHashMapUnmanaged(*ManagedTerminal) = .empty,
+    draining: std.ArrayList(*ManagedTerminal) = .empty,
     clients: std.ArrayList(*wire.HcClient) = .empty,
     next_client_id: u64 = 1,
     bus: events_mod.EventBus = undefined,
 
     pending_runs: std.ArrayList(*PendingRun) = .empty,
+    next_run_id: u64 = 1,
     pending_attaches: std.ArrayList(*PendingAttach) = .empty,
     pending_stops: std.ArrayList(*PendingStop) = .empty,
     pending_execs: std.ArrayList(*PendingExec) = .empty,
@@ -508,6 +512,10 @@ pub const Server = struct {
             term.destroy();
         }
         self.terminals.deinit(self.alloc);
+        for (self.draining.items) |term| {
+            term.destroy();
+        }
+        self.draining.deinit(self.alloc);
         self.bus.deinit();
 
         if (self.store) |*st| {
@@ -642,19 +650,40 @@ pub const Server = struct {
         const meta_path = self.cfg.meta_path orelse return;
         var dst_buf: [sys.PATH_MAX]u8 = undefined;
         const dst_z = sys.bufPrintZ(&dst_buf, "{s}", .{meta_path}) catch return;
-        // Remove only if both our pid and socket_ino are still recorded inside it.
+        // Open with O_NOFOLLOW and verify regular file owned by current UID before reading/unlinking.
+        const fd = c.open(dst_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
+        if (fd < 0) {
+            self.meta_written = false;
+            return;
+        }
+        defer _ = c.close(fd);
+        var st: sys.Stat = undefined;
+        if (!sys.fstatFd(fd, &st) or !sys.isRegMode(st.mode) or st.uid != c.geteuid()) {
+            self.meta_written = false;
+            return;
+        }
         var buf: [2048]u8 = undefined;
-        if (sys.readFileSmall(dst_z, &buf)) |raw| {
-            var pid_buf: [32]u8 = undefined;
-            var ino_buf: [48]u8 = undefined;
-            const pid_needle = std.fmt.bufPrint(&pid_buf, "\"pid\":{d},", .{c.getpid()}) catch "";
-            const ino_needle = std.fmt.bufPrint(&ino_buf, "\"socket_ino\":\"{d}\"", .{self.sock_ino}) catch "";
-            if (pid_needle.len > 0 and ino_needle.len > 0 and
-                std.mem.indexOf(u8, raw, pid_needle) != null and
-                std.mem.indexOf(u8, raw, ino_needle) != null)
-            {
-                _ = c.unlink(dst_z.ptr);
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = c.read(fd, buf[total..].ptr, buf.len - total);
+            if (n < 0) {
+                if (sys.getErrno() == sys.errInt(.INTR)) continue;
+                self.meta_written = false;
+                return;
             }
+            if (n == 0) break;
+            total += @intCast(n);
+        }
+        const raw = buf[0..total];
+        var pid_buf: [32]u8 = undefined;
+        var ino_buf: [48]u8 = undefined;
+        const pid_needle = std.fmt.bufPrint(&pid_buf, "\"pid\":{d},", .{c.getpid()}) catch "";
+        const ino_needle = std.fmt.bufPrint(&ino_buf, "\"socket_ino\":\"{d}\"", .{self.sock_ino}) catch "";
+        if (pid_needle.len > 0 and ino_needle.len > 0 and
+            std.mem.indexOf(u8, raw, pid_needle) != null and
+            std.mem.indexOf(u8, raw, ino_needle) != null)
+        {
+            _ = c.unlink(dst_z.ptr);
         }
         self.meta_written = false;
     }
@@ -833,8 +862,10 @@ pub const Server = struct {
             if (should_respawn) {
                 if (self.respawnKeptSync(row)) |term| {
                     try self.terminals.put(self.alloc, try self.alloc.dupe(u8, addr), term);
-                    try live_addrs.put(self.alloc, term.meta.address, {});
-                    st.saveReplacement(&term.meta) catch {};
+                    if (std.mem.eql(u8, term.meta.state, "live") and term.holder != null) {
+                        try live_addrs.put(self.alloc, term.meta.address, {});
+                        st.saveReplacement(&term.meta) catch {};
+                    }
                     continue;
                 } else |_| {}
                 if (self.deferIfOccupied(socket, row, null)) continue;
@@ -880,10 +911,11 @@ pub const Server = struct {
         }
         const cwd = if (cwd_ok) row.cwd else self.cfg.home;
         const argv_owned = try proc.defaultShell(self.alloc, self.cfg.home);
-        errdefer {
+        var argv_transferred = false;
+        errdefer if (!argv_transferred) {
             for (argv_owned) |s| self.alloc.free(s);
             self.alloc.free(argv_owned);
-        }
+        };
         const argv_slices = try self.alloc.alloc([]const u8, argv_owned.len);
         defer self.alloc.free(argv_slices);
         for (argv_owned, 0..) |s, i| argv_slices[i] = s;
@@ -991,21 +1023,27 @@ pub const Server = struct {
         if (conn.phase != .ready) return error.ClosedBeforeHello;
 
         var meta = try row.clone(self.alloc);
-        errdefer meta.deinit(self.alloc);
+        var meta_transferred = false;
+        errdefer if (!meta_transferred) meta.deinit(self.alloc);
         meta.restored_shell = true;
+        const new_title = try self.alloc.dupe(u8, "");
         self.alloc.free(meta.title);
-        meta.title = try self.alloc.dupe(u8, "");
+        meta.title = new_title;
+        const new_sock = try self.alloc.dupe(u8, sock_path);
         if (meta.sock_path) |old| self.alloc.free(old);
-        meta.sock_path = try self.alloc.dupe(u8, sock_path);
+        meta.sock_path = new_sock;
+        const new_state = try self.alloc.dupe(u8, "live");
         self.alloc.free(meta.state);
-        meta.state = try self.alloc.dupe(u8, "live");
+        meta.state = new_state;
+        const new_cwd = try self.alloc.dupe(u8, cwd);
+        self.alloc.free(meta.cwd);
+        meta.cwd = new_cwd;
         if (meta.argv) |old| {
             for (old) |s| self.alloc.free(s);
             self.alloc.free(old);
         }
         meta.argv = argv_owned;
-        self.alloc.free(meta.cwd);
-        meta.cwd = try self.alloc.dupe(u8, cwd);
+        argv_transferred = true;
         meta.cols = conn.info.cols;
         meta.rows = conn.info.rows;
         meta.pid = conn.info.pid;
@@ -1017,8 +1055,11 @@ pub const Server = struct {
         meta.signal = null;
 
         const term = try ManagedTerminal.create(self.alloc, meta, false);
+        meta_transferred = true;
         self.bindHolder(term, conn);
-        term.foreground = proc.resolveForeground(self.alloc, term.meta.pid, cwd, term.meta.argv) catch null;
+        if (std.mem.eql(u8, term.meta.state, "live") and term.holder != null) {
+            term.foreground = proc.resolveForeground(self.alloc, term.meta.pid, cwd, term.meta.argv) catch null;
+        }
         return term;
     }
 
@@ -1323,11 +1364,26 @@ pub const Server = struct {
         self.releaseDrained(term);
     }
 
+    fn findTerminalOrDraining(self: *Server, addr: []const u8) ?*ManagedTerminal {
+        if (self.terminals.get(addr)) |t| return t;
+        for (self.draining.items) |t| {
+            if (std.mem.eql(u8, t.meta.address, addr)) return t;
+        }
+        return null;
+    }
+
     fn releaseDrained(self: *Server, term: *ManagedTerminal) void {
         if (term.streams.items.len > 0 or !std.mem.eql(u8, term.meta.state, "finished")) return;
         term.output.invalidate();
         const still_registered = if (self.terminals.get(term.meta.address)) |t| t == term else false;
         if (!still_registered) {
+            for (self.draining.items, 0..) |item, idx| {
+                if (item == term) {
+                    _ = self.draining.swapRemove(idx);
+                    term.destroy();
+                    return;
+                }
+            }
             term.vt.disposeGrid();
         } else if (!term.auto_rm) {
             term.vt.retire() catch {};
@@ -1395,23 +1451,17 @@ pub const Server = struct {
             if (saved) {
                 if (term.meta.sock_path) |sp| hc.removeExitFileForSock(sp);
             }
-            // Remove from map; if streams still draining keep alive until drained? In TS streams hold ref to vt/output,
-            // so if streams.len == 0 destroy immediately, else keep until streams detach.
+            if (self.terminals.fetchSwapRemove(term.meta.address)) |kv| {
+                self.alloc.free(kv.key);
+            }
             if (term.streams.items.len == 0) {
-                if (self.terminals.fetchSwapRemove(term.meta.address)) |kv| {
-                    self.alloc.free(kv.key);
-                    kv.value.destroy();
-                }
+                term.destroy();
             } else {
-                // Streams are still draining exit; mark finished and remove once drained or right now?
-                // Keep in map only until streams drain would expose it to terminal.list; instead disconnect streams now if autoRm?
-                // Wait: in TS `this.terminals.delete(address)` happens immediately; in Zig streams already wrote Close or wait on exit_deadline.
-                // Let's flush synchronously once; if still draining, disconnect immediately so we never leak `term`.
-                self.disconnectAllStreams(term, exit);
-                if (self.terminals.fetchSwapRemove(term.meta.address)) |kv| {
-                    self.alloc.free(kv.key);
-                    kv.value.destroy();
-                }
+                // Keep unregistered auto_rm terminal alive until attached streams finish draining.
+                self.draining.append(self.alloc, term) catch {
+                    self.disconnectAllStreams(term, exit);
+                    term.destroy();
+                };
             }
         } else {
             if (self.store) |*st| {
@@ -1884,7 +1934,7 @@ pub const Server = struct {
             return;
         }
         const st = cli.streams.get(channel) orelse return;
-        const term = self.terminals.get(st.terminal_addr);
+        const term = self.findTerminalOrDraining(st.terminal_addr);
 
         if ((kind == output_mod.HcKind.data or kind == output_mod.HcKind.automatic_input) and !st.observe) {
             if (term) |t| {
@@ -1942,7 +1992,7 @@ pub const Server = struct {
 
     fn closeClient(self: *Server, cli: *wire.HcClient) void {
         for (cli.streams.values()) |st| {
-            if (self.terminals.get(st.terminal_addr)) |t| {
+            if (self.findTerminalOrDraining(st.terminal_addr)) |t| {
                 for (t.streams.items, 0..) |item, idx| {
                     if (item == st) {
                         _ = t.streams.swapRemove(idx);
@@ -2465,7 +2515,15 @@ pub const Server = struct {
                     return;
                 }
                 argv_owned = self.alloc.alloc([]u8, arr.items.len) catch return;
-                for (arr.items, 0..) |elem, i| argv_owned[i] = self.alloc.dupe(u8, elem.string) catch return;
+                var filled: usize = 0;
+                for (arr.items, 0..) |elem, i| {
+                    argv_owned[i] = self.alloc.dupe(u8, elem.string) catch {
+                        for (argv_owned[0..filled]) |s| self.alloc.free(s);
+                        self.alloc.free(argv_owned);
+                        return;
+                    };
+                    filled = i + 1;
+                }
             } else {
                 argv_owned = proc.defaultShell(self.alloc, self.cfg.home) catch return;
             }
@@ -2475,9 +2533,21 @@ pub const Server = struct {
                 return;
             }
             argv_owned = self.alloc.alloc([]u8, 3) catch return;
-            argv_owned[0] = self.alloc.dupe(u8, "/bin/sh") catch return;
-            argv_owned[1] = self.alloc.dupe(u8, "-c") catch return;
-            argv_owned[2] = self.alloc.dupe(u8, line) catch return;
+            argv_owned[0] = self.alloc.dupe(u8, "/bin/sh") catch {
+                self.alloc.free(argv_owned);
+                return;
+            };
+            argv_owned[1] = self.alloc.dupe(u8, "-c") catch {
+                self.alloc.free(argv_owned[0]);
+                self.alloc.free(argv_owned);
+                return;
+            };
+            argv_owned[2] = self.alloc.dupe(u8, line) catch {
+                self.alloc.free(argv_owned[0]);
+                self.alloc.free(argv_owned[1]);
+                self.alloc.free(argv_owned);
+                return;
+            };
         } else {
             argv_owned = proc.defaultShell(self.alloc, self.cfg.home) catch return;
         }
@@ -2509,7 +2579,11 @@ pub const Server = struct {
                         self.alloc.free(kd);
                         return;
                     };
-                    labels.put(self.alloc, kd, vd) catch return;
+                    labels.put(self.alloc, kd, vd) catch {
+                        self.alloc.free(kd);
+                        self.alloc.free(vd);
+                        return;
+                    };
                 }
             }
         }
@@ -2597,30 +2671,38 @@ pub const Server = struct {
         defer self.alloc.free(sock_path);
 
         var provisional: store_mod.PersistedTerminal = .{
-            .address = self.alloc.dupe(u8, address) catch return,
-            .name = if (name_opt) |nm| (self.alloc.dupe(u8, nm) catch return) else null,
-            .sock_path = self.alloc.dupe(u8, sock_path) catch return,
-            .state = self.alloc.dupe(u8, "live") catch return,
-            .argv = argv_owned,
-            .cwd = self.alloc.dupe(u8, cwd_str) catch return,
+            .address = &.{},
+            .state = &.{},
+            .cwd = &.{},
             .cols = cols,
             .rows = rows,
             .created_ms = sys.wallMs(),
             .pid = 0,
-            .parent = if (parent_opt) |po| (self.alloc.dupe(u8, po) catch return) else null,
-            .labels = labels,
-            .title = self.alloc.dupe(u8, "") catch return,
+            .title = &.{},
             .keep = keep,
         };
-        argv_freed = true;
-        labels_freed = true;
         var prov_owned = true;
         defer if (prov_owned) provisional.deinit(self.alloc);
+        provisional.argv = argv_owned;
+        argv_freed = true;
+        provisional.labels = labels;
+        labels_freed = true;
+        provisional.address = self.alloc.dupe(u8, address) catch return;
+        if (name_opt) |nm| provisional.name = self.alloc.dupe(u8, nm) catch return;
+        provisional.sock_path = self.alloc.dupe(u8, sock_path) catch return;
+        provisional.state = self.alloc.dupe(u8, "live") catch return;
+        provisional.cwd = self.alloc.dupe(u8, cwd_str) catch return;
+        if (parent_opt) |po| provisional.parent = self.alloc.dupe(u8, po) catch return;
+        provisional.title = self.alloc.dupe(u8, "") catch return;
 
         // Pre-register BEFORE spawning holder: fail immediately on SQLITE_FULL / ENOSPC!
         st.upsertTerminal(&provisional) catch |err| {
             cli.fail(id_json, mapStoreErrKind(err), st.lastErrMsg(), -32000);
             return;
+        };
+        var db_row_owned = true;
+        defer if (db_row_owned) {
+            _ = st.deleteTerminal(address) catch {};
         };
 
         env_ov.put(self.alloc, "HC_TERMINAL_SOCKET", self.cfg.sock_path) catch return;
@@ -2643,17 +2725,18 @@ pub const Server = struct {
             .keep_env_prefix = self.cfg.keep_env_prefix,
             .env_overrides = &env_ov,
         }, hc.DEFAULT_TIMEOUT_MS) catch |err| {
-            _ = st.deleteTerminal(address) catch {};
             cli.fail(id_json, "spawn_failed", @errorName(err), -32000);
             return;
         };
 
         const pr = self.alloc.create(PendingRun) catch {
             spawner.destroy();
-            _ = st.deleteTerminal(address) catch {};
             return;
         };
+        const run_id = self.next_run_id;
+        self.next_run_id += 1;
         pr.* = .{
+            .id = run_id,
             .client_id = cli.id,
             .req_id_json = self.alloc.dupe(u8, id_json) catch {
                 spawner.destroy();
@@ -2682,7 +2765,9 @@ pub const Server = struct {
         self.pending_runs.append(self.alloc, pr) catch {
             pr.deinit(self.alloc);
             self.alloc.destroy(pr);
+            return;
         };
+        db_row_owned = false;
     }
 
     fn stepPendingRuns(self: *Server, now: i64) void {
@@ -3032,7 +3117,8 @@ pub const Server = struct {
         };
 
         var sync_mode: output_mod.SyncMode = .none;
-        errdefer sync_mode.deinit(self.alloc);
+        var sync_owned = true;
+        defer if (sync_owned) sync_mode.deinit(self.alloc);
         if (h.info.snapshot) {
             if (p.get("sync")) |sv| {
                 if (sv != .null) {
@@ -3055,7 +3141,6 @@ pub const Server = struct {
 
         if (!observe and req_cols > 0 and req_rows > 0) {
             if (req_cols > 65535 or req_rows > 65535 or !proto.validGrid(@intCast(req_cols), @intCast(req_rows))) {
-                sync_mode.deinit(self.alloc);
                 cli.fail(id_json, "usage", "terminal grid too large", -32000);
                 return;
             }
@@ -3066,29 +3151,24 @@ pub const Server = struct {
         }
 
         if (!h.info.snapshot) {
+            sync_owned = false;
             self.finishAttach(cli, id_json, term, observe, resize_notifications, history, sync_mode, resumed);
             return;
         }
 
         if (!h.sendStatus()) {
-            sync_mode.deinit(self.alloc);
             cli.fail(id_json, "unavailable", "holder disconnected while attaching", -32000);
             return;
         }
 
-        const pa = self.alloc.create(PendingAttach) catch {
-            sync_mode.deinit(self.alloc);
-            return;
-        };
+        const pa = self.alloc.create(PendingAttach) catch return;
         pa.* = .{
             .client_id = cli.id,
             .req_id_json = self.alloc.dupe(u8, id_json) catch {
-                sync_mode.deinit(self.alloc);
                 self.alloc.destroy(pa);
                 return;
             },
             .term_addr = self.alloc.dupe(u8, term.meta.address) catch {
-                sync_mode.deinit(self.alloc);
                 self.alloc.free(pa.req_id_json);
                 self.alloc.destroy(pa);
                 return;
@@ -3101,6 +3181,7 @@ pub const Server = struct {
             .resumed = resumed,
             .deadline_ms = sys.nowMs() + hc.DEFAULT_TIMEOUT_MS,
         };
+        sync_owned = false;
         self.pending_attaches.append(self.alloc, pa) catch {
             pa.deinit(self.alloc);
             self.alloc.destroy(pa);
@@ -3241,7 +3322,8 @@ pub const Server = struct {
 
     fn rpcSubscribe(self: *Server, cli: *wire.HcClient, id_json: []const u8, p: std.json.ObjectMap) void {
         var filter: events_mod.SubscribeFilter = .{};
-        errdefer filter.deinit(self.alloc);
+        var filter_owned = true;
+        defer if (filter_owned) filter.deinit(self.alloc);
 
         if (json.getString(p, "terminal")) |t| {
             if (t.len > 0) {
@@ -3261,7 +3343,11 @@ pub const Server = struct {
                         self.alloc.free(kd);
                         return;
                     };
-                    filter.labels.put(self.alloc, kd, vd) catch return;
+                    filter.labels.put(self.alloc, kd, vd) catch {
+                        self.alloc.free(kd);
+                        self.alloc.free(vd);
+                        return;
+                    };
                 }
             }
         }
@@ -3275,7 +3361,15 @@ pub const Server = struct {
             }
             if (all_str) {
                 const docs = self.alloc.alloc([]u8, da.items.len) catch return;
-                for (da.items, 0..) |elem, idx| docs[idx] = self.alloc.dupe(u8, elem.string) catch return;
+                var filled: usize = 0;
+                for (da.items, 0..) |elem, idx| {
+                    docs[idx] = self.alloc.dupe(u8, elem.string) catch {
+                        for (docs[0..filled]) |d| self.alloc.free(d);
+                        self.alloc.free(docs);
+                        return;
+                    };
+                    filled = idx + 1;
+                }
                 filter.docs = docs;
             }
         }
@@ -3297,6 +3391,7 @@ pub const Server = struct {
         w.endObject() catch return;
 
         const sub = self.bus.subscribe(channel, filter, cli.frameSink()) catch return;
+        filter_owned = false;
         cli.subs.put(self.alloc, channel, sub) catch {
             self.bus.remove(sub);
             sub.destroy();
@@ -3362,6 +3457,7 @@ pub const Server = struct {
             return;
         };
         pe.* = .{
+            .id = id_num,
             .client_id = cli.id,
             .req_id_json = self.alloc.dupe(u8, id_json) catch {
                 spawner.destroy();
@@ -3614,12 +3710,12 @@ pub const Server = struct {
         client: u64,
         holder: *hc.HolderConn,
         reattach: *hc.HolderConn,
-        run_stdout: *PendingRun,
-        run_stderr: *PendingRun,
-        run_conn: *PendingRun,
-        exec_stdout: *PendingExec,
-        exec_stderr: *PendingExec,
-        exec_conn: *PendingExec,
+        run_stdout: u64,
+        run_stderr: u64,
+        run_conn: u64,
+        exec_stdout: u64,
+        exec_stderr: u64,
+        exec_conn: u64,
     };
 
     fn findTermByHolder(self: *Server, conn: *hc.HolderConn) ?*ManagedTerminal {
@@ -3636,18 +3732,18 @@ pub const Server = struct {
         return null;
     }
 
-    fn hasPendingRun(self: *const Server, pr: *PendingRun) bool {
+    fn findPendingRunById(self: *const Server, id: u64) ?*PendingRun {
         for (self.pending_runs.items) |item| {
-            if (item == pr) return true;
+            if (item.id == id) return item;
         }
-        return false;
+        return null;
     }
 
-    fn hasPendingExec(self: *const Server, pe: *PendingExec) bool {
+    fn findPendingExecById(self: *const Server, id: u64) ?*PendingExec {
         for (self.pending_execs.items) |item| {
-            if (item == pe) return true;
+            if (item.id == id) return item;
         }
-        return false;
+        return null;
     }
 
     pub fn runLoop(self: *Server, sig_read_fd: c_int) void {
@@ -3704,18 +3800,18 @@ pub const Server = struct {
                 if (pr.spawner) |sp| {
                     if (sp.stdout_fd >= 0) {
                         pfds.append(self.alloc, .{ .fd = sp.stdout_fd, .events = c.POLL.IN, .revents = 0 }) catch break;
-                        tags.append(self.alloc, .{ .run_stdout = pr }) catch break;
+                        tags.append(self.alloc, .{ .run_stdout = pr.id }) catch break;
                     }
                     if (sp.stderr_fd >= 0) {
                         pfds.append(self.alloc, .{ .fd = sp.stderr_fd, .events = c.POLL.IN, .revents = 0 }) catch break;
-                        tags.append(self.alloc, .{ .run_stderr = pr }) catch break;
+                        tags.append(self.alloc, .{ .run_stderr = pr.id }) catch break;
                     }
                 }
                 if (pr.conn) |cn| {
                     if (cn.fd >= 0 and (cn.phase == .connecting or cn.phase == .await_hello)) {
                         const ev: i16 = if (cn.phase == .connecting) c.POLL.OUT else c.POLL.IN;
                         pfds.append(self.alloc, .{ .fd = cn.fd, .events = ev, .revents = 0 }) catch break;
-                        tags.append(self.alloc, .{ .run_conn = pr }) catch break;
+                        tags.append(self.alloc, .{ .run_conn = pr.id }) catch break;
                     }
                 }
             }
@@ -3724,11 +3820,11 @@ pub const Server = struct {
                 if (pe.spawner) |sp| {
                     if (sp.stdout_fd >= 0) {
                         pfds.append(self.alloc, .{ .fd = sp.stdout_fd, .events = c.POLL.IN, .revents = 0 }) catch break;
-                        tags.append(self.alloc, .{ .exec_stdout = pe }) catch break;
+                        tags.append(self.alloc, .{ .exec_stdout = pe.id }) catch break;
                     }
                     if (sp.stderr_fd >= 0) {
                         pfds.append(self.alloc, .{ .fd = sp.stderr_fd, .events = c.POLL.IN, .revents = 0 }) catch break;
-                        tags.append(self.alloc, .{ .exec_stderr = pe }) catch break;
+                        tags.append(self.alloc, .{ .exec_stderr = pe.id }) catch break;
                     }
                 }
                 if (pe.conn) |cn| {
@@ -3736,7 +3832,7 @@ pub const Server = struct {
                         var ev: i16 = if (cn.phase == .connecting) c.POLL.OUT else c.POLL.IN;
                         if (cn.out.pending() > 0) ev |= c.POLL.OUT;
                         pfds.append(self.alloc, .{ .fd = cn.fd, .events = ev, .revents = 0 }) catch break;
-                        tags.append(self.alloc, .{ .exec_conn = pe }) catch break;
+                        tags.append(self.alloc, .{ .exec_conn = pe.id }) catch break;
                     }
                 }
             }
@@ -3838,18 +3934,18 @@ pub const Server = struct {
                             }
                         }
                     },
-                    .run_stdout => |pr| {
-                        if (self.hasPendingRun(pr)) {
+                    .run_stdout => |rid| {
+                        if (self.findPendingRunById(rid)) |pr| {
                             if (pr.spawner) |sp| sp.readPipe(false);
                         }
                     },
-                    .run_stderr => |pr| {
-                        if (self.hasPendingRun(pr)) {
+                    .run_stderr => |rid| {
+                        if (self.findPendingRunById(rid)) |pr| {
                             if (pr.spawner) |sp| sp.readPipe(true);
                         }
                     },
-                    .run_conn => |pr| {
-                        if (self.hasPendingRun(pr)) {
+                    .run_conn => |rid| {
+                        if (self.findPendingRunById(rid)) |pr| {
                             if (pr.conn) |cn| {
                                 if (cn.phase == .connecting) {
                                     cn.finishConnect();
@@ -3873,18 +3969,18 @@ pub const Server = struct {
                             }
                         }
                     },
-                    .exec_stdout => |pe| {
-                        if (self.hasPendingExec(pe)) {
+                    .exec_stdout => |eid| {
+                        if (self.findPendingExecById(eid)) |pe| {
                             if (pe.spawner) |sp| sp.readPipe(false);
                         }
                     },
-                    .exec_stderr => |pe| {
-                        if (self.hasPendingExec(pe)) {
+                    .exec_stderr => |eid| {
+                        if (self.findPendingExecById(eid)) |pe| {
                             if (pe.spawner) |sp| sp.readPipe(true);
                         }
                     },
-                    .exec_conn => |pe| {
-                        if (self.hasPendingExec(pe)) {
+                    .exec_conn => |eid| {
+                        if (self.findPendingExecById(eid)) |pe| {
                             if (pe.conn) |cn| {
                                 if (cn.phase == .connecting) {
                                     cn.finishConnect();
@@ -3957,6 +4053,23 @@ pub const Server = struct {
                 ti += 1;
             }
 
+            // Advance stream exit drain timers on unregistered auto_rm terminals.
+            var di: usize = 0;
+            while (di < self.draining.items.len) {
+                const term = self.draining.items[di];
+                var si: usize = 0;
+                while (si < term.streams.items.len) {
+                    const st = term.streams.items[si];
+                    if (st.checkTimer(tnow)) {
+                        self.detachStream(term, st);
+                        if (di >= self.draining.items.len or self.draining.items[di] != term) break;
+                    } else {
+                        si += 1;
+                    }
+                }
+                if (di < self.draining.items.len and self.draining.items[di] == term) di += 1;
+            }
+
             // Reap closed or handshake-timed-out clients.
             var ci: usize = 0;
             while (ci < self.clients.items.len) {
@@ -4011,6 +4124,11 @@ pub const Server = struct {
             if (term.reattach_active) {
                 if (term.reattach_conn) |rc| consider(&soonest, rc.connect_deadline_ms) else consider(&soonest, term.reattach_next_at_ms);
             }
+            for (term.streams.items) |st| {
+                if (st.exit_deadline_ms) |dl| consider(&soonest, dl);
+            }
+        }
+        for (self.draining.items) |term| {
             for (term.streams.items) |st| {
                 if (st.exit_deadline_ms) |dl| consider(&soonest, dl);
             }
