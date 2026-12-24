@@ -10,7 +10,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 #[cfg(unix)]
 use machine_sys::open_no_links;
-use machine_sys::SysError;
+use machine_sys::{safe_stack_size, SysError};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -296,7 +296,7 @@ fn read_gitignore_safe(
         Ok(o) => o,
         Err(_) => return Ok(None),
     };
-    let mut file = unsafe { std::fs::File::from_raw_fd(opened.fd) };
+    let file = unsafe { std::fs::File::from_raw_fd(opened.fd) };
     let Ok(meta) = file.metadata() else {
         return Ok(None);
     };
@@ -316,12 +316,24 @@ fn read_gitignore_safe(
         return Err("rules");
     }
     let mut buf = Vec::with_capacity(size_usize);
-    if file.read_to_end(&mut buf).is_err() {
+    if file
+        .take(MAX_GITIGNORE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
         return Ok(None);
     }
-    let _ = bytes_left.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        Some(cur.saturating_sub(buf.len()))
-    });
+    if (buf.len() as u64) > MAX_GITIGNORE_BYTES {
+        return Err("rules");
+    }
+    if bytes_left
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_sub(buf.len())
+        })
+        .is_err()
+    {
+        return Err("rules");
+    }
     let text = String::from_utf8_lossy(&buf);
     let mut builder = GitignoreBuilder::new(dir);
     let mut added = 0usize;
@@ -330,11 +342,12 @@ fn read_gitignore_safe(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let left = rules_left.load(Ordering::Acquire);
-        if left == 0 {
+        if rules_left
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+            .is_err()
+        {
             return Err("rules");
         }
-        rules_left.fetch_sub(1, Ordering::AcqRel);
         let _ = builder.add_line(None, line);
         added += 1;
     }
@@ -350,6 +363,8 @@ fn read_gitignore_safe(
     rules_left: &AtomicUsize,
     bytes_left: &AtomicUsize,
 ) -> Result<Option<Gitignore>, &'static str> {
+    use std::io::Read;
+
     let path = dir.join(".gitignore");
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return Ok(None);
@@ -364,13 +379,29 @@ fn read_gitignore_safe(
     if size > MAX_GITIGNORE_BYTES || size as usize > bytes_left.load(Ordering::Acquire) {
         return Err("rules");
     }
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return Ok(None);
     };
-    bytes_left.fetch_sub(
-        text.len().min(bytes_left.load(Ordering::Acquire)),
-        Ordering::AcqRel,
-    );
+    let mut buf = Vec::with_capacity(size as usize);
+    if file
+        .take(MAX_GITIGNORE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if (buf.len() as u64) > MAX_GITIGNORE_BYTES {
+        return Err("rules");
+    }
+    if bytes_left
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_sub(buf.len())
+        })
+        .is_err()
+    {
+        return Err("rules");
+    }
+    let text = String::from_utf8_lossy(&buf);
     let mut builder = GitignoreBuilder::new(dir);
     let mut added = 0usize;
     for line in text.lines() {
@@ -378,10 +409,12 @@ fn read_gitignore_safe(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if rules_left.load(Ordering::Acquire) == 0 {
+        if rules_left
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+            .is_err()
+        {
             return Err("rules");
         }
-        rules_left.fetch_sub(1, Ordering::AcqRel);
         let _ = builder.add_line(None, line);
         added += 1;
     }
@@ -389,6 +422,113 @@ fn read_gitignore_safe(
         return Ok(None);
     }
     Ok(builder.build().ok())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Dir,
+    File,
+    Other,
+}
+
+#[cfg(unix)]
+fn read_dir_no_links(dir: &Path) -> Option<Vec<(String, EntryKind)>> {
+    use std::ffi::CStr;
+
+    let dir_str = dir.to_str()?;
+    let opened = open_no_links(
+        dir_str,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )
+    .ok()?;
+    let dir_ptr = unsafe { libc::fdopendir(opened.fd) };
+    if dir_ptr.is_null() {
+        unsafe { libc::close(opened.fd) };
+        return None;
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let _guard = DirGuard(dir_ptr);
+    let dirfd = unsafe { libc::dirfd(dir_ptr) };
+    let mut out = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let kind = match unsafe { (*ent).d_type } {
+            libc::DT_DIR => EntryKind::Dir,
+            libc::DT_REG => EntryKind::File,
+            libc::DT_LNK => EntryKind::Other,
+            libc::DT_UNKNOWN => {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                } != 0
+                {
+                    continue;
+                }
+                let ft = (st.st_mode as u32) & (libc::S_IFMT as u32);
+                if ft == (libc::S_IFDIR as u32) {
+                    EntryKind::Dir
+                } else if ft == (libc::S_IFREG as u32) {
+                    EntryKind::File
+                } else {
+                    EntryKind::Other
+                }
+            }
+            _ => EntryKind::Other,
+        };
+        out.push((name.to_string(), kind));
+    }
+    Some(out)
+}
+
+#[cfg(not(unix))]
+fn read_dir_no_links(dir: &Path) -> Option<Vec<(String, EntryKind)>> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut out = Vec::new();
+    for ent in rd {
+        let Ok(ent) = ent else { continue };
+        let name_os = ent.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            continue;
+        }
+        let ft = match ent.file_type() {
+            Ok(ft) => ft,
+            Err(_) => match std::fs::symlink_metadata(ent.path()) {
+                Ok(m) => m.file_type(),
+                Err(_) => continue,
+            },
+        };
+        let kind = if ft.is_symlink() {
+            EntryKind::Other
+        } else if ft.is_dir() {
+            EntryKind::Dir
+        } else if ft.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        out.push((name.to_string(), kind));
+    }
+    Some(out)
 }
 
 fn is_gitignored(abs: &Path, is_dir: bool, chain: &[Arc<Gitignore>]) -> bool {
@@ -418,43 +558,65 @@ pub async fn walk_dir(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Result<Walk
     }
 
     let timeout_ms = opts.timeout_ms.max(1);
+    let sort_result = opts.sort;
+    let max_entries = opts.max_entries.max(1);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let timed_out = Arc::new(AtomicBool::new(false));
+    let snapshot_entries: Arc<Mutex<Vec<WalkEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let snapshot_visited = Arc::new(AtomicUsize::new(0));
     let cancel_w = Arc::clone(&cancel);
     let timed_w = Arc::clone(&timed_out);
+    let snap_entries_w = Arc::clone(&snapshot_entries);
+    let snap_visited_w = Arc::clone(&snapshot_visited);
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<WalkResult, SysError>>();
     let dir_err = opts.dir.clone();
 
     std::thread::Builder::new()
         .name("machine-walk".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(safe_stack_size(512 * 1024))
         .spawn(move || {
-            let res = run_walk(opts, deadline, &cancel_w, &timed_w);
+            let res = run_walk(
+                opts,
+                deadline,
+                &cancel_w,
+                &timed_w,
+                &snap_entries_w,
+                &snap_visited_w,
+            );
             let _ = tx.send(res);
         })
         .map_err(|e| SysError::from_io(e, "spawn", Some(&dir_err)))?;
+
+    let build_partial = |why: &str| {
+        let mut entries = snapshot_entries.lock().unwrap().clone();
+        if sort_result {
+            entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        }
+        let visited = snapshot_visited.load(Ordering::Acquire).min(max_entries);
+        WalkResult {
+            entries,
+            visited,
+            truncated: true,
+            reason: Some(why.to_string()),
+        }
+    };
 
     tokio::pin!(rx);
     let poll = Duration::from_millis(25);
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Ok(WalkResult {
-                entries: Vec::new(),
-                visited: 0,
-                truncated: true,
-                reason: Some("cancelled".to_string()),
-            });
+            return Ok(build_partial("cancelled"));
         }
         let now = Instant::now();
         if now >= deadline {
             timed_out.store(true, Ordering::Release);
-            return Ok(WalkResult {
-                entries: Vec::new(),
-                visited: 0,
-                truncated: true,
-                reason: Some("time".to_string()),
-            });
+            // Give cooperative workers a brief window to finish cleanly; if
+            // blocked on a hung mount, return the partial snapshot collected so far.
+            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_millis(40), &mut rx).await {
+                return res;
+            }
+            return Ok(build_partial("time"));
         }
         let step = (deadline - now).min(poll);
         match tokio::time::timeout(step, &mut rx).await {
@@ -470,6 +632,8 @@ fn run_walk(
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
     timed_out: &Arc<AtomicBool>,
+    snapshot_entries: &Arc<Mutex<Vec<WalkEntry>>>,
+    snapshot_visited: &Arc<AtomicUsize>,
 ) -> Result<WalkResult, SysError> {
     let meta =
         std::fs::metadata(&opts.dir).map_err(|e| SysError::from_io(e, "stat", Some(&opts.dir)))?;
@@ -496,6 +660,8 @@ fn run_walk(
             exclude,
             allow_names,
             skip_dirs,
+            Arc::clone(snapshot_entries),
+            Arc::clone(snapshot_visited),
         )
     } else {
         run_bfs_walk(
@@ -508,6 +674,8 @@ fn run_walk(
             &allow_names,
             &skip_dirs,
             &defer_dirs,
+            snapshot_entries,
+            snapshot_visited,
         )
     };
 
@@ -528,6 +696,8 @@ fn run_bfs_walk(
     allow_names: &HashSet<String>,
     skip_dirs: &HashSet<String>,
     defer_dirs: &HashSet<String>,
+    snapshot_entries: &Mutex<Vec<WalkEntry>>,
+    snapshot_visited: &AtomicUsize,
 ) -> WalkResult {
     struct Item {
         abs: std::path::PathBuf,
@@ -580,35 +750,13 @@ fn run_bfs_walk(
             }
         }
 
-        let Ok(rd) = std::fs::read_dir(&cur.abs) else {
+        let Some(mut children) = read_dir_no_links(&cur.abs) else {
             continue;
         };
-        let mut children: Vec<(String, std::fs::FileType)> = Vec::new();
-        for ent in rd {
-            if let Some(why) = check_stop() {
-                reason = Some(why.to_string());
-                break 'outer;
-            }
-            let Ok(ent) = ent else { continue };
-            let name_os = ent.file_name();
-            let Some(name) = name_os.to_str() else {
-                continue;
-            };
-            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-                continue;
-            }
-            let ft = match ent.file_type() {
-                Ok(ft) => ft,
-                Err(_) => match std::fs::symlink_metadata(ent.path()) {
-                    Ok(m) => m.file_type(),
-                    Err(_) => continue,
-                },
-            };
-            children.push((name.to_string(), ft));
-        }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (name, ft) in children {
+        let mut batch_added: Vec<WalkEntry> = Vec::new();
+        for (name, kind) in children {
             if let Some(why) = check_stop() {
                 reason = Some(why.to_string());
                 break 'outer;
@@ -618,13 +766,11 @@ fn run_bfs_walk(
                 reason = Some("limit".to_string());
                 break 'outer;
             }
-            if ft.is_symlink() {
-                continue;
-            }
-            let is_dir = ft.is_dir();
-            if !is_dir && !ft.is_file() {
-                continue;
-            }
+            let is_dir = match kind {
+                EntryKind::Dir => true,
+                EntryKind::File => false,
+                EntryKind::Other => continue,
+            };
             if is_dir && skip_dirs.contains(&name) {
                 continue;
             }
@@ -645,11 +791,13 @@ fn run_bfs_walk(
             }
 
             if !opts.files_only || !is_dir {
-                out.push(WalkEntry {
+                let entry = WalkEntry {
                     rel: rel.clone(),
                     name: name.clone(),
                     is_dir,
-                });
+                };
+                out.push(entry.clone());
+                batch_added.push(entry);
             }
 
             if is_dir {
@@ -670,6 +818,10 @@ fn run_bfs_walk(
                 }
             }
         }
+        if !batch_added.is_empty() {
+            snapshot_entries.lock().unwrap().extend(batch_added);
+        }
+        snapshot_visited.store(visited, Ordering::Release);
     }
 
     WalkResult {
@@ -690,6 +842,8 @@ fn run_parallel_walk(
     exclude: Arc<ExcludeMatcher>,
     allow_names: Arc<HashSet<String>>,
     skip_dirs: Arc<HashSet<String>>,
+    snapshot_entries: Arc<Mutex<Vec<WalkEntry>>>,
+    snapshot_visited: Arc<AtomicUsize>,
 ) -> WalkResult {
     struct WorkItem {
         abs: std::path::PathBuf,
@@ -701,8 +855,8 @@ fn run_parallel_walk(
     struct Shared {
         queue: Mutex<(VecDeque<WorkItem>, usize /* active workers */)>,
         cv: std::sync::Condvar,
-        entries: Mutex<Vec<WalkEntry>>,
-        visited: AtomicUsize,
+        entries: Arc<Mutex<Vec<WalkEntry>>>,
+        visited: Arc<AtomicUsize>,
         stop: AtomicBool,
         reason: Mutex<Option<String>>,
         rules_left: AtomicUsize,
@@ -722,8 +876,8 @@ fn run_parallel_walk(
     let shared = Arc::new(Shared {
         queue: Mutex::new((initial, 0)),
         cv: std::sync::Condvar::new(),
-        entries: Mutex::new(Vec::new()),
-        visited: AtomicUsize::new(0),
+        entries: snapshot_entries,
+        visited: snapshot_visited,
         stop: AtomicBool::new(false),
         reason: Mutex::new(None),
         rules_left: AtomicUsize::new(MAX_RULES_TOTAL),
@@ -754,7 +908,7 @@ fn run_parallel_walk(
 
         let handle = std::thread::Builder::new()
             .name(format!("machine-walk-{idx}"))
-            .stack_size(128 * 1024)
+            .stack_size(safe_stack_size(512 * 1024))
             .spawn(move || loop {
                 if shared.stop.load(Ordering::Acquire) {
                     break;
@@ -824,8 +978,8 @@ fn run_parallel_walk(
                 };
 
                 if gitignore_ok {
-                    if let Ok(rd) = std::fs::read_dir(&cur.abs) {
-                        for ent in rd {
+                    if let Some(children) = read_dir_no_links(&cur.abs) {
+                        for (name, kind) in children {
                             if shared.stop.load(Ordering::Acquire) {
                                 break;
                             }
@@ -837,59 +991,41 @@ fn run_parallel_walk(
                                 set_reason(&shared, "time");
                                 break;
                             }
-                            let Ok(ent) = ent else { continue };
-                            let name_os = ent.file_name();
-                            let Some(name) = name_os.to_str() else {
-                                continue;
-                            };
-                            if name.is_empty() || name == "." || name == ".." || name.contains('/')
-                            {
-                                continue;
-                            }
                             let count = shared.visited.fetch_add(1, Ordering::AcqRel) + 1;
                             if count > max_entries {
                                 set_reason(&shared, "limit");
                                 break;
                             }
-                            let ft = match ent.file_type() {
-                                Ok(ft) => ft,
-                                Err(_) => match std::fs::symlink_metadata(ent.path()) {
-                                    Ok(m) => m.file_type(),
-                                    Err(_) => continue,
-                                },
+                            let is_dir = match kind {
+                                EntryKind::Dir => true,
+                                EntryKind::File => false,
+                                EntryKind::Other => continue,
                             };
-                            if ft.is_symlink() {
-                                continue;
-                            }
-                            let is_dir = ft.is_dir();
-                            if !is_dir && !ft.is_file() {
-                                continue;
-                            }
-                            if is_dir && skip_dirs.contains(name) {
+                            if is_dir && skip_dirs.contains(&name) {
                                 continue;
                             }
                             if name.starts_with('.')
                                 && !include_hidden
-                                && !allow_names.contains(name)
+                                && !allow_names.contains(&name)
                             {
                                 continue;
                             }
                             let rel = if cur.rel.is_empty() {
-                                name.to_string()
+                                name.clone()
                             } else {
                                 format!("{}/{name}", cur.rel)
                             };
-                            if exclude.is_excluded(&rel, name) {
+                            if exclude.is_excluded(&rel, &name) {
                                 continue;
                             }
-                            let abs = cur.abs.join(name);
+                            let abs = cur.abs.join(&name);
                             if respect_gitignore && is_gitignored(&abs, is_dir, &rules) {
                                 continue;
                             }
                             if !files_only || !is_dir {
                                 local_entries.push(WalkEntry {
                                     rel: rel.clone(),
-                                    name: name.to_string(),
+                                    name: name.clone(),
                                     is_dir,
                                 });
                             }

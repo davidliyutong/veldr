@@ -13,7 +13,12 @@ import type { Machine } from '../../../../backend/kernel/machines/machine.ts';
 import { defineMachine } from '../../../../backend/machine/feature.ts';
 import { machineOf, rig } from '../../../../backend/machine/testing.ts';
 import type { Session } from '../../../../backend/kernel/machines/transport/session.ts';
-import { jsRuntimeBin, type JsRuntimePlatform, type JsRuntimeRelease } from '../../../../backend/shared/artifacts/pins/js-runtime.ts';
+import {
+  detectHostJsRuntimePlatform,
+  jsRuntimeBin,
+  type JsRuntimePlatform,
+  type JsRuntimeRelease,
+} from '../../../../backend/shared/artifacts/pins/js-runtime.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
 import { chatMachine } from '../../machine/index.ts';
@@ -42,7 +47,13 @@ function makeRuntimeZip(version: string, plat: JsRuntimePlatform): Promise<Buffe
   });
 }
 
-function makeMachine(s: Session, id: string, info: { os: string; arch: string; libc?: 'musl' } = { os: 'darwin', arch: 'arm64' }): Machine {
+function hostPlatformInfo(): { plat: JsRuntimePlatform; info: { os: string; arch: string; libc?: 'musl' } } {
+  const plat = detectHostJsRuntimePlatform() ?? 'darwin-arm64';
+  const [os, arch, libc] = plat.split('-');
+  return { plat, info: { os, arch, ...(libc === 'musl' ? { libc: 'musl' as const } : {}) } };
+}
+
+function makeMachine(s: Session, id: string, info: { os: string; arch: string; libc?: 'musl' } = hostPlatformInfo().info): Machine {
   const base = machineOf(s);
   return Object.assign(base, {
     id,
@@ -67,11 +78,12 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     const dir = tempDir('rtp-t1-');
     const reg = fakeRegistry({ files: new Map() });
     cleanups.push(reg.stop);
-    const bytes = await makeRuntimeZip('1.9.1', 'darwin-arm64');
+    const { plat, info } = hostPlatformInfo();
+    const bytes = await makeRuntimeZip('1.9.1', plat);
     const rel: JsRuntimeRelease = {
       version: '1.9.1',
       urlTemplate: `${reg.url}/{version}/{file}`,
-      artifacts: { 'darwin-arm64': { name: 'bun-darwin-aarch64.zip', sha256: sha256(bytes), sizeBytes: bytes.byteLength } },
+      artifacts: { [plat]: { name: `bun-${plat}.zip`, sha256: sha256(bytes), sizeBytes: bytes.byteLength } },
     };
     const r = await rig({
       features: [
@@ -82,7 +94,7 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
       ],
     });
     cleanups.push(() => r.close());
-    const m = makeMachine(r.session, 'm-t1');
+    const m = makeMachine(r.session, 'm-t1', info);
     const prov = new RuntimeProvision({ transport, cacheDir: join(dir, 'cache'), release: rel, logger: () => {} });
     expect(await prov.ensure(m, sig())).toBe(true);
     expect(reg.hits).toEqual([]);
@@ -90,14 +102,15 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
 
   test('machine downloads verified archive online and caches readiness for RUNTIME_RECHECK_MS', async () => {
     const dir = tempDir('rtp-online-');
-    const bytes = await makeRuntimeZip('1.9.2', 'darwin-arm64');
-    const file = 'bun-darwin-aarch64.zip';
+    const { plat, info } = hostPlatformInfo();
+    const bytes = await makeRuntimeZip('1.9.2', plat);
+    const file = `bun-${plat}.zip`;
     const reg = fakeRegistry({ files: new Map([[file, bytes]]) });
     cleanups.push(reg.stop);
     const rel: JsRuntimeRelease = {
       version: '1.9.2',
       urlTemplate: `${reg.url}/releases/-/{file}`,
-      artifacts: { 'darwin-arm64': { name: file, sha256: sha256(bytes), sizeBytes: bytes.byteLength } },
+      artifacts: { [plat]: { name: file, sha256: sha256(bytes), sizeBytes: bytes.byteLength } },
     };
     const r = await rig({
       features: [
@@ -108,7 +121,7 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
       ],
     });
     cleanups.push(() => r.close());
-    const m = makeMachine(r.session, 'm-online');
+    const m = makeMachine(r.session, 'm-online', info);
     let now = Date.now();
     const prov = new RuntimeProvision({ transport, cacheDir: join(dir, 'cache'), release: rel, logger: () => {}, now: () => now });
     expect(await prov.ensure(m, sig())).toBe(true);
@@ -132,12 +145,18 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     mkdirSync(seedDir);
     mkdirSync(extraDir);
 
-    const bytes = await makeRuntimeZip('1.9.3', 'linux-amd64-musl');
-    const file = 'bun-linux-x64-musl-baseline.zip';
+    const { plat } = hostPlatformInfo();
+    const wrongPlat: JsRuntimePlatform = plat === 'linux-amd64-musl' ? 'darwin-arm64' : 'linux-amd64-musl';
+    const [wrongOs, wrongArch, wrongLibc] = wrongPlat.split('-');
+    const bytes = await makeRuntimeZip('1.9.3', plat);
+    const file = `bun-${plat}.zip`;
     const rel: JsRuntimeRelease = {
       version: '1.9.3',
       urlTemplate: 'https://invalid.example/{version}/{file}',
-      artifacts: { 'linux-amd64-musl': { name: file, sha256: sha256(bytes), sizeBytes: bytes.byteLength } },
+      artifacts: {
+        [wrongPlat]: { name: `bun-${wrongPlat}.zip`, sha256: '0'.repeat(64) },
+        [plat]: { name: file, sha256: sha256(bytes), sizeBytes: bytes.byteLength },
+      },
     };
 
     const r = await rig({
@@ -149,7 +168,13 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
       ],
     });
     cleanups.push(() => r.close());
-    const m = makeMachine(r.session, 'm-musl', { os: 'linux', arch: 'amd64', libc: 'musl' });
+    // Intentionally supply a mismatched initial machine platform so the real
+    // chatMachine refuses the wrong pin and reports its true host platform.
+    const m = makeMachine(r.session, 'm-offline', {
+      os: wrongOs,
+      arch: wrongArch,
+      ...(wrongLibc === 'musl' ? { libc: 'musl' as const } : {}),
+    });
 
     // 1. Offline with no seed -> returns false gracefully (Tier 3 built-in fallback), never throws
     const logs: string[] = [];

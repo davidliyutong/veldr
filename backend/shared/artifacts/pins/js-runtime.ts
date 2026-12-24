@@ -4,8 +4,9 @@
 // Official Bun releases publish SHA-256 verified archives for all 6 POSIX
 // machine targets including official musl Linux builds and baseline x64 CPUs
 // (official Node.js does not publish musl builds). Tier 1 probing still accepts
-// any pre-installed remote `node >= 22.0.0` or `bun >= 1.2.0`; this pin is used
-// only when no qualifying existing runtime is found on the machine.
+// any pre-installed remote `node >= 22.13.0` or `bun >= 1.4.0` (with unflagged
+// `node:sqlite` + `node:worker_threads`); this pin is used only when no
+// qualifying existing runtime is found on the machine.
 import { posix } from 'node:path';
 import semver from 'semver';
 import { isMuslLinux } from '#shared/ai-runtime/manifest.ts';
@@ -21,10 +22,10 @@ export const JS_RUNTIME_PLATFORMS = [
 ] as const;
 export type JsRuntimePlatform = (typeof JS_RUNTIME_PLATFORMS)[number];
 
-/** Minimum pre-installed Node.js version accepted by Tier 1 probing. */
-export const JS_RUNTIME_MIN_NODE = '22.0.0';
-/** Minimum pre-installed Bun version accepted by Tier 1 probing. */
-export const JS_RUNTIME_MIN_BUN = '1.2.0';
+/** Minimum pre-installed Node.js version accepted by Tier 1 probing (unflagged `node:sqlite`). */
+export const JS_RUNTIME_MIN_NODE = '22.13.0';
+/** Minimum pre-installed Bun version accepted by Tier 1 probing (`node:sqlite` support). */
+export const JS_RUNTIME_MIN_BUN = '1.4.0';
 
 /** Default pinned managed JS runtime release (official Bun release). */
 export const JS_RUNTIME_DEFAULT_VERSION = '1.4.5';

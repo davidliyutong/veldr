@@ -4,7 +4,7 @@ import { closeStream } from '#shared/proto/yamux.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
 import { digest, type Distribution } from '#shared/plugins/archive.ts';
 import { encodeCatalog, SYNC_TIMEOUT } from '#shared/plugins/machine.ts';
-import type { NativePlatform } from '#shared/plugins/native.ts';
+import { MACHINE_NATIVE_PLATFORMS, type NativePlatform } from '#shared/plugins/native.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Fail } from '../fail.ts';
 import type { Session } from './transport/session.ts';
@@ -123,10 +123,16 @@ export class SessionPackages {
       if (!Array.isArray(needNative) || needNative.length > code.size) throw Error('invalid machine native inventory');
       const seenNative = new Set<string>();
       for (const item of needNative) {
-        if (!item || typeof item.id !== 'string' || typeof item.platform !== 'string') throw Error('invalid machine native inventory');
-        const key = `${item.id}:${item.platform}`;
-        if (seenNative.has(key)) throw Error('invalid machine native inventory');
-        seenNative.add(key);
+        if (
+          !item ||
+          typeof item.id !== 'string' ||
+          typeof item.platform !== 'string' ||
+          !(MACHINE_NATIVE_PLATFORMS as readonly string[]).includes(item.platform)
+        ) {
+          throw Error('invalid machine native inventory');
+        }
+        if (seenNative.has(item.id)) throw Error('invalid machine native inventory');
+        seenNative.add(item.id);
       }
       if (!need.length && !needNative.length) return;
       for (const id of need) {
@@ -137,8 +143,9 @@ export class SessionPackages {
         await writer.finish();
       }
       for (const { id, platform } of needNative) {
-        const bytes = code.get(id)?.native?.[platform as NativePlatform];
-        if (!bytes) throw Error('unknown machine native addon');
+        const nativeMap = code.get(id)?.native;
+        const bytes = nativeMap && Object.hasOwn(nativeMap, platform) ? nativeMap[platform as NativePlatform] : undefined;
+        if (!(bytes instanceof Uint8Array)) throw Error('unknown machine native addon');
         const writer = new ChunkWriter(conn.stream);
         await writer.write(bytes);
         await writer.finish();

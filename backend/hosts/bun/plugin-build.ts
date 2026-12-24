@@ -9,6 +9,7 @@ import { buffer } from 'node:stream/consumers';
 import { ZipFile } from 'yazl';
 import { readRegular } from '#shared/host/regular.ts';
 import { nativeDevDir } from '#shared/lib/nativedev.ts';
+import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { PackageFailure } from '#kernel/plugins/packages/management.ts';
 import { MAX_MANIFEST, MAX_MODULE, MAX_NATIVE_MODULE, digest, readPackage, type CheckModule } from '#shared/plugins/archive.ts';
 import { nativePlatformsFor, pluginNativeFile, pluginNativeZipPath, type NativePlatform } from '#shared/plugins/native.ts';
@@ -19,10 +20,23 @@ export interface PackPluginOptions {
    * `SHA256SUMS`). Pass `null` to skip packing native binaries (for source
    * host builds without `--native`). */
   readonly nativeDir?: string | null;
+  /** Require at least one native addon to be packed when `native` is declared. */
+  readonly requireNative?: boolean;
   /** Require every platform declared by `native.targets` to be present. */
   readonly requireAllNative?: boolean;
   /** Require `SHA256SUMS` in the native directory and verify every binary against it. */
   readonly requireNativeSums?: boolean;
+}
+
+function isInRepoPlugin(dir: string): boolean {
+  try {
+    const pluginsRoot = realpathSync(join(REPO_ROOT, 'plugins'));
+    const realDir = realpathSync(dir);
+    const rel = relative(pluginsRoot, realDir);
+    return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
 }
 
 const SUM_LINE = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/;
@@ -143,7 +157,13 @@ export async function packPlugin(directory: string, signingKey?: KeyObject, pack
   if (source.native && packOpts?.nativeDir !== null) {
     const localDist = join(root, source.native.rust, 'dist');
     const explicit = packOpts?.nativeDir !== undefined;
-    const dir = explicit ? resolve(packOpts.nativeDir!) : existsSync(localDist) ? localDist : nativeDevDir();
+    const dir = explicit
+      ? resolve(packOpts.nativeDir!)
+      : existsSync(localDist)
+        ? localDist
+        : isInRepoPlugin(root)
+          ? nativeDevDir()
+          : undefined;
     if (dir && existsSync(dir)) {
       const sums = readSumsOptional(dir, !!packOpts?.requireNativeSums);
       const nativeArtifacts: Partial<Record<NativePlatform, { path: string; integrity: string; size: number }>> = {};
@@ -166,11 +186,11 @@ export async function packPlugin(directory: string, signingKey?: KeyObject, pack
       }
       if (Object.keys(nativeArtifacts).length > 0) {
         manifest.nativeArtifacts = nativeArtifacts;
-      } else if (explicit || existsSync(localDist)) {
+      } else if (explicit || existsSync(localDist) || packOpts?.requireNative || packOpts?.requireAllNative) {
         throw Error(`no native addons found for ${source.id} in ${dir}`);
       }
-    } else if (explicit || packOpts?.requireAllNative) {
-      throw Error(`native addon directory not found for ${source.id}: ${dir ?? '<none>'}`);
+    } else if (explicit || packOpts?.requireNative || packOpts?.requireAllNative) {
+      throw Error(`native addon directory not found for ${source.id}: ${dir ?? localDist}`);
     }
   }
   if (imports.size) manifest.imports = [...imports].sort();

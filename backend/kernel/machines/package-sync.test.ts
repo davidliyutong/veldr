@@ -117,3 +117,66 @@ test('SessionPackages streams requested platform native addons after machine mod
     session.close();
   }
 });
+
+test('machine plugin sync rejects prototype platform keys and duplicate plugin IDs in plugin_native', async () => {
+  const machine = Buffer.from('export const actions = { read() {} };');
+  const hub = Buffer.from('export function activate() {}');
+  const nativeBin = Buffer.from('native-bytes');
+  const makeEntry = (id: string): Distribution => ({
+    manifest: {
+      format: 1,
+      id,
+      version: '1.0.0',
+      engines: { host: '^1' },
+      entrypoints: { machine: 'dist/machine.mjs', hub: 'dist/hub.mjs' },
+      contributes: { actions: ['read'] },
+      native: { rust: 'native', targets: ['machine'] },
+      integrity: { machine: digest(machine), hub: digest(hub) },
+      nativeArtifacts: {
+        'linux-amd64': { path: `native/${id}-linux-amd64.node`, integrity: digest(nativeBin), size: nativeBin.length },
+      },
+    },
+    digest: digest(Buffer.from(`${id}-1.0.0-proto-guard`)),
+    modules: { machine, hub },
+    native: { 'linux-amd64': nativeBin },
+  });
+  const sample = makeEntry('sample');
+  const other = makeEntry('other');
+  const errors: string[] = [];
+  for (const badNative of [
+    [{ id: 'sample', platform: 'toString' }],
+    [{ id: 'sample', platform: 'constructor' }],
+    [
+      { id: 'sample', platform: 'linux-amd64' },
+      { id: 'sample', platform: 'linux-arm64' },
+    ],
+  ]) {
+    const { session } = fakeAgent({
+      async serve(header, { reader, stream }) {
+        try {
+          await reader.exactly(header.params_length!);
+          await writeLine(stream, { ok: true, plugin: [], plugin_native: badNative } satisfies Reply);
+        } finally {
+          reader.release();
+          closeStream(stream);
+        }
+      },
+    });
+    const packages = new SessionPackages(session);
+    try {
+      const target = {
+        body: encodeCatalog('d'.repeat(64), [sample, other]),
+        code: new Map([
+          [sample.manifest.id, sample],
+          [other.manifest.id, other],
+        ]),
+      };
+      packages.select(target, (m) => errors.push(m));
+      await expect(packages.ready('sample', sample.digest)).rejects.toThrow();
+    } finally {
+      session.close();
+    }
+  }
+  expect(errors.length).toBe(3);
+  expect(errors.every((e) => e.includes('invalid machine native inventory'))).toBe(true);
+});

@@ -130,6 +130,7 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
     if (new Set(e.commands).size !== e.commands.length) throw Error('duplicate command contribution: ' + id);
     if (e.editorExtensions?.length && !e.panel) throw Error('editor extensions require a panel: ' + id);
     if (e.native) {
+      if (!e.api) throw Error('native addon requires a packaged api plugin: ' + id);
       if (RESERVED_NATIVE_IDS.has(id)) throw Error('reserved native helper id: ' + id);
       if (e.native.targets.includes('machine') && !e.machine) throw Error('native machine target requires machine contribution: ' + id);
       if (e.native.targets.includes('hub') && !e.hub) throw Error('native hub target requires hub contribution: ' + id);

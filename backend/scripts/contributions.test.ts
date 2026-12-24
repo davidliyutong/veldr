@@ -55,6 +55,7 @@ test('a panel may ship alone, assembly is order independent and fails closed on 
     [{ id: 'sample', order: 1, ui: 'startup', publicContract: true }],
     [{ id: 'sample', order: 1, ui: '../entry' }],
     [{ ...panel, operation: 'made-up' }],
+    [{ id: 'sample', order: 1, operation: 'files', hub: {}, machine: true, native: { rust: 'native', targets: ['machine'] } }],
   ])
     expect(() => ordered(inputs)).toThrow();
   expect(() =>
@@ -503,18 +504,24 @@ export const desktopEndpoints = {
 });
 
 test('native Rust plugins are auto-discovered, validated for Cargo.toml/Cargo.lock, and emitted without hardcoded lists', async () => {
+  const packagedFast = {
+    id: 'fast',
+    version: '1.0.0',
+    engines: { host: '^1.0.0' },
+    api: 'workbench',
+    entrypoints: { hub: 'hub/index.ts', machine: 'machine/index.ts' },
+    order: 10,
+    operation: 'search',
+    hub: { host: 'extension', reload: false },
+    machine: true,
+    native: { rust: 'native', targets: ['machine'] },
+    contributes: { routes: [], actions: ['search'] },
+  };
   const repo = makeHostRepo(
     'native-plugin-',
     {
       'spec/languages.json': '[]',
-      'plugins/fast/manifest.json': JSON.stringify({
-        id: 'fast',
-        order: 10,
-        operation: 'search',
-        hub: {},
-        machine: true,
-        native: { rust: 'native', targets: ['machine'] },
-      }),
+      'plugins/fast/manifest.json': JSON.stringify(packagedFast),
       'plugins/fast/hub/index.ts': 'export const fastPlugin = () => ({ load: async () => ({}) });',
       'plugins/fast/hub/declarations.ts': 'export const declarations = { id: "fast", routes: [] };',
       'plugins/fast/machine/index.ts': 'export const fastMachine = () => ({ protocol: { id: "fast" }, start: () => ({ actions: {} }) });',
@@ -532,11 +539,15 @@ test('native Rust plugins are auto-discovered, validated for Cargo.toml/Cargo.lo
   expect(repo.read('backend/hosts/common/native-plugins.ts')).toContain("id: 'fast', rust: 'plugins/fast/native', targets: ['machine']");
 
   // Undeclared plugins/<id>/native/Cargo.toml is rejected.
-  repo.write('plugins/fast/manifest.json', JSON.stringify({ id: 'fast', order: 10, operation: 'search', hub: {}, machine: true }));
+  const { native: _unused, ...withoutNative } = packagedFast;
+  repo.write('plugins/fast/manifest.json', JSON.stringify(withoutNative));
   expect(() => discover(repo.root)).toThrow('undeclared native contribution');
 
-  // Target mismatch (machine target without machine entry) is rejected.
+  // Non-api builtin plugins cannot declare native addons (Principle 2).
   expect(() =>
-    ordered([{ id: 'fast', order: 10, operation: 'search', hub: {}, native: { rust: 'native', targets: ['machine'] } }]),
-  ).toThrow('native machine target requires machine contribution');
+    ordered([{ id: 'fast', order: 10, operation: 'search', hub: {}, machine: true, native: { rust: 'native', targets: ['machine'] } }]),
+  ).toThrow('native addon requires a packaged api plugin');
+
+  // Target mismatch (machine target without machine entry) is rejected.
+  expect(() => ordered([{ ...packagedFast, machine: undefined }])).toThrow('native machine target requires machine contribution');
 });

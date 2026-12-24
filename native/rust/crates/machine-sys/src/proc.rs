@@ -241,46 +241,59 @@ mod darwin {
         if max == 0 {
             return Some(Vec::new());
         }
-        let mut size: usize = 0;
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::null_mut(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            return None;
+        let elem = size_of::<KinfoProc>();
+        for _ in 0..3 {
+            let mut size: usize = 0;
+            if unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    std::ptr::null_mut(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } != 0
+            {
+                return None;
+            }
+            if size == 0 {
+                return Some(Vec::new());
+            }
+            // XNU fails with ENOMEM if the buffer is smaller than the full list,
+            // so size from the kernel's total count and truncate to `max` after.
+            let count = ((size / elem) + 32).clamp(1, DEFAULT_MAX_PROCS);
+            let mut buf: Vec<KinfoProc> = vec![unsafe { std::mem::zeroed() }; count];
+            let mut out_size = count * elem;
+            if unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    buf.as_mut_ptr().cast(),
+                    &mut out_size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } != 0
+            {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::ENOMEM) {
+                    continue;
+                }
+                return None;
+            }
+            let got = (out_size / elem).min(count).min(max);
+            let mut procs = Vec::with_capacity(got);
+            for k in &buf[..got] {
+                procs.push(ProcEntry {
+                    pid: k.p_pid,
+                    ppid: k.e_ppid,
+                    pgid: k.e_pgid,
+                });
+            }
+            return Some(procs);
         }
-        let count = ((size / size_of::<KinfoProc>()) + 8).min(max);
-        let mut buf: Vec<KinfoProc> = vec![unsafe { std::mem::zeroed() }; count];
-        let mut out_size = count * size_of::<KinfoProc>();
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut out_size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            return None;
-        }
-        let got = (out_size / size_of::<KinfoProc>()).min(count).min(max);
-        let mut procs = Vec::with_capacity(got);
-        for k in &buf[..got] {
-            procs.push(ProcEntry {
-                pid: k.p_pid,
-                ppid: k.e_ppid,
-                pgid: k.e_pgid,
-            });
-        }
-        Some(procs)
+        None
     }
 
     pub(super) fn open_files(pid: i32, max_fds: usize) -> Option<Vec<String>> {
@@ -574,12 +587,16 @@ mod procfs {
 
     pub(super) fn list_procs(root: &str, max_procs: usize) -> Vec<ProcEntry> {
         let cap = max_procs.min(DEFAULT_MAX_PROCS);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let max_scan = DEFAULT_MAX_PROCS.saturating_add(4096);
         let Ok(rd) = fs::read_dir(root) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for (scanned, entry) in rd.enumerate() {
-            if scanned >= cap {
+            if scanned >= max_scan || out.len() >= cap {
                 break;
             }
             let Ok(ent) = entry else { continue };
@@ -1092,6 +1109,31 @@ mod tests {
 
         assert!(pgid_of(std::process::id() as i32).is_some());
         assert!(cwd_of(std::process::id() as i32, None).is_some());
+
+        // Regression test (#7): small `max_procs` must still return results (not ENOMEM/0).
+        let five = list_procs(None, 5);
+        assert!(!five.is_empty() && five.len() <= 5);
+
+        // Regression test (#7): fake /proc with many non-numeric entries and small max_procs.
+        let fake_proc =
+            std::env::temp_dir().join(format!("machine-sys-fakeproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        for i in 0..80 {
+            std::fs::write(fake_proc.join(format!("non_numeric_{i:02}")), b"").unwrap();
+        }
+        for pid in [101, 202, 303] {
+            let pdir = fake_proc.join(pid.to_string());
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("stat"),
+                format!("{pid} (cmd) S 1 {pid} 1 0 {pid} 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n"),
+            )
+            .unwrap();
+        }
+        let two = list_procs(Some(fake_proc.to_str().unwrap()), 2);
+        assert_eq!(two.len(), 2);
+        std::fs::remove_dir_all(&fake_proc).unwrap();
     }
 
     #[test]

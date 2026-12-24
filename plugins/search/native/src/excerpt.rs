@@ -67,10 +67,26 @@ pub fn decode_rune(b: &[u8], i: usize) -> (char, usize) {
     ('\u{FFFD}', 1)
 }
 
-/// Moves byte offset `i` back to the start of its UTF-8 sequence.
-pub fn rune_start(b: &[u8], mut i: usize) -> usize {
-    while i > 0 && i < b.len() && (b[i] & 0xc0) == 0x80 {
-        i -= 1;
+/// Moves byte offset `i` back to the start of its valid multi-byte UTF-8
+/// sequence; standalone invalid continuation bytes (`0x80..=0xbf`) are their
+/// own 1-byte `U+FFFD` rune starts and stay at `i`.
+pub fn rune_start(b: &[u8], i: usize) -> usize {
+    if i == 0 || i >= b.len() || (b[i] & 0xc0) != 0x80 {
+        return i;
+    }
+    for back in 1..=3usize {
+        if i < back {
+            break;
+        }
+        let start = i - back;
+        if (b[start] & 0xc0) == 0x80 {
+            continue;
+        }
+        let (_, w) = decode_rune(b, start);
+        if start + w > i {
+            return start;
+        }
+        break;
     }
     i
 }
@@ -241,5 +257,24 @@ mod tests {
         let ex = excerpt(line, &[(start, end)]);
         assert_eq!(ex.col, 6); // 1 + 1 + 1 + 2 + 1 = 6
         assert_eq!(ex.ranges, vec![vec![5, 7]]);
+    }
+
+    #[test]
+    fn standalone_invalid_continuation_byte_after_match_does_not_truncate_highlight() {
+        let ex1 = excerpt(b"abc\x80d", &[(0, 3)]);
+        assert_eq!(ex1.col, 1);
+        assert_eq!(ex1.preview, "abc\u{FFFD}d");
+        assert_eq!(ex1.ranges, vec![vec![0, 3]]);
+
+        let ex2 = excerpt(b"a\x80b", &[(0, 1), (2, 3)]);
+        assert_eq!(ex2.preview, "a\u{FFFD}b");
+        assert_eq!(ex2.ranges, vec![vec![0, 1], vec![2, 3]]);
+
+        // Valid multi-byte sequence still backs up to lead byte when sliced mid-sequence.
+        let emoji = "😀".as_bytes();
+        assert_eq!(rune_start(emoji, 0), 0);
+        assert_eq!(rune_start(emoji, 1), 0);
+        assert_eq!(rune_start(emoji, 2), 0);
+        assert_eq!(rune_start(emoji, 3), 0);
     }
 }

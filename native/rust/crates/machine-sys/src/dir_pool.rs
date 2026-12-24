@@ -14,6 +14,7 @@
 //!   dead-mount thread usage at `size`.
 
 use crate::error::SysError;
+use crate::fs::safe_stack_size;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -27,8 +28,8 @@ pub const DEFAULT_DIR_POOL_WAIT_MS: u64 = 10_000;
 /// Default idle lifetime before an unused worker thread exits.
 pub const DEFAULT_DIR_POOL_IDLE_MS: u64 = 10_000;
 
-/// Lightweight OS thread stack size (64 KiB; dirent buffers live on the heap).
-const WORKER_STACK_BYTES: usize = 64 * 1024;
+/// Minimum OS thread stack size (256 KiB; demand-paged, respects `PTHREAD_STACK_MIN`).
+const WORKER_STACK_BYTES: usize = 256 * 1024;
 /// Heap-allocated dirent syscall buffer size (32 KiB).
 const DIRENT_BUF_BYTES: usize = 32 * 1024;
 
@@ -203,21 +204,13 @@ impl OpenDirState {
 
     #[cfg(target_os = "linux")]
     fn parse_record(&self) -> Option<(String, u8, usize)> {
-        #[repr(C)]
-        struct LinuxDirent64Head {
-            d_ino: u64,
-            d_off: i64,
-            d_reclen: u16,
-            d_type: u8,
-        }
+        // Linux `struct linux_dirent64`: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) = 19 bytes.
         const HEAD_LEN: usize = 19;
         if self.at + HEAD_LEN > self.len {
             return None;
         }
-        let head = unsafe {
-            std::ptr::read_unaligned(self.buf.as_ptr().add(self.at).cast::<LinuxDirent64Head>())
-        };
-        let reclen = head.d_reclen as usize;
+        let reclen = u16::from_ne_bytes([self.buf[self.at + 16], self.buf[self.at + 17]]) as usize;
+        let d_type = self.buf[self.at + 18];
         if reclen < HEAD_LEN || self.at + reclen > self.len {
             return None;
         }
@@ -227,7 +220,7 @@ impl OpenDirState {
             .position(|&b| b == 0)
             .unwrap_or(name_slice.len());
         let name = String::from_utf8_lossy(&name_slice[..nul]).into_owned();
-        Some((name, head.d_type, reclen))
+        Some((name, d_type, reclen))
     }
 
     #[cfg(target_os = "macos")]
@@ -343,16 +336,30 @@ enum ReaderCmd {
     },
 }
 
+struct EndedState {
+    ended_flag: AtomicBool,
+    ended_notify: Notify,
+}
+
 struct ReaderInner {
     done: AtomicBool,
     cancel_notify: Notify,
-    ended_flag: AtomicBool,
-    ended_notify: Notify,
+    ended: Arc<EndedState>,
     tx: Mutex<Option<mpsc::Sender<ReaderCmd>>>,
     next_id: AtomicU64,
 }
 
-/// Dedicated 64 KiB-stack OS-thread directory reader (backing TS `DirNames`).
+impl Drop for ReaderInner {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        self.cancel_notify.notify_waiters();
+    }
+}
+
+/// Dedicated isolated OS-thread directory reader (backing TS `DirNames`).
 #[derive(Clone)]
 pub struct DirReader {
     inner: Arc<ReaderInner>,
@@ -370,8 +377,10 @@ impl DirReader {
             inner: Arc::new(ReaderInner {
                 done: AtomicBool::new(false),
                 cancel_notify: Notify::new(),
-                ended_flag: AtomicBool::new(true),
-                ended_notify: Notify::new(),
+                ended: Arc::new(EndedState {
+                    ended_flag: AtomicBool::new(true),
+                    ended_notify: Notify::new(),
+                }),
                 tx: Mutex::new(None),
                 next_id: AtomicU64::new(1),
             }),
@@ -398,20 +407,20 @@ impl DirReader {
             return Ok(tx.clone());
         }
         let (tx, rx) = mpsc::channel::<ReaderCmd>();
-        self.inner.ended_flag.store(false, Ordering::Release);
-        let inner = Arc::clone(&self.inner);
+        self.inner.ended.ended_flag.store(false, Ordering::Release);
+        let ended = Arc::clone(&self.inner.ended);
         std::thread::Builder::new()
             .name("dir-reader".to_string())
-            .stack_size(WORKER_STACK_BYTES)
+            .stack_size(safe_stack_size(WORKER_STACK_BYTES))
             .spawn(move || {
-                struct ExitGuard(Arc<ReaderInner>);
+                struct ExitGuard(Arc<EndedState>);
                 impl Drop for ExitGuard {
                     fn drop(&mut self) {
                         self.0.ended_flag.store(true, Ordering::Release);
                         self.0.ended_notify.notify_waiters();
                     }
                 }
-                let _guard = ExitGuard(inner);
+                let _guard = ExitGuard(ended);
                 #[cfg(unix)]
                 {
                     let mut open_dirs: HashMap<u64, OpenDirState> = HashMap::new();
@@ -462,8 +471,8 @@ impl DirReader {
                 }
             })
             .map_err(|e| {
-                self.inner.ended_flag.store(true, Ordering::Release);
-                self.inner.ended_notify.notify_waiters();
+                self.inner.ended.ended_flag.store(true, Ordering::Release);
+                self.inner.ended.ended_notify.notify_waiters();
                 SysError::from_io(e, "spawn", Some(path))
             })?;
         *guard = Some(tx.clone());
@@ -488,8 +497,10 @@ impl DirReader {
         {
             return Err(SysError::canceled("open", Some(&path)));
         }
+        drop(tx);
         let canceled = self.inner.cancel_notify.notified();
         tokio::pin!(canceled);
+        canceled.as_mut().enable();
         if self.inner.done.load(Ordering::Acquire) {
             return Err(SysError::canceled("open", Some(&path)));
         }
@@ -534,8 +545,10 @@ impl DirReader {
         {
             return Err(SysError::canceled("getdents64", Some(&path)));
         }
+        drop(tx);
         let canceled = self.inner.cancel_notify.notified();
         tokio::pin!(canceled);
+        canceled.as_mut().enable();
         if self.inner.done.load(Ordering::Acquire) {
             return Err(SysError::canceled("getdents64", Some(&path)));
         }
@@ -572,6 +585,7 @@ impl DirReader {
                 })
                 .is_ok()
             {
+                drop(tx);
                 let _ = reply_rx.await;
                 return;
             }
@@ -594,8 +608,10 @@ impl DirReader {
 
     async fn wait_ended(&self) {
         loop {
-            let notified = self.inner.ended_notify.notified();
-            if self.inner.ended_flag.load(Ordering::Acquire) {
+            let notified = self.inner.ended.ended_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.ended.ended_flag.load(Ordering::Acquire) {
                 return;
             }
             notified.await;
@@ -649,11 +665,22 @@ struct PoolInner {
     notify: Notify,
 }
 
-/// Bounded pool of lightweight 64 KiB-stack OS threads for one-shot directory
-/// listings.
+struct PoolHandle {
+    inner: Arc<PoolInner>,
+}
+
+impl Drop for PoolHandle {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.free.clear();
+        }
+    }
+}
+
+/// Bounded pool of isolated OS threads for one-shot directory listings.
 #[derive(Clone)]
 pub struct DirPool {
-    inner: Arc<PoolInner>,
+    handle: Arc<PoolHandle>,
 }
 
 impl Default for DirPool {
@@ -665,23 +692,28 @@ impl Default for DirPool {
 impl DirPool {
     pub fn new(mut cfg: DirPoolConfig) -> Self {
         cfg.size = cfg.size.max(1);
-        Self {
-            inner: Arc::new(PoolInner {
-                cfg,
-                state: Mutex::new(PoolState {
-                    held: 0,
-                    next_id: 1,
-                    free: Vec::new(),
-                }),
-                notify: Notify::new(),
+        let inner = Arc::new(PoolInner {
+            cfg,
+            state: Mutex::new(PoolState {
+                held: 0,
+                next_id: 1,
+                free: Vec::new(),
             }),
+            notify: Notify::new(),
+        });
+        Self {
+            handle: Arc::new(PoolHandle { inner }),
         }
+    }
+
+    fn inner(&self) -> &Arc<PoolInner> {
+        &self.handle.inner
     }
 
     /// Number of threads currently held (active, idle, or retired while still
     /// blocked in a kernel syscall).
     pub fn readers(&self) -> usize {
-        self.inner.state.lock().unwrap().held
+        self.inner().state.lock().unwrap().held
     }
 
     /// Lists at most `max` entries of `path` (following a symlink at the last
@@ -699,7 +731,7 @@ impl DirPool {
             return Err(SysError::unsupported("getdents64", Some(&path)));
         }
 
-        let wait = Duration::from_millis(self.inner.cfg.wait_ms);
+        let wait = Duration::from_millis(self.inner().cfg.wait_ms);
         let deadline = Instant::now() + wait;
         let slot = self.acquire_slot(&path, deadline).await?;
 
@@ -737,13 +769,15 @@ impl DirPool {
 
     async fn acquire_slot(&self, path: &str, deadline: Instant) -> Result<WorkerSlot, SysError> {
         loop {
-            let notified = self.inner.notify.notified();
+            let notified = self.inner().notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
-                let mut state = self.inner.state.lock().unwrap();
+                let mut state = self.inner().state.lock().unwrap();
                 if let Some(slot) = state.free.pop() {
                     return Ok(slot);
                 }
-                if state.held < self.inner.cfg.size {
+                if state.held < self.inner().cfg.size {
                     let id = state.next_id;
                     state.next_id += 1;
                     state.held += 1;
@@ -755,7 +789,7 @@ impl DirPool {
             if now >= deadline {
                 return Err(SysError::busy("opendir", Some(path)));
             }
-            if tokio::time::timeout(deadline - now, notified)
+            if tokio::time::timeout(deadline - now, &mut notified)
                 .await
                 .is_err()
             {
@@ -766,11 +800,11 @@ impl DirPool {
 
     fn spawn_worker(&self, id: u64, path: &str) -> Result<WorkerSlot, SysError> {
         let (tx, rx) = mpsc::sync_channel::<PoolJob>(1);
-        let inner = Arc::clone(&self.inner);
-        let idle = Duration::from_millis(self.inner.cfg.idle_ms);
+        let inner = Arc::clone(self.inner());
+        let idle = Duration::from_millis(self.inner().cfg.idle_ms);
         let spawned = std::thread::Builder::new()
             .name(format!("dir-pool-{id}"))
-            .stack_size(WORKER_STACK_BYTES)
+            .stack_size(safe_stack_size(WORKER_STACK_BYTES))
             .spawn(move || {
                 struct HeldGuard {
                     inner: Arc<PoolInner>,
@@ -822,20 +856,20 @@ impl DirPool {
         match spawned {
             Ok(_) => Ok(WorkerSlot { id, tx }),
             Err(e) => {
-                let mut state = self.inner.state.lock().unwrap();
+                let mut state = self.inner().state.lock().unwrap();
                 state.held = state.held.saturating_sub(1);
                 drop(state);
-                self.inner.notify.notify_one();
+                self.inner().notify.notify_one();
                 Err(SysError::from_io(e, "spawn", Some(path)))
             }
         }
     }
 
     fn return_slot(&self, slot: WorkerSlot) {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.inner().state.lock().unwrap();
         state.free.push(slot);
         drop(state);
-        self.inner.notify.notify_one();
+        self.inner().notify.notify_one();
     }
 }
 
@@ -951,6 +985,66 @@ mod tests {
         assert_eq!(pool.readers(), 1);
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(pool.readers(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dir_reader_drop_exits_worker_without_end() {
+        let root = temp_dir("drop-reader");
+        fs::write(root.join("a"), b"").unwrap();
+        let reader = DirReader::new();
+        let _fid = reader
+            .open(root.to_str().unwrap().to_string(), false, false)
+            .await
+            .unwrap();
+        let ended = Arc::clone(&reader.inner.ended);
+        assert!(!ended.ended_flag.load(Ordering::Acquire));
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = ended.ended_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if ended.ended_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("worker thread must exit promptly when DirReader is dropped");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dir_pool_drop_retires_idle_workers_immediately() {
+        let root = temp_dir("drop-pool");
+        fs::write(root.join("a"), b"").unwrap();
+        let pool = DirPool::new(DirPoolConfig {
+            size: 2,
+            wait_ms: 5_000,
+            idle_ms: 60_000,
+        });
+        let _ = pool
+            .list(root.to_str().unwrap().to_string(), 10)
+            .await
+            .unwrap();
+        let inner = Arc::clone(pool.inner());
+        assert_eq!(inner.state.lock().unwrap().held, 1);
+        drop(pool);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = inner.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if inner.state.lock().unwrap().held == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("idle pool workers must exit promptly when DirPool is dropped");
         fs::remove_dir_all(&root).unwrap();
     }
 }

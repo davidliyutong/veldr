@@ -3,12 +3,12 @@
 //! `CoreServices` so cross-compilation needs zero Apple SDK frameworks) with an
 //! 80 ms post-attach settle window.
 
-use machine_sys::{is_watchable_fs, SysError};
+use machine_sys::{is_watchable_fs, safe_stack_size, SysError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 /// Default post-attach settle window (ms) closing macOS async FSEventStreamStart race.
 pub const DEFAULT_FSEVENTS_SETTLE_MS: u64 = 80;
@@ -47,8 +47,9 @@ pub enum DirWatchEvent {
 }
 
 struct EventSink {
-    tx: mpsc::Sender<DirWatchEvent>,
+    tx: Mutex<Option<mpsc::Sender<DirWatchEvent>>>,
     closed: AtomicBool,
+    close_notify: Notify,
     saw_event: AtomicBool,
     overflowed: AtomicBool,
 }
@@ -61,13 +62,21 @@ impl EventSink {
         if matches!(ev, DirWatchEvent::Change(_)) {
             self.saw_event.store(true, Ordering::Release);
         }
-        match self.tx.try_send(ev) {
+        let sender = {
+            let guard = self.tx.lock().unwrap();
+            guard.clone()
+        };
+        let Some(tx) = sender else {
+            return;
+        };
+        match tx.try_send(ev) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.overflowed.store(true, Ordering::Release);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.closed.store(true, Ordering::Release);
+                self.close_notify.notify_waiters();
             }
         }
     }
@@ -76,7 +85,13 @@ impl EventSink {
         if self.closed.load(Ordering::Acquire) || self.saw_event.load(Ordering::Acquire) {
             return;
         }
-        let _ = self.tx.try_send(DirWatchEvent::Change(None));
+        let sender = {
+            let guard = self.tx.lock().unwrap();
+            guard.clone()
+        };
+        if let Some(tx) = sender {
+            let _ = tx.try_send(DirWatchEvent::Change(None));
+        }
     }
 }
 
@@ -108,8 +123,9 @@ impl DirWatch {
 
         let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let sink = Arc::new(EventSink {
-            tx,
+            tx: Mutex::new(Some(tx)),
             closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
             saw_event: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
         });
@@ -126,7 +142,7 @@ impl DirWatch {
             let sink_timer = Arc::clone(&sink);
             std::thread::Builder::new()
                 .name("dir-watch-settle".to_string())
-                .stack_size(64 * 1024)
+                .stack_size(safe_stack_size(256 * 1024))
                 .spawn(move || {
                     std::thread::sleep(Duration::from_millis(settle_ms));
                     sink_timer.emit_settle_if_quiet();
@@ -143,22 +159,36 @@ impl DirWatch {
 
     /// Awaits the next watch event, returning `None` once closed.
     pub async fn next_event(&self) -> Option<DirWatchEvent> {
+        let closed_notified = self.sink.close_notify.notified();
+        tokio::pin!(closed_notified);
+        closed_notified.as_mut().enable();
         if self.sink.closed.load(Ordering::Acquire) {
             return None;
         }
         if self.sink.overflowed.swap(false, Ordering::AcqRel) {
             return Some(DirWatchEvent::Change(None));
         }
-        let mut rx = self.rx.lock().await;
-        match rx.recv().await {
-            Some(ev) => Some(ev),
-            None => {
-                if self.sink.overflowed.swap(false, Ordering::AcqRel)
-                    && !self.sink.closed.load(Ordering::Acquire)
-                {
-                    Some(DirWatchEvent::Change(None))
-                } else {
-                    None
+        let mut rx = tokio::select! {
+            biased;
+            _ = &mut closed_notified => return None,
+            guard = self.rx.lock() => guard,
+        };
+        if self.sink.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut closed_notified => None,
+            ev = rx.recv() => match ev {
+                Some(ev) => Some(ev),
+                None => {
+                    if self.sink.overflowed.swap(false, Ordering::AcqRel)
+                        && !self.sink.closed.load(Ordering::Acquire)
+                    {
+                        Some(DirWatchEvent::Change(None))
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -167,6 +197,10 @@ impl DirWatch {
     /// Stops the underlying OS watch and wakes any pending `next_event()` with `None`.
     pub fn close(&self) {
         self.sink.closed.store(true, Ordering::Release);
+        if let Ok(mut tx) = self.sink.tx.lock() {
+            tx.take();
+        }
+        self.sink.close_notify.notify_waiters();
         if let Some(mut b) = self.backend.lock().unwrap().take() {
             b.stop();
         }
@@ -317,9 +351,16 @@ mod darwin_fsevents {
 
     const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const FSEVENT_STREAM_EVENT_ID_SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    const FSEVENT_FLAG_MUST_SCAN_SUBDIRS: u32 = 0x0000_0001;
+    const FSEVENT_FLAG_USER_DROPPED: u32 = 0x0000_0002;
+    const FSEVENT_FLAG_KERNEL_DROPPED: u32 = 0x0000_0004;
     const FSEVENT_FLAG_NO_DEFER: u32 = 0x0000_0002;
     const FSEVENT_FLAG_FILE_EVENTS: u32 = 0x0000_0010;
     const FSEVENT_FLAG_ROOT_CHANGED: u32 = 0x0000_0020;
+    const FSEVENT_COALESCE_MASK: u32 = FSEVENT_FLAG_ROOT_CHANGED
+        | FSEVENT_FLAG_MUST_SCAN_SUBDIRS
+        | FSEVENT_FLAG_USER_DROPPED
+        | FSEVENT_FLAG_KERNEL_DROPPED;
 
     #[repr(C)]
     struct FSEventStreamContext {
@@ -448,7 +489,7 @@ mod darwin_fsevents {
             } else {
                 *event_flags.add(i)
             };
-            if (flag & FSEVENT_FLAG_ROOT_CHANGED) != 0 {
+            if (flag & FSEVENT_COALESCE_MASK) != 0 {
                 ctx.sink.emit(DirWatchEvent::Change(None));
                 continue;
             }
@@ -645,6 +686,34 @@ mod tests {
 
         watch.close();
         assert!(watch.next_event().await.is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_wakes_parked_next_event() {
+        let dir = temp_dir("close-parked");
+        let watch = Arc::new(
+            DirWatch::start(
+                dir.to_str().unwrap(),
+                DirWatchOptions {
+                    check_watchable: true,
+                    recursive: false,
+                    settle_ms: Some(0),
+                },
+            )
+            .unwrap(),
+        );
+
+        let w = Arc::clone(&watch);
+        let task = tokio::spawn(async move { w.next_event().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        watch.close();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("close() must wake parked next_event()")
+            .unwrap();
+        assert!(res.is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

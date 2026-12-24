@@ -22,6 +22,7 @@
 import { closeSync, constants, openSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
+import { detectHostJsRuntimePlatform } from '../../../backend/shared/artifacts/pins/js-runtime.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { Reader, write } from '../../../backend/shared/lib/streamio.ts';
 import { sleep } from '../../../backend/shared/lib/wait.ts';
@@ -389,6 +390,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       return s;
     };
     const defaultRuntimePin = o.runtimePin !== undefined ? o.runtimePin : defaultJsRuntimePin();
+    const hostRuntimePlatform = defaultRuntimePin?.platform ?? detectHostJsRuntimePlatform();
     const defaultRuntimeStore = defaultRuntimePin
       ? new JsRuntimeStore({
           base: env.base,
@@ -399,11 +401,19 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         })
       : null;
     const runtimeStores = new Map<string, JsRuntimeStore>();
-    const storeForRuntimePin = (rawPin: unknown): JsRuntimeStore | null => {
-      if (rawPin === undefined) return defaultRuntimeStore;
+    const storeForRuntimePin = (rawPin: unknown): { store: JsRuntimeStore | null; mismatch?: string } => {
+      if (rawPin === undefined) return { store: defaultRuntimeStore };
       const pin = normalizeJsRuntimePin(rawPin);
       if (!pin) throw new Fail('bad_request', 400, 'invalid js-runtime pin');
-      if (defaultRuntimePin && sameJsRuntimePin(pin, defaultRuntimePin) && defaultRuntimeStore) return defaultRuntimeStore;
+      if (!hostRuntimePlatform || pin.platform !== hostRuntimePlatform) {
+        return {
+          store: null,
+          mismatch: `js-runtime pin platform ${pin.platform} does not match host platform ${hostRuntimePlatform ?? 'unsupported'}`,
+        };
+      }
+      if (defaultRuntimePin && sameJsRuntimePin(pin, defaultRuntimePin) && defaultRuntimeStore) {
+        return { store: defaultRuntimeStore };
+      }
       const key = jsRuntimePinKey(pin);
       let s = runtimeStores.get(key);
       if (!s) {
@@ -416,7 +426,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         });
         runtimeStores.set(key, s);
       }
-      return s;
+      return { store: s };
     };
     // Held while a host is started or replaced: the streams the hub opens
     // at the same time find the host the first of them started, instead
@@ -787,7 +797,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           await writeLine(s.stream, out);
         },
-        // Checks Tier 1 external runtime (node >= 22 / bun >= 1.2) first, then
+        // Checks Tier 1 external runtime (node >= 22.13 / bun >= 1.4) first, then
         // Tier 2 managed js-runtime; installs via url when online and missing.
         runtime: async (p, ctx) => {
           const probed = await (o.probeRuntime
@@ -796,7 +806,15 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           if (probed) {
             return { ready: true, tier: 1, kind: probed.kind, version: probed.version };
           }
-          const store = storeForRuntimePin(p.pin);
+          const resolved = storeForRuntimePin(p.pin);
+          if (resolved.mismatch) {
+            return {
+              ready: false,
+              ...(hostRuntimePlatform ? { platform: hostRuntimePlatform } : {}),
+              error: resolved.mismatch,
+            };
+          }
+          const store = resolved.store;
           if (!store) {
             return { ready: false, tier: 3, kind: 'builtin', error: 'no managed js-runtime pin for this platform' };
           }
@@ -825,7 +843,9 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         },
         // Hub-uploaded verified js-runtime archive in chunks (offline transfer).
         runtimeUpload: async (p, ctx, s) => {
-          const store = storeForRuntimePin(p.pin);
+          const resolved = storeForRuntimePin(p.pin);
+          if (resolved.mismatch) throw new Fail('bad_request', 400, resolved.mismatch);
+          const store = resolved.store;
           if (!store) throw new Fail('bad_request', 400, 'no managed js-runtime pin for this platform');
           await s.reply();
           let out: { ok: boolean; error?: string } = { ok: true };

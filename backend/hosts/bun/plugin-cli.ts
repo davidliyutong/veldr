@@ -137,7 +137,7 @@ async function command(argv: string[]) {
   if (action === 'init') return initPlugin(resolve(arg), values.id);
   if (action === 'pack' || action === 'export') {
     const key = values.key ? await openSigningKey(resolve(values.key)) : undefined;
-    const packOpts = values.native ? { nativeDir: resolve(values.native) } : undefined;
+    const packOpts = { ...(values.native ? { nativeDir: resolve(values.native) } : {}), requireNative: true };
     const bytes = action === 'pack' ? (await packPlugin(arg, key, packOpts)).bytes : await shippedArchive(arg);
     const { manifest, signer } = await readPackage(bytes, checkModule);
     const output = resolve(values.out ?? manifest.id + '-' + manifest.version + '.zip');

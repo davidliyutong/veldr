@@ -615,7 +615,13 @@ function signalProven(s: Stale, sig: NodeJS.Signals): boolean {
 /** Ends the groups of the stale records in dir (their hosts are gone) that
  * are provably theirs, and removes those records; a host's records while
  * it runs are its own and stay. */
-export async function sweepGroups(o: { dir: string; logger: Logger; timing?: Partial<SweepTiming>; now?: number }): Promise<void> {
+export async function sweepGroups(o: {
+  dir: string;
+  logger: Logger;
+  timing?: Partial<SweepTiming>;
+  now?: number;
+  standaloneDarwin?: boolean;
+}): Promise<void> {
   const t = { ...SWEEP_TIMING, ...o.timing };
   const now = o.now ?? Date.now();
   let names: string[];
@@ -626,6 +632,10 @@ export async function sweepGroups(o: { dir: string; logger: Logger; timing?: Par
     return;
   }
   const uid = process.getuid?.() ?? -1;
+  // Standalone macOS chat-host.mjs only has `ps:` start tokens and cannot
+  // verify native sysctl (`sec.usec`) host tokens; leave native records
+  // untouched for the native node's sweepGroups().
+  const standaloneDarwin = o.standaloneDarwin ?? (darwin && (startToken(process.pid)?.startsWith(PS_TOKEN_PREFIX) ?? false));
   const stale: Stale[] = [];
   for (const name of names) {
     const file = posix.join(o.dir, name);
@@ -643,6 +653,7 @@ export async function sweepGroups(o: { dir: string; logger: Logger; timing?: Par
         if (now - st.mtimeMs > BAD_RECORD_MS) await fsp.rm(file, { force: true });
         continue;
       }
+      if (standaloneDarwin && !rec.hostStart.startsWith(PS_TOKEN_PREFIX)) continue;
       // Its host runs: its own.
       if (tokenOf(rec.host, rec.hostStart) === rec.hostStart) continue;
       stale.push({ file, rec, known: known(rec) });

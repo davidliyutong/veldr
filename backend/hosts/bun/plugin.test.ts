@@ -721,6 +721,15 @@ extended('third-party plugin pack bundles signed per-platform native addons with
   // Tampering with a binary against SHA256SUMS fails packing.
   writeFileSync(join(nativeDist, 'nativeplug-linux-amd64.node'), Buffer.from('tampered'));
   await expect(packPlugin(root, publisher)).rejects.toThrow(/SHA256SUMS/);
+
+  // External native plugin with no built addons fails loudly when requireNative is set
+  // (never silently falling back to the repo's dist/native or emitting 0 nativeArtifacts).
+  const emptyRoot = tempDir('pkg-native-missing-');
+  initPlugin(emptyRoot, 'missingnative');
+  const emptyManifestPath = join(emptyRoot, 'manifest.json');
+  const emptyManifest = JSON.parse(readFileSync(emptyManifestPath, 'utf8'));
+  writeFileSync(emptyManifestPath, JSON.stringify({ ...emptyManifest, native: { rust: 'native', targets: ['machine'] } }, null, 2));
+  await expect(packPlugin(emptyRoot, publisher, { requireNative: true })).rejects.toThrow(/native addon directory not found/);
 });
 
 extended(

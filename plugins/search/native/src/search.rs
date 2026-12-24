@@ -2,16 +2,16 @@
 // `grep-searcher`, and `regex` with bounded memory, file/line/result limits,
 // cancellation, deadline enforcement, and deterministic UTF-8 byte-order output.
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkMatch};
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::excerpt::{decode_lossy_1to1, excerpt};
 use crate::pattern::{GlobMatcher, QueryMatcher, DEFAULT_IGNORED_DIRS, VCS_DIRS};
@@ -23,6 +23,14 @@ pub const MAX_FILES: usize = 100_000;
 /// Maximum line length searched/returned (256 KiB); longer matching lines are
 /// skipped and counted in `skipped_long_lines`.
 pub const MAX_LINE_BYTES: usize = 256 << 10;
+
+/// Safety bounds on ignore files (`.gitignore`, `.ignore`, `.rgignore`).
+const MAX_IGNORE_FILE_BYTES: u64 = 128 << 10;
+const MAX_IGNORE_TOTAL_BYTES: usize = 4 << 20;
+const MAX_IGNORE_TOTAL_RULES: usize = 8192;
+/// Ignore files loaded per directory in ascending precedence order (`.rgignore`
+/// overrides `.ignore`, which overrides `.gitignore`).
+const IGNORE_FILENAMES: &[&str] = &[".gitignore", ".ignore", ".rgignore"];
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -165,6 +173,128 @@ fn open_regular_nonblocking(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
+#[derive(Default)]
+struct IgnoreBudget {
+    rules_left: usize,
+    bytes_left: usize,
+}
+
+impl IgnoreBudget {
+    fn new() -> Self {
+        Self {
+            rules_left: MAX_IGNORE_TOTAL_RULES,
+            bytes_left: MAX_IGNORE_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Safely reads a single ignore file (`.gitignore`, `.ignore`, `.rgignore`)
+/// without following symlinks or blocking on FIFOs, bounded by per-file and
+/// total byte/rule budgets.
+fn read_ignore_file_safe(
+    dir: &Path,
+    filename: &str,
+    budget: &mut IgnoreBudget,
+) -> Option<Gitignore> {
+    if budget.rules_left == 0 || budget.bytes_left == 0 {
+        return None;
+    }
+    let path = dir.join(filename);
+    let lst = fs::symlink_metadata(&path).ok()?;
+    if !lst.file_type().is_file() {
+        return None;
+    }
+    let file = open_regular_nonblocking(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if meta.nlink() != 1 {
+        return None;
+    }
+    let size = meta.len();
+    if size == 0 || size > MAX_IGNORE_FILE_BYTES || (size as usize) > budget.bytes_left {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(size as usize);
+    file.take(MAX_IGNORE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_IGNORE_FILE_BYTES || buf.len() > budget.bytes_left {
+        return None;
+    }
+    budget.bytes_left = budget.bytes_left.saturating_sub(buf.len());
+    let text = String::from_utf8_lossy(&buf);
+    let mut builder = GitignoreBuilder::new(dir);
+    let mut added = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if budget.rules_left == 0 {
+            break;
+        }
+        budget.rules_left -= 1;
+        let _ = builder.add_line(None, line);
+        added += 1;
+    }
+    if added == 0 {
+        return None;
+    }
+    builder.build().ok()
+}
+
+fn load_dir_ignores(dir: &Path, budget: &mut IgnoreBudget, out: &mut Vec<Arc<Gitignore>>) {
+    for name in IGNORE_FILENAMES {
+        if let Some(gi) = read_ignore_file_safe(dir, name, budget) {
+            out.push(Arc::new(gi));
+        }
+    }
+}
+
+fn load_parent_ignores(root: &Path, budget: &mut IgnoreBudget) -> Vec<Arc<Gitignore>> {
+    let mut ancestors = Vec::new();
+    let mut cur = root.parent();
+    while let Some(p) = cur {
+        ancestors.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    ancestors.reverse();
+    let mut chain = Vec::new();
+    for anc in ancestors {
+        load_dir_ignores(&anc, budget, &mut chain);
+    }
+    chain
+}
+
+fn is_ignored(abs: &Path, is_dir: bool, chain: &[Arc<Gitignore>]) -> bool {
+    for gi in chain.iter().rev() {
+        match gi.matched(abs, is_dir) {
+            ignore::Match::Ignore(_) => return true,
+            ignore::Match::Whitelist(_) => return false,
+            ignore::Match::None => {}
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn verify_non_symlink_dir(path: &Path) -> bool {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NOCTTY);
+    opts.open(path).is_ok()
+}
+
+#[cfg(not(unix))]
+fn verify_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
 fn check_root(dir: &str) -> Result<(), SearchError> {
     let meta = fs::metadata(dir).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => SearchError::NotFound(format!("{dir}: {e}")),
@@ -215,41 +345,6 @@ pub fn run_search(
     let exclude = GlobMatcher::new(&exclude_patterns);
 
     let root = Path::new(&opts.dir).to_path_buf();
-    let root_for_filter = root.clone();
-    let exclude_for_filter = exclude.clone();
-    let cancel_for_filter = Arc::clone(cancelled);
-
-    let mut builder = WalkBuilder::new(&root);
-    builder
-        .hidden(false)
-        .follow_links(false)
-        .same_file_system(false)
-        .standard_filters(false)
-        .sort_by_file_name(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
-
-    if !opts.no_ignore {
-        builder
-            .git_ignore(true)
-            .ignore(true)
-            .require_git(false)
-            .parents(true)
-            .git_global(false)
-            .git_exclude(false);
-    }
-
-    builder.filter_entry(move |entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        if cancel_for_filter.load(Ordering::Relaxed) {
-            return false;
-        }
-        let Some(rel) = rel_posix(&root_for_filter, entry.path()) else {
-            return true;
-        };
-        !exclude_for_filter.self_matches(&rel)
-    });
-
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
         .binary_detection(BinaryDetection::quit(b'\x00'))
@@ -271,7 +366,23 @@ pub fn run_search(
         }
     };
 
-    for entry in builder.build() {
+    let mut ignore_budget = IgnoreBudget::new();
+    let initial_ignores = if opts.no_ignore {
+        Vec::new()
+    } else {
+        load_parent_ignores(&root, &mut ignore_budget)
+    };
+
+    struct WalkFrame {
+        dir: PathBuf,
+        ignores: Vec<Arc<Gitignore>>,
+    }
+    let mut stack: Vec<WalkFrame> = vec![WalkFrame {
+        dir: root.clone(),
+        ignores: initial_ignores,
+    }];
+
+    'walk: while let Some(frame) = stack.pop() {
         if cancelled.load(Ordering::Relaxed) {
             return Err(SearchError::Cancelled);
         }
@@ -279,77 +390,144 @@ pub fn run_search(
             set_reason("timeout");
             break;
         }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if entry.depth() == 0 {
-            continue;
-        }
-        // Only regular files (never directories, symlinks, FIFOs, sockets, or devices).
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let Some(rel) = rel_posix(&root, entry.path()) else {
-            continue;
-        };
-        if !include.is_empty() && !include.any_matches(&rel) {
+        if frame.dir != root && !verify_non_symlink_dir(&frame.dir) {
             continue;
         }
 
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > opts.max_file_size {
-            continue;
+        let mut ignores = frame.ignores;
+        if !opts.no_ignore {
+            load_dir_ignores(&frame.dir, &mut ignore_budget, &mut ignores);
         }
 
-        if files_read >= opts.max_files {
-            set_reason("max_files");
-            break;
-        }
-        files_read += 1;
-
-        let Ok(file) = open_regular_nonblocking(entry.path()) else {
+        let Ok(rd) = fs::read_dir(&frame.dir) else {
             continue;
         };
-        // Re-check fstat on the open descriptor to prevent TOCTOU with symlinks/FIFOs.
-        let Ok(fd_meta) = file.metadata() else {
-            continue;
-        };
-        if !fd_meta.file_type().is_file() || fd_meta.len() > opts.max_file_size {
-            continue;
+        let mut entries: Vec<(std::ffi::OsString, PathBuf, Option<fs::FileType>)> = Vec::new();
+        for ent in rd {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(SearchError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                set_reason("timeout");
+                break 'walk;
+            }
+            let Ok(ent) = ent else {
+                continue;
+            };
+            let ft = ent.file_type().ok();
+            entries.push((ent.file_name(), ent.path(), ft));
+        }
+        // Deterministic UTF-8 raw byte order per directory.
+        entries.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for (_name, entry_path, ft_opt) in entries {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(SearchError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                set_reason("timeout");
+                break 'walk;
+            }
+
+            let Some(rel) = rel_posix(&root, &entry_path) else {
+                continue;
+            };
+            if exclude.self_matches(&rel) {
+                continue;
+            }
+
+            let ft = match ft_opt {
+                Some(ft) => ft,
+                None => match fs::symlink_metadata(&entry_path) {
+                    Ok(m) => m.file_type(),
+                    Err(_) => continue,
+                },
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            if !is_dir && !ft.is_file() {
+                continue;
+            }
+            if !opts.no_ignore && is_ignored(&entry_path, is_dir, &ignores) {
+                continue;
+            }
+
+            if is_dir {
+                subdirs.push(entry_path);
+                continue;
+            }
+
+            if !include.is_empty() && !include.any_matches(&rel) {
+                continue;
+            }
+
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.len() > opts.max_file_size {
+                continue;
+            }
+
+            if files_read >= opts.max_files {
+                set_reason("max_files");
+                break 'walk;
+            }
+            files_read += 1;
+
+            let Ok(file) = open_regular_nonblocking(&entry_path) else {
+                continue;
+            };
+            // Re-check fstat on the open descriptor to prevent TOCTOU with symlinks/FIFOs.
+            let Ok(fd_meta) = file.metadata() else {
+                continue;
+            };
+            if !fd_meta.file_type().is_file() || fd_meta.len() > opts.max_file_size {
+                continue;
+            }
+
+            let mut sink = FileSink {
+                matcher: &matcher,
+                cancelled: cancelled.as_ref(),
+                deadline,
+                max_line_bytes: opts.max_line_bytes,
+                max_results: opts.max_results,
+                match_count: &mut match_count,
+                skipped_long_lines: &mut skipped_long_lines,
+                matches: Vec::new(),
+                cancelled_hit: false,
+                timed_out: false,
+            };
+
+            // Cap bytes read to `opts.max_file_size` so growing/virtual files cannot exceed it.
+            let _ = searcher.search_reader(&matcher, file.take(opts.max_file_size), &mut sink);
+            if sink.cancelled_hit {
+                return Err(SearchError::Cancelled);
+            }
+            if !sink.matches.is_empty() {
+                files.push(SearchFile {
+                    path: rel,
+                    matches: sink.matches,
+                });
+            }
+            if sink.timed_out {
+                set_reason("timeout");
+                break 'walk;
+            }
+            if match_count >= opts.max_results {
+                set_reason("max_results");
+                break 'walk;
+            }
         }
 
-        let mut sink = FileSink {
-            matcher: &matcher,
-            cancelled: cancelled.as_ref(),
-            deadline,
-            max_line_bytes: opts.max_line_bytes,
-            max_results: opts.max_results,
-            match_count: &mut match_count,
-            skipped_long_lines: &mut skipped_long_lines,
-            matches: Vec::new(),
-            cancelled_hit: false,
-            timed_out: false,
-        };
-
-        let _ = searcher.search_reader(&matcher, file, &mut sink);
-        if sink.cancelled_hit {
-            return Err(SearchError::Cancelled);
-        }
-        if !sink.matches.is_empty() {
-            files.push(SearchFile {
-                path: rel,
-                matches: sink.matches,
+        // Push subdirectories in reverse sorted order so DFS pops them in ascending byte order.
+        for sub in subdirs.into_iter().rev() {
+            stack.push(WalkFrame {
+                dir: sub,
+                ignores: ignores.clone(),
             });
-        }
-        if sink.timed_out {
-            set_reason("timeout");
-            break;
-        }
-        if match_count >= opts.max_results {
-            set_reason("max_results");
-            break;
         }
     }
 
@@ -553,5 +731,111 @@ mod tests {
         let res = run_search(&t.opts("needle"), &cancel).unwrap();
         let paths: Vec<&str> = res.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["literalx", "src/nested/file1.ts"]);
+    }
+
+    #[test]
+    fn regexes_that_can_match_newline_still_match_every_line() {
+        let t = TempTree::new(&[
+            ("a.txt", b"foo\nbar\nbaz\n"),
+            ("b.txt", b"bar\nfoo\n  foo\n"),
+            ("c.txt", b"\"a\nb\"\n\"cd\"\n"),
+            ("d.txt", b"foo\nbar\nfooXbar\n"),
+            ("e.txt", b"abc\x80d\n"),
+        ]);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let run_re = |file: &str, pattern: &str| -> Vec<(u32, String)> {
+            let mut opts = t.opts(pattern);
+            opts.regex = true;
+            opts.includes = vec![file.to_string()];
+            let out = run_search(&opts, &cancel).unwrap();
+            out.files
+                .into_iter()
+                .flat_map(|f| f.matches.into_iter().map(|m| (m.line, m.preview)))
+                .collect()
+        };
+
+        assert_eq!(run_re("a.txt", r"foo\s*"), vec![(1, "foo".to_string())]);
+        assert_eq!(run_re("a.txt", r"bar\s*"), vec![(2, "bar".to_string())]);
+        assert_eq!(
+            run_re("a.txt", r"\w+\s*"),
+            vec![
+                (1, "foo".to_string()),
+                (2, "bar".to_string()),
+                (3, "baz".to_string())
+            ]
+        );
+        assert_eq!(
+            run_re("a.txt", r"[^x]+"),
+            vec![
+                (1, "foo".to_string()),
+                (2, "bar".to_string()),
+                (3, "baz".to_string())
+            ]
+        );
+        assert_eq!(run_re("b.txt", r"\s+foo"), vec![(3, "  foo".to_string())]);
+        assert_eq!(
+            run_re("c.txt", r#"[^"]+""#),
+            vec![(2, "b\"".to_string()), (3, "\"cd\"".to_string())]
+        );
+        // Single-line mode: `(?s)foo.bar` must not match across lines 1..2, only line 3.
+        assert_eq!(
+            run_re("d.txt", r"(?s)foo.bar"),
+            vec![(3, "fooXbar".to_string())]
+        );
+
+        // Standalone invalid continuation byte immediately after match preserves full range.
+        let mut opts_e = t.opts("abc");
+        opts_e.includes = vec!["e.txt".to_string()];
+        let out_e = run_search(&opts_e, &cancel).unwrap();
+        assert_eq!(out_e.files.len(), 1);
+        assert_eq!(out_e.files[0].matches[0].preview, "abc\u{FFFD}d");
+        assert_eq!(out_e.files[0].matches[0].ranges, vec![vec![0, 3]]);
+    }
+
+    #[test]
+    fn respects_rgignore_and_skips_symlinked_or_fifo_ignore_files() {
+        let t = TempTree::new(&[
+            (".gitignore", b"*.log\n"),
+            (".rgignore", b"!important.log\nsecret.txt\n"),
+            ("drop.log", b"needle\n"),
+            ("important.log", b"needle\n"),
+            ("secret.txt", b"needle\n"),
+            ("ok.txt", b"needle\n"),
+        ]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_search(&t.opts("needle"), &cancel).unwrap();
+        let paths: Vec<&str> = res.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["important.log", "ok.txt"]);
+
+        // Symlinked and FIFO `.gitignore` must not hang or bypass timeout.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+
+            let fifo_tree = TempTree::new(&[("ok.txt", b"needle\n")]);
+            let fifo_path = fifo_tree.dir.join("pipe");
+            let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+            assert!(status.success());
+            symlink(&fifo_path, fifo_tree.dir.join(".gitignore")).unwrap();
+            let mut opts = fifo_tree.opts("needle");
+            opts.timeout_ms = 500;
+            let out = run_search(&opts, &cancel).unwrap();
+            assert_eq!(out.files.len(), 1);
+            assert_eq!(out.files[0].path, "ok.txt");
+
+            let direct_fifo = TempTree::new(&[("ok.txt", b"needle\n")]);
+            let status2 = Command::new("mkfifo")
+                .arg(direct_fifo.dir.join(".gitignore"))
+                .status()
+                .unwrap();
+            assert!(status2.success());
+            let mut opts2 = direct_fifo.opts("needle");
+            opts2.timeout_ms = 500;
+            let out2 = run_search(&opts2, &cancel).unwrap();
+            assert_eq!(out2.files.len(), 1);
+            assert_eq!(out2.files[0].path, "ok.txt");
+        }
     }
 }

@@ -63,20 +63,73 @@ impl QueryMatcher {
         Ok(Self { re })
     }
 
-    /// Finds the next non-empty match starting at or after byte offset `at`,
-    /// preserving full lookbehind context before `at`.
-    fn find_non_empty_at(&self, haystack: &[u8], at: usize) -> Option<(usize, usize)> {
+    /// Finds the next non-empty match within a single stripped line starting at
+    /// or after `at`, preserving full lookbehind context before `at`.
+    fn find_non_empty_in_line(&self, line: &[u8], at: usize) -> Option<(usize, usize)> {
         let mut pos = at;
-        while pos <= haystack.len() {
-            let m = self.re.find_at(haystack, pos)?;
+        while pos <= line.len() {
+            let m = self.re.find_at(line, pos)?;
             if m.end() > m.start() {
                 return Some((m.start(), m.end()));
             }
-            if m.start() >= haystack.len() {
+            if m.start() >= line.len() {
                 break;
             }
-            let (_, w) = decode_rune(haystack, m.start());
+            let (_, w) = decode_rune(line, m.start());
             pos = m.start() + w.max(1);
+        }
+        None
+    }
+
+    /// Finds the next non-empty single-line match starting at or after `at` in
+    /// `haystack`, strictly guaranteeing the returned span never contains or
+    /// crosses `\n` (satisfying `grep_matcher::Matcher::line_terminator`).
+    fn find_non_empty_single_line(&self, haystack: &[u8], at: usize) -> Option<(usize, usize)> {
+        let mut pos = at;
+        while pos <= haystack.len() {
+            let m = self.re.find_at(haystack, pos)?;
+            let slice = &haystack[m.start()..m.end()];
+            if !slice.contains(&b'\n') {
+                if m.end() > m.start() {
+                    return Some((m.start(), m.end()));
+                }
+                if m.start() >= haystack.len() {
+                    break;
+                }
+                let (_, w) = decode_rune(haystack, m.start());
+                pos = m.start() + w.max(1);
+                continue;
+            }
+
+            // Match touched or crossed `\n` (e.g. `foo\s*`, `[^x]+`, `\s+foo`, `(?s)foo.bar`).
+            // Restrict to the single line containing `m.start()` (stripping trailing `\r`).
+            let line_start = haystack[..m.start()]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            let line_end = haystack[m.start()..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(haystack.len(), |i| m.start() + i);
+            let eff_end = if line_end > line_start && haystack[line_end - 1] == b'\r' {
+                line_end - 1
+            } else {
+                line_end
+            };
+
+            let rel_at = pos.max(line_start).saturating_sub(line_start);
+            if rel_at <= eff_end - line_start {
+                if let Some((s, e)) =
+                    self.find_non_empty_in_line(&haystack[line_start..eff_end], rel_at)
+                {
+                    return Some((line_start + s, line_start + e));
+                }
+            }
+
+            if line_end >= haystack.len() {
+                break;
+            }
+            pos = line_end + 1;
         }
         None
     }
@@ -87,7 +140,7 @@ impl QueryMatcher {
         let mut out = Vec::new();
         let mut pos = 0;
         while out.len() < max && pos <= line.len() {
-            let Some((s, e)) = self.find_non_empty_at(line, pos) else {
+            let Some((s, e)) = self.find_non_empty_in_line(line, pos) else {
                 break;
             };
             out.push((s, e));
@@ -103,7 +156,7 @@ impl GrepMatcher for QueryMatcher {
 
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, Self::Error> {
         Ok(self
-            .find_non_empty_at(haystack, at)
+            .find_non_empty_single_line(haystack, at)
             .map(|(s, e)| Match::new(s, e)))
     }
 

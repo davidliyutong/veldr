@@ -5,8 +5,9 @@
 //   - Tier 1: Probe `${ENV_PREFIX}JS_RUNTIME`, `PATH`, and common user install
 //     locations (`~/.bun/bin/bun`, `~/.nvm/versions/node/*/bin/node`,
 //     `~/.fnm/node-versions/*/installation/bin/node`, `~/.volta/bin/node`,
-//     `/opt/homebrew/bin/node`, `/usr/local/bin/node`) for `node >= 22.0.0`
-//     or `bun >= 1.2.0` via bounded `execFile` (no shell).
+//     `/opt/homebrew/bin/node`, `/usr/local/bin/node`) for `node >= 22.13.0`
+//     or `bun >= 1.4.0` with working `node:sqlite` and `node:worker_threads`
+//     via bounded `execFile` (no shell).
 //   - Tier 2: Verify/install pinned `js-runtime` archive under
 //     `<base>/deps/js-runtime/<version>/` via `#machine/artifacts.ts` (SHA-256
 //     verified before unpack, safe yauzl ZIP extraction, atomic rename, 14-day
@@ -22,6 +23,8 @@ import {
   JS_RUNTIME,
   JS_RUNTIME_BIN_NAME,
   JS_RUNTIME_DIR,
+  JS_RUNTIME_MIN_BUN,
+  JS_RUNTIME_MIN_NODE,
   JS_RUNTIME_PLATFORMS,
   MAX_JS_RUNTIME_ARCHIVE,
   MAX_JS_RUNTIME_UNPACKED,
@@ -34,6 +37,7 @@ import {
   type JsRuntimePlatform,
 } from '../../../backend/shared/artifacts/pins/js-runtime.ts';
 import { isSafeFilename, isValidSemver, isValidSha256 } from '../../../backend/shared/artifacts/manifest.ts';
+import { ensurePrivateDir } from '../../../backend/shared/host/hostdirs.ts';
 import { isExecutable } from '../../../backend/shared/host/path.ts';
 import { env as brandEnv } from '../../../backend/shared/lib/brand.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
@@ -98,6 +102,7 @@ export interface JsRuntimeWirePin {
 }
 
 export type ExecVersionProbe = (bin: string, signal?: AbortSignal) => Promise<string | null>;
+export type ExecCapabilityProbe = (bin: string, signal?: AbortSignal) => Promise<boolean>;
 
 export interface ProbeJsRuntimeOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -111,6 +116,8 @@ export interface ProbeJsRuntimeOptions {
   readonly listDir?: (dir: string) => Promise<readonly string[]>;
   /** Injectable version execution probe (tests). */
   readonly execVersion?: ExecVersionProbe;
+  /** Injectable capability check verifying `node:sqlite` + `node:worker_threads` (tests). */
+  readonly execCapabilities?: ExecCapabilityProbe;
 }
 
 export interface RuntimeCandidate {
@@ -296,8 +303,26 @@ export async function candidateRuntimePaths(
   return out;
 }
 
+const CAPABILITY_CHECK_CODE =
+  "const s=require('node:sqlite');const w=require('node:worker_threads');if(typeof s.DatabaseSync!=='function'||typeof w.Worker!=='function')process.exit(1);";
+
+function buildProbeEnv(opts?: { readonly home?: string; readonly env?: Readonly<Record<string, string | undefined>> }): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {
+    PATH: '/usr/bin:/bin',
+    HOME: opts?.home ?? opts?.env?.HOME ?? process.env.HOME ?? '/tmp',
+    LC_ALL: 'C',
+  };
+  if (opts?.env?.VOLTA_HOME) out.VOLTA_HOME = opts.env.VOLTA_HOME;
+  return out;
+}
+
 /** Runs `bin --version` safely via `execFile` (no shell) with bounded timeout and output cap. */
-export function execRuntimeVersion(bin: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, signal?: AbortSignal): Promise<string | null> {
+export function execRuntimeVersion(
+  bin: string,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  signal?: AbortSignal,
+  envOpts?: { readonly home?: string; readonly env?: Readonly<Record<string, string | undefined>> },
+): Promise<string | null> {
   if (!bin || !posix.isAbsolute(bin) || bin.includes('\0')) return Promise.resolve(null);
   return new Promise((resolve) => {
     const child = execFile(
@@ -309,11 +334,7 @@ export function execRuntimeVersion(bin: string, timeoutMs = DEFAULT_PROBE_TIMEOU
         maxBuffer: 4096,
         windowsHide: true,
         signal,
-        env: {
-          PATH: '/usr/bin:/bin',
-          HOME: process.env.HOME ?? '/tmp',
-          LC_ALL: 'C',
-        },
+        env: buildProbeEnv(envOpts),
       },
       (err, stdout) => {
         if (err || typeof stdout !== 'string') return resolve(null);
@@ -321,6 +342,36 @@ export function execRuntimeVersion(bin: string, timeoutMs = DEFAULT_PROBE_TIMEOU
       },
     );
     child.on('error', () => resolve(null));
+  });
+}
+
+/** Verifies `bin` can load `node:sqlite` (`DatabaseSync`) and
+ * `node:worker_threads` (`Worker`) without flags (rejecting `--without-sqlite`
+ * builds and older runtimes). */
+export function execRuntimeCapabilities(
+  bin: string,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  signal?: AbortSignal,
+  envOpts?: { readonly home?: string; readonly env?: Readonly<Record<string, string | undefined>> },
+): Promise<boolean> {
+  if (!bin || !posix.isAbsolute(bin) || bin.includes('\0')) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const child = execFile(
+      bin,
+      ['-e', CAPABILITY_CHECK_CODE],
+      {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 4096,
+        windowsHide: true,
+        signal,
+        env: buildProbeEnv(envOpts),
+      },
+      (err) => {
+        resolve(!err);
+      },
+    );
+    child.on('error', () => resolve(false));
   });
 }
 
@@ -343,13 +394,17 @@ function classifyVersionOutput(
   return null;
 }
 
-/** Tier 1: Probes for a qualifying existing external JS runtime (`node >= 22.0.0`
- * or `bun >= 1.2.0`) in priority order (`${ENV_PREFIX}JS_RUNTIME` -> `PATH` ->
- * common user locations). Returns null when none qualifies. */
+/** Tier 1: Probes for a qualifying existing external JS runtime (`node >= 22.13.0`
+ * or `bun >= 1.4.0` with working `node:sqlite` + `node:worker_threads`) in
+ * priority order (`${ENV_PREFIX}JS_RUNTIME` -> `PATH` -> common user locations).
+ * Returns null when none qualifies. */
 export async function probeJsRuntime(opts: ProbeJsRuntimeOptions = {}): Promise<ProbedRuntime | null> {
   const isExec = opts.isExec ?? isExecutable;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const execVersion: ExecVersionProbe = opts.execVersion ?? ((bin, sig) => execRuntimeVersion(bin, timeoutMs, sig));
+  const envOpts = { home: opts.home, env: opts.env };
+  const execVersion: ExecVersionProbe = opts.execVersion ?? ((bin, sig) => execRuntimeVersion(bin, timeoutMs, sig, envOpts));
+  const execCapabilities: ExecCapabilityProbe =
+    opts.execCapabilities ?? (opts.execVersion ? async () => true : (bin, sig) => execRuntimeCapabilities(bin, timeoutMs, sig, envOpts));
   const candidates = await candidateRuntimePaths({
     env: opts.env,
     home: opts.home,
@@ -365,12 +420,22 @@ export async function probeJsRuntime(opts: ProbeJsRuntimeOptions = {}): Promise<
       continue;
     }
     const matched = classifyVersionOutput(cand.kind, stdout);
-    if (matched) {
-      return { kind: matched.kind, bin: cand.bin, version: matched.version, source: cand.source };
+    if (!matched) {
+      if (cand.source === 'env') {
+        opts.logger?.(
+          `chat: ${JS_RUNTIME_ENV}=${cand.bin} does not meet minimum version (need node >= ${JS_RUNTIME_MIN_NODE} or bun >= ${JS_RUNTIME_MIN_BUN})`,
+        );
+      }
+      continue;
     }
-    if (cand.source === 'env') {
-      opts.logger?.(`chat: ${JS_RUNTIME_ENV}=${cand.bin} does not meet minimum version (need node >= 22.0.0 or bun >= 1.2.0)`);
+    const capable = await execCapabilities(cand.bin, opts.signal).catch(() => false);
+    if (!capable) {
+      if (cand.source === 'env') {
+        opts.logger?.(`chat: ${JS_RUNTIME_ENV}=${cand.bin} lacks required node:sqlite or node:worker_threads support`);
+      }
+      continue;
     }
+    return { kind: matched.kind, bin: cand.bin, version: matched.version, source: cand.source };
   }
   return null;
 }
@@ -465,6 +530,8 @@ export class JsRuntimeStore {
         if (!out) throw new Error(`managed js-runtime ${this.pin.version} failed to execute --version`);
         const parsed = classifyVersionOutput('auto', out);
         if (!parsed) throw new Error(`managed js-runtime ${this.pin.version} reported unsupported version: ${out.trim()}`);
+        const capable = await execRuntimeCapabilities(bin, 10_000, signal);
+        if (!capable) throw new Error(`managed js-runtime ${this.pin.version} lacks required node:sqlite or node:worker_threads support`);
       });
   }
 
@@ -493,7 +560,7 @@ export class JsRuntimeStore {
   fetch(url: string, o: { env: Record<string, string>; signal: AbortSignal }): Promise<boolean> {
     return this.locked(async () => {
       if (await this.installed()) return false;
-      await mkdir(this.root.root, { recursive: true, mode: 0o700 });
+      await ensurePrivateDir(this.root.root, 'managed js-runtime directory');
       const s = await download(this.root, url, { env: o.env, signal: o.signal, max: MAX_JS_RUNTIME_ARCHIVE, timeoutMs: this.downloadMs });
       try {
         await this.install(s, undefined, o.signal);
@@ -507,7 +574,7 @@ export class JsRuntimeStore {
   /** Installs a Hub-uploaded archive received in chunks. */
   receive(chunks: AsyncIterable<Buffer>, signal?: AbortSignal): Promise<void> {
     return this.locked(async () => {
-      await mkdir(this.root.root, { recursive: true, mode: 0o700 });
+      await ensurePrivateDir(this.root.root, 'managed js-runtime directory');
       const s = await receive(this.root, chunks, MAX_JS_RUNTIME_ARCHIVE);
       try {
         await this.install(s, undefined, signal);
@@ -606,8 +673,7 @@ async function existingFileDigest(path: string): Promise<string> {
 
 async function writeBundleAtomically(dest: string, bytes: Uint8Array, digest: string): Promise<string> {
   const dir = posix.dirname(dest);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') await chmod(dir, 0o700).catch(() => {});
+  await ensurePrivateDir(dir, 'chat-host bundle directory');
 
   if ((await existingFileDigest(dest)) === digest) {
     const now = new Date();

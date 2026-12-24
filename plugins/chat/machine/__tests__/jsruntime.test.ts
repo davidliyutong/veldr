@@ -21,6 +21,7 @@ import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
 import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
 import { chatProtocol } from '../../protocol.ts';
+import { releaseStartLockFile, tryAcquireStartLockFile } from '../host/host/runtime.ts';
 import { chatMachine } from '../index.ts';
 import {
   ACTIVE_JS_RUNTIME_PIN_FILE,
@@ -88,16 +89,16 @@ async function makeFakeRuntimeArchive(
 }
 
 describe('Tier 1 external JS runtime probing', () => {
-  test('honors explicit ENV override first, falls back through PATH and common locations, and rejects old versions', async () => {
+  test('honors explicit ENV override first, falls back through PATH and common locations, and rejects old versions or missing node:sqlite', async () => {
     const versions: Record<string, string> = {
-      '/custom/old-node': 'v20.18.0\n',
+      '/custom/old-node': 'v22.12.0\n',
       '/usr/bin/node': 'v21.7.3\n',
-      '/usr/bin/bun': '1.1.45\n',
-      '/home/u/.bun/bin/bun': '1.1.9\n',
+      '/usr/bin/bun': '1.3.9\n',
+      '/home/u/.bun/bin/bun': '1.3.0\n',
       '/home/u/.nvm/versions/node/v20.19.0/bin/node': 'v20.19.0\n',
       '/home/u/.nvm/versions/node/v22.14.0/bin/node': 'v22.14.0\n',
       '/home/u/.nvm/versions/node/v24.1.0/bin/node': 'v24.1.0\n',
-      '/opt/homebrew/bin/node': 'v22.0.0\n',
+      '/opt/homebrew/bin/node': 'v22.13.0\n',
     };
     const isExec = async (p: string) => p in versions;
     const execVersion = async (p: string) => versions[p] ?? null;
@@ -107,7 +108,7 @@ describe('Tier 1 external JS runtime probing', () => {
       return [];
     };
 
-    // 1. Old override skipped -> old PATH skipped -> picks newest nvm node (v24.1.0)
+    // 1. Node 22.12.0 override skipped -> old PATH (bun 1.3.9) skipped -> picks newest nvm node (v24.1.0)
     const probed = await probeJsRuntime({
       env: { [JS_RUNTIME_ENV]: '/custom/old-node', PATH: '/usr/bin:/bin', HOME: '/home/u' },
       home: '/home/u',
@@ -117,8 +118,24 @@ describe('Tier 1 external JS runtime probing', () => {
     });
     expect(probed).toEqual({ kind: 'node', bin: '/home/u/.nvm/versions/node/v24.1.0/bin/node', version: '24.1.0', source: 'common' });
 
-    // 2. Qualifying explicit override wins immediately (including auto-detected bun)
-    versions['/custom/my-runtime'] = '1.3.2\n';
+    // 1b. Runtime compiled --without-sqlite fails capability probe and falls through to next candidate
+    const withoutSqlite = await probeJsRuntime({
+      env: { [JS_RUNTIME_ENV]: '/custom/old-node', PATH: '/usr/bin:/bin', HOME: '/home/u' },
+      home: '/home/u',
+      isExec,
+      execVersion,
+      execCapabilities: async (bin) => bin !== '/home/u/.nvm/versions/node/v24.1.0/bin/node',
+      listDir,
+    });
+    expect(withoutSqlite).toEqual({
+      kind: 'node',
+      bin: '/home/u/.nvm/versions/node/v22.14.0/bin/node',
+      version: '22.14.0',
+      source: 'common',
+    });
+
+    // 2. Qualifying explicit override wins immediately (including auto-detected bun >= 1.4.0)
+    versions['/custom/my-runtime'] = '1.4.2\n';
     const overrideRes = await probeJsRuntime({
       env: { [JS_RUNTIME_ENV]: '/custom/my-runtime', PATH: '/usr/bin', HOME: '/home/u' },
       home: '/home/u',
@@ -126,10 +143,10 @@ describe('Tier 1 external JS runtime probing', () => {
       execVersion,
       listDir,
     });
-    expect(overrideRes).toEqual({ kind: 'bun', bin: '/custom/my-runtime', version: '1.3.2', source: 'env' });
+    expect(overrideRes).toEqual({ kind: 'bun', bin: '/custom/my-runtime', version: '1.4.2', source: 'env' });
 
-    // 3. Qualifying PATH bun (>=1.2.0) wins over common locations
-    versions['/usr/bin/bun'] = '1.2.0\n';
+    // 3. Qualifying PATH bun (>=1.4.0) wins over common locations
+    versions['/usr/bin/bun'] = '1.4.0\n';
     const pathRes = await probeJsRuntime({
       env: { PATH: '/usr/bin', HOME: '/home/u' },
       home: '/home/u',
@@ -137,7 +154,7 @@ describe('Tier 1 external JS runtime probing', () => {
       execVersion,
       listDir,
     });
-    expect(pathRes).toEqual({ kind: 'bun', bin: '/usr/bin/bun', version: '1.2.0', source: 'path' });
+    expect(pathRes).toEqual({ kind: 'bun', bin: '/usr/bin/bun', version: '1.4.0', source: 'path' });
   });
 
   test('ignores relative, empty, or NUL-byte paths in ENV and PATH', async () => {
@@ -405,6 +422,54 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       // Subsequent runtime call reports Tier 2 managed runtime ready
       const r3 = await transport.call(m, chatProtocol, 'runtime', { pin }, { signal: sig });
       expect(r3).toMatchObject({ ready: true, tier: 2, kind: 'managed', version: '1.9.3', platform: 'darwin-arm64' });
+
+      // Platform mismatch (e.g. Hub guessing linux-amd64 for a darwin-arm64/musl host)
+      // returns host platform on runtime and rejects runtimeUpload with 400 without persisting pin.
+      const wrongPin: JsRuntimeWirePin = { ...pin, platform: 'linux-amd64', file: 'bun-linux-x64-baseline.zip' };
+      const rMismatch = await transport.call(m, chatProtocol, 'runtime', { pin: wrongPin }, { signal: sig });
+      expect(rMismatch.ready).toBe(false);
+      expect(rMismatch.platform).toBe('darwin-arm64');
+      expect(rMismatch.error).toContain('does not match host platform');
+      await expect(transport.open(m, chatProtocol, 'runtimeUpload', { pin: wrongPin }, { signal: sig })).rejects.toThrow(
+        /does not match host platform/,
+      );
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    '.chat-start.lock publishes PID atomically via linkSync, preserves fresh empty locks, reclaims dead locks safely, and verifies inode on release',
+    () => {
+      const run = tempDir('chat-start-lock-');
+      const lockPath = join(run, '.chat-start.lock');
+
+      // 1. Fresh acquisition writes PID atomically and blocks concurrent acquisition.
+      const held = tryAcquireStartLockFile(run, lockPath);
+      expect(held).not.toBeNull();
+      expect(readFileSync(lockPath, 'utf8').trim()).toBe(String(process.pid));
+      expect(tryAcquireStartLockFile(run, lockPath)).toBeNull();
+
+      // 2. Release with mismatched inode does NOT remove another holder's lock.
+      releaseStartLockFile(lockPath, { dev: held!.dev, ino: held!.ino + 999999n });
+      expect(existsSync(lockPath)).toBe(true);
+
+      // 3. Release with matching (dev, ino) removes the lock cleanly.
+      releaseStartLockFile(lockPath, held!);
+      expect(existsSync(lockPath)).toBe(false);
+
+      // 4. Fresh empty lock (<2s old) is treated as alive and NOT stolen.
+      writeFileSync(lockPath, '', { mode: 0o600 });
+      expect(tryAcquireStartLockFile(run, lockPath)).toBeNull();
+      expect(existsSync(lockPath)).toBe(true);
+
+      // 5. Stale lock (>15s old) is reclaimed via .reclaim dir and next attempt acquires it.
+      const old = new Date(Date.now() - 30_000);
+      utimesSync(lockPath, old, old);
+      expect(tryAcquireStartLockFile(run, lockPath)).toBeNull();
+      expect(existsSync(lockPath)).toBe(false);
+      const reacquired = tryAcquireStartLockFile(run, lockPath);
+      expect(reacquired).not.toBeNull();
+      releaseStartLockFile(lockPath, reacquired!);
+      expect(existsSync(lockPath)).toBe(false);
     },
   );
 });

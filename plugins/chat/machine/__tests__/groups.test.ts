@@ -183,6 +183,14 @@ describe('records', () => {
     expect(log).toEqual([]);
     // No directory: nothing to do.
     await sweepGroups({ dir: join(dir, 'none'), logger });
+
+    // Standalone macOS chat-host.mjs preserves native sysctl (non-`ps:`) records
+    // for the native node's sweepGroups() instead of deleting them.
+    const nativeRec = writeRecord(dir, record({ host: 999999, hostStart: '1700000000.123456' }), '6'.repeat(16));
+    const psGoneRec = writeRecord(dir, record({ host: 999999, hostStart: 'ps:Thu Jan 1 00:00:00 1970' }), '7'.repeat(16));
+    await sweepGroups({ dir, logger, standaloneDarwin: true });
+    expect(existsSync(nativeRec)).toBe(true);
+    expect(existsSync(psGoneRec)).toBe(false);
   });
 
   test('Linux groupMembers traverses /proc/<pid>/task/*/children without full /proc scan and falls back when a recorded member exits or children is unavailable', async () => {

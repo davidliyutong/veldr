@@ -14,7 +14,7 @@ import { constants, createReadStream, existsSync, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, type FileHandle } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
+import { crc32, createGunzip } from 'node:zlib';
 import { extract } from 'tar';
 import { openPromise as openZip } from 'yauzl';
 import { artifactBusy, sameArtifact, withArtifactPaths } from './paths.ts';
@@ -157,21 +157,35 @@ export async function unpackTarGzSafe(
   );
 }
 
+const DEFAULT_MAX_ZIP_ENTRIES = 4096;
+
 /** Unpacks a ZIP archive asynchronously into dest, refusing path traversal,
- * symlinks, special file types, encrypted entries, header mismatches, and
- * zip bombs past maxUnpacked bytes. */
+ * symlinks, special file types, encrypted entries, header/CRC mismatches,
+ * entry-count floods, and zip bombs past maxUnpacked bytes. */
 export async function unpackZipSafe(
   zipFile: string,
   dest: string,
   maxUnpacked: number,
-  opts: { strip?: number; keep?: (rel: string) => boolean; defaultFileMode?: number } = {},
+  opts: { strip?: number; keep?: (rel: string) => boolean; defaultFileMode?: number; maxEntries?: number } = {},
 ): Promise<void> {
   const strip = opts.strip ?? 1;
+  const maxEntries = opts.maxEntries ?? DEFAULT_MAX_ZIP_ENTRIES;
   const zip = await openZip(zipFile, { strictFileNames: true, validateEntrySizes: true });
   let totalUnpacked = 0;
+  let seenEntries = 0;
   try {
+    if (zip.entryCount > maxEntries) {
+      throw new Error(`the zip has more than ${maxEntries} entries`);
+    }
     for await (const entry of zip.eachEntry()) {
+      seenEntries += 1;
+      if (seenEntries > maxEntries) {
+        throw new Error(`the zip has more than ${maxEntries} entries`);
+      }
       const name = entry.fileName;
+      if (!entry.fileNameRaw.equals(Buffer.from(name, 'utf8'))) {
+        throw new Error(`the zip has ${name}: invalid UTF-8 entry name`);
+      }
       if (entry.isEncrypted()) throw new Error(`the zip has ${name}: an encrypted entry`);
       if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) {
         throw new Error(`the zip has ${name}: unsupported compression method ${entry.compressionMethod}`);
@@ -183,16 +197,20 @@ export async function unpackZipSafe(
         throw new Error(`the zip has ${name}: an unsupported entry type`);
       }
       const isDir = name.endsWith('/') || fileType === 0o040000 || (entry.externalFileAttributes & 0x10) !== 0;
-      const why = refusal(name.replace(/\/+$/, '') || name, isDir ? 'Directory' : 'File', '', strip);
+      const trimmed = name.replace(/\/+$/, '');
+      if (!trimmed && !isDir) throw new Error(`the zip has ${name}: empty path`);
+      const rawParts = trimmed ? trimmed.split('/') : [];
+      if (rawParts.some((seg) => seg === '' || seg === '.')) {
+        throw new Error(`the zip has ${name}: invalid path segment`);
+      }
+      const why = refusal(trimmed || name, isDir ? 'Directory' : 'File', '', strip);
       if (why) throw new Error(`the zip has ${why}`);
-
-      const cleanParts = name
-        .replace(/\/+$/, '')
-        .split('/')
-        .filter((seg) => seg.length > 0 && seg !== '.');
-      if (cleanParts.length <= strip) continue;
-      const rel = cleanParts.slice(strip).join('/');
-      if (!rel || (opts.keep && !opts.keep(rel))) continue;
+      if (rawParts.length <= strip) continue;
+      const rel = rawParts.slice(strip).join('/');
+      if (!rel) continue;
+      const whyRel = refusal(rel, isDir ? 'Directory' : 'File', '', 0);
+      if (whyRel) throw new Error(`the zip has ${whyRel}`);
+      if (opts.keep && !opts.keep(rel)) continue;
 
       const local = await zip.readLocalFileHeaderPromise(entry);
       if (
@@ -209,12 +227,18 @@ export async function unpackZipSafe(
         continue;
       }
 
+      if (entry.uncompressedSize > maxUnpacked || totalUnpacked + entry.uncompressedSize > maxUnpacked) {
+        throw new Error(`the zip unpacks to more than ${maxUnpacked} bytes`);
+      }
+
       await mkdir(dirname(target), { recursive: true, mode: 0o700 });
       const rawPerms = unixMode & 0o777;
       const mode = rawPerms ? entryMode(rawPerms, false) : (opts.defaultFileMode ?? 0o600);
       const stream = await zip.openReadStreamPromise(entry);
       const fh = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), mode);
       let wrote = 0;
+      let crc = 0;
+      let ok = false;
       try {
         for await (const raw of stream) {
           const chunk = raw as Buffer;
@@ -224,13 +248,19 @@ export async function unpackZipSafe(
             stream.destroy();
             throw new Error(`the zip unpacks to more than ${maxUnpacked} bytes`);
           }
+          crc = crc32(chunk, crc);
           await writeAllAsync(fh, chunk);
         }
         if (entry.uncompressedSize >= 0 && wrote !== entry.uncompressedSize) {
           throw new Error(`the zip has ${name}: size mismatch`);
         }
+        if (crc >>> 0 !== entry.crc32 >>> 0) {
+          throw new Error(`the zip has ${name}: crc32 mismatch`);
+        }
+        ok = true;
       } finally {
         await fh.close().catch(() => {});
+        if (!ok) await rm(target, { force: true }).catch(() => {});
       }
       if (process.platform !== 'win32') await chmod(target, mode);
     }

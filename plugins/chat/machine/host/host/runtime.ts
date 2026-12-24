@@ -1,6 +1,19 @@
 // Host configuration types, timing defaults, request option/env validation,
 // unix socket locking/binding, and response formatting helpers.
-import { constants as fsc, lstatSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  constants as fsc,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+  type BigIntStats,
+} from 'node:fs';
 import { connect, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { requiresFull, type ChatSpec } from '../../../../../backend/shared/agents/kinds.ts';
@@ -206,15 +219,29 @@ export function fitBytes(evs: chat.Event[], max: number): chat.Event[] {
 }
 
 const START_LOCK_FILE = '.chat-start.lock';
+const START_LOCK_RECLAIM_DIR = '.chat-start.lock.reclaim';
 const START_LOCK_STALE_MS = 15_000;
+const START_LOCK_EMPTY_GRACE_MS = 2_000;
 
-function lockHolderAlive(lockPath: string): boolean {
+interface HeldStartLock {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+function lockHolderAlive(lockPath: string, st: BigIntStats): boolean {
+  if (!st.isFile()) return false;
+  const ageMs = Date.now() - Number(st.mtimeMs);
+  if (ageMs > START_LOCK_STALE_MS) return false;
+  let text = '';
   try {
-    const st = lstatSync(lockPath);
-    if (!st.isFile()) return false;
-    if (Date.now() - st.mtimeMs > START_LOCK_STALE_MS) return false;
-    const pid = Number(readFileSync(lockPath, 'utf8').trim());
-    if (!Number.isInteger(pid) || pid <= 1) return false;
+    text = readFileSync(lockPath, 'utf8').trim();
+  } catch {
+    return false;
+  }
+  if (!text) return ageMs < START_LOCK_EMPTY_GRACE_MS;
+  const pid = Number(text);
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
     process.kill(pid, 0);
     return true;
   } catch (e) {
@@ -222,25 +249,79 @@ function lockHolderAlive(lockPath: string): boolean {
   }
 }
 
-function tryAcquireStartLockFile(lockPath: string): boolean {
+function reclaimStaleStartLock(run: string, lockPath: string, observed: HeldStartLock): void {
+  const reclaimDir = posix.join(run, START_LOCK_RECLAIM_DIR);
   try {
-    const lfd = openSync(lockPath, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
+    mkdirSync(reclaimDir, 0o700);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return;
+    // Reclaim an abandoned reclaim mutex dir left by a crashed starter.
+    try {
+      const rst = lstatSync(reclaimDir);
+      if (Date.now() - rst.mtimeMs > START_LOCK_STALE_MS) rmSync(reclaimDir, { recursive: true, force: true });
+    } catch {
+      // raced
+    }
+    return;
+  }
+  try {
+    const cur = lstatSync(lockPath, { bigint: true });
+    if (cur.dev === observed.dev && cur.ino === observed.ino && !lockHolderAlive(lockPath, cur)) {
+      unlinkSync(lockPath);
+    }
+  } catch {
+    // already gone or raced
+  } finally {
+    rmSync(reclaimDir, { recursive: true, force: true });
+  }
+}
+
+/** Publishes `${process.pid}\n` into `lockPath` atomically via a private temp
+ * file + hard link (`linkSync`) so concurrent starters never observe an empty
+ * newly created lock file, returning `(dev, ino)` ownership identity. */
+export function tryAcquireStartLockFile(run: string, lockPath = posix.join(run, START_LOCK_FILE)): HeldStartLock | null {
+  const tmp = posix.join(run, `${START_LOCK_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+  let linked = false;
+  try {
+    const lfd = openSync(tmp, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
     try {
       writeSync(lfd, `${process.pid}\n`);
     } finally {
       closeQuietly(lfd);
     }
-    return true;
+    linkSync(tmp, lockPath);
+    linked = true;
+    const st = lstatSync(lockPath, { bigint: true });
+    return { dev: st.dev, ino: st.ino };
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return false;
-    if (!lockHolderAlive(lockPath)) {
-      try {
-        rmSync(lockPath, { force: true });
-      } catch {
-        // raced with another starter
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+    try {
+      const st = lstatSync(lockPath, { bigint: true });
+      if (!lockHolderAlive(lockPath, st)) {
+        reclaimStaleStartLock(run, lockPath, { dev: st.dev, ino: st.ino });
       }
+    } catch {
+      // lock disappeared between linkSync and lstatSync
     }
-    return false;
+    return null;
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      if (!linked) rmSync(tmp, { force: true });
+    }
+  }
+}
+
+/** Releases `lockPath` only if it still refers to the exact `(dev, ino)` we acquired. */
+export function releaseStartLockFile(lockPath: string, held: HeldStartLock): void {
+  try {
+    const st = lstatSync(lockPath, { bigint: true });
+    if (st.dev === held.dev && st.ino === held.ino) {
+      unlinkSync(lockPath);
+    }
+  } catch {
+    // already removed
   }
 }
 
@@ -257,7 +338,7 @@ export async function listenHostSocket(run: string, path: string, accept: (c: So
     throw new Error(`chathost: ${run}: ${(e as Error).message}`);
   }
   const lockPath = posix.join(run, START_LOCK_FILE);
-  let lockedFile = false;
+  let heldLock: HeldStartLock | null = null;
   try {
     const st = statSync(run);
     if (!st.isDirectory() || (st.mode & 0o077) !== 0) throw new Error(`chathost: ${run} is not a directory of the user alone (0700)`);
@@ -267,11 +348,10 @@ export async function listenHostSocket(run: string, path: string, accept: (c: So
       if (Date.now() > deadline) throw new Error(`chathost: lock ${run}: another host holds it`);
       await new Promise((r) => setTimeout(r, 50));
     }
-    while (!tryAcquireStartLockFile(lockPath)) {
+    while (!(heldLock = tryAcquireStartLockFile(run, lockPath))) {
       if (Date.now() > deadline) throw new Error(`chathost: lock ${run}: another host holds it`);
       await new Promise((r) => setTimeout(r, 50));
     }
-    lockedFile = true;
     let there = false;
     try {
       const l = lstatSync(path);
@@ -289,7 +369,7 @@ export async function listenHostSocket(run: string, path: string, accept: (c: So
     }
     return await listenUnix(path, accept);
   } finally {
-    if (lockedFile) rmSync(lockPath, { force: true });
+    if (heldLock) releaseStartLockFile(lockPath, heldLock);
     closeQuietly(fd);
   }
 }

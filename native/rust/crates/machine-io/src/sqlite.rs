@@ -4,12 +4,12 @@
 //!
 //! Zero plugin table names or business logic exist in this module.
 
-use machine_sys::SysError;
+use machine_sys::{safe_stack_size, SysError};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
@@ -348,14 +348,34 @@ enum SqlCmd {
 }
 
 struct WorkerHandle {
+    gen: u64,
     tx: mpsc::SyncSender<SqlCmd>,
     interrupt: Arc<Mutex<Option<InterruptHandle>>>,
 }
 
 struct ReaderInner {
     worker: Mutex<Option<WorkerHandle>>,
+    gen: AtomicU64,
     cancel_notify: Notify,
     closed: AtomicBool,
+}
+
+impl Drop for ReaderInner {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(h) = guard.take() {
+                if let Ok(ih) = h.interrupt.lock() {
+                    if let Some(ref handle) = *ih {
+                        handle.interrupt();
+                    }
+                }
+                drop(h.tx);
+            }
+        }
+        self.cancel_notify.notify_waiters();
+    }
 }
 
 /// Dedicated lightweight OS-thread read-only SQLite session.
@@ -380,6 +400,7 @@ impl SqliteReader {
         Self {
             inner: Arc::new(ReaderInner {
                 worker: Mutex::new(None),
+                gen: AtomicU64::new(1),
                 cancel_notify: Notify::new(),
                 closed: AtomicBool::new(false),
             }),
@@ -391,7 +412,7 @@ impl SqliteReader {
         self.inner.worker.lock().unwrap().is_some()
     }
 
-    fn ensure_worker(&self) -> Result<mpsc::SyncSender<SqlCmd>, SqlReply> {
+    fn ensure_worker(&self) -> Result<(mpsc::SyncSender<SqlCmd>, u64), SqlReply> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(SqlReply::Err {
                 errcode: SQLITE_NO_ANSWER,
@@ -406,7 +427,7 @@ impl SqliteReader {
             });
         }
         if let Some(ref handle) = *guard {
-            return Ok(handle.tx.clone());
+            return Ok((handle.tx.clone(), handle.gen));
         }
 
         let (tx, rx) = mpsc::sync_channel::<SqlCmd>(2);
@@ -415,7 +436,7 @@ impl SqliteReader {
 
         let spawned = std::thread::Builder::new()
             .name("sqlite-ro".to_string())
-            .stack_size(SQLITE_WORKER_STACK_BYTES)
+            .stack_size(safe_stack_size(SQLITE_WORKER_STACK_BYTES))
             .spawn(move || sqlite_worker_loop(rx, interrupt_w));
         if let Err(e) = spawned {
             return Err(SqlReply::Err {
@@ -424,11 +445,13 @@ impl SqliteReader {
             });
         }
 
+        let gen = self.inner.gen.load(Ordering::Acquire);
         *guard = Some(WorkerHandle {
+            gen,
             tx: tx.clone(),
             interrupt,
         });
-        Ok(tx)
+        Ok((tx, gen))
     }
 
     /// Retires the current worker thread immediately (interrupting any active
@@ -436,6 +459,7 @@ impl SqliteReader {
     /// kernel open returns). Does not permanently close the `SqliteReader`, so
     /// subsequent calls may spawn a fresh thread unless `close()` was called.
     pub fn abort_worker(&self) {
+        self.inner.gen.fetch_add(1, Ordering::AcqRel);
         let handle = self.inner.worker.lock().unwrap().take();
         if let Some(h) = handle {
             if let Some(ih) = h.interrupt.lock().unwrap().as_ref() {
@@ -457,13 +481,17 @@ impl SqliteReader {
         if is_close && !self.running() {
             return SqlReply::Ok(None);
         }
-        let tx = match self.ensure_worker() {
-            Ok(tx) => tx,
+        let (tx, my_gen) = match self.ensure_worker() {
+            Ok(pair) => pair,
             Err(r) => return r,
         };
 
         let (reply_rx, cmd) = attach_reply_channel(cmd);
-        if tx.send(cmd).is_err() {
+        let send_res = tx.send(cmd);
+        // Drop local sender immediately so `abort_worker()` dropping `h.tx`
+        // actually disconnects the worker channel.
+        drop(tx);
+        if send_res.is_err() {
             self.abort_worker();
             return SqlReply::Err {
                 errcode: SQLITE_NO_ANSWER,
@@ -473,12 +501,23 @@ impl SqliteReader {
 
         let cancelled = self.inner.cancel_notify.notified();
         tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        if self.inner.closed.load(Ordering::Acquire)
+            || self.inner.gen.load(Ordering::Acquire) != my_gen
+        {
+            return SqlReply::Err {
+                errcode: SQLITE_NO_ANSWER,
+                message: "cancelled".to_string(),
+            };
+        }
         let timeout = Duration::from_millis(timeout_ms.max(1));
 
         tokio::select! {
             biased;
             _ = &mut cancelled => {
-                self.abort_worker();
+                if self.inner.gen.load(Ordering::Acquire) == my_gen {
+                    self.abort_worker();
+                }
                 SqlReply::Err {
                     errcode: SQLITE_NO_ANSWER,
                     message: "cancelled".to_string(),
@@ -487,14 +526,18 @@ impl SqliteReader {
             res = tokio::time::timeout(timeout, reply_rx) => match res {
                 Ok(Ok(reply)) => reply,
                 Ok(Err(_)) => {
-                    self.abort_worker();
+                    if self.inner.gen.load(Ordering::Acquire) == my_gen {
+                        self.abort_worker();
+                    }
                     SqlReply::Err {
                         errcode: SQLITE_NO_ANSWER,
                         message: "worker exited".to_string(),
                     }
                 }
                 Err(_) => {
-                    self.abort_worker();
+                    if self.inner.gen.load(Ordering::Acquire) == my_gen {
+                        self.abort_worker();
+                    }
                     SqlReply::Err {
                         errcode: SQLITE_NO_ANSWER,
                         message: "timed out".to_string(),
@@ -954,6 +997,35 @@ mod tests {
 
         reader.close();
         assert!(!reader.running());
+
+        // Regression test (#9): abort_worker() cancels an in-flight slow query promptly.
+        let r2 = SqliteReader::new();
+        let uri2 = format!("file:{}?immutable=1", db_path.to_str().unwrap());
+        assert!(matches!(r2.open(uri2, true, 5_000).await, SqlReply::Ok(_)));
+        let r2_c = r2.clone();
+        let slow = tokio::spawn(async move {
+            r2_c.all(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt".to_string(),
+                vec![],
+                30_000,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        r2.abort_worker();
+        let res = tokio::time::timeout(Duration::from_secs(2), slow)
+            .await
+            .expect("abort_worker must cancel in-flight query promptly")
+            .unwrap();
+        assert!(matches!(
+            res,
+            SqlReply::Err {
+                errcode: SQLITE_NO_ANSWER,
+                ..
+            }
+        ));
+        r2.close();
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,9 +1,9 @@
 //! Dirfd-safe async directory tree removal, copying, and non-replacing move.
 //!
-//! Removals open each directory relative to its parent with `O_NOFOLLOW` so a
-//! symlink swapped in concurrently can never redirect deletions outside the
-//! target tree. Copies and removals check their cancellation flag before every
-//! entry and every 1 MiB chunk.
+//! Removals and directory copies open each directory and child relative to its
+//! parent with `O_NOFOLLOW` so a symlink swapped in concurrently can never
+//! redirect operations outside the target tree. Copies and removals check their
+//! cancellation flag before every entry and every 1 MiB chunk.
 
 #[cfg(unix)]
 use machine_sys::{open_dir_at, unlink_at};
@@ -21,12 +21,51 @@ pub struct CopyTreeOutcome {
 
 #[cfg(unix)]
 const COPY_CHUNK_BYTES: usize = 1 << 20;
+/// Maximum open parent dirfds cached on the iterative removal stack so deep
+/// trees (>256 levels on macOS) never hit `EMFILE`.
+#[cfg(unix)]
+const MAX_CACHED_DIRFDS: usize = 64;
 
 fn check_cancel(cancel: &AtomicBool, syscall: &'static str, path: &str) -> Result<(), SysError> {
     if cancel.load(Ordering::Acquire) {
         Err(SysError::canceled(syscall, Some(path)))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+struct FdGuard(i32);
+
+#[cfg(unix)]
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+            self.0 = -1;
+        }
+    }
+}
+
+#[cfg(unix)]
+struct DirGuard(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { libc::closedir(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn join_posix(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
     }
 }
 
@@ -46,7 +85,10 @@ fn remove_tree_sync(path: &str, cancel: &AtomicBool) -> Result<(), SysError> {
 
     check_cancel(cancel, "removeTree", path)?;
     let p = Path::new(path);
-    let parent_raw = p.parent().unwrap_or_else(|| Path::new("/"));
+    let parent_raw = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par,
+        _ => Path::new("."),
+    };
     let base = p
         .file_name()
         .and_then(|s| s.to_str())
@@ -68,36 +110,112 @@ fn remove_tree_sync(path: &str, cancel: &AtomicBool) -> Result<(), SysError> {
     if parent_fd < 0 {
         return Err(SysError::last_os_error("open", Some(parent_str)));
     }
-    struct FdGuard(i32);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                unsafe { libc::close(self.0) };
-            }
-        }
-    }
     let _guard = FdGuard(parent_fd);
-    remove_at_sync(parent_fd, parent_str, base, cancel)?;
-    Ok(())
+    remove_at_iterative(parent_fd, parent_str, base, cancel)
 }
 
 #[cfg(unix)]
-fn remove_at_sync(
+struct RemoveFrame {
+    name: String,
+    full_path: String,
+    cached_fd: Option<i32>,
+    children: Vec<String>,
+    listed: bool,
+    retries: u8,
+}
+
+#[cfg(unix)]
+impl Drop for RemoveFrame {
+    fn drop(&mut self) {
+        if let Some(fd) = self.cached_fd.take() {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+}
+
+/// Resolves a dirfd for `stack[target_idx]` (or `parent_fd` when `target_idx`
+/// is `None`), walking step-by-step via `open_dir_at` from the nearest cached
+/// ancestor so deep trees never exceed `MAX_CACHED_DIRFDS + 2` open descriptors.
+#[cfg(unix)]
+fn acquire_frame_fd(
     parent_fd: i32,
     parent_path: &str,
-    name: &str,
-    cancel: &AtomicBool,
-) -> Result<(), SysError> {
+    stack: &[RemoveFrame],
+    target_idx: Option<usize>,
+) -> Result<(i32, Option<FdGuard>), SysError> {
+    let Some(idx) = target_idx else {
+        return Ok((parent_fd, None));
+    };
+    if let Some(fd) = stack[idx].cached_fd {
+        return Ok((fd, None));
+    }
+    let mut start_fd = parent_fd;
+    let mut start_path = parent_path;
+    let mut start_i = 0usize;
+    for i in (0..idx).rev() {
+        if let Some(fd) = stack[i].cached_fd {
+            start_fd = fd;
+            start_path = stack[i].full_path.as_str();
+            start_i = i + 1;
+            break;
+        }
+    }
+    let mut cur_fd = start_fd;
+    let mut cur_owned: Option<FdGuard> = None;
+    let mut cur_path = start_path;
+    for frame in &stack[start_i..=idx] {
+        let next_fd = open_dir_at(cur_fd, cur_path, &frame.name)?;
+        cur_owned = Some(FdGuard(next_fd));
+        cur_fd = next_fd;
+        cur_path = frame.full_path.as_str();
+    }
+    Ok((cur_fd, cur_owned))
+}
+
+#[cfg(unix)]
+fn list_dir_entries(fd: i32, full_path: &str) -> Result<Vec<String>, SysError> {
     use std::ffi::CStr;
 
-    check_cancel(cancel, "removeTree", parent_path)?;
-    let full = if parent_path == "/" {
-        format!("/{name}")
-    } else {
-        format!("{parent_path}/{name}")
-    };
+    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(SysError::last_os_error("fcntl", Some(full_path)));
+    }
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        let err = SysError::last_os_error("fdopendir", Some(full_path));
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    let _dir_guard = DirGuard(dir_ptr);
+    let mut names = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(String::from_utf8_lossy(bytes).into_owned());
+    }
+    Ok(names)
+}
 
-    let unlink_err = match unlink_at(parent_fd, name, false, Some(&full)) {
+#[cfg(unix)]
+fn remove_at_iterative(
+    parent_fd: i32,
+    parent_path: &str,
+    base: &str,
+    cancel: &AtomicBool,
+) -> Result<(), SysError> {
+    check_cancel(cancel, "removeTree", parent_path)?;
+    let root_full = join_posix(parent_path, base);
+
+    let root_unlink_err = match unlink_at(parent_fd, base, false, Some(&root_full)) {
         Ok(()) => return Ok(()),
         Err(e) => {
             if e.code == "ENOENT" {
@@ -110,63 +228,121 @@ fn remove_at_sync(
         }
     };
 
-    loop {
-        let fd = match open_dir_at(parent_fd, parent_path, name) {
-            Ok(fd) => fd,
-            Err(e) => {
-                if e.code == "ENOENT" {
-                    return Ok(());
-                }
-                if e.code == "ENOTDIR" || e.code == "ELOOP" {
-                    return Err(unlink_err);
-                }
-                return Err(e);
+    let root_fd = match open_dir_at(parent_fd, parent_path, base) {
+        Ok(fd) => fd,
+        Err(e) => {
+            if e.code == "ENOENT" {
+                return Ok(());
             }
-        };
-        let dir_ptr = unsafe { libc::fdopendir(fd) };
-        if dir_ptr.is_null() {
-            let err = SysError::last_os_error("fdopendir", Some(&full));
+            if e.code == "ENOTDIR" || e.code == "ELOOP" {
+                return Err(root_unlink_err);
+            }
+            return Err(e);
+        }
+    };
+
+    let mut stack = vec![RemoveFrame {
+        name: base.to_string(),
+        full_path: root_full,
+        cached_fd: Some(root_fd),
+        children: Vec::new(),
+        listed: false,
+        retries: 0,
+    }];
+
+    while let Some(top_idx) = stack.len().checked_sub(1) {
+        check_cancel(cancel, "removeTree", &stack[top_idx].full_path)?;
+
+        if !stack[top_idx].listed {
+            let (dir_fd, _fd_guard) =
+                match acquire_frame_fd(parent_fd, parent_path, &stack, Some(top_idx)) {
+                    Ok(pair) => pair,
+                    Err(e) if e.code == "ENOENT" => {
+                        stack.pop();
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+            let names = list_dir_entries(dir_fd, &stack[top_idx].full_path)?;
+            stack[top_idx].children = names;
+            stack[top_idx].listed = true;
+        }
+
+        if let Some(child) = stack[top_idx].children.pop() {
+            let child_full = join_posix(&stack[top_idx].full_path, &child);
+            let (dir_fd, _fd_guard) =
+                match acquire_frame_fd(parent_fd, parent_path, &stack, Some(top_idx)) {
+                    Ok(pair) => pair,
+                    Err(e) if e.code == "ENOENT" => {
+                        stack.pop();
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+            let unlink_err = match unlink_at(dir_fd, &child, false, Some(&child_full)) {
+                Ok(()) => continue,
+                Err(e) => {
+                    if e.code == "ENOENT" {
+                        continue;
+                    }
+                    if !matches!(e.code, "EISDIR" | "EPERM" | "EACCES") {
+                        return Err(e);
+                    }
+                    e
+                }
+            };
+
+            let child_fd = match open_dir_at(dir_fd, &stack[top_idx].full_path, &child) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    if e.code == "ENOENT" {
+                        continue;
+                    }
+                    if e.code == "ENOTDIR" || e.code == "ELOOP" {
+                        return Err(unlink_err);
+                    }
+                    return Err(e);
+                }
+            };
+            drop(_fd_guard);
+            let cached_fd = if stack.len() < MAX_CACHED_DIRFDS {
+                Some(child_fd)
+            } else {
+                unsafe { libc::close(child_fd) };
+                None
+            };
+            stack.push(RemoveFrame {
+                name: child,
+                full_path: child_full,
+                cached_fd,
+                children: Vec::new(),
+                listed: false,
+                retries: 0,
+            });
+            continue;
+        }
+
+        // All listed children removed: release this frame's cached fd before rmdir.
+        let mut frame = stack.pop().unwrap();
+        if let Some(fd) = frame.cached_fd.take() {
             unsafe { libc::close(fd) };
-            return Err(err);
         }
-        struct DirGuard(*mut libc::DIR);
-        impl Drop for DirGuard {
-            fn drop(&mut self) {
-                unsafe { libc::closedir(self.0) };
+        check_cancel(cancel, "removeTree", &frame.full_path)?;
+        let parent_idx = stack.len().checked_sub(1);
+        let (par_fd, _par_guard) = acquire_frame_fd(parent_fd, parent_path, &stack, parent_idx)?;
+        match unlink_at(par_fd, &frame.name, true, Some(&frame.full_path)) {
+            Ok(()) => {}
+            Err(e) if e.code == "ENOENT" => {}
+            Err(e) if (e.code == "ENOTEMPTY" || e.code == "EEXIST") && frame.retries < 8 => {
+                frame.listed = false;
+                frame.retries += 1;
+                stack.push(frame);
             }
-        }
-        let _dir_guard = DirGuard(dir_ptr);
-        let dirfd = unsafe { libc::dirfd(dir_ptr) };
-
-        let mut names: Vec<String> = Vec::new();
-        loop {
-            let ent = unsafe { libc::readdir(dir_ptr) };
-            if ent.is_null() {
-                break;
-            }
-            let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-            let bytes = c_name.to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            names.push(String::from_utf8_lossy(bytes).into_owned());
-        }
-        let had_entries = !names.is_empty();
-        for child in names {
-            remove_at_sync(dirfd, &full, &child, cancel)?;
-        }
-        drop(_dir_guard);
-        if !had_entries {
-            break;
+            Err(e) => return Err(e),
         }
     }
 
-    check_cancel(cancel, "removeTree", &full)?;
-    match unlink_at(parent_fd, name, true, Some(&full)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.code == "ENOENT" => Ok(()),
-        Err(e) => Err(e),
-    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -176,7 +352,8 @@ fn remove_tree_sync(path: &str, _cancel: &AtomicBool) -> Result<(), SysError> {
 
 /// Copies a single regular file `src` to `dst` (which must not exist) with
 /// permission `mode`, checking `cancel` before every 1 MiB chunk. Refuses
-/// non-regular files (e.g. FIFOs) without blocking.
+/// symlinks and non-regular files (e.g. FIFOs) without blocking, and removes
+/// any partial `dst` if the copy fails or is cancelled mid-write.
 pub async fn copy_file(
     src: String,
     dst: String,
@@ -184,43 +361,28 @@ pub async fn copy_file(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), SysError> {
     check_cancel(&cancel, "copyFile", &src)?;
-    tokio::task::spawn_blocking(move || copy_file_sync(&src, &dst, mode, &cancel))
+    tokio::task::spawn_blocking(move || copy_file_sync(&src, &dst, mode, None, &cancel))
         .await
         .map_err(|_| SysError::with_code("EIO", "copyFile", None))?
 }
 
 #[cfg(unix)]
-fn copy_file_sync(src: &str, dst: &str, mode: u32, cancel: &AtomicBool) -> Result<(), SysError> {
+fn copy_from_in_fd(
+    in_fd: i32,
+    src_display: &str,
+    dst: &str,
+    mode: u32,
+    made: Option<&mut bool>,
+    cancel: &AtomicBool,
+) -> Result<(), SysError> {
     use std::ffi::CString;
-
-    check_cancel(cancel, "copyFile", src)?;
-    let c_src = CString::new(src).map_err(|_| SysError::invalid("open", Some(src)))?;
-    let in_fd = unsafe {
-        libc::open(
-            c_src.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
-            0 as libc::c_uint,
-        )
-    };
-    if in_fd < 0 {
-        return Err(SysError::last_os_error("open", Some(src)));
-    }
-    struct FdGuard(i32);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                unsafe { libc::close(self.0) };
-            }
-        }
-    }
-    let _in_guard = FdGuard(in_fd);
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(in_fd, &mut st) } != 0 {
-        return Err(SysError::last_os_error("fstat", Some(src)));
+        return Err(SysError::last_os_error("fstat", Some(src_display)));
     }
     if ((st.st_mode as u32) & (libc::S_IFMT as u32)) != (libc::S_IFREG as u32) {
-        return Err(SysError::invalid("copyFile", Some(src)));
+        return Err(SysError::invalid("copyFile", Some(src_display)));
     }
 
     let c_dst = CString::new(dst).map_err(|_| SysError::invalid("open", Some(dst)))?;
@@ -234,50 +396,95 @@ fn copy_file_sync(src: &str, dst: &str, mode: u32, cancel: &AtomicBool) -> Resul
     if out_fd < 0 {
         return Err(SysError::last_os_error("open", Some(dst)));
     }
-    let _out_guard = FdGuard(out_fd);
+    if let Some(m) = made {
+        *m = true;
+    }
+    let out_guard = FdGuard(out_fd);
 
-    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
-    loop {
-        check_cancel(cancel, "copyFile", dst)?;
-        let n = unsafe { libc::read(in_fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if e == libc::EINTR {
-                continue;
-            }
-            return Err(SysError::from_errno(e, "read", Some(src)));
-        }
-        if n == 0 {
-            break;
-        }
-        let mut off = 0usize;
-        let total = n as usize;
-        while off < total {
-            let w = unsafe { libc::write(out_fd, buf.as_ptr().add(off).cast(), total - off) };
-            if w < 0 {
+    let copy_res = (|| -> Result<(), SysError> {
+        let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+        loop {
+            check_cancel(cancel, "copyFile", dst)?;
+            let n = unsafe { libc::read(in_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
                 let e = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EIO);
                 if e == libc::EINTR {
                     continue;
                 }
-                return Err(SysError::from_errno(e, "write", Some(dst)));
+                return Err(SysError::from_errno(e, "read", Some(src_display)));
             }
-            off += w as usize;
+            if n == 0 {
+                break;
+            }
+            let mut off = 0usize;
+            let total = n as usize;
+            while off < total {
+                let w = unsafe { libc::write(out_fd, buf.as_ptr().add(off).cast(), total - off) };
+                if w < 0 {
+                    let e = std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO);
+                    if e == libc::EINTR {
+                        continue;
+                    }
+                    return Err(SysError::from_errno(e, "write", Some(dst)));
+                }
+                off += w as usize;
+            }
         }
+        Ok(())
+    })();
+
+    drop(out_guard);
+    if copy_res.is_err() {
+        let _ = unsafe { libc::unlink(c_dst.as_ptr()) };
     }
-    Ok(())
+    copy_res
+}
+
+#[cfg(unix)]
+fn copy_file_sync(
+    src: &str,
+    dst: &str,
+    mode: u32,
+    made: Option<&mut bool>,
+    cancel: &AtomicBool,
+) -> Result<(), SysError> {
+    use std::ffi::CString;
+
+    check_cancel(cancel, "copyFile", src)?;
+    let c_src = CString::new(src).map_err(|_| SysError::invalid("open", Some(src)))?;
+    let in_fd = unsafe {
+        libc::open(
+            c_src.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC,
+            0 as libc::c_uint,
+        )
+    };
+    if in_fd < 0 {
+        return Err(SysError::last_os_error("open", Some(src)));
+    }
+    let _in_guard = FdGuard(in_fd);
+    copy_from_in_fd(in_fd, src, dst, mode, made, cancel)
 }
 
 #[cfg(not(unix))]
-fn copy_file_sync(src: &str, _dst: &str, _mode: u32, _cancel: &AtomicBool) -> Result<(), SysError> {
+fn copy_file_sync(
+    src: &str,
+    _dst: &str,
+    _mode: u32,
+    _made: Option<&mut bool>,
+    _cancel: &AtomicBool,
+) -> Result<(), SysError> {
     Err(SysError::unsupported("copyFile", Some(src)))
 }
 
 /// Copies `src` to `dst` (which must not exist): regular files with their mode,
-/// directories recursively, symlinks as symlinks; skips special files.
+/// directories recursively via dirfd-relative `O_NOFOLLOW` opens, symlinks as
+/// symlinks; skips special files inside directories and rejects special files
+/// at root.
 pub async fn copy_tree(src: String, dst: String, cancel: Arc<AtomicBool>) -> CopyTreeOutcome {
     if cancel.load(Ordering::Acquire) {
         return CopyTreeOutcome {
@@ -295,70 +502,146 @@ pub async fn copy_tree(src: String, dst: String, cancel: Arc<AtomicBool>) -> Cop
 }
 
 #[cfg(unix)]
+fn readlink_at(
+    dirfd: i32,
+    c_name: &std::ffi::CStr,
+    display: &str,
+) -> Result<std::ffi::OsString, SysError> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let n =
+            unsafe { libc::readlinkat(dirfd, c_name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return Err(SysError::last_os_error("readlink", Some(display)));
+        }
+        let n = n as usize;
+        if n < cap || cap >= (1 << 20) {
+            buf.truncate(n);
+            return Ok(std::ffi::OsString::from_vec(buf));
+        }
+        cap *= 2;
+    }
+}
+
+#[cfg(unix)]
 fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome {
+    use std::ffi::CString;
     use std::fs;
     use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
 
     let mut made = false;
 
-    fn visit(
-        p: &str,
-        to: &str,
-        is_root: bool,
-        made: &mut bool,
+    fn copy_dir_fd(
+        src_fd: i32,
+        src_path: &str,
+        dst_path: &str,
         cancel: &AtomicBool,
     ) -> Result<(), SysError> {
-        check_cancel(cancel, "copyTree", p)?;
-        let meta = fs::symlink_metadata(p).map_err(|e| SysError::from_io(e, "lstat", Some(p)))?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            let target = fs::read_link(p).map_err(|e| SysError::from_io(e, "readlink", Some(p)))?;
-            symlink(&target, to).map_err(|e| SysError::from_io(e, "symlink", Some(to)))?;
-            if is_root {
-                *made = true;
+        let mut names = list_dir_entries(src_fd, src_path)?;
+        names.sort();
+
+        for name in names {
+            check_cancel(cancel, "copyTree", src_path)?;
+            let child_src = join_posix(src_path, &name);
+            let child_dst = join_posix(dst_path, &name);
+            let c_name = CString::new(name.as_str())
+                .map_err(|_| SysError::invalid("copyTree", Some(&child_src)))?;
+
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatat(src_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+                != 0
+            {
+                return Err(SysError::last_os_error("lstat", Some(&child_src)));
             }
-            return Ok(());
-        }
-        if ft.is_dir() {
-            let mode = (meta.mode() & 0o777) | 0o700;
-            fs::DirBuilder::new()
-                .mode(mode)
-                .create(to)
-                .map_err(|e| SysError::from_io(e, "mkdir", Some(to)))?;
-            if is_root {
-                *made = true;
-            }
-            let mut names: Vec<String> = Vec::new();
-            for entry in fs::read_dir(p).map_err(|e| SysError::from_io(e, "readdir", Some(p)))? {
-                let entry = entry.map_err(|e| SysError::from_io(e, "readdir", Some(p)))?;
-                names.push(entry.file_name().to_string_lossy().into_owned());
-            }
-            names.sort();
-            for name in names {
-                let child_src = if p == "/" {
-                    format!("/{name}")
-                } else {
-                    format!("{p}/{name}")
+            let ftype = (st.st_mode as u32) & (libc::S_IFMT as u32);
+            if ftype == (libc::S_IFLNK as u32) {
+                let target = readlink_at(src_fd, &c_name, &child_src)?;
+                symlink(&target, &child_dst)
+                    .map_err(|e| SysError::from_io(e, "symlink", Some(&child_dst)))?;
+            } else if ftype == (libc::S_IFDIR as u32) {
+                let sub_fd = open_dir_at(src_fd, src_path, &name)?;
+                let _sub_guard = FdGuard(sub_fd);
+                let mode = ((st.st_mode as u32) & 0o777) | 0o700;
+                fs::DirBuilder::new()
+                    .mode(mode)
+                    .create(&child_dst)
+                    .map_err(|e| SysError::from_io(e, "mkdir", Some(&child_dst)))?;
+                copy_dir_fd(sub_fd, &child_src, &child_dst, cancel)?;
+            } else if ftype == (libc::S_IFREG as u32) {
+                let in_fd = unsafe {
+                    libc::openat(
+                        src_fd,
+                        c_name.as_ptr(),
+                        libc::O_RDONLY
+                            | libc::O_NONBLOCK
+                            | libc::O_NOFOLLOW
+                            | libc::O_NOCTTY
+                            | libc::O_CLOEXEC,
+                        0 as libc::c_uint,
+                    )
                 };
-                let child_dst = if to == "/" {
-                    format!("/{name}")
-                } else {
-                    format!("{to}/{name}")
-                };
-                visit(&child_src, &child_dst, false, made, cancel)?;
-            }
-            return Ok(());
-        }
-        if ft.is_file() {
-            copy_file_sync(p, to, meta.mode() & 0o777, cancel)?;
-            if is_root {
-                *made = true;
+                if in_fd < 0 {
+                    return Err(SysError::last_os_error("open", Some(&child_src)));
+                }
+                let _in_guard = FdGuard(in_fd);
+                copy_from_in_fd(
+                    in_fd,
+                    &child_src,
+                    &child_dst,
+                    (st.st_mode as u32) & 0o777,
+                    None,
+                    cancel,
+                )?;
             }
         }
         Ok(())
     }
 
-    match visit(src, dst, true, &mut made, cancel) {
+    let res = (|| -> Result<(), SysError> {
+        check_cancel(cancel, "copyTree", src)?;
+        let meta =
+            fs::symlink_metadata(src).map_err(|e| SysError::from_io(e, "lstat", Some(src)))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target =
+                fs::read_link(src).map_err(|e| SysError::from_io(e, "readlink", Some(src)))?;
+            symlink(&target, dst).map_err(|e| SysError::from_io(e, "symlink", Some(dst)))?;
+            made = true;
+            return Ok(());
+        }
+        if ft.is_dir() {
+            let c_src = CString::new(src).map_err(|_| SysError::invalid("open", Some(src)))?;
+            let root_fd = unsafe {
+                libc::open(
+                    c_src.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0 as libc::c_uint,
+                )
+            };
+            if root_fd < 0 {
+                return Err(SysError::last_os_error("open", Some(src)));
+            }
+            let _root_guard = FdGuard(root_fd);
+            let mode = (meta.mode() & 0o777) | 0o700;
+            fs::DirBuilder::new()
+                .mode(mode)
+                .create(dst)
+                .map_err(|e| SysError::from_io(e, "mkdir", Some(dst)))?;
+            made = true;
+            return copy_dir_fd(root_fd, src, dst, cancel);
+        }
+        if ft.is_file() {
+            return copy_file_sync(src, dst, meta.mode() & 0o777, Some(&mut made), cancel);
+        }
+        // Reject special files (FIFOs, sockets, devices) at root so move_no_replace
+        // never deletes a source that was not copied.
+        Err(SysError::invalid("copyTree", Some(src)))
+    })();
+
+    match res {
         Ok(()) => CopyTreeOutcome { made, error: None },
         Err(err) => CopyTreeOutcome {
             made,
@@ -401,6 +684,9 @@ pub async fn move_no_replace(
             let _ = remove_tree(dst, Arc::new(AtomicBool::new(false))).await;
         }
         return Err(err);
+    }
+    if !outcome.made {
+        return Err(SysError::invalid("moveNoReplace", Some(&src)));
     }
     // Copied completely: source must be removed even if caller later cancelled.
     remove_tree(src, Arc::new(AtomicBool::new(false))).await
@@ -479,6 +765,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "ECANCELED");
         assert!(src.join("a/f.txt").exists());
+
+        // Deep tree (> 90 levels) removes cleanly without EMFILE or stack overflow.
+        let deep_root = root.join("deep");
+        let mut cur = deep_root.clone();
+        for i in 0..95 {
+            cur = cur.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(cur.join("leaf.txt"), b"ok").unwrap();
+        remove_tree(
+            deep_root.to_str().unwrap().to_string(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!deep_root.exists());
+
+        // Special file (FIFO) at root fails copy_tree with EINVAL and sets made=false.
+        let fifo = root.join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo_out = copy_tree(
+            fifo.to_str().unwrap().to_string(),
+            root.join("pipe-copy").to_str().unwrap().to_string(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert!(!fifo_out.made);
+        assert_eq!(fifo_out.error.unwrap().code, "EINVAL");
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&outside).unwrap();

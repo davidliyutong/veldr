@@ -2,7 +2,36 @@
 //! locks (`flock`), and watchable-filesystem detection (`statfs`).
 
 use crate::error::SysError;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+/// Returns a demand-paged OS thread stack size at least `min_bytes` and at
+/// least `PTHREAD_STACK_MIN` (rounded up to a multiple of the OS page size),
+/// leaving ample headroom for static TLS and kernel structs on glibc 2.17,
+/// musl, and macOS.
+pub fn safe_stack_size(min_bytes: usize) -> usize {
+    #[cfg(unix)]
+    {
+        let min_pthread = unsafe { libc::sysconf(libc::_SC_THREAD_STACK_MIN) };
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = if page > 0 { page as usize } else { 4096 };
+        let floor = if min_pthread > 0 {
+            min_bytes.max(min_pthread as usize)
+        } else {
+            min_bytes
+        };
+        let rem = floor % page;
+        if rem == 0 {
+            floor
+        } else {
+            floor.saturating_add(page - rem)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        min_bytes
+    }
+}
 
 /// Linux `statfs.f_type` magic values for network and FUSE filesystems whose
 /// remote modifications raise no local inotify events.
@@ -65,7 +94,7 @@ const RENAME_NOREPLACE: libc::c_uint = 1;
 #[cfg(target_os = "linux")]
 pub fn open_no_links(path: &str, flags: i32, mode: u32) -> Result<OpenNoLinksResult, SysError> {
     let c_path = to_cstring(path, "openat2")?;
-    let effective_flags = (flags as u64) | (libc::O_CLOEXEC as u64);
+    let effective_flags = (flags as u32 as u64) | (libc::O_CLOEXEC as u32 as u64);
     let create_mode = if (flags & libc::O_CREAT) != 0 {
         (mode & 0o7777) as u64
     } else {
@@ -210,6 +239,9 @@ pub fn open_no_links(path: &str, _flags: i32, _mode: u32) -> Result<OpenNoLinksR
 /// O_NOFOLLOW | O_CLOEXEC`).
 #[cfg(unix)]
 pub fn open_dir_at(dir_fd: i32, dir_path: &str, name: &str) -> Result<i32, SysError> {
+    if dir_fd < 0 {
+        return Err(SysError::from_errno(libc::EBADF, "openat", Some(name)));
+    }
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(SysError::invalid("openat", Some(name)));
     }
@@ -244,7 +276,14 @@ pub fn unlink_at(
     remove_dir: bool,
     err_path: Option<&str>,
 ) -> Result<(), SysError> {
-    if name.is_empty() || name.contains('\0') {
+    if dir_fd < 0 {
+        return Err(SysError::from_errno(
+            libc::EBADF,
+            "unlinkat",
+            err_path.or(Some(name)),
+        ));
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(SysError::invalid("unlinkat", err_path.or(Some(name))));
     }
     let c_name = to_cstring(name, "unlinkat")?;
@@ -310,7 +349,11 @@ pub fn rename_no_replace(from: &str, to: &str) -> Result<(), SysError> {
         let e = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::EIO);
-        if !matches!(e, libc::ENOTSUP | libc::EINVAL) {
+        #[allow(unreachable_patterns)]
+        if !matches!(
+            e,
+            libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS
+        ) {
             return Err(SysError::from_errno(e, "rename", Some(to)));
         }
     }
@@ -439,8 +482,14 @@ pub fn is_watchable_fs(path: &str) -> Result<bool, SysError> {
             if (st.f_flags & (libc::MNT_LOCAL as u32)) == 0 {
                 return Ok(false);
             }
-            let raw = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
-            let name = raw.to_string_lossy().to_ascii_lowercase();
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    st.f_fstypename.as_ptr().cast::<u8>(),
+                    st.f_fstypename.len(),
+                )
+            };
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            let name = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
             return Ok(!DARWIN_UNWATCHED_FS.contains(&name.as_str()));
         }
         let err = std::io::Error::last_os_error()
@@ -475,14 +524,34 @@ pub fn darwin_is_watchable_fs(path: &str) -> bool {
     }
 }
 
-/// Runs [`is_watchable_fs`] on an isolated lightweight thread with `timeout`
-/// so a hung network mount returns `Ok(false)` instead of stalling the caller.
+const MAX_INFLIGHT_STATFS_PROBES: usize = 16;
+static INFLIGHT_STATFS_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs [`is_watchable_fs`] on an isolated bounded thread with `timeout`
+/// so a hung network mount returns `false` instead of stalling the caller or
+/// spawning unbounded threads.
 pub async fn is_watchable_fs_async(path: String, timeout: Duration) -> bool {
+    if INFLIGHT_STATFS_PROBES
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_INFLIGHT_STATFS_PROBES).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return false;
+    }
+    struct ProbeGuard;
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            INFLIGHT_STATFS_PROBES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let guard = ProbeGuard;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("statfs-probe".to_string())
-        .stack_size(64 * 1024)
+        .stack_size(safe_stack_size(256 * 1024))
         .spawn(move || {
+            let _guard = guard;
             let res = is_watchable_fs(&path).unwrap_or(false);
             let _ = tx.send(res);
         });
@@ -558,6 +627,24 @@ mod tests {
         )
         .unwrap()
         .fd;
+        assert_eq!(
+            open_dir_at(-1, root.to_str().unwrap(), "real")
+                .unwrap_err()
+                .code,
+            "EBADF"
+        );
+        assert_eq!(
+            unlink_at(-1, "real", false, None).unwrap_err().code,
+            "EBADF"
+        );
+        assert_eq!(
+            unlink_at(dir_fd, "..", false, None).unwrap_err().code,
+            "EINVAL"
+        );
+        assert_eq!(
+            unlink_at(dir_fd, "real/f", false, None).unwrap_err().code,
+            "EINVAL"
+        );
         assert!(open_dir_at(dir_fd, root.to_str().unwrap(), "link").is_err());
         let sub_fd = open_dir_at(dir_fd, root.to_str().unwrap(), "real").unwrap();
         unlink_at(sub_fd, "f", false, None).unwrap();

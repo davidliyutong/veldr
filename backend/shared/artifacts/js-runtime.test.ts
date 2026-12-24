@@ -82,20 +82,24 @@ describe('managed js-runtime pin and helpers', () => {
     expect(jsRuntimeBin('/data', '1.4.5')).toBe('/data/deps/js-runtime/1.4.5/bun');
   });
 
-  test('parses and enforces minimum runtime version floors (node >= 22.0.0, bun >= 1.2.0)', () => {
-    expect(parseRuntimeVersionOutput('node', 'v22.0.0\n')).toBe('22.0.0');
+  test('parses and enforces minimum runtime version floors (node >= 22.13.0, bun >= 1.4.0)', () => {
+    expect(parseRuntimeVersionOutput('node', 'v22.13.0\n')).toBe('22.13.0');
     expect(parseRuntimeVersionOutput('node', 'v24.11.3')).toBe('24.11.3');
-    expect(parseRuntimeVersionOutput('node', 'Welcome to bash\nv22.0.0')).toBeNull();
-    expect(parseRuntimeVersionOutput('bun', '1.2.0\n')).toBe('1.2.0');
+    expect(parseRuntimeVersionOutput('node', 'Welcome to bash\nv22.13.0')).toBeNull();
+    expect(parseRuntimeVersionOutput('bun', '1.4.0\n')).toBe('1.4.0');
     expect(parseRuntimeVersionOutput('bun', '1.4.5\n')).toBe('1.4.5');
     expect(parseRuntimeVersionOutput('bun', 'v1.4.5')).toBeNull();
 
-    expect(isQualifiedRuntimeVersion('node', '22.0.0')).toBe(true);
+    expect(isQualifiedRuntimeVersion('node', '22.13.0')).toBe(true);
     expect(isQualifiedRuntimeVersion('node', '26.14.0')).toBe(true);
+    expect(isQualifiedRuntimeVersion('node', '22.12.0')).toBe(false);
+    expect(isQualifiedRuntimeVersion('node', '22.0.0')).toBe(false);
     expect(isQualifiedRuntimeVersion('node', '21.9.0')).toBe(false);
     expect(isQualifiedRuntimeVersion('node', '20.18.1')).toBe(false);
-    expect(isQualifiedRuntimeVersion('bun', '1.2.0')).toBe(true);
+    expect(isQualifiedRuntimeVersion('bun', '1.4.0')).toBe(true);
     expect(isQualifiedRuntimeVersion('bun', '1.4.5')).toBe(true);
+    expect(isQualifiedRuntimeVersion('bun', '1.3.9')).toBe(false);
+    expect(isQualifiedRuntimeVersion('bun', '1.2.0')).toBe(false);
     expect(isQualifiedRuntimeVersion('bun', '1.1.45')).toBe(false);
     expect(isQualifiedRuntimeVersion('bun', 'not-semver')).toBe(false);
 
@@ -264,5 +268,41 @@ describe('unpackZipSafe security guards', () => {
     const bombDest = join(dir, 'bomb-out');
     mkdirSync(bombDest);
     await expect(unpackZipSafe(bombZip, bombDest, 1024)).rejects.toThrow(/more than 1024 bytes/);
+
+    // Entry-count cap blocks zero-byte entry floods.
+    const floodZip = join(dir, 'flood.zip');
+    const floodEntries = Array.from({ length: 12 }, (_, i) => ({ name: `pkg/f${i}`, content: '' }));
+    writeFileSync(floodZip, await buildZip(floodEntries));
+    const floodDest = join(dir, 'flood-out');
+    mkdirSync(floodDest);
+    await expect(unpackZipSafe(floodZip, floodDest, 1024 * 1024, { maxEntries: 5 })).rejects.toThrow(/more than 5 entries/);
+
+    // `./` prefix normalization bypass with Windows drive letter after strip=1 is refused.
+    const driveZip = join(dir, 'drive.zip');
+    writeFileSync(driveZip, await buildZip([{ name: './pkg/C:/evil', content: 'x' }]));
+    const driveDest = join(dir, 'drive-out');
+    mkdirSync(driveDest);
+    await expect(unpackZipSafe(driveZip, driveDest, 1024 * 1024, { strip: 1 })).rejects.toThrow(/invalid path segment|absolute path/);
+
+    // CRC-32 mismatch is rejected (corrupt a stored payload byte without touching CRC headers).
+    const storedZip = join(dir, 'crc.zip');
+    const rawCrcZip = await new Promise<Buffer>((resolve, reject) => {
+      const zf = new ZipFile();
+      const chunks: Buffer[] = [];
+      zf.outputStream.on('data', (c: Buffer) => chunks.push(c));
+      zf.outputStream.on('error', reject);
+      zf.outputStream.on('end', () => resolve(Buffer.concat(chunks)));
+      zf.addBuffer(Buffer.from('hello-crc-payload'), 'pkg/bun', { compress: false, mode: 0o100755 });
+      zf.end();
+    });
+    const idx = rawCrcZip.indexOf(Buffer.from('hello-crc-payload'));
+    expect(idx).toBeGreaterThan(0);
+    const corrupted = Buffer.from(rawCrcZip);
+    corrupted[idx]! ^= 0x01;
+    writeFileSync(storedZip, corrupted);
+    const crcDest = join(dir, 'crc-out');
+    mkdirSync(crcDest);
+    await expect(unpackZipSafe(storedZip, crcDest, 1024 * 1024)).rejects.toThrow(/crc32 mismatch/);
+    expect(existsSync(join(crcDest, 'bun'))).toBe(false);
   });
 });

@@ -708,6 +708,7 @@ pub struct NativeFileBytesBatch {
 #[napi]
 pub struct NativeFileLineReader {
     inner: Arc<Mutex<Option<FileLineReader>>>,
+    closed: Arc<AtomicBool>,
 }
 
 #[napi]
@@ -744,14 +745,24 @@ impl NativeFileLineReader {
         let reader = FileLineReader::from_fd(fd, o, cloned).map_err(sys_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(reader))),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
     #[napi]
     pub async fn next_batch(&self) -> Result<NativeFileLineBatch> {
         let inner = Arc::clone(&self.inner);
+        let closed = Arc::clone(&self.closed);
         let b = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+                return Ok(machine_io::FileLineBatch {
+                    lines: Vec::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            }
             let Some(reader) = guard.as_mut() else {
                 return Ok(machine_io::FileLineBatch {
                     lines: Vec::new(),
@@ -759,7 +770,11 @@ impl NativeFileLineReader {
                     done: true,
                 });
             };
-            reader.next_batch()
+            let res = reader.next_batch();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+            }
+            res
         })
         .await
         .map_err(|_| Error::new(Status::GenericFailure, "line reader task failed"))?
@@ -774,8 +789,17 @@ impl NativeFileLineReader {
     #[napi]
     pub async fn next_chunk(&self) -> Result<NativeFileChunkBatch> {
         let inner = Arc::clone(&self.inner);
+        let closed = Arc::clone(&self.closed);
         let b = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+                return Ok(machine_io::FileChunkBatch {
+                    text: String::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            }
             let Some(reader) = guard.as_mut() else {
                 return Ok(machine_io::FileChunkBatch {
                     text: String::new(),
@@ -783,7 +807,11 @@ impl NativeFileLineReader {
                     done: true,
                 });
             };
-            reader.next_chunk()
+            let res = reader.next_chunk();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+            }
+            res
         })
         .await
         .map_err(|_| Error::new(Status::GenericFailure, "line reader task failed"))?
@@ -798,8 +826,17 @@ impl NativeFileLineReader {
     #[napi]
     pub async fn next_bytes(&self) -> Result<NativeFileBytesBatch> {
         let inner = Arc::clone(&self.inner);
+        let closed = Arc::clone(&self.closed);
         let b = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+                return Ok(machine_io::FileBytesBatch {
+                    data: Vec::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            }
             let Some(reader) = guard.as_mut() else {
                 return Ok(machine_io::FileBytesBatch {
                     data: Vec::new(),
@@ -807,7 +844,11 @@ impl NativeFileLineReader {
                     done: true,
                 });
             };
-            reader.next_bytes()
+            let res = reader.next_bytes();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+            }
+            res
         })
         .await
         .map_err(|_| Error::new(Status::GenericFailure, "line reader task failed"))?
@@ -821,31 +862,37 @@ impl NativeFileLineReader {
 
     #[napi]
     pub fn finish_hash_hex(&self) -> Option<String> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         self.inner
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(FileLineReader::finish_hash_hex)
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().and_then(FileLineReader::finish_hash_hex))
     }
 
     #[napi(getter)]
     pub fn ended_off(&self) -> f64 {
         self.inner
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(0.0, |r| r.ended_off() as f64)
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.ended_off() as f64))
+            .unwrap_or(0.0)
     }
 
     #[napi]
     pub fn close(&self) {
-        self.inner.lock().unwrap().take();
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.try_lock() {
+            guard.take();
+        }
     }
 }
 
 #[napi]
 pub struct NativeGzLineReader {
     inner: Arc<Mutex<Option<GzLineReader>>>,
+    closed: Arc<AtomicBool>,
 }
 
 #[napi]
@@ -859,6 +906,7 @@ impl NativeGzLineReader {
         .map_err(sys_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(reader))),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -871,14 +919,24 @@ impl NativeGzLineReader {
         .map_err(sys_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(reader))),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
     #[napi]
     pub async fn next_batch(&self) -> Result<NativeFileLineBatch> {
         let inner = Arc::clone(&self.inner);
+        let closed = Arc::clone(&self.closed);
         let b = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+                return Ok(machine_io::FileLineBatch {
+                    lines: Vec::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            }
             let Some(reader) = guard.as_mut() else {
                 return Ok(machine_io::FileLineBatch {
                     lines: Vec::new(),
@@ -886,7 +944,11 @@ impl NativeGzLineReader {
                     done: true,
                 });
             };
-            reader.next_batch()
+            let res = reader.next_batch();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+            }
+            res
         })
         .await
         .map_err(|_| Error::new(Status::GenericFailure, "gz line reader task failed"))?
@@ -901,8 +963,17 @@ impl NativeGzLineReader {
     #[napi]
     pub async fn next_chunk(&self) -> Result<NativeFileChunkBatch> {
         let inner = Arc::clone(&self.inner);
+        let closed = Arc::clone(&self.closed);
         let b = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+                return Ok(machine_io::FileChunkBatch {
+                    text: String::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            }
             let Some(reader) = guard.as_mut() else {
                 return Ok(machine_io::FileChunkBatch {
                     text: String::new(),
@@ -910,7 +981,11 @@ impl NativeGzLineReader {
                     done: true,
                 });
             };
-            reader.next_chunk()
+            let res = reader.next_chunk();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+            }
+            res
         })
         .await
         .map_err(|_| Error::new(Status::GenericFailure, "gz line reader task failed"))?
@@ -925,8 +1000,17 @@ impl NativeGzLineReader {
     #[napi]
     pub async fn next_bytes(&self) -> Result<NativeFileBytesBatch> {
         let inner = Arc::clone(&self.inner);
+        let closed = Arc::clone(&self.closed);
         let b = tokio::task::spawn_blocking(move || {
             let mut guard = inner.lock().unwrap();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+                return Ok(machine_io::FileBytesBatch {
+                    data: Vec::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            }
             let Some(reader) = guard.as_mut() else {
                 return Ok(machine_io::FileBytesBatch {
                     data: Vec::new(),
@@ -934,7 +1018,11 @@ impl NativeGzLineReader {
                     done: true,
                 });
             };
-            reader.next_bytes()
+            let res = reader.next_bytes();
+            if closed.load(Ordering::Acquire) {
+                guard.take();
+            }
+            res
         })
         .await
         .map_err(|_| Error::new(Status::GenericFailure, "gz line reader task failed"))?
@@ -948,7 +1036,10 @@ impl NativeGzLineReader {
 
     #[napi]
     pub fn close(&self) {
-        self.inner.lock().unwrap().take();
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.try_lock() {
+            guard.take();
+        }
     }
 }
 
@@ -1002,7 +1093,7 @@ impl FromNapiValue for JsSqlParam {
                 }
                 if f.is_finite()
                     && f.fract() == 0.0
-                    && f >= (i64::MIN as f64)
+                    && f >= (-MAX_SAFE_INT as f64)
                     && f <= (MAX_SAFE_INT as f64)
                 {
                     Ok(JsSqlParam(SqlParam::Int(f as i64)))
@@ -1016,6 +1107,12 @@ impl FromNapiValue for JsSqlParam {
                 let st = sys::napi_get_value_bigint_int64(env, val, &mut i, &mut lossless);
                 if st != sys::Status::napi_ok {
                     return Err(Error::from_status(Status::from(st)));
+                }
+                if !lossless {
+                    return Err(Error::new(
+                        Status::InvalidArg,
+                        "BigInt SQL parameter out of signed 64-bit integer range",
+                    ));
                 }
                 Ok(JsSqlParam(SqlParam::Int(i)))
             }
@@ -1113,34 +1210,52 @@ impl ToNapiValue for JsSqlReply {
         match val.0 {
             SqlReply::Err { errcode, message } => {
                 let mut ok_val = std::ptr::null_mut();
-                sys::napi_get_boolean(env, false, &mut ok_val);
+                let st = sys::napi_get_boolean(env, false, &mut ok_val);
+                if st != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(st)));
+                }
                 set_named(env, obj, "ok", ok_val)?;
 
                 let mut code_val = std::ptr::null_mut();
-                sys::napi_create_int32(env, errcode, &mut code_val);
+                let st = sys::napi_create_int32(env, errcode, &mut code_val);
+                if st != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(st)));
+                }
                 set_named(env, obj, "errcode", code_val)?;
 
                 let mut msg_val = std::ptr::null_mut();
-                sys::napi_create_string_utf8(
+                let st = sys::napi_create_string_utf8(
                     env,
                     message.as_ptr().cast(),
                     message.len() as isize,
                     &mut msg_val,
                 );
+                if st != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(st)));
+                }
                 set_named(env, obj, "message", msg_val)?;
             }
             SqlReply::Ok(None) => {
                 let mut ok_val = std::ptr::null_mut();
-                sys::napi_get_boolean(env, true, &mut ok_val);
+                let st = sys::napi_get_boolean(env, true, &mut ok_val);
+                if st != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(st)));
+                }
                 set_named(env, obj, "ok", ok_val)?;
             }
             SqlReply::Ok(Some(batch)) => {
                 let mut ok_val = std::ptr::null_mut();
-                sys::napi_get_boolean(env, true, &mut ok_val);
+                let st = sys::napi_get_boolean(env, true, &mut ok_val);
+                if st != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(st)));
+                }
                 set_named(env, obj, "ok", ok_val)?;
 
                 let mut done_val = std::ptr::null_mut();
-                sys::napi_get_boolean(env, batch.done, &mut done_val);
+                let st = sys::napi_get_boolean(env, batch.done, &mut done_val);
+                if st != sys::Status::napi_ok {
+                    return Err(Error::from_status(Status::from(st)));
+                }
                 set_named(env, obj, "done", done_val)?;
 
                 // Pre-create column key JS strings once per batch.

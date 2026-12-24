@@ -5,11 +5,24 @@
 //! timeout or cancellation while the thread cleans up once the blocked kernel
 //! call returns.
 
+use machine_sys::safe_stack_size;
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+fn clear_errno() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
 
 /// Default entry cap for a single disk-usage walk.
 pub const DEFAULT_DU_MAX_ENTRIES: usize = 200_000;
@@ -110,7 +123,7 @@ pub async fn measure_disk_usage(
 
     let spawned = std::thread::Builder::new()
         .name("machine-du".to_string())
-        .stack_size(128 * 1024)
+        .stack_size(safe_stack_size(256 * 1024))
         .spawn(move || {
             let res = run_du(paths, max_entries, deadline, &cancel_w, &timeout_w, &snap_w);
             let _ = done_tx.send(res);
@@ -189,7 +202,9 @@ fn run_du(
         let is_file = ftype == (libc::S_IFREG as u32);
         let is_link = ftype == (libc::S_IFLNK as u32);
         #[allow(clippy::unnecessary_cast)]
-        let mtime_ms = (st.st_mtime as i64) * 1000 + (st.st_mtime_nsec as i64) / 1_000_000;
+        let mtime_ms = (st.st_mtime as i64)
+            .saturating_mul(1000)
+            .saturating_add((st.st_mtime_nsec as i64) / 1_000_000);
         #[allow(clippy::unnecessary_cast)]
         let blocks = if st.st_blocks > 0 {
             st.st_blocks as u64
@@ -348,7 +363,7 @@ fn run_du(
                     return false;
                 }
                 res.dirs += 1;
-                res.disk += st.disk;
+                res.disk = res.disk.saturating_add(st.disk);
                 if st.dev != dev && !selected {
                     res.skipped += 1;
                     return false;
@@ -370,8 +385,8 @@ fn run_du(
                 res.others += 1;
                 return false;
             }
-            res.size += st.size;
-            res.disk += st.disk;
+            res.size = res.size.saturating_add(st.size);
+            res.disk = res.disk.saturating_add(st.disk);
             false
         };
 
@@ -389,9 +404,9 @@ fn run_du(
             continue;
         }
 
-        // Depth-first stack of directories to walk.
-        let mut stack: Vec<(String, u64)> = vec![(top_path.clone(), top_st.dev)];
-        'walk: while let Some((dir_path, dir_dev)) = stack.pop() {
+        // Depth-first stack of directories to walk: (path, expected_dev, expected_ino).
+        let mut stack: Vec<(String, u64, u64)> = vec![(top_path.clone(), top_st.dev, top_st.ino)];
+        'walk: while let Some((dir_path, dir_dev, expected_ino)) = stack.pop() {
             if let Some(why) = check_stop() {
                 res.partial.get_or_insert_with(|| why.to_string());
                 break 'walk;
@@ -409,6 +424,18 @@ fn run_du(
             };
             if fd < 0 {
                 res.unreadable += 1;
+                continue;
+            }
+            // Verify fstat matches expected (dev, ino) to close ancestor-symlink
+            // or mount-swap TOCTOU (`du -x`).
+            let mut open_st: libc::stat = unsafe { std::mem::zeroed() };
+            #[allow(clippy::unnecessary_cast)]
+            let identity_ok = unsafe { libc::fstat(fd, &mut open_st) } == 0
+                && (open_st.st_dev as u64) == dir_dev
+                && (open_st.st_ino as u64) == expected_ino;
+            if !identity_ok {
+                unsafe { libc::close(fd) };
+                res.skipped += 1;
                 continue;
             }
             let dir_ptr = unsafe { libc::fdopendir(fd) };
@@ -432,8 +459,12 @@ fn run_du(
                     res.partial.get_or_insert_with(|| why.to_string());
                     break 'walk;
                 }
+                clear_errno();
                 let ent = unsafe { libc::readdir(dir_ptr) };
                 if ent.is_null() {
+                    if std::io::Error::last_os_error().raw_os_error().unwrap_or(0) != 0 {
+                        res.unreadable += 1;
+                    }
                     break;
                 }
                 let name_cstr = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
@@ -472,7 +503,7 @@ fn run_du(
 
                 let is_selected = st.is_dir && selected_dirs.contains(&(st.dev, st.ino));
                 if count_entry(&mut res, &st, dir_dev, is_selected) {
-                    stack.push((child_path, st.dev));
+                    stack.push((child_path, st.dev, st.ino));
                 }
 
                 snapshot_ticks += 1;

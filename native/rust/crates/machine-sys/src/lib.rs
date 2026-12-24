@@ -16,7 +16,7 @@ pub use error::SysError;
 pub use exec::exec_replace;
 pub use fs::{
     darwin_is_watchable_fs, flock_fd, funlock_fd, is_watchable_fs, is_watchable_fs_async,
-    open_dir_at, open_no_links, rename_no_replace, unlink_at, OpenNoLinksResult,
+    open_dir_at, open_no_links, rename_no_replace, safe_stack_size, unlink_at, OpenNoLinksResult,
     LINUX_NETWORK_FS_MAGICS,
 };
 pub use proc::{

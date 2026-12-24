@@ -1045,7 +1045,13 @@ impl FileLineReader {
             }
         }
 
-        while !self.eof && out.len() < self.batch_lines && out_bytes < self.batch_bytes {
+        let mut input_bytes = 0usize;
+        let max_input = self.batch_bytes.saturating_mul(2).max(LINE_READ_CHUNK);
+        while !self.eof
+            && out.len() < self.batch_lines
+            && out_bytes < self.batch_bytes
+            && input_bytes < max_input
+        {
             if self.pos >= self.size {
                 self.eof = true;
                 break;
@@ -1057,6 +1063,7 @@ impl FileLineReader {
                 break;
             }
             self.pos += n as u64;
+            input_bytes += n;
             let mut tmp = std::mem::take(&mut self.read_buf);
             let slice = &tmp[..n];
             self.feed_hash(slice);
@@ -1124,7 +1131,9 @@ impl FileLineReader {
             }
         }
 
-        while !self.eof && out.len() < self.batch_bytes {
+        let mut input_bytes = 0usize;
+        let max_input = self.batch_bytes.saturating_mul(2).max(LINE_READ_CHUNK);
+        while !self.eof && out.len() < self.batch_bytes && input_bytes < max_input {
             if self.pos >= self.size {
                 self.eof = true;
                 break;
@@ -1136,6 +1145,7 @@ impl FileLineReader {
                 break;
             }
             self.pos += n as u64;
+            input_bytes += n;
             let mut tmp = std::mem::take(&mut self.read_buf);
             let slice = &tmp[..n];
             self.feed_hash(slice);
@@ -1179,7 +1189,9 @@ impl FileLineReader {
             }
         }
 
-        while !self.eof && out.len() < self.batch_bytes {
+        let mut input_bytes = 0usize;
+        let max_input = self.batch_bytes.saturating_mul(2).max(LINE_READ_CHUNK);
+        while !self.eof && out.len() < self.batch_bytes && input_bytes < max_input {
             if self.pos >= self.size {
                 self.eof = true;
                 break;
@@ -1191,6 +1203,7 @@ impl FileLineReader {
                 break;
             }
             self.pos += n as u64;
+            input_bytes += n;
             let mut tmp = std::mem::take(&mut self.read_buf);
             let slice = &tmp[..n];
             self.feed_hash(slice);
@@ -1285,6 +1298,10 @@ fn dup_cloexec(fd: i32) -> Result<i32, SysError> {
     Ok(dup)
 }
 
+/// Safety ceiling on total decompressed bytes produced by one [`GzLineReader`]
+/// (1 GiB) to defend against gzip bombs while allowing large real logs.
+pub const MAX_GZ_DECOMPRESSED_BYTES: u64 = 1 << 30;
+
 /// Streaming gzip-compressed line reader (supports multi-member `.gz` files).
 pub struct GzLineReader {
     #[cfg(unix)]
@@ -1296,6 +1313,7 @@ pub struct GzLineReader {
     read_buf: Vec<u8>,
     batch_lines: usize,
     batch_bytes: usize,
+    decompressed_bytes: u64,
     eof: bool,
 }
 
@@ -1314,6 +1332,7 @@ impl GzLineReader {
             read_buf: vec![0u8; GZ_READ_CHUNK],
             batch_lines: DEFAULT_BATCH_LINES,
             batch_bytes: DEFAULT_BATCH_BYTES,
+            decompressed_bytes: 0,
             eof: false,
         })
     }
@@ -1357,6 +1376,7 @@ impl GzLineReader {
                 read_buf: vec![0u8; GZ_READ_CHUNK],
                 batch_lines: DEFAULT_BATCH_LINES,
                 batch_bytes: DEFAULT_BATCH_BYTES,
+                decompressed_bytes: 0,
                 eof: false,
             })
         }
@@ -1372,9 +1392,23 @@ impl GzLineReader {
                 read_buf: vec![0u8; GZ_READ_CHUNK],
                 batch_lines: DEFAULT_BATCH_LINES,
                 batch_bytes: DEFAULT_BATCH_BYTES,
+                decompressed_bytes: 0,
                 eof: false,
             })
         }
+    }
+
+    fn read_gz_chunk(&mut self) -> Result<usize, SysError> {
+        let n = self
+            .decoder
+            .read(&mut self.read_buf)
+            .map_err(|e| SysError::from_io(e, "gunzip", None))?;
+        self.decompressed_bytes = self.decompressed_bytes.saturating_add(n as u64);
+        if self.decompressed_bytes > MAX_GZ_DECOMPRESSED_BYTES {
+            self.eof = true;
+            return Err(SysError::with_code("EFBIG", "gunzip", None));
+        }
+        Ok(n)
     }
 
     /// Reads the next batch of decompressed, trimmed non-empty lines.
@@ -1394,11 +1428,14 @@ impl GzLineReader {
             }
         }
 
-        while !self.eof && out.len() < self.batch_lines && out_bytes < self.batch_bytes {
-            let n = self
-                .decoder
-                .read(&mut self.read_buf)
-                .map_err(|e| SysError::from_io(e, "gunzip", None))?;
+        let mut input_bytes = 0usize;
+        let max_input = self.batch_bytes.saturating_mul(2).max(GZ_READ_CHUNK);
+        while !self.eof
+            && out.len() < self.batch_lines
+            && out_bytes < self.batch_bytes
+            && input_bytes < max_input
+        {
+            let n = self.read_gz_chunk()?;
             if n == 0 {
                 self.eof = true;
                 let mut tail = Vec::new();
@@ -1414,6 +1451,7 @@ impl GzLineReader {
                 }
                 break;
             }
+            input_bytes += n;
             let mut chunk_lines = Vec::new();
             let mut chunk_bytes = 0usize;
             self.splitter
@@ -1455,16 +1493,16 @@ impl GzLineReader {
             }
         }
 
-        while !self.eof && out.len() < self.batch_bytes {
-            let n = self
-                .decoder
-                .read(&mut self.read_buf)
-                .map_err(|e| SysError::from_io(e, "gunzip", None))?;
+        let mut input_bytes = 0usize;
+        let max_input = self.batch_bytes.saturating_mul(2).max(GZ_READ_CHUNK);
+        while !self.eof && out.len() < self.batch_bytes && input_bytes < max_input {
+            let n = self.read_gz_chunk()?;
             if n == 0 {
                 self.eof = true;
                 self.splitter.finish_text(&mut out);
                 break;
             }
+            input_bytes += n;
             self.splitter.push_text(&self.read_buf[..n], &mut out);
         }
 
@@ -1493,16 +1531,16 @@ impl GzLineReader {
             }
         }
 
-        while !self.eof && out.len() < self.batch_bytes {
-            let n = self
-                .decoder
-                .read(&mut self.read_buf)
-                .map_err(|e| SysError::from_io(e, "gunzip", None))?;
+        let mut input_bytes = 0usize;
+        let max_input = self.batch_bytes.saturating_mul(2).max(GZ_READ_CHUNK);
+        while !self.eof && out.len() < self.batch_bytes && input_bytes < max_input {
+            let n = self.read_gz_chunk()?;
             if n == 0 {
                 self.eof = true;
                 self.splitter.finish_bytes(&mut out);
                 break;
             }
+            input_bytes += n;
             self.splitter.push_bytes(&self.read_buf[..n], &mut out);
         }
 
