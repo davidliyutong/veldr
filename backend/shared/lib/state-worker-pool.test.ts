@@ -1,11 +1,12 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { threadId as mainThreadId, Worker } from 'node:worker_threads';
 import { Fail } from '#shared/lib/fail.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { discard } from '#shared/lib/log.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
-import { StateWorkerPool } from '#shared/lib/state-worker-pool.ts';
+import { normalizeDomainKey, StateWorkerPool } from '#shared/lib/state-worker-pool.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
 import type { PoolFixtureOps, PoolFixtureSlotData } from '#shared/testdata/pool-worker.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
@@ -18,6 +19,7 @@ import { WorkerAccessLog } from '../../../plugins/vault/hub/accesslog-worker.ts'
 import { WorkerAiStore } from '../../../plugins/ai/hub/store-worker.ts';
 
 const FIXTURE_WORKER_URL = new URL('../testdata/pool-worker.ts', import.meta.url);
+const HUB_STATE_WORKER_URL = new URL('../../hosts/common/hub-state-worker.ts', import.meta.url);
 
 function fixturePool(opts: { domain?: string; onLog?: (msg: string) => void; closeGraceMs?: number; maxPendingPerSlot?: number } = {}) {
   return new StateWorkerPool({
@@ -549,6 +551,316 @@ describe('StateWorkerPool', () => {
       expect(err).toBeInstanceOf(Fail);
       expect(err).toMatchObject({ code: 'read_only', status: 403, message: 'cannot write' });
     } finally {
+      await pool.close();
+    }
+  });
+
+  test('ownsDomain handles empty strings, relative paths, symlinked parent dirs, leaf symlinks, and Windows path casing', async () => {
+    const root = tempDir('state-pool-domain-');
+    const realDir = join(root, 'real');
+    const linkDir = join(root, 'link');
+    mkdirSync(realDir, { recursive: true });
+    const dbPath = join(realDir, 'hub-host.db');
+    writeFileSync(dbPath, '');
+    const pool = fixturePool({ domain: dbPath });
+    try {
+      expect(pool.ownsDomain('')).toBe(false);
+      expect(pool.ownsDomain('hub-host.db')).toBe(false);
+      expect(pool.ownsDomain('./real/hub-host.db')).toBe(false);
+      expect(pool.ownsDomain(dbPath)).toBe(true);
+
+      if (process.platform !== 'win32') {
+        symlinkSync(realDir, linkDir);
+        // Symlinked parent directory resolves to the same physical hub-<host>.db.
+        expect(pool.ownsDomain(join(linkDir, 'hub-host.db'))).toBe(true);
+        // Also works when an intermediate child directory does not exist yet.
+        const futurePool = fixturePool({ domain: join(realDir, 'missing', 'hub-host.db') });
+        expect(futurePool.ownsDomain(join(linkDir, 'missing', 'hub-host.db'))).toBe(true);
+        await futurePool.close();
+
+        // Leaf DB symlinks must NOT be followed as matching the target file.
+        const leafLink = join(realDir, 'symlink-hub.db');
+        symlinkSync(dbPath, leafLink);
+        expect(pool.ownsDomain(leafLink)).toBe(false);
+      }
+
+      // Windows case-insensitive normalization (pure helper tested on every platform).
+      expect(normalizeDomainKey('C:\\Users\\Alice\\.app\\hub-win.db', 'win32')).toBe(
+        normalizeDomainKey('c:/users/alice/.app/hub-win.db', 'win32'),
+      );
+      expect(normalizeDomainKey('', 'win32')).toBe('');
+      expect(normalizeDomainKey('relative\\hub.db', 'win32')).toBe('relative\\hub.db');
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test('drains all queued calls promptly when openWorker() throws and recovers once spawning succeeds', async () => {
+    const { onLog, waitForLog } = logWaiter();
+    let shouldThrow = true;
+    const pool = new StateWorkerPool({
+      domain: 'spawn-fail',
+      onLog,
+      closeGraceMs: 40,
+      openWorker: () => {
+        if (shouldThrow) throw new Error('spawn failed');
+        return new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'pool' } });
+      },
+    });
+    const stuckGate = new Int32Array(new SharedArrayBuffer(4));
+
+    try {
+      const slotA = pool.open<PoolFixtureOps>({ name: 'a' }, { name: 'a' });
+      const slotB = pool.open<PoolFixtureOps>({ name: 'b' }, { name: 'b' });
+      const sig = AbortSignal.timeout(5_000);
+
+      // Enqueue multiple calls across slots while openWorker throws: none may strand.
+      const firstBatch = await Promise.allSettled([slotA.request('info', sig), slotA.request('info', sig), slotB.request('info', sig)]);
+      for (const r of firstBatch) {
+        expect(r.status).toBe('rejected');
+        if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'io', status: 500 });
+      }
+      expect(pool.threadId).toBeNull();
+
+      // Recovery: once openWorker succeeds, the same slots run cleanly.
+      shouldThrow = false;
+      const t1 = (await slotA.request('info', sig)).threadId;
+      expect(t1).toBe(pool.threadId!);
+
+      // Also verify respawn failure after a hung-slot termination drains >=2 queued calls across surviving slots.
+      const hung = pool.open<PoolFixtureOps>({ name: 'hung' }, { name: 'hung' });
+      const hungCall = hung.request('waitGate', sig, stuckGate, 'respawn-fail');
+      await waitForLog('blocked:respawn-fail');
+      shouldThrow = true;
+      const queuedA = slotA.request('info', sig);
+      const queuedB = slotB.request('info', sig);
+      await hung.close();
+      await expect(hungCall).rejects.toMatchObject({ code: 'io', status: 500 });
+      const secondBatch = await Promise.allSettled([queuedA, queuedB]);
+      for (const r of secondBatch) {
+        expect(r.status).toBe('rejected');
+        if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'io', status: 500 });
+      }
+      expect(pool.threadId).toBeNull();
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test('DataCloneError fails only the offending call without killing the worker or sibling slots', async () => {
+    const pool = fixturePool({ onLog: discard });
+    try {
+      const slotA = pool.open<PoolFixtureOps>({ name: 'a' }, { name: 'a' });
+      const slotB = pool.open<PoolFixtureOps>({ name: 'b' }, { name: 'b' });
+      const badOpenSlot = pool.open<PoolFixtureOps>({ name: 'bad', fn: () => {} } as unknown as PoolFixtureSlotData, { name: 'bad' });
+      const sig = AbortSignal.timeout(5_000);
+
+      const t1 = (await slotA.request('info', sig)).threadId;
+      await slotB.write('setState', sig, 7);
+
+      // Non-cloneable argument on slotA must fail only slotA's call with DataCloneError.
+      const cloneErr = await slotA.request('info', sig, () => {}).catch((e) => e);
+      expect((cloneErr as Error).name).toBe('DataCloneError');
+      expect(pool.threadId).toBe(t1);
+
+      // Non-cloneable slot data during open must fail only badOpenSlot without killing the thread.
+      const openCloneErr = await badOpenSlot.request('info', sig).catch((e) => e);
+      expect((openCloneErr as Error).name).toBe('DataCloneError');
+      expect(pool.threadId).toBe(t1);
+
+      // Both slotA and slotB stay healthy on the original threadId with state intact.
+      expect((await slotA.request('info', sig)).threadId).toBe(t1);
+      const bRes = await slotB.request('info', sig);
+      expect(bRes.threadId).toBe(t1);
+      expect(bRes.state).toBe(7);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test('handles open() failure without killing siblings and open() hang via closeGraceMs recovery', async () => {
+    const { onLog, waitForLog } = logWaiter();
+    const pool = fixturePool({ onLog, closeGraceMs: 40 });
+    const survivorCounters = new Int32Array(new SharedArrayBuffer(16));
+    const stuckOpenGate = new Int32Array(new SharedArrayBuffer(4));
+
+    try {
+      const survivor = pool.open<PoolFixtureOps>({ name: 'survivor', counters: survivorCounters }, { name: 'survivor' });
+      const failSlot = pool.open<PoolFixtureOps>({ name: 'fail-open', failOpen: true }, { name: 'fail-open' });
+      const hungOpenSlot = pool.open<PoolFixtureOps>({ name: 'hung-open', openGate: stuckOpenGate }, { name: 'hung-open' });
+      const sig = AbortSignal.timeout(5_000);
+
+      const t1 = (await survivor.request('info', sig)).threadId;
+
+      // 1) open() throws Fail -> propagates typed error, keeps worker and sibling healthy.
+      const openErr = await failSlot.request('info', sig).catch((e) => e);
+      expect(openErr).toBeInstanceOf(Fail);
+      expect(openErr).toMatchObject({ code: 'bad_config', status: 400 });
+      expect(pool.threadId).toBe(t1);
+      expect((await survivor.request('info', sig)).threadId).toBe(t1);
+
+      // 2) open() hangs -> slot.close() terminates after closeGraceMs and surviving slot recovers lazily.
+      const hungCallErr = hungOpenSlot.request('info', sig).catch((e) => e);
+      await waitForLog('open-blocked:hung-open');
+      await hungOpenSlot.close();
+      expect(await hungCallErr).toMatchObject({ code: 'io', status: 500 });
+      expect(pool.threadId).toBeNull();
+
+      const recovered = await survivor.request('info', sig);
+      expect(recovered.threadId).not.toBe(t1);
+      expect(Atomics.load(survivorCounters, 0)).toBe(2);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test('handles slot.close() racing with opening, double slot.close(), and slot.close() racing with pool.close()', async () => {
+    // 1) slot.close() racing with in-progress open (then gate opens) + double slot.close().
+    const { onLog, waitForLog } = logWaiter();
+    const pool = fixturePool({ onLog });
+    const gateForOpen = new Int32Array(new SharedArrayBuffer(4));
+    const racingCounters = new Int32Array(new SharedArrayBuffer(16));
+    const siblingCounters = new Int32Array(new SharedArrayBuffer(16));
+    try {
+      const sibling = pool.open<PoolFixtureOps>({ name: 'sibling', counters: siblingCounters }, { name: 'sibling' });
+      const racing = pool.open<PoolFixtureOps>({ name: 'racing', openGate: gateForOpen, counters: racingCounters }, { name: 'racing' });
+      const sig = AbortSignal.timeout(5_000);
+
+      const t1 = (await sibling.request('info', sig)).threadId;
+      const callDuringOpen = racing.request('info', sig);
+      await waitForLog('open-blocked:racing');
+
+      // Double concurrent slot.close() while open is still in flight.
+      const close1 = racing.close();
+      const close2 = racing.close();
+      await expect(callDuringOpen).rejects.toMatchObject({ code: 'io', status: 500 });
+
+      openGate(gateForOpen);
+      await Promise.all([close1, close2]);
+      expect(Atomics.load(racingCounters, 1)).toBe(1); // dispose() ran exactly once
+      expect(pool.threadId).toBe(t1); // sibling undisturbed on same thread
+      expect((await sibling.request('info', sig)).threadId).toBe(t1);
+
+      // 2) slot.close() racing concurrently with pool.close().
+      const cA = new Int32Array(new SharedArrayBuffer(16));
+      const cB = new Int32Array(new SharedArrayBuffer(16));
+      const slotA = pool.open<PoolFixtureOps>({ name: 'a', counters: cA }, { name: 'a' });
+      const slotB = pool.open<PoolFixtureOps>({ name: 'b', counters: cB }, { name: 'b' });
+      await Promise.all([slotA.request('info', sig), slotB.request('info', sig)]);
+      await Promise.all([slotA.close(), pool.close()]);
+      expect(Atomics.load(cA, 1)).toBe(1);
+      expect(Atomics.load(cB, 1)).toBe(1);
+      expect(Atomics.load(siblingCounters, 1)).toBe(1);
+      expect(pool.threadId).toBeNull();
+      expect(pool.activeSlots).toBe(0);
+    } finally {
+      openGate(gateForOpen);
+      await pool.close();
+    }
+  });
+
+  test('WorkerAccessLog.close() skips spawning unused pooled slot and recovers via closeGraceMs on a locked disk', async () => {
+    const dir = tempDir('state-pool-vault-stall-');
+    const hubDb = hubDBBeside(join(dir, 'settings-dev.json'), 'settings');
+
+    // 1) Closing an unused pooled WorkerAccessLog must not spawn a worker thread.
+    const unusedPool = new StateWorkerPool({
+      domain: hubDb,
+      openWorker: () => hubWorker({ kind: 'pool' }),
+      onLog: discard,
+    });
+    try {
+      const unusedVault = new WorkerAccessLog({ db: hubDb, logger: discard, pool: unusedPool });
+      await unusedVault.close();
+      expect(unusedPool.threadId).toBeNull();
+      expect(unusedPool.activeSlots).toBe(0);
+    } finally {
+      await unusedPool.close();
+    }
+
+    // 2) Stalled disk during flush in WorkerAccessLog.close() must NOT deadlock:
+    //    closeGraceMs terminates the blocked worker and a surviving sibling slot recovers cleanly.
+    const { onLog, waitForLog } = logWaiter();
+    const hangGate = new Int32Array(new SharedArrayBuffer(4));
+    const siblingCounters = new Int32Array(new SharedArrayBuffer(16));
+    const stallPool = new StateWorkerPool({
+      domain: hubDb,
+      openWorker: () => new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'vault-stall', hangGate, counters: siblingCounters } }),
+      onLog,
+      closeGraceMs: 40,
+    });
+    const vault = new WorkerAccessLog({ db: hubDb, logger: onLog, pool: stallPool });
+    const sibling = stallPool.open<PoolFixtureOps>({ name: 'ai-sibling' }, { name: 'ai-sibling' });
+    const sig = AbortSignal.timeout(5_000);
+    try {
+      const rec = { time: '2026-01-01T00:00:00.000Z', m: 'm1', tool: 'get', names: ['K'], result: 'allowed' };
+      expect((await vault.add(rec, false, true)).ok).toBe(true);
+      const t1 = (await sibling.request('info', sig)).threadId;
+      expect(stallPool.threadId).toBe(t1);
+
+      // Pooled vault.close() invokes ops.dispose() (which stalls on hangGate) -> closeGraceMs terminates without hanging.
+      const closing = vault.close();
+      await waitForLog('vault-dispose-stalled');
+      await closing;
+      expect(stallPool.threadId).toBeNull();
+
+      // Surviving sibling lazily respawns on a fresh worker thread and re-opens cleanly.
+      const after = await sibling.request('info', sig);
+      expect(after.threadId).not.toBe(t1);
+      expect(Atomics.load(siblingCounters, 0)).toBe(2);
+    } finally {
+      await sibling.close();
+      await stallPool.close();
+    }
+  });
+
+  test('hub-state-worker.ts (compiled entry point) serves kind=pool for built-in stores and rejects non-pooled kinds & dispose RPC', async () => {
+    const dir = tempDir('state-pool-hub-entry-');
+    const hubDb = hubDBBeside(join(dir, 'settings-dev.json'), 'settings');
+    const pool = new StateWorkerPool({
+      domain: hubDb,
+      openWorker: () => new Worker(HUB_STATE_WORKER_URL, { workerData: { kind: 'pool' } }),
+      onLog: discard,
+    });
+    const providers = new WorkerModelCache(hubDb, discard, pool);
+    const usage = new WorkerStore(hubDb, discard, pool);
+    const vault = new WorkerAccessLog({ db: hubDb, logger: discard, pool });
+    const ai = new WorkerAiStore(hubDb, discard, false, { pool });
+    const sig = AbortSignal.timeout(5_000);
+
+    try {
+      await providers.put('openai', [{ id: 'gpt-4.1', name: 'GPT-4.1', caps: ['text'] }], 1_700_000_000_000, 'compiled');
+      const t1 = pool.threadId;
+      expect(t1).not.toBeNull();
+      expect((await providers.get('openai', 'compiled'))?.models[0]?.id).toBe('gpt-4.1');
+      expect((await usage.readHistory())?.stored.accounts).toEqual([]);
+      expect((await vault.list()).length).toBe(0);
+      expect((await ai.queryUsage('30d', Date.parse('2026-12-24T12:00:00Z'))).totals.requests).toBe(0);
+      expect(pool.threadId).toBe(t1);
+
+      // Non-pooled kinds must be rejected by hub-state-worker.ts's pool mode.
+      const whiteboardSlot = pool.open<PoolFixtureOps>({ kind: 'whiteboard', path: join(dir, 'wb.db') }, { name: 'whiteboard' });
+      const maintenanceSlot = pool.open<PoolFixtureOps>({ kind: 'maintenance' }, { name: 'maintenance' });
+      const wbErr = await whiteboardSlot.request('info', sig).catch((e) => e);
+      expect(wbErr).toBeInstanceOf(Fail);
+      expect(wbErr).toMatchObject({ code: 'io', status: 500 });
+      const maintErr = await maintenanceSlot.request('info', sig).catch((e) => e);
+      expect(maintErr).toBeInstanceOf(Fail);
+      expect(maintErr).toMatchObject({ code: 'io', status: 500 });
+
+      // Runtime guard: 'dispose' cannot be invoked via regular RPC call messages.
+      const rawSlot = pool.open<Record<string, (s: AbortSignal) => unknown>>({ kind: 'providers', path: hubDb }, { name: 'providers-raw' });
+      const disposeErr = await rawSlot.request('dispose' as never, sig).catch((e) => e);
+      expect(disposeErr).toBeInstanceOf(Fail);
+      expect(disposeErr).toMatchObject({
+        code: 'io',
+        status: 500,
+        message: 'unknown state worker operation: dispose',
+      });
+      await Promise.all([whiteboardSlot.close(), maintenanceSlot.close(), rawSlot.close()]);
+      expect(pool.threadId).toBe(t1);
+    } finally {
+      await Promise.all([providers.close(), usage.close(), vault.close(), ai.close()]);
       await pool.close();
     }
   });

@@ -9,16 +9,27 @@ export interface PoolFixtureSlotData {
   readonly name: string;
   /** Shared Int32Array counters: [openCount, disposeCount, execSeq, writeCommitted]. */
   readonly counters?: Int32Array;
+  /** When true, opening the slot fails with a typed Fail error. */
+  readonly failOpen?: boolean;
+  /** Optional gate that blocks during slot open until notified. */
+  readonly openGate?: Int32Array;
   /** When true, dispose() blocks on hangGate until the worker is terminated. */
   readonly hangDispose?: boolean;
   readonly hangGate?: Int32Array;
 }
 
 export function fixtureOperations(data: PoolFixtureSlotData) {
+  if (data.openGate) {
+    stateLog(`open-blocked:${data.name}`);
+    Atomics.wait(data.openGate, 0, 0);
+  }
+  if (data.failOpen) {
+    throw new Fail('bad_config', 400, `open failed: ${data.name}`);
+  }
   let state = 0;
   if (data.counters) Atomics.add(data.counters, 0, 1);
   return {
-    info: (_signal: AbortSignal) => ({
+    info: (_signal: AbortSignal, _extra?: unknown) => ({
       name: data.name,
       threadId,
       state,
@@ -71,9 +82,29 @@ export function fixtureOperations(data: PoolFixtureSlotData) {
 
 export type PoolFixtureOps = ReturnType<typeof fixtureOperations>;
 
-const init = workerData as { mode: 'pool' } | { mode: 'single'; slot: PoolFixtureSlotData };
+const init = workerData as
+  { mode: 'pool' } | { mode: 'vault-stall'; hangGate: Int32Array; counters?: Int32Array } | { mode: 'single'; slot: PoolFixtureSlotData };
 if (init.mode === 'pool') {
   serveStateWorkerPool((slotData) => fixtureOperations(slotData as PoolFixtureSlotData));
+} else if (init.mode === 'vault-stall') {
+  serveStateWorkerPool((slotData) => {
+    const raw = slotData as { kind?: string } & PoolFixtureSlotData;
+    if (raw.kind === 'vault') {
+      return {
+        add: (_signal: AbortSignal, rec: Record<string, unknown>) => ({ kept: { id: 1, ...rec }, ok: true }),
+        list: (_signal: AbortSignal) => [],
+        close: (_signal: AbortSignal) => {
+          stateLog('vault-close-stalled');
+          Atomics.wait(init.hangGate, 0, 0);
+        },
+        dispose: () => {
+          stateLog('vault-dispose-stalled');
+          Atomics.wait(init.hangGate, 0, 0);
+        },
+      };
+    }
+    return fixtureOperations({ ...raw, counters: raw.counters ?? init.counters });
+  });
 } else {
   serveStateWorker(fixtureOperations(init.slot));
 }

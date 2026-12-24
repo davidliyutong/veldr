@@ -547,8 +547,8 @@ export function composeHub(o: ComposeOptions): Composed {
         payloads,
         home: () => userHomeDir(),
         verifyKey: '',
-        stateWorkerPool,
         ...o.inputs,
+        stateWorkerPool,
       },
     });
     const hublink = new HublinkServer({ hub, identity, access, audit: o.audit, logger });

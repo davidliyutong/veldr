@@ -12,20 +12,36 @@ export type Operations = Record<string, (signal: AbortSignal, ...args: never[]) 
 };
 export type OperationArgs<F> = F extends (signal: AbortSignal, ...args: infer A) => unknown ? A : never;
 export type OperationResult<F> = F extends (...args: never[]) => infer R ? Awaited<R> : never;
+export type ClientOperationKey<M extends Operations> = Exclude<keyof M & string, 'dispose'>;
 
 export interface StateWorkerClient<M extends Operations> {
-  request<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>>;
-  write<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>>;
+  request<K extends ClientOperationKey<M>>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>>;
+  write<K extends ClientOperationKey<M>>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>>;
   close(): Promise<void>;
 }
 
-type WorkerLog = { log: string };
+export type WorkerLog = { log: string };
+export type WorkerErrorReply = { ok: false; code: string; status: number; message: string; detail?: string };
+
+export function failFromReply(r: WorkerErrorReply): Fail {
+  return new Fail(r.code, r.status, r.message, r.detail ? { detail: r.detail } : {});
+}
+
+export function errorReplyFields(e: unknown): WorkerErrorReply {
+  const err = failFromSystemError(e, 'io', 500);
+  return {
+    ok: false,
+    code: err.code,
+    status: err.status,
+    message: err.message,
+    ...(err.detail ? { detail: err.detail } : {}),
+  };
+}
 
 export const stateLog: Logger = (log) => parentPort!.postMessage({ log } satisfies WorkerLog);
 
 type Request = { id: number; op: string; args: unknown[] } | { id: number; cancel: true };
-type Reply =
-  { id: number; ok: true; value: unknown } | { id: number; ok: false; code: string; status: number; message: string; detail?: string };
+type Reply = { id: number; ok: true; value: unknown } | ({ id: number } & WorkerErrorReply);
 
 export class StateWorker<M extends Operations> implements StateWorkerClient<M> {
   private thread: Worker | null = null;
@@ -80,7 +96,7 @@ export class StateWorker<M extends Operations> implements StateWorkerClient<M> {
         if (signal.aborted) reject(signal.reason);
         else if (r instanceof Error) reject(r);
         else if (r.ok) resolve(r.value as OperationResult<M[K]>);
-        else reject(new Fail(r.code, r.status, r.message, r.detail ? { detail: r.detail } : {}));
+        else reject(failFromReply(r));
       };
       this.pending.set(id, done);
       signal.addEventListener('abort', abort, { once: true });
@@ -150,16 +166,9 @@ export function serveStateWorker(ops: Operations): void {
       const value = await run(ac.signal, ...m.args);
       port.postMessage({ id: m.id, ok: true, value } satisfies Reply);
     } catch (e) {
-      const err = failFromSystemError(e, 'io', 500);
-      stateLog(`state-worker ${m.op} failed (${err.code}): ${err.message}`);
-      port.postMessage({
-        id: m.id,
-        ok: false,
-        code: err.code,
-        status: err.status,
-        message: err.message,
-        ...(err.detail ? { detail: err.detail } : {}),
-      } satisfies Reply);
+      const reply = errorReplyFields(e);
+      stateLog(`state-worker ${m.op} failed (${reply.code}): ${reply.message}`);
+      port.postMessage({ id: m.id, ...reply } satisfies Reply);
     } finally {
       active.delete(m.id);
     }

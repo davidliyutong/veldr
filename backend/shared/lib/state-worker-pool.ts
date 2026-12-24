@@ -2,12 +2,24 @@
 // read and write the same physical SQLite database (e.g. hub-<host>.db).
 // Independent databases and one-shot maintenance tasks keep separate
 // StateWorkers so faults never cross database domains.
-import { isAbsolute, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import type { Worker } from 'node:worker_threads';
 import { parentPort } from 'node:worker_threads';
 import { Fail } from './fail.ts';
 import type { Logger } from './log.ts';
-import { stateLog, type OperationArgs, type OperationResult, type Operations, type StateWorkerClient } from './state-worker.ts';
+import {
+  errorReplyFields,
+  failFromReply,
+  stateLog,
+  type ClientOperationKey,
+  type OperationArgs,
+  type OperationResult,
+  type Operations,
+  type StateWorkerClient,
+  type WorkerErrorReply,
+  type WorkerLog,
+} from './state-worker.ts';
 import { failFromSystemError } from './syserr.ts';
 
 export type PoolSlotPriority = 'high' | 'normal';
@@ -36,23 +48,21 @@ export interface PoolSlotOptions {
   readonly onLog?: Logger;
 }
 
-type WorkerLog = { log: string };
-
 type PoolRequest =
   | { type: 'open'; slot: string; data: unknown }
   | { type: 'call'; id: number; slot: string; op: string; args: unknown[] }
   | { type: 'cancel'; id: number }
   | { type: 'close'; slot: string };
 
-type ErrorFields = { ok: false; code: string; status: number; message: string; detail?: string };
-
 type PoolReply =
   | { type: 'opened'; slot: string; ok: true }
-  | ({ type: 'opened'; slot: string } & ErrorFields)
+  | ({ type: 'opened'; slot: string } & WorkerErrorReply)
   | { type: 'result'; id: number; ok: true; value: unknown }
-  | ({ type: 'result'; id: number } & ErrorFields)
+  | ({ type: 'result'; id: number } & WorkerErrorReply)
   | { type: 'closed'; slot: string; ok: true }
-  | ({ type: 'closed'; slot: string } & ErrorFields);
+  | ({ type: 'closed'; slot: string } & WorkerErrorReply);
+
+type CallState = 'queued' | 'opening' | 'in-flight' | 'aborted-read' | 'settled';
 
 interface PendingCall {
   readonly id: number;
@@ -61,8 +71,7 @@ interface PendingCall {
   readonly op: string;
   readonly args: unknown[];
   readonly signal: AbortSignal;
-  state: 'queued' | 'opening' | 'in-flight' | 'settled';
-  callerSettled: boolean;
+  state: CallState;
   readonly onAbort: () => void;
   readonly resolve: (value: unknown) => void;
   readonly reject: (reason: unknown) => void;
@@ -81,7 +90,6 @@ interface SlotRecord {
 }
 
 interface CloseWaiter {
-  readonly worker: Worker;
   readonly slot: SlotRecord;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly settle: () => void;
@@ -91,15 +99,52 @@ type InFlight =
   | { readonly kind: 'opening'; readonly slot: SlotRecord; readonly entry: PendingCall }
   | { readonly kind: 'call'; readonly slot: SlotRecord; readonly entry: PendingCall };
 
+type WorkerState =
+  | { readonly kind: 'idle' }
+  | {
+      readonly kind: 'running';
+      readonly worker: Worker;
+      inFlight: InFlight | null;
+      readonly closingSlots: Map<string, CloseWaiter>;
+    }
+  | { readonly kind: 'stopping'; readonly done: Promise<void> };
+
 const DEFAULT_MAX_PENDING = 16;
 const DEFAULT_CLOSE_GRACE_MS = 5_000;
 
-function normalizeDomain(domain: string): string {
-  return domain && isAbsolute(domain) ? resolve(domain) : domain;
+/** Canonicalizes a fault-domain key. For absolute paths, resolves the nearest
+ * existing ancestor directory via realpathSync (never following a symlinked
+ * leaf DB file itself, matching shared.ts) and lowercases on Windows. */
+export function normalizeDomainKey(domain: string, platform: NodeJS.Platform = process.platform): string {
+  if (!domain) return '';
+  const win = platform === 'win32';
+  const pathImpl = win ? win32 : posix;
+  const isAbs = win ? win32.isAbsolute(domain) : isAbsolute(domain);
+  if (!isAbs) return domain;
+  const abs = platform === process.platform ? resolve(domain) : pathImpl.normalize(domain);
+  let canonical = abs;
+  if (platform === process.platform) {
+    const tail: string[] = [basename(abs)];
+    let cur = dirname(abs);
+    for (;;) {
+      try {
+        canonical = join(realpathSync(cur), ...tail);
+        break;
+      } catch {
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(basename(cur));
+        cur = parent;
+      }
+    }
+  }
+  return win ? canonical.toLowerCase() : canonical;
 }
 
-function failOf(r: ErrorFields): Fail {
-  return new Fail(r.code, r.status, r.message, r.detail ? { detail: r.detail } : {});
+function isPostMessageCloneError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('name' in error)) return false;
+  const { name } = error as { name: unknown };
+  return name === 'DataCloneError' || name === 'TypeError';
 }
 
 export class StateWorkerPool {
@@ -108,18 +153,15 @@ export class StateWorkerPool {
   private readonly onLog?: Logger;
   private readonly maxPendingPerSlot: number;
   private readonly closeGraceMs: number;
-  private thread: Worker | null = null;
-  private stopping?: Promise<void>;
+  private workerState: WorkerState = { kind: 'idle' };
   private closing?: Promise<void>;
   private nextCallId = 0;
   private nextSlotSeq = 0;
   private readonly slots = new Map<string, SlotRecord>();
   private readonly rrOrder: SlotRecord[] = [];
-  private inFlight: InFlight | null = null;
-  private readonly closingSlots = new Map<string, CloseWaiter>();
 
   constructor(options: StateWorkerPoolOptions) {
-    this.domain = normalizeDomain(options.domain);
+    this.domain = normalizeDomainKey(options.domain);
     this.openWorker = options.openWorker;
     this.onLog = options.onLog;
     this.maxPendingPerSlot = options.maxPendingPerSlot ?? DEFAULT_MAX_PENDING;
@@ -129,12 +171,12 @@ export class StateWorkerPool {
   /** True when path targets this pool's fault domain. */
   ownsDomain(path: string): boolean {
     if (!path || !this.domain) return false;
-    return normalizeDomain(path) === this.domain;
+    return normalizeDomainKey(path) === this.domain;
   }
 
-  /** Active worker thread id, or null when idle / not yet started. */
+  /** Active worker thread id, or null when idle / stopping / not yet started. */
   get threadId(): number | null {
-    return this.thread ? this.thread.threadId : null;
+    return this.workerState.kind === 'running' ? this.workerState.worker.threadId : null;
   }
 
   /** Number of currently registered (unclosed) slots in this pool. */
@@ -178,28 +220,27 @@ export class StateWorkerPool {
         if (entry.state === 'queued') {
           const idx = slot.queue.indexOf(entry);
           if (idx >= 0) slot.queue.splice(idx, 1);
-          this.settleCaller(entry, signal.reason, true);
           slot.pending.delete(id);
-          entry.state = 'settled';
+          this.settle(entry, signal.reason, true);
           return;
         }
         if (entry.state === 'opening') {
           // `{ type: 'call' }` has not been sent yet, so even a write is safe to abort immediately.
-          this.settleCaller(entry, signal.reason, true);
           slot.pending.delete(id);
-          entry.state = 'settled';
+          this.settle(entry, signal.reason, true);
           return;
         }
         if (entry.state === 'in-flight') {
           if (!write) {
             // Cancelled reads reject immediately while keeping their pending slot
             // until the worker acknowledges completion (bounding stalled queues).
-            this.settleCaller(entry, signal.reason, true);
+            entry.state = 'aborted-read';
+            entry.signal.removeEventListener('abort', entry.onAbort);
+            entry.reject(signal.reason);
           }
-          const worker = this.thread;
-          if (worker) {
+          if (this.workerState.kind === 'running') {
             try {
-              worker.postMessage({ type: 'cancel', id } satisfies PoolRequest);
+              this.workerState.worker.postMessage({ type: 'cancel', id } satisfies PoolRequest);
             } catch {
               // The worker has already stopped.
             }
@@ -214,7 +255,6 @@ export class StateWorkerPool {
         args,
         signal,
         state: 'queued',
-        callerSettled: false,
         onAbort,
         resolve: resolve as (v: unknown) => void,
         reject,
@@ -234,49 +274,55 @@ export class StateWorkerPool {
   private async runCloseSlot(slot: SlotRecord): Promise<void> {
     const closedErr = new Fail('io', 500, 'the state worker has closed');
     this.drainQueue(slot, closedErr);
-    // Cancel an in-flight call belonging to this slot if one is running.
-    if (this.inFlight?.slot === slot) {
-      const { entry } = this.inFlight;
-      if (this.inFlight.kind === 'opening') {
-        this.settleCaller(entry, closedErr, true);
+
+    const state = this.workerState;
+    if (state.kind === 'stopping') {
+      await state.done;
+      this.removeSlot(slot);
+      return;
+    }
+
+    const wasOpening = state.kind === 'running' && state.inFlight?.kind === 'opening' && state.inFlight.slot === slot;
+    if (state.kind === 'running' && state.inFlight?.slot === slot) {
+      const { entry } = state.inFlight;
+      if (state.inFlight.kind === 'opening') {
         slot.pending.delete(entry.id);
-        entry.state = 'settled';
-      } else if (this.thread) {
+        this.settle(entry, closedErr, true);
+      } else {
         try {
-          this.thread.postMessage({ type: 'cancel', id: entry.id } satisfies PoolRequest);
+          state.worker.postMessage({ type: 'cancel', id: entry.id } satisfies PoolRequest);
         } catch {
           // The worker has already stopped.
         }
       }
     }
 
-    const wasOpening = this.inFlight?.kind === 'opening' && this.inFlight.slot === slot;
-    const worker = this.thread;
-    if (!worker || (!slot.openedOnWorker && !wasOpening)) {
-      if (this.stopping) await this.stopping;
+    if (state.kind !== 'running' || (!slot.openedOnWorker && !wasOpening)) {
       this.removeSlot(slot);
       return;
     }
 
+    const { worker, closingSlots } = state;
     await new Promise<void>((resolveClose) => {
-      let settled = false;
+      let done = false;
       const settle = () => {
-        if (settled) return;
-        settled = true;
+        if (done) return;
+        done = true;
         clearTimeout(timer);
-        if (this.closingSlots.get(slot.id)?.worker === worker) this.closingSlots.delete(slot.id);
+        if (this.workerState.kind === 'running' && this.workerState.worker === worker) {
+          this.workerState.closingSlots.delete(slot.id);
+        }
         resolveClose();
       };
       const timer = setTimeout(() => {
         this.onLog?.(`state-worker-pool: slot ${slot.id} close timed out after ${this.closeGraceMs}ms; terminating worker`);
-        void this.terminateStuckWorker(worker, new Fail('io', 500, 'the state worker timed out while closing')).finally(settle);
+        void this.stopWorker(worker, new Fail('io', 500, 'the state worker timed out while closing'), false).finally(settle);
       }, this.closeGraceMs);
-      this.closingSlots.set(slot.id, { worker, slot, timer, settle });
+      closingSlots.set(slot.id, { slot, timer, settle });
       try {
         worker.postMessage({ type: 'close', slot: slot.id } satisfies PoolRequest);
       } catch {
-        // Worker exited before close could be posted.
-        void this.handleWorkerCrash(worker).finally(settle);
+        void this.stopWorker(worker, new Fail('io', 500, 'the state worker stopped'), true).finally(settle);
       }
     });
 
@@ -287,13 +333,14 @@ export class StateWorkerPool {
   private async closePool(): Promise<void> {
     const closedErr = new Fail('io', 500, 'the state worker has closed');
     for (const slot of this.slots.values()) this.drainQueue(slot, closedErr);
-    if (this.stopping) await this.stopping;
+    if (this.workerState.kind === 'stopping') await this.workerState.done;
     if (this.slots.size > 0) {
       await Promise.allSettled([...this.slots.values()].map((slot) => this.closeSlot(slot)));
     }
-    const worker = this.thread;
-    if (worker) {
-      await this.terminateWorker(worker, closedErr, true);
+    if (this.workerState.kind === 'running') {
+      await this.stopWorker(this.workerState.worker, closedErr, true);
+    } else if (this.workerState.kind === 'stopping') {
+      await this.workerState.done;
     }
     this.slots.clear();
     this.rrOrder.length = 0;
@@ -310,15 +357,15 @@ export class StateWorkerPool {
     while (slot.queue.length > 0) {
       const entry = slot.queue.shift()!;
       slot.pending.delete(entry.id);
-      entry.state = 'settled';
-      this.settleCaller(entry, error, true);
+      this.settle(entry, error, true);
     }
   }
 
-  private settleCaller(entry: PendingCall, outcome: unknown, isError: boolean): void {
+  private settle(entry: PendingCall, outcome: unknown, isError: boolean): void {
     entry.signal.removeEventListener('abort', entry.onAbort);
-    if (entry.callerSettled) return;
-    entry.callerSettled = true;
+    const prev = entry.state;
+    entry.state = 'settled';
+    if (prev === 'settled' || prev === 'aborted-read') return;
     if (entry.signal.aborted) entry.reject(entry.signal.reason);
     else if (isError) entry.reject(outcome);
     else entry.resolve(outcome);
@@ -339,7 +386,8 @@ export class StateWorkerPool {
   }
 
   private pump(): void {
-    if (this.inFlight || this.stopping || this.closing || this.closingSlots.size > 0) return;
+    if (this.closing || this.workerState.kind === 'stopping') return;
+    if (this.workerState.kind === 'running' && (this.workerState.inFlight || this.workerState.closingSlots.size > 0)) return;
     const slot = this.pickNextSlot();
     if (!slot) return;
     const entry = slot.queue.shift()!;
@@ -348,148 +396,149 @@ export class StateWorkerPool {
       return;
     }
 
-    let worker: Worker;
+    let running: Extract<WorkerState, { kind: 'running' }>;
     try {
-      worker = this.ensureWorker();
+      running = this.startWorker();
     } catch (e) {
+      const err = failFromSystemError(e, 'io', 500);
       slot.pending.delete(entry.id);
-      entry.state = 'settled';
-      this.settleCaller(entry, failFromSystemError(e, 'io', 500), true);
+      this.settle(entry, err, true);
+      // Fail all remaining queued work promptly so no caller is stranded and we never spin-loop.
+      for (const s of this.slots.values()) this.drainQueue(s, err);
       return;
     }
 
     if (!slot.openedOnWorker) {
       entry.state = 'opening';
-      this.inFlight = { kind: 'opening', slot, entry };
+      running.inFlight = { kind: 'opening', slot, entry };
       try {
-        worker.postMessage({ type: 'open', slot: slot.id, data: slot.data } satisfies PoolRequest);
-      } catch {
-        void this.handleWorkerCrash(worker);
+        running.worker.postMessage({ type: 'open', slot: slot.id, data: slot.data } satisfies PoolRequest);
+      } catch (e) {
+        this.handlePostMessageError(running, slot, entry, e);
       }
       return;
     }
 
-    this.dispatchCall(worker, slot, entry);
+    this.dispatchCall(running, slot, entry);
   }
 
-  private dispatchCall(worker: Worker, slot: SlotRecord, entry: PendingCall): void {
+  private dispatchCall(running: Extract<WorkerState, { kind: 'running' }>, slot: SlotRecord, entry: PendingCall): void {
     entry.state = 'in-flight';
-    this.inFlight = { kind: 'call', slot, entry };
+    running.inFlight = { kind: 'call', slot, entry };
     try {
-      worker.postMessage({ type: 'call', id: entry.id, slot: slot.id, op: entry.op, args: entry.args } satisfies PoolRequest);
-    } catch {
-      void this.handleWorkerCrash(worker);
+      running.worker.postMessage({ type: 'call', id: entry.id, slot: slot.id, op: entry.op, args: entry.args } satisfies PoolRequest);
+    } catch (e) {
+      this.handlePostMessageError(running, slot, entry, e);
     }
   }
 
-  private ensureWorker(): Worker {
-    if (this.thread) return this.thread;
+  private handlePostMessageError(
+    running: Extract<WorkerState, { kind: 'running' }>,
+    slot: SlotRecord,
+    entry: PendingCall,
+    error: unknown,
+  ): void {
+    if (isPostMessageCloneError(error)) {
+      if (this.workerState === running) running.inFlight = null;
+      slot.pending.delete(entry.id);
+      this.settle(entry, error, true);
+      this.pump();
+      return;
+    }
+    void this.stopWorker(running.worker, new Fail('io', 500, 'the state worker stopped'), true);
+  }
+
+  /** Transitions workerState: idle -> running (idempotent when already running). */
+  private startWorker(): Extract<WorkerState, { kind: 'running' }> {
+    if (this.workerState.kind === 'running') return this.workerState;
     const worker = this.openWorker();
+    const state: Extract<WorkerState, { kind: 'running' }> = {
+      kind: 'running',
+      worker,
+      inFlight: null,
+      closingSlots: new Map(),
+    };
     worker.on('message', (msg: PoolReply | WorkerLog) => {
-      if (this.thread !== worker) return;
-      this.onMessage(worker, msg);
+      if (this.workerState === state) this.onMessage(state, msg);
     });
     const failed = () => {
-      if (this.thread === worker) {
-        void this.handleWorkerCrash(worker).catch((error) => this.onLog?.(String(error)));
+      if (this.workerState === state) {
+        void this.stopWorker(worker, new Fail('io', 500, 'the state worker stopped'), true).catch((error) => this.onLog?.(String(error)));
       }
     };
     worker.on('error', failed).on('exit', failed);
     worker.unref();
-    this.thread = worker;
-    return worker;
+    this.workerState = state;
+    return state;
   }
 
-  private onMessage(worker: Worker, msg: PoolReply | WorkerLog): void {
+  private onMessage(state: Extract<WorkerState, { kind: 'running' }>, msg: PoolReply | WorkerLog): void {
     if ('log' in msg) {
-      const closingLog = this.closingSlots.size === 1 ? this.closingSlots.values().next().value?.slot.onLog : undefined;
-      const log = this.inFlight?.slot.onLog ?? closingLog ?? this.onLog;
+      const closingLog = state.closingSlots.size === 1 ? state.closingSlots.values().next().value?.slot.onLog : undefined;
+      const log = state.inFlight?.slot.onLog ?? closingLog ?? this.onLog;
       log?.(msg.log);
       return;
     }
 
     if (msg.type === 'opened') {
-      const current = this.inFlight;
+      const current = state.inFlight;
       if (!current || current.kind !== 'opening' || current.slot.id !== msg.slot) return;
       const { slot, entry } = current;
       if (!msg.ok) {
-        this.inFlight = null;
+        state.inFlight = null;
         slot.pending.delete(entry.id);
-        entry.state = 'settled';
-        this.settleCaller(entry, failOf(msg), true);
+        this.settle(entry, failFromReply(msg), true);
         this.pump();
         return;
       }
       slot.openedOnWorker = true;
-      if (entry.state === 'settled' || slot.closing || this.closing) {
-        this.inFlight = null;
-        if (entry.state !== 'settled') {
-          slot.pending.delete(entry.id);
-          entry.state = 'settled';
-          this.settleCaller(entry, new Fail('io', 500, 'the state worker has closed'), true);
-        }
+      if (entry.state !== 'opening' || slot.closing || this.closing) {
+        state.inFlight = null;
+        slot.pending.delete(entry.id);
+        this.settle(entry, new Fail('io', 500, 'the state worker has closed'), true);
         this.pump();
         return;
       }
-      this.dispatchCall(worker, slot, entry);
+      this.dispatchCall(state, slot, entry);
       return;
     }
 
     if (msg.type === 'result') {
-      const current = this.inFlight;
+      const current = state.inFlight;
       if (!current || current.kind !== 'call' || current.entry.id !== msg.id) return;
       const { slot, entry } = current;
-      this.inFlight = null;
+      state.inFlight = null;
       slot.pending.delete(entry.id);
-      entry.state = 'settled';
-      if (msg.ok) this.settleCaller(entry, msg.value, false);
-      else this.settleCaller(entry, failOf(msg), true);
+      if (msg.ok) this.settle(entry, msg.value, false);
+      else this.settle(entry, failFromReply(msg), true);
       this.pump();
       return;
     }
 
     if (msg.type === 'closed') {
-      const waiter = this.closingSlots.get(msg.slot);
-      if (waiter && waiter.worker === worker) waiter.settle();
+      state.closingSlots.get(msg.slot)?.settle();
     }
   }
 
-  private handleWorkerCrash(worker: Worker): Promise<void> {
-    // On an unexpected worker exit/crash, fail all pending calls (in-flight and queued)
-    // so a failing worker script can never spin-loop respawning. Surviving slots stay
-    // registered and lazily respawn on their next explicit call.
-    return this.terminateWorker(worker, new Fail('io', 500, 'the state worker stopped'), true);
-  }
-
-  private terminateStuckWorker(worker: Worker, error: Error): Promise<void> {
-    // On a hung-slot close timeout, fail in-flight calls on the terminated thread while
-    // preserving unsent queued calls on surviving slots so they recover on lazy respawn.
-    return this.terminateWorker(worker, error, false);
-  }
-
-  private terminateWorker(worker: Worker, error: Error, failQueued: boolean): Promise<void> {
-    if (this.stopping) return this.stopping;
-    if (this.thread !== worker) return Promise.resolve();
-    this.thread = null;
-    const inflight = this.inFlight;
-    this.inFlight = null;
-    const waiters: CloseWaiter[] = [];
-    for (const [slotId, waiter] of this.closingSlots) {
-      if (waiter.worker === worker) {
-        clearTimeout(waiter.timer);
-        waiters.push(waiter);
-        this.closingSlots.delete(slotId);
-      }
-    }
+  /** Transitions workerState: running -> stopping -> idle.
+   * When failQueued is true (unexpected crash or pool close), all queued calls
+   * also fail so a broken worker never spin-loops. When false (hung-slot close
+   * timeout), unsent queued calls on surviving slots recover on lazy respawn. */
+  private stopWorker(worker: Worker, error: Error, failQueued: boolean): Promise<void> {
+    if (this.workerState.kind === 'stopping') return this.workerState.done;
+    if (this.workerState.kind !== 'running' || this.workerState.worker !== worker) return Promise.resolve();
+    const { inFlight, closingSlots } = this.workerState;
+    const waiters = [...closingSlots.values()];
+    for (const waiter of waiters) clearTimeout(waiter.timer);
+    closingSlots.clear();
 
     const done = worker
       .terminate()
       .catch(() => {})
       .then(() => {
-        if (inflight) {
-          inflight.slot.pending.delete(inflight.entry.id);
-          inflight.entry.state = 'settled';
-          this.settleCaller(inflight.entry, error, true);
+        if (inFlight) {
+          inFlight.slot.pending.delete(inFlight.entry.id);
+          this.settle(inFlight.entry, error, true);
         }
         for (const slot of this.slots.values()) {
           slot.openedOnWorker = false;
@@ -497,12 +546,12 @@ export class StateWorkerPool {
             this.drainQueue(slot, error);
           }
         }
+        this.workerState = { kind: 'idle' };
         for (const waiter of waiters) waiter.settle();
-        this.stopping = undefined;
         // Lazily respawn only if a surviving slot already has queued work waiting.
         if (!failQueued && !this.closing) this.pump();
       });
-    this.stopping = done;
+    this.workerState = { kind: 'stopping', done };
     return done;
   }
 }
@@ -525,13 +574,13 @@ export class PooledStateWorker<M extends Operations> implements StateWorkerClien
     return this.pool.threadId;
   }
 
-  request<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>> {
+  request<K extends ClientOperationKey<M>>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>> {
     return this.pool.enqueue<OperationResult<M[K]>>(this.record, false, op, signal, args);
   }
 
   /** Keeps the caller's write lease until the worker acknowledges completion
    * or terminates, even on cancellation. */
-  write<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>> {
+  write<K extends ClientOperationKey<M>>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>> {
     return this.pool.enqueue<OperationResult<M[K]>>(this.record, true, op, signal, args);
   }
 
@@ -562,17 +611,9 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
           port.postMessage({ type: 'opened', slot: m.slot, ok: true } satisfies PoolReply);
           return ops;
         } catch (e) {
-          const err = failFromSystemError(e, 'io', 500);
-          stateLog(`state-worker-pool open ${m.slot} failed (${err.code}): ${err.message}`);
-          port.postMessage({
-            type: 'opened',
-            slot: m.slot,
-            ok: false,
-            code: err.code,
-            status: err.status,
-            message: err.message,
-            ...(err.detail ? { detail: err.detail } : {}),
-          } satisfies PoolReply);
+          const reply = errorReplyFields(e);
+          stateLog(`state-worker-pool open ${m.slot} failed (${reply.code}): ${reply.message}`);
+          port.postMessage({ type: 'opened', slot: m.slot, ...reply } satisfies PoolReply);
           return undefined;
         } finally {
           opening.delete(m.slot);
@@ -602,17 +643,9 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
           }
           port.postMessage({ type: 'closed', slot: m.slot, ok: true } satisfies PoolReply);
         } catch (e) {
-          const err = failFromSystemError(e, 'io', 500);
-          stateLog(`state-worker-pool close ${m.slot} failed (${err.code}): ${err.message}`);
-          port.postMessage({
-            type: 'closed',
-            slot: m.slot,
-            ok: false,
-            code: err.code,
-            status: err.status,
-            message: err.message,
-            ...(err.detail ? { detail: err.detail } : {}),
-          } satisfies PoolReply);
+          const reply = errorReplyFields(e);
+          stateLog(`state-worker-pool close ${m.slot} failed (${reply.code}): ${reply.message}`);
+          port.postMessage({ type: 'closed', slot: m.slot, ...reply } satisfies PoolReply);
         }
       })();
       return;
@@ -622,7 +655,7 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
       const pendingOpen = opening.get(m.slot);
       if (pendingOpen) await pendingOpen;
       const ops = slots.get(m.slot);
-      if (!ops || typeof ops[m.op] !== 'function') {
+      if (!ops || m.op === 'dispose' || typeof ops[m.op] !== 'function') {
         port.postMessage({
           type: 'result',
           id: m.id,
@@ -642,17 +675,9 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
         const value = await run(ac.signal, ...m.args);
         port.postMessage({ type: 'result', id: m.id, ok: true, value } satisfies PoolReply);
       } catch (e) {
-        const err = failFromSystemError(e, 'io', 500);
-        stateLog(`state-worker ${m.op} failed (${err.code}): ${err.message}`);
-        port.postMessage({
-          type: 'result',
-          id: m.id,
-          ok: false,
-          code: err.code,
-          status: err.status,
-          message: err.message,
-          ...(err.detail ? { detail: err.detail } : {}),
-        } satisfies PoolReply);
+        const reply = errorReplyFields(e);
+        stateLog(`state-worker ${m.op} failed (${reply.code}): ${reply.message}`);
+        port.postMessage({ type: 'result', id: m.id, ...reply } satisfies PoolReply);
       } finally {
         active.delete(m.id);
         resolveDone();

@@ -326,6 +326,7 @@ test('composeHub creates a hub-db StateWorkerPool for built-in stores and closes
     const composed = composeHub({
       nodeInstance: 'dev',
       catalog: [probe],
+      inputs: { verifyKey: '', stateWorkerPool: undefined },
       payloads: payloadsOf({ files: { get: async () => null } }),
       controlDir: '',
       localMachineOnly: true,
