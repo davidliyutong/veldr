@@ -172,7 +172,7 @@ test('snapshot and spend', async () => {
   let res = await request('GET', '/api/p/usage?watch=1');
   const etag = res.headers.get('ETag')!;
   const s = (await res.json()) as { accounts: { key: string; machines: string[] }[] };
-  expect(s.accounts.map((a) => [a.key, a.machines])).toEqual([['claude:acc-1', ['box', 'gpu']]]);
+  expect(s.accounts.map((a) => [a.key, a.machines.toSorted()])).toEqual([['claude:acc-1', ['box', 'gpu']]]);
   res = await request('GET', '/api/p/usage', { headers: { 'If-None-Match': etag } });
   expect([res.status, await res.text(), res.headers.get('ETag')]).toEqual([304, '', etag]);
 

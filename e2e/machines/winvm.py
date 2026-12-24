@@ -708,10 +708,10 @@ step() {
     elif suite in ('all', 'web', 'desktop'):
         step('client-deps', '', 'bash scripts/install-client-packages.sh' + (' desktop' if suite == 'desktop' else ''))
     if suite in ('all', 'hub'):
-        # Keep the cold Go toolchain download outside the loopback deadline.
-        step('rtc', '', 'rtc_arch=$(bun -p \'process.arch === "x64" ? "amd64" : process.arch\')\n'
-             'bash native/build.sh host rtc "$PWD/dist/native/rtc-windows-$rtc_arch.exe"')
-        step('hub', 'client-deps vt rtc', 'EXTENDED_TESTS=1 pnpm -C backend test:hub')
+        # Keep the cold Rust toolchain download outside the loopback deadline.
+        step('native', '', 'native_arch=$(bun -p \'process.arch === "x64" ? "amd64" : process.arch\')\n'
+             'bash native/build.sh host native "$PWD/dist/native/native-windows-$native_arch.node"')
+        step('hub', 'client-deps vt native', 'EXTENDED_TESTS=1 pnpm -C backend test:hub')
     if suite in ('all', 'web'):
         step('renderer-deps', 'client-deps', 'pnpm -C renderer install --frozen-lockfile')
         step('packages', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test:packages')

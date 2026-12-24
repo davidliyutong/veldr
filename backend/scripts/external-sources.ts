@@ -393,12 +393,6 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
     },
     {
       file: 'native/scripts/toolchains.env',
-      host: 'go.dev',
-      category: 'toolchain-pin',
-      purpose: 'Pinned official Go toolchain archives (SHA-256 verified)',
-    },
-    {
-      file: 'native/scripts/toolchains.env',
       host: 'static.rust-lang.org',
       category: 'toolchain-pin',
       purpose: 'Pinned official Rust compiler, Cargo, clippy, rustfmt, and rust-std archives (SHA-256 verified)',

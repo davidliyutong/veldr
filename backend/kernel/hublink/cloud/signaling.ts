@@ -1,7 +1,7 @@
 // Auto-reconnecting Cloud signaling WebSocket (`/v1/signal/:hubId`),
 // ticket exchange, ping keepalive, and incoming signaling message dispatch.
 import type { Logger } from '#shared/lib/log.ts';
-import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtcProto.ts';
+import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtc.ts';
 import { RemoteErrorCode } from '../remote-types.ts';
 import { openSignalSocket, signalingTicket, type CloudHttpClient } from '#shared/cloud/http.ts';
 import {

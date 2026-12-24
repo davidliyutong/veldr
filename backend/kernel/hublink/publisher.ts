@@ -63,8 +63,6 @@ export interface PublisherHost {
   readonly selfSignedFile: string;
   /** Where Cloud credentials are kept (`<data>/hub-cloud.json`; '': in-memory only). */
   readonly cloudFile?: string;
-  /** Optional path to the Go/Pion WebRTC helper binary (`<slug>-rtc`). */
-  readonly rtcBin?: string;
   /** A headless hub (`serve`): client.sock is bound always. */
   readonly headless: boolean;
   /** A failure of what a flag asks for (or of a headless hub's client.sock)
@@ -231,7 +229,6 @@ export class HubPublisher {
       audit: o.audit,
       logger: o.logger,
       credentialsFile: o.host.cloudFile ?? '',
-      rtcBin: o.host.rtcBin,
       hubName: () => this.hubName() ?? o.identity.hubId,
       offerEndpoints: () => this.offerEndpoints(),
       onStateChange: () => o.access.notify('remote'),

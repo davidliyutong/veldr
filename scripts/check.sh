@@ -16,7 +16,7 @@
 #   8. the pinned terminal module and upstream releases (in
 #      backend/scripts/deps.ts) and the staged vt Wasm match their recorded
 #      SHA-256 digests; the helpers of native/ have well-formed toolchain
-#      pins and license notices for every Go module, and built ones match
+#      pins and license notices for every Rust crate, and built ones match
 #      dist/native/SHA256SUMS (backend/scripts/native.ts)
 #   9. every shared test vector (spec/vectors) is run by the web UI's
 #      tests

@@ -5,6 +5,7 @@
 import { rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { makeRun } from '#shared/host/hostdirs.ts';
+import type { LoadNativeAddonOptions } from '#shared/native/index.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
@@ -12,6 +13,8 @@ import { keepAlive, probePeer } from '#shared/proto/hublink/liveness.ts';
 import { acceptServerSession, type DeviceLookupResult, type HublinkSession } from '#shared/proto/hublink/session.ts';
 import { listenSocket, type SocketServer } from '#shared/proto/hublink/socket.ts';
 import type { Transport, TransportKind } from '#shared/proto/hublink/transport.ts';
+import { startFusedRtcServer, type FusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
+import type { RtcSessionOptions } from '#shared/proto/hublink-transports/rtc.ts';
 import { DEFAULT_MAX_PAIRING_SESSIONS } from '../access/index.ts';
 import { normalizeX25519Pubkey, type PairedDevice } from '../devices/index.ts';
 import type { HublinkPolicy } from './remote-types.ts';
@@ -347,31 +350,8 @@ export class HublinkServer {
     await this.acceptNoiseSession(transport, entryOf(transport, relayed), info.remote);
   }
 
-  private async acceptNoiseSession(transport: Transport, entry: Entry, remote?: string): Promise<void> {
-    if (this.closed) {
-      transport.close('server closed');
-      return;
-    }
-    // With every session slot taken the handshake still runs (within its
-    // budget): a phone's new session may take the place of its own, else
-    // lookupDevice drops the connection with max_sessions.
-    const budget = budgetOf(entry);
-    if (this.handshaking[budget] >= this.maxSessions) {
-      transport.close(HublinkCloseReason.MaxSessions);
-      return;
-    }
-    const from = budget === HandshakeBudget.Network ? remoteHost(remote) : '';
-    if (from && (this.handshakingFrom.get(from) ?? 0) >= this.maxHandshakesPerRemote) {
-      transport.close(HublinkCloseReason.MaxHandshakes);
-      return;
-    }
-
-    this.handshaking[budget]++;
-    if (from) this.handshakingFrom.set(from, (this.handshakingFrom.get(from) ?? 0) + 1);
-    let activeRef: ActiveSession | undefined;
-    const earlyStreams: MuxStream[] = [];
-
-    const lookupDevice = (clientStaticPubKey: Uint8Array): DeviceLookupResult => {
+  private makeLookupDevice(entry: Entry): (clientStaticPubKey: Uint8Array) => DeviceLookupResult {
+    return (clientStaticPubKey: Uint8Array): DeviceLookupResult => {
       const pubkeyHex = normalizeX25519Pubkey(clientStaticPubKey);
       if (!pubkeyHex) return { status: 'unknown', allowPairing: false };
       const full = this.sessions.size >= this.maxSessions;
@@ -387,39 +367,47 @@ export class HublinkServer {
       if (allowPairing && full) return { status: 'drop', reason: HublinkCloseReason.MaxSessions };
       return { status: 'unknown', allowPairing };
     };
+  }
 
+  private tryReserveHandshake(
+    entry: Entry,
+    remote?: string,
+  ): { budget: HandshakeBudget; from: string } | (typeof HublinkCloseReason)[keyof typeof HublinkCloseReason] {
+    const budget = budgetOf(entry);
+    if (this.handshaking[budget] >= this.maxSessions) return HublinkCloseReason.MaxSessions;
+    const from = budget === HandshakeBudget.Network ? remoteHost(remote) : '';
+    if (from && (this.handshakingFrom.get(from) ?? 0) >= this.maxHandshakesPerRemote) return HublinkCloseReason.MaxHandshakes;
+    this.handshaking[budget]++;
+    if (from) this.handshakingFrom.set(from, (this.handshakingFrom.get(from) ?? 0) + 1);
+    return { budget, from };
+  }
+
+  private releaseHandshake(slot: { budget: HandshakeBudget; from: string }): void {
+    this.handshaking[slot.budget]--;
+    if (slot.from) {
+      const left = (this.handshakingFrom.get(slot.from) ?? 1) - 1;
+      if (left > 0) this.handshakingFrom.set(slot.from, left);
+      else this.handshakingFrom.delete(slot.from);
+    }
+  }
+
+  private async completeHandshakeAdmission(
+    slot: { budget: HandshakeBudget; from: string },
+    entry: Entry,
+    remote: string | undefined,
+    awaitSession: (hooks: { onStream: (s: MuxStream) => void; onClose: (reason: string) => void }) => Promise<HublinkSession>,
+  ): Promise<void> {
+    let activeRef: ActiveSession | undefined;
+    const earlyStreams: MuxStream[] = [];
     let session: HublinkSession;
     try {
-      // A transport can arrive in the same turn that queued the initial
-      // catalog. Negotiate from its committed reservations, never the empty
-      // bootstrap view. Admission limits already cover this wait.
-      try {
-        await this.opts.hub.ready;
-      } catch {
-        transport.close('hub unavailable');
-        return;
-      }
-      if (this.closed) {
-        transport.close('server closed');
-        return;
-      }
-      session = await acceptServerSession(transport, {
-        hello: this.serverHello(),
-        staticKeyPair: this.opts.identity.staticKeyPair,
-        lookupDevice,
-        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
-        mux: {
-          maxStreamRecvBytes: this.maxStreamRecvBytes,
-          maxSessionRecvBytes: this.maxSessionRecvBytes,
-          maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
-          maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
-          onStream: (stream) => {
-            if (activeRef) this.handleStream(activeRef, stream);
-            else earlyStreams.push(stream);
-          },
-          onClose: (reason) => {
-            if (activeRef) this.finishSession(activeRef, reason);
-          },
+      session = await awaitSession({
+        onStream: (stream) => {
+          if (activeRef) this.handleStream(activeRef, stream);
+          else earlyStreams.push(stream);
+        },
+        onClose: (reason) => {
+          if (activeRef) this.finishSession(activeRef, reason);
         },
       });
       // Replacing a live phone requires proof that the new peer holds the
@@ -436,12 +424,7 @@ export class HublinkServer {
     } catch {
       return;
     } finally {
-      this.handshaking[budget]--;
-      if (from) {
-        const left = (this.handshakingFrom.get(from) ?? 1) - 1;
-        if (left > 0) this.handshakingFrom.set(from, left);
-        else this.handshakingFrom.delete(from);
-      }
+      this.releaseHandshake(slot);
     }
 
     const active = this.admit(session, entry, remote);
@@ -467,6 +450,96 @@ export class HublinkServer {
 
     this.auditSession(active);
     for (const stream of earlyStreams.splice(0)) this.handleStream(active, stream);
+  }
+
+  /** Opens an in-process fused Rust WebRTC + Noise IK + 3-lane L1 answerer
+   * session (`str0m` directly into `net-hublink` in Rust memory) under the
+   * same handshake budgets, device lookup, replacement probe, and admission
+   * controls as `acceptTransport`. Returns `null` when closed or over budget. */
+  async openFusedRtc(
+    rtcOpts: Omit<RtcSessionOptions, 'role'>,
+    info: { readonly remote?: string; readonly addonOpts?: LoadNativeAddonOptions } = {},
+  ): Promise<FusedRtcServer | null> {
+    if (this.closed) return null;
+    const entry: Entry = 'network';
+    const slot = this.tryReserveHandshake(entry, info.remote);
+    if (typeof slot === 'string') return null;
+
+    let fused: FusedRtcServer;
+    try {
+      await this.opts.hub.ready;
+      if (this.closed) {
+        this.releaseHandshake(slot);
+        return null;
+      }
+      fused = await startFusedRtcServer(
+        rtcOpts,
+        {
+          hello: this.serverHello(),
+          staticKeyPair: this.opts.identity.staticKeyPair,
+          lookupDevice: this.makeLookupDevice(entry),
+          handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+          mux: {
+            maxStreamRecvBytes: this.maxStreamRecvBytes,
+            maxSessionRecvBytes: this.maxSessionRecvBytes,
+            maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+            maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
+          },
+        },
+        info.addonOpts,
+      );
+    } catch (err) {
+      this.releaseHandshake(slot);
+      throw err;
+    }
+
+    void this.completeHandshakeAdmission(slot, entry, info.remote, (hooks) => fused.waitSession(hooks));
+    return fused;
+  }
+
+  private async acceptNoiseSession(transport: Transport, entry: Entry, remote?: string): Promise<void> {
+    if (this.closed) {
+      transport.close('server closed');
+      return;
+    }
+    // With every session slot taken the handshake still runs (within its
+    // budget): a phone's new session may take the place of its own, else
+    // lookupDevice drops the connection with max_sessions.
+    const slot = this.tryReserveHandshake(entry, remote);
+    if (typeof slot === 'string') {
+      transport.close(slot);
+      return;
+    }
+
+    await this.completeHandshakeAdmission(slot, entry, remote, async (hooks) => {
+      // A transport can arrive in the same turn that queued the initial
+      // catalog. Negotiate from its committed reservations, never the empty
+      // bootstrap view. Admission limits already cover this wait.
+      try {
+        await this.opts.hub.ready;
+      } catch (err) {
+        transport.close('hub unavailable');
+        throw err;
+      }
+      if (this.closed) {
+        transport.close('server closed');
+        throw new Error('server closed');
+      }
+      return acceptServerSession(transport, {
+        hello: this.serverHello(),
+        staticKeyPair: this.opts.identity.staticKeyPair,
+        lookupDevice: this.makeLookupDevice(entry),
+        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+        mux: {
+          maxStreamRecvBytes: this.maxStreamRecvBytes,
+          maxSessionRecvBytes: this.maxSessionRecvBytes,
+          maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+          maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
+          onStream: hooks.onStream,
+          onClose: hooks.onClose,
+        },
+      });
+    });
   }
 
   private admit(session: HublinkSession, entry: Entry, remote?: string): ActiveSession | undefined {

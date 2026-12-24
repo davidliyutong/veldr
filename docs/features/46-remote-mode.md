@@ -48,7 +48,7 @@ Heartbeat and publication requests can overlap. Change only the directory fields
 
 WebRTC can outlive signaling. Recheck eligibility through leases and close revoked peers independently. A Cloud worker can receive stale frames after waking or miss a close event. The directory assigns each new hub connection a generation so a late close cannot mark its replacement offline. Stopping or shutting down Cloud signaling cancels any in-flight ticket fetch, socket, keepalive, or reconnect timer so late callbacks cannot reschedule a reconnect.
 
-The desktop main process makes the offer using its bundled native helper. It can keep a background connection without a window. The hub runtime answers with its own WebRTC helper. Separate credit by session and lane so file transfers cannot starve input on the shared pipe.
+Both the desktop main process (offerer) and the hub runtime (answerer) load the same in-process core Rust N-API addon (`native.node`), fusing WebRTC (`str0m`) directly into Noise IK and the three-lane L1 multiplexer in Rust memory with zero helper subprocesses or stdio pipe framing. The main process keeps background connections without a window. Authorized point-to-point port-forward streams (`forward`) splice directly in Rust (`net-splice`) after authentication, target dial and audit logging, while terminal orchestration stays on the hub's `/api/v1/term` layer.
 
 ## Session liveness and replacement
 

@@ -14,13 +14,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { dirsFor, ensurePrivateDirSync } from '#shared/host/hostdirs.ts';
-import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
-import { nativeDevDir } from '#shared/lib/nativedev.ts';
-import { nativeDevFile } from '#shared/lib/nativefile.ts';
+import { dirsFor, ensurePrivateDirSync } from '../host/hostdirs.ts';
+import { env as brandEnv, SLUG } from '../lib/brand.ts';
+import { nativeDevDir } from '../lib/nativedev.ts';
+import { nativeDevFile } from '../lib/nativefile.ts';
 import { isNativeAddon, NATIVE_ABI_VERSION, type NativeAddon } from './types.ts';
 
-export { isNativeAddon, NATIVE_ABI_VERSION, type NativeAddon } from './types.ts';
+export * from './types.ts';
 
 /** Embedded asset name inside compiled executables (`backend/scripts/build.ts`). */
 export const NATIVE_ADDON_EMBED_NAME = 'native.node.gz';
@@ -56,6 +56,8 @@ export interface ResolveNativeAddonOptions {
   readonly env?: NodeJS.ProcessEnv;
   /** Running executable path (defaults to `process.execPath`). */
   readonly execPath?: string;
+  /** Optional sibling hub executable path (Electron Main checking beside the bundled hub). */
+  readonly hubBin?: string;
   /** Electron `process.resourcesPath` when running inside a packaged desktop app. */
   readonly resourcesPath?: string | null;
   /** Host-private directory for SHA-256 verified embedded extraction. */
@@ -148,6 +150,7 @@ function isRegularFile(path: string): boolean {
  * Linux/Windows). */
 export function siblingAddonCandidates(opts: {
   readonly execPath?: string;
+  readonly hubBin?: string;
   readonly resourcesPath?: string | null;
   readonly platform?: NodeJS.Platform;
 }): string[] {
@@ -158,6 +161,11 @@ export function siblingAddonCandidates(opts: {
   const add = (p: string) => {
     if (p && !out.includes(p)) out.push(p);
   };
+
+  const hubBin = opts.hubBin?.trim();
+  if (hubBin) {
+    add(pathMod.join(pathMod.dirname(hubBin), filename));
+  }
 
   const execPath = opts.execPath?.trim();
   if (execPath) {
@@ -285,6 +293,7 @@ function resolveBeforeEmbedded(opts: ResolveNativeAddonOptions): ResolvedNativeA
   const resourcesPath = opts.resourcesPath === undefined ? defaultResourcesPath() : (opts.resourcesPath ?? undefined);
   const candidates = siblingAddonCandidates({
     execPath: opts.execPath ?? process.execPath,
+    hubBin: opts.hubBin,
     resourcesPath,
     platform,
   });
@@ -356,6 +365,7 @@ const loadedByPath = new Map<string, NativeAddon>();
 /** Clears the cached loaded addon instances (tests only). */
 export function resetNativeAddonCache(): void {
   loadedByPath.clear();
+  preloadedAddon = null;
 }
 
 /** Loads the native N-API addon at `addonPath` via `process.dlopen` and checks
@@ -399,4 +409,35 @@ export function loadNativeAddonSync(opts: LoadNativeAddonOptions = {}): NativeAd
     throw new Error(`Native addon not found (set ${brandEnv('NATIVE_ADDON')} or run native/build.sh release native)`);
   }
   return loadNativeAddonAt(resolved.path, { dlopen: opts.dlopen, bypassCache: opts.bypassCache });
+}
+
+/** Resolves and loads the core native addon synchronously, returning `null`
+ * only when no addon binary is present on disk. Still throws if a binary is
+ * present but fails `dlopen` or ABI validation. */
+export function tryLoadNativeAddonSync(opts: LoadNativeAddonOptions = {}): NativeAddon | null {
+  const resolved = resolveNativeAddonSync(opts);
+  if (!resolved) return null;
+  return loadNativeAddonAt(resolved.path, { dlopen: opts.dlopen, bypassCache: opts.bypassCache });
+}
+
+/** Extracts an embedded native addon (when running as a compiled standalone
+ * executable) into `hostDir` and loads it into the process-wide cache so later
+ * synchronous callers (`tryLoadNativeAddonSync`) find it immediately. */
+let preloadedAddon: NativeAddon | null = null;
+
+export async function preloadNativeAddon(opts: LoadNativeAddonOptions = {}): Promise<NativeAddon | null> {
+  const resolved = await resolveNativeAddon(opts);
+  if (!resolved) return null;
+  const addon = loadNativeAddonAt(resolved.path, { dlopen: opts.dlopen, bypassCache: opts.bypassCache });
+  if (!opts.bypassCache) preloadedAddon = addon;
+  return addon;
+}
+
+/** Returns the preloaded addon (if `preloadNativeAddon` succeeded earlier in
+ * this process) or resolves and loads synchronously. */
+export function getLoadedNativeAddonSync(opts: LoadNativeAddonOptions = {}): NativeAddon | null {
+  if (!opts.bypassCache && !opts.addonPath && preloadedAddon) return preloadedAddon;
+  const addon = tryLoadNativeAddonSync(opts);
+  if (addon && !opts.bypassCache && !opts.addonPath) preloadedAddon = addon;
+  return addon;
 }

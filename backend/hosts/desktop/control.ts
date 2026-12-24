@@ -35,8 +35,6 @@ export interface HubStart {
   seedDirs?: string[];
   /** Optional directory containing Hub-only native AI runtime executables. */
   aiRuntimeDir?: string;
-  /** Optional path to the Go/Pion WebRTC L0 transport helper binary (`<slug>-rtc`). */
-  rtcBin?: string;
 }
 
 /** The main process's messages to the hub; request and channel carry a

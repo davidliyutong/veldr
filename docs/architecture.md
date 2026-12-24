@@ -81,14 +81,14 @@ A detached tab is a portal into a blank child of the main page. The app has one 
 
 The sandboxed renderer reaches the shell through the typed IPC allowlist composed of core endpoints (`packages/desktop-contract`) and generated desktop plugin endpoint tables (`desktop/src/pluginEndpoints.ts`). Runtime schemas determine the payload types. The main process independently checks the frame, channel, window, mode, platform and arguments. Only the shell's [pairing catalog](features/46-remote-mode.md#desktop-client) can authorize a remote partition. The shell checks view identity on open and acknowledges a detached window’s return only after transferring its browser and editor views together. The renderer reads capabilities through its desktop adapter. Local diagnostics remain available when the hub is unreachable.
 
-The shell and the phone use the [same Cloud pairing and connection policy](features/46-remote-mode.md#the-cloud). The main process and the hub share a device-code client and use separate native WebRTC helpers. The browser uses its own WebRTC implementation.
+The shell and the phone use the [same Cloud pairing and connection policy](features/46-remote-mode.md#the-cloud). The main process and the hub share a device-code client and load the same in-process Rust N-API addon (`native.node`) for fused WebRTC + Noise IK + L1 multiplexing. The browser uses its own WebRTC implementation and pure-TypeScript hublink stack.
 
 ## Hublink
 
 The protocol between clients and hubs, in three layers ([46](features/46-remote-mode.md)):
 
-- **L0, transports**: `client.sock`, which `veldr dial` relays over SSH, marking the connection so a relayed client never gets the socket owner's rights; the WSS endpoint; WebRTC DataChannels, run by the WebRTC helper the executable carries ([native/rtc](../native/rtc/README.md)).
-- **L1, multiplexer**: bounded streams with flow credit on three lanes (`control`, `events`, `bulk`), so transfers do not hold up input and output. The Mobile PWA runs the multiplexer in a browser. [Layer checks](../backend/scripts/layers.ts) keep concrete transports and native helper framing below the `Transport` interface.
+- **L0, transports**: `client.sock`, which `veldr dial` relays over SSH, marking the connection so a relayed client never gets the socket owner's rights; the WSS endpoint; WebRTC DataChannels, run in-process by the core Rust N-API addon (`str0m`, [native/README.md](../native/README.md)).
+- **L1, multiplexer**: bounded streams with flow credit on three lanes (`control`, `events`, `bulk`), so transfers do not hold up input and output. On desktop and hub, WebRTC sessions run L0+L2+L1 fused in Rust memory and the built-in desktop's local `stdio` channel runs Rust L1-only (`NativeStdioL1Mux`). The Mobile PWA runs the pure-TypeScript multiplexer in the browser. [Layer checks](../backend/scripts/layers.ts) keep browser-safe L0/L1 modules free of native or Node imports.
 - **L2, session**: Noise IK authenticates the device against the hub's paired devices and pins the hub's static key; the hello negotiates the protocol, the API version and capabilities. L2 sessions always run over Noise IK (the built-in desktop's `stdio` uses L0+L1 directly without L2).
 
 The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.

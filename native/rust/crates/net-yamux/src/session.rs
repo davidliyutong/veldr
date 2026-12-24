@@ -243,6 +243,7 @@ struct SessionState {
 struct SessionCore {
     config: Config,
     clock: Clock,
+    rt: tokio::runtime::Handle,
     state: Mutex<SessionState>,
     writer_notify: Notify,
 }
@@ -393,20 +394,22 @@ impl SessionCore {
             Self::forget_locked(st, id, false);
         } else if needs_close_timer {
             let core_weak = Arc::downgrade(self);
+            let rt = self.rt.clone();
             let deadline = tokio::time::Instant::now() + self.config.stream_close_timeout;
-            let handle = tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
-                if let Some(core) = core_weak.upgrade() {
-                    let mut st = core.state.lock().expect("yamux state poisoned");
-                    if let Some(entry) = st.streams.get_mut(&id) {
-                        if entry.phase != StreamPhase::Reset {
-                            entry.phase = StreamPhase::Closed;
-                            Self::forget_locked(&mut st, id, false);
+            let handle = rt
+                .spawn(async move {
+                    tokio::time::sleep_until(deadline).await;
+                    if let Some(core) = core_weak.upgrade() {
+                        let mut st = core.state.lock().expect("yamux state poisoned");
+                        if let Some(entry) = st.streams.get_mut(&id) {
+                            if entry.phase != StreamPhase::Reset {
+                                entry.phase = StreamPhase::Closed;
+                                Self::forget_locked(&mut st, id, false);
+                            }
                         }
                     }
-                }
-            })
-            .abort_handle();
+                })
+                .abort_handle();
             if let Some(entry) = st.streams.get_mut(&id) {
                 entry.close_timer = Some(handle);
             } else {
@@ -543,9 +546,11 @@ impl YamuxSession {
             Role::Server => 2,
         };
 
+        let rt = tokio::runtime::Handle::current();
         let core = Arc::new(SessionCore {
             config,
             clock,
+            rt: rt.clone(),
             state: Mutex::new(SessionState {
                 closed: false,
                 close_err: None,
@@ -1550,6 +1555,32 @@ impl Drop for YamuxSendStream {
     }
 }
 
+/// Cloneable lock-free control handle for a [`YamuxStream`] allowing
+/// `grow_window`, `close_write`, and `reset` concurrently with active reads/writes.
+#[derive(Clone)]
+pub struct YamuxStreamControl {
+    core: Arc<SessionCore>,
+    id: u32,
+}
+
+impl YamuxStreamControl {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn grow_window(&self, bytes: u32) {
+        grow_stream_window(&self.core, self.id, bytes);
+    }
+
+    pub fn close_write(&self) {
+        close_stream_write(&self.core, self.id);
+    }
+
+    pub fn reset(&self) {
+        reset_stream(&self.core, self.id);
+    }
+}
+
 /// A multiplexed bidirectional yamux stream implementing [`AsyncRead`] + [`AsyncWrite`].
 pub struct YamuxStream {
     recv: YamuxRecvStream,
@@ -1569,6 +1600,14 @@ impl YamuxStream {
 
     pub fn id(&self) -> u32 {
         self.recv.id
+    }
+
+    /// Returns a cloneable control handle for concurrent `grow_window` / `close_write` / `reset`.
+    pub fn control(&self) -> YamuxStreamControl {
+        YamuxStreamControl {
+            core: self.recv.core.clone(),
+            id: self.recv.id,
+        }
     }
 
     /// Splits the stream into independent receive and send halves.

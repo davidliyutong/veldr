@@ -224,10 +224,21 @@ describe('native addon resolution and loading', () => {
   });
 
   test('loadNativeAddonAt checks exports and ABI version and caches by path', async () => {
+    const mockExports = (abi = NATIVE_ABI_VERSION) => ({
+      ping: () => 'pong',
+      abiVersion: () => abi,
+      NativeQuicPeer: class {},
+      NativeYamuxSession: class {},
+      NativeStdioL1Mux: class {},
+      rtcCreatePeer: async () => ({}),
+      rtcStartFusedClient: async () => ({}),
+      rtcStartFusedServer: async () => ({}),
+      spliceStreams: () => ({}),
+    });
     let calls = 0;
     const dlopen = (mod: { exports: unknown }) => {
       calls++;
-      mod.exports = { ping: () => 'pong', abiVersion: () => NATIVE_ABI_VERSION };
+      mod.exports = mockExports();
     };
     const addon = loadNativeAddonAt('/tmp/mock-a.node', { dlopen });
     expect(isNativeAddon(addon)).toBe(true);
@@ -239,7 +250,7 @@ describe('native addon resolution and loading', () => {
     expect(() =>
       loadNativeAddonAt('/tmp/mock-bad-abi.node', {
         dlopen: (mod) => {
-          mod.exports = { ping: () => 'pong', abiVersion: () => NATIVE_ABI_VERSION + 99 };
+          mod.exports = mockExports(NATIVE_ABI_VERSION + 99);
         },
       }),
     ).toThrow(/ABI mismatch/);

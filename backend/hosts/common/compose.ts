@@ -54,7 +54,7 @@ import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, validTarget, type Spec } from '#kernel/machines/spec.ts';
 import { dialNode } from '#kernel/machines/transport/local.ts';
-import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel/machines/transport/quic.ts';
+import { resolveQuicHost, tryUpgradeToQuic } from '#kernel/machines/transport/quic.ts';
 import { dialWithLogin } from '#kernel/machines/transport/askpass.ts';
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { requireSSH, type HubSSH } from '#kernel/machines/transport/hubssh.ts';
@@ -343,10 +343,6 @@ export interface ComposeOptions {
    * (serve) or the desktop app's built-in hub, and whether a failure of
    * what a flag asks for stops it (serve). Default: built-in, not strict. */
   publish?: { headless: boolean; strictFlags: boolean };
-  /** Optional path to the Go/Pion WebRTC L0 transport helper binary (`<slug>-rtc`). */
-  rtcBin?: string;
-  /** Optional path to the Go/quic-go Hub↔Node QUIC transport helper binary (`<slug>-quic`). */
-  quicBin?: string;
   logger: Logger;
 }
 
@@ -488,11 +484,9 @@ export function composeHub(o: ComposeOptions): Composed {
       upgradeTransport: async (spec, session, sshConn, signal) => {
         const mode = settings.string(TRANSPORT, spec.id);
         if (mode === 'yamux') return null;
-        const quicBin = resolveHubQuicBinary({ quicBin: o.quicBin });
-        if (!quicBin) return null;
         const host = resolveQuicHost(spec, sshConn);
         if (!host) return null;
-        return tryUpgradeToQuic(session, { host, quicBin, logger, signal });
+        return tryUpgradeToQuic(session, { host, instance: nodeInstance, logger, signal });
       },
     });
 
@@ -565,7 +559,6 @@ export function composeHub(o: ComposeOptions): Composed {
         // beside its identity; without a data directory, ephemeral in memory.
         selfSignedFile: settingsFile && besideSettings(settingsFile, 'hub-wss'),
         cloudFile: settingsFile && besideSettings(settingsFile, 'hub-cloud'),
-        rtcBin: o.rtcBin,
         headless: o.publish?.headless ?? false,
         strictFlags: o.publish?.strictFlags ?? false,
         offline: payloads.offline,

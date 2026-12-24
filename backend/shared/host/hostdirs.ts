@@ -19,8 +19,8 @@ import { chmodSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:
 import { chmod, lstat, mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import * as brand from '#shared/lib/brand.ts';
-import { Fail } from '#shared/lib/fail.ts';
+import * as brand from '../lib/brand.ts';
+import { Fail } from '../lib/fail.ts';
 import { resolveHostEntry } from './hostentry.ts';
 import * as hostid from './hostid.ts';
 

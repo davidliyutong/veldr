@@ -11,7 +11,7 @@ import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
 
-export type Helper = 'pty-holder' | 'termcore' | 'vt' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick' | 'native';
+export type Helper = 'pty-holder' | 'termcore' | 'vt' | 'native' | 'gui-helper' | 'gpupick';
 
 const DARWIN_LINUX = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64'] as const;
 const LINUX = ['linux-amd64', 'linux-arm64'] as const;
@@ -21,11 +21,9 @@ export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
   'pty-holder': [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   termcore: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   vt: ['wasm32-freestanding'],
-  quic: [...DARWIN_LINUX, 'windows-amd64'],
-  rtc: [...DARWIN_LINUX, 'windows-amd64'],
+  native: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl', 'windows-amd64'],
   'gui-helper': LINUX,
   gpupick: LINUX,
-  native: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl', 'windows-amd64'],
 };
 
 /** The file of a helper for a platform. */
@@ -37,9 +35,6 @@ export function nativeFile(helper: Helper, platform: string): string {
     case 'termcore':
     case 'gui-helper':
       return `${helper}-${platform}`;
-    case 'quic':
-    case 'rtc':
-      return platform.startsWith('windows-') ? `${helper}-${platform}.exe` : `${helper}-${platform}`;
     case 'gpupick':
       return `gpupick-${platform}.so`;
     case 'native':
@@ -60,7 +55,7 @@ export const NATIVE_MATRIX: readonly MatrixEntry[] = (Object.keys(NATIVE_PLATFOR
 /** Verify the staged bytes actually reached the compiled POSIX binary.
  * An input checksum alone cannot detect a missing compiler argument. */
 export function missingEmbeddedHelper(image: Buffer, platform: string, extra: Readonly<Record<string, Uint8Array>>): string | undefined {
-  const required = ['pty-holder.gz', 'termcore.gz', 'quic.gz', 'rtc.gz'];
+  const required = ['pty-holder.gz', 'termcore.gz', 'native.node.gz'];
   if ('herdr-core.gz' in extra) required.push('herdr-core.gz');
   if (platform.startsWith('linux-')) required.push('gui-helper.gz', 'gpupick.so');
   return required.find((name) => {
@@ -106,21 +101,6 @@ export function toolchainPins(root = REPO): Record<string, string> {
   return out;
 }
 
-/** The modules native/go.mod requires (direct and indirect). */
-export function goRequirements(root = REPO): string[] {
-  const mod = readFileSync(join(root, 'native', 'go.mod'), 'utf8');
-  const out: string[] = [];
-  let inBlock = false;
-  for (const raw of mod.split('\n')) {
-    const line = raw.replace(/\/\/.*$/, '').trim();
-    if (line === 'require (') inBlock = true;
-    else if (inBlock && line === ')') inBlock = false;
-    else if (inBlock && line) out.push(line.split(/\s+/).slice(0, 2).join(' '));
-    else if (line.startsWith('require ') && !line.endsWith('(')) out.push(line.slice(8).trim().split(/\s+/).slice(0, 2).join(' '));
-  }
-  return out.sort();
-}
-
 /** The third-party registry crates native/rust/Cargo.lock pins ("<name> <version>"). */
 export function rustRequirements(root = REPO): string[] {
   const lock = readFileSync(join(root, 'native', 'rust', 'Cargo.lock'), 'utf8');
@@ -159,23 +139,9 @@ export function checkNative(root = REPO): string[] {
     if (k.includes('_SHA256_') && !hex64.test(v)) problems.push(`toolchains.env: ${k} is not a SHA-256`);
     if (k.includes('_URL_') && !/^https:\/\/[^\s"'\\]+$/.test(v)) problems.push(`toolchains.env: ${k} is not an https URL`);
   }
-  const goLine = /^go (\S+)$/m.exec(readFileSync(join(root, 'native', 'go.mod'), 'utf8'))?.[1];
-  if (goLine !== pins.GO_VERSION) problems.push(`native/go.mod says go ${goLine}, toolchains.env GO_VERSION=${pins.GO_VERSION}`);
   const rustLine = /^rust-version = "([^"]+)"$/m.exec(readFileSync(join(root, 'native', 'rust', 'Cargo.toml'), 'utf8'))?.[1];
   if (rustLine !== pins.RUST_VERSION)
     problems.push(`native/rust/Cargo.toml says rust-version = "${rustLine}", toolchains.env RUST_VERSION=${pins.RUST_VERSION}`);
-  const modulesFile = join(root, 'licenses', 'native-go', 'MODULES');
-  if (!existsSync(modulesFile)) problems.push(`${modulesFile} is missing; run native/scripts/go-notices.sh`);
-  else {
-    const listed = new Set(
-      readFileSync(modulesFile, 'utf8')
-        .split('\n')
-        .filter((l) => l !== ''),
-    );
-    for (const req of goRequirements(root)) {
-      if (!listed.has(req)) problems.push(`licenses/native-go/MODULES lacks ${req}; run native/scripts/go-notices.sh`);
-    }
-  }
   const cratesFile = join(root, 'licenses', 'native-rust', 'CRATES');
   if (!existsSync(cratesFile)) problems.push(`${cratesFile} is missing; run native/scripts/rust-notices.sh`);
   else {

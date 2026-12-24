@@ -153,6 +153,31 @@ const dial =
     return {
       readable,
       writable: conn.stream,
+      ...(conn.stream.takeNativeSpliceHandle
+        ? {
+            takeNativeSplice: async () => {
+              if (readable !== conn.stream) {
+                conn.stream.unpipe();
+              }
+              const handoff = await conn.stream.takeNativeSpliceHandle!();
+              if (!handoff) return null;
+              const prefix: Buffer[] = [];
+              if (readable !== conn.stream) {
+                for (;;) {
+                  const c = readable.read() as Buffer | null;
+                  if (!c) break;
+                  prefix.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+                }
+                readable.destroy();
+              }
+              if (handoff.initialReadBytes?.length) prefix.push(handoff.initialReadBytes);
+              return {
+                handle: handoff.handle,
+                ...(prefix.length > 0 ? { initialReadBytes: Buffer.concat(prefix) } : {}),
+              };
+            },
+          }
+        : {}),
       close: () => {
         closeStream(conn.stream);
         if (readable !== conn.stream) readable.destroy();

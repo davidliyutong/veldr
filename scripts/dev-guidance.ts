@@ -109,10 +109,10 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
         'cd backend && EXTENDED_TESTS=1 bun test machine/termcore',
         'Verify live adoption, holder HELLO and persistent exit records on Linux and macOS.',
       );
-    if (file === 'e2e/cloud-mobile.test.ts' || file.startsWith('native/rtc/'))
+    if (file === 'e2e/cloud-mobile.test.ts' || file.startsWith('native/rust/'))
       add(
         file,
-        'native/build.sh release rtc && bun test e2e/cloud-mobile.test.ts',
+        'native/build.sh release native && bun test e2e/cloud-mobile.test.ts',
         'Pairing, WebRTC and revocation are outside the unit suites.',
       );
     const snapshot = file === 'spec/hub-api/snapshot.json' || /^plugins\/[^/]+\/hub-api\.json$/.test(file);

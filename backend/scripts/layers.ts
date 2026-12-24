@@ -49,6 +49,7 @@ const layerOf = (p: string): Layer | undefined => LAYERS.find((l) => p.startsWit
 
 const LINK = 'shared/proto/hublink/';
 const TRANSPORTS = 'shared/proto/hublink-transports/';
+const NATIVE = 'shared/native/';
 const LENGTH_PREFIX = 'shared/proto/lengthPrefix';
 const L0 = new Set(['framing', 'stdio', 'socket', 'ssh', 'memory', 'rtc', 'wss']);
 
@@ -60,12 +61,16 @@ function linkViolation(file: string, target: string, ref: ImportRef): string | u
   if (file === LENGTH_PREFIX + '.ts') return 'length framing must be independent of transports';
   if (file.startsWith(TRANSPORTS)) {
     if (ref.specifier === 'ws' || to.startsWith(TRANSPORTS) || to === LINK + 'transport' || to === LENGTH_PREFIX) return;
+    // Standalone L0 WebRTC (`rtc.ts`) calls `net-rtc` in `native-addon`.
+    if (file === TRANSPORTS + 'rtc.ts' && to.startsWith(NATIVE)) return;
     return 'hublink transports depend only on L0';
   }
   if (!file.startsWith(LINK)) return;
   const source = file.slice(LINK.length, -3);
   const peer = to.startsWith(LINK) ? to.slice(LINK.length) : undefined;
   if (source === 'index' && (peer || to.startsWith(TRANSPORTS))) return;
+  if (source === 'nativeSession' && (to.startsWith(NATIVE) || (peer && peer !== 'index'))) return;
+  if (source === 'rtcSession' && (to.startsWith(NATIVE) || to === TRANSPORTS + 'rtc' || (peer && peer !== 'index'))) return;
   if (source === 'ssh' && (to === 'shared/lib/brand' || to === 'shared/lib/bunenv')) return;
   if (source === 'transport' || L0.has(source)) {
     if (source !== 'transport' && (to === LENGTH_PREFIX || (peer && (L0.has(peer) || peer === 'transport')))) return;

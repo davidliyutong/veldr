@@ -41,6 +41,23 @@ pub enum SpliceCancelReason {
     },
 }
 
+impl std::fmt::Display for SpliceCancelReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TokenCancelled => f.write_str("cancelled"),
+            Self::ReadError {
+                direction, message, ..
+            } => write!(f, "read error ({direction:?}): {message}"),
+            Self::WriteError {
+                direction, message, ..
+            } => write!(f, "write error ({direction:?}): {message}"),
+            Self::ShutdownError {
+                direction, message, ..
+            } => write!(f, "shutdown error ({direction:?}): {message}"),
+        }
+    }
+}
+
 /// Mutually exclusive lifecycle states of a bidirectional relay with
 /// independent A->B (`Local`) and B->A (`Remote`) half-close.
 #[derive(Debug, Clone, PartialEq, Eq)]

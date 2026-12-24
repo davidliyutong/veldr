@@ -9,7 +9,7 @@
 #   native/build.sh test                  formatting, vet and the tests
 #   native/build.sh --print-matrix        "<helper> <platform> <file>" lines
 #
-# zig and go are the pinned ones of scripts/toolchains.env, from PATH or
+# zig and rust are the pinned ones of scripts/toolchains.env, from PATH or
 # fetched by scripts/toolchain.sh. Outputs carry no product name: the hub's
 # build and the desktop packaging name them.
 set -euo pipefail
@@ -18,7 +18,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out=${NATIVE_OUT:-$root/dist/native}
 
-HELPERS=(pty-holder termcore vt quic rtc gui-helper gpupick native)
+HELPERS=(pty-holder termcore vt native gui-helper gpupick)
 
 # platform:zig target (pty-holder and termcore)
 PTY_TARGETS=(
@@ -29,7 +29,6 @@ PTY_TARGETS=(
   linux-amd64-musl:x86_64-linux-musl
   linux-arm64-musl:aarch64-linux-musl
 )
-GO_TARGETS=(darwin-arm64 darwin-amd64 linux-amd64 linux-arm64 windows-amd64)
 LINUX_TARGETS=(linux-amd64 linux-arm64)
 # platform:rust-triple:zig-target (Rust N-API addon)
 RUST_TARGETS=(
@@ -47,7 +46,6 @@ file_of() { # helper platform
     pty-holder) echo "pty-holder-$2" ;;
     termcore) echo "termcore-$2" ;;
     vt) echo "ghostty-vt.wasm" ;;
-    quic | rtc) [[ "$2" == windows-* ]] && echo "$1-$2.exe" || echo "$1-$2" ;;
     gui-helper) echo "gui-helper-$2" ;;
     gpupick) echo "gpupick-$2.so" ;;
     native) echo "native-$2.node" ;;
@@ -58,7 +56,6 @@ platforms_of() {
   case "$1" in
     pty-holder | termcore) for t in "${PTY_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
     vt) echo "wasm32-freestanding" ;;
-    quic | rtc) printf '%s\n' "${GO_TARGETS[@]}" ;;
     gui-helper | gpupick) printf '%s\n' "${LINUX_TARGETS[@]}" ;;
     native) for t in "${RUST_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
     *) echo "native/build.sh: unknown helper $1" >&2; exit 2 ;;
@@ -79,21 +76,6 @@ use_zig() {
   export PATH="$bin:$PATH"
   export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$(toolchains_dir)/zig-cache}"
   export ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$(toolchains_dir)/zig-cache}"
-}
-
-use_go() {
-  local bin
-  bin=$("$here/scripts/toolchain.sh" go)
-  export PATH="$bin:$PATH"
-  export GOTOOLCHAIN=local
-  # An inherited GOROOT (a packaged Go of another version) would make this go
-  # command drive that toolchain's compiler; each go finds its own.
-  unset GOROOT
-  export GOFLAGS="-mod=readonly -trimpath -buildvcs=false -modcacherw"
-  local tc
-  tc=$(toolchains_dir)
-  export GOMODCACHE="${GOMODCACHE:-$tc/go-mod}"
-  export GOCACHE="${GOCACHE:-$tc/go-build}"
 }
 
 use_rust() { # [target...]
@@ -306,15 +288,6 @@ build_termcore_zig() { # only(pty-holder|termcore|all) destdir
   rm -rf "$prefix"
 }
 
-build_go() { # helper platform dest
-  local goos=${2%-*} goarch=${2#*-} pkg
-  case "$1" in
-    quic) pkg=./quic/cmd/quic-helper ;;
-    rtc) pkg=./rtc/cmd/rtc-transport ;;
-  esac
-  (cd "$here" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags="-s -w -buildid=" -o "$3" "$pkg")
-}
-
 build_gui_helper() { # destdir
   local prefix
   prefix=$(mktemp -d)
@@ -359,11 +332,10 @@ release() {
   local helpers=("$@")
   [[ ${#helpers[@]} -eq 0 ]] && helpers=("${HELPERS[@]}")
   mkdir -p "$out"
-  local need_zig=0 need_go=0 need_rust=0 has_holder=0 has_core=0
+  local need_zig=0 need_rust=0 has_holder=0 has_core=0
   for h in "${helpers[@]}"; do
     platforms_of "$h" > /dev/null
     case "$h" in
-      quic | rtc) need_go=1 ;;
       native) need_zig=1; need_rust=1 ;;
       pty-holder) need_zig=1; has_holder=1 ;;
       termcore) need_zig=1; has_core=1 ;;
@@ -371,7 +343,6 @@ release() {
     esac
   done
   ((need_zig)) && use_zig
-  ((need_go)) && use_go
   ((need_rust)) && use_rust --all-targets
   local built_termcore_all=0
   for h in "${helpers[@]}"; do
@@ -393,10 +364,6 @@ release() {
         local vt
         vt=$("$here/scripts/vt.sh" wasm32-freestanding)
         cp "$vt/bin/ghostty-vt.wasm" "$out/ghostty-vt.wasm"
-        ;;
-      quic | rtc)
-        echo "==> $h" >&2
-        for p in "${GO_TARGETS[@]}"; do build_go "$h" "$p" "$out/$(file_of "$h" "$p")"; done
         ;;
       gui-helper)
         echo "==> $h" >&2
@@ -440,13 +407,6 @@ host() { # helper out
       install -m 0755 "$prefix/bin/$h" "$dest"
       rm -rf "$prefix"
       ;;
-    quic | rtc)
-      use_go
-      local os arch
-      os=$(go env GOOS)
-      arch=$(go env GOARCH)
-      build_go "$h" "$os-$arch" "$dest"
-      ;;
     native)
       use_zig
       local platform entry p rest triple="" zig_target=""
@@ -472,17 +432,8 @@ host() { # helper out
 }
 
 run_tests() {
-  use_go
   use_zig
   use_rust
-  echo "==> gofmt" >&2
-  local unformatted
-  unformatted=$(cd "$here" && gofmt -l quic rtc)
-  if [[ -n "$unformatted" ]]; then echo "gofmt: $unformatted" >&2; exit 1; fi
-  echo "==> go vet" >&2
-  (cd "$here" && go vet ./...)
-  echo "==> go test -race" >&2
-  (cd "$here" && CGO_ENABLED=1 go test -race ./...)
   echo "==> zig fmt --check" >&2
   (cd "$here/gui-helper" && zig fmt --check build.zig src ../vt)
   (cd "$here/termcore" && zig fmt --check build.zig src)

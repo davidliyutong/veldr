@@ -692,6 +692,38 @@ impl MuxInner {
         (result, wake)
     }
 
+    /// Polls ONLY for a terminal event (`Cancelled`, or pure `End` with zero
+    /// buffered messages while unpaused) without popping queued inbound messages
+    /// or replenishing flow credit. Used by N-API stream wrappers before a JS
+    /// `onMessage` listener is attached or before zero-copy splicing takes over.
+    pub(crate) fn poll_stream_terminal_unattached(&mut self, id: u32) -> Option<StreamEvent> {
+        if let Some(st) = self.streams.get(&id) {
+            if st.paused.is_none()
+                && st.recv_queue.is_empty()
+                && st.bypass_queue.is_empty()
+                && matches!(
+                    st.lifecycle,
+                    StreamLifecycle::Active {
+                        remote: RemoteStreamState::Ended,
+                        ..
+                    }
+                )
+            {
+                return Some(StreamEvent::End);
+            }
+            return None;
+        }
+        self.terminal_streams
+            .remove(&id)
+            .and_then(|term| match term {
+                StreamLifecycle::Closed => Some(StreamEvent::End),
+                StreamLifecycle::Cancelled { code, reason } => {
+                    Some(StreamEvent::Cancelled { code, reason })
+                }
+                StreamLifecycle::Active { .. } => None,
+            })
+    }
+
     pub(crate) fn cancel_stream_by_id(
         &mut self,
         id: u32,

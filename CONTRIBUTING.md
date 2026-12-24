@@ -6,7 +6,7 @@ Thanks for helping! Issues and pull requests are welcome in English or Chinese (
 
 ## Setup
 
-Requirements: Bun 1.4.5, Node.js 22.12+ and pnpm; a C compiler (`cc`) for the tests that build `pty-holder`; on Windows, Git for Windows for its bash. `native/build.sh` fetches and checks the pinned zig and Go itself ([native/README.md](native/README.md)).
+Requirements: Bun 1.4.5, Node.js 22.12+ and pnpm; a C compiler (`cc`) for the tests that build `pty-holder`; on Windows, Git for Windows for its bash. `native/build.sh` fetches and checks the pinned zig and Rust itself ([native/README.md](native/README.md)).
 
 ```bash
 make deps          # the packages of every part, and the pinned native parts

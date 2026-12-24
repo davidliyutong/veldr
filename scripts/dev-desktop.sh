@@ -115,7 +115,7 @@ hub_source_var="${env_prefix}DEV_HUB_SOURCE"
 vite_url_var="${env_prefix}DEV_VITE_URL"
 agent_dir_var="${env_prefix}AGENT_DIR"
 ai_runtime_var="${env_prefix}AI_RUNTIME_DIR"
-rtc_bin_var="${env_prefix}RTC_BIN"
+native_addon_var="${env_prefix}NATIVE_ADDON"
 
 export "${dev_var}=${!dev_var:-dev}"
 export "${hub_source_var}=1"
@@ -133,18 +133,14 @@ if [[ -z "${!ai_runtime_var:-}" ]]; then
     fi
   done
 fi
-if [[ -z "${!rtc_bin_var:-}" ]]; then
-  rtc_ext=""
-  case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) rtc_ext=".exe" ;;
-  esac
-  rtc_os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  case "$rtc_os" in mingw* | msys* | cygwin*) rtc_os=windows ;; esac
-  rtc_arch=$(uname -m)
-  case "$rtc_arch" in x86_64) rtc_arch=amd64 ;; aarch64) rtc_arch=arm64 ;; esac
-  rtc_candidate="$PWD/dist/native/rtc-${rtc_os}-${rtc_arch}${rtc_ext}"
-  if [[ -x "$rtc_candidate" || ( -n "$rtc_ext" && -f "$rtc_candidate" ) ]]; then
-    export "${rtc_bin_var}=$rtc_candidate"
+if [[ -z "${!native_addon_var:-}" ]]; then
+  native_os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$native_os" in mingw* | msys* | cygwin*) native_os=windows ;; esac
+  native_arch=$(uname -m)
+  case "$native_arch" in x86_64) native_arch=amd64 ;; aarch64) native_arch=arm64 ;; esac
+  native_candidate="$PWD/dist/native/native-${native_os}-${native_arch}.node"
+  if [[ -f "$native_candidate" ]]; then
+    export "${native_addon_var}=$native_candidate"
   fi
 fi
 

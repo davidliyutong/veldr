@@ -343,10 +343,58 @@ impl MuxStream {
         ev
     }
 
+    /// Waits ONLY for cancellation or a pure remote FIN with zero buffered
+    /// messages, leaving all queued messages and flow credit untouched.
+    pub async fn wait_terminal_while_unattached(&mut self) -> Option<StreamEvent> {
+        if self.terminal_delivered {
+            return None;
+        }
+        loop {
+            let notified = self.recv_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let ev = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.poll_stream_terminal_unattached(self.id)
+            };
+            if let Some(event) = ev {
+                self.terminal_delivered = true;
+                return Some(event);
+            }
+            notified.await;
+        }
+    }
+
+    /// Non-blocking poll for cancellation or pure remote FIN with zero buffered messages.
+    pub fn try_recv_terminal_unattached(&mut self) -> Option<StreamEvent> {
+        if self.terminal_delivered {
+            return None;
+        }
+        let ev = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.poll_stream_terminal_unattached(self.id)
+        };
+        if ev.is_some() {
+            self.terminal_delivered = true;
+        }
+        ev
+    }
+
     /// Converts this stream into an `AsyncRead + AsyncWrite` raw-byte adapter
     /// suitable for direct splicing (e.g. port forwards or bulk raw transfers).
     pub fn into_io(self) -> MuxStreamIo {
         MuxStreamIo::new(self)
+    }
+
+    /// Returns a cloneable control handle that performs sends, half-close,
+    /// cancel, pause/resume, and state queries concurrently with `recv()`.
+    pub fn control_handle(&self) -> MuxStreamHandle {
+        MuxStreamHandle {
+            id: self.id,
+            inner: self.inner.clone(),
+            wake_driver: self.wake_driver.clone(),
+        }
     }
 
     pub(crate) fn write_notify(&self) -> Arc<Notify> {
@@ -359,6 +407,136 @@ impl MuxStream {
 
     pub(crate) fn wake_driver(&self) -> &Arc<Notify> {
         &self.wake_driver
+    }
+}
+
+/// Cloneable control/send handle for a [`MuxStream`], allowing concurrent
+/// `send`, `try_send`, `end`, `cancel`, `pause`, `resume`, and state inspection
+/// while the owning `MuxStream` is parked inside `recv()`.
+#[derive(Clone)]
+pub struct MuxStreamHandle {
+    id: u32,
+    inner: Arc<Mutex<MuxInner>>,
+    wake_driver: Arc<Notify>,
+}
+
+impl MuxStreamHandle {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn is_closed(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_stream_closed(self.id)
+    }
+
+    pub fn recv_buffered_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stream_recv_buffered_bytes(self.id)
+    }
+
+    pub async fn send(&self, data: Bytes, opts: StreamSendOptions) -> Result<(), HublinkError> {
+        let rx = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let max_msg = guard.max_message_bytes;
+            if data.len() > max_msg {
+                return Err(HublinkError::Frame(FrameCodecError::MessageTooLarge {
+                    len: data.len(),
+                    limit: max_msg,
+                }));
+            }
+            let (tx, rx) = oneshot::channel();
+            guard.enqueue_stream_item(
+                self.id,
+                OutboundItem {
+                    kind: OutboundKind::Data,
+                    data,
+                    aux: opts.aux,
+                    fin: opts.fin,
+                    offset: 0,
+                    done: Some(tx),
+                },
+            )?;
+            rx
+        };
+        self.wake_driver.notify_one();
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Err(HublinkError::StreamClosed),
+        }
+    }
+
+    pub fn try_send(&self, data: Bytes, opts: StreamSendOptions) -> bool {
+        let ok = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if data.len() > guard.max_message_bytes {
+                return false;
+            }
+            guard
+                .enqueue_stream_item(
+                    self.id,
+                    OutboundItem {
+                        kind: OutboundKind::Data,
+                        data,
+                        aux: opts.aux,
+                        fin: opts.fin,
+                        offset: 0,
+                        done: None,
+                    },
+                )
+                .is_ok()
+        };
+        if ok {
+            self.wake_driver.notify_one();
+        }
+        ok
+    }
+
+    pub fn end(&self) {
+        let ok = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .enqueue_stream_item(
+                    self.id,
+                    OutboundItem {
+                        kind: OutboundKind::Data,
+                        data: Bytes::new(),
+                        aux: 0,
+                        fin: true,
+                        offset: 0,
+                        done: None,
+                    },
+                )
+                .is_ok()
+        };
+        if ok {
+            self.wake_driver.notify_one();
+        }
+    }
+
+    pub fn cancel(&self, code: CancelCode, reason: &str) {
+        let wake = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancel_stream_by_id(self.id, code, reason, true)
+        };
+        if wake {
+            self.wake_driver.notify_one();
+        }
+    }
+
+    pub fn pause(&self, bypass: Option<BypassPredicate>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pause_stream(self.id, bypass);
+    }
+
+    pub fn resume(&self) {
+        let wake = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.resume_stream(self.id)
+        };
+        if wake {
+            self.wake_driver.notify_one();
+        }
     }
 }
 

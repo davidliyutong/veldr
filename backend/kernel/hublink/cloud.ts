@@ -39,7 +39,6 @@ export interface HubCloudConnectorOptions extends BaseHubCloudConnectorOptions {
 }
 
 export { loadCloudCredentials, removeCloudCredentials, saveCloudCredentials } from './cloud/credentials.ts';
-export { resolveRtcBinary } from './cloud/rtc.ts';
 export {
   hubPubkeyBase64Url,
   type CloudCredentials,
@@ -116,7 +115,7 @@ export class HubCloudConnector implements HubCloudActions {
       http: this.http,
       now,
       rtcOpenTimeoutMs,
-      rtcBin: opts.rtcBin,
+      nativeAddonPath: opts.nativeAddonPath,
       env: opts.env,
       devDir: opts.devDir,
       platform: opts.platform,

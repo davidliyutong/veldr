@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prints the bin directory of a pinned toolchain (zig, go, or rust): the
+# Prints the bin directory of a pinned toolchain (zig or rust): the
 # archives of toolchains.env, downloaded into ${NATIVE_TOOLCHAINS:-<repo>/.toolchains},
 # checked by their SHA-256 before they are unpacked. Only the official archives
 # give the pinned bytes (a packaged zig names its linker differently in every
@@ -7,11 +7,10 @@
 # and the same version, for builds whose digests nothing checks.
 #
 #   toolchain.sh zig
-#   toolchain.sh go
 #   toolchain.sh rust [--all-targets | <target>...]
 set -euo pipefail
 
-tool=${1:?usage: toolchain.sh zig|go|rust [targets...]}
+tool=${1:?usage: toolchain.sh zig|rust [targets...]}
 shift
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -224,10 +223,6 @@ case "$tool" in
     want=$ZIG_VERSION
     have() { command -v zig >/dev/null 2>&1 && [[ "$(zig version)" == "$want" ]]; }
     ;;
-  go)
-    want=$GO_VERSION
-    have() { command -v go >/dev/null 2>&1 && [[ "$(GOTOOLCHAIN=local go env GOVERSION)" == "go$want" ]]; }
-    ;;
   *) echo "toolchain.sh: unknown tool $tool" >&2; exit 2 ;;
 esac
 upper=$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')
@@ -249,7 +244,6 @@ fi
 base=${NATIVE_TOOLCHAINS:-$root/.toolchains}
 dest="$base/$tool-$want-$os-$arch"
 bin="$dest"
-[[ "$tool" == go ]] && bin="$dest/bin"
 exe=$tool
 [[ "$os" == windows ]] && exe="$tool.exe"
 if [[ ! -x "$bin/$exe" ]]; then

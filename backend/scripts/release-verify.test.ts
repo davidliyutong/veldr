@@ -155,8 +155,9 @@ describe('checkTransitionRepo', () => {
     const repo = createTestRepo(
       {
         'native/scripts/toolchains.env': readFileSync(join(REPO, 'native/scripts/toolchains.env'), 'utf8'),
-        'native/go.mod': readFileSync(join(REPO, 'native/go.mod'), 'utf8'),
-        'licenses/native-go/MODULES': readFileSync(join(REPO, 'licenses/native-go/MODULES'), 'utf8'),
+        'native/rust/Cargo.toml': readFileSync(join(REPO, 'native/rust/Cargo.toml'), 'utf8'),
+        'native/rust/Cargo.lock': readFileSync(join(REPO, 'native/rust/Cargo.lock'), 'utf8'),
+        'licenses/native-rust/CRATES': readFileSync(join(REPO, 'licenses/native-rust/CRATES'), 'utf8'),
         '.github/workflows/release.yml': [
           'jobs:',
           '  desktop:',

@@ -16,7 +16,7 @@ import {
   type QrPairingPayload,
 } from '../../../backend/shared/cloud/clientPair';
 import { buildPairingPopMessage } from '../../../backend/shared/cloud/pairing';
-import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/index';
+import { generateX25519KeyPair, type FusedRtcClient, type FusedRtcClientOptions } from '../../../backend/shared/proto/hublink/index';
 import { keyFingerprint } from '../../../backend/shared/proto/pairing/request';
 import { Fail } from '../../../backend/shared/lib/fail';
 import { sleep } from '../../../backend/shared/lib/wait';
@@ -99,7 +99,7 @@ export class DesktopCloud {
     this.opts = opts;
     this.hooks = hooks;
     this.network = cloudNetwork(opts.cloudNetwork ?? {});
-    this.rtc = new DesktopRtc(opts.rtcBin);
+    this.rtc = new DesktopRtc(opts.nativeAddon);
     this.store = new CloudStore(opts);
     this.login = new CloudDeviceLogin({
       clientName: () => this.name(),
@@ -415,9 +415,9 @@ export class DesktopCloud {
     if (this.session !== session) problem('cancelled');
     return {
       ...device,
-      rtc: () =>
+      rtcSession: (clientOpts: FusedRtcClientOptions, onHandle?: (handle: FusedRtcClient) => void) =>
         this.rtc
-          .dial(this.network.http, this.network.createWs, session, hubId, device.deviceId, signal)
+          .dialSession(this.network.http, this.network.createWs, session, hubId, device.deviceId, clientOpts, signal, onHandle)
           .catch((e) => this.expire(session, e)),
     };
   }

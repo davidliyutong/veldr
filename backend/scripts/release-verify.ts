@@ -160,7 +160,7 @@ export function checkTransitionRepo(root = REPO): RepoCheckResult {
     }
   }
 
-  // 3. Native toolchain pins, go.mod notices, and built dist/native (if present).
+  // 3. Native toolchain pins, Rust crate notices, and built dist/native (if present).
   try {
     errors.push(...checkNative(root));
   } catch (e) {

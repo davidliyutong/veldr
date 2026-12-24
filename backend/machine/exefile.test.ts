@@ -90,8 +90,8 @@ describe('ExecutableFile', () => {
 describe('a helper the build carries', () => {
   test('installed and hashed again before it runs; a build without one has none', async () => {
     const path = join(h.home, 'q', 'helper');
-    const v = exe('quic');
-    expect(await installCarried('quic.gz', path, v)).toBe(path);
-    expect(await installCarried('quic.gz', path, null)).toBeNull();
+    const v = exe('helper');
+    expect(await installCarried('helper.gz', path, v)).toBe(path);
+    expect(await installCarried('helper.gz', path, null)).toBeNull();
   });
 });

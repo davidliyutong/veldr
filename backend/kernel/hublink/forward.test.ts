@@ -1,8 +1,14 @@
 import { describe, expect, test } from 'bun:test';
+import { randomBytes } from 'node:crypto';
 import { PassThrough, Writable } from 'node:stream';
+import { resolveNativeAddonSync } from '#shared/native/index.ts';
+import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { CancelCode, type CancelCodeValue } from '#shared/proto/hublink/frame.ts';
+import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import { Multiplexer, type MuxStream } from '#shared/proto/hublink/mux.ts';
+import { startFusedRtcClient, startFusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
+import { QuicMux } from '#shared/proto/quicmux.ts';
 import type { Audit } from '../audit.ts';
 import type { PairedDevice } from '../devices/index.ts';
 import {
@@ -337,4 +343,179 @@ describe('serveForwardStream bidirectional half-close and backpressure', () => {
       }
     }
   });
+});
+
+const hasNativeSplice = Boolean(resolveNativeAddonSync());
+
+describe.skipIf(!hasNativeSplice)('serveForwardStream native Rust net-splice fast path', () => {
+  const HELLO: Hello = {
+    proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+    api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+    caps: ['forward'],
+    build: 'splice-test',
+  };
+
+  async function fusedRtcPair() {
+    const serverKp = generateX25519KeyPair();
+    const clientKp = generateX25519KeyPair();
+    const client = await startFusedRtcClient(
+      { includeLoopback: true },
+      { hello: HELLO, staticKeyPair: clientKp, serverStaticPubKey: serverKp.publicKey, handshakeTimeoutMs: 10_000 },
+    );
+    const server = await startFusedRtcServer(
+      { includeLoopback: true },
+      {
+        hello: HELLO,
+        staticKeyPair: serverKp,
+        lookupDevice: () => ({ status: 'ok', deviceId: 'dev-splice' }),
+        handshakeTimeoutMs: 10_000,
+      },
+    );
+    const toSrv: Parameters<typeof server.addIceCandidate>[0][] = [];
+    const toCli: Parameters<typeof client.addIceCandidate>[0][] = [];
+    let srvReady = false;
+    let cliReady = false;
+    client.onIceCandidate((c) => {
+      if (!c.candidate) return;
+      if (srvReady) server.addIceCandidate(c);
+      else toSrv.push(c);
+    });
+    server.onIceCandidate((c) => {
+      if (!c.candidate) return;
+      if (cliReady) client.addIceCandidate(c);
+      else toCli.push(c);
+    });
+    const offer = await client.createOffer();
+    await server.setRemoteDescription(offer);
+    srvReady = true;
+    for (const c of toSrv.splice(0)) server.addIceCandidate(c);
+    const answer = await server.createAnswer();
+    await client.setRemoteDescription(answer);
+    cliReady = true;
+    for (const c of toCli.splice(0)) client.addIceCandidate(c);
+
+    const serverStreams: MuxStream[] = [];
+    const streamWaiters: Array<(s: MuxStream) => void> = [];
+    const [cSession, sSession] = await Promise.all([
+      client.waitSession(),
+      server.waitSession({
+        onStream: (st) => {
+          const w = streamWaiters.shift();
+          if (w) w(st);
+          else serverStreams.push(st);
+        },
+      }),
+    ]);
+    return {
+      cSession,
+      sSession,
+      nextServerStream: () =>
+        serverStreams.length > 0
+          ? Promise.resolve(serverStreams.shift()!)
+          : new Promise<MuxStream>((resolve) => streamWaiters.push(resolve)),
+      close: () => {
+        cSession.close('done');
+        sSession.close('done');
+        client.close('done');
+        server.close('done');
+      },
+    };
+  }
+
+  async function quicPair() {
+    const token = randomBytes(32).toString('hex');
+    const qServer = new QuicMux();
+    const qClient = new QuicMux();
+    const [sr, cr] = await Promise.all([qServer.start(), qClient.start()]);
+    const listening = await qServer.listen({ bind: '127.0.0.1:0', peerSpkiSha256: cr.spkiSha256, token, acceptTimeoutMs: 5_000 });
+    await Promise.all([
+      qClient.dial({ addr: `127.0.0.1:${listening.port}`, peerSpkiSha256: sr.spkiSha256, token, timeoutMs: 5_000 }),
+      listening.connected,
+    ]);
+    return { qServer, qClient, close: () => (qClient.close(), qServer.close()) };
+  }
+
+  test('splices fused Rust Hublink forward stream directly into Rust QUIC target with half-close, 256 KiB payload, and immediate cancel', async () => {
+    const rtc = await fusedRtcPair();
+    const quic = await quicPair();
+    try {
+      // 1. Bidirectional 256 KiB + initialReadBytes prefix + independent half-close
+      const upload = randomBytes(256 * 1024);
+      const replyBody = randomBytes(128 * 1024);
+      const prefix = Buffer.from('BANNER:');
+
+      const quicBackend = (async () => {
+        const st = await quic.qServer.accept();
+        const got: Buffer[] = [];
+        await new Promise<void>((resolve, reject) => {
+          st.on('data', (c: Buffer) => got.push(c))
+            .once('end', resolve)
+            .once('error', reject);
+          st.resume();
+        });
+        expect(Buffer.concat(got).equals(upload)).toBe(true);
+        st.end(replyBody);
+      })();
+
+      const { deps, auditLogs } = makeDeps({
+        dial: async () => {
+          const qs = await quic.qClient.open();
+          return {
+            readable: qs,
+            writable: qs,
+            takeNativeSplice: async () => {
+              const h = await qs.takeNativeSpliceHandle();
+              if (!h) return null;
+              return { handle: h.handle, initialReadBytes: prefix };
+            },
+            close: () => qs.destroy(),
+          };
+        },
+      });
+
+      const payload = Buffer.from(JSON.stringify({ t: 'forward', m: 'm1', port: 8080 }));
+      const clientStream = rtc.cSession.openStream({ kind: 'forward', payload });
+      const serverStream = await rtc.nextServerStream();
+
+      const recvChunks: Buffer[] = [];
+      const recvDone = Promise.withResolvers<void>();
+      clientStream.onMessage((m) => recvChunks.push(Buffer.from(m)));
+      clientStream.onEnd(() => recvDone.resolve());
+
+      const served = serveForwardStream(serverStream, deps);
+      await clientStream.send(upload, { fin: true });
+
+      await Promise.all([quicBackend, recvDone.promise, served]);
+      expect(Buffer.concat(recvChunks).equals(Buffer.concat([prefix, replyBody]))).toBe(true);
+      expect(auditLogs).toHaveLength(1);
+      expect(auditLogs[0]!.detail.status).toBe(200);
+
+      // 2. Immediate cancellation when provider disables mid-stream
+      const { deps: cancelDeps, active } = makeDeps({
+        dial: async () => {
+          const qs = await quic.qClient.open();
+          return {
+            readable: qs,
+            writable: qs,
+            takeNativeSplice: () => qs.takeNativeSpliceHandle(),
+            close: () => qs.destroy(),
+          };
+        },
+      });
+      const srvAccepted = quic.qServer.accept();
+      const c2 = rtc.cSession.openStream({ kind: 'forward', payload });
+      const s2 = await rtc.nextServerStream();
+      const c2Cancel = Promise.withResolvers<void>();
+      c2.onCancel(() => c2Cancel.resolve());
+      const served2 = serveForwardStream(s2, cancelDeps);
+      await c2.send(Buffer.from('wake'));
+      const qst2 = await srvAccepted;
+      qst2.on('error', () => {});
+      active.abort('off');
+      await Promise.all([c2Cancel.promise, served2]);
+    } finally {
+      rtc.close();
+      quic.close();
+    }
+  }, 15_000);
 });

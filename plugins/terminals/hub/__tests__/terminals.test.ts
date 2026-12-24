@@ -767,7 +767,7 @@ describe('the hub observes a machine', () => {
     release();
     await waitFor('the connection closes', () => r.backend().connection() === null);
     await waitFor('the machine shows no terminal core', () => r.machines.get('x')!.state().hc === undefined);
-    expect(r.sim.openDetects()).toHaveLength(0);
+    await waitFor('the detect stream closes', () => r.sim.openDetects().length === 0);
     await new Promise((res) => setTimeout(res, 0));
     expect(r.ws).toHaveLength(2);
 

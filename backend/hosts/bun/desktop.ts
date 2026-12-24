@@ -13,9 +13,10 @@ import { builtins } from '#hosts/common/builtins.ts';
 // one earlier file kept.
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { userHomeDir } from '#shared/host/hostdirs.ts';
+import { dirsFor, userHomeDir } from '#shared/host/hostdirs.ts';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { stderrLogger, type Logger } from '#shared/lib/log.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { noAudit } from '#kernel/audit.ts';
 import { settingsPath } from '#kernel/config/paths.ts';
 import { Guard } from '#kernel/http/guard.ts';
@@ -62,6 +63,9 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
     logger,
   });
   const audit = await desktopAudit(s.nodeInstance, logger);
+  await preloadNativeAddon({ hostDir: dirsFor(s.nodeInstance).host }).catch((e) => {
+    logger(`native addon: ${(e as Error).message}`);
+  });
   const composed = composeHub({
     checkModule,
     distributions,
@@ -85,7 +89,6 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
     guard: new Guard({ allowedOrigins: [s.origin], logger }),
     audit: audit?.audit ?? noAudit,
     publish: { headless: false, strictFlags: false },
-    rtcBin: s.rtcBin,
     logger,
   });
   // What an administrator published (nothing by default); a failure is

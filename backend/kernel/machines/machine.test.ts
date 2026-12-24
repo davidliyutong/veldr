@@ -1,17 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { EventEmitter } from 'node:events';
-import { duplexPair, PassThrough } from 'node:stream';
+import { duplexPair } from 'node:stream';
 import { Op, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
-import {
-  QuicFrameDecoder,
-  QuicFrameType,
-  QuicMux,
-  encodeQuicEvent,
-  encodeQuicFrame,
-  type QuicCommand,
-  type QuicHelperProcess,
-  type QuicStdioFrame,
-} from '#shared/proto/quicmux.ts';
+import type { StreamMux } from '#shared/proto/mux.ts';
+import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { fakeAgent, localSpec, sshSpec, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -19,95 +10,30 @@ import { Machine, type Dialer, type StreamHandler } from './machine.ts';
 import type { State } from './spec.ts';
 import { closeStream, Session } from './transport/session.ts';
 
-/** Creates an in-memory connected pair of QuicMux instances (client + server)
- * wired over two cross-connected PassThrough helpers for deterministic tests. */
-async function quicMuxPair(): Promise<{ client: QuicMux; server: QuicMux; kill: () => void }> {
-  const clientStdin = new PassThrough();
-  const clientStdout = new PassThrough();
-  const serverStdin = new PassThrough();
-  const serverStdout = new PassThrough();
-  const clientEmitter = new EventEmitter();
-  const serverEmitter = new EventEmitter();
-
-  let dead = false;
-  let nextClientStreamId = 0;
-  let nextServerStreamId = 1;
-
-  const wireSide = (fromStdin: PassThrough, toOwnStdout: PassThrough, toPeerStdout: PassThrough, allocStreamId: () => number) => {
-    const dec = new QuicFrameDecoder();
-    fromStdin.on('data', (chunk: Buffer) => {
-      if (dead) return;
-      dec.push(chunk, (frame: QuicStdioFrame) => {
-        if (dead) return;
-        if (frame.type === QuicFrameType.Cmd) {
-          const cmd = JSON.parse(Buffer.from(frame.body).toString('utf8')) as QuicCommand;
-          if (cmd.op === 'listen') {
-            toOwnStdout.write(encodeQuicEvent({ event: 'listening', port: 40000, addr: '127.0.0.1:40000', spkiSha256: 'b'.repeat(64) }));
-          } else if (cmd.op === 'dial') {
-            toOwnStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:40000' }));
-            toPeerStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:50000' }));
-          } else if (cmd.op === 'openStream') {
-            const streamId = allocStreamId();
-            toOwnStdout.write(encodeQuicEvent({ event: 'streamOpened', reqId: cmd.reqId, streamId, initiator: 'local' }));
-            toPeerStdout.write(encodeQuicEvent({ event: 'streamOpened', streamId, initiator: 'remote' }));
-          } else if (cmd.op === 'shutdown' || cmd.op === 'close') {
-            dead = true;
-            toPeerStdout.write(encodeQuicEvent({ event: 'closed', reason: 'peer_closed' }));
-            toOwnStdout.end();
-            toPeerStdout.end();
-          }
-        } else {
-          // STREAM_DATA, STREAM_FIN, STREAM_RESET, STREAM_CREDIT forward directly to peer
-          toPeerStdout.write(encodeQuicFrame(frame));
-        }
-      });
-    });
-  };
-
-  wireSide(clientStdin, clientStdout, serverStdout, () => {
-    const id = nextClientStreamId;
-    nextClientStreamId += 4;
-    return id;
+/** Creates an in-memory connected pair of `StreamMux` instances tagged with
+ * `kind: 'quic'` for deterministic hitless transport-upgrade unit tests. */
+async function quicMuxPair(): Promise<{ client: StreamMux; server: StreamMux; kill: () => void }> {
+  const [a, b] = duplexPair();
+  const cYm = new Yamux(a, true, { keepAliveMs: 0 });
+  const sYm = new Yamux(b, false, { keepAliveMs: 0 });
+  const asQuic = (ym: Yamux): StreamMux => ({
+    kind: 'quic',
+    get closed() {
+      return ym.closed;
+    },
+    open: () => ym.open(),
+    accept: () => ym.accept(),
+    close: () => ym.close(),
+    onClose: (fn) => ym.onClose(fn),
   });
-  wireSide(serverStdin, serverStdout, clientStdout, () => {
-    const id = nextServerStreamId;
-    nextServerStreamId += 4;
-    return id;
-  });
-
-  const clientProc: QuicHelperProcess = {
-    stdin: clientStdin,
-    stdout: clientStdout,
-    kill: () => true,
-    on: (ev, fn) => clientEmitter.on(ev, fn as (...args: unknown[]) => void),
-  };
-  const serverProc: QuicHelperProcess = {
-    stdin: serverStdin,
-    stdout: serverStdout,
-    kill: () => true,
-    on: (ev, fn) => serverEmitter.on(ev, fn as (...args: unknown[]) => void),
-  };
-
-  const client = new QuicMux({ process: clientProc, shutdownGraceMs: 0 });
-  const server = new QuicMux({ process: serverProc, shutdownGraceMs: 0 });
-
-  clientStdout.write(encodeQuicEvent({ event: 'ready', version: 1, spkiSha256: 'a'.repeat(64) }));
-  serverStdout.write(encodeQuicEvent({ event: 'ready', version: 1, spkiSha256: 'b'.repeat(64) }));
-  await Promise.all([client.start(), server.start()]);
-
-  const listening = await server.listen({ peerSpkiSha256: 'a'.repeat(64), token: 'tok' });
-  await Promise.all([client.dial({ addr: listening.addr, peerSpkiSha256: 'b'.repeat(64), token: 'tok' }), listening.connected]);
-
   return {
-    client,
-    server,
+    client: asQuic(cYm),
+    server: asQuic(sYm),
     kill() {
-      if (dead) return;
-      dead = true;
-      clientStdout.write(encodeQuicEvent({ event: 'closed', reason: 'network_drop' }));
-      serverStdout.write(encodeQuicEvent({ event: 'closed', reason: 'network_drop' }));
-      clientStdout.end();
-      serverStdout.end();
+      cYm.close();
+      sYm.close();
+      a.destroy();
+      b.destroy();
     },
   };
 }

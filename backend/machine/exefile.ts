@@ -152,7 +152,7 @@ export async function carriedFile(name: string): Promise<Carried | null> {
   return { gz, digest: hash.digest('hex') };
 }
 
-/** Puts the helper this build carries as name (quic.gz, rtc.gz) at path,
+/** Puts a helper this build carries as name (e.g. gui-helper.gz) at path,
  * checked by its SHA-256, unless it is there, and hashes the file again: its
  * path once it is the carried helper; null for a build that carries none (a
  * run from the sources); an error otherwise. A helper that runs keeps the

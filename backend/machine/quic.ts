@@ -1,17 +1,14 @@
 // Node-side handler for Op.TransportUpgrade (SSH+Yamux -> optional QUIC/UDP).
-// Spawns the standalone quic-go helper in single-shot listen mode on an ephemeral
+// Starts an in-process Rust `net-quic` single-shot listener on an ephemeral
 // UDP port with mutual Ed25519 SPKI SHA-256 pinning and a one-time auth token;
 // once the authenticated hub connects, hands the QuicMux directly to Agent.serve.
-import { statSync } from 'node:fs';
-import { posix } from 'node:path';
-import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { defaultRedactor } from '#shared/lib/redact.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
+import { getLoadedNativeAddonSync, loadNativeAddon, resolveNativeAddon, type NativeAddon } from '#shared/native/index.ts';
 import { writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { StreamMux } from '#shared/proto/mux.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
-import { installCarried } from './exefile.ts';
 import type { Conn } from './stream.ts';
 
 const SPKI_HEX_RE = /^[0-9a-fA-F]{64}$/;
@@ -20,35 +17,6 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 10_000;
 const MIN_ACCEPT_TIMEOUT_MS = 1_000;
 const MAX_ACCEPT_TIMEOUT_MS = 15_000;
 
-function isRegularFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** Resolves the node-side QUIC transport helper executable in priority order:
- * 1. Explicit `opts.quicBin`
- * 2. `${ENV_PREFIX}QUIC_BIN` environment variable
- * 3. `<hostDir>/<slug>-quic`, which installCarried puts there (a run
- *    from the sources, which carries none, takes it as it is)
- */
-export function resolveNodeQuicBinary(opts: {
-  readonly quicBin?: string;
-  readonly hostDir: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly exists?: (path: string) => boolean;
-}): string | undefined {
-  const exists = opts.exists ?? isRegularFile;
-  const explicit = opts.quicBin?.trim();
-  if (explicit) return exists(explicit) ? explicit : undefined;
-  const fromEnv = (opts.env ?? process.env)[brandEnv('QUIC_BIN')]?.trim();
-  if (fromEnv) return exists(fromEnv) ? fromEnv : undefined;
-  const installed = posix.join(opts.hostDir, `${SLUG}-quic`);
-  return exists(installed) ? installed : undefined;
-}
-
 function clampAcceptTimeout(ms?: number): number {
   if (ms === undefined) return DEFAULT_ACCEPT_TIMEOUT_MS;
   return Math.max(MIN_ACCEPT_TIMEOUT_MS, Math.min(MAX_ACCEPT_TIMEOUT_MS, Math.trunc(ms)));
@@ -56,7 +24,10 @@ function clampAcceptTimeout(ms?: number): number {
 
 export interface ServeTransportUpgradeOptions {
   readonly hostDir: string;
-  readonly quicBin?: string;
+  /** Optional explicit native addon (`null` disables QUIC upgrade in tests). */
+  readonly nativeAddon?: NativeAddon | null;
+  /** Optional explicit path to `native.node` (tests / overrides). */
+  readonly nativeAddonPath?: string;
   readonly quicBind?: string;
   readonly client: string;
   readonly sshConn: string;
@@ -107,21 +78,31 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
     return;
   }
 
-  // An explicit helper (tests, <ENV_PREFIX>QUIC_BIN) as it is; else the one
-  // this build carries, verified just now, never a file it did not check.
-  let bin: string | undefined;
-  let installErr: unknown;
-  if (opts.quicBin?.trim() || process.env[brandEnv('QUIC_BIN')]?.trim())
-    bin = resolveNodeQuicBinary({ quicBin: opts.quicBin, hostDir: opts.hostDir });
-  else
+  let addon: NativeAddon | null = null;
+  let loadErr: unknown;
+  if (opts.nativeAddon === null) {
+    addon = null;
+  } else if (opts.nativeAddon) {
+    addon = opts.nativeAddon;
+  } else {
     try {
-      bin = (await installCarried('quic.gz', posix.join(opts.hostDir, `${SLUG}-quic`))) ?? resolveNodeQuicBinary({ hostDir: opts.hostDir });
+      const resolved = await resolveNativeAddon({
+        addonPath: opts.nativeAddonPath,
+        hostDir: opts.hostDir,
+      });
+      if (resolved) {
+        addon = await loadNativeAddon({ addonPath: resolved.path });
+      } else {
+        addon = getLoadedNativeAddonSync({ hostDir: opts.hostDir });
+      }
     } catch (e) {
-      installErr = e;
-      opts.logger(`quic: install: ${(e as Error).message}`);
+      loadErr = e;
+      opts.logger(`quic: native addon: ${(e as Error).message}`);
     }
-  if (!bin) {
-    const sys = installErr ? classifySystemError(installErr) : undefined;
+  }
+
+  if (!addon) {
+    const sys = loadErr ? classifySystemError(loadErr) : undefined;
     if (sys) {
       const detail = defaultRedactor.redactLine(sys.rawMessage);
       await writeLine(conn.stream, {
@@ -135,7 +116,7 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
     await writeLine(conn.stream, {
       ok: false,
       code: 'unsupported',
-      error: 'unsupported: quic transport helper not installed',
+      error: 'unsupported: native quic transport addon not installed',
     } satisfies Reply);
     return;
   }
@@ -143,10 +124,7 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
   if (opts.signal.aborted || opts.agentSignal.aborted) return;
 
   const acceptTimeoutMs = clampAcceptTimeout(req.accept_timeout_ms);
-  const mux = new QuicMux({
-    binaryPath: bin,
-    onStderr: (line) => opts.logger(`quic: ${line}`),
-  });
+  const mux = new QuicMux({ addon });
 
   const onSetupAbort = () => mux.close();
   opts.signal.addEventListener('abort', onSetupAbort, { once: true });

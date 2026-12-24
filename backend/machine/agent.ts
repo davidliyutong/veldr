@@ -23,8 +23,9 @@ import {
   type NodeInfo,
   type Reply,
 } from '#shared/proto/agentproto/index.ts';
+import type { NativeAddon } from '#shared/native/index.ts';
 import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
-import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
+import { createYamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
 import { NodePackages, reapPackages } from './package-sync.ts';
 import { expandPath } from './paths.ts';
@@ -191,8 +192,10 @@ export interface AgentOptions {
    * MCP server): this build's, when it is a compiled executable; none for a
    * run from the sources, whose entry module is no program. */
   exe?: string;
-  /** Optional explicit path to the QUIC transport helper binary. */
-  quicBin?: string;
+  /** Optional explicit native addon (`null` disables QUIC upgrade in tests). */
+  nativeAddon?: NativeAddon | null;
+  /** Optional explicit path to the core native addon (`native.node`). */
+  nativeAddonPath?: string;
   /** Optional UDP bind address for ephemeral QUIC listeners (default ':0'). */
   quicBind?: string;
 }
@@ -217,7 +220,8 @@ export class Agent {
   /** <data dir>/bin when the agent links its commands there (Info.cli_dir). */
   private readonly binDir: string | undefined;
   private readonly exe?: string;
-  private readonly quicBin?: string;
+  private readonly nativeAddon?: NativeAddon | null;
+  private readonly nativeAddonPath?: string;
   private readonly quicBind?: string;
   private readonly onSessionEnd?: () => void;
   private readonly closeMs: number;
@@ -230,7 +234,8 @@ export class Agent {
     this.logger = o.logger;
     this.onSessionEnd = o.onSessionEnd;
     this.closeMs = o.closeMs ?? CLOSE_MS;
-    this.quicBin = o.quicBin;
+    this.nativeAddon = o.nativeAddon;
+    this.nativeAddonPath = o.nativeAddonPath;
     this.quicBind = o.quicBind;
     this.uploads = new LeasedUploadStore({ hostDir: o.dirs.host, baseDir: o.dirs.base, logger: o.logger });
     this.hc = new TerminalCore(o.instance, o.dirs, {
@@ -402,7 +407,7 @@ export class Agent {
    * process is client ("" when unknown), and it came through the ssh session
    * sshConn ("" for the local machine). */
   async serve(conn: Duplex | StreamMux, client: string, sshConn: string): Promise<void> {
-    const mux: StreamMux = isStreamMux(conn) ? conn : new Yamux(conn, false, yamuxConfig);
+    const mux: StreamMux = isStreamMux(conn) ? conn : createYamux(conn, false, yamuxConfig);
     const s = new AgentSession(++this.seq, mux, client, sshConn);
     this.sessions.add(s);
     const ended = new AbortController();
@@ -526,7 +531,8 @@ export class Agent {
         case Op.TransportUpgrade:
           await serveTransportUpgrade(conn, h, {
             hostDir: this.dirs.host,
-            quicBin: this.quicBin,
+            nativeAddon: this.nativeAddon,
+            nativeAddonPath: this.nativeAddonPath,
             quicBind: this.quicBind,
             client: s.client,
             sshConn: s.sshConn,

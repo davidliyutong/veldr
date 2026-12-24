@@ -59,6 +59,16 @@ export class Reader {
     return out;
   }
 
+  /** Detaches from the underlying stream without creating a PassThrough pipe,
+   * returning any bytes already read ahead in exact order. */
+  releaseRaw(): Buffer {
+    this.stream.off('readable', this.wake).off('end', this.onEnd).off('close', this.onEnd).off('error', this.onError);
+    if (!this.pending.length) return Buffer.alloc(0);
+    const out = this.pending.length === 1 ? this.pending[0]! : Buffer.concat(this.pending);
+    this.pending = [];
+    return out;
+  }
+
   /** Gives bytes back: the next read starts with them. */
   unread(b: Buffer): void {
     if (b.length) this.pending.unshift(b);

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { nativeDevDir } from '#shared/lib/nativedev.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
+import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
@@ -15,8 +15,13 @@ import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import { keyFingerprint } from '#shared/proto/pairing/request.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import type { Transport } from '#shared/proto/hublink/transport.ts';
-import type { RtcOpenInfo, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
-import type { RtcIceCandidate, RtcSessionDescription } from '#shared/proto/hublink-transports/rtcProto.ts';
+import type {
+  RtcIceCandidate,
+  RtcOpenInfo,
+  RtcSessionDescription,
+  RtcSessionOptions,
+  RtcTransport,
+} from '#shared/proto/hublink-transports/rtc.ts';
 import { PairedDevices } from '../devices/index.ts';
 import { waitFor } from '../testing.ts';
 import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
@@ -25,7 +30,6 @@ import {
   hubPubkeyBase64Url,
   loadCloudCredentials,
   removeCloudCredentials,
-  resolveRtcBinary,
   saveCloudCredentials,
   type HubRegistration,
   type CloudFetch,
@@ -217,7 +221,7 @@ function makeHarness(
     endpoints?: () => OfferEndpoints;
     credentialsFile?: string;
     rtcHelper?: CloudRtcHelper;
-    rtcBin?: string;
+    nativeAddonPath?: string;
     now?: () => number;
     reconnectBaseMs?: number;
     pingIntervalMs?: number;
@@ -240,7 +244,7 @@ function makeHarness(
     audit,
     logger: discard,
     credentialsFile: credFile,
-    rtcBin: opts.rtcBin,
+    nativeAddonPath: opts.nativeAddonPath,
     hubName: () => 'studio-mac',
     offerEndpoints: opts.endpoints ?? (() => ({})),
     onStateChange: () => {
@@ -428,25 +432,8 @@ describe('cloud credentials store (hub-cloud.json)', () => {
   });
 });
 
-describe('resolveRtcBinary', () => {
-  test('follows priority: explicit rtcBin -> ENV_PREFIX+RTC_BIN -> dist/native', () => {
-    expect(resolveRtcBinary({ rtcBin: '/custom/rtc', env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/custom/rtc');
-    expect(resolveRtcBinary({ env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/env/rtc');
-    const devPath = join('/repo/dist/native', 'rtc-linux-arm64');
-    expect(
-      resolveRtcBinary({
-        env: {},
-        devDir: '/repo/dist/native',
-        platform: 'linux',
-        arch: 'arm64',
-        exists: (p) => p === devPath,
-      }),
-    ).toBe(devPath);
-    expect(resolveRtcBinary({ env: {}, devDir: '/repo/dist/native', platform: 'linux', exists: () => false })).toBeUndefined();
-    // A compiled hub (no dist/native of its own) runs nothing it finds
-    // under its working directory: only the repository's, from the sources.
-    const planted = (p: string) => p.endsWith('/dist/native/rtc-linux-amd64');
-    expect(resolveRtcBinary({ env: {}, devDir: null, platform: 'linux', arch: 'x64', exists: planted })).toBeUndefined();
+describe('nativeDevDir', () => {
+  test('resolves dist/native only from source runs, never in compiled executables', () => {
     expect(nativeDevDir(true)).toBeUndefined();
     expect(nativeDevDir(false)).toBe(join(REPO_ROOT, 'dist', 'native'));
   });

@@ -64,7 +64,7 @@ pub use session::{
 };
 pub use stream::{
     bridge_control_bypass, is_bypass_bridge_control, BypassPredicate, InboundMessage, MuxStream,
-    MuxStreamIo, OpenStreamOptions, StreamEvent, StreamSendOptions, AUX_JSON,
+    MuxStreamHandle, MuxStreamIo, OpenStreamOptions, StreamEvent, StreamSendOptions, AUX_JSON,
     MAX_BYPASS_CONTROL_BYTES,
 };
 pub use transport::{

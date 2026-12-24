@@ -1111,6 +1111,7 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash",
+ "tokio",
 ]
 
 [[package]]
@@ -1159,9 +1160,17 @@ dependencies = [
 name = "native-addon"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "napi",
  "napi-build",
  "napi-derive",
+ "net-hublink",
+ "net-quic",
+ "net-rtc",
+ "net-splice",
+ "net-yamux",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

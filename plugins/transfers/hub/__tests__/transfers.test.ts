@@ -925,6 +925,7 @@ describe('downloads panel', () => {
       utimesSync(srcFile, t0, t0);
 
       let cutNextReadAt = -1;
+      let cutStageCount = 0;
       let legacyRead = false;
       const seenPluginFps: string[] = [];
       const baseServe = fsAgent(
@@ -951,6 +952,7 @@ describe('downloads panel', () => {
           if (h.op === Op.FsRead && cutNextReadAt >= 0) {
             const cut = cutNextReadAt;
             cutNextReadAt = -1;
+            const targetStages = ++cutStageCount;
             const buf = readFileSync(srcFile);
             const fi = (await import('node:fs')).statSync(srcFile);
             await writeLine(conn.stream, {
@@ -966,10 +968,12 @@ describe('downloads panel', () => {
               },
             });
             await write(conn.stream, buf.subarray(0, cut));
-            await waitFor('dst staged cut bytes', () =>
-              readdirSync(join(tmp, 'dst')).some(
-                (n) => n.startsWith(`.${SLUG}-upload-`) && readFileSync(join(tmp, 'dst', n)).length >= cut,
-              ),
+            await waitFor(
+              'dst staged cut bytes',
+              () =>
+                readdirSync(join(tmp, 'dst')).filter(
+                  (n) => n.startsWith(`.${SLUG}-upload-`) && readFileSync(join(tmp, 'dst', n)).length >= cut,
+                ).length >= targetStages,
             );
             conn.reader.release();
             closeStream(conn.stream);

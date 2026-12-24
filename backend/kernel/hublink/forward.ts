@@ -2,6 +2,8 @@
 // owns the connection, including cancellation on disable.
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
+import { getLoadedNativeAddonSync } from '#shared/native/index.ts';
+import type { NativeSpliceHandoff } from '#shared/proto/mux.ts';
 import { DuplexEndTracker } from '#shared/proto/hublink/duplex.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
@@ -18,6 +20,9 @@ export interface ForwardTargetStream {
   readonly readable: Readable;
   readonly writable: Writable;
   close(): void;
+  /** Optional zero-copy handoff to Rust `net-splice` when backed by an in-process
+   * native QUIC or Yamux stream. */
+  takeNativeSplice?(): Promise<NativeSpliceHandoff | null>;
 }
 
 /** Dials a TCP port on machine `m`'s loopback via the machine's Node agent. */
@@ -168,6 +173,45 @@ async function relay(
   });
 
   const conn = remoteConn;
+
+  // Strictly scoped authorized raw byte splice (`net-splice`): runs ONLY after
+  // hublink Noise IK auth, bulk-lane check, forward payload parse, provider
+  // check, machine dial, and audit logging, and cancels immediately on session
+  // close, revocation, or plugin disable. Falls back to TS relay for non-native
+  // or mock streams.
+  const addon = stream.takeNativeSpliceHandle && conn.takeNativeSplice ? getLoadedNativeAddonSync() : null;
+  if (addon && stream.takeNativeSpliceHandle && conn.takeNativeSplice) {
+    const targetHandoff = await conn.takeNativeSplice();
+    if (targetHandoff) {
+      if (tracker.finished || stream.closed) {
+        conn.close();
+        return;
+      }
+      const hublinkHandle = await stream.takeNativeSpliceHandle();
+      if (hublinkHandle !== null) {
+        const splice = addon.spliceStreams(hublinkHandle, targetHandoff.handle, targetHandoff.initialReadBytes, MAX_CHUNK_BYTES);
+        const cancelSplice = () => splice.cancel();
+        if (tracker.finished || signal.aborted || deps.sessionSignal.aborted) {
+          cancelSplice();
+        } else {
+          signal.addEventListener('abort', cancelSplice, { once: true });
+          deps.sessionSignal.addEventListener('abort', cancelSplice, { once: true });
+        }
+        try {
+          await splice.wait();
+        } catch {
+          // Splice already reset endpoints on error/cancel.
+        } finally {
+          signal.removeEventListener('abort', cancelSplice);
+          deps.sessionSignal.removeEventListener('abort', cancelSplice);
+          signal.removeEventListener('abort', onRetire);
+          deps.sessionSignal.removeEventListener('abort', onSessionAbort);
+          abort.abort();
+        }
+        return;
+      }
+    }
+  }
 
   // Hublink stream -> machine loopback socket
   stream.onMessage((chunk) => {

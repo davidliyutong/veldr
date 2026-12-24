@@ -8,7 +8,7 @@ import { MAX_BODY, Op, readBody, readLine, writeLine, type Header, type Reply, t
 import { write } from '#shared/lib/streamio.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { isStreamMux, type MuxStream, type StreamMux, type TransportKind } from '#shared/proto/mux.ts';
-import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
+import { createYamux, closeStream } from '#shared/proto/yamux.ts';
 
 /** Names this hub to the nodes it reaches (NodeHello.client): random, the
  * same for all its sessions while the process runs. */
@@ -66,7 +66,7 @@ export class Session {
   constructor(conn: Duplex | StreamMux, closer?: () => void, lost?: () => void | Promise<void>) {
     this.closer = closer;
     this.lost = lost;
-    this.mux = isStreamMux(conn) ? conn : new Yamux(conn, true);
+    this.mux = isStreamMux(conn) ? conn : createYamux(conn, true);
     this.transport = this.mux.kind;
     this.mux.onClose(() => void this.finish(new Error('agent session closed'), this.lostSuppressed ? undefined : lost));
   }

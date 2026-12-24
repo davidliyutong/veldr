@@ -45,7 +45,6 @@ import {
   hubEnv,
   hubSpawnSpec,
   nodeInstance,
-  resolveRtcBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -302,13 +301,14 @@ export async function bootApp(
   const ui = devPath('UI_DIR') ?? uiDir(app.getAppPath(), app.isPackaged);
   if (!devMode.viteOrigin && !existsSync(join(ui, 'index.html'))) throw new DesktopError('desktop.uiMissing', ui);
   state.assets = devMode.viteOrigin ? viteAssets(devMode.viteOrigin) : dirAssets(ui);
-  const rtcBin = resolveRtcBin({
+  const nativeAddon = {
     env: process.env,
     hubBin,
-    repoRoot,
-    isPackaged: app.isPackaged,
+    devDir: !app.isPackaged && repoRoot ? join(repoRoot, 'dist', 'native') : null,
+    resourcesPath: process.resourcesPath,
     platform,
-  });
+    standalone: app.isPackaged,
+  };
   const hubSpawn = hubSpawnSpec(devMode.hubCommand, devMode.hubArgs, platform);
   const spawner: HubSpawner = {
     fork: () =>
@@ -338,7 +338,6 @@ export async function bootApp(
       payload: devPath('DESKTOP_PAYLOAD'),
       agentDir: devPath('AGENT_DIR') ?? resources.machines,
       aiRuntimeDir: devPath('AI_RUNTIME_DIR') ?? resources.aiRuntime,
-      ...(rtcBin ? { rtcBin } : {}),
       seedDirs: seed ? [seed] : undefined,
     },
     lost: (error) => {
@@ -382,7 +381,7 @@ export async function bootApp(
   const hubsManager = new RemoteHubManager({
     userDataDir,
     safeStorage,
-    rtcBin,
+    nativeAddon,
     localHub: (path, init) => host.fetch(path, init),
     appVersion: app.getVersion(),
     platform,

@@ -1,4 +1,5 @@
 // Shared types, constants, and key/address validation helpers for desktop remote Hubs.
+import type { LoadNativeAddonOptions } from '../../../backend/shared/native/index';
 import type { ChannelClient } from '../../../backend/shared/proto/hublink/bridge';
 import type { RemoteSessionSnapshot } from '../remoteRouter';
 import {
@@ -143,7 +144,7 @@ export interface RemoteHubManagerOptions {
   readonly platform?: string;
   readonly controlDir?: string;
   readonly defaultDeviceName?: string;
-  readonly rtcBin?: string;
+  readonly nativeAddon?: LoadNativeAddonOptions;
   readonly cloudNetwork?: Parameters<typeof import('../../../backend/shared/cloud/http').cloudNetwork>[0];
   readonly localHub?: (path: string, init?: RequestInit) => Promise<Response>;
   readonly prepareKeychain?: () => Promise<Prepared>;
@@ -192,7 +193,7 @@ export interface HubAttempt {
   readonly controller: AbortController;
   readonly task: Promise<RemoteSessionSnapshot>;
   readonly finish: (result: RemoteSessionSnapshot) => void;
-  transport?: Transport;
+  transport?: { close(reason?: string): void };
   stderr?: string;
 }
 

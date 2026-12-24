@@ -113,6 +113,23 @@ export interface MuxStream {
   onEnd(fn: () => void): void;
   /** Called once if the stream is cancelled (locally, remotely, overflow, or session close). */
   onCancel(fn: (code: CancelCodeValue, reason: string) => void): void;
+  /** Transfers ownership of an unattached native Rust hublink stream to
+   * `net-splice` for authorized point-to-point raw byte relays. */
+  takeNativeSpliceHandle?(): Promise<number | null>;
+}
+
+/** Minimal L1 Multiplexer contract satisfied by both the pure-TS `Multiplexer`
+ * (browser Mobile PWA, socket/ssh/wss) and in-process Rust `NativeHublinkMuxAdapter`. */
+export interface MuxLike {
+  readonly closed: boolean;
+  readonly singlePipe: boolean;
+  readonly peerGoaway: string | undefined;
+  stats(): MuxStats;
+  openStream(opts?: OpenStreamOptions): MuxStream;
+  sendSessionMessage(data: Uint8Array): void;
+  ping(payload?: Uint8Array, timeoutMs?: number): Promise<number>;
+  goaway(code?: number, reason?: string, graceMs?: number): void;
+  close(reason?: string): void;
 }
 
 export interface MuxStats {

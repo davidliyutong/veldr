@@ -1,7 +1,8 @@
 // Multiplexes the desktop bridge's control messages (ToHub, FromHub) and
 // bridged stream ports over a pair of byte streams (the spawned Stage 1 Bun
-// hub executable's stdin and stdout), backed by hublink L0 (`stdio`), L1
-// (`Multiplexer` without Noise), and the shared `HublinkStreamPort`.
+// hub executable's stdin and stdout), backed by Rust `net-hublink` L1-only
+// (`NativeStdioL1Mux`, Stage 2B-2) with automatic pure-TS `Multiplexer` fallback
+// when `native.node` is not staged.
 //
 // Mapping onto hublink L1:
 //   - Session control messages (`start`, `stop`, `ready`, `failed`, `rpc*`):
@@ -11,12 +12,20 @@
 //     (`upload`/`download` ride the `bulk` lane with `singlePipeBulkBurst = 1`
 //     so control requests and `/ws`/`/api/v1/term` events are never starved),
 //     adapted via `HublinkStreamPort` (`shared/proto/hublink/streamport.ts`).
+import {
+  getLoadedNativeAddonSync,
+  type NativeAddon,
+  type NativeStdioBatch,
+  type NativeStdioL1Mux,
+  type NativeStdioStreamInfo,
+} from '../../shared/native/index';
 import { MAX_MESSAGE, type Port } from '../../shared/proto/hublink/bridgewire';
-import { MAX_WIRE_FRAME, type StreamKind } from '../../shared/proto/hublink/frame';
+import { CancelCode, MAX_WIRE_FRAME, type CancelCodeValue, type StreamKind } from '../../shared/proto/hublink/frame';
 import { classifyHttpStreamKind } from '../../shared/proto/hublink/lanes';
-import { Multiplexer, type MuxStream } from '../../shared/proto/hublink/mux';
+import { Multiplexer, type MuxStats, type MuxStream, type OpenStreamOptions, type StreamSendOptions } from '../../shared/proto/hublink/mux';
 import { stdioTransport } from '../../shared/proto/hublink/stdio';
 import { HublinkStreamPort } from '../../shared/proto/hublink/streamport';
+import type { LaneClass } from '../../shared/proto/hublink/transport';
 import type { FromHub, ToHub } from './control';
 
 /** Hard cap on a single logical message over the desktop stdio bridge.
@@ -29,6 +38,278 @@ export interface MuxOptions {
   onDisconnect?: () => void;
   maxMessage?: number;
   maxFrame?: number;
+}
+
+const EMPTY_U8 = new Uint8Array(0);
+
+interface StdioMuxHandle {
+  readonly closed: boolean;
+  sendSessionMessage(data: Uint8Array): void;
+  openStream(opts: OpenStreamOptions): MuxStream;
+  stats(): MuxStats;
+  close(reason?: string): void;
+}
+
+class NativeStdioStream implements MuxStream {
+  readonly id: number;
+  readonly kind: StreamKind;
+  readonly sendLane: LaneClass;
+  readonly recvLane: LaneClass;
+  readonly openPayload: Uint8Array;
+
+  private readonly native: NativeStdioL1Mux;
+  private readonly applyBatch: (b: NativeStdioBatch) => void;
+  private msgHandler?: (msg: Uint8Array, aux: number) => void;
+  private readonly endListeners: Array<() => void> = [];
+  private readonly cancelListeners: Array<(code: CancelCodeValue, reason: string) => void> = [];
+  private attached = false;
+  private ended = false;
+  private cancelled?: { code: CancelCodeValue; reason: string };
+
+  constructor(info: NativeStdioStreamInfo, native: NativeStdioL1Mux, applyBatch: (b: NativeStdioBatch) => void) {
+    this.id = info.id;
+    this.kind = info.kind as StreamKind;
+    this.sendLane = info.sendLane as LaneClass;
+    this.recvLane = info.recvLane as LaneClass;
+    this.openPayload = info.openPayload;
+    this.native = native;
+    this.applyBatch = applyBatch;
+  }
+
+  get closed(): boolean {
+    return this.native.streamIsClosed(this.id);
+  }
+
+  get recvBufferedBytes(): number {
+    return this.native.streamRecvBufferedBytes(this.id);
+  }
+
+  send(msg: Uint8Array, opts?: StreamSendOptions): Promise<void> {
+    if (this.trySend(msg, opts)) return Promise.resolve();
+    return Promise.reject(new Error('stdio stream send failed'));
+  }
+
+  trySend(msg: Uint8Array, opts?: StreamSendOptions): boolean {
+    const res = this.native.streamTrySend(this.id, msg, opts?.fin, opts?.aux);
+    this.applyBatch(res.batch);
+    return res.ok;
+  }
+
+  end(): void {
+    this.applyBatch(this.native.streamEnd(this.id));
+  }
+
+  cancel(code?: CancelCodeValue, reason?: string): void {
+    this.applyBatch(this.native.streamCancel(this.id, code, reason));
+  }
+
+  onMessage(fn: (msg: Uint8Array, aux: number) => void): void {
+    this.msgHandler = fn;
+    if (!this.attached) {
+      this.attached = true;
+      this.applyBatch(this.native.streamAttach(this.id));
+    }
+  }
+
+  pause(bypass?: (msg: Uint8Array, aux: number) => boolean): void {
+    this.native.streamPause(this.id, Boolean(bypass));
+  }
+
+  resume(): void {
+    this.applyBatch(this.native.streamResume(this.id));
+  }
+
+  onEnd(fn: () => void): void {
+    if (this.cancelled) return;
+    if (this.ended) {
+      fn();
+      return;
+    }
+    this.endListeners.push(fn);
+  }
+
+  onCancel(fn: (code: CancelCodeValue, reason: string) => void): void {
+    if (this.cancelled) {
+      fn(this.cancelled.code, this.cancelled.reason);
+      return;
+    }
+    if (this.ended) return;
+    this.cancelListeners.push(fn);
+  }
+
+  /** @internal */
+  deliverMessage(data: Uint8Array, aux: number): void {
+    this.msgHandler?.(data, aux);
+  }
+
+  /** @internal */
+  deliverEnd(): void {
+    if (this.ended || this.cancelled) return;
+    this.ended = true;
+    for (const fn of this.endListeners.splice(0)) fn();
+    this.cancelListeners.length = 0;
+  }
+
+  /** @internal */
+  deliverCancel(code: CancelCodeValue, reason: string): void {
+    if (this.ended || this.cancelled) return;
+    this.cancelled = { code, reason };
+    for (const fn of this.cancelListeners.splice(0)) fn(code, reason);
+    this.endListeners.length = 0;
+  }
+}
+
+function makeNativeStdioMux(
+  addon: NativeAddon,
+  role: 'initiator' | 'responder',
+  readable: NodeJS.ReadableStream,
+  writable: NodeJS.WritableStream,
+  ceiling: number,
+  notifyDisconnect: () => void,
+  handlers: {
+    onStream?: (s: MuxStream) => void;
+    onSessionMessage?: (msg: Uint8Array) => void;
+  },
+): StdioMuxHandle {
+  const native = new addon.NativeStdioL1Mux({
+    role,
+    maxFrameBytes: MAX_WIRE_FRAME,
+    maxMessageBytes: ceiling,
+    initialStreamWindow: 4 * 1024 * 1024,
+    bulkStreamWindow: 8 * 1024 * 1024,
+    singlePipeBulkBurst: 1,
+    maxStreamRecvBytes: ceiling,
+    maxSessionReassemblyBytes: ceiling,
+    maxSessionRecvBytes: ceiling * 2,
+  });
+
+  const streams = new Map<number, NativeStdioStream>();
+  let writableOpen = true;
+  let drainAttached = false;
+  let bulkYieldScheduled = false;
+  let closed = false;
+
+  const onDrain = () => {
+    drainAttached = false;
+    if (closed || native.isClosed) return;
+    writableOpen = true;
+    applyBatch(native.setWritable(true));
+  };
+
+  const applyBatch = (batch: NativeStdioBatch): void => {
+    if (batch.outboundWire.length > 0 && !closed) {
+      let backpressured = false;
+      for (const wire of batch.outboundWire) {
+        try {
+          if (!writable.write(wire)) backpressured = true;
+        } catch (err) {
+          closeWith(err instanceof Error ? err.message : String(err));
+          return;
+        }
+      }
+      if (backpressured && writableOpen) {
+        writableOpen = false;
+        const pausedBatch = native.setWritable(false);
+        if (!drainAttached) {
+          drainAttached = true;
+          writable.once('drain', onDrain);
+        }
+        // Drain any non-wire events from the pause call without recursing infinitely.
+        if (pausedBatch.closedReason !== undefined) {
+          closeWith(pausedBatch.closedReason);
+          return;
+        }
+      }
+    }
+
+    if (batch.yieldBulk && writableOpen && !bulkYieldScheduled && !closed && !native.isClosed) {
+      bulkYieldScheduled = true;
+      setImmediate(() => {
+        bulkYieldScheduled = false;
+        if (!closed && writableOpen && !native.isClosed) {
+          applyBatch(native.flushOutbound());
+        }
+      });
+    }
+
+    for (const msg of batch.sessionMessages) {
+      handlers.onSessionMessage?.(msg);
+    }
+
+    for (const info of batch.newStreams) {
+      const st = new NativeStdioStream(info, native, applyBatch);
+      streams.set(info.id, st);
+      if (handlers.onStream) handlers.onStream(st);
+      else st.cancel(CancelCode.REFUSED, 'incoming streams not accepted');
+    }
+
+    for (const { streamId, event } of batch.streamEvents) {
+      const st = streams.get(streamId);
+      if (!st) continue;
+      if (event.kind === 'message') {
+        st.deliverMessage(event.data ?? EMPTY_U8, event.aux ?? 0);
+      } else if (event.kind === 'end') {
+        st.deliverEnd();
+        if (st.closed) streams.delete(streamId);
+      } else if (event.kind === 'cancelled') {
+        st.deliverCancel((event.code ?? CancelCode.CANCELLED) as CancelCodeValue, event.reason ?? '');
+        streams.delete(streamId);
+      }
+    }
+
+    if (batch.closedReason !== undefined) {
+      closed = true;
+      streams.clear();
+      notifyDisconnect();
+    }
+  };
+
+  const closeWith = (reason: string) => {
+    if (closed) return;
+    closed = true;
+    const batch = native.onTransportClosed(reason);
+    applyBatch(batch);
+    streams.clear();
+    notifyDisconnect();
+  };
+
+  readable.on('data', (chunk: Buffer | Uint8Array | string) => {
+    if (closed || native.isClosed) return;
+    const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    applyBatch(native.pushWire(bytes));
+  });
+  readable.once('end', () => closeWith('readable ended'));
+  readable.once('close', () => closeWith('readable closed'));
+  readable.on('error', (err: Error) => closeWith(err.message));
+  writable.once('close', () => closeWith('writable closed'));
+  writable.on('error', (err: Error) => closeWith(err.message));
+
+  return {
+    get closed(): boolean {
+      return closed || native.isClosed;
+    },
+    sendSessionMessage(data: Uint8Array): void {
+      applyBatch(native.sendSessionMessage(data));
+    },
+    openStream(opts: OpenStreamOptions): MuxStream {
+      const res = native.openStream(opts.kind ?? 'request', opts.payload ?? EMPTY_U8, opts.fin);
+      const st = new NativeStdioStream(res.stream, native, applyBatch);
+      streams.set(res.stream.id, st);
+      applyBatch(res.batch);
+      return st;
+    },
+    stats(): MuxStats {
+      return native.stats();
+    },
+    close(reason = 'closed'): void {
+      if (closed) return;
+      closed = true;
+      const batch = native.close(reason);
+      applyBatch(batch);
+      streams.clear();
+      notifyDisconnect();
+    },
+  };
 }
 
 function makeMux(
@@ -44,13 +325,20 @@ function makeMux(
   const maxMessage = opts.maxMessage ?? MAX_MESSAGE;
   const maxFrame = opts.maxFrame ?? MAX_MUX_FRAME;
   const ceiling = Math.max(maxMessage, MAX_MESSAGE);
-  const transport = stdioTransport(readable, writable);
   let disconnectNotified = false;
   const notifyDisconnect = () => {
     if (disconnectNotified) return;
     disconnectNotified = true;
     opts.onDisconnect?.();
   };
+
+  const addon = getLoadedNativeAddonSync();
+  if (addon) {
+    const mux = makeNativeStdioMux(addon, role, readable, writable, ceiling, notifyDisconnect, handlers);
+    return { mux, maxMessage, maxFrame };
+  }
+
+  const transport = stdioTransport(readable, writable);
   const mux = new Multiplexer(transport, {
     role,
     maxFrameBytes: MAX_WIRE_FRAME,

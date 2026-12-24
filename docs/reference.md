@@ -843,7 +843,7 @@ The [pricing plugin](features/57-model-pricing.md) supplies rates and context li
 - `KIMI_DISABLE_OAUTH_LOCK=1`: Kimi Code renews its credentials without its lock, so AI usage does not renew them.
 - `DEEPSEEK_API_KEY`: DeepSeek's key for AI usage, after the key file the usage panel writes.
 - `VELDR_AI_RUNTIME_DIR`: a directory with the hub's native AI workers, searched first (in the desktop app, by a development instance only).
-- `VELDR_PTY_HOLDER_BIN`, `VELDR_TERMCORE_BIN`, `VELDR_QUIC_BIN`, `VELDR_RTC_BIN`: a `pty-holder`, `termcore`, QUIC or WebRTC helper instead of the build's.
+- `VELDR_PTY_HOLDER_BIN`, `VELDR_TERMCORE_BIN`, `VELDR_NATIVE_ADDON`: a `pty-holder`, `termcore` or core Rust N-API addon (`native.node`) instead of the build's.
 
 The desktop app in development ([16](features/16-desktop-packaging.md)):
 

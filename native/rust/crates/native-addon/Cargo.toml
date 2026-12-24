@@ -11,8 +11,16 @@ name = "native_addon"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-napi = { version = "3.18.0", default-features = false, features = ["napi4", "dyn-symbols"] }
+bytes = "1"
+napi = { version = "3.18.0", default-features = false, features = ["napi4", "dyn-symbols", "tokio_rt"] }
 napi-derive = "3.9.0"
+net-hublink = { path = "../net-hublink" }
+net-quic = { path = "../net-quic" }
+net-rtc = { path = "../net-rtc" }
+net-splice = { path = "../net-splice" }
+net-yamux = { path = "../net-yamux" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+tokio-util = "0.7"
 
 [build-dependencies]
 napi-build = "2.8.0"

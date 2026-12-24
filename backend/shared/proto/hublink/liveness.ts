@@ -9,11 +9,11 @@
 // a replayed first handshake message does not).
 //
 // Uses no Node API: the mobile PWA runs it in the browser.
-import type { Multiplexer } from './mux';
+import type { MuxLike } from './mux';
 
 const EMPTY = new Uint8Array(0);
 
-const framesFrom = (mux: Multiplexer): number => {
+const framesFrom = (mux: Pick<MuxLike, 'stats'>): number => {
   const { control, events, bulk } = mux.stats().framesRecv;
   return control + events + bulk;
 };
@@ -25,7 +25,7 @@ const unref = (t: ReturnType<typeof setTimeout>): void => {
 /** Pings the peer once: true when it answered, or when frames came from it
  * while waiting; false when nothing came within timeoutMs or the
  * multiplexer closed. */
-export async function probePeer(mux: Multiplexer, timeoutMs: number): Promise<boolean> {
+export async function probePeer(mux: Pick<MuxLike, 'closed' | 'stats' | 'ping'>, timeoutMs: number): Promise<boolean> {
   if (mux.closed) return false;
   const before = framesFrom(mux);
   try {
@@ -50,7 +50,7 @@ export interface KeepAliveOptions {
 /** Probes the peer every intervalMs until stopped or the multiplexer
  * closes, calling onDead after `misses` probes in a row went unanswered.
  * Returns the function that stops it. */
-export function keepAlive(mux: Multiplexer, opts: KeepAliveOptions): () => void {
+export function keepAlive(mux: Pick<MuxLike, 'closed' | 'stats' | 'ping'>, opts: KeepAliveOptions): () => void {
   let stopped = false;
   let missed = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;

@@ -469,7 +469,26 @@ export class RemoteHubManager implements RemoteSessionProvider {
         endpoints: route.endpoints,
         signal,
         wss: (url) => dial({ kind: 'wss', url }),
-        rtc: route.rtc,
+        rtcSession: () => {
+          let activeHandle: { close(reason?: string): void } | undefined;
+          return route.rtcSession(
+            {
+              hello: this.clientHello(),
+              staticKeyPair: device.keyPair,
+              serverStaticPubKey: pinned,
+              handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+              mux: {
+                onClose: (reason) => {
+                  if (current() && attempt.transport === activeHandle) this.sessionClosed(rt, reason);
+                },
+              },
+            },
+            (handle) => {
+              activeHandle = handle;
+              attempt.transport = handle;
+            },
+          );
+        },
         handshake,
         transportLost: (err) => err instanceof HublinkHandshakeError && err.transportLost,
         unreachable: () => new CloudApiError(503, 'hub_offline'),

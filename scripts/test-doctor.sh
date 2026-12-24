@@ -88,8 +88,8 @@ echo "=== Native toolchains (native/) ==="
 # shellcheck source=../native/scripts/toolchains.env
 source native/scripts/toolchains.env
 tc=${NATIVE_TOOLCHAINS:-$PWD/.toolchains}
-for t in zig go; do
-  want=$([[ $t == zig ]] && echo "$ZIG_VERSION" || echo "$GO_VERSION")
+for t in zig rust; do
+  want=$([[ $t == zig ]] && echo "$ZIG_VERSION" || echo "$RUST_VERSION")
   found=$(ls -d "$tc/$t-$want-"* 2>/dev/null | head -1 || true)
   if [[ -n "$found" ]]; then ok "$t" "$want ($found)"; else warn "$t" "$want not fetched yet (native/build.sh fetches and checks it)"; fi
 done

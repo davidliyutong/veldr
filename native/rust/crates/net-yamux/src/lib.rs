@@ -15,7 +15,7 @@ pub use ledbat::{
 };
 pub use session::{
     Clock, Config, Role, YamuxRecvStream, YamuxSendStream, YamuxSession, YamuxStream,
-    DEFAULT_ACCEPT_BACKLOG, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_STREAM_WINDOW,
+    YamuxStreamControl, DEFAULT_ACCEPT_BACKLOG, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_STREAM_WINDOW,
     DEFAULT_STREAM_CLOSE_TIMEOUT, DEFAULT_STREAM_OPEN_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
 };
 

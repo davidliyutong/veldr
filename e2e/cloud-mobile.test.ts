@@ -78,7 +78,7 @@ import { nativeDevFile } from '../backend/shared/lib/nativefile.ts';
 import type { Transport as MobileTransport } from '../mobile/src/transport/transport.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
-const DEFAULT_RTC_BIN = join(REPO_ROOT, 'dist', 'native', nativeDevFile('rtc'));
+const DEFAULT_NATIVE_ADDON = join(REPO_ROOT, 'dist', 'native', nativeDevFile('native'));
 const CLOUD_WEB_DIST = join(REPO_ROOT, 'cloud', 'web', 'dist');
 
 const HUB_HOST = `${SLUG}.localhost`;
@@ -335,15 +335,16 @@ interface LoopbackRtcClientHandle {
 }
 
 /**
- * Loopback WebRTC mobile client adapter using a second real Go/Pion `RtcHelperManager`
- * (role `'offerer'`, `includeLoopback: true`) exchanging real SDP offer/answer and
- * trickle ICE candidates through the real Cloud signaling WebSocket `/v1/signal/:hubId`.
+ * Loopback WebRTC mobile client adapter using an in-process Rust L0 `RtcHelperManager`
+ * (`str0m`, role `'offerer'`, `includeLoopback: true`) exchanging real SDP offer/answer
+ * and trickle ICE candidates through the real Cloud signaling WebSocket `/v1/signal/:hubId`,
+ * while running pure-TS browser `openMobileHublinkSession` above L0.
  */
 async function connectLoopbackMobileRtc(opts: {
   readonly cloud: MobileCloudClient;
   readonly hubId: string;
   readonly deviceId: string;
-  readonly rtcBin: string;
+  readonly addonPath?: string;
   readonly connectTimeoutMs?: number;
 }): Promise<LoopbackRtcClientHandle> {
   const ticket = await opts.cloud.issueClientSignalingTicket({
@@ -356,9 +357,7 @@ async function connectLoopbackMobileRtc(opts: {
   const wsUrl = opts.cloud.signalingWebSocketUrl(opts.hubId, ticket.ticket);
   const helper = new RtcHelperManager({
     enabled: true,
-    binaryPath: opts.rtcBin,
-    args: ['--allow-loopback'],
-    idleTimeoutMs: 0,
+    addonPath: opts.addonPath ?? DEFAULT_NATIVE_ADDON,
   });
 
   const offerer = await helper.openSession({
@@ -605,7 +604,7 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
   });
 
   test('validates sign-in, headless publication, directory and QR pairing, reconnect, mobile ops and scoped revocation', async () => {
-    expect(existsSync(DEFAULT_RTC_BIN)).toBe(true);
+    expect(existsSync(DEFAULT_NATIVE_ADDON)).toBe(true);
 
     // Isolate HOME completely so neither Hub state nor locks ever touch the user's real instance.
     const prevHome = process.env.HOME;
@@ -891,7 +890,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       serveStaticUI: false,
       maintenanceDelayMs: 600_000,
       publish: { headless: true, strictFlags: true },
-      rtcBin: DEFAULT_RTC_BIN,
       logger: discard,
     });
 
@@ -1115,7 +1113,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
           nodeInstance: hubInstance,
           selfSignedFile: '',
           cloudFile: credentials,
-          rtcBin: DEFAULT_RTC_BIN,
         },
       });
       cleanups.push(local.mount(publisher));
@@ -1128,7 +1125,7 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
           userDataDir,
           cloudNetwork: relay ? { createWebSocket: relay.createWebSocket } : undefined,
           appVersion: 'e2e',
-          rtcBin: DEFAULT_RTC_BIN,
+          nativeAddon: { addonPath: DEFAULT_NATIVE_ADDON },
           defaultDeviceName: 'Offline desktop',
           localHub: (path, init) => local.hub.fetch(new Request(HUB_ORIGIN + path, init), DESKTOP_PEER),
           safeStorage: {
@@ -1239,7 +1236,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
         cloud: mobileCloud,
         hubId: second.hubId,
         deviceId: second.deviceId,
-        rtcBin: DEFAULT_RTC_BIN,
       });
       try {
         const link = await openMobileHublinkSession(rtc.transport, {
@@ -1321,7 +1317,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
       deviceId: pairingRecord.deviceId,
-      rtcBin: DEFAULT_RTC_BIN,
     });
     const pushSession = await openMobileHublinkSession(pushRtc.transport, {
       staticKeyPair: { privateKey: claimed.deviceKeys.noisePrivateKey, publicKey: claimed.deviceKeys.noisePublicKeyRaw },
@@ -1494,7 +1489,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
       deviceId: pairingRecord.deviceId,
-      rtcBin: DEFAULT_RTC_BIN,
     });
     try {
       const wrongPubkey = Buffer.from(composed.identity.staticKeyPair.publicKey);
@@ -1526,7 +1520,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
       deviceId: pairingRecord.deviceId,
-      rtcBin: DEFAULT_RTC_BIN,
     });
     cleanups.push(() => rtcClient.close('afterAll'));
 

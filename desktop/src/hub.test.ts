@@ -28,7 +28,7 @@ import {
   DesktopError,
   isChannelId,
   nodeInstance,
-  resolveRtcBin,
+  resolveNativeAddonBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -574,17 +574,17 @@ test('HubHost.restart cancels a pending crash-backoff retry without forking a du
   await host.stop();
 });
 
-test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority across platforms and degrades gracefully', () => {
-  const rtcEnvKey = `${ENV_PREFIX}RTC_BIN`;
-  const envPath = `/custom/${SLUG}-rtc`;
+test('resolveNativeAddonBin follows ENV -> hub sibling -> dev dist/native priority across platforms and degrades gracefully', () => {
+  const nativeEnvKey = `${ENV_PREFIX}NATIVE_ADDON`;
+  const envPath = `/custom/${SLUG}-native.node`;
   const macHubBin = `/Applications/App.app/Contents/Helpers/${SLUG}`;
-  const macSibling = `/Applications/App.app/Contents/Helpers/${SLUG}-rtc`;
-  const devPath = '/repo/dist/native/rtc-darwin-arm64';
+  const macSibling = `/Applications/App.app/Contents/Helpers/${SLUG}-native.node`;
+  const devPath = '/repo/dist/native/native-darwin-arm64.node';
 
   // 1. Explicit env var wins when present and existing.
   assert.equal(
-    resolveRtcBin({
-      env: { [rtcEnvKey]: `  ${envPath}  ` },
+    resolveNativeAddonBin({
+      env: { [nativeEnvKey]: `  ${envPath}  ` },
       hubBin: macHubBin,
       repoRoot: '/repo',
       isPackaged: false,
@@ -597,8 +597,8 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
 
   // 2. Missing or blank env var falls through to bundled sibling next to hub executable.
   assert.equal(
-    resolveRtcBin({
-      env: { [rtcEnvKey]: '/missing/rtc' },
+    resolveNativeAddonBin({
+      env: { [nativeEnvKey]: '/missing/native.node' },
       hubBin: macHubBin,
       repoRoot: '/repo',
       isPackaged: false,
@@ -609,23 +609,23 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
     macSibling,
   );
   assert.equal(
-    resolveRtcBin({
-      env: { [rtcEnvKey]: '   ' },
+    resolveNativeAddonBin({
+      env: { [nativeEnvKey]: '   ' },
       hubBin: `/opt/app/resources/bin/${SLUG}`,
       repoRoot: '/repo',
       isPackaged: true,
       platform: 'linux',
-      exists: (p) => p === `/opt/app/resources/bin/${SLUG}-rtc`,
+      exists: (p) => p === `/opt/app/resources/bin/${SLUG}-native.node`,
     }),
-    `/opt/app/resources/bin/${SLUG}-rtc`,
+    `/opt/app/resources/bin/${SLUG}-native.node`,
   );
 
-  // 3. Windows uses .exe extension and win32 path semantics.
+  // 3. Windows uses win32 path semantics with .node extension.
   const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${SLUG}.exe`;
-  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${SLUG}-rtc.exe`;
-  const winDev = 'C:\\repo\\dist\\native\\rtc-windows-amd64.exe';
+  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${SLUG}-native.node`;
+  const winDev = 'C:\\repo\\dist\\native\\native-windows-amd64.node';
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonBin({
       env: {},
       hubBin: winHubBin,
       repoRoot: 'C:\\repo',
@@ -637,7 +637,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
     winSibling,
   );
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonBin({
       env: {},
       hubBin: winHubBin,
       repoRoot: 'C:\\repo',
@@ -651,7 +651,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
 
   // 4. Dev fallback is used when unpackaged, but skipped when packaged.
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonBin({
       env: {},
       hubBin: macHubBin,
       repoRoot: '/repo',
@@ -663,7 +663,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
     devPath,
   );
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonBin({
       env: {},
       hubBin: macHubBin,
       repoRoot: '/repo',
@@ -677,7 +677,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
 
   // 5. Returns undefined cleanly when absent everywhere.
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonBin({
       env: {},
       hubBin: macHubBin,
       repoRoot: '/repo',
@@ -690,46 +690,31 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
   );
 });
 
-test('resolveRtcBin checks real regular files on disk and HubHost forwards optional rtcBin in HubStart', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hub-rtc-bin-'));
+test('resolveNativeAddonBin checks real regular files on disk', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-native-bin-'));
   try {
-    const binName = nativeDevFile('rtc');
-    const webrtcDir = join(dir, 'dist', 'native');
-    mkdirSync(webrtcDir, { recursive: true });
-    // A directory at the candidate path must not be mistaken for a binary.
+    const binName = nativeDevFile('native');
+    const nativeDir = join(dir, 'dist', 'native');
+    mkdirSync(nativeDir, { recursive: true });
     const fakeDirAsEnv = join(dir, 'not-a-file');
     mkdirSync(fakeDirAsEnv);
     assert.equal(
-      resolveRtcBin({
-        env: { [`${ENV_PREFIX}RTC_BIN`]: fakeDirAsEnv },
+      resolveNativeAddonBin({
+        env: { [`${ENV_PREFIX}NATIVE_ADDON`]: fakeDirAsEnv },
         repoRoot: dir,
         isPackaged: false,
       }),
       undefined,
     );
 
-    const rtcPath = join(webrtcDir, binName);
-    writeFileSync(rtcPath, '#!/bin/sh\n');
-    const resolved = resolveRtcBin({ env: {}, repoRoot: dir, isPackaged: false });
-    assert.equal(resolved, rtcPath);
+    const nativePath = join(nativeDir, binName);
+    writeFileSync(nativePath, 'placeholder');
+    const resolved = resolveNativeAddonBin({ env: {}, repoRoot: dir, isPackaged: false });
+    assert.equal(resolved, nativePath);
 
-    // HubHost forwards rtcBin in HubStart when found.
-    const withRtc = spawner(['ready']);
-    const startWithRtc: HubStart = { ...START, ...(resolved ? { rtcBin: resolved } : {}) };
-    const hostA = new HubHost({ spawner: withRtc.s, start: startWithRtc, lost: () => assert.fail('lost') });
-    await hostA.start();
-    assert.deepEqual(withRtc.children[0].got[0], { t: 'start', start: { ...START, rtcBin: rtcPath } });
-    await hostA.stop();
-
-    // HubHost starts cleanly without rtcBin when absent (graceful degradation).
-    const absent = resolveRtcBin({ env: {}, repoRoot: join(dir, 'empty'), isPackaged: false });
-    assert.equal(absent, undefined);
-    const withoutRtc = spawner(['ready']);
-    const startWithoutRtc: HubStart = { ...START, ...(absent ? { rtcBin: absent } : {}) };
-    const hostB = new HubHost({ spawner: withoutRtc.s, start: startWithoutRtc, lost: () => assert.fail('lost') });
-    await hostB.start();
-    assert.deepEqual(withoutRtc.children[0].got[0], { t: 'start', start: START });
-    await hostB.stop();
+    const host = new HubHost({ spawner: spawner(['ready']).s, start: START, lost: () => assert.fail('lost') });
+    await host.start();
+    await host.stop();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

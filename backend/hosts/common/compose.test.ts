@@ -253,7 +253,7 @@ describe('phoneNotifications', () => {
       // connection closes, and nobody is told that the agent left.
       devices.setPushRoute(phone.id, null);
       await waitFor('the connection closes', () => r.feature.existing('x')!.connection() === null);
-      expect(r.sim.openDetects()).toHaveLength(0);
+      await waitFor('the detect stream closes', () => r.sim.openDetects().length === 0);
       await new Promise((r) => setTimeout(r, 0));
       expect(r.ws).toHaveLength(2);
     } finally {

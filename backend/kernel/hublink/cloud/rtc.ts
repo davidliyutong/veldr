@@ -1,19 +1,16 @@
-// Lazy Go/Pion WebRTC answerer bridge: binary resolution, TURN refresh,
-// incoming SDP offer / ICE restart renegotiation, ICE buffering, and handoff
-// of opened `rtc` Transports straight into HublinkServer for Noise IK.
+// In-process Rust WebRTC answerer bridge: TURN refresh, incoming SDP offer /
+// ICE restart renegotiation, ICE buffering, and fused handoff straight into
+// HublinkServer (`str0m` -> Noise IK -> 3-lane L1 Mux in Rust memory).
+// Keeps `rtcHelper` injectable for deterministic unit tests (`cloud.test.ts`).
 import { buildIceServers } from '#shared/cloud/ice.ts';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { env as brandEnv } from '#shared/lib/brand.ts';
-import { nativeDevDir } from '#shared/lib/nativedev.ts';
-import { nativeDevFile } from '#shared/lib/nativefile.ts';
+import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { RtcHelperManager, type RtcSessionOptions, type RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
-import type { RtcIceCandidate, RtcIceServer } from '#shared/proto/hublink-transports/rtcProto.ts';
+import { getLoadedNativeAddonSync, resolveNativeAddonSync, type LoadNativeAddonOptions } from '#shared/native/index.ts';
+import type { FusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
+import type { RtcIceCandidate, RtcIceServer, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import { isLoopbackCloudUrl } from '../listen.ts';
 import { RemoteErrorCode } from '../remote-types.ts';
 import type { HublinkServer } from '../server.ts';
-import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import {
   MAX_PENDING_ICE,
   MAX_RTC_SESSIONS,
@@ -25,41 +22,10 @@ import {
   type TurnCredentials,
 } from './types.ts';
 
-/** Resolves the Go/Pion WebRTC helper binary (`<slug>-rtc[.exe]`) in priority order:
- * 1. Injected `rtcBin` option (the helper a compiled hub carries, or the desktop app's)
- * 2. `${ENV_PREFIX}RTC_BIN` environment variable
- * 3. `dist/native/rtc-<os>-<arch>[.exe]` (native/build.sh) of the repository, in a run from the
- *    sources only (nativeDevDir): never a directory of the working directory's
- */
-export function resolveRtcBinary(opts: {
-  readonly rtcBin?: string;
-  readonly env?: NodeJS.ProcessEnv;
-  /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
-  readonly devDir?: string | null;
-  readonly platform?: NodeJS.Platform;
-  readonly arch?: string;
-  readonly exists?: (path: string) => boolean;
-}): string | undefined {
-  const explicit = opts.rtcBin?.trim();
-  if (explicit) return explicit;
-  const fromEnv = opts.env?.[brandEnv('RTC_BIN')]?.trim();
-  if (fromEnv) return fromEnv;
-
-  const platform = opts.platform ?? process.platform;
-  const exists = opts.exists ?? existsSync;
-
-  const dev = nativeDevFile('rtc', platform, opts.arch ?? process.arch);
-  const devDir = opts.devDir === undefined ? nativeDevDir() : opts.devDir;
-  if (!dev || !devDir) return undefined;
-  const candidate = join(devDir, dev);
-  return exists(candidate) ? candidate : undefined;
-}
-
 /** How long a peer connection may stay `failed` (ICE lost the other side:
  * a phone that locked or left the network) before the bridge ends it, unless
- * an ICE restart brings it back meanwhile. The helper ends such a peer itself
- * after its own, shorter grace (native/rtc); this one covers a helper that
- * did not. */
+ * an ICE restart brings it back meanwhile. Rust `net-rtc` ends such a peer
+ * after its own, shorter grace; this timer also covers injected test mocks. */
 export const RTC_FAILED_GRACE_MS = 20_000;
 
 export interface CloudRtcBridgeDeps {
@@ -71,7 +37,7 @@ export interface CloudRtcBridgeDeps {
   readonly rtcOpenTimeoutMs: number;
   /** Default: RTC_FAILED_GRACE_MS. */
   readonly rtcFailedGraceMs?: number;
-  readonly rtcBin?: string;
+  readonly nativeAddonPath?: string;
   readonly env?: NodeJS.ProcessEnv;
   /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
   readonly devDir?: string | null;
@@ -88,8 +54,7 @@ export interface CloudRtcBridgeDeps {
 
 export class CloudRtcBridge {
   private readonly d: CloudRtcBridgeDeps;
-  private rtcHelper?: CloudRtcHelper;
-  private readonly rtcHelperInjected: boolean;
+  private readonly rtcHelper?: CloudRtcHelper;
   private lastTurn?: TurnCredentials;
   private readonly rtcPeers = new Map<string, ActiveRtcPeer>();
   /** The peers whose connection failed, each ended when its grace runs out. */
@@ -97,12 +62,7 @@ export class CloudRtcBridge {
 
   constructor(deps: CloudRtcBridgeDeps) {
     this.d = deps;
-    if (deps.rtcHelper) {
-      this.rtcHelper = deps.rtcHelper;
-      this.rtcHelperInjected = true;
-    } else {
-      this.rtcHelperInjected = false;
-    }
+    this.rtcHelper = deps.rtcHelper;
   }
 
   get activeSessionCount(): number {
@@ -110,7 +70,12 @@ export class CloudRtcBridge {
   }
 
   get isAvailable(): boolean {
-    return this.rtcHelperInjected || Boolean(this.resolveRtcBin());
+    if (this.rtcHelper) return true;
+    const addonOpts = this.addonResolveOpts();
+    if (!addonOpts.addonPath && !addonOpts.env && addonOpts.devDir === undefined && !addonOpts.platform && getLoadedNativeAddonSync()) {
+      return true;
+    }
+    return Boolean(resolveNativeAddonSync(addonOpts));
   }
 
   setLastTurn(turn: TurnCredentials): void {
@@ -125,12 +90,14 @@ export class CloudRtcBridge {
     if (this.rtcHelper) {
       await this.rtcHelper.setEnabled(false).catch(() => {});
     }
+    this.closeAll('remote_disabled');
   }
 
   async shutdownHelper(reason: string): Promise<void> {
     if (this.rtcHelper) {
       await this.rtcHelper.shutdown(reason).catch(() => {});
     }
+    this.closeAll(reason);
   }
 
   closeUnopened(reason: string): void {
@@ -169,12 +136,13 @@ export class CloudRtcBridge {
     const key = `${fromPeerId}\0${sessionId}`;
     const existing = this.rtcPeers.get(key);
     if (existing && !existing.closed) {
-      // In-process ICE restart / renegotiation on the existing L0 RtcTransport.
+      // In-process ICE restart / renegotiation on the existing peer (fused or L0).
       existing.opChain = existing.opChain.then(async () => {
-        if (existing.closed || !existing.transport) return;
+        const peer = existing.fused ?? existing.transport;
+        if (existing.closed || !peer) return;
         try {
-          await existing.transport.setRemoteDescription({ type: 'offer', sdp });
-          const ans = await existing.transport.createAnswer();
+          await peer.setRemoteDescription({ type: 'offer', sdp });
+          const ans = await peer.createAnswer();
           if (existing.closed) return;
           this.d.sendSignal({
             type: 'answer',
@@ -210,132 +178,209 @@ export class CloudRtcBridge {
     this.rtcPeers.set(key, entry);
     this.d.onStateChange();
 
-    const run = async () => {
-      let helper: CloudRtcHelper;
-      try {
-        helper = this.ensureRtcHelper();
-        if (!helper.isEnabled) await helper.setEnabled(true);
-      } catch (e) {
-        this.d.logger(`cloud rtc helper unavailable: ${(e as Error).message}`);
-        this.closePeer(entry, 'helper_unavailable');
-        return;
+    entry.opChain = this.rtcHelper
+      ? this.runInjectedOffer(entry, fromPeerId, sessionId, sdp)
+      : this.runFusedOffer(entry, fromPeerId, sessionId, sdp);
+  }
+
+  private async runFusedOffer(entry: ActiveRtcPeer, fromPeerId: string, sessionId: string, sdp: string): Promise<void> {
+    const iceServers = await this.resolveIceServers();
+    if (entry.closed || this.d.isClosed()) {
+      this.rtcPeers.delete(entry.key);
+      return;
+    }
+
+    const remote = entry.cloudDeviceId ? `cloud:${entry.cloudDeviceId}` : `cloud:${fromPeerId}`;
+    let fused: FusedRtcServer | null;
+    try {
+      fused = await this.d.hublink.openFusedRtc(
+        {
+          ...(iceServers.length > 0 ? { iceServers } : {}),
+          includeLoopback: isLoopbackCloudUrl(this.d.getCloudUrl()),
+        },
+        { remote, addonOpts: this.addonResolveOpts() },
+      );
+    } catch (e) {
+      this.d.logger(`cloud rtc openFusedRtc (${fromPeerId}): ${(e as Error).message}`);
+      this.d.setLastError(RemoteErrorCode.CloudRtcUnavailable);
+      this.closePeer(entry, 'rtc_open_failed');
+      return;
+    }
+
+    if (!fused) {
+      this.closePeer(entry, 'max_sessions');
+      return;
+    }
+    if (entry.closed || this.d.isClosed()) {
+      fused.close('cancelled');
+      this.rtcPeers.delete(entry.key);
+      return;
+    }
+
+    entry.fused = fused;
+    fused.onClose(() => {
+      this.clearTimers(entry);
+      if (this.rtcPeers.delete(entry.key)) {
+        entry.closed = true;
+        this.d.onStateChange();
       }
+    });
+    fused.onStateChange((st) => this.watchFailed(entry, st.connectionState));
+    fused.onError((err) => this.d.logger(`cloud rtc (${fromPeerId}, ${err.code}): ${err.message}`));
 
-      const iceServers = await this.resolveIceServers();
-      if (entry.closed || this.d.isClosed()) {
-        this.rtcPeers.delete(key);
-        return;
+    entry.openTimer = setTimeout(() => {
+      entry.openTimer = undefined;
+      if (!entry.closed && !entry.opened) {
+        this.d.logger(`cloud rtc open timeout (${fromPeerId})`);
+        this.closePeer(entry, 'rtc_open_timeout');
       }
+    }, this.d.rtcOpenTimeoutMs);
+    (entry.openTimer as { unref?: () => void }).unref?.();
 
-      const sessionOpts: RtcSessionOptions = {
-        role: 'answerer',
-        ...(iceServers.length > 0 ? { iceServers } : {}),
-        includeLoopback: isLoopbackCloudUrl(this.d.getCloudUrl()),
-      };
-
-      let transport: RtcTransport;
-      try {
-        transport = await helper.openSession(sessionOpts);
-      } catch (e) {
-        this.d.logger(`cloud rtc openSession (${fromPeerId}): ${(e as Error).message}`);
-        this.d.setLastError(RemoteErrorCode.CloudRtcUnavailable);
-        this.closePeer(entry, 'rtc_open_failed');
-        return;
+    fused.onOpen(() => {
+      if (entry.openTimer !== undefined) {
+        clearTimeout(entry.openTimer);
+        entry.openTimer = undefined;
       }
+      if (!entry.closed) entry.opened = true;
+    });
 
-      if (entry.closed || this.d.isClosed()) {
-        transport.close('cancelled');
-        this.rtcPeers.delete(key);
-        return;
-      }
+    await this.negotiateAnswer(entry, fused, fromPeerId, sessionId, sdp);
+  }
 
-      entry.transport = transport;
-      transport.onClose(() => {
-        this.clearFailed(key);
-        if (this.rtcPeers.delete(key)) {
-          entry.closed = true;
-          this.d.onStateChange();
-        }
-      });
-      transport.onStateChange((st) => this.watchFailed(entry, st.connectionState));
+  private async runInjectedOffer(entry: ActiveRtcPeer, fromPeerId: string, sessionId: string, sdp: string): Promise<void> {
+    const helper = this.rtcHelper!;
+    try {
+      if (!helper.isEnabled) await helper.setEnabled(true);
+    } catch (e) {
+      this.d.logger(`cloud rtc helper unavailable: ${(e as Error).message}`);
+      this.closePeer(entry, 'helper_unavailable');
+      return;
+    }
 
-      // Attach ICE listener BEFORE setRemoteDescription / createAnswer so zero candidates are lost,
-      // and hold early candidates until the SDP answer has been sent on the wire so the remote peer
-      // never receives trickle ICE ahead of the answer.
-      let answerSent = false;
-      const pendingOutgoingIce: RtcIceCandidate[] = [];
-      const emitOutgoingIce = (cand: RtcIceCandidate) => {
-        if (entry.closed || !cand.candidate) return;
-        this.d.sendSignal({
-          type: 'ice',
-          targetPeerId: fromPeerId,
-          sessionId,
-          candidate: cand.candidate,
-          sdpMid: cand.sdpMid ?? null,
-          sdpMLineIndex: cand.sdpMLineIndex ?? null,
-        });
-      };
-      transport.onIceCandidate((cand) => {
-        if (entry.closed || !cand.candidate) return;
-        if (!answerSent) {
-          if (pendingOutgoingIce.length < MAX_PENDING_ICE) pendingOutgoingIce.push(cand);
-          return;
-        }
-        emitOutgoingIce(cand);
-      });
+    const iceServers = await this.resolveIceServers();
+    if (entry.closed || this.d.isClosed()) {
+      this.rtcPeers.delete(entry.key);
+      return;
+    }
 
-      try {
-        await transport.setRemoteDescription({ type: 'offer', sdp });
-        if (entry.closed) return;
-        entry.remoteDescSet = true;
-        for (const cand of entry.pendingIce.splice(0)) {
-          transport.addIceCandidate(cand);
-        }
-        const answer = await transport.createAnswer();
-        if (entry.closed) return;
-        this.d.sendSignal({
-          type: 'answer',
-          targetPeerId: fromPeerId,
-          sessionId,
-          sdp: answer.sdp,
-        });
-        answerSent = true;
-        for (const cand of pendingOutgoingIce.splice(0)) {
-          emitOutgoingIce(cand);
-        }
-      } catch (e) {
-        this.d.logger(`cloud rtc handshake (${fromPeerId}): ${(e as Error).message}`);
-        this.closePeer(entry, 'sdp_failed');
-        return;
-      }
-
-      // Wait for all 3 ordered hublink DataChannels (`control`, `events`, `bulk`) to open,
-      // then hand the L0 `rtc` Transport directly to HublinkServer for Noise IK authentication.
-      void transport
-        .waitForOpen(this.d.rtcOpenTimeoutMs)
-        .then(() => {
-          if (entry.closed || this.d.isClosed()) return;
-          entry.opened = true;
-          const remote = entry.cloudDeviceId ? `cloud:${entry.cloudDeviceId}` : `cloud:${fromPeerId}`;
-          void this.d.hublink.acceptTransport(transport, { remote });
-        })
-        .catch((e) => {
-          if (!entry.closed) {
-            this.d.logger(`cloud rtc open timeout (${fromPeerId}): ${(e as Error).message}`);
-            this.closePeer(entry, 'rtc_open_timeout');
-          }
-        });
+    const sessionOpts: RtcSessionOptions = {
+      role: 'answerer',
+      ...(iceServers.length > 0 ? { iceServers } : {}),
+      includeLoopback: isLoopbackCloudUrl(this.d.getCloudUrl()),
     };
 
-    entry.opChain = run();
+    let transport: RtcTransport;
+    try {
+      transport = await helper.openSession(sessionOpts);
+    } catch (e) {
+      this.d.logger(`cloud rtc openSession (${fromPeerId}): ${(e as Error).message}`);
+      this.d.setLastError(RemoteErrorCode.CloudRtcUnavailable);
+      this.closePeer(entry, 'rtc_open_failed');
+      return;
+    }
+
+    if (entry.closed || this.d.isClosed()) {
+      transport.close('cancelled');
+      this.rtcPeers.delete(entry.key);
+      return;
+    }
+
+    entry.transport = transport;
+    transport.onClose(() => {
+      this.clearTimers(entry);
+      if (this.rtcPeers.delete(entry.key)) {
+        entry.closed = true;
+        this.d.onStateChange();
+      }
+    });
+    transport.onStateChange((st) => this.watchFailed(entry, st.connectionState));
+
+    const ok = await this.negotiateAnswer(entry, transport, fromPeerId, sessionId, sdp);
+    if (!ok) return;
+
+    void transport
+      .waitForOpen(this.d.rtcOpenTimeoutMs)
+      .then(() => {
+        if (entry.closed || this.d.isClosed()) return;
+        entry.opened = true;
+        const remote = entry.cloudDeviceId ? `cloud:${entry.cloudDeviceId}` : `cloud:${fromPeerId}`;
+        void this.d.hublink.acceptTransport(transport, { remote });
+      })
+      .catch((e) => {
+        if (!entry.closed) {
+          this.d.logger(`cloud rtc open timeout (${fromPeerId}): ${(e as Error).message}`);
+          this.closePeer(entry, 'rtc_open_timeout');
+        }
+      });
+  }
+
+  private async negotiateAnswer(
+    entry: ActiveRtcPeer,
+    peer: Pick<FusedRtcServer, 'onIceCandidate' | 'setRemoteDescription' | 'addIceCandidate' | 'createAnswer'>,
+    fromPeerId: string,
+    sessionId: string,
+    sdp: string,
+  ): Promise<boolean> {
+    // Attach ICE listener BEFORE setRemoteDescription / createAnswer so zero candidates are lost,
+    // and hold early candidates until the SDP answer has been sent on the wire so the remote peer
+    // never receives trickle ICE ahead of the answer.
+    let answerSent = false;
+    const pendingOutgoingIce: RtcIceCandidate[] = [];
+    const emitOutgoingIce = (cand: RtcIceCandidate) => {
+      if (entry.closed || !cand.candidate) return;
+      this.d.sendSignal({
+        type: 'ice',
+        targetPeerId: fromPeerId,
+        sessionId,
+        candidate: cand.candidate,
+        sdpMid: cand.sdpMid ?? null,
+        sdpMLineIndex: cand.sdpMLineIndex ?? null,
+      });
+    };
+    peer.onIceCandidate((cand) => {
+      if (entry.closed || !cand.candidate) return;
+      if (!answerSent) {
+        if (pendingOutgoingIce.length < MAX_PENDING_ICE) pendingOutgoingIce.push(cand);
+        return;
+      }
+      emitOutgoingIce(cand);
+    });
+
+    try {
+      await peer.setRemoteDescription({ type: 'offer', sdp });
+      if (entry.closed) return false;
+      entry.remoteDescSet = true;
+      for (const cand of entry.pendingIce.splice(0)) {
+        peer.addIceCandidate(cand);
+      }
+      const answer = await peer.createAnswer();
+      if (entry.closed) return false;
+      this.d.sendSignal({
+        type: 'answer',
+        targetPeerId: fromPeerId,
+        sessionId,
+        sdp: answer.sdp,
+      });
+      answerSent = true;
+      for (const cand of pendingOutgoingIce.splice(0)) {
+        emitOutgoingIce(cand);
+      }
+      return true;
+    } catch (e) {
+      this.d.logger(`cloud rtc handshake (${fromPeerId}): ${(e as Error).message}`);
+      this.closePeer(entry, 'sdp_failed');
+      return false;
+    }
   }
 
   handleIncomingIce(fromPeerId: string, sessionId: string, cand: RtcIceCandidate): void {
     const key = `${fromPeerId}\0${sessionId}`;
     const entry = this.rtcPeers.get(key);
     if (!entry || entry.closed) return;
-    if (entry.transport && entry.remoteDescSet) {
-      entry.transport.addIceCandidate(cand);
+    const peer = entry.fused ?? entry.transport;
+    if (peer && entry.remoteDescSet) {
+      peer.addIceCandidate(cand);
       return;
     }
     if (entry.pendingIce.length < MAX_PENDING_ICE) {
@@ -343,35 +388,16 @@ export class CloudRtcBridge {
     }
   }
 
-  private resolveRtcBin(): string | undefined {
-    return resolveRtcBinary({
-      rtcBin: this.d.rtcBin,
-      env: this.d.env ?? process.env,
-      devDir: this.d.devDir,
-      platform: this.d.platform ?? process.platform,
-    });
-  }
-
-  private ensureRtcHelper(): CloudRtcHelper {
-    if (this.rtcHelper) return this.rtcHelper;
-    const bin = this.resolveRtcBin();
-    if (!bin) {
-      this.d.setLastError(RemoteErrorCode.CloudRtcUnavailable);
-      this.d.onStateChange();
-      throw new Error('WebRTC transport helper binary is unavailable');
-    }
-    this.rtcHelper = new RtcHelperManager({
-      enabled: true,
-      binaryPath: bin,
-      maxSessions: MAX_RTC_SESSIONS,
-      onStderr: (line) => this.d.logger(`rtc-helper: ${line}`),
-      onError: (err, sid) => this.d.logger(`rtc-helper error (sid=${sid}, code=${err.code}): ${err.message}`),
-    });
-    return this.rtcHelper;
+  private addonResolveOpts(): LoadNativeAddonOptions {
+    return {
+      ...(this.d.nativeAddonPath ? { addonPath: this.d.nativeAddonPath } : {}),
+      ...(this.d.env ? { env: this.d.env } : {}),
+      ...(this.d.devDir !== undefined ? { devDir: this.d.devDir } : {}),
+      ...(this.d.platform ? { platform: this.d.platform } : {}),
+    };
   }
 
   private async resolveIceServers(): Promise<RtcIceServer[]> {
-    // Refresh TURN credentials if close to expiry (best-effort).
     const cloudUrl = this.d.getCloudUrl();
     const creds = this.d.getCreds();
     if (this.lastTurn && this.lastTurn.expiresAt <= this.d.now() + 30_000 && cloudUrl && creds) {
@@ -415,13 +441,22 @@ export class CloudRtcBridge {
     this.failedTimers.delete(key);
   }
 
+  private clearTimers(entry: ActiveRtcPeer): void {
+    this.clearFailed(entry.key);
+    if (entry.openTimer !== undefined) {
+      clearTimeout(entry.openTimer);
+      entry.openTimer = undefined;
+    }
+  }
+
   private closePeer(entry: ActiveRtcPeer, reason: string): void {
     if (entry.closed) return;
-    this.clearFailed(entry.key);
+    this.clearTimers(entry);
     entry.closed = true;
     entry.pendingIce.length = 0;
     const removed = this.rtcPeers.delete(entry.key);
     try {
+      entry.fused?.close(reason);
       entry.transport?.close(reason);
     } catch {
       // ignore close errors

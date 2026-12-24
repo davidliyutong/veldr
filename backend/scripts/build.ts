@@ -15,12 +15,11 @@
 // embedded in every hub executable so any hub can provision remote Linux
 // machines, and read directly by a Linux machine's carriedEncoder()). From
 // --native (dist/native, built by native/build.sh and checked against its
-// SHA256SUMS) it carries its platform's pty-holder (`pty-holder.gz`) and
-// standalone terminal core (`termcore.gz`), QUIC helper (`quic.gz`, for the
-// node's side of the QUIC transport and a headless hub's) and WebRTC helper
-// (rtc.gz, for a headless hub's Cloud connections), and a build for
-// Linux the GUI helper of its architecture (gui-helper.gz) and the GPU
-// selection library (gpupick.so).
+// SHA256SUMS) it carries its platform's pty-holder (`pty-holder.gz`),
+// standalone terminal core (`termcore.gz`), and core Rust N-API addon
+// (`native.node.gz` — in-process WebRTC, Hublink Noise IK + L1, QUIC, Yamux,
+// and byte splice), and a build for Linux carries the GUI helper of its
+// architecture (`gui-helper.gz`) and the GPU selection library (`gpupick.so`).
 //
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
@@ -94,12 +93,10 @@ entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
 if (key && o.native) {
   const sums = readNativeSums(o.native);
-  // musl builds get the static musl pty-holder and termcore; the Go helpers
-  // are static on Linux and serve both.
+  // musl builds get the musl pty-holder, termcore, and native.node addon.
   extra['pty-holder.gz'] = gzipSync(verified(o.native, nativeFile('pty-holder', key), sums), { level: 9 });
   extra['termcore.gz'] = gzipSync(verified(o.native, nativeFile('termcore', key), sums), { level: 9 });
-  extra['rtc.gz'] = gzipSync(verified(o.native, nativeFile('rtc', ownPlatform), sums), { level: 9 });
-  extra['quic.gz'] = gzipSync(verified(o.native, nativeFile('quic', ownPlatform), sums), { level: 9 });
+  extra['native.node.gz'] = gzipSync(verified(o.native, nativeFile('native', key), sums), { level: 9 });
   if (ownPlatform.startsWith('linux-')) {
     const arch = ownPlatform.slice('linux-'.length);
     extra['gui-helper.gz'] = gzipSync(verified(o.native, nativeFile('gui-helper', `linux-${arch}`), sums), { level: 9 });

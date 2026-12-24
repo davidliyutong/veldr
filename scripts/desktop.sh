@@ -158,32 +158,30 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     chmod 755 "$stage/bin/$slug"
   fi
 
-  # The WebRTC and QUIC transport helpers built from native/
-  # (native/build.sh), beside the hub as <slug>-rtc[.exe] and
-  # <slug>-quic[.exe], checked against SHA256SUMS of their directory
-  # (STAGE1_NATIVE, default dist/native). Installers need them; app and dev
-  # builds go on without (no Cloud WebRTC, no QUIC to machines).
+  # The core Rust N-API addon built from native/ (native/build.sh), staged
+  # beside the hub as <slug>-native.node and checked against SHA256SUMS of
+  # STAGE1_NATIVE (default dist/native). Installers need it; app and dev
+  # builds go on without (no WebRTC/QUIC/native Yamux fast path).
   case "$os" in
-    mac) native_plat="darwin-$cpu"; native_ext="" ;;
-    win) native_plat="windows-$cpu"; native_ext=".exe" ;;
-    *) native_plat="linux-$cpu"; native_ext="" ;;
+    mac) native_plat="darwin-$cpu" ;;
+    win) native_plat="windows-$cpu" ;;
+    *) native_plat="linux-$cpu" ;;
   esac
   native_dir=${STAGE1_NATIVE:-dist/native}
-  for helper in rtc quic; do
-    src="$native_dir/$helper-$native_plat$native_ext"
-    dst="$stage/bin/$slug-$helper$native_ext"
-    want=$(awk -v f="$helper-$native_plat$native_ext" '$2 == f {print $1}' "$native_dir/SHA256SUMS" 2>/dev/null || true)
-    if [[ -f "$src" && -n "$want" && "$(sha256_of "$src")" == "$want" ]]; then
-      echo "==> staging $helper helper from $src"
-      cp "$src" "$dst"
-      [[ "$os" == win ]] || chmod 755 "$dst"
-    elif [[ "$mode" == dist || -n "${STAGE1_NATIVE:-}" ]]; then
-      echo "$src is missing or not the one $native_dir/SHA256SUMS records; run native/build.sh release" >&2
-      exit 2
-    else
-      echo "warning: no $helper helper in $native_dir (run native/build.sh release $helper); the app goes without it" >&2
-    fi
-  done
+  native_file="native-$native_plat.node"
+  src="$native_dir/$native_file"
+  dst="$stage/bin/$slug-native.node"
+  want=$(awk -v f="$native_file" '$2 == f {print $1}' "$native_dir/SHA256SUMS" 2>/dev/null || true)
+  if [[ -f "$src" && -n "$want" && "$(sha256_of "$src")" == "$want" ]]; then
+    echo "==> staging native addon from $src"
+    cp "$src" "$dst"
+    [[ "$os" == win ]] || chmod 755 "$dst"
+  elif [[ "$mode" == dist || -n "${STAGE1_NATIVE:-}" ]]; then
+    echo "$src is missing or not the one $native_dir/SHA256SUMS records; run native/build.sh release" >&2
+    exit 2
+  else
+    echo "warning: no native addon in $native_dir (run native/build.sh release native); the app goes without it" >&2
+  fi
 
   # Hub-only local AI runtime (llama.cpp + sherpa-onnx workers).
   # Precedence (unless SKIP_AI_RUNTIME=1 and STAGE1_AI_RUNTIME is unset):
@@ -261,16 +259,16 @@ case "$mode" in
     hub_bin_var="${env_prefix}HUB_BIN"
     agent_dir_var="${env_prefix}AGENT_DIR"
     ai_runtime_var="${env_prefix}AI_RUNTIME_DIR"
-    rtc_bin_var="${env_prefix}RTC_BIN"
+    native_addon_var="${env_prefix}NATIVE_ADDON"
     hub_exe="$slug$([[ "$os" == win ]] && echo .exe || true)"
-    rtc_exe="$slug-rtc$([[ "$os" == win ]] && echo .exe || true)"
+    native_addon="$slug-native.node"
     export "${hub_bin_var}=${!hub_bin_var:-$PWD/$stage/bin/$hub_exe}"
     export "${agent_dir_var}=${!agent_dir_var:-$PWD/$stage/machines}"
     if [[ -d "$PWD/$stage/ai-runtime" ]]; then
       export "${ai_runtime_var}=${!ai_runtime_var:-$PWD/$stage/ai-runtime}"
     fi
-    if [[ -f "$PWD/$stage/bin/$rtc_exe" ]]; then
-      export "${rtc_bin_var}=${!rtc_bin_var:-$PWD/$stage/bin/$rtc_exe}"
+    if [[ -f "$PWD/$stage/bin/$native_addon" ]]; then
+      export "${native_addon_var}=${!native_addon_var:-$PWD/$stage/bin/$native_addon}"
     fi
     pnpm -C desktop start
     ;;

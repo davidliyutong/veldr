@@ -20,7 +20,7 @@ import {
   type HelloReply,
   type SessionMode,
 } from './hello';
-import { Multiplexer, type MuxOptions, type MuxStream } from './mux';
+import { Multiplexer, type MuxLike, type MuxOptions, type MuxStream } from './mux';
 import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, wrapEncryptedTransport, type NoiseHandshakeResult } from './noise';
 import { firstControl, isSinglePipe, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
@@ -84,9 +84,9 @@ export interface HublinkSession {
   /** 64-char hex vault verify key derived from the Noise handshake hash (PLAN.md §6.8). */
   readonly verifyKey?: string;
   /** Underlying L1 Multiplexer for streams, ping, goaway, and session messages. */
-  readonly mux: Multiplexer;
-  openStream: Multiplexer['openStream'];
-  ping: Multiplexer['ping'];
+  readonly mux: MuxLike;
+  openStream: MuxLike['openStream'];
+  ping: MuxLike['ping'];
   close(reason?: string): void;
 }
 

@@ -4,16 +4,26 @@ import type { Duplex } from 'node:stream';
 
 export type TransportKind = 'yamux' | 'quic';
 
+/** Native handle + any already-buffered bytes handed off for zero-copy
+ * Rust `net-splice` point-to-point raw byte relays. */
+export interface NativeSpliceHandoff {
+  readonly handle: number;
+  readonly initialReadBytes?: Buffer;
+}
+
 /** A bidirectional byte stream multiplexed over a StreamMux (Node Duplex with
  * standard half-close via end() and abort/reset via destroy()). */
 export interface MuxStream extends Duplex {
   /** Lets the peer send up to bytes unread on this stream, where the
    * multiplexer has per-stream windows (yamux); never shrinks them. */
   growWindow?(bytes: number): void;
+  /** Transfers ownership of the underlying native stream to `net-splice`,
+   * cancelling any in-flight JS read without dropping buffered bytes. */
+  takeNativeSpliceHandle?(): Promise<NativeSpliceHandoff | null>;
 }
 
 /** A stream multiplexer carrying hub↔agent streams (Yamux over SSH/unix, or
- * QUIC over the native/quic stdio helper). */
+ * in-process Rust QUIC via `native-addon`). */
 export interface StreamMux {
   readonly kind: TransportKind;
   readonly closed: boolean;

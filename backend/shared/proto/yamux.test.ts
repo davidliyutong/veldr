@@ -5,8 +5,9 @@ import { createServer, connect, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
-import { INITIAL_WINDOW, Session, Stream, closeStream } from './yamux.ts';
+import { INITIAL_WINDOW, NativeYamuxMux, Session, Stream, closeStream, createYamux } from './yamux.ts';
 import { end, Reader } from '#shared/lib/streamio.ts';
+import { resolveNativeAddonSync } from '#shared/native/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 
 // xorshift32: a pattern both ends compute.
@@ -661,6 +662,79 @@ describe('TypeScript to TypeScript', () => {
     } finally {
       sess.close();
       jest.useRealTimers();
+    }
+  });
+});
+
+const hasNativeYamux = Boolean(resolveNativeAddonSync());
+
+describe.skipIf(!hasNativeYamux)('in-process Rust NativeYamuxMux', () => {
+  test('bidirectional streams, 512 KiB transfers, growWindow, half-close, reset, ping, and TS interop', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yamux-rust-'));
+    const sock = join(dir, 's.sock');
+    const srv = createServer();
+    try {
+      await new Promise<void>((r) => srv.listen(sock, r));
+      const accepted = new Promise<Duplex>((r) => srv.once('connection', r));
+      const clientConn = connect(sock);
+      await new Promise<void>((r) => clientConn.once('connect', r));
+      const serverConn = await accepted;
+
+      const client = createYamux(clientConn, true, { keepAliveMs: 0 });
+      const server = createYamux(serverConn, false, { keepAliveMs: 0 });
+      expect(client).toBeInstanceOf(NativeYamuxMux);
+      expect(server).toBeInstanceOf(NativeYamuxMux);
+
+      const rtt = await client.ping!(5_000);
+      expect(rtt).toBeGreaterThanOrEqual(0);
+
+      const big = Buffer.concat([...pattern(512 * 1024, 42)]);
+      const serverEcho = (async () => {
+        const st = await server.accept();
+        st.growWindow?.(2 << 20);
+        const got = await readAll(st as unknown as Stream);
+        expect(got.equals(big)).toBe(true);
+        st.end(Buffer.from('rust-yamux-ok'));
+      })();
+
+      const cStream = await client.open();
+      cStream.growWindow?.(2 << 20);
+      await writeAll(cStream as unknown as Stream, [big]);
+      cStream.end();
+      expect((await readAll(cStream as unknown as Stream)).toString()).toBe('rust-yamux-ok');
+      await serverEcho;
+
+      // Wire parity: Rust NativeYamuxMux client <-> pure-TS Session server
+      const accepted2 = new Promise<Duplex>((r) => srv.once('connection', r));
+      const clientConn2 = connect(sock);
+      await new Promise<void>((r) => clientConn2.once('connect', r));
+      const serverConn2 = await accepted2;
+      const rustClient = new NativeYamuxMux(clientConn2, true, { keepAliveMs: 0 });
+      const tsServer = new Session(serverConn2, false, { keepAliveMs: 0 });
+      const tsEcho = (async () => {
+        const st = await tsServer.accept();
+        const got = await readAll(st);
+        st.end(Buffer.concat([Buffer.from('ts:'), got]));
+      })();
+      const s2 = await rustClient.open();
+      s2.end(Buffer.from('hello-interop'));
+      expect((await readAll(s2 as unknown as Stream)).toString()).toBe('ts:hello-interop');
+      await tsEcho;
+
+      // Splice handle handoff
+      const s3 = await rustClient.open();
+      const handoff = await s3.takeNativeSpliceHandle();
+      expect(handoff).not.toBeNull();
+      expect(handoff!.handle).toBeGreaterThan(0);
+      expect(await s3.takeNativeSpliceHandle()).toBeNull();
+
+      rustClient.close();
+      tsServer.close();
+      client.close();
+      server.close();
+    } finally {
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
