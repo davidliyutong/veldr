@@ -300,6 +300,9 @@ mod darwin {
         if pid <= 0 {
             return None;
         }
+        if max_fds == 0 {
+            return Some(Vec::new());
+        }
         let need =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
         if need <= 0 {
@@ -380,6 +383,11 @@ mod darwin {
             return None;
         }
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // XNU copies `KERN_PROCARGS2` from the top of the user stack, so passing
+        // a buffer smaller than the process's actual `size` yields NULs/stack
+        // tail instead of `exec_path` + `argv`. Fetch using kernel `size` (up to
+        // `DEFAULT_MAX_ENVIRON_BYTES`, retrying on `ENOMEM`), then enforce
+        // `max_bytes` on the parsed output.
         let mut size: usize = 0;
         if unsafe {
             libc::sysctl(
@@ -394,26 +402,38 @@ mod darwin {
         {
             return None;
         }
-        let n = size.min(max_bytes);
-        if n < 4 {
+        let mut fetch_cap = size.clamp(4, DEFAULT_MAX_ENVIRON_BYTES);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut out_size = 0usize;
+        let mut ok = false;
+        for _ in 0..3 {
+            buf.resize(fetch_cap, 0);
+            out_size = fetch_cap;
+            if unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    buf.as_mut_ptr().cast(),
+                    &mut out_size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } == 0
+            {
+                ok = true;
+                break;
+            }
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::ENOMEM) && fetch_cap < DEFAULT_MAX_ENVIRON_BYTES {
+                fetch_cap = fetch_cap.saturating_mul(2).min(DEFAULT_MAX_ENVIRON_BYTES);
+                continue;
+            }
             return None;
         }
-        let mut buf = vec![0u8; n];
-        let mut out_size = n;
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut out_size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
+        if !ok {
             return None;
         }
-        let b = &buf[..out_size.min(n)];
+        let b = &buf[..out_size.min(buf.len())];
         if b.len() < 4 {
             return None;
         }
@@ -439,9 +459,15 @@ mod darwin {
             i += 1;
         }
 
+        let mut used_bytes = 0usize;
         let mut argv = Vec::with_capacity((argc as usize).min(4096));
         for _ in 0..argc {
-            argv.push(next_str(&mut i)?);
+            let arg = next_str(&mut i)?;
+            used_bytes = used_bytes.saturating_add(arg.len() + 1);
+            if max_bytes > 0 && used_bytes > max_bytes && !argv.is_empty() {
+                break;
+            }
+            argv.push(arg);
         }
 
         let mut env = Vec::new();
@@ -457,6 +483,10 @@ mod darwin {
                         None => true,
                     };
                     if allowed {
+                        used_bytes = used_bytes.saturating_add(entry.len() + 1);
+                        if max_bytes > 0 && used_bytes > max_bytes {
+                            break;
+                        }
                         env.push((k.to_string(), entry[eq + 1..].to_string()));
                     }
                 }
@@ -1109,6 +1139,13 @@ mod tests {
 
         assert!(pgid_of(std::process::id() as i32).is_some());
         assert!(cwd_of(std::process::id() as i32, None).is_some());
+
+        // Regression test (#5): small max_bytes on macOS KERN_PROCARGS2 must
+        // still return argv, and open_files(pid, 0) must return Some([]).
+        let self_pid = std::process::id() as i32;
+        let argv_small = argv_of(self_pid, 4096, None).expect("argv_of with 4096 max_bytes");
+        assert!(!argv_small.is_empty());
+        assert_eq!(open_files_of(self_pid, 0, None), Some(Vec::new()));
 
         // Regression test (#7): small `max_procs` must still return results (not ENOMEM/0).
         let five = list_procs(None, 5);

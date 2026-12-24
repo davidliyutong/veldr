@@ -1,5 +1,6 @@
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { ensurePrivateDirSync } from '#shared/host/hostdirs.ts';
 import { currentNativePlatform, extractPluginNativeAddon, type VerifiedPluginNative } from '#shared/plugins/native.ts';
 import { pluginPaths } from '#shared/plugins/storage.ts';
 import { RpcPeer } from '../../../../packages/services/src/rpc.ts';
@@ -258,6 +259,7 @@ export class ExtensionHost {
       if (bin && spec) {
         const paths = pluginPaths(dirname(ctx.settings.path), info.id);
         if (paths) {
+          if (process.platform !== 'win32') ensurePrivateDirSync(paths.cachePath, 'plugin cache directory');
           const extracted = extractPluginNativeAddon(bin, join(paths.cachePath, 'native'), info.id, spec.integrity);
           native = { path: extracted.path, integrity: extracted.integrity, size: extracted.size };
         }

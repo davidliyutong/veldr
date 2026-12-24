@@ -1,6 +1,6 @@
 // Pure node:* replacement for #machine/agents/sqlworker.ts used only inside
 // the standalone ESM chat-host.mjs bundle: uses node:worker_threads instead
-// of browser-style Web Worker(Blob URL) so Node >= 22 and Bun >= 1.2 both work.
+// of browser-style Web Worker(Blob URL) so Node >= 22.13.0 and Bun >= 1.4.0 both work.
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { Files } from '#machine/agents/files.ts';

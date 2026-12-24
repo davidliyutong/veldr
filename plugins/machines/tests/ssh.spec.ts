@@ -57,7 +57,7 @@ async function pidOf(sshd: SSHMachine, re: RegExp): Promise<string[]> {
 /** A terminal of the node's own terminal core, the default: its pty-holder;
  * not the chat host's, the product's own hidden terminal, which the page
  * starts whenever the machine is ready. */
-const HOLDER = /\/pty-holder (?!.*\schat-host\s).*--sock /;
+const HOLDER = /\/pty-holder (?!.*(?:\schat-host\s|\/chat-host\.mjs\s)).*--sock /;
 
 test('an SSH machine added from the sidebar runs terminals and shows its files', async ({ app, instance, sshd }) => {
   // The sidebar head's Add Machine opens its dialog, which offers the alias

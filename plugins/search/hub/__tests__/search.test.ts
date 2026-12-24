@@ -99,7 +99,7 @@ async function withMachine(reply: (params: Record<string, unknown>) => Reply, o:
 
 test('through the machine', async () => {
   const result = {
-    engine: 'rg',
+    engine: 'native',
     dir: '/home/u/p',
     files: [{ path: 'a.go', matches: [{ line: 1, col: 2, preview: 'xab', ranges: [[1, 2]] }] }],
     matchCount: 1,
@@ -134,7 +134,7 @@ test('through the machine', async () => {
 test('ranges are a list', () => {
   const match = { line: 1, col: 1, preview: 'x', ranges: null };
   const r = searchProtocol.actions.search.result.parse({
-    engine: 'rg',
+    engine: 'native',
     dir: '/',
     files: [{ path: 'a', matches: [match] }],
     matchCount: 1,
@@ -171,7 +171,7 @@ test.skipIf(process.platform === 'win32')('the hub state directory', async () =>
   const answer = (p: Record<string, unknown>) => {
     const rel = String(p.dir).replace(/^~\/?/, '');
     const files = found.filter((f) => !rel || f.startsWith(`${rel}/`)).map((f) => hit(rel ? f.slice(rel.length + 1) : f));
-    return { engine: 'rg', dir: join(home, rel), files, matchCount: files.length };
+    return { engine: 'native', dir: join(home, rel), files, matchCount: files.length };
   };
 
   const calls: Array<Record<string, unknown>> = [];
@@ -232,7 +232,7 @@ test.skipIf(process.platform === 'win32')('a state directory of any name', async
       try {
         const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
         calls.push(params);
-        await writeLine(conn.stream, { ok: true, plugin: { engine: 'rg', dir: home, files: [], matchCount: 0 } });
+        await writeLine(conn.stream, { ok: true, plugin: { engine: 'native', dir: home, files: [], matchCount: 0 } });
       } finally {
         conn.reader.release();
         closeStream(conn.stream);
@@ -273,7 +273,7 @@ for (const change of ['disable', 'unrelated'] as const) {
   test('live search rechecks its original scope on ' + change, async () => {
     const gate = Promise.withResolvers<void>();
     const { tc, calls, closed } = await withMachine(
-      () => ({ ok: true, plugin: { dir: '/project', engine: 'builtin', files: [], matchCount: 0 } }),
+      () => ({ ok: true, plugin: { dir: '/project', engine: 'native', files: [], matchCount: 0 } }),
       { wait: gate.promise },
     );
     const result = tc.request('POST', '/api/m/x/p/search/search', { body: JSON.stringify({ dir: '/project', query: 'abc' }) });

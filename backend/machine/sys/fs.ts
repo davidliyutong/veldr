@@ -36,7 +36,7 @@ export function openNoLinks(path: string, flags: number, mode = 0o666): number {
  * with O_NOFOLLOW and verifies `/proc/self/fd/<fd>` equals `path`. */
 export async function openNoLinksAsync(path: string, flags: number, mode = 0o666): Promise<FileHandle> {
   if (darwin) return open(path, (flags & ~constants.O_NOFOLLOW) | O_NOFOLLOW_ANY, mode);
-  const fh = await open(path, flags, mode);
+  const fh = await open(path, linux ? flags | constants.O_NOFOLLOW : flags, mode);
   if (!linux) return fh;
   let real: string;
   try {

@@ -18,7 +18,14 @@ vi.mock('@host/treeRow', async (orig) => {
   return {
     ...mod,
     TreeRow: (props: ComponentProps<typeof Orig>) =>
-      createElement(Profiler, { id: `treerow:${props.title ?? props.label}`, onRender: (id) => bump(id) }, createElement(Orig, props)),
+      createElement(
+        Profiler,
+        {
+          id: `treerow:${props.title ?? props.label}`,
+          onRender: (id) => bump(id),
+        },
+        createElement(Orig, props),
+      ),
   };
 });
 
@@ -77,7 +84,13 @@ describe('P4 React Compiler pilot (SearchPanel)', () => {
         result: {
           m: 'm',
           key: 'match:/home/u',
-          data: { dir: '/home/u', engine: 'rg', matchCount: 9, truncated: false, files },
+          data: {
+            dir: '/home/u',
+            engine: 'native',
+            matchCount: 9,
+            truncated: false,
+            files,
+          },
         },
       });
 

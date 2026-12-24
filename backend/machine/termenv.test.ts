@@ -49,6 +49,7 @@ describe('ephemeral terminal environment staging', () => {
     expect(first).toEqual({
       ok: true,
       env: { SECRET_KEY: 's3cr3t-one-shot' },
+      hostDir: r.dirs.host,
       argv: ['/bin/sh', '-c', 'true'],
     });
     const second = await takeFromSock(sock, token);
@@ -68,7 +69,7 @@ describe('ephemeral terminal environment staging', () => {
     const body = Buffer.from(JSON.stringify({ env: { BIG_SECRET: bigVal }, line: 'echo ok' }));
     const big = await r.session.request({ op: Op.TermEnv, action: 'stage', params_length: body.length }, { body });
     const gotBig = await takeFromSock(sock, big.termenv!.token);
-    expect(gotBig).toEqual({ ok: true, env: { BIG_SECRET: bigVal }, line: 'echo ok' });
+    expect(gotBig).toEqual({ ok: true, env: { BIG_SECRET: bigVal }, hostDir: r.dirs.host, line: 'echo ok' });
   });
 
   test('refuses connections from another uid without consuming staged secrets', async () => {
@@ -85,7 +86,7 @@ describe('ephemeral terminal environment staging', () => {
     // Wrong UID is rejected and token remains intact for legitimate caller.
     await expect(takeFromSock(sock, token)).rejects.toThrow();
     uid = process.getuid?.() ?? 0;
-    expect(await takeFromSock(sock, token)).toEqual({ ok: true, env: { SECRET_KEY: 'keep-safe' } });
+    expect(await takeFromSock(sock, token)).toEqual({ ok: true, env: { SECRET_KEY: 'keep-safe' }, hostDir: r.dirs.host });
   });
 
   extended('expires stale staged tokens after ttlMs', async () => {

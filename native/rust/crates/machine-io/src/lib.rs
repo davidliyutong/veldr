@@ -20,10 +20,11 @@ pub use du::{
     DEFAULT_DU_TIMEOUT_MS,
 };
 pub use prefix::{
-    advance_file_prefix_fd, compute_file_prefix_fd, mutable_file_stamp, sample_offsets,
-    verify_file_prefix_fd, verify_file_prefix_path, FileBytesBatch, FileChunkBatch, FileLineBatch,
-    FileLineReader, FileLineReaderOptions, GzLineReader, PrefixHasher, PrefixOptions, PrefixProof,
-    PrefixVerifyResult, MAX_FULL_PREFIX_BYTES, MAX_LINE_BYTES, SAMPLE_ANCHORS, SAMPLE_WINDOW_BYTES,
+    advance_file_prefix_fd, compute_file_prefix_fd, dup_fd_cloexec, mutable_file_stamp,
+    sample_offsets, verify_file_prefix_fd, verify_file_prefix_path, FileBytesBatch, FileChunkBatch,
+    FileLineBatch, FileLineReader, FileLineReaderOptions, GzLineReader, OwnedDupFd, PrefixHasher,
+    PrefixOptions, PrefixProof, PrefixVerifyResult, MAX_FULL_PREFIX_BYTES, MAX_LINE_BYTES,
+    SAMPLE_ANCHORS, SAMPLE_WINDOW_BYTES,
 };
 pub use sqlite::{
     sqlite_fingerprint, sqlite_read_only_query, SqlParam, SqlQueryBatch, SqlReadOnlyOptions,

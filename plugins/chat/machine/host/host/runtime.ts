@@ -8,6 +8,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -221,6 +222,7 @@ export function fitBytes(evs: chat.Event[], max: number): chat.Event[] {
 const START_LOCK_FILE = '.chat-start.lock';
 const START_LOCK_RECLAIM_DIR = '.chat-start.lock.reclaim';
 const START_LOCK_STALE_MS = 15_000;
+const START_LOCK_RECLAIM_STALE_MS = 2_000;
 const START_LOCK_EMPTY_GRACE_MS = 2_000;
 
 interface HeldStartLock {
@@ -255,12 +257,18 @@ function reclaimStaleStartLock(run: string, lockPath: string, observed: HeldStar
     mkdirSync(reclaimDir, 0o700);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return;
-    // Reclaim an abandoned reclaim mutex dir left by a crashed starter.
+    // Reclaim an abandoned reclaim mutex dir left by a crashed starter:
+    // rename atomically first so two concurrent reclaimers cannot remove a
+    // freshly created reclaimDir owned by another starter.
     try {
       const rst = lstatSync(reclaimDir);
-      if (Date.now() - rst.mtimeMs > START_LOCK_STALE_MS) rmSync(reclaimDir, { recursive: true, force: true });
+      if (Date.now() - rst.mtimeMs > START_LOCK_RECLAIM_STALE_MS) {
+        const gone = `${reclaimDir}.gone.${process.pid}.${randomBytes(4).toString('hex')}`;
+        renameSync(reclaimDir, gone);
+        rmSync(gone, { recursive: true, force: true });
+      }
     } catch {
-      // raced
+      // raced or already reclaimed
     }
     return;
   }

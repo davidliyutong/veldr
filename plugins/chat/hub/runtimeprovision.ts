@@ -5,7 +5,7 @@
 //
 // Resolution flow before starting a machine's chat host:
 //   1. Ask the machine's `chat.runtime` action (with `url` when online):
-//      - If the machine already has Tier 1 (`node >= 22` or `bun >= 1.2`) or
+//      - If the machine already has Tier 1 (`node >= 22.13.0` or `bun >= 1.4.0`) or
 //        an installed verified Tier 2 runtime, returns immediately.
 //      - If online, the machine downloads & verifies the pinned archive itself.
 //   2. If the machine could not download (or the Hub is `--offline`), the Hub
@@ -191,6 +191,17 @@ export class RuntimeProvision {
     const targetArt = rel.artifacts[targetPlat];
     if (!targetArt) return false;
     const targetPin = makeWirePin(targetPlat, targetArt);
+    if (targetPlat !== platform) {
+      const targetUrl = !this.o.offline ? jsRuntimeUrlOf(targetArt, rel) : undefined;
+      const retry = await this.o.transport.call(
+        m,
+        chatProtocol,
+        'runtime',
+        { ...(targetUrl ? { url: targetUrl } : {}), pin: targetPin },
+        { signal, timeoutMs: this.o.machineMs },
+      );
+      if (retry.ready) return true;
+    }
 
     const archive = await this.archive(rel, targetPlat, targetArt, signal);
     await this.upload(m, archive.bytes, targetPin, signal);

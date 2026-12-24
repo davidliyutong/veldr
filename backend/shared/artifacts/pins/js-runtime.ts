@@ -160,7 +160,7 @@ export function parseRuntimeVersionOutput(kind: 'node' | 'bun', output: string):
   return semver.valid(m[1]!) ? m[1]! : null;
 }
 
-/** Whether a parsed runtime version meets the minimum floor (`node >= 22.0.0`, `bun >= 1.2.0`). */
+/** Whether a parsed runtime version meets the minimum floor (`node >= 22.13.0`, `bun >= 1.4.0`). */
 export function isQualifiedRuntimeVersion(kind: 'node' | 'bun', version: string): boolean {
   const clean = semver.valid(version);
   if (!clean) return false;

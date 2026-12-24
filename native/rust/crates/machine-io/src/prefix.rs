@@ -31,6 +31,46 @@ const GZ_READ_CHUNK: usize = 256 << 10;
 const DEFAULT_BATCH_LINES: usize = 512;
 const DEFAULT_BATCH_BYTES: usize = 4 << 20;
 
+/// Owned duplicated file descriptor closed on Drop so async `spawn_blocking`
+/// prefix tasks never `pread` a descriptor closed/reused concurrently by JS.
+pub struct OwnedDupFd(i32);
+
+impl OwnedDupFd {
+    pub fn as_raw_fd(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for OwnedDupFd {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+            self.0 = -1;
+        }
+    }
+}
+
+/// Duplicates `fd` with `O_CLOEXEC` (Unix `F_DUPFD_CLOEXEC`), rejecting negative
+/// descriptors with `EBADF`.
+pub fn dup_fd_cloexec(fd: i32) -> Result<OwnedDupFd, SysError> {
+    #[cfg(unix)]
+    {
+        if fd < 0 {
+            return Err(SysError::from_errno(libc::EBADF, "fcntl", None));
+        }
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(SysError::last_os_error("fcntl", None));
+        }
+        Ok(OwnedDupFd(dup))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(OwnedDupFd(fd))
+    }
+}
+
 /// Cryptographic proof of consumed prefix `[0, off)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrefixProof {

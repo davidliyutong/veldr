@@ -1,5 +1,5 @@
 // Pure node:* replacement for #machine/sys/fs.ts used only inside the
-// standalone ESM chat-host.mjs bundle (compatible with Node >= 22 and Bun >= 1.2).
+// standalone ESM chat-host.mjs bundle (compatible with Node >= 22.13.0 and Bun >= 1.4.0).
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readlinkSync, renameSync, rmSync } from 'node:fs';
 import { open, readlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,6 +10,19 @@ export const AT_REMOVEDIR = linux ? 0x200 : 0x80;
 const O_NOFOLLOW_ANY = 0x20000000;
 
 export const linkGuard = { refusedEverywhere: linux || darwin };
+
+function wrapHandleForLockRelease(fh: FileHandle): FileHandle {
+  const fd = fh.fd;
+  const origClose = fh.close.bind(fh);
+  fh.close = async () => {
+    try {
+      return await origClose();
+    } finally {
+      unlock(fd);
+    }
+  };
+  return fh;
+}
 
 export function openNoLinks(path: string, flags: number, mode = 0o666): number {
   if (darwin) {
@@ -39,26 +52,26 @@ export function openNoLinks(path: string, flags: number, mode = 0o666): number {
 export async function openNoLinksAsync(path: string, flags: number, mode = 0o666): Promise<FileHandle> {
   if (darwin) {
     try {
-      return await open(path, (flags & ~constants.O_NOFOLLOW) | O_NOFOLLOW_ANY, mode);
+      return wrapHandleForLockRelease(await open(path, (flags & ~constants.O_NOFOLLOW) | O_NOFOLLOW_ANY, mode));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EINVAL') throw e;
       linkGuard.refusedEverywhere = false;
-      return open(path, flags, mode);
+      return wrapHandleForLockRelease(await open(path, flags, mode));
     }
   }
-  const fh = await open(path, flags, mode);
-  if (!linux) return fh;
+  const fh = await open(path, linux ? flags | constants.O_NOFOLLOW : flags, mode);
+  if (!linux) return wrapHandleForLockRelease(fh);
   let real: string;
   try {
     real = await readlink(`/proc/self/fd/${fh.fd}`);
   } catch {
-    return fh;
+    return wrapHandleForLockRelease(fh);
   }
   if (real !== path) {
     await fh.close().catch(() => {});
     throw new SysError(E('ELOOP'), 'open', path);
   }
-  return fh;
+  return wrapHandleForLockRelease(fh);
 }
 
 async function procMissing(): Promise<boolean> {
@@ -74,7 +87,7 @@ export async function openAtAsync(dir: FileHandle, dirPath: string, name: string
   if (name === '' || name === '.' || name === '..' || name.includes('/')) throw new SysError(E('EINVAL'), 'open', name);
   if (linux) {
     try {
-      return await open(`/proc/self/fd/${dir.fd}/${name}`, flags | constants.O_NOFOLLOW);
+      return wrapHandleForLockRelease(await open(`/proc/self/fd/${dir.fd}/${name}`, flags | constants.O_NOFOLLOW));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || (await procMissing())) return openNoLinksAsync(join(dirPath, name), flags);
       throw e;
@@ -120,13 +133,31 @@ const heldByFd = new Map<number, string>();
 const heldKeys = new Set<string>();
 
 export function tryLock(fd: number, _mode: 'shared' | 'exclusive' = 'exclusive'): boolean {
-  if (heldByFd.has(fd)) return true;
   let key: string;
   try {
     const st = fstatSync(fd, { bigint: true });
     key = `${st.dev}:${st.ino}`;
   } catch {
     return false;
+  }
+  // Prune stale entries for closed or OS-reused numeric descriptors before checking.
+  for (const [otherFd, otherKey] of [...heldByFd]) {
+    if (otherFd === fd) {
+      if (otherKey === key) return true;
+      heldByFd.delete(otherFd);
+      heldKeys.delete(otherKey);
+      continue;
+    }
+    try {
+      const ost = fstatSync(otherFd, { bigint: true });
+      if (`${ost.dev}:${ost.ino}` !== otherKey) {
+        heldByFd.delete(otherFd);
+        heldKeys.delete(otherKey);
+      }
+    } catch {
+      heldByFd.delete(otherFd);
+      heldKeys.delete(otherKey);
+    }
   }
   if (heldKeys.has(key)) return false;
   heldKeys.add(key);

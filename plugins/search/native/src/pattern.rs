@@ -1,10 +1,17 @@
 // Query regex compilation (linear-time ripgrep/Rust regex semantics with
-// native single-line `\n` exclusion and Unicode UAX #18 whole-word boundaries)
-// and VS Code-style include/exclude glob compilation.
-use grep_matcher::{LineTerminator, Match, Matcher as GrepMatcher, NoCaptures, NoError};
+// native single-line `\n` exclusion, nullable-regex non-empty HIR rewrite,
+// and Unicode UAX #18 whole-word boundaries) and VS Code-style include/exclude
+// glob compilation.
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use grep_matcher::{LineTerminator, Match, Matcher as GrepMatcher, NoCaptures};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use regex::bytes::RegexBuilder as BytesRegexBuilder;
 use regex::Regex;
+use regex_syntax::hir::{Capture, Hir, HirKind, Repetition};
+use regex_syntax::ParserBuilder as HirParserBuilder;
 
 use crate::excerpt::decode_rune;
 
@@ -14,13 +21,193 @@ pub const VCS_DIRS: &[&str] = &[".git", ".hg", ".svn", ".bzr", ".jj", "CVS"];
 /// Non-VCS folders skipped by default unless `noIgnore` is true.
 pub const DEFAULT_IGNORED_DIRS: &[&str] = &["node_modules"];
 
-/// Compiled query matcher implementing `grep_matcher::Matcher` on top of
-/// `grep-regex` (`line_terminator(Some(b'\n'))`), guaranteeing strictly linear
-/// SIMD-prefiltered matching that never crosses `\n` while skipping zero-length
-/// matches.
+/// Maximum HIR nodes synthesized when rewriting a nullable regex to its exact
+/// non-empty language `L(R) \ {ε}` (prevents compile-time blowup on nested
+/// pathological patterns; fallback remains bounded by `MatchAbort`).
+const NON_EMPTY_HIR_BUDGET: usize = 256;
+
+/// Abort reason propagated synchronously out of `grep_matcher::Matcher::find_at`
+/// and `QueryMatcher::line_matches_bounded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchAbort {
+    Cancelled,
+    TimedOut,
+}
+
+impl fmt::Display for MatchAbort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("search cancelled"),
+            Self::TimedOut => f.write_str("search timed out"),
+        }
+    }
+}
+
+fn spend_budget(budget: &mut usize) -> Result<(), ()> {
+    if *budget == 0 {
+        return Err(());
+    }
+    *budget -= 1;
+    Ok(())
+}
+
+/// Extracts the zero-width language `L(H) ∩ {ε}` (preserving lookaround
+/// assertions such as `\b{start-half}` while dropping byte-consuming subtrees).
+fn empty_only_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
+    spend_budget(budget)?;
+    if hir.properties().minimum_len() != Some(0) {
+        return Ok(None);
+    }
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => Ok(Some(hir.clone())),
+        HirKind::Literal(lit) => Ok(if lit.0.is_empty() {
+            Some(Hir::empty())
+        } else {
+            None
+        }),
+        HirKind::Class(_) => Ok(None),
+        HirKind::Capture(cap) => Ok(empty_only_hir(&cap.sub, budget)?),
+        HirKind::Repetition(rep) => {
+            if rep.min == 0 {
+                Ok(Some(Hir::empty()))
+            } else {
+                empty_only_hir(&rep.sub, budget)
+            }
+        }
+        HirKind::Concat(subs) => {
+            let mut parts = Vec::new();
+            for sub in subs {
+                let Some(e) = empty_only_hir(sub, budget)? else {
+                    return Ok(None);
+                };
+                if !matches!(e.kind(), HirKind::Empty) {
+                    parts.push(e);
+                }
+            }
+            Ok(Some(if parts.is_empty() {
+                Hir::empty()
+            } else {
+                Hir::concat(parts)
+            }))
+        }
+        HirKind::Alternation(subs) => {
+            let mut branches = Vec::new();
+            for sub in subs {
+                if let Some(e) = empty_only_hir(sub, budget)? {
+                    let is_unconditional_empty = matches!(e.kind(), HirKind::Empty);
+                    branches.push(e);
+                    if is_unconditional_empty {
+                        break;
+                    }
+                }
+            }
+            Ok(if branches.is_empty() {
+                None
+            } else {
+                Some(Hir::alternation(branches))
+            })
+        }
+    }
+}
+
+/// Rewrites a nullable regex HIR into its exact non-empty language `L(H) \ {ε}`
+/// with `minimum_len() >= 1`, eliminating quadratic zero-length rescanning on
+/// patterns like `a+c|`, `a+c|\B`, `a+c|a{0}`, `(?:a+c)?b?`, and `a*`.
+fn non_empty_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
+    spend_budget(budget)?;
+    match hir.properties().minimum_len() {
+        None => return Ok(None),
+        Some(min) if min >= 1 => return Ok(Some(hir.clone())),
+        Some(_) => {}
+    }
+
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => Ok(None),
+        HirKind::Literal(lit) => Ok(if lit.0.is_empty() {
+            None
+        } else {
+            Some(hir.clone())
+        }),
+        HirKind::Class(_) => Ok(Some(hir.clone())),
+        HirKind::Capture(cap) => Ok(non_empty_hir(&cap.sub, budget)?.map(|sub| {
+            Hir::capture(Capture {
+                index: cap.index,
+                name: cap.name.clone(),
+                sub: Box::new(sub),
+            })
+        })),
+        HirKind::Repetition(rep) => {
+            if rep.max == Some(0) {
+                return Ok(None);
+            }
+            let Some(ne_sub) = non_empty_hir(&rep.sub, budget)? else {
+                return Ok(None);
+            };
+            if rep.min == 0 && rep.max == Some(1) {
+                return Ok(Some(ne_sub));
+            }
+            let rest = Hir::repetition(Repetition {
+                min: rep.min.saturating_sub(1),
+                max: rep.max.map(|m| m.saturating_sub(1)),
+                greedy: rep.greedy,
+                sub: rep.sub.clone(),
+            });
+            Ok(Some(Hir::concat(vec![ne_sub, rest])))
+        }
+        HirKind::Alternation(subs) => {
+            let mut branches = Vec::new();
+            for sub in subs {
+                let unconditional_empty = sub.properties().maximum_len() == Some(0)
+                    && sub.properties().look_set().is_empty();
+                if let Some(ne) = non_empty_hir(sub, budget)? {
+                    branches.push(ne);
+                }
+                if unconditional_empty {
+                    // Leftmost-first: an unconditional empty branch shadows later branches.
+                    break;
+                }
+            }
+            Ok(if branches.is_empty() {
+                None
+            } else {
+                Some(Hir::alternation(branches))
+            })
+        }
+        HirKind::Concat(subs) => {
+            let mut branches = Vec::new();
+            let mut prefix_empty: Vec<Hir> = Vec::new();
+            for (i, sub) in subs.iter().enumerate() {
+                if let Some(ne) = non_empty_hir(sub, budget)? {
+                    let mut parts =
+                        Vec::with_capacity(prefix_empty.len() + 1 + (subs.len() - i - 1));
+                    parts.extend(prefix_empty.iter().cloned());
+                    parts.push(ne);
+                    parts.extend(subs[i + 1..].iter().cloned());
+                    branches.push(Hir::concat(parts));
+                }
+                let Some(e) = empty_only_hir(sub, budget)? else {
+                    break;
+                };
+                if !matches!(e.kind(), HirKind::Empty) {
+                    prefix_empty.push(e);
+                }
+            }
+            Ok(if branches.is_empty() {
+                None
+            } else {
+                Some(Hir::alternation(branches))
+            })
+        }
+    }
+}
+
+/// Compiled query matcher on top of `grep-regex` (`line_terminator(Some(b'\n'))`),
+/// guaranteeing strictly linear SIMD-prefiltered matching that never crosses `\n`
+/// and skips zero-length matches.
 #[derive(Clone)]
 pub struct QueryMatcher {
-    inner: RegexMatcher,
+    inner: Option<RegexMatcher>,
+    guaranteed_non_empty: bool,
 }
 
 impl QueryMatcher {
@@ -56,32 +243,139 @@ impl QueryMatcher {
         } else {
             regex::escape(query)
         };
+        // Validate standalone pattern against grep-regex (including line terminator).
         let standalone = Self::build_matcher(&expr, case_sensitive)?;
 
-        if !whole_word {
-            return Ok(Self { inner: standalone });
+        let final_expr = if !whole_word {
+            expr
+        } else {
+            // Ripgrep 14+ zero-width half-word assertions in Unicode UAX #18 mode
+            // (`\b{start-half}` / `\b{end-half}`): a match stands as a whole word
+            // iff neither the preceding nor following code point is a Unicode `\w`
+            // character. Handles symbol-only queries (`++` in `a+++`), adjacent
+            // separator-delimited words (`a,a,a`), combining marks (`cafe\u0301`),
+            // CJK punctuation, emoji, and regex alternations (`foo|foobar`).
+            format!(r"(?u:\b{{start-half}})(?:{expr})(?u:\b{{end-half}})")
+        };
+
+        // Inspect HIR to check whether the regex can match the empty string.
+        // Non-nullable regexes need zero retry loop; nullable regexes are
+        // rewritten to their exact non-empty language `L(R) \ {ε}` when within
+        // budget so zero-length alternatives cannot trigger O(N²) rescanning.
+        if let Ok(hir) = HirParserBuilder::new()
+            .case_insensitive(!case_sensitive)
+            .unicode(true)
+            .multi_line(true)
+            .crlf(true)
+            .utf8(false)
+            .build()
+            .parse(&final_expr)
+        {
+            match hir.properties().minimum_len() {
+                None => {
+                    return Ok(Self {
+                        inner: None,
+                        guaranteed_non_empty: true,
+                    });
+                }
+                Some(min) if min >= 1 => {
+                    let inner = if whole_word {
+                        Self::build_matcher(&final_expr, case_sensitive)?
+                    } else {
+                        standalone
+                    };
+                    return Ok(Self {
+                        inner: Some(inner),
+                        guaranteed_non_empty: true,
+                    });
+                }
+                Some(_) => {
+                    let mut budget = NON_EMPTY_HIR_BUDGET;
+                    match non_empty_hir(&hir, &mut budget) {
+                        Ok(None) => {
+                            return Ok(Self {
+                                inner: None,
+                                guaranteed_non_empty: true,
+                            });
+                        }
+                        Ok(Some(rewritten))
+                            if rewritten.properties().minimum_len().is_some_and(|m| m >= 1) =>
+                        {
+                            let rewritten_src = rewritten.to_string();
+                            // HIR translation already folded case-insensitivity into
+                            // classes; compile with `case_sensitive = true`.
+                            if let Ok(inner) = Self::build_matcher(&rewritten_src, true) {
+                                return Ok(Self {
+                                    inner: Some(inner),
+                                    guaranteed_non_empty: true,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
-        // Ripgrep 14+ zero-width half-word assertions in Unicode UAX #18 mode
-        // (`\b{start-half}` / `\b{end-half}`): a match stands as a whole word
-        // iff neither the preceding nor following code point is a Unicode `\w`
-        // character. Handles symbol-only queries (`++` in `a+++`), adjacent
-        // separator-delimited words (`a,a,a`), combining marks (`cafe\u0301`),
-        // CJK punctuation, emoji, and regex alternations (`foo|foobar`).
-        let wrapped = format!(r"(?u:\b{{start-half}})(?:{expr})(?u:\b{{end-half}})");
-        let inner = Self::build_matcher(&wrapped, case_sensitive)?;
-        Ok(Self { inner })
+        let inner = if whole_word {
+            Self::build_matcher(&final_expr, case_sensitive)?
+        } else {
+            standalone
+        };
+        Ok(Self {
+            inner: Some(inner),
+            guaranteed_non_empty: false,
+        })
     }
 
-    /// Finds the next non-empty match starting at or after `at`. Because the
-    /// underlying `grep-regex` matcher excludes `\n` at the HIR/automaton level,
-    /// every match stays on a single line in strictly `O(N)` time.
-    fn find_non_empty(&self, haystack: &[u8], at: usize) -> Option<(usize, usize)> {
+    #[inline]
+    fn check_bounds(cancelled: &AtomicBool, deadline: Instant) -> Result<(), MatchAbort> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(MatchAbort::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(MatchAbort::TimedOut);
+        }
+        Ok(())
+    }
+
+    /// Finds the next non-empty match starting at or after `at`, checking
+    /// cancellation and deadline inside any zero-length skip loop.
+    fn find_non_empty_bounded(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        cancelled: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(usize, usize)>, MatchAbort> {
+        let Some(ref inner) = self.inner else {
+            return Ok(None);
+        };
+        if let (Some(c), Some(d)) = (cancelled, deadline) {
+            Self::check_bounds(c, d)?;
+        }
+        if self.guaranteed_non_empty {
+            return Ok(inner
+                .find_at(haystack, at)
+                .ok()
+                .flatten()
+                .filter(|m| m.end() > m.start())
+                .map(|m| (m.start(), m.end())));
+        }
         let mut pos = at;
+        let mut iters: u32 = 0;
         while pos <= haystack.len() {
-            let m = self.inner.find_at(haystack, pos).ok()??;
+            if iters & 31 == 0 {
+                if let (Some(c), Some(d)) = (cancelled, deadline) {
+                    Self::check_bounds(c, d)?;
+                }
+            }
+            iters = iters.wrapping_add(1);
+            let Some(m) = inner.find_at(haystack, pos).ok().flatten() else {
+                return Ok(None);
+            };
             if m.end() > m.start() {
-                return Some((m.start(), m.end()));
+                return Ok(Some((m.start(), m.end())));
             }
             if m.start() >= haystack.len() {
                 break;
@@ -89,16 +383,53 @@ impl QueryMatcher {
             let (_, w) = decode_rune(haystack, m.start());
             pos = m.start() + w.max(1);
         }
-        None
+        Ok(None)
+    }
+
+    /// Returns whether `line` contains at least one non-empty match within the
+    /// cancellation and deadline bounds.
+    pub fn has_match_bounded(
+        &self,
+        line: &[u8],
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<bool, MatchAbort> {
+        Ok(self
+            .find_non_empty_bounded(line, 0, Some(cancelled), Some(deadline))?
+            .is_some())
     }
 
     /// Collects up to `max` non-empty match spans on a single stripped line
-    /// (without trailing `\r` or `\n`).
+    /// (without trailing `\r` or `\n`), honoring cancellation and deadline.
+    pub fn line_matches_bounded(
+        &self,
+        line: &[u8],
+        max: usize,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Vec<(usize, usize)>, MatchAbort> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while out.len() < max && pos <= line.len() {
+            Self::check_bounds(cancelled, deadline)?;
+            let Some((s, e)) =
+                self.find_non_empty_bounded(line, pos, Some(cancelled), Some(deadline))?
+            else {
+                break;
+            };
+            out.push((s, e));
+            pos = e;
+        }
+        Ok(out)
+    }
+
+    /// Test helper: collects up to `max` non-empty match spans on a single line.
+    #[cfg(test)]
     pub fn line_matches(&self, line: &[u8], max: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut pos = 0;
         while out.len() < max && pos <= line.len() {
-            let Some((s, e)) = self.find_non_empty(line, pos) else {
+            let Ok(Some((s, e))) = self.find_non_empty_bounded(line, pos, None, None) else {
                 break;
             };
             out.push((s, e));
@@ -106,16 +437,55 @@ impl QueryMatcher {
         }
         out
     }
+
+    /// Wraps this matcher with per-search cancellation and deadline checks for
+    /// `grep_searcher::Searcher`.
+    pub fn bounded<'a>(
+        &'a self,
+        cancelled: &'a AtomicBool,
+        deadline: Instant,
+    ) -> BoundedMatcher<'a> {
+        BoundedMatcher {
+            inner: self,
+            cancelled,
+            deadline,
+            aborted: std::cell::Cell::new(None),
+        }
+    }
 }
 
-impl GrepMatcher for QueryMatcher {
+/// Per-search `grep_matcher::Matcher` adapter that enforces `cancelled` and
+/// `deadline` inside `find_at` and records the exact `MatchAbort` reason.
+pub struct BoundedMatcher<'a> {
+    inner: &'a QueryMatcher,
+    cancelled: &'a AtomicBool,
+    deadline: Instant,
+    aborted: std::cell::Cell<Option<MatchAbort>>,
+}
+
+impl BoundedMatcher<'_> {
+    pub fn abort_reason(&self) -> Option<MatchAbort> {
+        self.aborted.get()
+    }
+}
+
+impl GrepMatcher for BoundedMatcher<'_> {
     type Captures = NoCaptures;
-    type Error = NoError;
+    type Error = MatchAbort;
 
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, Self::Error> {
-        Ok(self
-            .find_non_empty(haystack, at)
-            .map(|(s, e)| Match::new(s, e)))
+        match self.inner.find_non_empty_bounded(
+            haystack,
+            at,
+            Some(self.cancelled),
+            Some(self.deadline),
+        ) {
+            Ok(opt) => Ok(opt.map(|(s, e)| Match::new(s, e))),
+            Err(why) => {
+                self.aborted.set(Some(why));
+                Err(why)
+            }
+        }
     }
 
     fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
@@ -123,7 +493,10 @@ impl GrepMatcher for QueryMatcher {
     }
 
     fn line_terminator(&self) -> Option<LineTerminator> {
-        self.inner.line_terminator()
+        match &self.inner.inner {
+            Some(re) => re.line_terminator(),
+            None => Some(LineTerminator::byte(b'\n')),
+        }
     }
 }
 

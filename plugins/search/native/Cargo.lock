@@ -466,6 +466,7 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "regex",
+ "regex-syntax",
 ]
 
 [[package]]

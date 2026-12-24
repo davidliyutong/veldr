@@ -1,5 +1,5 @@
 // Builds and verifies the standalone ESM `chat-host.mjs` bundle that runs
-// under external `node >= 22` or `bun >= 1.2` (or a managed `js-runtime`),
+// under external `node >= 22.13.0` or `bun >= 1.4.0` (or a managed `js-runtime`),
 // using ONLY `node:*` built-in modules and strictly excluding
 // `@anthropic-ai/claude-agent-sdk` (checked via SDK_MARKER).
 import type { BunPlugin } from 'bun';

@@ -1,5 +1,5 @@
 // Pure node:* replacement for #machine/sys/proc.ts used only inside the
-// standalone ESM chat-host.mjs bundle (compatible with Node >= 22 and Bun >= 1.2).
+// standalone ESM chat-host.mjs bundle (compatible with Node >= 22.13.0 and Bun >= 1.4.0).
 //
 // On Linux, /proc/<pid>/stat and /proc/sys/kernel/random/boot_id produce the
 // exact same start tokens and process group tables as #machine/sys/proc.ts.

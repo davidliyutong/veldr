@@ -18,6 +18,7 @@ ignore = "0.4"
 napi = { version = "3.18.0", default-features = false, features = ["napi4", "dyn-symbols"] }
 napi-derive = "3.9.0"
 regex = "1"
+regex-syntax = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

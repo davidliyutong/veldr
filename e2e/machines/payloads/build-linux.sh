@@ -18,7 +18,11 @@ done
 [ "$#" -gt 0 ] || { echo "no architectures selected" >&2; exit 1; }
 
 bun backend/scripts/fetch-deps.ts --only encoder,vt
-[ -n "${SKIP_NATIVE:-}" ] || native/build.sh release pty-holder termcore quic gui-helper gpupick
+if [ -z "${SKIP_NATIVE:-}" ]; then
+  plugin_natives=$(bun -e 'import { readNativePlugins } from "./backend/scripts/native.ts"; console.log(readNativePlugins().map((p) => p.id).join(" "));')
+  # shellcheck disable=SC2086
+  native/build.sh release pty-holder termcore gui-helper gpupick native $plugin_natives
+fi
 rm -rf "$here/exe"
 mkdir -p "$here/exe"
 hc_dir=

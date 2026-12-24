@@ -807,7 +807,7 @@ export interface ResolveLaunchOptions {
 }
 
 /** Resolves the chat-host command across the 3 tiers:
- *   - Tier 1: Probed existing `node >= 22.0.0` or `bun >= 1.2.0` + `<hostDir>/chat-host.mjs`
+ *   - Tier 1: Probed existing `node >= 22.13.0` or `bun >= 1.4.0` + `<hostDir>/chat-host.mjs`
  *   - Tier 2: Verified managed `js-runtime` in `<base>/deps/js-runtime/<version>/` + `<hostDir>/chat-host.mjs`
  *   - Tier 3: Transitional fallback to built-in `<slug> chat-host`. */
 export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<ResolvedChatHostLaunch> {
@@ -826,7 +826,7 @@ export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<Re
   }
   if (!bundle) return builtin();
 
-  // Tier 1: Probe existing remote node (>=22) / bun (>=1.2).
+  // Tier 1: Probe existing remote node (>=22.13.0) / bun (>=1.4.0).
   const probed = await (o.probeRuntime
     ? o.probeRuntime(o.signal)
     : probeJsRuntime({ env: o.env, home: o.home, signal: o.signal, logger: o.logger }));

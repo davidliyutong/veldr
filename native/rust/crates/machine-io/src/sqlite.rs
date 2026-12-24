@@ -363,16 +363,20 @@ struct ReaderInner {
 impl Drop for ReaderInner {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
-        self.gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.worker.lock() {
-            if let Some(h) = guard.take() {
-                if let Ok(ih) = h.interrupt.lock() {
-                    if let Some(ref handle) = *ih {
-                        handle.interrupt();
-                    }
+        let handle = if let Ok(mut guard) = self.worker.lock() {
+            self.gen.fetch_add(1, Ordering::AcqRel);
+            guard.take()
+        } else {
+            self.gen.fetch_add(1, Ordering::AcqRel);
+            None
+        };
+        if let Some(h) = handle {
+            if let Ok(ih) = h.interrupt.lock() {
+                if let Some(ref handle) = *ih {
+                    handle.interrupt();
                 }
-                drop(h.tx);
             }
+            drop(h.tx);
         }
         self.cancel_notify.notify_waiters();
     }
@@ -459,8 +463,11 @@ impl SqliteReader {
     /// kernel open returns). Does not permanently close the `SqliteReader`, so
     /// subsequent calls may spawn a fresh thread unless `close()` was called.
     pub fn abort_worker(&self) {
-        self.inner.gen.fetch_add(1, Ordering::AcqRel);
-        let handle = self.inner.worker.lock().unwrap().take();
+        let handle = {
+            let mut guard = self.inner.worker.lock().unwrap();
+            self.inner.gen.fetch_add(1, Ordering::AcqRel);
+            guard.take()
+        };
         if let Some(h) = handle {
             if let Some(ih) = h.interrupt.lock().unwrap().as_ref() {
                 ih.interrupt();
@@ -487,16 +494,29 @@ impl SqliteReader {
         };
 
         let (reply_rx, cmd) = attach_reply_channel(cmd);
-        let send_res = tx.send(cmd);
-        // Drop local sender immediately so `abort_worker()` dropping `h.tx`
-        // actually disconnects the worker channel.
+        // Never block a Tokio worker thread on a full `SyncSender`: fail fast
+        // with `worker busy` when the dedicated SQLite thread is saturated or
+        // wedged (e.g. opening a FIFO), and drop `tx` immediately so
+        // `abort_worker()` dropping `h.tx` disconnects the channel.
+        let send_res = tx.try_send(cmd);
         drop(tx);
-        if send_res.is_err() {
-            self.abort_worker();
-            return SqlReply::Err {
-                errcode: SQLITE_NO_ANSWER,
-                message: "worker stopped".to_string(),
-            };
+        match send_res {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                return SqlReply::Err {
+                    errcode: SQLITE_NO_ANSWER,
+                    message: "worker busy".to_string(),
+                };
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                if self.inner.gen.load(Ordering::Acquire) == my_gen {
+                    self.abort_worker();
+                }
+                return SqlReply::Err {
+                    errcode: SQLITE_NO_ANSWER,
+                    message: "worker stopped".to_string(),
+                };
+            }
         }
 
         let cancelled = self.inner.cancel_notify.notified();
@@ -1025,6 +1045,46 @@ mod tests {
             }
         ));
         r2.close();
+
+        // Regression test (#3): worker blocked on FIFO open must not block
+        // Tokio threads on concurrent sends or miss short timeouts.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("blocked.fifo");
+            let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let r3 = SqliteReader::new();
+            let fifo_path = fifo.to_str().unwrap().to_string();
+            let t0 = std::time::Instant::now();
+            let f_open = {
+                let r = r3.clone();
+                tokio::spawn(async move { r.open(fifo_path, false, 150).await })
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut futs = Vec::new();
+            for _ in 0..4 {
+                let r = r3.clone();
+                futs.push(tokio::spawn(async move {
+                    r.all("SELECT 1".to_string(), vec![], 150).await
+                }));
+            }
+            let open_res = tokio::time::timeout(Duration::from_millis(800), f_open)
+                .await
+                .expect("FIFO open must time out promptly")
+                .unwrap();
+            assert!(matches!(open_res, SqlReply::Err { .. }));
+            for f in futs {
+                let r = tokio::time::timeout(Duration::from_millis(800), f)
+                    .await
+                    .expect("concurrent query must not block Tokio worker on sync_channel")
+                    .unwrap();
+                assert!(matches!(r, SqlReply::Err { .. }));
+            }
+            assert!(t0.elapsed() < Duration::from_millis(800));
+            r3.close();
+            // Unblock the detached FIFO opener thread cleanly before removing dir.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }

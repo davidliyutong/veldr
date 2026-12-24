@@ -14,7 +14,9 @@
 // starts it as a hidden terminal of the instance's terminal core
 // (features/chat/machine.ts).
 import { parseArgs } from 'node:util';
+import { hostDir } from '#shared/host/hostdirs.ts';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { RunningError, serveHost } from '../../../plugins/chat/machine/host/host.ts';
@@ -57,6 +59,7 @@ export async function chatHostCommand(argv: string[]): Promise<number> {
   }
   const logger = teeLogger(`${HUB_BIN} chat-host: `, (t) => process.stderr.write(t), ...(log ? [(t: string) => log.write(t)] : []));
   if (logErr) logger(`no log file: ${logErr.message}`);
+  await preloadNativeAddon({ hostDir: hostDir(base) }).catch((e) => logger(`native addon: ${(e as Error).message}`));
   let code = 0;
   try {
     await serveHost({

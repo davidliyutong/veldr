@@ -39,6 +39,7 @@ export interface TermEnvReply {
   env?: Record<string, string>;
   argv?: string[];
   line?: string;
+  hostDir?: string;
 }
 
 interface Entry {
@@ -231,6 +232,7 @@ export function serveTermEnv(
             await writeLine(c, {
               ok: true,
               env: taken.env,
+              hostDir: agent.dirs.host,
               ...(taken.argv?.length ? { argv: taken.argv } : {}),
               ...(taken.line !== undefined ? { line: taken.line } : {}),
             } satisfies TermEnvReply);

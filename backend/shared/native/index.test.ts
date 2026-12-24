@@ -145,23 +145,21 @@ describe('native addon resolution and loading', () => {
     ).toEqual([`C:\\Program Files\\App\\${SLUG}-native.node`, `C:\\Program Files\\App\\resources\\bin\\${SLUG}-native.node`]);
   });
 
-  test('detectLinuxMusl distinguishes musl from glibc via /proc/self/maps and report fallback', () => {
+  test('detectLinuxMusl distinguishes musl from glibc via /proc/self/maps', () => {
     expect(detectLinuxMusl({ platform: 'darwin', readMaps: () => '/lib/ld-musl-aarch64.so.1' })).toBe(false);
     expect(
       detectLinuxMusl({
         platform: 'linux',
         readMaps: () => '7f0000-7f1000 r-xp 00000000 00:00 0 /lib/ld-musl-aarch64.so.1\n',
-        glibcVersion: null,
       }),
     ).toBe(true);
     expect(
       detectLinuxMusl({
         platform: 'linux',
         readMaps: () => '7f0000-7f1000 r-xp 00000000 00:00 0 /lib/aarch64-linux-gnu/libc.so.6\n',
-        glibcVersion: '2.39',
       }),
     ).toBe(false);
-    expect(detectLinuxMusl({ platform: 'linux', readMaps: () => null, glibcVersion: '2.39' })).toBe(false);
+    expect(detectLinuxMusl({ platform: 'linux', readMaps: () => null })).toBe(false);
   });
 
   test('nativeDevFile maps all 7 supported platforms and rejects unsupported ones', () => {

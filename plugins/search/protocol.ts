@@ -54,7 +54,7 @@ const match = z.looseObject({
 });
 
 export const searchResult = z.looseObject({
-  /** "native" (or "rg"/"builtin" from older nodes). */
+  /** "native" (the plugin's Rust N-API search engine). */
   engine: z.string(),
   /** The directory searched, absolute. */
   dir: z.string(),

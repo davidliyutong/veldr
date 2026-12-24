@@ -1,5 +1,5 @@
 // Pure node:* replacement for #machine/sys/libc.ts used only inside the
-// standalone ESM chat-host.mjs bundle (compatible with Node >= 22 and Bun >= 1.2).
+// standalone ESM chat-host.mjs bundle (compatible with Node >= 22.13.0 and Bun >= 1.4.0).
 import { readFileSync } from 'node:fs';
 import { constants } from 'node:os';
 

@@ -107,11 +107,19 @@ export function SearchPanel() {
     input.current?.select();
   }, []);
 
-  const prevText = useRef({ query: s.query, include: s.include, exclude: s.exclude });
+  const prevText = useRef({
+    query: s.query,
+    include: s.include,
+    exclude: s.exclude,
+  });
   // A search after a pause in typing (or right away when a folder or option toggles).
   useEffect(() => {
     const typing = prevText.current.query !== s.query || prevText.current.include !== s.include || prevText.current.exclude !== s.exclude;
-    prevText.current = { query: s.query, include: s.include, exclude: s.exclude };
+    prevText.current = {
+      query: s.query,
+      include: s.include,
+      exclude: s.exclude,
+    };
     if (!m || !dir) return;
     const timer = setTimeout(() => void runSearch(m, dir), s.query && typing ? DEBOUNCE_MS : 0);
     return () => clearTimeout(timer);
@@ -149,15 +157,30 @@ export function SearchPanel() {
   const files = result?.files.length ?? 0;
   const allCollapsed = !!files && result!.files.every((f) => s.collapsed[f.path]);
   const expandAll = () => setSearch({ collapsed: {} });
-  const collapseAll = () => setSearch({ collapsed: Object.fromEntries((result?.files ?? []).map((f) => [f.path, true])) });
+  const collapseAll = () =>
+    setSearch({
+      collapsed: Object.fromEntries((result?.files ?? []).map((f) => [f.path, true])),
+    });
   const noQuery: DisabledReason | undefined = s.query ? undefined : { text: t('search.reason.noQuery') };
   const noResults: DisabledReason | undefined = files ? undefined : { text: t('search.reason.noResults') };
 
   // The results' menu (the header's "⋯" and the empty space of the
   // results): their view, copying them, what is searched, the search.
   const menu = (): MenuEntry[] => [
-    { label: t('search.expandAll'), icon: <ChevronsUpDown />, disabled: !!noResults, disabledReason: noResults, run: expandAll },
-    { label: t('search.collapseAll'), icon: <ChevronsDownUp />, disabled: !!noResults, disabledReason: noResults, run: collapseAll },
+    {
+      label: t('search.expandAll'),
+      icon: <ChevronsUpDown />,
+      disabled: !!noResults,
+      disabledReason: noResults,
+      run: expandAll,
+    },
+    {
+      label: t('search.collapseAll'),
+      icon: <ChevronsDownUp />,
+      disabled: !!noResults,
+      disabledReason: noResults,
+      run: collapseAll,
+    },
     {
       label: t('search.menu.copyAll'),
       icon: <Copy />,
@@ -166,14 +189,36 @@ export function SearchPanel() {
       run: () => result && void copyWithFeedback(allResultsText(result)),
     },
     'sep',
-    { label: t('search.noIgnore'), icon: s.noIgnore ? <Check /> : <EyeOff />, run: () => setSearch({ noIgnore: !s.noIgnore }) },
+    {
+      label: t('search.noIgnore'),
+      icon: s.noIgnore ? <Check /> : <EyeOff />,
+      run: () => setSearch({ noIgnore: !s.noIgnore }),
+    },
     'sep',
-    { label: t('search.refresh'), icon: <RefreshCw />, disabled: !!noQuery, disabledReason: noQuery, run: now },
-    { label: t('search.clear'), icon: <Eraser />, disabled: !!noQuery, disabledReason: noQuery, run: clear },
+    {
+      label: t('search.refresh'),
+      icon: <RefreshCw />,
+      disabled: !!noQuery,
+      disabledReason: noQuery,
+      run: now,
+    },
+    {
+      label: t('search.clear'),
+      icon: <Eraser />,
+      disabled: !!noQuery,
+      disabledReason: noQuery,
+      run: clear,
+    },
   ];
   const actions: ActionBarItem[] = [
     s.busy
-      ? { id: 'search.cancel', label: t('search.cancel'), icon: X, priority: 30, onPress: cancelSearch }
+      ? {
+          id: 'search.cancel',
+          label: t('search.cancel'),
+          icon: X,
+          priority: 30,
+          onPress: cancelSearch,
+        }
       : {
           id: 'search.refresh',
           label: t('search.refresh'),
@@ -202,7 +247,15 @@ export function SearchPanel() {
           inMenu: true,
           onPress: collapseAll,
         },
-    { id: 'search.clear', label: t('search.clear'), icon: Eraser, priority: 10, disabledReason: noQuery, inMenu: true, onPress: clear },
+    {
+      id: 'search.clear',
+      label: t('search.clear'),
+      icon: Eraser,
+      priority: 10,
+      disabledReason: noQuery,
+      inMenu: true,
+      onPress: clear,
+    },
   ];
   usePanelHeader({
     actions: m ? actions : undefined,
@@ -310,14 +363,42 @@ export function SearchPanel() {
     // Code, Copy Relative Path, Download, Reveal…), its Open aside: this
     // one opens at the line.
     const explorer = serviceRegistry.peek(FileExplorerService);
-    const fileItems = explorer?.fileMenuEntries(m, [fullPath], { root: result.dir, omitOpen: true }) ?? [];
+    const fileItems =
+      explorer?.fileMenuEntries(m, [fullPath], {
+        root: result.dir,
+        omitOpen: true,
+      }) ?? [];
     const entries: MenuEntry[] = [
-      { label: t('search.menu.open'), icon: <ExternalLink />, run: () => open(row) },
-      ...(row.kind === 'match' ? [{ label: t('search.menu.copyLine'), icon: <Copy />, run: () => copy(row.match.preview) }] : []),
+      {
+        label: t('search.menu.open'),
+        icon: <ExternalLink />,
+        run: () => open(row),
+      },
+      ...(row.kind === 'match'
+        ? [
+            {
+              label: t('search.menu.copyLine'),
+              icon: <Copy />,
+              run: () => copy(row.match.preview),
+            },
+          ]
+        : []),
       'sep',
-      ...(fileItems.length ? fileItems : [{ label: t('search.menu.copyPath'), icon: <Copy />, run: () => copy(fullPath) }]),
+      ...(fileItems.length
+        ? fileItems
+        : [
+            {
+              label: t('search.menu.copyPath'),
+              icon: <Copy />,
+              run: () => copy(fullPath),
+            },
+          ]),
       'sep',
-      { label: t('search.menu.exclude'), icon: <EyeOff />, run: () => addExclude(row.file.path) },
+      {
+        label: t('search.menu.exclude'),
+        icon: <EyeOff />,
+        run: () => addExclude(row.file.path),
+      },
       {
         label: t('search.menu.dismiss'),
         icon: <X />,
@@ -338,13 +419,17 @@ export function SearchPanel() {
       case 'ArrowUp': {
         handled();
         if (ev.key === 'ArrowUp' && rows[0]?.id === s.cursor) return input.current?.focus();
-        setSearch({ cursor: stepRow(rows, s.cursor, ev.key === 'ArrowDown' ? 1 : -1) });
+        setSearch({
+          cursor: stepRow(rows, s.cursor, ev.key === 'ArrowDown' ? 1 : -1),
+        });
         return;
       }
       case 'Home':
       case 'End':
         handled();
-        setSearch({ cursor: rows[ev.key === 'Home' ? 0 : rows.length - 1]?.id });
+        setSearch({
+          cursor: rows[ev.key === 'Home' ? 0 : rows.length - 1]?.id,
+        });
         return;
       case 'ArrowLeft':
         if (!cur) return;
@@ -495,21 +580,7 @@ export function SearchPanel() {
             {result.truncated && result.reason === 'long_line' && !result.skippedLongLines && (
               <div className="search-warning">{t('search.truncated.long_line.one')}</div>
             )}
-            <div className="search-engine muted">
-              {t(
-                result.engine === 'native'
-                  ? resultNoIgnore
-                    ? 'search.engine.native.noIgnore'
-                    : 'search.engine.native'
-                  : result.engine === 'rg'
-                    ? resultNoIgnore
-                      ? 'search.engine.rg.noIgnore'
-                      : 'search.engine.rg'
-                    : resultNoIgnore
-                      ? 'search.engine.builtin.noIgnore'
-                      : 'search.engine.builtin',
-              )}
-            </div>
+            <div className="search-engine muted">{t(resultNoIgnore ? 'search.engine.native.noIgnore' : 'search.engine.native')}</div>
           </>
         ) : null}
       </div>

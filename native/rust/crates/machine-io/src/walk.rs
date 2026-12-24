@@ -542,6 +542,11 @@ fn is_gitignored(abs: &Path, is_dir: bool, chain: &[Arc<Gitignore>]) -> bool {
     false
 }
 
+struct WalkSnapshot {
+    entries: Vec<WalkEntry>,
+    completed: bool,
+}
+
 /// Walks `opts.dir` bounded by `max_entries`, `max_depth`, `timeout_ms`, and
 /// `cancel`, returning discovered entries without following symbolic links.
 pub async fn walk_dir(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Result<WalkResult, SysError> {
@@ -562,14 +567,17 @@ pub async fn walk_dir(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Result<Walk
     let max_entries = opts.max_entries.max(1);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let timed_out = Arc::new(AtomicBool::new(false));
-    let snapshot_entries: Arc<Mutex<Vec<WalkEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let snapshot: Arc<Mutex<WalkSnapshot>> = Arc::new(Mutex::new(WalkSnapshot {
+        entries: Vec::new(),
+        completed: false,
+    }));
     let snapshot_visited = Arc::new(AtomicUsize::new(0));
     let cancel_w = Arc::clone(&cancel);
     let timed_w = Arc::clone(&timed_out);
-    let snap_entries_w = Arc::clone(&snapshot_entries);
+    let snap_w = Arc::clone(&snapshot);
     let snap_visited_w = Arc::clone(&snapshot_visited);
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<WalkResult, SysError>>();
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<Result<WalkResult, SysError>>();
     let dir_err = opts.dir.clone();
 
     std::thread::Builder::new()
@@ -581,32 +589,53 @@ pub async fn walk_dir(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Result<Walk
                 deadline,
                 &cancel_w,
                 &timed_w,
-                &snap_entries_w,
+                &snap_w,
                 &snap_visited_w,
+                tx,
             );
-            let _ = tx.send(res);
+            // If `run_walk` returned early (e.g. root stat error) without
+            // sending on `tx`, publish completion + error atomically under `snap_w`.
+            if let Some((tx, err)) = res {
+                let mut g = snap_w.lock().unwrap();
+                g.completed = true;
+                let _ = tx.send(Err(err));
+            }
         })
         .map_err(|e| SysError::from_io(e, "spawn", Some(&dir_err)))?;
 
-    let build_partial = |why: &str| {
-        let mut entries = snapshot_entries.lock().unwrap().clone();
+    let finish_partial = |why: &str,
+                          rx: &mut tokio::sync::oneshot::Receiver<Result<WalkResult, SysError>>|
+     -> Result<WalkResult, SysError> {
+        if let Ok(res) = rx.try_recv() {
+            return res;
+        }
+        let mut entries = {
+            let g = snapshot.lock().unwrap();
+            if g.completed {
+                drop(g);
+                if let Ok(res) = rx.try_recv() {
+                    return res;
+                }
+                return Err(SysError::with_code("EIO", "walkDir", Some(&dir_err)));
+            }
+            g.entries.clone()
+        };
         if sort_result {
             entries.sort_by(|a, b| a.rel.cmp(&b.rel));
         }
         let visited = snapshot_visited.load(Ordering::Acquire).min(max_entries);
-        WalkResult {
+        Ok(WalkResult {
             entries,
             visited,
             truncated: true,
             reason: Some(why.to_string()),
-        }
+        })
     };
 
-    tokio::pin!(rx);
     let poll = Duration::from_millis(25);
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Ok(build_partial("cancelled"));
+            return finish_partial("cancelled", &mut rx);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -616,7 +645,7 @@ pub async fn walk_dir(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Result<Walk
             if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_millis(40), &mut rx).await {
                 return res;
             }
-            return Ok(build_partial("time"));
+            return finish_partial("time", &mut rx);
         }
         let step = (deadline - now).min(poll);
         match tokio::time::timeout(step, &mut rx).await {
@@ -627,21 +656,30 @@ pub async fn walk_dir(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Result<Walk
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_walk(
     opts: WalkOptions,
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
     timed_out: &Arc<AtomicBool>,
-    snapshot_entries: &Arc<Mutex<Vec<WalkEntry>>>,
+    snapshot: &Arc<Mutex<WalkSnapshot>>,
     snapshot_visited: &Arc<AtomicUsize>,
-) -> Result<WalkResult, SysError> {
-    let meta =
-        std::fs::metadata(&opts.dir).map_err(|e| SysError::from_io(e, "stat", Some(&opts.dir)))?;
+    tx: tokio::sync::oneshot::Sender<Result<WalkResult, SysError>>,
+) -> Option<(
+    tokio::sync::oneshot::Sender<Result<WalkResult, SysError>>,
+    SysError,
+)> {
+    let meta = match std::fs::metadata(&opts.dir) {
+        Ok(m) => m,
+        Err(e) => return Some((tx, SysError::from_io(e, "stat", Some(&opts.dir)))),
+    };
     if !meta.is_dir() {
-        return Err(SysError::with_code("ENOTDIR", "stat", Some(&opts.dir)));
+        return Some((tx, SysError::with_code("ENOTDIR", "stat", Some(&opts.dir))));
     }
-    let root = std::fs::canonicalize(&opts.dir)
-        .map_err(|e| SysError::from_io(e, "realpath", Some(&opts.dir)))?;
+    let root = match std::fs::canonicalize(&opts.dir) {
+        Ok(r) => r,
+        Err(e) => return Some((tx, SysError::from_io(e, "realpath", Some(&opts.dir)))),
+    };
 
     let exclude = Arc::new(ExcludeMatcher::compile(&opts.exclude_globs));
     let allow_names: Arc<HashSet<String>> = Arc::new(opts.allow_names.iter().cloned().collect());
@@ -650,8 +688,8 @@ fn run_walk(
 
     let use_parallel = opts.mode == WalkMode::Parallel && defer_dirs.is_empty() && opts.threads > 1;
 
-    let mut result = if use_parallel {
-        run_parallel_walk(
+    if use_parallel {
+        let (visited, reason) = run_parallel_walk(
             &root,
             &opts,
             deadline,
@@ -660,11 +698,26 @@ fn run_walk(
             exclude,
             allow_names,
             skip_dirs,
-            Arc::clone(snapshot_entries),
+            Arc::clone(snapshot),
             Arc::clone(snapshot_visited),
-        )
+        );
+        // Atomically drain `snapshot.entries`, sort, mark `completed = true`, and
+        // send on `tx` under one mutex so `finish_partial` can never observe a
+        // drained empty snapshot alongside `visited > 0`.
+        let mut g = snapshot.lock().unwrap();
+        let mut entries = std::mem::take(&mut g.entries);
+        if opts.sort {
+            entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        }
+        g.completed = true;
+        let _ = tx.send(Ok(WalkResult {
+            entries,
+            visited,
+            truncated: reason.is_some(),
+            reason,
+        }));
     } else {
-        run_bfs_walk(
+        let mut result = run_bfs_walk(
             &root,
             &opts,
             deadline,
@@ -674,15 +727,17 @@ fn run_walk(
             &allow_names,
             &skip_dirs,
             &defer_dirs,
-            snapshot_entries,
+            snapshot,
             snapshot_visited,
-        )
-    };
-
-    if opts.sort {
-        result.entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        );
+        if opts.sort {
+            result.entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        }
+        let mut g = snapshot.lock().unwrap();
+        g.completed = true;
+        let _ = tx.send(Ok(result));
     }
-    Ok(result)
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -696,7 +751,7 @@ fn run_bfs_walk(
     allow_names: &HashSet<String>,
     skip_dirs: &HashSet<String>,
     defer_dirs: &HashSet<String>,
-    snapshot_entries: &Mutex<Vec<WalkEntry>>,
+    snapshot: &Mutex<WalkSnapshot>,
     snapshot_visited: &AtomicUsize,
 ) -> WalkResult {
     struct Item {
@@ -819,7 +874,7 @@ fn run_bfs_walk(
             }
         }
         if !batch_added.is_empty() {
-            snapshot_entries.lock().unwrap().extend(batch_added);
+            snapshot.lock().unwrap().entries.extend(batch_added);
         }
         snapshot_visited.store(visited, Ordering::Release);
     }
@@ -842,9 +897,9 @@ fn run_parallel_walk(
     exclude: Arc<ExcludeMatcher>,
     allow_names: Arc<HashSet<String>>,
     skip_dirs: Arc<HashSet<String>>,
-    snapshot_entries: Arc<Mutex<Vec<WalkEntry>>>,
+    snapshot: Arc<Mutex<WalkSnapshot>>,
     snapshot_visited: Arc<AtomicUsize>,
-) -> WalkResult {
+) -> (usize, Option<String>) {
     struct WorkItem {
         abs: std::path::PathBuf,
         rel: String,
@@ -855,7 +910,7 @@ fn run_parallel_walk(
     struct Shared {
         queue: Mutex<(VecDeque<WorkItem>, usize /* active workers */)>,
         cv: std::sync::Condvar,
-        entries: Arc<Mutex<Vec<WalkEntry>>>,
+        snapshot: Arc<Mutex<WalkSnapshot>>,
         visited: Arc<AtomicUsize>,
         stop: AtomicBool,
         reason: Mutex<Option<String>>,
@@ -876,7 +931,7 @@ fn run_parallel_walk(
     let shared = Arc::new(Shared {
         queue: Mutex::new((initial, 0)),
         cv: std::sync::Condvar::new(),
-        entries: snapshot_entries,
+        snapshot,
         visited: snapshot_visited,
         stop: AtomicBool::new(false),
         reason: Mutex::new(None),
@@ -1045,7 +1100,12 @@ fn run_parallel_walk(
                 }
 
                 if !local_entries.is_empty() {
-                    shared.entries.lock().unwrap().extend(local_entries);
+                    shared
+                        .snapshot
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .extend(local_entries);
                 }
                 {
                     let mut guard = shared.queue.lock().unwrap();
@@ -1066,14 +1126,8 @@ fn run_parallel_walk(
     }
 
     let reason = shared.reason.lock().unwrap().clone();
-    let entries = std::mem::take(&mut *shared.entries.lock().unwrap());
     let visited = shared.visited.load(Ordering::Acquire).min(max_entries);
-    WalkResult {
-        entries,
-        visited,
-        truncated: reason.is_some(),
-        reason,
-    }
+    (visited, reason)
 }
 
 #[cfg(test)]

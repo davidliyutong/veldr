@@ -114,11 +114,7 @@ export function isStandaloneProcess(override?: boolean): boolean {
 
 /** Detects whether the current Linux process runs against musl libc (vs glibc)
  * without spawning subprocesses or using runtime-specific APIs. */
-export function detectLinuxMusl(opts?: {
-  readonly platform?: NodeJS.Platform;
-  readonly readMaps?: () => string | null;
-  readonly glibcVersion?: string | null;
-}): boolean {
+export function detectLinuxMusl(opts?: { readonly platform?: NodeJS.Platform; readonly readMaps?: () => string | null }): boolean {
   const platform = opts?.platform ?? process.platform;
   if (platform !== 'linux') return false;
 
@@ -136,19 +132,6 @@ export function detectLinuxMusl(opts?: {
     if (/ld-musl-[^/\s]+\.so/.test(maps)) return true;
     if (/ld-linux-[^/\s]+\.so|\/libc\.so\.6\b/.test(maps)) return false;
   }
-
-  const glibc =
-    opts?.glibcVersion !== undefined
-      ? opts.glibcVersion
-      : (() => {
-          try {
-            const report = (process.report?.getReport?.() as { header?: { glibcVersionRuntime?: unknown } } | undefined)?.header;
-            return typeof report?.glibcVersionRuntime === 'string' ? report.glibcVersionRuntime : null;
-          } catch {
-            return null;
-          }
-        })();
-  if (glibc) return false;
   return false;
 }
 

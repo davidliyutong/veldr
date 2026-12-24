@@ -1,5 +1,5 @@
 // Pure node:* replacement for #machine/agents/version.ts used only inside the
-// standalone ESM chat-host.mjs bundle (compatible with Node >= 22 and Bun >= 1.2)
+// standalone ESM chat-host.mjs bundle (compatible with Node >= 22.13.0 and Bun >= 1.4.0)
 // so SafeFileTailer and session helpers verify prefixes and SQLite databases
 // without requiring native.node.
 import { createHash, type Hash } from 'node:crypto';

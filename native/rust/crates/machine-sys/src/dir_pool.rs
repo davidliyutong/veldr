@@ -158,7 +158,7 @@ impl OpenDirState {
                 self.at = 0;
                 self.len = n;
             }
-            let Some((name, d_type, reclen)) = self.parse_record() else {
+            let Some((ino, name, d_type, reclen)) = self.parse_record() else {
                 return Err(SysError::from_errno(
                     libc::EIO,
                     dirent_syscall_name(),
@@ -166,6 +166,17 @@ impl OpenDirState {
                 ));
             };
             self.at += reclen;
+            if ino == 0 {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // macOS `<sys/dirent.h>` whiteout entry (`DT_WHT == 14`).
+                const DT_WHT: u8 = 14;
+                if d_type == DT_WHT {
+                    continue;
+                }
+            }
             if name != "." && name != ".." {
                 entries.push(DirEntry {
                     name,
@@ -203,12 +214,13 @@ impl OpenDirState {
     }
 
     #[cfg(target_os = "linux")]
-    fn parse_record(&self) -> Option<(String, u8, usize)> {
+    fn parse_record(&self) -> Option<(u64, String, u8, usize)> {
         // Linux `struct linux_dirent64`: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) = 19 bytes.
         const HEAD_LEN: usize = 19;
         if self.at + HEAD_LEN > self.len {
             return None;
         }
+        let ino = u64::from_ne_bytes(self.buf[self.at..self.at + 8].try_into().ok()?);
         let reclen = u16::from_ne_bytes([self.buf[self.at + 16], self.buf[self.at + 17]]) as usize;
         let d_type = self.buf[self.at + 18];
         if reclen < HEAD_LEN || self.at + reclen > self.len {
@@ -220,7 +232,7 @@ impl OpenDirState {
             .position(|&b| b == 0)
             .unwrap_or(name_slice.len());
         let name = String::from_utf8_lossy(&name_slice[..nul]).into_owned();
-        Some((name, d_type, reclen))
+        Some((ino, name, d_type, reclen))
     }
 
     #[cfg(target_os = "macos")]
@@ -259,8 +271,9 @@ impl OpenDirState {
     }
 
     #[cfg(target_os = "macos")]
-    fn parse_record(&self) -> Option<(String, u8, usize)> {
+    fn parse_record(&self) -> Option<(u64, String, u8, usize)> {
         // Compile-time offsets verified against libc::dirent (64-bit inode ABI).
+        const INO_OFF: usize = std::mem::offset_of!(libc::dirent, d_ino);
         const RECLEN_OFF: usize = std::mem::offset_of!(libc::dirent, d_reclen);
         const NAMLEN_OFF: usize = std::mem::offset_of!(libc::dirent, d_namlen);
         const TYPE_OFF: usize = std::mem::offset_of!(libc::dirent, d_type);
@@ -269,6 +282,11 @@ impl OpenDirState {
         if self.at + NAME_OFF > self.len {
             return None;
         }
+        let ino = u64::from_ne_bytes(
+            self.buf[self.at + INO_OFF..self.at + INO_OFF + 8]
+                .try_into()
+                .ok()?,
+        );
         let reclen = u16::from_ne_bytes([
             self.buf[self.at + RECLEN_OFF],
             self.buf[self.at + RECLEN_OFF + 1],
@@ -286,12 +304,17 @@ impl OpenDirState {
         let d_type = self.buf[self.at + TYPE_OFF];
         let name_slice = &self.buf[self.at + NAME_OFF..self.at + NAME_OFF + namlen];
         let name = String::from_utf8_lossy(name_slice).into_owned();
-        Some((name, d_type, reclen))
+        Some((ino, name, d_type, reclen))
     }
 
     #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
     fn fill_buf(&mut self, path_for_err: &str) -> Result<usize, SysError> {
         Err(SysError::unsupported("getdents64", Some(path_for_err)))
+    }
+
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    fn parse_record(&self) -> Option<(u64, String, u8, usize)> {
+        None
     }
 
     #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]

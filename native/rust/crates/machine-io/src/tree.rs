@@ -5,8 +5,6 @@
 //! redirect operations outside the target tree. Copies and removals check their
 //! cancellation flag before every entry and every 1 MiB chunk.
 
-#[cfg(unix)]
-use machine_sys::{open_dir_at, unlink_at};
 use machine_sys::{rename_no_replace, SysError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -69,6 +67,77 @@ fn join_posix(parent: &str, name: &str) -> String {
     }
 }
 
+#[cfg(unix)]
+fn join_display(parent: &str, name: &std::ffi::CStr) -> String {
+    let lossy = String::from_utf8_lossy(name.to_bytes());
+    join_posix(parent, &lossy)
+}
+
+#[cfg(unix)]
+fn set_errno_zero() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+#[cfg(unix)]
+fn get_errno() -> libc::c_int {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn valid_entry_cstr(name: &std::ffi::CStr) -> bool {
+    let b = name.to_bytes();
+    !b.is_empty() && b != b"." && b != b".." && !b.contains(&b'/')
+}
+
+#[cfg(unix)]
+fn open_dir_at_cstr(dir_fd: i32, name: &std::ffi::CStr, display: &str) -> Result<i32, SysError> {
+    if dir_fd < 0 {
+        return Err(SysError::from_errno(libc::EBADF, "openat", Some(display)));
+    }
+    if !valid_entry_cstr(name) {
+        return Err(SysError::invalid("openat", Some(display)));
+    }
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(SysError::last_os_error("openat", Some(display)));
+    }
+    Ok(fd)
+}
+
+#[cfg(unix)]
+fn unlink_at_cstr(
+    dir_fd: i32,
+    name: &std::ffi::CStr,
+    is_dir: bool,
+    display: &str,
+) -> Result<(), SysError> {
+    if dir_fd < 0 {
+        return Err(SysError::from_errno(libc::EBADF, "unlinkat", Some(display)));
+    }
+    if !valid_entry_cstr(name) {
+        return Err(SysError::invalid("unlinkat", Some(display)));
+    }
+    let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
+    if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) } != 0 {
+        return Err(SysError::last_os_error("unlinkat", Some(display)));
+    }
+    Ok(())
+}
+
 /// Removes `path` and (if a directory) everything beneath it without following
 /// any symbolic link below `path`'s parent directory.
 pub async fn remove_tree(path: String, cancel: Arc<AtomicBool>) -> Result<(), SysError> {
@@ -81,6 +150,7 @@ pub async fn remove_tree(path: String, cancel: Arc<AtomicBool>) -> Result<(), Sy
 #[cfg(unix)]
 fn remove_tree_sync(path: &str, cancel: &AtomicBool) -> Result<(), SysError> {
     use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     check_cancel(cancel, "removeTree", path)?;
@@ -89,17 +159,16 @@ fn remove_tree_sync(path: &str, cancel: &AtomicBool) -> Result<(), SysError> {
         Some(par) if !par.as_os_str().is_empty() => par,
         _ => Path::new("."),
     };
-    let base = p
+    let base_os = p
         .file_name()
-        .and_then(|s| s.to_str())
         .ok_or_else(|| SysError::invalid("removeTree", Some(path)))?;
+    let c_base = CString::new(base_os.as_bytes())
+        .map_err(|_| SysError::invalid("removeTree", Some(path)))?;
     let real_parent = std::fs::canonicalize(parent_raw)
         .map_err(|e| SysError::from_io(e, "realpath", parent_raw.to_str()))?;
-    let parent_str = real_parent
-        .to_str()
-        .ok_or_else(|| SysError::invalid("removeTree", Some(path)))?;
-    let c_parent =
-        CString::new(parent_str).map_err(|_| SysError::invalid("removeTree", Some(path)))?;
+    let parent_display = real_parent.to_string_lossy().into_owned();
+    let c_parent = CString::new(real_parent.as_os_str().as_bytes())
+        .map_err(|_| SysError::invalid("removeTree", Some(path)))?;
     let parent_fd = unsafe {
         libc::open(
             c_parent.as_ptr(),
@@ -108,18 +177,18 @@ fn remove_tree_sync(path: &str, cancel: &AtomicBool) -> Result<(), SysError> {
         )
     };
     if parent_fd < 0 {
-        return Err(SysError::last_os_error("open", Some(parent_str)));
+        return Err(SysError::last_os_error("open", Some(&parent_display)));
     }
     let _guard = FdGuard(parent_fd);
-    remove_at_iterative(parent_fd, parent_str, base, cancel)
+    remove_at_iterative(parent_fd, &parent_display, &c_base, cancel)
 }
 
 #[cfg(unix)]
 struct RemoveFrame {
-    name: String,
+    name: std::ffi::CString,
     full_path: String,
     cached_fd: Option<i32>,
-    children: Vec<String>,
+    children: Vec<std::ffi::CString>,
     listed: bool,
     retries: u8,
 }
@@ -136,12 +205,12 @@ impl Drop for RemoveFrame {
 }
 
 /// Resolves a dirfd for `stack[target_idx]` (or `parent_fd` when `target_idx`
-/// is `None`), walking step-by-step via `open_dir_at` from the nearest cached
-/// ancestor so deep trees never exceed `MAX_CACHED_DIRFDS + 2` open descriptors.
+/// is `None`), walking step-by-step via `open_dir_at_cstr` from the nearest
+/// cached ancestor so deep trees never exceed `MAX_CACHED_DIRFDS + 2` open
+/// descriptors.
 #[cfg(unix)]
 fn acquire_frame_fd(
     parent_fd: i32,
-    parent_path: &str,
     stack: &[RemoveFrame],
     target_idx: Option<usize>,
 ) -> Result<(i32, Option<FdGuard>), SysError> {
@@ -152,30 +221,26 @@ fn acquire_frame_fd(
         return Ok((fd, None));
     }
     let mut start_fd = parent_fd;
-    let mut start_path = parent_path;
     let mut start_i = 0usize;
     for i in (0..idx).rev() {
         if let Some(fd) = stack[i].cached_fd {
             start_fd = fd;
-            start_path = stack[i].full_path.as_str();
             start_i = i + 1;
             break;
         }
     }
     let mut cur_fd = start_fd;
     let mut cur_owned: Option<FdGuard> = None;
-    let mut cur_path = start_path;
     for frame in &stack[start_i..=idx] {
-        let next_fd = open_dir_at(cur_fd, cur_path, &frame.name)?;
+        let next_fd = open_dir_at_cstr(cur_fd, &frame.name, &frame.full_path)?;
         cur_owned = Some(FdGuard(next_fd));
         cur_fd = next_fd;
-        cur_path = frame.full_path.as_str();
     }
     Ok((cur_fd, cur_owned))
 }
 
 #[cfg(unix)]
-fn list_dir_entries(fd: i32, full_path: &str) -> Result<Vec<String>, SysError> {
+fn list_dir_entries(fd: i32, full_path: &str) -> Result<Vec<std::ffi::CString>, SysError> {
     use std::ffi::CStr;
 
     let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -191,16 +256,21 @@ fn list_dir_entries(fd: i32, full_path: &str) -> Result<Vec<String>, SysError> {
     let _dir_guard = DirGuard(dir_ptr);
     let mut names = Vec::new();
     loop {
+        set_errno_zero();
         let ent = unsafe { libc::readdir(dir_ptr) };
         if ent.is_null() {
+            let err = get_errno();
+            if err != 0 {
+                return Err(SysError::from_errno(err, "readdir", Some(full_path)));
+            }
             break;
         }
         let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
         let bytes = c_name.to_bytes();
-        if bytes == b"." || bytes == b".." {
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
             continue;
         }
-        names.push(String::from_utf8_lossy(bytes).into_owned());
+        names.push(c_name.to_owned());
     }
     Ok(names)
 }
@@ -209,13 +279,13 @@ fn list_dir_entries(fd: i32, full_path: &str) -> Result<Vec<String>, SysError> {
 fn remove_at_iterative(
     parent_fd: i32,
     parent_path: &str,
-    base: &str,
+    base: &std::ffi::CStr,
     cancel: &AtomicBool,
 ) -> Result<(), SysError> {
     check_cancel(cancel, "removeTree", parent_path)?;
-    let root_full = join_posix(parent_path, base);
+    let root_full = join_display(parent_path, base);
 
-    let root_unlink_err = match unlink_at(parent_fd, base, false, Some(&root_full)) {
+    let root_unlink_err = match unlink_at_cstr(parent_fd, base, false, &root_full) {
         Ok(()) => return Ok(()),
         Err(e) => {
             if e.code == "ENOENT" {
@@ -228,7 +298,7 @@ fn remove_at_iterative(
         }
     };
 
-    let root_fd = match open_dir_at(parent_fd, parent_path, base) {
+    let root_fd = match open_dir_at_cstr(parent_fd, base, &root_full) {
         Ok(fd) => fd,
         Err(e) => {
             if e.code == "ENOENT" {
@@ -242,7 +312,7 @@ fn remove_at_iterative(
     };
 
     let mut stack = vec![RemoveFrame {
-        name: base.to_string(),
+        name: base.to_owned(),
         full_path: root_full,
         cached_fd: Some(root_fd),
         children: Vec::new(),
@@ -254,32 +324,30 @@ fn remove_at_iterative(
         check_cancel(cancel, "removeTree", &stack[top_idx].full_path)?;
 
         if !stack[top_idx].listed {
-            let (dir_fd, _fd_guard) =
-                match acquire_frame_fd(parent_fd, parent_path, &stack, Some(top_idx)) {
-                    Ok(pair) => pair,
-                    Err(e) if e.code == "ENOENT" => {
-                        stack.pop();
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
+            let (dir_fd, _fd_guard) = match acquire_frame_fd(parent_fd, &stack, Some(top_idx)) {
+                Ok(pair) => pair,
+                Err(e) if e.code == "ENOENT" => {
+                    stack.pop();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let names = list_dir_entries(dir_fd, &stack[top_idx].full_path)?;
             stack[top_idx].children = names;
             stack[top_idx].listed = true;
         }
 
         if let Some(child) = stack[top_idx].children.pop() {
-            let child_full = join_posix(&stack[top_idx].full_path, &child);
-            let (dir_fd, _fd_guard) =
-                match acquire_frame_fd(parent_fd, parent_path, &stack, Some(top_idx)) {
-                    Ok(pair) => pair,
-                    Err(e) if e.code == "ENOENT" => {
-                        stack.pop();
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-            let unlink_err = match unlink_at(dir_fd, &child, false, Some(&child_full)) {
+            let child_full = join_display(&stack[top_idx].full_path, &child);
+            let (dir_fd, _fd_guard) = match acquire_frame_fd(parent_fd, &stack, Some(top_idx)) {
+                Ok(pair) => pair,
+                Err(e) if e.code == "ENOENT" => {
+                    stack.pop();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let unlink_err = match unlink_at_cstr(dir_fd, &child, false, &child_full) {
                 Ok(()) => continue,
                 Err(e) => {
                     if e.code == "ENOENT" {
@@ -292,7 +360,7 @@ fn remove_at_iterative(
                 }
             };
 
-            let child_fd = match open_dir_at(dir_fd, &stack[top_idx].full_path, &child) {
+            let child_fd = match open_dir_at_cstr(dir_fd, &child, &child_full) {
                 Ok(fd) => fd,
                 Err(e) => {
                     if e.code == "ENOENT" {
@@ -329,8 +397,8 @@ fn remove_at_iterative(
         }
         check_cancel(cancel, "removeTree", &frame.full_path)?;
         let parent_idx = stack.len().checked_sub(1);
-        let (par_fd, _par_guard) = acquire_frame_fd(parent_fd, parent_path, &stack, parent_idx)?;
-        match unlink_at(par_fd, &frame.name, true, Some(&frame.full_path)) {
+        let (par_fd, _par_guard) = acquire_frame_fd(parent_fd, &stack, parent_idx)?;
+        match unlink_at_cstr(par_fd, &frame.name, true, &frame.full_path) {
             Ok(()) => {}
             Err(e) if e.code == "ENOENT" => {}
             Err(e) if (e.code == "ENOTEMPTY" || e.code == "EEXIST") && frame.retries < 8 => {
@@ -370,12 +438,14 @@ pub async fn copy_file(
 fn copy_from_in_fd(
     in_fd: i32,
     src_display: &str,
-    dst: &str,
+    dst: &std::path::Path,
+    dst_display: &str,
     mode: u32,
     made: Option<&mut bool>,
     cancel: &AtomicBool,
 ) -> Result<(), SysError> {
     use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(in_fd, &mut st) } != 0 {
@@ -385,7 +455,8 @@ fn copy_from_in_fd(
         return Err(SysError::invalid("copyFile", Some(src_display)));
     }
 
-    let c_dst = CString::new(dst).map_err(|_| SysError::invalid("open", Some(dst)))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| SysError::invalid("open", Some(dst_display)))?;
     let out_fd = unsafe {
         libc::open(
             c_dst.as_ptr(),
@@ -394,7 +465,7 @@ fn copy_from_in_fd(
         )
     };
     if out_fd < 0 {
-        return Err(SysError::last_os_error("open", Some(dst)));
+        return Err(SysError::last_os_error("open", Some(dst_display)));
     }
     if let Some(m) = made {
         *m = true;
@@ -404,7 +475,7 @@ fn copy_from_in_fd(
     let copy_res = (|| -> Result<(), SysError> {
         let mut buf = vec![0u8; COPY_CHUNK_BYTES];
         loop {
-            check_cancel(cancel, "copyFile", dst)?;
+            check_cancel(cancel, "copyFile", dst_display)?;
             let n = unsafe { libc::read(in_fd, buf.as_mut_ptr().cast(), buf.len()) };
             if n < 0 {
                 let e = std::io::Error::last_os_error()
@@ -429,7 +500,7 @@ fn copy_from_in_fd(
                     if e == libc::EINTR {
                         continue;
                     }
-                    return Err(SysError::from_errno(e, "write", Some(dst)));
+                    return Err(SysError::from_errno(e, "write", Some(dst_display)));
                 }
                 off += w as usize;
             }
@@ -467,7 +538,15 @@ fn copy_file_sync(
         return Err(SysError::last_os_error("open", Some(src)));
     }
     let _in_guard = FdGuard(in_fd);
-    copy_from_in_fd(in_fd, src, dst, mode, made, cancel)
+    copy_from_in_fd(
+        in_fd,
+        src,
+        std::path::Path::new(dst),
+        dst,
+        mode,
+        made,
+        cancel,
+    )
 }
 
 #[cfg(not(unix))]
@@ -527,29 +606,111 @@ fn readlink_at(
 }
 
 #[cfg(unix)]
+struct CopyFrame {
+    name: std::ffi::CString,
+    src_display: String,
+    dst_path: std::path::PathBuf,
+    dst_display: String,
+    cached_fd: Option<i32>,
+    children: Vec<std::ffi::CString>,
+    listed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for CopyFrame {
+    fn drop(&mut self) {
+        if let Some(fd) = self.cached_fd.take() {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+}
+
+/// Resolves a dirfd for `stack[target_idx]` during iterative directory copy,
+/// walking down from the nearest cached ancestor so deep trees never exceed
+/// `MAX_CACHED_DIRFDS + 2` open file descriptors.
+#[cfg(unix)]
+fn acquire_copy_fd(
+    root_fd: i32,
+    stack: &[CopyFrame],
+    target_idx: usize,
+) -> Result<(i32, Option<FdGuard>), SysError> {
+    if target_idx == 0 {
+        return Ok((root_fd, None));
+    }
+    if let Some(fd) = stack[target_idx].cached_fd {
+        return Ok((fd, None));
+    }
+    let mut start_fd = root_fd;
+    let mut start_i = 1usize;
+    for i in (1..target_idx).rev() {
+        if let Some(fd) = stack[i].cached_fd {
+            start_fd = fd;
+            start_i = i + 1;
+            break;
+        }
+    }
+    let mut cur_fd = start_fd;
+    let mut cur_owned: Option<FdGuard> = None;
+    for frame in &stack[start_i..=target_idx] {
+        let next_fd = open_dir_at_cstr(cur_fd, &frame.name, &frame.src_display)?;
+        cur_owned = Some(FdGuard(next_fd));
+        cur_fd = next_fd;
+    }
+    Ok((cur_fd, cur_owned))
+}
+
+#[cfg(unix)]
 fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome {
-    use std::ffi::CString;
+    use std::ffi::{CString, OsStr};
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+    use std::path::PathBuf;
 
     let mut made = false;
 
-    fn copy_dir_fd(
-        src_fd: i32,
-        src_path: &str,
-        dst_path: &str,
+    fn copy_dir_iterative(
+        root_fd: i32,
+        root_src: &str,
+        root_dst: &str,
         cancel: &AtomicBool,
     ) -> Result<(), SysError> {
-        let mut names = list_dir_entries(src_fd, src_path)?;
-        names.sort();
+        let mut stack = vec![CopyFrame {
+            name: CString::default(),
+            src_display: root_src.to_string(),
+            dst_path: PathBuf::from(root_dst),
+            dst_display: root_dst.to_string(),
+            cached_fd: None, // owned by caller's `_root_guard`
+            children: Vec::new(),
+            listed: false,
+        }];
 
-        for name in names {
-            check_cancel(cancel, "copyTree", src_path)?;
-            let child_src = join_posix(src_path, &name);
-            let child_dst = join_posix(dst_path, &name);
-            let c_name = CString::new(name.as_str())
-                .map_err(|_| SysError::invalid("copyTree", Some(&child_src)))?;
+        while let Some(top_idx) = stack.len().checked_sub(1) {
+            check_cancel(cancel, "copyTree", &stack[top_idx].src_display)?;
 
+            if !stack[top_idx].listed {
+                let (dir_fd, _fd_guard) = acquire_copy_fd(root_fd, &stack, top_idx)?;
+                let mut names = list_dir_entries(dir_fd, &stack[top_idx].src_display)?;
+                // Sort in reverse byte order so `.pop()` visits entries in ascending order.
+                names.sort_by(|a, b| b.as_bytes().cmp(a.as_bytes()));
+                stack[top_idx].children = names;
+                stack[top_idx].listed = true;
+            }
+
+            let Some(c_name) = stack[top_idx].children.pop() else {
+                stack.pop();
+                continue;
+            };
+
+            let child_src = join_display(&stack[top_idx].src_display, &c_name);
+            let child_dst_path = stack[top_idx]
+                .dst_path
+                .join(OsStr::from_bytes(c_name.as_bytes()));
+            let child_dst_display = join_display(&stack[top_idx].dst_display, &c_name);
+
+            let (src_fd, _fd_guard) = acquire_copy_fd(root_fd, &stack, top_idx)?;
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstatat(src_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
                 != 0
@@ -559,17 +720,31 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
             let ftype = (st.st_mode as u32) & (libc::S_IFMT as u32);
             if ftype == (libc::S_IFLNK as u32) {
                 let target = readlink_at(src_fd, &c_name, &child_src)?;
-                symlink(&target, &child_dst)
-                    .map_err(|e| SysError::from_io(e, "symlink", Some(&child_dst)))?;
+                symlink(&target, &child_dst_path)
+                    .map_err(|e| SysError::from_io(e, "symlink", Some(&child_dst_display)))?;
             } else if ftype == (libc::S_IFDIR as u32) {
-                let sub_fd = open_dir_at(src_fd, src_path, &name)?;
-                let _sub_guard = FdGuard(sub_fd);
+                let sub_fd = open_dir_at_cstr(src_fd, &c_name, &child_src)?;
+                drop(_fd_guard);
                 let mode = ((st.st_mode as u32) & 0o777) | 0o700;
-                fs::DirBuilder::new()
-                    .mode(mode)
-                    .create(&child_dst)
-                    .map_err(|e| SysError::from_io(e, "mkdir", Some(&child_dst)))?;
-                copy_dir_fd(sub_fd, &child_src, &child_dst, cancel)?;
+                if let Err(e) = fs::DirBuilder::new().mode(mode).create(&child_dst_path) {
+                    unsafe { libc::close(sub_fd) };
+                    return Err(SysError::from_io(e, "mkdir", Some(&child_dst_display)));
+                }
+                let cached_fd = if stack.len() < MAX_CACHED_DIRFDS {
+                    Some(sub_fd)
+                } else {
+                    unsafe { libc::close(sub_fd) };
+                    None
+                };
+                stack.push(CopyFrame {
+                    name: c_name,
+                    src_display: child_src,
+                    dst_path: child_dst_path,
+                    dst_display: child_dst_display,
+                    cached_fd,
+                    children: Vec::new(),
+                    listed: false,
+                });
             } else if ftype == (libc::S_IFREG as u32) {
                 let in_fd = unsafe {
                     libc::openat(
@@ -590,7 +765,8 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
                 copy_from_in_fd(
                     in_fd,
                     &child_src,
-                    &child_dst,
+                    &child_dst_path,
+                    &child_dst_display,
                     (st.st_mode as u32) & 0o777,
                     None,
                     cancel,
@@ -631,7 +807,7 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
                 .create(dst)
                 .map_err(|e| SysError::from_io(e, "mkdir", Some(dst)))?;
             made = true;
-            return copy_dir_fd(root_fd, src, dst, cancel);
+            return copy_dir_iterative(root_fd, src, dst, cancel);
         }
         if ft.is_file() {
             return copy_file_sync(src, dst, meta.mode() & 0o777, Some(&mut made), cancel);
@@ -766,14 +942,35 @@ mod tests {
         assert_eq!(err.code, "ECANCELED");
         assert!(src.join("a/f.txt").exists());
 
-        // Deep tree (> 90 levels) removes cleanly without EMFILE or stack overflow.
+        // Deep tree (150 levels) copies AND removes cleanly without EMFILE or stack overflow.
         let deep_root = root.join("deep");
         let mut cur = deep_root.clone();
-        for i in 0..95 {
+        for i in 0..150 {
             cur = cur.join(format!("d{i}"));
         }
         fs::create_dir_all(&cur).unwrap();
         fs::write(cur.join("leaf.txt"), b"ok").unwrap();
+        let deep_copy = root.join("deep-copy");
+        let deep_out = copy_tree(
+            deep_root.to_str().unwrap().to_string(),
+            deep_copy.to_str().unwrap().to_string(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert!(deep_out.made);
+        assert!(deep_out.error.is_none());
+        let mut copied_leaf = deep_copy.clone();
+        for i in 0..150 {
+            copied_leaf = copied_leaf.join(format!("d{i}"));
+        }
+        assert_eq!(fs::read(copied_leaf.join("leaf.txt")).unwrap(), b"ok");
+        remove_tree(
+            deep_copy.to_str().unwrap().to_string(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!deep_copy.exists());
         remove_tree(
             deep_root.to_str().unwrap().to_string(),
             Arc::new(AtomicBool::new(false)),
@@ -781,6 +978,39 @@ mod tests {
         .await
         .unwrap();
         assert!(!deep_root.exists());
+
+        // Non-UTF-8 filenames on Linux copy and remove losslessly.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw_src = root.join("nonutf8-src");
+            let raw_dst = root.join("nonutf8-dst");
+            fs::create_dir_all(&raw_src).unwrap();
+            let bad_name = OsStr::from_bytes(b"bad-\xff-file.bin");
+            fs::write(raw_src.join(bad_name), b"raw-bytes").unwrap();
+            let raw_out = copy_tree(
+                raw_src.to_str().unwrap().to_string(),
+                raw_dst.to_str().unwrap().to_string(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            assert!(raw_out.made && raw_out.error.is_none());
+            assert_eq!(fs::read(raw_dst.join(bad_name)).unwrap(), b"raw-bytes");
+            remove_tree(
+                raw_dst.to_str().unwrap().to_string(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+            remove_tree(
+                raw_src.to_str().unwrap().to_string(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+            assert!(!raw_dst.exists() && !raw_src.exists());
+        }
 
         // Special file (FIFO) at root fails copy_tree with EINVAL and sets made=false.
         let fifo = root.join("pipe");

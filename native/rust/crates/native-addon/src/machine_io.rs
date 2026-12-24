@@ -518,10 +518,11 @@ pub async fn io_verify_file_prefix_fd(
     cancel: Option<&NativeCancelToken>,
 ) -> Result<NativePrefixVerifyResult> {
     let proof = to_prefix_proof(proof)?;
+    let dup = machine_io::dup_fd_cloexec(fd).map_err(sys_error)?;
     let flag = clone_cancel(cancel);
     let res = tokio::task::spawn_blocking(move || {
         verify_file_prefix_fd(
-            fd,
+            dup.as_raw_fd(),
             off.max(0.0) as u64,
             &proof,
             require_newline,
@@ -594,9 +595,10 @@ pub async fn io_compute_file_prefix_fd(
     cancel: Option<&NativeCancelToken>,
 ) -> Result<Option<NativePrefixProof>> {
     let po = to_prefix_opts(opts);
+    let dup = machine_io::dup_fd_cloexec(fd).map_err(sys_error)?;
     let flag = clone_cancel(cancel);
     let res = tokio::task::spawn_blocking(move || {
-        compute_file_prefix_fd(fd, off.max(0.0) as u64, po, Some(&flag))
+        compute_file_prefix_fd(dup.as_raw_fd(), off.max(0.0) as u64, po, Some(&flag))
     })
     .await
     .map_err(|_| Error::new(Status::GenericFailure, "prefix task failed"))?
@@ -625,11 +627,12 @@ pub async fn io_advance_file_prefix_fd(
     cancel: Option<&NativeCancelToken>,
 ) -> Result<Option<NativePrefixProof>> {
     let po = to_prefix_opts(opts);
+    let dup = machine_io::dup_fd_cloexec(fd).map_err(sys_error)?;
     let cloned = prior.and_then(NativePrefixHasher::clone_inner);
     let flag = clone_cancel(cancel);
     let res = tokio::task::spawn_blocking(move || {
         advance_file_prefix_fd(
-            fd,
+            dup.as_raw_fd(),
             from_off.max(0.0) as u64,
             to_off.max(0.0) as u64,
             cloned,
@@ -885,6 +888,16 @@ impl NativeFileLineReader {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.inner.try_lock() {
             guard.take();
+        } else {
+            let inner = Arc::clone(&self.inner);
+            napi::bindgen_prelude::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut guard) = inner.lock() {
+                        guard.take();
+                    }
+                })
+                .await;
+            });
         }
     }
 }
@@ -1039,6 +1052,16 @@ impl NativeGzLineReader {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.inner.try_lock() {
             guard.take();
+        } else {
+            let inner = Arc::clone(&self.inner);
+            napi::bindgen_prelude::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut guard) = inner.lock() {
+                        guard.take();
+                    }
+                })
+                .await;
+            });
         }
     }
 }

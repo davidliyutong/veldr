@@ -70,7 +70,7 @@ export const chatProtocol = defineProtocol('chat', {
    * {ok} once it is installed, else {ok: false, error}. */
   sdkUpload: { params: z.object({ pin: sdkPinSchema.optional() }), result: z.unknown(), stream: true },
   /** Checks whether the machine has a qualifying external JS runtime (Tier 1:
-   * node >= 22 or bun >= 1.2) or verified managed js-runtime (Tier 2); when
+   * node >= 22.13.0 or bun >= 1.4.0) or verified managed js-runtime (Tier 2); when
    * neither is present and url is given, downloads and installs the pinned
    * archive into <base>/deps/js-runtime/<version>/. */
   runtime: {

@@ -1,6 +1,6 @@
 // Standalone ESM entrypoint for chat-host.mjs (bundled via
 // backend/scripts/chat-host-bundle.ts using ONLY node:* built-in modules,
-// compatible with both Node >= 22 and Bun >= 1.2):
+// compatible with both Node >= 22.13.0 and Bun >= 1.4.0):
 //
 //   <runtime> <hostDir>/chat-host.mjs --base DIR --run DIR
 //   <runtime> <hostDir>/chat-host.mjs collab-mcp --session ID --socket PATH

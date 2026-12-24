@@ -1,5 +1,5 @@
 // Pure node:* replacement for #machine/sys/dirnames.ts used only inside the
-// standalone ESM chat-host.mjs bundle (compatible with Node >= 22 and Bun >= 1.2).
+// standalone ESM chat-host.mjs bundle (compatible with Node >= 22.13.0 and Bun >= 1.4.0).
 import { opendir } from 'node:fs/promises';
 
 export type Kind = 'file' | 'dir' | 'link' | 'other' | 'unknown';

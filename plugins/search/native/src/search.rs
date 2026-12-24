@@ -14,7 +14,7 @@ use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::excerpt::{decode_lossy_1to1, excerpt};
-use crate::pattern::{GlobMatcher, QueryMatcher, DEFAULT_IGNORED_DIRS, VCS_DIRS};
+use crate::pattern::{GlobMatcher, MatchAbort, QueryMatcher, DEFAULT_IGNORED_DIRS, VCS_DIRS};
 
 /// Maximum size of a single searched file (4 MiB).
 pub const MAX_FILE_SIZE: u64 = 4 << 20;
@@ -114,11 +114,32 @@ impl Sink for FileSink<'_> {
         if line.last() == Some(&b'\n') {
             line = &line[..line.len() - 1];
         }
-        if line.last() == Some(&b'\r') {
+        let had_cr = line.last() == Some(&b'\r');
+        if had_cr {
             line = &line[..line.len() - 1];
         }
 
         if line.len() > self.max_line_bytes {
+            if had_cr {
+                // `grep-regex` excludes `\n` but leaves `\r` matchable by `\s`,
+                // `[^a]`, etc.; verify the stripped line itself matches before
+                // counting a long-line skip.
+                match self
+                    .matcher
+                    .has_match_bounded(line, self.cancelled, self.deadline)
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(true),
+                    Err(MatchAbort::Cancelled) => {
+                        self.cancelled_hit = true;
+                        return Ok(false);
+                    }
+                    Err(MatchAbort::TimedOut) => {
+                        self.timed_out = true;
+                        return Ok(false);
+                    }
+                }
+            }
             *self.skipped_long_lines = self.skipped_long_lines.saturating_add(1);
             return Ok(true);
         }
@@ -128,7 +149,21 @@ impl Sink for FileSink<'_> {
             return Ok(false);
         }
 
-        let spans = self.matcher.line_matches(line, left);
+        let spans =
+            match self
+                .matcher
+                .line_matches_bounded(line, left, self.cancelled, self.deadline)
+            {
+                Ok(s) => s,
+                Err(MatchAbort::Cancelled) => {
+                    self.cancelled_hit = true;
+                    return Ok(false);
+                }
+                Err(MatchAbort::TimedOut) => {
+                    self.timed_out = true;
+                    return Ok(false);
+                }
+            };
         if spans.is_empty() {
             return Ok(true);
         }
@@ -501,8 +536,15 @@ pub fn run_search(
                 timed_out: false,
             };
 
-            // Cap bytes read to `opts.max_file_size` so growing/virtual files cannot exceed it.
-            let _ = searcher.search_reader(&matcher, file.take(opts.max_file_size), &mut sink);
+            // Cap bytes read to `opts.max_file_size` so growing/virtual files cannot exceed it,
+            // and wrap `matcher` with per-search cancellation and deadline enforcement.
+            let bounded = matcher.bounded(cancelled.as_ref(), deadline);
+            let _ = searcher.search_reader(&bounded, file.take(opts.max_file_size), &mut sink);
+            match bounded.abort_reason() {
+                Some(MatchAbort::Cancelled) => sink.cancelled_hit = true,
+                Some(MatchAbort::TimedOut) => sink.timed_out = true,
+                None => {}
+            }
             if sink.cancelled_hit {
                 return Err(SearchError::Cancelled);
             }
@@ -875,5 +917,44 @@ mod tests {
                 "query {query} took {elapsed:?}, expected strictly linear (< 500ms)"
             );
         }
+
+        // Nullable regexes with failing long prefixes on a single 150 KiB line
+        // (`a+c|`, `a+c|\B`, `a+c|a{0}`, `(?:a+c)?b?`) must stay strictly linear
+        // instead of quadratic O(N²), and still match real occurrences cleanly.
+        let mut long_a = vec![b'a'; 150_000];
+        long_a.push(b'\n');
+        let t_null = TempTree::new(&[("long.txt", &long_a), ("hit.txt", b"aac\naab\n")]);
+        for (query, expected_hits) in [
+            (r"a+c|", 1),
+            (r"a+c|\B", 1),
+            (r"a+c|a{0}", 1),
+            (r"(?:a+c)?b?", 2),
+        ] {
+            let mut opts = t_null.opts(query);
+            opts.regex = true;
+            opts.timeout_ms = 200;
+            let t0 = Instant::now();
+            let out = run_search(&opts, &cancel).unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(out.match_count, expected_hits, "matches for {query}");
+            assert_eq!(out.reason, None, "unexpected truncation for {query}");
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "nullable query {query} took {elapsed:?}, expected linear (< 200ms)"
+            );
+        }
+
+        // False `skipped_long_lines` regression: CRLF line > max_line_bytes must
+        // not be counted when `\s+` only matched the stripped trailing `\r`.
+        let mut crlf_long = vec![b'a'; 1000];
+        crlf_long.extend_from_slice(b"\r\nneedle\r\n");
+        let t_crlf = TempTree::new(&[("crlf.txt", &crlf_long)]);
+        let mut opts_crlf = t_crlf.opts(r"\s+");
+        opts_crlf.regex = true;
+        opts_crlf.max_line_bytes = 512;
+        let out_crlf = run_search(&opts_crlf, &cancel).unwrap();
+        assert_eq!(out_crlf.match_count, 0);
+        assert_eq!(out_crlf.skipped_long_lines, None);
+        assert_eq!(out_crlf.reason, None);
     }
 }

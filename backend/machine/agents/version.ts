@@ -11,7 +11,7 @@ import { type FileHandle } from 'node:fs/promises';
 import { NotRegular } from '#shared/host/regular.ts';
 import type { NativePrefixHasher, NativePrefixProof } from '#shared/native/index.ts';
 import { sqliteFingerprint, withCancelToken } from '#machine/io.ts';
-import { requireNativeAddon } from '#machine/sys/libc.ts';
+import { requireNativeAddon, rethrowSysError } from '#machine/sys/libc.ts';
 
 /** Files up to this consumed offset (16 MiB) use exact full-prefix SHA-256. */
 export const MAX_FULL_PREFIX_BYTES = 16 << 20;
@@ -169,9 +169,15 @@ export async function verifyPrefix(
     const st = await fh.stat({ bigint: true });
     if (!sampledStatOk(st, off, proof)) return { ok: false };
   }
-  const res = await withCancelToken(opts.signal, (token) =>
-    requireNativeAddon().ioVerifyFilePrefixFd(fh.fd, off, proof, opts.requireNewline ?? false, false, token),
-  );
+  let res;
+  try {
+    res = await withCancelToken(opts.signal, (token) =>
+      requireNativeAddon().ioVerifyFilePrefixFd(fh.fd, off, proof, opts.requireNewline ?? false, false, token),
+    );
+  } catch (e) {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    rethrowSysError(e, 'read', '');
+  }
   if (!res.ok) return { ok: false };
   const hash = res.takeHasher() ?? undefined;
   return hash ? { ok: true, hash } : { ok: true };
@@ -193,9 +199,15 @@ export async function advancePrefix(
 ): Promise<PrefixProof | undefined> {
   if (toOff <= 0) return undefined;
   opts.signal?.throwIfAborted();
-  const proof = await withCancelToken(opts.signal, (token) =>
-    requireNativeAddon().ioAdvanceFilePrefixFd(fh.fd, fromOff, toOff, priorHash ?? null, toNativePrefixOptions(opts), token),
-  );
+  let proof;
+  try {
+    proof = await withCancelToken(opts.signal, (token) =>
+      requireNativeAddon().ioAdvanceFilePrefixFd(fh.fd, fromOff, toOff, priorHash ?? null, toNativePrefixOptions(opts), token),
+    );
+  } catch (e) {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    rethrowSysError(e, 'read', '');
+  }
   const out = fromNativeProof(proof);
   if (!out || out.mode !== 'sampled') return out;
   // Populate stat identity/ctimeNs via `fh.stat` so any injected stat wrapper matches.

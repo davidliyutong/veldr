@@ -39,7 +39,7 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
   const session = { client: target.client };
   const loadNativeAddon = packagedNativeLoader(m, directory);
   async function load() {
-    await preloadNativeAddon({ instance: target.instance }).catch(() => {});
+    await preloadNativeAddon({ hostDir: target.host, instance: target.instance }).catch(() => {});
     const code = await readRegular(path.join(directory, 'machine.mjs'), m.size, { noFollow: true });
     if (!code || code.length !== m.size) throw new Fail('plugin_not_installed', 409);
     const module = await importModule(code, m.integrity, sdk);

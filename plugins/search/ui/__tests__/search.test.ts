@@ -14,7 +14,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { withTestRoot } from '@test/teardown';
 
-vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
+vi.mock('../../../../renderer/src/lib/conn', () => ({
+  conn: { setTheme: () => {}, send: () => {}, connected: true },
+}));
 
 import { t } from '@host/i18n';
 import { isItem, useMenu } from '@workspace/ui/contextMenu';
@@ -41,7 +43,7 @@ import { tooltipText } from '@workspace/ui/testing';
 withPlugins([filesPlugin, searchPlugin, vscodePlugin]);
 
 const result: SearchResult = {
-  engine: 'rg',
+  engine: 'native',
   dir: '/home/u/w1',
   matchCount: 3,
   files: [
@@ -60,12 +62,18 @@ const result: SearchResult = {
         { line: 9, col: 1, preview: 'needle', ranges: [[0, 6]] },
       ],
     },
-    { path: 'b.md', matches: [{ line: 1, col: 3, preview: 'A needle', ranges: [[2, 8]] }] },
+    {
+      path: 'b.md',
+      matches: [{ line: 1, col: 3, preview: 'A needle', ranges: [[2, 8]] }],
+    },
   ],
 };
 
 it('exposes its settings and service trigger before loading', () => {
-  expect(unloadedPlugin(searchManifest)).toMatchObject({ settings: { section: 'search' }, activationEvents: ['onService:search'] });
+  expect(unloadedPlugin(searchManifest)).toMatchObject({
+    settings: { section: 'search' },
+    activationEvents: ['onService:search'],
+  });
 });
 
 describe('model', () => {
@@ -74,7 +82,10 @@ describe('model', () => {
     expect(rows.map((r) => r.id)).toEqual(['f:src/a.go', 'm:0:src/a.go', 'm:1:src/a.go', 'f:b.md', 'm:0:b.md']);
     expect(resultRows(result, { 'src/a.go': true }).map((r) => r.id)).toEqual(['f:src/a.go', 'f:b.md', 'm:0:b.md']);
     expect(matchesOf(result.files[0])).toBe(3);
-    expect(splitPath('src/lib/a.go')).toEqual({ name: 'a.go', folder: 'src/lib' });
+    expect(splitPath('src/lib/a.go')).toEqual({
+      name: 'a.go',
+      folder: 'src/lib',
+    });
     expect(splitPath('a.go')).toEqual({ name: 'a.go', folder: '' });
     expect(joinPath('/home/u', 'a/b')).toBe('/home/u/a/b');
     expect(joinPath('/', 'etc/x')).toBe('/etc/x');
@@ -86,14 +97,41 @@ describe('model', () => {
   });
 
   it('sends only the options that are on and distinguishes noIgnore in paramsKey', () => {
-    setSearch({ query: 'x', regex: false, caseSensitive: true, wholeWord: false, noIgnore: false, include: ' *.go ', exclude: '' });
-    expect(paramsFor('/d')).toEqual({ dir: '/d', query: 'x', caseSensitive: true, include: '*.go' });
+    setSearch({
+      query: 'x',
+      regex: false,
+      caseSensitive: true,
+      wholeWord: false,
+      noIgnore: false,
+      include: ' *.go ',
+      exclude: '',
+    });
+    expect(paramsFor('/d')).toEqual({
+      dir: '/d',
+      query: 'x',
+      caseSensitive: true,
+      include: '*.go',
+    });
     const kOff = paramsKey('a', paramsFor('/d'));
-    expect(paramsKey('a', { dir: '/d', query: 'x', caseSensitive: true, include: '*.go', noIgnore: false })).toBe(kOff);
+    expect(
+      paramsKey('a', {
+        dir: '/d',
+        query: 'x',
+        caseSensitive: true,
+        include: '*.go',
+        noIgnore: false,
+      }),
+    ).toBe(kOff);
 
     setSearch({ noIgnore: true });
     const pOn = paramsFor('/d');
-    expect(pOn).toEqual({ dir: '/d', query: 'x', caseSensitive: true, noIgnore: true, include: '*.go' });
+    expect(pOn).toEqual({
+      dir: '/d',
+      query: 'x',
+      caseSensitive: true,
+      noIgnore: true,
+      include: '*.go',
+    });
     expect(paramsKey('a', pOn)).not.toBe(kOff);
   });
 
@@ -101,9 +139,19 @@ describe('model', () => {
     const prev = useSettings.getState().values;
     try {
       setSearch({ noIgnore: false });
-      useSettings.setState({ values: { ...prev, [RESPECT_IGNORE_SETTING]: { value: false, source: 'global' } } });
+      useSettings.setState({
+        values: {
+          ...prev,
+          [RESPECT_IGNORE_SETTING]: { value: false, source: 'global' },
+        },
+      });
       expect(useSearch.getState().noIgnore).toBe(true);
-      useSettings.setState({ values: { ...prev, [RESPECT_IGNORE_SETTING]: { value: true, source: 'global' } } });
+      useSettings.setState({
+        values: {
+          ...prev,
+          [RESPECT_IGNORE_SETTING]: { value: true, source: 'global' },
+        },
+      });
       expect(useSearch.getState().noIgnore).toBe(false);
     } finally {
       useSettings.setState({ values: prev });
@@ -114,8 +162,17 @@ describe('model', () => {
 
 describe('what is kept', () => {
   it('keeps the query and its options across reloads, not the ignore files’ switch (a setting)', () => {
-    setSearch({ query: 'needle', regex: true, include: '*.go', noIgnore: true });
-    expect(readPersistent('search.panel', {})).toMatchObject({ query: 'needle', regex: true, include: '*.go' });
+    setSearch({
+      query: 'needle',
+      regex: true,
+      include: '*.go',
+      noIgnore: true,
+    });
+    expect(readPersistent('search.panel', {})).toMatchObject({
+      query: 'needle',
+      regex: true,
+      include: '*.go',
+    });
     expect(readPersistent('search.panel', {})).not.toHaveProperty('noIgnore');
     setSearch({ query: '', regex: false, include: '', noIgnore: false });
   });
@@ -142,9 +199,16 @@ describe('the panel', () => {
         if (hold) await hold;
         if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         if (p.query === '(')
-          return new Response(JSON.stringify({ error: 'bad_regex', message: 'bad_regex: missing )', detail: 'missing )' }), {
-            status: 400,
-          });
+          return new Response(
+            JSON.stringify({
+              error: 'bad_regex',
+              message: 'bad_regex: missing )',
+              detail: 'missing )',
+            }),
+            {
+              status: 400,
+            },
+          );
         return new Response(JSON.stringify({ ...reply, dir: p.dir }));
       }
       return new Response('{}');
@@ -152,12 +216,28 @@ describe('the panel', () => {
     hub = new FakeHub();
     hub.machine('a', [FakeHub.term('s1', { cwd: '/home/u/w1' })], {
       version: 2,
-      workspaces: [{ id: 'w1', name: '', cwd: '/home/u/w1', tabs: [{ root: { terminal: 's1' }, focused: 's1' }], selected: 0 }],
+      workspaces: [
+        {
+          id: 'w1',
+          name: '',
+          cwd: '/home/u/w1',
+          tabs: [{ root: { terminal: 's1' }, focused: 's1' }],
+          selected: 0,
+        },
+      ],
       selected: 0,
     });
     hub.install();
     const s = useStore.getState();
-    s.setMachines([{ id: 'a', label: 'a', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+    s.setMachines([
+      {
+        id: 'a',
+        label: 'a',
+        kind: 'ssh',
+        status: 'ready',
+        info: { home: '/home/u' },
+      } as unknown as MachineState,
+    ]);
     s.selectMachine('a');
     hub.model.subscribe('a');
     await settle();
@@ -193,13 +273,19 @@ describe('the panel', () => {
     await act(async () => {
       await vi.waitFor(() => expect(useSearch.getState().result?.m).toBe('b'));
     });
-    expect(useSearch.getState().result).toMatchObject({ m: 'b', dir: '/requested' });
+    expect(useSearch.getState().result).toMatchObject({
+      m: 'b',
+      dir: '/requested',
+    });
   });
   it('invalidates only the searched folder on its machine, including changes during a read', async () => {
     const decorations = await serviceRegistry.resolve(FileDecorationsService);
     if (!decorations) throw new Error('missing decorations service');
     const subscribe = vi.fn<NonNullable<typeof decorations.onFileActivity>>(() => () => {});
-    serviceRegistry.provide(FileDecorationsService, { ...decorations, onFileActivity: subscribe });
+    serviceRegistry.provide(FileDecorationsService, {
+      ...decorations,
+      onFileActivity: subscribe,
+    });
     const [notify] = subscribe.mock.calls[0]!;
     setSearch({ query: 'needle' });
     await runSearch('a', '/d');
@@ -233,7 +319,7 @@ describe('the panel', () => {
     const marks = [...ui.host.querySelectorAll('.search-match')][0].querySelectorAll('mark.match');
     expect([...marks].map((m) => m.textContent)).toEqual(['Needle', 'needle']);
     expect(ui.host.querySelector('.search-status')!.textContent).toContain('3');
-    expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg'));
+    expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.native'));
   });
 
   /** The items of the panel's "⋯" (its header's), opened. */
@@ -258,18 +344,6 @@ describe('the panel', () => {
       { dir: '/home/u/w1', query: 'needle' },
       { dir: '/home/u/w1', query: 'needle', noIgnore: true },
     ]);
-    expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg.noIgnore'));
-  });
-
-  it('shows the native search engine label for both ignore modes', async () => {
-    reply = { ...result, engine: 'native' };
-    setSearch({ query: 'needle' });
-    await ui.renderAsync(inPanel(SearchPanel));
-    await act(async () => settle());
-    expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.native'));
-    const item = (await moreItems()).find((i) => i.label === t('search.noIgnore'))!;
-    await act(async () => item.run!());
-    await act(async () => settle());
     expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.native.noIgnore'));
   });
 
@@ -292,24 +366,45 @@ describe('the panel', () => {
 
   it('says there are no results with an empty state, and its empty space’s menu expands, collapses and copies them all', async () => {
     const clipboard = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText: clipboard }, configurable: true });
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: clipboard },
+      configurable: true,
+    });
     // The machine never answers: what is shown is the result set here.
     hold = new Promise(() => {});
     setSearch({
       query: 'none',
-      result: { m: 'a', key: paramsKey('a', { dir: '/home/u/w1', query: 'none' }), data: { ...result, files: [], matchCount: 0 } },
+      result: {
+        m: 'a',
+        key: paramsKey('a', { dir: '/home/u/w1', query: 'none' }),
+        data: { ...result, files: [], matchCount: 0 },
+      },
     });
     await ui.renderAsync(inPanel(SearchPanel));
     const results = ui.host.querySelector<HTMLElement>('.search-results')!;
     expect(results.querySelector('.empty-note')?.textContent).toContain(t('search.noResults'));
 
     await act(async () =>
-      setSearch({ query: 'needle', result: { m: 'a', key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }), data: result } }),
+      setSearch({
+        query: 'needle',
+        result: {
+          m: 'a',
+          key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }),
+          data: result,
+        },
+      }),
     );
     expect(results.querySelector('.empty-note')).toBeNull();
     const blank = async () => {
       await act(async () =>
-        results.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+        results.dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: 5,
+            clientY: 5,
+          }),
+        ),
       );
       return (useMenu.getState().menu?.entries ?? []).filter(isItem);
     };
@@ -334,7 +429,12 @@ describe('the panel', () => {
       result: {
         m: 'a',
         key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }),
-        data: { ...result, truncated: true, reason: 'long_line', skippedLongLines: 2 },
+        data: {
+          ...result,
+          truncated: true,
+          reason: 'long_line',
+          skippedLongLines: 2,
+        },
       },
     });
     await ui.renderAsync(inPanel(SearchPanel));
@@ -393,7 +493,10 @@ describe('the panel', () => {
 
   it('registers FindTarget to focus query input and opens right-click context menu on file and match rows', async () => {
     const clipboard = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText: clipboard }, configurable: true });
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: clipboard },
+      configurable: true,
+    });
     setSearch({
       query: 'needle',
       result: {
@@ -418,7 +521,15 @@ describe('the panel', () => {
     // Right-click a file row: Open (at the file), the explorer's entries
     // for it (its own Open aside), Add to Exclude, Dismiss (no Copy Line).
     const fileRow = ui.host.querySelector<HTMLElement>('[data-row="file"]')!;
-    await act(async () => fileRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
+    await act(async () =>
+      fileRow.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          clientX: 5,
+          clientY: 5,
+        }),
+      ),
+    );
     let items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
     let labels = items.map((i) => i.label);
     expect(labels[0]).toBe(t('search.menu.open'));
@@ -434,7 +545,15 @@ describe('the panel', () => {
 
     // Right-click a match row: Copy Line too.
     const matchRow = ui.host.querySelector<HTMLElement>('.search-match')!;
-    await act(async () => matchRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
+    await act(async () =>
+      matchRow.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          clientX: 5,
+          clientY: 5,
+        }),
+      ),
+    );
     items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
     labels = items.map((i) => i.label);
     expect(labels.slice(0, 2)).toEqual([t('search.menu.open'), t('search.menu.copyLine')]);
@@ -473,27 +592,81 @@ describe('the panel', () => {
     inp.focus();
 
     // Plain ArrowDown when not stepping history focuses the results list.
-    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    await act(async () =>
+      inp.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
     expect(document.activeElement).toBe(ui.host.querySelector('.search-results'));
 
     // ArrowUp from input steps into history, ArrowDown restores draft.
     inp.focus();
-    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
+    await act(async () =>
+      inp.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowUp',
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
     expect(useSearch.getState().query).toBe('second');
-    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
+    await act(async () =>
+      inp.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowUp',
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
     expect(useSearch.getState().query).toBe('first');
-    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    await act(async () =>
+      inp.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
     expect(useSearch.getState().query).toBe('second');
-    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    await act(async () =>
+      inp.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    );
     expect(useSearch.getState().query).toBe('draft');
 
     // Alt+ArrowUp / Alt+ArrowDown also navigate history.
     await act(async () =>
-      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true })),
+      inp.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowUp',
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
     );
     expect(useSearch.getState().query).toBe('second');
     await act(async () =>
-      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true })),
+      inp.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
     );
     expect(useSearch.getState().query).toBe('draft');
   });

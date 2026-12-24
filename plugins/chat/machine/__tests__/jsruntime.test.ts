@@ -1,10 +1,10 @@
 // 3-tier JS runtime resolution, managed js-runtime store, chat-host.mjs
 // staging, hidden-terminal cross-tier upgrade matching, and extended real
-// Node (>=22) + Bun (>=1.2) smoke tests of the standalone chat-host.mjs bundle.
+// Node (>=22.13.0) + Bun (>=1.4.0) smoke tests of the standalone chat-host.mjs bundle.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -470,6 +470,68 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       expect(reacquired).not.toBeNull();
       releaseStartLockFile(lockPath, reacquired!);
       expect(existsSync(lockPath)).toBe(false);
+
+      // 6. Abandoned .chat-start.lock.reclaim (>2s old) is atomically renamed away
+      // so stale lock recovery completes well inside the 10s start deadline.
+      writeFileSync(lockPath, '999999\n', { mode: 0o600 });
+      utimesSync(lockPath, old, old);
+      const reclaimDir = join(run, '.chat-start.lock.reclaim');
+      mkdirSync(reclaimDir, { mode: 0o700 });
+      const oldReclaim = new Date(Date.now() - 5_000);
+      utimesSync(reclaimDir, oldReclaim, oldReclaim);
+      expect(tryAcquireStartLockFile(run, lockPath)).toBeNull();
+      expect(existsSync(reclaimDir)).toBe(false);
+      expect(tryAcquireStartLockFile(run, lockPath)).toBeNull();
+      expect(existsSync(lockPath)).toBe(false);
+      const recovered = tryAcquireStartLockFile(run, lockPath);
+      expect(recovered).not.toBeNull();
+      releaseStartLockFile(lockPath, recovered!);
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    'standalone/sys-fs.ts releases in-process tryLock on FileHandle.close() and handles fd reuse safely',
+    async () => {
+      const sfs = await import('../../../../backend/hosts/machine/standalone/sys-fs.ts');
+      const dir = realpathSync(tempDir('standalone-lock-'));
+      const fileA = join(dir, 'session-a.jsonl');
+      const fileB = join(dir, 'session-b.jsonl');
+      writeFileSync(fileA, 'a\n', { mode: 0o600 });
+      writeFileSync(fileB, 'b\n', { mode: 0o600 });
+
+      // 1. Acquire via openNoLinksAsync + tryLock, verify contention, close via fh.close(), re-acquire cleanly.
+      const fh1 = await sfs.openNoLinksAsync(fileA, constants.O_RDWR | constants.O_NOFOLLOW);
+      expect(sfs.tryLock(fh1.fd)).toBe(true);
+      const fh2 = await sfs.openNoLinksAsync(fileA, constants.O_RDWR | constants.O_NOFOLLOW);
+      expect(sfs.tryLock(fh2.fd)).toBe(false);
+      await fh2.close();
+      await fh1.close();
+
+      // Re-acquiring fileA in the same process must succeed (Pi session resume).
+      const fh3 = await sfs.openNoLinksAsync(fileA, constants.O_RDWR | constants.O_NOFOLLOW);
+      expect(sfs.tryLock(fh3.fd)).toBe(true);
+      await fh3.close();
+
+      // 2. If a raw fd was closed without unlock() and OS reuses the numeric fd
+      // for a different file, tryLock must prune the stale entry and lock the new inode.
+      const rawA = sfs.openNoLinks(fileA, constants.O_RDWR | constants.O_NOFOLLOW);
+      expect(sfs.tryLock(rawA)).toBe(true);
+      const { closeSync } = await import('node:fs');
+      closeSync(rawA);
+      const rawB = sfs.openNoLinks(fileB, constants.O_RDWR | constants.O_NOFOLLOW);
+      const rawB2 = sfs.openNoLinks(fileB, constants.O_RDWR | constants.O_NOFOLLOW);
+      try {
+        expect(sfs.tryLock(rawB)).toBe(true);
+        // If rawB reused rawA's numeric fd, rawB's inode MUST actually be locked now!
+        expect(sfs.tryLock(rawB2)).toBe(false);
+        // And fileA's stale lock was pruned so fileA can be locked again.
+        const fhA2 = await sfs.openNoLinksAsync(fileA, constants.O_RDWR | constants.O_NOFOLLOW);
+        expect(sfs.tryLock(fhA2.fd)).toBe(true);
+        await fhA2.close();
+      } finally {
+        sfs.closeQuietly(rawB2);
+        sfs.closeQuietly(rawB);
+      }
     },
   );
 });

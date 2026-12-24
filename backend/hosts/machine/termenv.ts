@@ -71,7 +71,7 @@ export async function termEnvCommand(argv: string[]): Promise<number> {
   }
   // The program does not see the core's session and socket (CORE_VARS).
   for (const k of CORE_VARS) delete merged[k];
-  await preloadNativeAddon().catch(() => {});
+  await preloadNativeAddon(reply.hostDir ? { hostDir: reply.hostDir } : {}).catch(() => {});
   try {
     execReplace(cmd, merged);
   } catch (e) {

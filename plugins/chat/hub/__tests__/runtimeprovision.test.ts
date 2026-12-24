@@ -276,4 +276,45 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     expect(await prov.ensure(m, sig())).toBe(true);
     expect(uploadedPins.map((p) => `${p.version}:${p.platform}`)).toEqual(['1.9.4:linux-arm64-musl', '1.9.5:linux-arm64-musl']);
   });
+
+  test('retries chat.runtime once with corrected platform pin before uploading from Hub', async () => {
+    const dir = tempDir('rtp-retry-');
+    const b1 = await makeRuntimeZip('1.9.6', 'linux-arm64-musl');
+    const rel: JsRuntimeRelease = {
+      version: '1.9.6',
+      urlTemplate: 'https://invalid.example/{file}',
+      artifacts: {
+        'linux-arm64': { name: 'bun-glibc.zip', sha256: '0'.repeat(64) },
+        'linux-arm64-musl': { name: 'bun-musl.zip', sha256: sha256(b1), sizeBytes: b1.byteLength },
+      },
+    };
+    const runtimePins: string[] = [];
+    let uploads = 0;
+    const customMachine = defineMachine(chatProtocol, () => ({
+      actions: {
+        open: async () => {},
+        restart: async () => {
+          throw new Error('unused');
+        },
+        sdk: async () => ({ installed: true }),
+        sdkUpload: async () => {},
+        runtime: async (p) => {
+          const plat = (p.pin as JsRuntimeWirePin | undefined)?.platform ?? 'none';
+          runtimePins.push(plat);
+          if (plat === 'linux-arm64-musl') return { ready: true, tier: 2, kind: 'managed', platform: 'linux-arm64-musl' };
+          return { ready: false, platform: 'linux-arm64-musl' };
+        },
+        runtimeUpload: async () => {
+          uploads++;
+        },
+      },
+    }));
+    const r = await rig({ features: [customMachine] });
+    cleanups.push(() => r.close());
+    const m = makeMachine(r.session, 'm-musl-installed', { os: 'linux', arch: 'arm64' });
+    const prov = new RuntimeProvision({ transport, cacheDir: join(dir, 'cache'), offline: true, release: rel, logger: () => {} });
+    expect(await prov.ensure(m, sig())).toBe(true);
+    expect(runtimePins).toEqual(['linux-arm64', 'linux-arm64-musl']);
+    expect(uploads).toBe(0);
+  });
 });
