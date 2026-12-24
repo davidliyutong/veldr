@@ -507,9 +507,15 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       await fh2.close();
       await fh1.close();
 
-      // Re-acquiring fileA in the same process must succeed (Pi session resume).
+      // Re-acquiring fileA in the same process must succeed (Pi session resume),
+      // and a repeated close on the already-closed fh1 must not drop fh3's lock
+      // even when the OS recycles fh1's numeric fd.
       const fh3 = await sfs.openNoLinksAsync(fileA, constants.O_RDWR | constants.O_NOFOLLOW);
       expect(sfs.tryLock(fh3.fd)).toBe(true);
+      await fh1.close().catch(() => {});
+      const fh4 = await sfs.openNoLinksAsync(fileA, constants.O_RDWR | constants.O_NOFOLLOW);
+      expect(sfs.tryLock(fh4.fd)).toBe(false);
+      await fh4.close();
       await fh3.close();
 
       // 2. If a raw fd was closed without unlock() and OS reuses the numeric fd

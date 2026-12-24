@@ -13,13 +13,14 @@ export const linkGuard = { refusedEverywhere: linux || darwin };
 
 function wrapHandleForLockRelease(fh: FileHandle): FileHandle {
   const fd = fh.fd;
+  let released = false;
   const origClose = fh.close.bind(fh);
   fh.close = async () => {
-    try {
-      return await origClose();
-    } finally {
+    if (!released) {
+      released = true;
       unlock(fd);
     }
+    return origClose();
   };
   return fh;
 }
