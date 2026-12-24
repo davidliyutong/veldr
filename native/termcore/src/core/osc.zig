@@ -517,3 +517,57 @@ test "OSC 7501 parser and StatusTracker turn & 32-record eviction" {
     defer p3_mut.deinit(a);
     try std.testing.expect(p3_mut.status.?.msg == null);
 }
+
+test "OSC 7501 startup sub-record, all 5 turn transitions, and 12 malformed negative cases" {
+    const a = std.testing.allocator;
+    var tr = StatusTracker.init(a);
+    defer tr.deinit();
+
+    // All 12 malformed / negative inputs must return null and leave reported == false.
+    const bad_inputs = [_][]const u8{
+        "",
+        "?",
+        "clear",
+        "state=bogus:app=codex",
+        "state=working;app=codex",
+        "STATE=working",
+        "state=WORKING",
+        "state=working:id=/leading",
+        "state=working:id=trailing/",
+        "state=working:id=a//b",
+        "state=working:id=",
+        "{\"state\":\"working\"}",
+    };
+    for (bad_inputs) |bad| {
+        try std.testing.expect((try parseOsc7501(a, bad)) == null);
+    }
+    try std.testing.expect(!tr.reported);
+    try std.testing.expect(tr.status == null);
+    try std.testing.expectEqual(@as(u64, 0), tr.turn);
+
+    // Startup dialog sub-record leaves root status == null, sets reported = true, turn = 0.
+    try tr.apply((try parseOsc7501(a, "state=blocked:app=codex:kind=permission:id=startup/trust")).?);
+    try std.testing.expect(tr.status == null);
+    try std.testing.expect(tr.reported);
+    try std.testing.expectEqual(@as(u64, 0), tr.turn);
+    try std.testing.expect(tr.records.get("startup/trust") != null);
+
+    try tr.apply((try parseOsc7501(a, "state=clear:id=startup/trust")).?);
+    try std.testing.expect(tr.status == null);
+    try std.testing.expectEqual(@as(usize, 0), tr.records.count());
+
+    // All 5 turn-increment transitions: working -> blocked | done | idle | error | clear.
+    const leaves = [_][]const u8{
+        "state=blocked:app=codex:kind=question",
+        "state=done:app=codex",
+        "state=idle:app=codex",
+        "state=error:app=codex",
+        "state=clear",
+    };
+    for (leaves, 1..) |leave_payload, expected_turn| {
+        try tr.apply((try parseOsc7501(a, "state=working:app=codex")).?);
+        try tr.apply((try parseOsc7501(a, leave_payload)).?);
+        try std.testing.expectEqual(@as(u64, expected_turn), tr.turn);
+    }
+    try std.testing.expect(tr.status == null);
+}

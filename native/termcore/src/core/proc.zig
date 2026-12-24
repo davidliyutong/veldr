@@ -631,11 +631,16 @@ pub fn getEnvSlice(name: []const u8) ?[]const u8 {
 }
 
 test "isInteractiveShell matches TS behavior" {
+    try std.testing.expect(isInteractiveShell(&.{"/bin/sh"}));
     try std.testing.expect(isInteractiveShell(&.{ "/bin/zsh", "-l" }));
+    try std.testing.expect(isInteractiveShell(&.{"-zsh"}));
     try std.testing.expect(isInteractiveShell(&.{"-bash"}));
+    try std.testing.expect(isInteractiveShell(&.{ "/bin/bash", "--login", "-i" }));
+    try std.testing.expect(isInteractiveShell(&.{ "/bin/bash", "--rcfile", "/tmp/rc" }));
     try std.testing.expect(!isInteractiveShell(&.{ "/bin/sh", "-c", "echo hi" }));
     try std.testing.expect(!isInteractiveShell(&.{ "/bin/bash", "-lc", "echo hi" }));
     try std.testing.expect(!isInteractiveShell(&.{ "/bin/bash", "script.sh" }));
+    try std.testing.expect(!isInteractiveShell(&.{ "codex", "--remote", "ws://127.0.0.1:9000" }));
     try std.testing.expect(!isInteractiveShell(&.{"/usr/bin/python3"}));
 }
 

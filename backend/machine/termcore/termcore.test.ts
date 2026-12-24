@@ -126,16 +126,94 @@ describe('termcore units', () => {
     const exeDigest = await import('node:crypto').then((c) => c.createHash('sha256').update(readFileSync(process.execPath)).digest('hex'));
     writeFileSync(
       ic.metaPath,
-      JSON.stringify({ pid: 4242, version: 'internal-2.0.0', digest: exeDigest, holder_digest: exeDigest, socket_ino: '999' }),
+      JSON.stringify({
+        pid: 4242,
+        core_id: 'cid',
+        version: 'internal-2.0.0',
+        digest: exeDigest,
+        holder_digest: exeDigest,
+        socket_dev: '1',
+        socket_ino: '999',
+      }),
     );
     expect(await ic.inspectRunning(adopted)).toBe('match');
+
+    // Mismatched socket_dev or core_id -> legacy-ts.
+    writeFileSync(
+      ic.metaPath,
+      JSON.stringify({
+        pid: 4242,
+        core_id: 'other-cid',
+        version: 'internal-2.0.0',
+        digest: exeDigest,
+        holder_digest: exeDigest,
+        socket_dev: '1',
+        socket_ino: '999',
+      }),
+    );
+    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
+    writeFileSync(
+      ic.metaPath,
+      JSON.stringify({
+        pid: 4242,
+        core_id: 'cid',
+        version: 'internal-2.0.0',
+        digest: exeDigest,
+        holder_digest: exeDigest,
+        socket_dev: '2',
+        socket_ino: '999',
+      }),
+    );
+    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
+
+    // Live hello version mismatch -> mismatch-standalone.
+    writeFileSync(
+      ic.metaPath,
+      JSON.stringify({
+        pid: 4242,
+        core_id: 'cid',
+        version: 'internal-2.0.0',
+        digest: exeDigest,
+        holder_digest: exeDigest,
+        socket_dev: '1',
+        socket_ino: '999',
+      }),
+    );
+    expect(await ic.inspectRunning({ ...adopted, version: 'internal-1.9.9' })).toBe('mismatch-standalone');
 
     // Different holder digest -> mismatch-standalone.
     writeFileSync(
       ic.metaPath,
-      JSON.stringify({ pid: 4242, version: 'internal-2.0.0', digest: exeDigest, holder_digest: '0'.repeat(64), socket_ino: '999' }),
+      JSON.stringify({
+        pid: 4242,
+        core_id: 'cid',
+        version: 'internal-2.0.0',
+        digest: exeDigest,
+        holder_digest: '0'.repeat(64),
+        socket_dev: '1',
+        socket_ino: '999',
+      }),
     );
     expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
+
+    // Symlinked termcore.meta is refused by O_NOFOLLOW.
+    const realMeta = posix.join(dirs.run, 'real-meta.json');
+    writeFileSync(
+      realMeta,
+      JSON.stringify({
+        pid: 4242,
+        core_id: 'cid',
+        version: 'internal-2.0.0',
+        digest: exeDigest,
+        holder_digest: exeDigest,
+        socket_dev: '1',
+        socket_ino: '999',
+      }),
+    );
+    rmSync(ic.metaPath, { force: true });
+    symlinkSync(realMeta, ic.metaPath);
+    expect(ic.readMeta()).toBeNull();
+    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
   });
 });
 
@@ -179,6 +257,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
       fgPollMs?: number;
       exitGraceMs?: number;
       ringBytes?: number;
+      maxDbPages?: number;
       dbPath?: string;
     } = {},
   ) => {
@@ -186,6 +265,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     if (opts.fgPollMs !== undefined) daemonArgs.push('--fg-poll-ms', String(opts.fgPollMs));
     if (opts.exitGraceMs !== undefined) daemonArgs.push('--exit-grace-ms', String(opts.exitGraceMs));
     if (opts.ringBytes !== undefined) daemonArgs.push('--ring-bytes', String(opts.ringBytes));
+    if (opts.maxDbPages !== undefined) daemonArgs.push('--max-db-pages', String(opts.maxDbPages));
     const core = new InternalCore({
       dirs,
       session,
@@ -836,27 +916,68 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     expect(readdirSync(real)).toEqual([]);
   });
 
-  test('8. pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder', async () => {
-    const dirs = nextDirs('full');
-    const invokedMarker = posix.join(dirs.home, 'holder-invoked');
-    const stubHolder = posix.join(dirs.home, 'never-invoked-holder');
+  test('8. pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder, while runtime OSC persistence never crashes termcore', async () => {
+    // 1. Genuine SQLITE_FULL via --max-db-pages rejects terminal.run with kind='no_space'
+    //    before spawning pty-holder.
+    const dirsFull = nextDirs('full');
+    const invokedMarker = posix.join(dirsFull.home, 'holder-invoked');
+    const stubHolder = posix.join(dirsFull.home, 'never-invoked-holder');
     writeFileSync(stubHolder, `#!/bin/sh\necho 1 > '${invokedMarker}'\nexit 1\n`, { mode: 0o700 });
-    const core = newCore(dirs, 'sess-full', { holderBinOverride: stubHolder });
-    await core.start();
-    const db = new DatabaseSync(core.dbPath);
-    try {
-      db.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON terminals BEGIN SELECT RAISE(ABORT,'database or disk is full'); END");
-      const { conn } = await dialCore(posix.join(dirs.run, 'hc.sock'));
+    const coreFull = newCore(dirsFull, 'sess-full', { holderBinOverride: stubHolder, maxDbPages: 5 });
+    await coreFull.start();
+    {
+      const { conn } = await dialCore(posix.join(dirsFull.run, 'hc.sock'));
       try {
-        const err = await conn.call('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home }).catch((e) => e);
+        const err = await conn
+          .call('terminal.run', {
+            argv: ['/bin/sh'],
+            cwd: dirsFull.home,
+            labels: { pad: 'X'.repeat(32 * 1024) },
+          })
+          .catch((e) => e);
         expect(err).toBeInstanceOf(HCError);
+        expect((err as HCError).kind).toBe('no_space');
         expect(existsSync(invokedMarker)).toBe(false);
-        expect(readdirSync(core.ptyDir)).toEqual([]);
+        expect(readdirSync(coreFull.ptyDir)).toEqual([]);
       } finally {
         conn.close();
       }
-      db.exec('DROP TRIGGER fail_insert');
+    }
+
+    // 2. Under DB write failures on an active terminal: terminal.keep / terminal.label fail cleanly
+    //    without mutating in-memory state, while runtime OSC title & cwd updates NEVER crash termcore.
+    const dirsOsc = nextDirs('oscerr');
+    const coreOsc = newCore(dirsOsc, 'sess-oscerr', { fgPollMs: 0 });
+    await coreOsc.start();
+    const db = new DatabaseSync(coreOsc.dbPath);
+    const { conn } = await dialCore(posix.join(dirsOsc.run, 'hc.sock'));
+    try {
+      const t = await conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirsOsc.home });
+      db.exec("CREATE TRIGGER fail_update BEFORE UPDATE ON terminals BEGIN SELECT RAISE(ABORT,'disk full'); END");
+
+      await expect(conn.call('terminal.keep', { terminal: t.address, keep: true })).rejects.toThrow();
+      expect((await conn.call<Terminal>('terminal.get', { terminal: t.address })).keep).toBe(false);
+
+      await expect(conn.call('terminal.label', { terminal: t.address, labels: { a: '1' } })).rejects.toThrow();
+      expect((await conn.call<Terminal>('terminal.get', { terminal: t.address })).labels).toEqual({});
+
+      const { stream } = await conn.attach({ terminal: t.address, cols: 80, rows: 24 });
+      try {
+        stream.write(Buffer.from("printf '\\033]2;survives-db-err\\007\\033]7;file://host/tmp\\007'; echo ALIVE_OK\n"));
+        await waitFor(async () => {
+          const cur = await conn.call<Terminal>('terminal.get', { terminal: t.address });
+          return cur.title === 'survives-db-err' && cur.cwd === '/tmp';
+        });
+        const cur = await conn.call<Terminal>('terminal.get', { terminal: t.address });
+        expect(cur.state).toBe('live');
+        expect(cur.title).toBe('survives-db-err');
+        expect(cur.cwd).toBe('/tmp');
+      } finally {
+        stream.close();
+      }
+      db.exec('DROP TRIGGER fail_update');
     } finally {
+      conn.close();
       db.close();
     }
   });

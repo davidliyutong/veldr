@@ -85,6 +85,7 @@ const CliOptions = struct {
     reattach_waits_ms: [3]i64 = .{ 0, 500, 2000 },
     reattach_live_wait_ms: i64 = 10_000,
     finished_retention_ms: i64 = server_mod.FINISHED_RETENTION_MS,
+    max_db_pages: ?u64 = null,
 };
 
 fn printUsage(fd: c_int) void {
@@ -155,10 +156,15 @@ fn parseArgs(argv: []const [:0]const u8) ParseResult {
         } else if (std.mem.eql(u8, arg, "--lock")) {
             o.lock_path = val;
         } else if (std.mem.eql(u8, arg, "--lock-fd")) {
-            o.lock_fd = std.fmt.parseInt(c_int, val, 10) catch {
+            const fd = std.fmt.parseInt(c_int, val, 10) catch {
                 writeStderr("termcore: invalid --lock-fd\n");
                 return .exit_usage;
             };
+            if (fd < 3 or fd > 1024) {
+                writeStderr("termcore: --lock-fd must be in 3..1024\n");
+                return .exit_usage;
+            }
+            o.lock_fd = fd;
         } else if (std.mem.eql(u8, arg, "--heartbeat-ms")) {
             o.heartbeat_ms = std.fmt.parseInt(i64, val, 10) catch return .exit_usage;
         } else if (std.mem.eql(u8, arg, "--fg-poll-ms")) {
@@ -183,6 +189,10 @@ fn parseArgs(argv: []const [:0]const u8) ParseResult {
             o.reattach_live_wait_ms = std.fmt.parseInt(i64, val, 10) catch return .exit_usage;
         } else if (std.mem.eql(u8, arg, "--finished-retention-ms")) {
             o.finished_retention_ms = std.fmt.parseInt(i64, val, 10) catch return .exit_usage;
+        } else if (std.mem.eql(u8, arg, "--max-db-pages")) {
+            const mp = std.fmt.parseInt(u64, val, 10) catch return .exit_usage;
+            if (mp == 0) return .exit_usage;
+            o.max_db_pages = mp;
         } else {
             writeStderr("termcore: unknown option\n");
             printUsage(2);
@@ -213,9 +223,10 @@ fn runDaemon(alloc: std.mem.Allocator, opts: *const CliOptions, initial_ready_fd
     var owns_lock_unlock = false;
 
     // Immediately set FD_CLOEXEC on inherited lock_fd so spawned pty-holders NEVER inherit the lock!
+    // Never call flockUnlock on an inherited --lock-fd: closing the fd releases the flock only once
+    // the last fd on the open file description closes, without unlocking the spawning parent on error.
     if (lock_fd >= 0) {
         _ = sys.setCloexec(lock_fd);
-        owns_lock_unlock = true;
     } else if (opts.lock_path) |lp| {
         var lp_buf: [sys.PATH_MAX]u8 = undefined;
         const lp_z = sys.bufPrintZ(&lp_buf, "{s}", .{lp}) catch {
@@ -298,6 +309,7 @@ fn runDaemon(alloc: std.mem.Allocator, opts: *const CliOptions, initial_ready_fd
         .reattach_waits_ms = opts.reattach_waits_ms,
         .reattach_live_wait_ms = opts.reattach_live_wait_ms,
         .finished_retention_ms = opts.finished_retention_ms,
+        .max_db_pages = opts.max_db_pages,
     });
     defer srv.shutdown();
 

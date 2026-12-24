@@ -45,6 +45,7 @@ pub const Config = struct {
     reattach_waits_ms: [3]i64 = REATTACH_WAITS_MS,
     reattach_live_wait_ms: i64 = REATTACH_LIVE_WAIT_MS,
     finished_retention_ms: i64 = FINISHED_RETENTION_MS,
+    max_db_pages: ?u64 = null,
 };
 
 const HistoryState = enum { current, pending, gap };
@@ -254,6 +255,7 @@ const PendingAttach = struct {
     resumed: bool,
     stage: enum { wait_status, wait_seq } = .wait_status,
     target_seq: u64 = 0,
+    cancelled: bool = false,
     deadline_ms: i64,
 
     fn deinit(self: *PendingAttach, alloc: std.mem.Allocator) void {
@@ -379,12 +381,14 @@ pub const Server = struct {
         var st = try store_mod.Store.open(self.alloc, self.cfg.db_path);
         errdefer st.close();
         self.core_id = try st.getCoreId();
+        if (self.cfg.max_db_pages) |mp| {
+            try st.setMaxPages(mp);
+        }
         self.store = st;
 
         hc.pruneExecDir(self.alloc, self.cfg.exec_dir, STALE_EXEC_MS);
         try self.adoptHolders();
         try self.listenExclusive();
-        self.writeMetaFile();
 
         _ = self.pruneFinished();
         const now = sys.nowMs();
@@ -553,17 +557,28 @@ pub const Server = struct {
             _ = c.unlink(tmp_z.ptr);
             return error.ListenFailed;
         }
+        var st: sys.Stat = undefined;
+        if (!sys.lstatPath(tmp_z.ptr, &st)) {
+            _ = c.unlink(tmp_z.ptr);
+            return error.BindFailed;
+        }
+        self.sock_dev = st.dev;
+        self.sock_ino = st.ino;
+
+        // Publish termcore.meta atomically BEFORE linking hc.sock into place so
+        // concurrent ensureRunning() probes never see hc.sock without matching metadata.
+        self.writeMetaFile() catch |err| {
+            _ = c.unlink(tmp_z.ptr);
+            return err;
+        };
+
         if (c.link(tmp_z.ptr, target_z.ptr) != 0) {
             _ = c.unlink(tmp_z.ptr);
+            self.removeMetaFile();
             return error.AddressInUse;
         }
         _ = c.unlink(tmp_z.ptr);
 
-        var st: sys.Stat = undefined;
-        if (sys.lstatPath(target_z.ptr, &st)) {
-            self.sock_dev = st.dev;
-            self.sock_ino = st.ino;
-        }
         self.listen_fd = fd;
         self.sock_bound = true;
     }
@@ -579,40 +594,47 @@ pub const Server = struct {
         self.sock_bound = false;
     }
 
-    fn writeMetaFile(self: *Server) void {
+    fn writeMetaFile(self: *Server) !void {
         const meta_path = self.cfg.meta_path orelse return;
         var w = json.Writer.init(self.alloc);
         defer w.deinit();
-        w.beginObject() catch return;
-        w.field("pid") catch return;
-        w.int(c.getpid()) catch return;
-        w.field("version") catch return;
-        w.string(self.cfg.version) catch return;
-        w.field("digest") catch return;
-        w.string(self.cfg.digest) catch return;
-        w.field("holder_digest") catch return;
-        w.string(self.cfg.holder_digest) catch return;
-        w.field("socket_ino") catch return;
+        try w.beginObject();
+        try w.field("pid");
+        try w.int(c.getpid());
+        try w.field("core_id");
+        try w.string(self.core_id);
+        try w.field("version");
+        try w.string(self.cfg.version);
+        try w.field("digest");
+        try w.string(self.cfg.digest);
+        try w.field("holder_digest");
+        try w.string(self.cfg.holder_digest);
+        try w.field("socket_dev");
+        var dev_buf: [32]u8 = undefined;
+        const dev_s = try std.fmt.bufPrint(&dev_buf, "{d}", .{self.sock_dev});
+        try w.string(dev_s);
+        try w.field("socket_ino");
         var ino_buf: [32]u8 = undefined;
-        const ino_s = std.fmt.bufPrint(&ino_buf, "{d}", .{self.sock_ino}) catch return;
-        w.string(ino_s) catch return;
-        w.endObject() catch return;
-        w.newline() catch return;
+        const ino_s = try std.fmt.bufPrint(&ino_buf, "{d}", .{self.sock_ino});
+        try w.string(ino_s);
+        try w.endObject();
+        try w.newline();
 
         var tmp_buf: [sys.PATH_MAX]u8 = undefined;
-        const tmp_z = sys.bufPrintZ(&tmp_buf, "{s}.{d}.tmp", .{ meta_path, c.getpid() }) catch return;
+        const tmp_z = sys.bufPrintZ(&tmp_buf, "{s}.{d}.tmp", .{ meta_path, c.getpid() }) catch return error.MetaWriteFailed;
         var dst_buf: [sys.PATH_MAX]u8 = undefined;
-        const dst_z = sys.bufPrintZ(&dst_buf, "{s}", .{meta_path}) catch return;
+        const dst_z = sys.bufPrintZ(&dst_buf, "{s}", .{meta_path}) catch return error.MetaWriteFailed;
 
         const fd = c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
-        if (fd < 0) return;
+        if (fd < 0) return error.MetaWriteFailed;
         var ok = sys.writeAllFd(fd, w.items()) and c.fsync(fd) == 0;
         if (c.close(fd) != 0) ok = false;
         if (ok and c.rename(tmp_z.ptr, dst_z.ptr) == 0) {
             self.meta_written = true;
-        } else {
-            _ = c.unlink(tmp_z.ptr);
+            return;
         }
+        _ = c.unlink(tmp_z.ptr);
+        return error.MetaWriteFailed;
     }
 
     fn removeMetaFile(self: *Server) void {
@@ -620,35 +642,41 @@ pub const Server = struct {
         const meta_path = self.cfg.meta_path orelse return;
         var dst_buf: [sys.PATH_MAX]u8 = undefined;
         const dst_z = sys.bufPrintZ(&dst_buf, "{s}", .{meta_path}) catch return;
-        // Remove only if our pid is still recorded inside it.
-        var buf: [1024]u8 = undefined;
+        // Remove only if both our pid and socket_ino are still recorded inside it.
+        var buf: [2048]u8 = undefined;
         if (sys.readFileSmall(dst_z, &buf)) |raw| {
-            var needle_buf: [32]u8 = undefined;
-            if (std.fmt.bufPrint(&needle_buf, "\"pid\":{d},", .{c.getpid()})) |needle| {
-                if (std.mem.indexOf(u8, raw, needle) != null) {
-                    _ = c.unlink(dst_z.ptr);
-                }
-            } else |_| {}
+            var pid_buf: [32]u8 = undefined;
+            var ino_buf: [48]u8 = undefined;
+            const pid_needle = std.fmt.bufPrint(&pid_buf, "\"pid\":{d},", .{c.getpid()}) catch "";
+            const ino_needle = std.fmt.bufPrint(&ino_buf, "\"socket_ino\":\"{d}\"", .{self.sock_ino}) catch "";
+            if (pid_needle.len > 0 and ino_needle.len > 0 and
+                std.mem.indexOf(u8, raw, pid_needle) != null and
+                std.mem.indexOf(u8, raw, ino_needle) != null)
+            {
+                _ = c.unlink(dst_z.ptr);
+            }
         }
         self.meta_written = false;
     }
 
-    fn persistTerm(self: *Server, st: *store_mod.Store, term: *const ManagedTerminal) bool {
-        var copy = term.meta.clone(self.alloc) catch return false;
+    fn tryPersistTerm(self: *Server, st: *store_mod.Store, term: *const ManagedTerminal) !void {
+        var copy = try term.meta.clone(self.alloc);
         defer copy.deinit(self.alloc);
         if (term.vt.cwd.len > 0) {
-            if (self.alloc.dupe(u8, term.vt.cwd)) |d| {
-                self.alloc.free(copy.cwd);
-                copy.cwd = d;
-            } else |_| {}
+            const d = try self.alloc.dupe(u8, term.vt.cwd);
+            self.alloc.free(copy.cwd);
+            copy.cwd = d;
         }
         if (term.vt.title.len > 0) {
-            if (self.alloc.dupe(u8, term.vt.title)) |d| {
-                self.alloc.free(copy.title);
-                copy.title = d;
-            } else |_| {}
+            const d = try self.alloc.dupe(u8, term.vt.title);
+            self.alloc.free(copy.title);
+            copy.title = d;
         }
-        st.upsertTerminal(&copy) catch |err| {
+        try st.upsertTerminal(&copy);
+    }
+
+    fn persistTerm(self: *Server, st: *store_mod.Store, term: *const ManagedTerminal) bool {
+        self.tryPersistTerm(st, term) catch |err| {
             var buf: [256]u8 = undefined;
             if (std.fmt.bufPrint(&buf, "termcore: persist {s} failed ({s})\n", .{ term.meta.address, mapStoreErrKind(err) })) |msg| {
                 _ = sys.writeAllFd(2, msg);
@@ -744,7 +772,7 @@ pub const Server = struct {
             try self.terminals.put(self.alloc, k, term);
             try adopted.put(self.alloc, term.meta.address, {});
             self.bindHolder(term, d.conn);
-            if (d.conn.exit_info == null) {
+            if (std.mem.eql(u8, term.meta.state, "live") and term.holder != null) {
                 term.foreground = proc.resolveForeground(self.alloc, term.meta.pid, term.meta.cwd, term.meta.argv) catch null;
                 _ = self.persistTerm(st, term);
             }
@@ -1062,6 +1090,7 @@ pub const Server = struct {
                 term.pending_exit_after_replay = ex;
             } else {
                 self.handleHolderExit(term, ex);
+                return;
             }
         }
         // Drain any trailing frames buffered behind initial HELLO.
@@ -1111,6 +1140,10 @@ pub const Server = struct {
                 self.checkAttachBarriers(term, conn);
             },
             .data => |d| {
+                if (d.seq < @as(u64, d.bytes.len)) {
+                    conn.failWith("invalid data sequence");
+                    return;
+                }
                 if (conn.info.snapshot and d.seq - @as(u64, d.bytes.len) != term.last_seq) {
                     conn.closeFd();
                     return;
@@ -1132,10 +1165,17 @@ pub const Server = struct {
             },
             .hello => |info| {
                 // Satisfy the oldest PendingAttach waiting for STATUS on this holder (FIFO).
-                for (self.pending_attaches.items) |pa| {
+                // Cancelled tombstones consume their own in-flight HELLO so subsequent attaches stay aligned.
+                for (self.pending_attaches.items, 0..) |pa, idx| {
                     if (pa.holder_ptr == conn and pa.stage == .wait_status) {
-                        pa.stage = .wait_seq;
-                        pa.target_seq = info.ring_end_seq;
+                        if (pa.cancelled) {
+                            _ = self.pending_attaches.orderedRemove(idx);
+                            pa.deinit(self.alloc);
+                            self.alloc.destroy(pa);
+                        } else {
+                            pa.stage = .wait_seq;
+                            pa.target_seq = info.ring_end_seq;
+                        }
                         break;
                     }
                 }
@@ -1155,7 +1195,7 @@ pub const Server = struct {
     }
 
     fn handleHolderData(self: *Server, term: *ManagedTerminal, raw: []const u8, seq: u64) void {
-        if (raw.len == 0 or seq <= term.last_seq) return;
+        if (raw.len == 0 or seq < @as(u64, raw.len) or seq <= term.last_seq) return;
         var chunk = raw;
         const start_seq = seq - @as(u64, raw.len);
         if (start_seq > term.last_seq) term.history = .gap;
@@ -1524,6 +1564,7 @@ pub const Server = struct {
             if (self.store) |*st| {
                 _ = st.deleteTerminal(m.address) catch {};
             }
+            self.disconnectAllStreams(term, null);
             _ = self.bus.emit(.{
                 .type_name = "removed",
                 .terminal = m.address,
@@ -1925,13 +1966,19 @@ pub const Server = struct {
         }
         cli.subs.clearRetainingCapacity();
 
-        // Cancel pending attaches belonging to this client.
+        // Cancel pending attaches belonging to this client (preserving wait_status tombstones for FIFO STATUS replies).
         var i: usize = 0;
         while (i < self.pending_attaches.items.len) {
-            if (self.pending_attaches.items[i].client_id == cli.id) {
-                const pa = self.pending_attaches.swapRemove(i);
-                pa.deinit(self.alloc);
-                self.alloc.destroy(pa);
+            const pa = self.pending_attaches.items[i];
+            if (pa.client_id == cli.id) {
+                if (pa.stage == .wait_status) {
+                    pa.cancelled = true;
+                    i += 1;
+                } else {
+                    _ = self.pending_attaches.orderedRemove(i);
+                    pa.deinit(self.alloc);
+                    self.alloc.destroy(pa);
+                }
             } else {
                 i += 1;
             }
@@ -2040,13 +2087,20 @@ pub const Server = struct {
         }
         if (std.mem.eql(u8, method, "terminal.keep")) {
             const term = self.needTerminal(cli, id_json, target, false) orelse return;
+            const prev_keep = term.meta.keep;
             term.meta.keep = if (params_obj.get("keep")) |kv| switch (kv) {
                 .bool => |b| b,
                 .null => false,
                 .integer => |n| n != 0,
                 else => true,
             } else true;
-            if (self.store) |*st| _ = self.persistTerm(st, term);
+            if (self.store) |*st| {
+                self.tryPersistTerm(st, term) catch |err| {
+                    term.meta.keep = prev_keep;
+                    cli.fail(id_json, mapStoreErrKind(err), st.lastErrMsg(), -32000);
+                    return;
+                };
+            }
             var dw = json.Writer.init(self.alloc);
             defer dw.deinit();
             dw.beginObject() catch return;
@@ -2184,10 +2238,18 @@ pub const Server = struct {
         var i: usize = 0;
         while (i < self.pending_attaches.items.len) {
             const pa = self.pending_attaches.items[i];
-            if (pa.client_id == client_id and std.mem.eql(u8, pa.req_id_json, req_id_json)) {
-                _ = self.pending_attaches.swapRemove(i);
-                pa.deinit(self.alloc);
-                self.alloc.destroy(pa);
+            if (!pa.cancelled and pa.client_id == client_id and std.mem.eql(u8, pa.req_id_json, req_id_json)) {
+                if (self.findClientById(client_id)) |cli| {
+                    cli.fail(pa.req_id_json, "canceled", "request canceled", -32800);
+                }
+                if (pa.stage == .wait_status) {
+                    pa.cancelled = true;
+                    i += 1;
+                } else {
+                    _ = self.pending_attaches.orderedRemove(i);
+                    pa.deinit(self.alloc);
+                    self.alloc.destroy(pa);
+                }
             } else {
                 i += 1;
             }
@@ -2197,6 +2259,9 @@ pub const Server = struct {
             const pe = self.pending_execs.items[i];
             if (pe.client_id == client_id and std.mem.eql(u8, pe.req_id_json, req_id_json)) {
                 _ = self.pending_execs.swapRemove(i);
+                if (self.findClientById(client_id)) |cli| {
+                    cli.fail(pe.req_id_json, "canceled", "request canceled", -32800);
+                }
                 if (pe.conn) |cn| {
                     if (cn.phase == .ready) hc.stopConnSync(cn, 500);
                 } else if (pe.holder_pid > 1) {
@@ -2265,17 +2330,43 @@ pub const Server = struct {
                 cli.fail(id_json, "usage", "labels must be a string map", -32000);
                 return;
             }
+        }
+
+        // Clone labels so a SQLite failure (ENOSPC/EROFS) leaves in-memory state unchanged.
+        var next_labels: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+        var next_owned = true;
+        defer if (next_owned) {
+            for (next_labels.keys(), next_labels.values()) |k, v| {
+                self.alloc.free(k);
+                self.alloc.free(v);
+            }
+            next_labels.deinit(self.alloc);
+        };
+        for (term.meta.labels.keys(), term.meta.labels.values()) |k, v| {
+            const kd = self.alloc.dupe(u8, k) catch return;
+            const vd = self.alloc.dupe(u8, v) catch {
+                self.alloc.free(kd);
+                return;
+            };
+            next_labels.put(self.alloc, kd, vd) catch {
+                self.alloc.free(kd);
+                self.alloc.free(vd);
+                return;
+            };
+        }
+
+        if (p.get("labels")) |lv| {
             var it = lv.object.iterator();
             while (it.next()) |e| {
                 const k = e.key_ptr.*;
                 const v = e.value_ptr.string;
                 if (v.len == 0) {
-                    if (term.meta.labels.fetchSwapRemove(k)) |old| {
+                    if (next_labels.fetchSwapRemove(k)) |old| {
                         self.alloc.free(old.key);
                         self.alloc.free(old.value);
                     }
                 } else {
-                    if (term.meta.labels.getPtr(k)) |vp| {
+                    if (next_labels.getPtr(k)) |vp| {
                         const dup = self.alloc.dupe(u8, v) catch continue;
                         self.alloc.free(vp.*);
                         vp.* = dup;
@@ -2285,7 +2376,7 @@ pub const Server = struct {
                             self.alloc.free(kd);
                             continue;
                         };
-                        term.meta.labels.put(self.alloc, kd, vd) catch {
+                        next_labels.put(self.alloc, kd, vd) catch {
                             self.alloc.free(kd);
                             self.alloc.free(vd);
                         };
@@ -2296,13 +2387,37 @@ pub const Server = struct {
         if (json.getArray(p, "remove")) |rem| {
             for (rem.items) |elem| {
                 if (elem != .string) continue;
-                if (term.meta.labels.fetchSwapRemove(elem.string)) |old| {
+                if (next_labels.fetchSwapRemove(elem.string)) |old| {
                     self.alloc.free(old.key);
                     self.alloc.free(old.value);
                 }
             }
         }
-        if (self.store) |*st| _ = self.persistTerm(st, term);
+
+        const prev_labels = term.meta.labels;
+        term.meta.labels = next_labels;
+        next_owned = false;
+        if (self.store) |*st| {
+            self.tryPersistTerm(st, term) catch |err| {
+                const failed_labels = term.meta.labels;
+                term.meta.labels = prev_labels;
+                var fl = failed_labels;
+                for (fl.keys(), fl.values()) |k, v| {
+                    self.alloc.free(k);
+                    self.alloc.free(v);
+                }
+                fl.deinit(self.alloc);
+                cli.fail(id_json, mapStoreErrKind(err), st.lastErrMsg(), -32000);
+                return;
+            };
+        }
+        var old_l = prev_labels;
+        for (old_l.keys(), old_l.values()) |k, v| {
+            self.alloc.free(k);
+            self.alloc.free(v);
+        }
+        old_l.deinit(self.alloc);
+
         var rw = json.Writer.init(self.alloc);
         defer rw.deinit();
         term.writeRecordJson(&rw) catch return;
@@ -2441,6 +2556,16 @@ pub const Server = struct {
                             cli.fail(id_json, "name_taken", msg, -32000);
                             return;
                         }
+                    }
+                }
+            }
+            for (self.pending_runs.items) |pr| {
+                if (pr.provisional.name) |pn| {
+                    if (std.mem.eql(u8, pn, nm)) {
+                        var mb: [256]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&mb, "name \"{s}\" is already taken", .{nm}) catch "name is already taken";
+                        cli.fail(id_json, "name_taken", msg, -32000);
+                        return;
                     }
                 }
             }
@@ -2662,6 +2787,7 @@ pub const Server = struct {
         });
 
         st.upsertTerminal(&pr.provisional) catch |err| {
+            _ = st.deleteTerminal(pr.address) catch {};
             hc.stopConnSync(conn, 1000);
             conn.destroy();
             if (self.findClientById(pr.client_id)) |cli| cli.fail(pr.req_id_json, mapStoreErrKind(err), st.lastErrMsg(), -32000);
@@ -2673,6 +2799,7 @@ pub const Server = struct {
         var meta_moved = pr.provisional;
         // Transfer meta ownership into ManagedTerminal.
         const term = ManagedTerminal.create(self.alloc, meta_moved, pr.auto_rm) catch {
+            _ = st.deleteTerminal(pr.address) catch {};
             meta_moved.deinit(self.alloc);
             hc.stopConnSync(conn, 1000);
             conn.destroy();
@@ -2684,6 +2811,7 @@ pub const Server = struct {
             return;
         };
         const key = self.alloc.dupe(u8, term.meta.address) catch {
+            _ = st.deleteTerminal(pr.address) catch {};
             term.destroy();
             hc.stopConnSync(conn, 1000);
             conn.destroy();
@@ -2695,6 +2823,7 @@ pub const Server = struct {
             return;
         };
         self.terminals.put(self.alloc, key, term) catch {
+            _ = st.deleteTerminal(pr.address) catch {};
             self.alloc.free(key);
             term.destroy();
             hc.stopConnSync(conn, 1000);
@@ -2986,13 +3115,15 @@ pub const Server = struct {
                 i += 1;
                 continue;
             }
-            _ = self.pending_attaches.swapRemove(i);
-            if (self.findClientById(pa.client_id)) |cli| {
-                if (term.writableHolder() == conn) {
-                    self.finishAttach(cli, pa.req_id_json, term, pa.observe, pa.resize_notifications, pa.history, pa.sync_mode, pa.resumed);
-                    pa.sync_mode = .none;
-                } else {
-                    cli.fail(pa.req_id_json, "unavailable", "terminal changed while attaching", -32000);
+            _ = self.pending_attaches.orderedRemove(i);
+            if (!pa.cancelled) {
+                if (self.findClientById(pa.client_id)) |cli| {
+                    if (term.writableHolder() == conn) {
+                        self.finishAttach(cli, pa.req_id_json, term, pa.observe, pa.resize_notifications, pa.history, pa.sync_mode, pa.resumed);
+                        pa.sync_mode = .none;
+                    } else {
+                        cli.fail(pa.req_id_json, "unavailable", "terminal changed while attaching", -32000);
+                    }
                 }
             }
             pa.deinit(self.alloc);
@@ -3005,8 +3136,10 @@ pub const Server = struct {
         while (i < self.pending_attaches.items.len) {
             const pa = self.pending_attaches.items[i];
             if (pa.holder_ptr == conn) {
-                _ = self.pending_attaches.swapRemove(i);
-                if (self.findClientById(pa.client_id)) |cli| cli.fail(pa.req_id_json, kind, msg, -32000);
+                _ = self.pending_attaches.orderedRemove(i);
+                if (!pa.cancelled) {
+                    if (self.findClientById(pa.client_id)) |cli| cli.fail(pa.req_id_json, kind, msg, -32000);
+                }
                 pa.deinit(self.alloc);
                 self.alloc.destroy(pa);
             } else {
@@ -3250,7 +3383,7 @@ pub const Server = struct {
         _ = conn;
         switch (frame) {
             .data => |d| {
-                if (d.bytes.len == 0) return;
+                if (d.bytes.len == 0 or d.seq < @as(u64, d.bytes.len)) return;
                 const chunk_start = d.seq - @as(u64, d.bytes.len);
                 if (pe.phase == .running) {
                     var chunk = d.bytes;
@@ -3624,8 +3757,12 @@ pub const Server = struct {
                     if (term.holder) |h| {
                         if (h.yielded and h.phase == .ready) {
                             var ctx: HolderFrameCtx = .{ .srv = self, .term = term };
-                            _ = h.drainFrames(false, &ctx, onHolderFrame);
-                            if (yi < self.terminals.count() and self.terminals.values()[yi] != term) continue;
+                            const destroyed = h.drainFrames(false, &ctx, onHolderFrame);
+                            if (yi >= self.terminals.count() or self.terminals.values()[yi] != term) continue;
+                            if (!destroyed and term.holder == h and h.phase == .closed) {
+                                self.handleHolderClosedUnexpected(term, h);
+                                if (yi >= self.terminals.count() or self.terminals.values()[yi] != term) continue;
+                            }
                         }
                     }
                     yi += 1;
@@ -3666,7 +3803,9 @@ pub const Server = struct {
                     .holder => |h| {
                         if (self.findTermByHolder(h)) |term| {
                             if ((pfd.revents & c.POLL.OUT) != 0) h.flushWrite();
-                            if (h.phase != .closed and (pfd.revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0) {
+                            if (h.phase == .closed) {
+                                self.handleHolderClosedUnexpected(term, h);
+                            } else if ((pfd.revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0) {
                                 const eof = h.readMore();
                                 var ctx: HolderFrameCtx = .{ .srv = self, .term = term };
                                 const destroyed = h.drainFrames(eof, &ctx, onHolderFrame);
@@ -3789,11 +3928,23 @@ pub const Server = struct {
             self.stepPendingStops(tnow);
             self.checkAttachTimeouts(tnow);
 
-            // Reattach & stream exit drain timers.
+            // Catch closed holders (e.g. write errors inside sendInput/sendResize/sendSignal/sendStatus),
+            // advance reattach, and check stream exit drain timers without dereferencing removed terminals.
             var ti: usize = 0;
             while (ti < self.terminals.count()) {
                 const term = self.terminals.values()[ti];
-                if (term.reattach_active) self.stepReattach(term, tnow);
+                if (std.mem.eql(u8, term.meta.state, "live") and !term.reattach_active) {
+                    if (term.holder) |h| {
+                        if (h.phase == .closed) {
+                            self.handleHolderClosedUnexpected(term, h);
+                            if (ti >= self.terminals.count() or self.terminals.values()[ti] != term) continue;
+                        }
+                    }
+                }
+                if (term.reattach_active) {
+                    self.stepReattach(term, tnow);
+                    if (ti >= self.terminals.count() or self.terminals.values()[ti] != term) continue;
+                }
                 var si: usize = 0;
                 while (si < term.streams.items.len) {
                     const st = term.streams.items[si];

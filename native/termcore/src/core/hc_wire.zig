@@ -14,7 +14,7 @@ pub const HEADER_LEN: usize = 9;
 pub const MAX_PAYLOAD: usize = 16 << 20;
 pub const MAX_HELLO: usize = 1 << 20;
 pub const HANDSHAKE_TIMEOUT_MS: i64 = 10_000;
-pub const CLIENT_OUT_MAX: usize = 8 << 20;
+pub const CLIENT_OUT_MAX: usize = 20 << 20;
 
 pub const SUPPORTED_METHODS = [_][]const u8{
     "hello",
@@ -103,6 +103,10 @@ pub const HcClient = struct {
 
     pub fn queueFrame(self: *HcClient, channel: u32, kind: u8, payload: []const u8) void {
         if (self.closed or self.fd < 0) return;
+        if (payload.len > MAX_PAYLOAD) {
+            self.closed = true;
+            return;
+        }
         var hdr: [HEADER_LEN]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], channel, .little);
         hdr[4] = kind;
@@ -210,7 +214,7 @@ pub fn writeHelloResult(w: *json.Writer, version: []const u8, framed: bool, core
 pub fn formatJsonId(alloc: std.mem.Allocator, val: std.json.Value) !?[]u8 {
     return switch (val) {
         .integer => |n| try std.fmt.allocPrint(alloc, "{d}", .{n}),
-        .float => |f| if (std.math.isFinite(f)) try std.fmt.allocPrint(alloc, "{d}", .{@as(i64, @intFromFloat(@trunc(f)))}) else null,
+        .float => |f| if (json.floatToI64(f)) |n| try std.fmt.allocPrint(alloc, "{d}", .{n}) else null,
         .number_string => |s| try alloc.dupe(u8, s),
         .string => |s| blk: {
             var w = json.Writer.init(alloc);
@@ -257,7 +261,10 @@ pub fn encodeDisplayFacts(obj: std.json.ObjectMap) ?[14]u8 {
 fn jsonValToU16Pos(v: std.json.Value) ?u16 {
     const n: i64 = switch (v) {
         .integer => |i| i,
-        .float => |f| if (std.math.isFinite(f) and @trunc(f) == f) @intFromFloat(f) else return null,
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or @trunc(f) != f or f < 1.0 or f > 65535.0) return null;
+            break :blk @intFromFloat(f);
+        },
         else => return null,
     };
     if (n <= 0 or n > 65535) return null;
@@ -327,4 +334,9 @@ test "encodeDisplayFacts and parseSyncParam" {
     defer sm.deinit(a);
     try std.testing.expectEqual(@as(u64, 42), sm.cursor.seq);
     try std.testing.expectEqualStrings("abc", sm.cursor.epoch);
+
+    // Out-of-range floats never trap.
+    try std.testing.expectEqual(@as(?[]u8, null), try formatJsonId(a, .{ .float = 1e30 }));
+    try std.testing.expectEqual(@as(?u16, null), jsonValToU16Pos(.{ .float = 1e30 }));
+    try std.testing.expectEqual(@as(?u16, 18), jsonValToU16Pos(.{ .float = 18.0 }));
 }

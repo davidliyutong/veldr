@@ -510,16 +510,21 @@ pub fn parseHelloJson(alloc: std.mem.Allocator, payload: []const u8) !HolderInfo
     const sig = json.getInt(obj, "signal") orelse return error.InvalidHello;
     const start_seq = json.extractU64Field(payload, "ring_start_seq") orelse (json.getU64(obj, "ring_start_seq") orelse return error.InvalidHello);
     const end_seq = json.extractU64Field(payload, "ring_end_seq") orelse (json.getU64(obj, "ring_end_seq") orelse return error.InvalidHello);
+    const v_u32 = std.math.cast(u32, v) orelse return error.InvalidHello;
+    const pid_i32 = std.math.cast(i32, pid) orelse return error.InvalidHello;
+    const pgid_i32 = std.math.cast(i32, pgid) orelse return error.InvalidHello;
+    const exit_i32 = std.math.cast(i32, exit_code) orelse return error.InvalidHello;
+    const sig_i32 = std.math.cast(i32, sig) orelse return error.InvalidHello;
     return .{
-        .v = @intCast(v),
+        .v = v_u32,
         .snapshot = json.getBool(obj, "snapshot") orelse false,
-        .pid = @intCast(pid),
-        .pgid = @intCast(pgid),
+        .pid = pid_i32,
+        .pgid = pgid_i32,
         .cols = @intCast(@max(1, @min(65535, cols))),
         .rows = @intCast(@max(1, @min(65535, rows))),
         .exited = exited,
-        .exit_code = @intCast(exit_code),
-        .signal = @intCast(sig),
+        .exit_code = exit_i32,
+        .signal = sig_i32,
         .ring_start_seq = start_seq,
         .ring_end_seq = end_seq,
     };
@@ -534,7 +539,10 @@ pub fn parseExitedJson(alloc: std.mem.Allocator, payload: []const u8) !PtyExit {
     };
     const exit_code = json.getInt(obj, "exit_code") orelse return error.InvalidExited;
     const sig = json.getInt(obj, "signal") orelse return error.InvalidExited;
-    return .{ .exit_code = @intCast(exit_code), .signal = @intCast(sig) };
+    return .{
+        .exit_code = std.math.cast(i32, exit_code) orelse return error.InvalidExited,
+        .signal = std.math.cast(i32, sig) orelse return error.InvalidExited,
+    };
 }
 
 pub const SpawnArgs = struct {
@@ -791,7 +799,8 @@ pub const HolderSpawner = struct {
                 .message = try self.alloc.dupe(u8, "pty-holder: startup reported failure"),
             } };
         }
-        const hpid = json.getInt(obj, "holder_pid") orelse 0;
+        const hpid_raw = json.getInt(obj, "holder_pid") orelse 0;
+        const hpid = std.math.cast(i32, hpid_raw) orelse 0;
         if (hpid <= 1) {
             return .{ .failed = .{
                 .kind = try self.alloc.dupe(u8, "spawn_failed"),
@@ -799,8 +808,8 @@ pub const HolderSpawner = struct {
             } };
         }
         var tok_buf: [128]u8 = undefined;
-        const tok = if (sys.startToken(@intCast(hpid), &tok_buf)) |t| try self.alloc.dupe(u8, t) else null;
-        return .{ .ready = .{ .holder_pid = @intCast(hpid), .start_token = tok } };
+        const tok = if (sys.startToken(hpid, &tok_buf)) |t| try self.alloc.dupe(u8, t) else null;
+        return .{ .ready = .{ .holder_pid = hpid, .start_token = tok } };
     }
 };
 
@@ -1009,11 +1018,13 @@ pub fn discoverAndAttachHolders(alloc: std.mem.Allocator, pty_dir: []const u8, t
     }
     if (socks.len == 0) return try alloc.alloc(AdoptedHolder, 0);
 
-    const Pending = struct { addr: []const u8, conn: *HolderConn };
+    const Pending = struct { addr: []const u8, conn: ?*HolderConn };
     var pending = try alloc.alloc(Pending, socks.len);
-    var init_n: usize = 0;
-    errdefer {
-        for (pending[0..init_n]) |p| p.conn.destroy();
+    for (pending) |*p| p.* = .{ .addr = &.{}, .conn = null };
+    defer {
+        for (pending) |p| {
+            if (p.conn) |cn| cn.destroy();
+        }
         alloc.free(pending);
     }
     for (socks, 0..) |s, i| {
@@ -1021,7 +1032,6 @@ pub fn discoverAndAttachHolders(alloc: std.mem.Allocator, pty_dir: []const u8, t
             .addr = s.addr,
             .conn = try HolderConn.connect(alloc, s.sock_path, null, true, timeout_ms),
         };
-        init_n = i + 1;
     }
 
     const deadline = sys.nowMs() + timeout_ms;
@@ -1033,12 +1043,13 @@ pub fn discoverAndAttachHolders(alloc: std.mem.Allocator, pty_dir: []const u8, t
     while (true) {
         var nfds: usize = 0;
         for (pending, 0..) |p, idx| {
-            if (p.conn.phase == .connecting) {
-                pfds[nfds] = .{ .fd = p.conn.fd, .events = c.POLL.OUT, .revents = 0 };
+            const cn = p.conn orelse continue;
+            if (cn.phase == .connecting) {
+                pfds[nfds] = .{ .fd = cn.fd, .events = c.POLL.OUT, .revents = 0 };
                 map[nfds] = idx;
                 nfds += 1;
-            } else if (p.conn.phase == .await_hello) {
-                pfds[nfds] = .{ .fd = p.conn.fd, .events = c.POLL.IN, .revents = 0 };
+            } else if (cn.phase == .await_hello) {
+                pfds[nfds] = .{ .fd = cn.fd, .events = c.POLL.IN, .revents = 0 };
                 map[nfds] = idx;
                 nfds += 1;
             }
@@ -1055,7 +1066,7 @@ pub fn discoverAndAttachHolders(alloc: std.mem.Allocator, pty_dir: []const u8, t
         for (0..nfds) |i| {
             const rev = pfds[i].revents;
             if (rev == 0) continue;
-            const conn = pending[map[i]].conn;
+            const conn = pending[map[i]].conn orelse continue;
             if (conn.phase == .connecting) {
                 conn.finishConnect();
             } else if (conn.phase == .await_hello) {
@@ -1090,17 +1101,21 @@ pub fn discoverAndAttachHolders(alloc: std.mem.Allocator, pty_dir: []const u8, t
         }
         out.deinit(alloc);
     }
-    for (pending) |p| {
-        if (p.conn.phase == .ready) {
+    for (pending) |*p| {
+        const cn = p.conn orelse continue;
+        if (cn.phase == .ready) {
+            const addr_dup = try alloc.dupe(u8, p.addr);
+            errdefer alloc.free(addr_dup);
             try out.append(alloc, .{
-                .addr = try alloc.dupe(u8, p.addr),
-                .conn = p.conn,
+                .addr = addr_dup,
+                .conn = cn,
             });
+            p.conn = null;
         } else {
-            p.conn.destroy();
+            cn.destroy();
+            p.conn = null;
         }
     }
-    alloc.free(pending);
     return try out.toOwnedSlice(alloc);
 }
 
@@ -1158,7 +1173,16 @@ pub fn stopHolderAt(sock_path: []const u8, timeout_ms: i64, expected_pid: ?i32, 
     }
 
     const stop_frame = proto.encodeHeader(proto.MSG_STOP, 0);
-    _ = c.write(fd, &stop_frame, stop_frame.len);
+    var sent: usize = 0;
+    while (sent < stop_frame.len) {
+        const w = c.write(fd, stop_frame[sent..].ptr, stop_frame.len - sent);
+        if (w > 0) {
+            sent += @intCast(w);
+            continue;
+        }
+        if (w < 0 and sys.getErrno() == sys.errInt(.INTR)) continue;
+        break;
+    }
 
     // Drain until close or deadline.
     var discard_buf: [2048]u8 = undefined;

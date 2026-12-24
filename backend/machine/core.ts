@@ -1,7 +1,7 @@
 // The instance's terminal core on this host (docs/features/21-terminal-core.md).
-// Two serve the hc protocol on <run>/hc.sock: the node's own (InternalCore:
-// one detached pty-holder per terminal, the node serving the protocol), the
-// default, and herdr-core (HerdrCore), kept as a fallback until a future
+// Two serve the hc protocol on <run>/hc.sock: the built-in core (InternalCore:
+// a standalone `termcore` daemon over one detached `pty-holder` per terminal),
+// the default, and herdr-core (HerdrCore), kept as a fallback until a future
 // release removes it.
 // Whichever answers on the socket is adopted, whatever the hub asks for:
 // starting the other over it would leave its terminals unreachable. Which
@@ -252,8 +252,8 @@ export class TerminalCore {
   }
 
   /** Lets go of the node's own core without ending its terminals (the node
-   * ends or hands over). */
+   * ends or hands over). Serialized against in-flight ensure/start/stop. */
   async close(): Promise<void> {
-    await this.internal.detach();
+    await this.serialized(() => this.internal.detach());
   }
 }

@@ -5,8 +5,7 @@ const std = @import("std");
 pub const Writer = struct {
     alloc: std.mem.Allocator,
     buf: std.ArrayList(u8) = .empty,
-    need_comma: [32]bool = @splat(false),
-    depth: usize = 0,
+    need_comma: std.ArrayList(bool) = .empty,
 
     pub fn init(alloc: std.mem.Allocator) Writer {
         return .{ .alloc = alloc };
@@ -14,6 +13,7 @@ pub const Writer = struct {
 
     pub fn deinit(self: *Writer) void {
         self.buf.deinit(self.alloc);
+        self.need_comma.deinit(self.alloc);
     }
 
     pub fn items(self: *const Writer) []const u8 {
@@ -25,37 +25,32 @@ pub const Writer = struct {
     }
 
     fn maybeComma(self: *Writer) !void {
-        if (self.depth > 0 and self.need_comma[self.depth - 1]) {
+        const d = self.need_comma.items.len;
+        if (d > 0 and self.need_comma.items[d - 1]) {
             try self.buf.append(self.alloc, ',');
         }
-        if (self.depth > 0) self.need_comma[self.depth - 1] = true;
+        if (d > 0) self.need_comma.items[d - 1] = true;
     }
 
     pub fn beginObject(self: *Writer) !void {
         try self.maybeComma();
+        try self.need_comma.append(self.alloc, false);
         try self.buf.append(self.alloc, '{');
-        if (self.depth < self.need_comma.len) {
-            self.need_comma[self.depth] = false;
-            self.depth += 1;
-        }
     }
 
     pub fn endObject(self: *Writer) !void {
-        if (self.depth > 0) self.depth -= 1;
+        if (self.need_comma.items.len > 0) _ = self.need_comma.pop();
         try self.buf.append(self.alloc, '}');
     }
 
     pub fn beginArray(self: *Writer) !void {
         try self.maybeComma();
+        try self.need_comma.append(self.alloc, false);
         try self.buf.append(self.alloc, '[');
-        if (self.depth < self.need_comma.len) {
-            self.need_comma[self.depth] = false;
-            self.depth += 1;
-        }
     }
 
     pub fn endArray(self: *Writer) !void {
-        if (self.depth > 0) self.depth -= 1;
+        if (self.need_comma.items.len > 0) _ = self.need_comma.pop();
         try self.buf.append(self.alloc, ']');
     }
 
@@ -66,7 +61,8 @@ pub const Writer = struct {
         try writeQuoted(self.alloc, &self.buf, key);
         try self.buf.append(self.alloc, ':');
         // Clear comma flag so the immediately following value does not insert one.
-        if (self.depth > 0) self.need_comma[self.depth - 1] = false;
+        const d = self.need_comma.items.len;
+        if (d > 0) self.need_comma.items[d - 1] = false;
     }
 
     pub fn string(self: *Writer, s: []const u8) !void {
@@ -178,11 +174,19 @@ pub fn getBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
     };
 }
 
+pub fn floatToI64(f: f64) ?i64 {
+    if (!std.math.isFinite(f)) return null;
+    const t = @trunc(f);
+    // -2^63 is exact in f64; +2^63 is exact in f64 and strictly greater than maxInt(i64).
+    if (t < -9223372036854775808.0 or t >= 9223372036854775808.0) return null;
+    return @intFromFloat(t);
+}
+
 pub fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
         .integer => |n| n,
-        .float => |f| if (std.math.isFinite(f)) @intFromFloat(@trunc(f)) else null,
+        .float => |f| floatToI64(f),
         else => null,
     };
 }
@@ -244,9 +248,13 @@ pub fn writeValue(w: *Writer, v: std.json.Value) !void {
         .bool => |b| try w.boolean(b),
         .integer => |n| try w.int(n),
         .float => |f| {
-            var tmp: [64]u8 = undefined;
-            const s = std.fmt.bufPrint(&tmp, "{d}", .{f}) catch return error.OutOfMemory;
-            try w.raw(s);
+            if (!std.math.isFinite(f)) {
+                try w.nullVal();
+            } else {
+                var tmp: [64]u8 = undefined;
+                const s = std.fmt.bufPrint(&tmp, "{e}", .{f}) catch return error.OutOfMemory;
+                try w.raw(s);
+            }
         },
         .number_string => |s| try w.raw(s),
         .string => |s| try w.string(s),
@@ -294,4 +302,37 @@ test "extractU64Field recovers full u64" {
     try std.testing.expectEqual(@as(?u64, 0), extractU64Field(s, "ring_start_seq"));
     try std.testing.expectEqual(@as(?u64, 18446744073709551615), extractU64Field(s, "ring_end_seq"));
     try std.testing.expectEqual(@as(?u64, null), extractU64Field(s, "missing"));
+}
+
+test "Writer supports >32 deep nesting and extreme floats; floatToI64 bounds overflow" {
+    const a = std.testing.allocator;
+    var w = Writer.init(a);
+    defer w.deinit();
+
+    // 40 levels of nested arrays + siblings after unwinding.
+    try w.beginObject();
+    try w.field("deep");
+    for (0..40) |_| try w.beginArray();
+    try w.int(1);
+    try w.int(2);
+    for (0..40) |_| try w.endArray();
+    try w.field("huge");
+    try writeValue(&w, .{ .float = 1e300 });
+    try w.field("tiny");
+    try writeValue(&w, .{ .float = 1e-100 });
+    try w.field("nan");
+    try writeValue(&w, .{ .float = std.math.nan(f64) });
+    try w.endObject();
+
+    // Roundtrip parse verifies valid JSON and intact sibling commas.
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, w.items(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("deep") != null);
+    try std.testing.expectEqual(std.json.Value.null, parsed.value.object.get("nan").?);
+
+    try std.testing.expectEqual(@as(?i64, null), floatToI64(1e30));
+    try std.testing.expectEqual(@as(?i64, null), floatToI64(9223372036854775808.0));
+    try std.testing.expectEqual(@as(?i64, null), floatToI64(-1e30));
+    try std.testing.expectEqual(@as(?i64, -9223372036854775808), floatToI64(-9223372036854775808.0));
+    try std.testing.expectEqual(@as(?i64, 42), floatToI64(42.9));
 }

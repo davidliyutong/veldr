@@ -429,17 +429,27 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
     let first: Socket;
     let replacement: Socket;
     let recover = false;
-    const handleFrame = (s: Socket) => (d: Buffer) => {
-      if (d[0] === PtyMsgKind.Stop) {
-        s.end();
-        srv.close();
-        rmSync(sockPath, { force: true });
-      } else if (d[0] === PtyMsgKind.Replay) {
-        if (s === first) s.write(data(4, 'BOOT'));
-        else s.write(Buffer.concat([data(9, '!TAIL'), encodeFrame(PtyMsgKind.ReplayEnd, cursor(9))]));
-      } else if (d[0] === PtyMsgKind.Input) {
-        s.write(data(5, '!'));
-      }
+    const handleFrame = (s: Socket) => {
+      let buf = Buffer.alloc(0);
+      return (d: Buffer) => {
+        buf = Buffer.concat([buf, d]);
+        while (buf.length >= 5) {
+          const kind = buf[0]!;
+          const len = buf.readUInt32BE(1);
+          if (buf.length < 5 + len) break;
+          buf = buf.subarray(5 + len);
+          if (kind === PtyMsgKind.Stop) {
+            s.end();
+            srv.close();
+            rmSync(sockPath, { force: true });
+          } else if (kind === PtyMsgKind.Replay) {
+            if (s === first) s.write(data(4, 'BOOT'));
+            else s.write(Buffer.concat([data(9, '!TAIL'), encodeFrame(PtyMsgKind.ReplayEnd, cursor(9))]));
+          } else if (kind === PtyMsgKind.Input) {
+            s.write(data(5, '!'));
+          }
+        }
+      };
     };
     const srv = createServer((s) => {
       s.on('error', () => {});

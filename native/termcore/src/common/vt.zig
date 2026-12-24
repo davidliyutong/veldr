@@ -40,9 +40,9 @@ pub fn encodeSnapshot(
 }
 
 /// Authoritative terminal emulator owned by `pty-holder --terminal`.
-/// Installs ONLY the three safe reply effects (`write_pty`, `size`,
-/// `color_scheme`); clipboard, notification, file, window, and OSC 7501
-/// `program_status` callbacks remain null.
+/// Installs ONLY the safe reply effects (`write_pty`, `size`, `color_scheme`,
+/// `device_attributes`); clipboard, notification, file, window, enquiry, and
+/// OSC 7501 `program_status` callbacks remain null.
 pub const HolderVt = struct {
     alloc: std.mem.Allocator,
     terminal: *vt.Terminal,
@@ -84,6 +84,7 @@ pub const HolderVt = struct {
         handler.effects.write_pty = &onWritePty;
         handler.effects.size = &onSize;
         handler.effects.color_scheme = &onColorScheme;
+        handler.effects.device_attributes = &onDeviceAttributes;
 
         self.* = .{
             .alloc = alloc,
@@ -179,9 +180,13 @@ pub const HolderVt = struct {
         const self = fromHandler(handler);
         return self.scheme;
     }
+
+    fn onDeviceAttributes(_: *vt.TerminalStream.Handler) vt.device_attributes.Attributes {
+        return .{};
+    }
 };
 
-test "HolderVt replies to DSR/color scheme/size queries and suppresses OSC 7501 query" {
+test "HolderVt replies to DA1/DA2/DA3, DSR/color scheme/size queries and suppresses unsafe queries" {
     const Capture = struct {
         buf: std.ArrayList(u8) = .empty,
         alloc: std.mem.Allocator,
@@ -195,6 +200,18 @@ test "HolderVt replies to DSR/color scheme/size queries and suppresses OSC 7501 
 
     const hv = try HolderVt.create(std.testing.allocator, 80, 24, &cap, &Capture.cb);
     defer hv.destroy();
+
+    // DA1 / DA2 / DA3 queries reply with Ghostty default attributes.
+    hv.write("\x1b[c");
+    try std.testing.expectEqualStrings("\x1b[?62;22c", cap.buf.items);
+    cap.buf.clearRetainingCapacity();
+    hv.write("\x1b[>c");
+    try std.testing.expect(std.mem.startsWith(u8, cap.buf.items, "\x1b[>"));
+    try std.testing.expect(std.mem.endsWith(u8, cap.buf.items, "c"));
+    cap.buf.clearRetainingCapacity();
+    hv.write("\x1b[=c");
+    try std.testing.expect(std.mem.startsWith(u8, cap.buf.items, "\x1bP!|"));
+    cap.buf.clearRetainingCapacity();
 
     // CSI ? 996 n -> dark color scheme report
     hv.write("\x1b[?996n");
@@ -211,9 +228,9 @@ test "HolderVt replies to DSR/color scheme/size queries and suppresses OSC 7501 
     hv.write("\x1b[?996n");
     try std.testing.expect(std.mem.indexOf(u8, cap.buf.items, "\x1b[?997;2n") != null);
 
-    // OSC 7501 ; ? MUST NOT elicit a reply (program_status effect is null).
+    // OSC 7501 ; ? and ENQ (0x05) MUST NOT elicit replies (callbacks are null).
     cap.buf.clearRetainingCapacity();
-    hv.write("\x1b]7501;?\x07");
+    hv.write("\x1b]7501;?\x07\x05");
     try std.testing.expectEqual(@as(usize, 0), cap.buf.items.len);
 
     // Snapshot roundtrip succeeds.

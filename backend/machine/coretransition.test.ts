@@ -5,21 +5,27 @@ import { DatabaseSync } from 'node:sqlite';
 import { closeSync, existsSync, mkdirSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join, posix } from 'node:path';
-import { makeDirs, dirsOf } from '#shared/host/hostdirs.ts';
+import { dirsFor, dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
+import { env as brandEnv } from '#shared/lib/brand.ts';
 import {
   CHAT_HOST_NAME,
   HIDDEN_LABEL,
   HIDDEN_CHAT_HOST,
+  NodeOp,
   Op,
   readLine,
   writeLine,
   type Header,
+  type NodeInfo,
   type Reply,
 } from '#shared/proto/agentproto/index.ts';
 import { Conn, type Terminal } from '#shared/proto/hc/index.ts';
+import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
+import { Session as NodeSession } from '#kernel/machines/transport/session.ts';
 import { duplexPair } from 'node:stream';
+import { dialNodeSocket, nodeSocket } from '#shared/host/nodedial.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '#shared/testdata/ptyHolder.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
@@ -27,12 +33,14 @@ import { TerminalCore } from './core.ts';
 import { serveHC } from './coreop.ts';
 import { holdNodeLease, withDrainedNodes } from './corelease.ts';
 import { confirmExit, migrateTerminalCore, type MigrateHooks, type MigrateOptions } from './coremigration.ts';
+import { runNode } from './node.ts';
 import { startToken } from './sys/proc.ts';
 import { InternalCore } from './termcore/backend.ts';
 import { newPersistedTerminal, TermcoreStore, termcoreDbPath } from './termcore/store.ts';
 import { attachHolderV1, spawnHolderV1 } from './termcore/testdata/holderV1.ts';
 import { FakeCore } from './testdata/fakehc.ts';
 import { dialUnix, listenUnix } from './sockets.ts';
+import { until, withHome } from './testing.ts';
 
 function isolatedCore() {
   const dirs = dirsOf(join(tempDir('/tmp/hct-'), '.state'));
@@ -644,11 +652,12 @@ if (process.platform !== 'win32')
       let finalCore: InternalCore | undefined;
       try {
         // --- Generation 2 -> Generation 3 takeover ---
-        // Simulate an already-running v1 pty-holder installed at <hostDir>/pty-holder
-        // and a v1 termcore-<hostid>.db (with NO termcore.meta, as left after old TS InternalCoreServer detached).
+        // Install a distinct pre-existing v1 pty-holder executable at <hostDir>/pty-holder
+        // plus a running v1 holder, an offline .exit record, and a v1 termcore-<hostid>.db
+        // (with NO termcore.meta, as left after old TS InternalCoreServer detached).
         const installedHolder = join(dirs.host, 'pty-holder');
         const holderBytes = readFileSync(holderBin);
-        writeFileSync(installedHolder, holderBytes, { mode: 0o700 });
+        writeFileSync(installedHolder, `#!/bin/sh\nexec '${holderBin}' "$@"\n`, { mode: 0o700 });
         const oldHolderIno = statSync(installedHolder).ino;
 
         const ptyDir = join(dirs.run, 'pty');
@@ -667,8 +676,23 @@ if (process.platform !== 'win32')
         await Bun.sleep(150);
         gen2Holder.disconnect();
 
+        // Also seed a second kept Gen-2 terminal that exited cleanly offline (leaving t2.exit).
+        const exitedSock = posix.join(ptyDir, 't2.sock');
+        const exitedHolder = await spawnHolderV1(installedHolder, {
+          sockPath: exitedSock,
+          argv: ['/bin/sh', '-c', 'exit 0'],
+          cols: 80,
+          rows: 24,
+          cwd: dirs.home,
+          terminal: true,
+          exitGraceMs: 50,
+        });
+        const exitedPid = exitedHolder.info.pid;
+        exitedHolder.disconnect();
+        await until(() => existsSync(`${ptyDir}/t2.exit`) && !existsSync(exitedSock), 'gen-2 t2.exit commit', 5000);
+
         const st = TermcoreStore.open(dbPath);
-        st.ensureNextAddressAbove('t1');
+        st.ensureNextAddressAbove('t2');
         st.upsertTerminal(
           newPersistedTerminal('t1', {
             name: 'gen2-term',
@@ -681,11 +705,23 @@ if (process.platform !== 'win32')
             keep: true,
           }),
         );
+        st.upsertTerminal(
+          newPersistedTerminal('t2', {
+            name: 'gen2-exited',
+            sock_path: exitedSock,
+            argv: ['/bin/sh', '-c', 'exit 0'],
+            cwd: dirs.home,
+            cols: 80,
+            rows: 24,
+            pid: exitedPid,
+            keep: true,
+          }),
+        );
         st.close();
 
         // Packaged Gen-3 node carries updated pty-holder & termcore bytes; ensure atomic rename
-        // replaces <hostDir>/pty-holder path (preserving macOS FDA path & running Gen-2 inode)
-        // and Zig termcore seamlessly adopts the running v1 holder + DB.
+        // genuinely replaces <hostDir>/pty-holder with a new inode (preserving macOS FDA path
+        // while the live Gen-2 holder keeps running) and Zig termcore adopts both t1 & t2.exit.
         const coreBytes = readFileSync(coreBin);
         const gen3NodeA = new TerminalCore('it', dirs, {
           env: {},
@@ -696,18 +732,20 @@ if (process.platform !== 'win32')
         const started = await callHC(gen3NodeA, { op: Op.HC, action: 'ensure' });
         expect([started.ok, started.hc?.kind, started.hc_action]).toEqual([true, 'internal', 'start']);
         expect(existsSync(gen3NodeA.internal.holder.path)).toBe(true);
-        expect(statSync(gen3NodeA.internal.holder.path).ino).toBe(oldHolderIno); // same digest skipped rewrite
+        expect(statSync(gen3NodeA.internal.holder.path).ino).not.toBe(oldHolderIno);
         const gen3Pid1 = gen3NodeA.internal.pid!;
         expect(gen3Pid1).toBeGreaterThan(1);
         const sockIno1 = lstatSync(sock, { bigint: true }).ino;
 
-        // Adopted Gen-2 terminal has exact original PID and replayed output.
+        // Adopted Gen-2 terminals: t1 keeps exact original PID & replay, t2 recovered from .exit as finished/exited.
         const viewer = await dial();
         const rec = await viewer.call<Terminal>('terminal.get', { terminal: 'gen2-term' });
         expect(rec.address).toBe('t1');
         expect(rec.pid).toBe(shellPid);
         expect(rec.state).toBe('live');
         expect((await viewer.call<{ text: string }>('terminal.read', { terminal: 't1' })).text).toContain('GEN2_SURVIVES_3GEN');
+        const rec2 = await viewer.call<Terminal>('terminal.get', { terminal: 't2' });
+        expect([rec2.state, rec2.reason, rec2.exit_code]).toEqual(['finished', 'exited', 0]);
 
         // --- Generation 3 same-version handover: ZERO client disconnect! ---
         const gen3NodeB = new TerminalCore('it', dirs, {
@@ -772,3 +810,160 @@ if (process.platform !== 'win32')
     },
     HOLDER_BUILD_TIMEOUT_MS + 30_000,
   );
+
+extended(
+  'cross-build runNode takeover detaches standalone termcore before releasing node.lock; stop() rejects occupied-unknown and cleans orphan pty-exec',
+  async () => {
+    const tmp = mkdtempSync('/tmp/hct-n-');
+    const holderBin = testHolder(tmp);
+    const coreBin = testTermcore(tmp);
+    const holderEnv = brandEnv('PTY_HOLDER_BIN');
+    const coreEnv = brandEnv('TERMCORE_BIN');
+    const origHolderEnv = process.env[holderEnv];
+    const origCoreEnv = process.env[coreEnv];
+    process.env[holderEnv] = holderBin;
+    process.env[coreEnv] = coreBin;
+    try {
+      // Part 1: Real cross-build runNode(..., { takeover: true }) handover with live Zig termcore.
+      await withHome(async () => {
+        const dirs = dirsFor('');
+        const nSock = nodeSocket(dirs.run);
+        const hcSock = posix.join(dirs.run, 'hc.sock');
+        const timing = { idleMs: 300, takeoverWaitMs: 5000, drainMaxMs: 5000, buildCheckMs: 60_000 };
+        const ac1 = new AbortController();
+        const ac2 = new AbortController();
+        const b1: NodeInfo = { build: 'build-old', version: '1.0.0', exe_time: 1, pid: process.pid };
+        const b2: NodeInfo = { build: 'build-new', version: '2.0.0', exe_time: 2, pid: process.pid };
+
+        const n1 = runNode({ instance: '', logger: discard, features: [], timing, me: b1, signal: ac1.signal });
+        let n2: Promise<void> | undefined;
+        let core1Pid = 0;
+        try {
+          await until(() => existsSync(nSock), 'node 1 socket');
+          // Dial node 1 -> Op.HC ensure -> spawn live shell in standalone Zig termcore.
+          const d1 = await dialNodeSocket(nSock, { op: NodeOp.Serve });
+          const s1 = new NodeSession(d1.conn, () => d1.conn.destroy());
+          const r1 = await s1.request({ op: Op.HC, action: 'ensure' });
+          expect([r1.ok, r1.hc?.kind, r1.hc_action]).toEqual([true, 'internal', 'start']);
+          core1Pid = JSON.parse(readFileSync(posix.join(dirs.run, 'termcore.meta'), 'utf8')).pid;
+          expect(core1Pid).toBeGreaterThan(1);
+
+          const hc1Stream = await dialUnix(hcSock);
+          let shellPid = 0;
+          try {
+            const { conn } = await Conn.dial(hc1Stream);
+            try {
+              const t = await conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: process.env.HOME! });
+              shellPid = t.pid!;
+            } finally {
+              conn.close();
+            }
+          } finally {
+            hc1Stream.destroy();
+          }
+          s1.close();
+
+          // Cross-build node 2 takes over: node 1 MUST detach termcore BEFORE releasing node.lock,
+          // so node 2's immediate Op.HC ensure never hits 409 occupied-unknown (inconclusive-handshake).
+          n2 = runNode({ instance: '', logger: discard, features: [], timing, me: b2, takeover: true, signal: ac2.signal });
+          await until(async () => {
+            try {
+              const d = await dialNodeSocket(nSock, { op: NodeOp.Serve });
+              const build = d.node?.build;
+              d.conn.destroy();
+              return build === 'build-new';
+            } catch {
+              return false;
+            }
+          }, 'node 2 to serve');
+
+          const d2 = await dialNodeSocket(nSock, { op: NodeOp.Serve });
+          const s2 = new NodeSession(d2.conn, () => d2.conn.destroy());
+          const r2 = await s2.request({ op: Op.HC, action: 'ensure' });
+          expect([r2.ok, r2.error, r2.hc?.kind, r2.hc_action]).toEqual([true, undefined, 'internal', 'start']);
+          const core2Pid = JSON.parse(readFileSync(posix.join(dirs.run, 'termcore.meta'), 'utf8')).pid;
+          expect(core2Pid).not.toBe(core1Pid);
+
+          // Live shell survived cross-build node takeover!
+          const hc2Stream = await dialUnix(hcSock);
+          try {
+            const { conn } = await Conn.dial(hc2Stream);
+            try {
+              const list = (await conn.call<{ terminals: Terminal[] }>('terminal.list')).terminals;
+              expect(list.some((t) => t.pid === shellPid && t.state === 'live')).toBe(true);
+            } finally {
+              conn.close();
+            }
+          } finally {
+            hc2Stream.destroy();
+          }
+          const stopped = await s2.request({ op: Op.HC, action: 'stop' });
+          expect(stopped.ok).toBe(true);
+          s2.close();
+        } finally {
+          ac1.abort();
+          ac2.abort();
+          await n1.catch(() => {});
+          await n2?.catch(() => {});
+        }
+      });
+
+      // Part 2: InternalCore.stop() throws 409 on occupied-unknown socket, and TerminalCore.stop()
+      // cleans up orphan pty-exec holders even when hc.sock is absent and pty/ is empty.
+      const dirs2 = dirsOf(posix.join(tmp, 's2'));
+      makeDirs(dirs2);
+      const tc2 = new TerminalCore('it', dirs2, { ptyHolderBin: holderBin, termcoreBin: coreBin });
+      const badSockets = new Set<import('node:net').Socket>();
+      const badServer = (
+        await listenUnix(tc2.socket, (s) => {
+          badSockets.add(s);
+          s.on('close', () => badSockets.delete(s));
+          s.write('not-json\n');
+          s.end();
+        })
+      ).server;
+      try {
+        await expect(tc2.internal.stop()).rejects.toThrow(/occupied/);
+      } finally {
+        for (const s of badSockets) s.destroy();
+        await new Promise<void>((r) => badServer.close(() => r()));
+        rmSync(tc2.socket, { force: true });
+      }
+
+      mkdirSync(tc2.internal.execDir, { recursive: true, mode: 0o700 });
+      const orphanExecSock = posix.join(tc2.internal.execDir, 'orphan.sock');
+      const orphanHolder = await spawnHolderV1(holderBin, {
+        sockPath: orphanExecSock,
+        argv: ['/bin/sleep', '30'],
+        cols: 80,
+        rows: 24,
+        cwd: dirs2.home,
+        terminal: false,
+      });
+      const orphanPid = orphanHolder.info.pid;
+      orphanHolder.disconnect();
+      expect(await tc2.internal.hasHolders()).toBe(true);
+      expect(await tc2.stop()).toBe(true);
+      await until(() => !existsSync(orphanExecSock), 'orphan pty-exec socket removed', 5000);
+      await until(
+        () => {
+          try {
+            process.kill(orphanPid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        'orphan pty-exec child ended',
+        5000,
+      );
+    } finally {
+      if (origHolderEnv === undefined) delete process.env[holderEnv];
+      else process.env[holderEnv] = origHolderEnv;
+      if (origCoreEnv === undefined) delete process.env[coreEnv];
+      else process.env[coreEnv] = origCoreEnv;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  },
+  HOLDER_BUILD_TIMEOUT_MS + 30_000,
+);

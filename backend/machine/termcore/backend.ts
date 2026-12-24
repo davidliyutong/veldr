@@ -11,8 +11,9 @@
 // per instance and host across 3-generation takeovers and rollbacks.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { lstat, readdir, readFile, stat } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import { env as brandEnv, ENV_PREFIX } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
@@ -21,12 +22,12 @@ import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
 import { waitMs } from '#shared/lib/wait.ts';
 import { HCCode, VERSION } from '#shared/proto/agentproto/index.ts';
-import { Conn } from '#shared/proto/hc/index.ts';
+import { Conn, HCError } from '#shared/proto/hc/index.ts';
 import { prepareCoreSocket } from '../coresocket.ts';
 import { probeCoreTakeover, type CoreTakeoverState } from '../coretakeover.ts';
 import { carriedFile, ExecutableFile, type Carried } from '../exefile.ts';
 import { dialUnix } from '../sockets.ts';
-import { tryLock, unlock } from '../sys/fs.ts';
+import { tryLock } from '../sys/fs.ts';
 import { startToken } from '../sys/proc.ts';
 import { termcoreDbPath } from './store.ts';
 
@@ -43,9 +44,11 @@ const STOP_WAIT_MS = 10_000;
 
 export interface TermcoreMeta {
   pid: number;
+  core_id?: string;
   version: string;
   digest: string;
   holder_digest: string;
+  socket_dev?: string;
   socket_ino: string;
 }
 
@@ -94,9 +97,37 @@ async function fileSha256(path: string): Promise<string> {
   }
 }
 
-async function waitDaemonExit(pid: number, token: string | null, socketPath: string, signal?: AbortSignal): Promise<void> {
+function probeRefusedOrGone(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = connect(socketPath);
+    const done = (v: boolean) => {
+      clearTimeout(timer);
+      s.destroy();
+      resolve(v);
+    };
+    const timer = setTimeout(() => done(false), 100);
+    timer.unref?.();
+    s.once('connect', () => done(false));
+    s.once('error', (err: NodeJS.ErrnoException) => done(err.code === 'ECONNREFUSED' || err.code === 'ENOENT'));
+  });
+}
+
+function devInoOf(socketId: string | null): string | null {
+  if (!socketId) return null;
+  const parts = socketId.split('/');
+  return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
+}
+
+async function waitDaemonExit(
+  pid: number,
+  token: string | null,
+  socketPath: string,
+  beforeSocketId: string | null,
+  signal?: AbortSignal,
+): Promise<void> {
   const timeout = AbortSignal.timeout(STOP_WAIT_MS);
   const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const beforeDevIno = devInoOf(beforeSocketId);
   for (;;) {
     let exited = false;
     if (token !== null) {
@@ -105,8 +136,13 @@ async function waitDaemonExit(pid: number, token: string | null, socketPath: str
     }
     if (!exited && !pidAlive(pid)) exited = true;
     if (exited) {
-      // Give the OS/daemon a brief window to finish unlinking if we raced right at exit.
-      if (!lstatSync(socketPath, { throwIfNoEntry: false })) return;
+      const st = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
+      // Socket gone or already replaced by a successor daemon.
+      if (!st) return;
+      if (beforeDevIno !== null && `${st.dev}/${st.ino}` !== beforeDevIno) return;
+      // If the exiting daemon died leaving a stale refused socket of the same inode,
+      // prepareCoreSocket will unlink it safely; do not hang for STOP_WAIT_MS.
+      if (await probeRefusedOrGone(socketPath)) return;
     }
     sig.throwIfAborted();
     await waitMs(25, sig);
@@ -233,27 +269,43 @@ export class InternalCore {
       : (await this.embeddedCore()) !== null || (await this.core.digest()) !== '';
   }
 
-  /** Whether pty-holders of this instance are alive or left their sockets:
-   * a start adopts them. Only looks at the files: connecting would take a
-   * holder from the server attached to it. */
+  /** Whether pty-holders of this instance (terminal or orphan machine.exec)
+   * are alive or left their sockets: a start adopts them, a stop ends them.
+   * Only looks at the files: connecting would take a holder from the server
+   * attached to it. */
   async hasHolders(): Promise<boolean> {
-    let names: string[];
-    try {
-      names = await readdir(this.ptyDir);
-    } catch {
-      return false;
-    }
-    for (const n of names) {
-      if (!n.endsWith('.sock')) continue;
-      if ((await lstat(join(this.ptyDir, n)).catch(() => null))?.isSocket()) return true;
+    for (const dir of [this.ptyDir, this.execDir]) {
+      let names: string[];
+      try {
+        names = await readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const n of names) {
+        if (!n.endsWith('.sock')) continue;
+        if ((await lstat(join(dir, n)).catch(() => null))?.isSocket()) return true;
+      }
     }
     return false;
   }
 
-  /** Reads `<run>/termcore.meta` written by a standalone Zig `termcore` daemon. */
+  /** Reads `<run>/termcore.meta` written by a standalone Zig `termcore` daemon.
+   * Verifies regular file owned by current UID via `O_NOFOLLOW` + `fstat` and bounded read. */
   readMeta(): TermcoreMeta | null {
+    let fd: number | undefined;
     try {
-      const parsed = JSON.parse(readFileSync(this.metaPath, 'utf8')) as Partial<TermcoreMeta>;
+      fd = openSync(this.metaPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size <= 0 || st.size > 4096) return null;
+      if (process.getuid && st.uid !== process.getuid()) return null;
+      const buf = Buffer.alloc(st.size);
+      let off = 0;
+      while (off < buf.length) {
+        const n = readSync(fd, buf, off, buf.length - off, null);
+        if (n <= 0) break;
+        off += n;
+      }
+      const parsed = JSON.parse(buf.subarray(0, off).toString('utf8')) as Partial<TermcoreMeta>;
       if (
         typeof parsed.pid !== 'number' ||
         !Number.isSafeInteger(parsed.pid) ||
@@ -261,19 +313,31 @@ export class InternalCore {
         typeof parsed.version !== 'string' ||
         typeof parsed.digest !== 'string' ||
         typeof parsed.holder_digest !== 'string' ||
-        typeof parsed.socket_ino !== 'string'
+        typeof parsed.socket_ino !== 'string' ||
+        (parsed.core_id !== undefined && typeof parsed.core_id !== 'string') ||
+        (parsed.socket_dev !== undefined && typeof parsed.socket_dev !== 'string')
       ) {
         return null;
       }
       return {
         pid: parsed.pid,
+        ...(parsed.core_id !== undefined ? { core_id: parsed.core_id } : {}),
         version: parsed.version,
         digest: parsed.digest,
         holder_digest: parsed.holder_digest,
+        ...(parsed.socket_dev !== undefined ? { socket_dev: parsed.socket_dev } : {}),
         socket_ino: parsed.socket_ino,
       };
     } catch {
       return null;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
@@ -290,10 +354,12 @@ export class InternalCore {
   async inspectRunning(
     state: Extract<CoreTakeoverState, { phase: 'adopted-internal' }>,
   ): Promise<'match' | 'mismatch-standalone' | 'legacy-ts'> {
-    const sockIno = state.socketId.split('/')[1] ?? '';
+    const [sockDev = '', sockIno = ''] = state.socketId.split('/');
     const meta = this.readMeta();
     if (!meta || meta.pid !== state.pid || meta.socket_ino !== sockIno) return 'legacy-ts';
-    if (meta.version !== this.expectedVersion) return 'mismatch-standalone';
+    if (meta.socket_dev !== undefined && meta.socket_dev !== sockDev) return 'legacy-ts';
+    if (meta.core_id !== undefined && meta.core_id !== state.coreId) return 'legacy-ts';
+    if (state.version !== this.expectedVersion || meta.version !== this.expectedVersion) return 'mismatch-standalone';
     const wantCore = await this.expectedDigest(this.explicitCoreBin, await this.embeddedCore(), this.core);
     if (wantCore && meta.digest !== wantCore) return 'mismatch-standalone';
     const wantHolder = await this.expectedDigest(this.explicitBin, await this.embedded(), this.holder);
@@ -315,7 +381,7 @@ export class InternalCore {
         return undefined;
       }
       if (rel === 'mismatch-standalone' || (rel === 'match' && forceRestart)) {
-        await this.detachVerified(state.pid, state.startToken, signal);
+        await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
         await this.start(signal);
         return 'restart';
       }
@@ -337,7 +403,12 @@ export class InternalCore {
     if (this.running) return;
     makeRun(this.o.dirs.run);
     const lockFd = await this.acquireLock(signal);
-    let handedOff = false;
+    let closed = false;
+    const closeLockFd = () => {
+      if (closed) return;
+      closed = true;
+      closeSync(lockFd);
+    };
     try {
       // Reject an occupied socket (live core or inconclusive occupant) before
       // touching pty-holder / termcore binaries or spawning anything.
@@ -385,19 +456,15 @@ export class InternalCore {
 
       const ready = await this.spawnDetached(coreBin, args, lockFd, signal);
       // Hand off the flock atomically: close parent's fd WITHOUT calling flock(LOCK_UN),
-      // so the detached termcore daemon keeps the open file description locked!
-      handedOff = true;
-      closeSync(lockFd);
+      // so the detached termcore daemon keeps the open file description locked.
+      closeLockFd();
       this.daemonPid = ready.pid;
       this.daemonStartToken = startToken(ready.pid);
     } catch (e) {
-      if (!handedOff) {
-        try {
-          unlock(lockFd);
-        } finally {
-          closeSync(lockFd);
-        }
-      }
+      // Never call flock(LOCK_UN): closing lockFd releases the flock automatically
+      // if no detached grandchild kept it open, while preserving the lock if a
+      // detached grandchild survived past an abort/timeout.
+      closeLockFd();
       throw e;
     }
   }
@@ -507,22 +574,51 @@ export class InternalCore {
     this.daemonStartToken = null;
     const state = await probeCoreTakeover(this.o.socket, { signal });
     if (state.phase === 'adopted-internal') {
-      const stream = await dialUnix(this.o.socket, signal);
-      try {
-        const { conn } = await Conn.dial(stream, signal);
+      const rel = await this.inspectRunning(state);
+      let fellBackToStopAll = false;
+      if (rel === 'legacy-ts') {
+        // Generation-2 in-node TS server has no core.stop RPC; wait for it to close hc.sock
+        // (e.g. after stopNodes()) then clean up remaining holders with --stop-all.
+        await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal);
+        fellBackToStopAll = true;
+      } else {
         try {
-          await conn.call('core.stop', {}, { signal });
-        } finally {
-          conn.close();
+          const stream = await dialUnix(this.o.socket, signal);
+          try {
+            const { conn } = await Conn.dial(stream, signal);
+            try {
+              await conn.call('core.stop', {}, { signal });
+            } finally {
+              conn.close();
+            }
+          } finally {
+            stream.destroy();
+          }
+          await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal);
+          return;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          const isUnsupported = err instanceof HCError && (err.kind === 'unsupported' || err.code === -32601);
+          const isGone = code === 'ENOENT' || code === 'ECONNREFUSED';
+          if (isUnsupported || isGone) {
+            await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal);
+            fellBackToStopAll = true;
+          } else {
+            throw err;
+          }
         }
-      } finally {
-        stream.destroy();
       }
-      await waitDaemonExit(state.pid, state.startToken, this.o.socket, signal);
+      if (!fellBackToStopAll) return;
+      if (!(await this.hasHolders())) return;
+      const coreBin = await this.coreBinary();
+      if (!coreBin) throw new Fail(HCCode.NotInstalled, 400, 'termcore is not installed');
+      await this.runStopAll(coreBin, signal);
       return;
     }
-    if (state.phase !== 'absent') return;
-    if (!(await this.hasHolders()) && !existsSync(this.execDir)) return;
+    if (state.phase !== 'absent') {
+      throw new Fail(HCCode.StopFailed, 409, 'terminal core socket is occupied');
+    }
+    if (!(await this.hasHolders())) return;
     const coreBin = await this.coreBinary();
     if (!coreBin) throw new Fail(HCCode.NotInstalled, 400, 'termcore is not installed');
     await this.runStopAll(coreBin, signal);
@@ -583,19 +679,35 @@ export class InternalCore {
 
     const meta = this.readMeta();
     const state = await probeCoreTakeover(this.o.socket, { signal }).catch(() => null);
-    if (state?.phase === 'adopted-internal' && meta && meta.pid === state.pid && meta.socket_ino === (state.socketId.split('/')[1] ?? '')) {
-      await this.detachVerified(state.pid, state.startToken, signal);
-      return;
+    if (state?.phase === 'adopted-internal' && meta) {
+      const [sockDev = '', sockIno = ''] = state.socketId.split('/');
+      const matchesMeta =
+        meta.pid === state.pid &&
+        meta.socket_ino === sockIno &&
+        (meta.socket_dev === undefined || meta.socket_dev === sockDev) &&
+        (meta.core_id === undefined || meta.core_id === state.coreId);
+      if (matchesMeta) {
+        await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
+        return;
+      }
     }
-    if (trackedPid !== null && pidAlive(trackedPid)) {
-      await this.detachVerified(trackedPid, trackedToken, signal);
+    // Without hc.sock proof, signal the tracked PID only when its startToken still matches.
+    if (trackedPid !== null && trackedToken !== null && startToken(trackedPid) === trackedToken) {
+      await this.detachVerified(trackedPid, trackedToken, null, signal);
     }
   }
 
-  private async detachVerified(pid: number, token: string | null, signal?: AbortSignal): Promise<void> {
+  private async detachVerified(pid: number, token: string | null, socketId: string | null, signal?: AbortSignal): Promise<void> {
+    if (this.daemonPid === pid) {
+      this.daemonPid = null;
+      this.daemonStartToken = null;
+    }
     if (token !== null) {
       const cur = startToken(pid);
-      if (cur !== null && cur !== token) return;
+      if (cur !== token) {
+        // Either PID was recycled (cur !== null) or process exited / token unreadable: never blind-signal.
+        return;
+      }
     }
     try {
       process.kill(pid, 'SIGTERM');
@@ -603,7 +715,7 @@ export class InternalCore {
       if ((e as NodeJS.ErrnoException).code === 'ESRCH') return;
       throw e;
     }
-    await waitDaemonExit(pid, token, this.o.socket, signal);
+    await waitDaemonExit(pid, token, this.o.socket, socketId, signal);
   }
 
   async facts(): Promise<{ digest?: string; embedded?: string }> {

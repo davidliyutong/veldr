@@ -127,20 +127,21 @@ pub const OutputWindow = struct {
             self.invalidate();
             return;
         }
-        self.tail += 1;
-        try self.push(.{ .seq = self.tail, .payload = .{ .grid = .{ .cols = cols, .rows = rows } } });
+        const next_tail = self.tail + 1;
+        try self.push(.{ .seq = next_tail, .payload = .{ .grid = .{ .cols = cols, .rows = rows } } }, next_tail);
     }
 
     pub fn append(self: *OutputWindow, data: []const u8) !void {
         if (data.len == 0) return;
         const copy = try self.alloc.dupe(u8, data);
         errdefer self.alloc.free(copy);
-        self.tail += @as(u64, data.len);
-        try self.push(.{ .seq = self.tail, .payload = .{ .data = copy } });
+        const next_tail = self.tail + @as(u64, data.len);
+        try self.push(.{ .seq = next_tail, .payload = .{ .data = copy } }, next_tail);
     }
 
-    fn push(self: *OutputWindow, change: Change) !void {
+    fn push(self: *OutputWindow, change: Change, next_tail: u64) !void {
         try self.items.append(self.alloc, change);
+        self.tail = next_tail;
         while (self.count() > MAX_ITEMS or (self.tail - self.base) > MAX_BYTES) {
             var oldest = self.items.items[self.head];
             self.base = oldest.seq;
@@ -511,4 +512,333 @@ test "OutputWindow epoch, append, resize, and parked-viewer CreditStream zero-al
     _ = st.addCredit(WINDOW, &out, &tr);
     try std.testing.expect(sink.count > 0);
     try std.testing.expectEqual(HcKind.snapshot, sink.last_kind);
+}
+
+const TestFrame = struct {
+    kind: u8,
+    bytes: []u8,
+};
+
+const TestViewer = struct {
+    alloc: std.mem.Allocator,
+    stream: *CreditStream,
+    frames: std.ArrayList(TestFrame) = .empty,
+
+    fn create(
+        alloc: std.mem.Allocator,
+        out: *const OutputWindow,
+        tr: *vt.VtTracker,
+        sync_mode_in: SyncMode,
+    ) !*TestViewer {
+        var sync_mode = sync_mode_in;
+        defer sync_mode.deinit(alloc);
+        const self = try alloc.create(TestViewer);
+        errdefer alloc.destroy(self);
+        self.* = .{
+            .alloc = alloc,
+            .stream = undefined,
+        };
+        self.stream = try CreditStream.create(
+            alloc,
+            1,
+            "t1",
+            false,
+            true,
+            40,
+            sync_mode,
+            false,
+            out,
+            .{ .ctx = self, .writeFn = &onWrite },
+        );
+        _ = self.stream.flush(out, tr);
+        return self;
+    }
+
+    fn onWrite(ctx: *anyopaque, _: u32, kind: u8, payload: []const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const copy = self.alloc.dupe(u8, payload) catch return;
+        self.frames.append(self.alloc, .{ .kind = kind, .bytes = copy }) catch {
+            self.alloc.free(copy);
+        };
+    }
+
+    fn drain(self: *TestViewer, out: *const OutputWindow, tr: *vt.VtTracker) ![]TestFrame {
+        const received = try self.frames.toOwnedSlice(self.alloc);
+        var credit: usize = 0;
+        for (received) |f| credit += f.bytes.len;
+        if (credit > 0) _ = self.stream.addCredit(@intCast(credit), out, tr);
+        return received;
+    }
+
+    fn freeFrames(alloc: std.mem.Allocator, frames: []TestFrame) void {
+        for (frames) |f| alloc.free(f.bytes);
+        alloc.free(frames);
+    }
+
+    fn destroy(self: *TestViewer) void {
+        const alloc = self.alloc;
+        for (self.frames.items) |f| alloc.free(f.bytes);
+        self.frames.deinit(alloc);
+        self.stream.destroy();
+        alloc.destroy(self);
+    }
+};
+
+fn reassembleSnapshot(alloc: std.mem.Allocator, frames: []const TestFrame) !struct { seq: u64, bytes: []u8 } {
+    try std.testing.expect(frames.len > 0);
+    const first = frames[0].bytes;
+    try std.testing.expect(first.len >= proto.SNAPSHOT_HEADER);
+    const seq = proto.getU64Be(first[0..8]);
+    const total: usize = proto.getU32Be(first[8..12]);
+    const out = try alloc.alloc(u8, total);
+    errdefer alloc.free(out);
+    var received: usize = 0;
+    for (frames) |f| {
+        try std.testing.expectEqual(HcKind.snapshot, f.kind);
+        try std.testing.expectEqual(seq, proto.getU64Be(f.bytes[0..8]));
+        try std.testing.expectEqual(@as(u32, @intCast(total)), proto.getU32Be(f.bytes[8..12]));
+        const off: usize = proto.getU32Be(f.bytes[12..16]);
+        try std.testing.expectEqual(received, off);
+        const body = f.bytes[proto.SNAPSHOT_HEADER..];
+        @memcpy(out[off .. off + body.len], body);
+        received += body.len;
+    }
+    try std.testing.expectEqual(total, received);
+    return .{ .seq = seq, .bytes = out };
+}
+
+test "stalled viewer gets exact multi-chunk Snapshot after >4MiB eviction while fast viewer stays incremental" {
+    const a = std.testing.allocator;
+    var tr = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer tr.deinit();
+    var out = OutputWindow.init(a);
+    defer out.deinit();
+
+    const init_bytes = "shell\x1b[?1049h\x1b[Hbefore";
+    _ = try tr.feed(init_bytes);
+    try out.append(init_bytes);
+
+    const slow = try TestViewer.create(a, &out, &tr, .fresh);
+    defer slow.destroy();
+    const fast = try TestViewer.create(a, &out, &tr, .{ .cursor = .{ .epoch = try a.dupe(u8, out.epochSlice()), .seq = out.end() } });
+    defer fast.destroy();
+
+    {
+        const f0 = try fast.drain(&out, &tr);
+        defer TestViewer.freeFrames(a, f0);
+        try std.testing.expectEqual(@as(usize, 1), f0.len);
+        try std.testing.expectEqual(HcKind.synced, f0[0].kind);
+    }
+
+    // 68 * 64 KiB (> 4 MiB OutputWindow cap) of NULs evicts slow's cursor while fast tracks exact BE seq.
+    const block = try a.alloc(u8, 64 << 10);
+    defer a.free(block);
+    @memset(block, 0);
+    var seq = out.end();
+    for (0..68) |_| {
+        _ = try tr.feed(block);
+        try out.append(block);
+        _ = slow.stream.flush(&out, &tr);
+        _ = fast.stream.flush(&out, &tr);
+        const frames = try fast.drain(&out, &tr);
+        defer TestViewer.freeFrames(a, frames);
+        for (frames) |f| {
+            try std.testing.expectEqual(HcKind.output, f.kind);
+            seq += @as(u64, f.bytes.len - 8);
+            try std.testing.expectEqual(seq, proto.getU64Be(f.bytes[0..8]));
+        }
+    }
+
+    const tail = "\x1b[2;2Hafter\x1b[3;";
+    _ = try tr.feed(tail);
+    try out.append(tail);
+    _ = slow.stream.flush(&out, &tr);
+    _ = fast.stream.flush(&out, &tr);
+
+    {
+        const f_stale = try slow.drain(&out, &tr);
+        defer TestViewer.freeFrames(a, f_stale);
+        var sum: usize = 0;
+        for (f_stale) |f| sum += f.bytes.len;
+        try std.testing.expectEqual(WINDOW, sum);
+    }
+
+    const replacement = try slow.drain(&out, &tr);
+    defer TestViewer.freeFrames(a, replacement);
+    const snap = try reassembleSnapshot(a, replacement);
+    defer a.free(snap.bytes);
+    try std.testing.expectEqual(out.end(), snap.seq);
+
+    var restored = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer restored.deinit();
+    _ = try restored.restore(snap.bytes);
+
+    _ = try tr.feed("3Hcontinued");
+    try out.append("3Hcontinued");
+    _ = slow.stream.flush(&out, &tr);
+    const suffix = try slow.drain(&out, &tr);
+    defer TestViewer.freeFrames(a, suffix);
+    try std.testing.expectEqual(@as(usize, 1), suffix.len);
+    try std.testing.expectEqual(HcKind.output, suffix[0].kind);
+    _ = try restored.feed(suffix[0].bytes[8..]);
+
+    const rtxt = try restored.readText(a, 0);
+    defer a.free(rtxt);
+    const otxt = try tr.readText(a, 0);
+    defer a.free(otxt);
+    try std.testing.expectEqualStrings("before\n after\n  continued", rtxt);
+    try std.testing.expectEqualStrings(otxt, rtxt);
+}
+
+test "mid-UTF-8 cursor resumes at exact byte, traverses Grid + Synced, and invalidate forces Snapshot" {
+    const a = std.testing.allocator;
+    var tr = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer tr.deinit();
+    var out = OutputWindow.init(a);
+    defer out.deinit();
+
+    _ = try tr.feed("x好");
+    try out.append("x好");
+    try out.resize(&tr, 72, 12);
+    _ = try tr.feed("y");
+    try out.append("y");
+
+    const v = try TestViewer.create(a, &out, &tr, .{ .cursor = .{ .epoch = try a.dupe(u8, out.epochSlice()), .seq = 2 } });
+    defer v.destroy();
+    const frames = try v.drain(&out, &tr);
+    defer TestViewer.freeFrames(a, frames);
+
+    try std.testing.expectEqual(@as(usize, 4), frames.len);
+    try std.testing.expectEqual(HcKind.output, frames[0].kind);
+    try std.testing.expectEqual(@as(u64, 4), proto.getU64Be(frames[0].bytes[0..8]));
+    try std.testing.expectEqualSlices(u8, "好"[1..], frames[0].bytes[8..]);
+
+    try std.testing.expectEqual(HcKind.grid, frames[1].kind);
+    try std.testing.expectEqual(@as(u64, 5), proto.getU64Be(frames[1].bytes[0..8]));
+    try std.testing.expectEqual(@as(u16, 72), proto.getU16Be(frames[1].bytes[8..10]));
+    try std.testing.expectEqual(@as(u16, 12), proto.getU16Be(frames[1].bytes[10..12]));
+
+    try std.testing.expectEqual(HcKind.output, frames[2].kind);
+    try std.testing.expectEqual(@as(u64, 6), proto.getU64Be(frames[2].bytes[0..8]));
+
+    try std.testing.expectEqual(HcKind.synced, frames[3].kind);
+    try std.testing.expectEqual(@as(u64, 6), proto.getU64Be(frames[3].bytes[0..8]));
+
+    out.invalidate();
+    const v2 = try TestViewer.create(a, &out, &tr, .{ .cursor = .{ .epoch = try a.dupe(u8, out.epochSlice()), .seq = 6 } });
+    defer v2.destroy();
+    try std.testing.expect(v2.frames.items.len > 0);
+    try std.testing.expectEqual(HcKind.snapshot, v2.frames.items[0].kind);
+}
+
+test "growing full 20->22 row screen invalidates to Snapshot without pulling prelude into live rows" {
+    const a = std.testing.allocator;
+    var tr = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer tr.deinit();
+    var out = OutputWindow.init(a);
+    defer out.deinit();
+
+    var sb: std.ArrayList(u8) = .empty;
+    defer sb.deinit(a);
+    for (0..20) |i| {
+        if (i > 0) try sb.appendSlice(a, "\r\n");
+        try sb.print(a, "{d}", .{i});
+    }
+    _ = try tr.feed(sb.items);
+    try out.append(sb.items);
+
+    const viewer = try TestViewer.create(a, &out, &tr, .fresh);
+    defer viewer.destroy();
+    const init_frames = try viewer.drain(&out, &tr);
+    TestViewer.freeFrames(a, init_frames);
+
+    try out.resize(&tr, 80, 22);
+    _ = viewer.stream.flush(&out, &tr);
+    const frames = try viewer.drain(&out, &tr);
+    defer TestViewer.freeFrames(a, frames);
+    const snap = try reassembleSnapshot(a, frames);
+    defer a.free(snap.bytes);
+
+    var restored = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer restored.deinit();
+    _ = try restored.restore(snap.bytes);
+    try std.testing.expectEqual(@as(u16, 22), restored.rows);
+    const rtxt = try restored.readText(a, 0);
+    defer a.free(rtxt);
+    const otxt = try tr.readText(a, 0);
+    defer a.free(otxt);
+    try std.testing.expectEqualStrings(otxt, rtxt);
+}
+
+test "small history=40 snapshot trims scrollback, retains split CSI, and leaves full history intact" {
+    const a = std.testing.allocator;
+    var tr = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer tr.deinit();
+    var out = OutputWindow.init(a);
+    defer out.deinit();
+
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(a);
+    try big.appendSlice(a, "oldest\r\n");
+    for (0..900) |_| {
+        try big.appendSlice(a, "long line long line long line long line long line long line long line \r\n");
+    }
+    try big.appendSlice(a, "last\x1b[2;");
+    _ = try tr.feed(big.items);
+    try out.append(big.items);
+
+    var mobile = try tr.snapshot(a, 40);
+    defer mobile.deinit(a);
+    var desktop = try tr.snapshot(a, 2000);
+    defer desktop.deinit(a);
+    try std.testing.expect(mobile.bytes.len < desktop.bytes.len / 2);
+
+    var va = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer va.deinit();
+    var vb = try vt.VtTracker.init(a, 80, 20, "", "/tmp");
+    defer vb.deinit();
+    _ = try va.restore(mobile.bytes);
+    _ = try vb.restore(desktop.bytes);
+
+    const a_hist = try va.readText(a, 2000);
+    defer a.free(a_hist);
+    const b_hist = try vb.readText(a, 2000);
+    defer a.free(b_hist);
+    try std.testing.expect(std.mem.indexOf(u8, a_hist, "oldest") == null);
+    try std.testing.expect(std.mem.indexOf(u8, b_hist, "oldest") != null);
+
+    _ = try va.feed("3H!");
+    _ = try vb.feed("3H!");
+    _ = try tr.feed("3H!");
+    try out.append("3H!");
+
+    const atxt = try va.readText(a, 0);
+    defer a.free(atxt);
+    const btxt = try vb.readText(a, 0);
+    defer a.free(btxt);
+    const otxt = try tr.readText(a, 0);
+    defer a.free(otxt);
+    try std.testing.expectEqualStrings(btxt, atxt);
+    try std.testing.expectEqualStrings(otxt, atxt);
+
+    _ = try tr.feed("\x1b[20;1H");
+    try out.append("\x1b[20;1H");
+    const phone = try TestViewer.create(a, &out, &tr, .fresh);
+    defer phone.destroy();
+    const f0 = try phone.drain(&out, &tr);
+    TestViewer.freeFrames(a, f0);
+
+    try out.resize(&tr, 80, 90);
+    _ = phone.stream.flush(&out, &tr);
+    const frames = try phone.drain(&out, &tr);
+    defer TestViewer.freeFrames(a, frames);
+    const snap = try reassembleSnapshot(a, frames);
+    defer a.free(snap.bytes);
+    _ = try va.restore(snap.bytes);
+
+    const atxt2 = try va.readText(a, 0);
+    defer a.free(atxt2);
+    const otxt2 = try tr.readText(a, 0);
+    defer a.free(otxt2);
+    try std.testing.expectEqualStrings(otxt2, atxt2);
 }

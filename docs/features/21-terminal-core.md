@@ -33,9 +33,9 @@ Keep terminal programs separate from the launching user's own multiplexers and c
 
 ### Backpressure from the slowest hop
 
-The holder drains the PTY independently of viewer credit. A successor node requests a contiguous suffix or receives a Ghostty checkpoint at a known position. A resize has its own position because output on either side belongs to different grids. The node’s read-only replica serves reads and viewer checkpoints at the exact position it has forwarded. It never sends a second reply to a program.
+The holder drains the PTY independently of viewer credit. A successor `termcore` requests a contiguous suffix or receives a Ghostty checkpoint at a known position. A resize has its own position because output on either side belongs to different grids. `termcore`'s read-only replica serves reads and viewer checkpoints at the exact position it has forwarded. It never sends a second reply to a program.
 
-Each viewer tracks a cursor into the terminal’s shared bounded suffix. A stale cursor or a resize that can expose older rows requires a replacement checkpoint. Even when the node has no history, a larger grid can pull a viewer’s private [prelude](36-terminal-history.md) into the live screen. No terminal byte stream is recorded to disk for reconnection.
+Each viewer tracks a cursor into the terminal’s shared bounded suffix. A stale cursor or a resize that can expose older rows requires a replacement checkpoint. Even when `termcore` has no history, a larger grid can pull a viewer’s private [prelude](36-terminal-history.md) into the live screen. No terminal byte stream is recorded to disk for reconnection.
 
 Yield between complete holder frames so a busy PTY cannot starve control requests. A replay follows a moving tail. A new attachment waits for the fixed position observed after its size request. Never retry input or a stop from the earlier connection.
 

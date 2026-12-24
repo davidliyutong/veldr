@@ -243,8 +243,6 @@ pub const ReplicaVt = struct {
     /// without modifying this replica (ports `packages/terminal/src/vt/snapshot.ts`).
     pub fn snapshot(self: *const ReplicaVt, alloc: std.mem.Allocator, history: ?usize) !Snapshot {
         const bytes = try common_vt.encodeSnapshot(alloc, self.terminal, &self.stream);
-        errdefer alloc.free(bytes);
-
         const max_hist: ?usize = if (history) |h| (if (h >= MAX_LINES) null else h) else null;
         return splitAndTrimSnapshot(alloc, bytes, max_hist);
     }
@@ -334,7 +332,10 @@ fn trimHistory(t: *vt.Terminal, keep: usize) void {
 }
 
 fn splitAndTrimSnapshot(alloc: std.mem.Allocator, full_bytes: []u8, history: ?usize) !Snapshot {
-    var reader = std.Io.Reader.fixed(full_bytes);
+    var owned = full_bytes;
+    errdefer alloc.free(owned);
+
+    var reader = std.Io.Reader.fixed(owned);
     var decoder: vt.snapshot.Decoder = .init(&reader);
     var decoded = try decoder.ready(alloc, vt.TinyIo.init.io(), .{
         .max_continuation_bytes = common_vt.CONTINUATION_LIMIT,
@@ -365,17 +366,23 @@ fn splitAndTrimSnapshot(alloc: std.mem.Allocator, full_bytes: []u8, history: ?us
                 .continuation = decoded.continuation,
             });
             const trimmed = try aw.toOwnedSlice();
-            alloc.free(full_bytes);
-            if (trimmed.len == 0 or trimmed.len > proto.SNAPSHOT_LIMIT) {
-                alloc.free(trimmed);
+            alloc.free(owned);
+            owned = trimmed;
+            if (owned.len == 0 or owned.len > proto.SNAPSHOT_LIMIT) {
                 return error.SnapshotTooLarge;
             }
-            // Compute exact READY offset on the trimmed snapshot.
-            return splitAndTrimSnapshot(alloc, trimmed, null);
+            // Compute exact READY offset on the trimmed snapshot (without recursive double-free).
+            var reader2 = std.Io.Reader.fixed(owned);
+            var decoder2: vt.snapshot.Decoder = .init(&reader2);
+            var decoded2 = try decoder2.ready(alloc, vt.TinyIo.init.io(), .{
+                .max_continuation_bytes = common_vt.CONTINUATION_LIMIT,
+            });
+            decoded2.deinit(alloc);
+            return .{ .bytes = owned, .ready = reader2.seek };
         }
     }
 
-    return .{ .bytes = full_bytes, .ready = ready_off };
+    return .{ .bytes = owned, .ready = ready_off };
 }
 
 pub const VtFeedDelta = struct {
@@ -587,4 +594,362 @@ test "VtTracker feed, title, OSC 7, OSC 7501, snapshot restore, resize, retire" 
     const after = try tracker.readText(a, 0);
     defer a.free(after);
     try std.testing.expectEqualStrings("hello\nworld", after);
+}
+
+const TestAction = union(enum) {
+    feed: []const u8,
+    resize: struct { cols: u16, rows: u16 },
+};
+
+fn runVt(alloc: std.mem.Allocator, cols: u16, rows: u16, actions: []const TestAction, split: bool) !VtTracker {
+    var tr = try VtTracker.init(alloc, cols, rows, "", "/tmp");
+    errdefer tr.deinit();
+    for (actions) |act| {
+        switch (act) {
+            .feed => |bytes| {
+                if (split) {
+                    for (bytes) |b| _ = try tr.feed(&.{b});
+                } else {
+                    _ = try tr.feed(bytes);
+                }
+            },
+            .resize => |sz| _ = try tr.resize(sz.cols, sz.rows),
+        }
+    }
+    return tr;
+}
+
+fn expectScreen(cols: u16, rows: u16, actions: []const TestAction, split: bool, expected: []const u8) !void {
+    const a = std.testing.allocator;
+    var tr = try runVt(a, cols, rows, actions, split);
+    defer tr.deinit();
+    const got = try tr.readText(a, 0);
+    defer a.free(got);
+    try std.testing.expectEqualStrings(expected, got);
+}
+
+test "VtTracker control sequences, private CSI, DCS/APC/PM/SOS BEL, DECSTBM, REP, tabs, pending wrap" {
+    const a = std.testing.allocator;
+
+    // History paint behind alternate screen without disturbing pending escape sequence.
+    {
+        var tr = try runVt(a, 30, 3, &.{.{ .feed = "older\r\nsaved\r\nshell\r\nprompt\r\nready\x1b[?1049h\x1b[Heditor\x1b[2;" }}, false);
+        defer tr.deinit();
+        const painted = try tr.paint(a, 1);
+        defer a.free(painted);
+        var replay = try runVt(a, 30, 3, &.{.{ .feed = painted }}, false);
+        defer replay.deinit();
+        const rtxt = try replay.readText(a, 10);
+        defer a.free(rtxt);
+        try std.testing.expectEqualStrings("saved\nshell\nprompt\nready\neditor", rtxt);
+
+        const s0 = try tr.readText(a, 0);
+        defer a.free(s0);
+        try std.testing.expectEqualStrings("editor", s0);
+        _ = try tr.feed("3H!");
+        const s1 = try tr.readText(a, 0);
+        defer a.free(s1);
+        try std.testing.expectEqualStrings("editor\n  !", s1);
+        _ = try tr.feed("\x1b[?1049l");
+        const s2 = try tr.readText(a, 10);
+        defer a.free(s2);
+        try std.testing.expectEqualStrings("older\nsaved\nshell\nprompt\nready", s2);
+    }
+
+    // Kitty keyboard, private prefixes, intermediates, BEL inside DCS/APC/PM/SOS, nested ESC.
+    for ([_]bool{ false, true }) |split| {
+        try expectScreen(10, 5, &.{.{ .feed = "hello\x1b[>1uworld" }}, split, "helloworld");
+        try expectScreen(10, 5, &.{.{ .feed = "hello\x1b[<1uworld" }}, split, "helloworld");
+        try expectScreen(10, 5, &.{.{ .feed = "hello\x1b[=0;1uworld" }}, split, "helloworld");
+        try expectScreen(10, 5, &.{.{ .feed = "hello\x1b[1G\x1b[#Pworld" }}, split, "world");
+        try expectScreen(10, 5, &.{.{ .feed = "hello\x1b[1G\x1b[ @X" }}, split, "Xello");
+        try expectScreen(10, 5, &.{.{ .feed = "A\r\nB\r\nC\x1b[1;1;1;1;1T" }}, split, "A\nB\nC");
+        try expectScreen(10, 3, &.{.{ .feed = "A\x1bPfoo\x07bar\x1b\\B" }}, split, "AB");
+        try expectScreen(10, 3, &.{.{ .feed = "A\x1b_foo\x07bar\x1b\\B" }}, split, "AB");
+        try expectScreen(10, 3, &.{.{ .feed = "A\x1b^foo\x07bar\x1b\\B" }}, split, "AB");
+        try expectScreen(10, 3, &.{.{ .feed = "A\x1bXfoo\x07bar\x1b\\B" }}, split, "AB");
+        try expectScreen(10, 3, &.{.{ .feed = "A\x1b]2;hi\x1b\x1b\\B" }}, split, "AB");
+        try expectScreen(10, 3, &.{.{ .feed = "abc\x1b\x1b[1GX" }}, split, "Xbc");
+        try expectScreen(10, 3, &.{.{ .feed = "abc\x1b[1\rGX" }}, split, "Xbc");
+    }
+
+    // DECSTBM, DECOM, IL/DL/SU/SD/RI/IND/NEL, DECSTR.
+    try expectScreen(10, 5, &.{.{ .feed = "HDR\r\nL1\r\nL2\r\nL3\r\nFTR\x1b[2;4r\x1b[4;1H\r\nL4" }}, false, "HDR\nL2\nL3\nL4\nFTR");
+    try expectScreen(10, 5, &.{.{ .feed = "HDR\r\nL1\r\nL2\r\nL3\r\nFTR\x1b[2;4r\x1b[2;1H\x1bMNEW" }}, false, "HDR\nNEW\nL1\nL2\nFTR");
+    try expectScreen(10, 5, &.{.{ .feed = "HDR\r\nL1\r\nL2\r\nL3\r\nFTR\x1b[2;4r\x1b[2;1H\x1b[1LINS" }}, false, "HDR\nINS\nL1\nL2\nFTR");
+    try expectScreen(10, 5, &.{.{ .feed = "HDR\r\nL1\r\nL2\r\nL3\r\nFTR\x1b[2;4r\x1b[2;1H\x1b[1M" }}, false, "HDR\nL2\nL3\n\nFTR");
+    try expectScreen(10, 5, &.{.{ .feed = "HDR\r\nL1\r\nL2\r\nL3\r\nFTR\x1b[2;4r\x1b[1S\x1b[2;1HX" }}, false, "HDR\nX2\nL3\n\nFTR");
+    try expectScreen(10, 5, &.{.{ .feed = "HDR\r\nL1\r\nL2\r\nL3\r\nFTR\x1b[2;4r\x1b[1;1H\x1b[1L" }}, false, "HDR\nL1\nL2\nL3\nFTR");
+    try expectScreen(10, 5, &.{.{ .feed = "HDR\r\nL1\r\nL2\r\nL3\r\nFTR\x1b[2;4r\x1b[?6h\x1b[1;1HX\x1b[10;1HY" }}, false, "HDR\nX1\nL2\nY3\nFTR");
+    try expectScreen(10, 5, &.{.{ .feed = "\x1b[2;4r\x1b[3;1H\x1b[5AX" }}, false, "\nX");
+    try expectScreen(10, 5, &.{.{ .feed = "\x1b[2;4r\x1b[3;1H\x1b[5BX" }}, false, "\n\n\nX");
+    try expectScreen(10, 5, &.{.{ .feed = "1\r\n2\r\n3\x1b[4;2rX" }}, false, "1\n2\n3X");
+    {
+        var tr = try runVt(a, 10, 3, &.{.{ .feed = "A\r\nB\r\nC\x1b[2;3r\x1b[1S" }}, false);
+        defer tr.deinit();
+        const txt = try tr.readText(a, 10);
+        defer a.free(txt);
+        try std.testing.expectEqualStrings("A\nC", txt);
+    }
+    try expectScreen(10, 5, &.{.{ .feed = "\x1b[2;4r\x1b[?6h\x1b[?7l\x1b[!p1234567890AB" }}, false, "\n1234567890\nAB");
+    try expectScreen(10, 5, &.{.{ .feed = "ab\x1bDc\x1bEd" }}, false, "ab\n  c\nd");
+
+    // REP, HPA/HPR/VPR, IRM, LNM, tab stops, DEC Special Graphics.
+    try expectScreen(10, 3, &.{.{ .feed = "-\x1b[5bX" }}, false, "------X");
+    try expectScreen(10, 3, &.{.{ .feed = "中\x1b[2bX" }}, false, "中中中X");
+    try expectScreen(10, 3, &.{.{ .feed = "e\xcc\x81\x1b[3b" }}, false, "e\xcc\x81eee");
+    try expectScreen(10, 5, &.{.{ .feed = "abcde\x1b[2`X\x1b[2aY\x1b[2eZ" }}, false, "aXcdY\n\n     Z");
+    try expectScreen(10, 3, &.{.{ .feed = "abcd\x1b[2G\x1b[4hXY\x1b[4l" }}, false, "aXYbcd");
+    try expectScreen(10, 3, &.{.{ .feed = "\x1b[20hab\ncd" }}, false, "ab\ncd");
+    try expectScreen(12, 3, &.{.{ .feed = "\x1b[3g\x1b[4G\x1bH\x1b[9G\x1bH\x1b[1Ga\tb\tc\x1b[ZX" }}, false, "a  b    X");
+    try expectScreen(10, 3, &.{.{ .feed = "\x1b(0lqqk\x1b(B" }}, false, "┌──┐");
+    try expectScreen(10, 3, &.{.{ .feed = "\x1b)0\x0elqqk\x0flqqk" }}, false, "┌──┐lqqk");
+
+    // Pending wrap, alt-1049 saved cursor, emoji grapheme clusters, EL wrap flags.
+    try expectScreen(10, 3, &.{.{ .feed = "1234567890\tX" }}, false, "1234567890\nX");
+    try expectScreen(10, 3, &.{.{ .feed = "L1\r\n1234567890\x1bMX" }}, false, "L1       X\n1234567890");
+    try expectScreen(10, 3, &.{.{ .feed = "1234567890\x1bDX" }}, false, "1234567890\n         X");
+    try expectScreen(10, 3, &.{.{ .feed = "ab\x1b7cd\x1b[?1049hX\x1b[?1049l\x1b8Y" }}, false, "abcdY");
+    try expectScreen(10, 3, &.{.{ .feed = "1\xef\xb8\x8f\xe2\x83\xa3X\x1b[3GY" }}, false, "1\xef\xb8\x8f\xe2\x83\xa3Y");
+    try expectScreen(10, 3, &.{.{ .feed = "👨‍👩‍👧‍👦X\x1b[3GY" }}, false, "👨‍👩‍👧‍👦Y");
+    try expectScreen(10, 3, &.{.{ .feed = "🏳️‍🌈X\x1b[3GY" }}, false, "🏳️‍🌈Y");
+    try expectScreen(6, 3, &.{ .{ .feed = "0123456789\x1b[1;3H\x1b[1K" }, .{ .resize = .{ .cols = 10, .rows = 3 } } }, false, "   3456789");
+    try expectScreen(6, 3, &.{ .{ .feed = "0123456789\x1b[1;3H\x1b[0K" }, .{ .resize = .{ .cols = 10, .rows = 3 } } }, false, "01\n6789");
+}
+
+test "VtTracker narrow grids, 1x1 resize roundtrip, retire depth, scrollback bounds, erase & reflow" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |split| {
+        try expectScreen(1, 5, &.{.{ .feed = "a中b" }}, split, "a\n\nb");
+        try expectScreen(1, 5, &.{.{ .feed = "中b" }}, split, "\nb");
+        try expectScreen(1, 5, &.{.{ .feed = "\x1b[?7la中" }}, split, "");
+        try expectScreen(1, 5, &.{.{ .feed = "\x1b[?7la中b" }}, split, "b");
+        try expectScreen(1, 5, &.{.{ .feed = "abcd" }}, split, "a\nb\nc\nd");
+        try expectScreen(2, 5, &.{.{ .feed = "a中b文c" }}, split, "a\n中\nb\n文\nc");
+        try expectScreen(3, 5, &.{.{ .feed = "ab中文c" }}, split, "ab\n中\n文c");
+        try expectScreen(5, 1, &.{.{ .feed = "hello\r\nworld" }}, split, "world");
+        try expectScreen(5, 1, &.{.{ .feed = "12345678" }}, split, "678");
+    }
+
+    try expectScreen(10, 5, &.{ .{ .feed = "hello world" }, .{ .resize = .{ .cols = 1, .rows = 1 } }, .{ .resize = .{ .cols = 10, .rows = 5 } } }, false, "hello worl\nd");
+    try expectScreen(10, 5, &.{ .{ .feed = "1234567890ABCD" }, .{ .resize = .{ .cols = 4, .rows = 2 } }, .{ .resize = .{ .cols = 10, .rows = 5 } } }, false, "1234567890\nABCD");
+    try expectScreen(10, 5, &.{ .{ .feed = "L1\r\nL2\r\nL3\r\nL4\r\nL5" }, .{ .resize = .{ .cols = 10, .rows = 2 } }, .{ .resize = .{ .cols = 10, .rows = 5 } } }, false, "L1\nL2\nL3\nL4\nL5");
+    try expectScreen(10, 3, &.{ .{ .feed = "L1\r\nL2\r\nL3\r\nL4\r\nL5\x1b[1;1H" }, .{ .resize = .{ .cols = 10, .rows = 5 } } }, false, "L3\nL4\nL5");
+
+    // Drained/retired terminal answers text reads identically at every history depth.
+    for ([_][]const u8{ "end", "\r\n\r\n", "\x1b[2J", "\x1b[?1049h\x1b[Halt" }) |tail| {
+        var tr = try runVt(a, 6, 3, &.{ .{ .feed = "0\r\n1234567890\r\n\r\n2\r\n3\r\n4\r\n5\r\n" }, .{ .feed = tail } }, false);
+        defer tr.deinit();
+        const depths = [_]usize{ 0, 1, 2, 3, 4, 20 };
+        var before: [depths.len][]u8 = undefined;
+        for (depths, 0..) |d, idx| before[idx] = try tr.readText(a, d);
+        defer for (before) |b| a.free(b);
+        try tr.retire();
+        for (depths, 0..) |d, idx| {
+            const after = try tr.readText(a, d);
+            defer a.free(after);
+            try std.testing.expectEqualStrings(before[idx], after);
+        }
+    }
+
+    // Scrollback bounds + passive alt-screen read omits primary scrollback.
+    {
+        var tr = try VtTracker.init(a, 100, 4, "", "/tmp");
+        defer tr.deinit();
+        const long_line = @as([100]u8, @splat('x')) ++ "\r\n".*;
+        for (0..6000) |_| _ = try tr.feed(&long_line);
+        const all = try tr.readText(a, 5000);
+        defer a.free(all);
+        var line_count: usize = 1;
+        for (all) |ch| {
+            if (ch == '\n') line_count += 1;
+        }
+        try std.testing.expect(line_count <= 2004 and line_count > 1000);
+
+        _ = try tr.feed("\x1b[?1049h\x1b[HALT");
+        const alt = try tr.readText(a, 100);
+        defer a.free(alt);
+        try std.testing.expectEqualStrings("ALT", alt);
+    }
+
+    // Ring wrap order + erase scrollback (CSI 3 J) + soft-vs-hard wrap reflow.
+    {
+        var tr = try VtTracker.init(a, 12, 2, "", "/tmp");
+        defer tr.deinit();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        for (0..2010) |i| {
+            if (i > 0) try buf.appendSlice(a, "\r\n");
+            try buf.print(a, "{d}", .{i});
+        }
+        _ = try tr.feed(buf.items);
+        const last4 = try tr.readText(a, 2);
+        defer a.free(last4);
+        try std.testing.expectEqualStrings("2006\n2007\n2008\n2009", last4);
+        _ = try tr.feed("\x1b[3J");
+        const cleared = try tr.readText(a, 5000);
+        defer a.free(cleared);
+        try std.testing.expectEqualStrings("2008\n2009", cleared);
+        _ = try tr.feed("\r\n2010");
+        const appended = try tr.readText(a, 5000);
+        defer a.free(appended);
+        try std.testing.expectEqualStrings("2008\n2009\n2010", appended);
+    }
+    {
+        var tr = try VtTracker.init(a, 10, 6, "", "/tmp");
+        defer tr.deinit();
+        _ = try tr.feed("0123456789ABCDE\r\nnext");
+        _ = try tr.resize(6, 6);
+        const r1 = try tr.readText(a, 0);
+        defer a.free(r1);
+        try std.testing.expectEqualStrings("012345\n6789AB\nCDE\nnext", r1);
+        _ = try tr.resize(20, 6);
+        const r2 = try tr.readText(a, 0);
+        defer a.free(r2);
+        try std.testing.expectEqualStrings("0123456789ABCDE\nnext", r2);
+        _ = try tr.feed("!");
+        const r3 = try tr.readText(a, 0);
+        defer a.free(r3);
+        try std.testing.expectEqualStrings("0123456789ABCDE\nnext!", r3);
+    }
+}
+
+test "VtTracker real program transcripts (vim, tmux/htop, git diff, codex/claude TUI, readline)" {
+    const cases = [_]struct { cols: u16, rows: u16, actions: []const TestAction, expected: []const u8 }{
+        .{
+            .cols = 20,
+            .rows = 5,
+            .actions = &.{
+                .{ .feed = "$ vim notes.txt\r\n" },
+                .{ .feed = "\x1b[?1049h\x1b[2J\x1b[1;1Hline 1\r\nline 2\r\nline 3\r\nline 4\r\n\x1b[7m-- NORMAL --\x1b[27m\x1b[1;4r\x1b[4;1H\r\nline 5\x1b[1;1H\x1bMline 0" },
+            },
+            .expected = "line 0\nline 2\nline 3\nline 4\n-- NORMAL --",
+        },
+        .{
+            .cols = 18,
+            .rows = 5,
+            .actions = &.{
+                .{ .feed = "\x1b[2J\x1b[1;1H\x1b[1;36mCPU\x1b[0m [\x1b[32m|\x1b[4b\x1b[0m   50%]\r\n\x1b(0lq\x1b[15bk\x1b(B\r\nPID  CMD\r\n101  node\r\n\x1b[7m[0] main  12:00   \x1b[0m\x1b[3;4r\x1b[4;1H\r\n102  bun" },
+            },
+            .expected = "CPU [|||||   50%]\n┌────────────────┐\n101  node\n102  bun\n[0] main  12:00",
+        },
+        .{
+            .cols = 18,
+            .rows = 5,
+            .actions = &.{
+                .{ .feed = "\x1b[1mdiff --git a/x b/x\x1b[0m\r\n\x1b[36m@@ -1,2 +1,2 @@\x1b[0m\r\n\x1b[31m-old value foo bar\x1b[0m\r\n\x1b[32m+new value \x1b]8;;https://example.com\x1b\\baz\x1b]8;;\x1b\\ qux\x1b[0m" },
+            },
+            .expected = "diff --git a/x b/x\n@@ -1,2 +1,2 @@\n-old value foo bar\n+new value baz qux",
+        },
+        .{
+            .cols = 16,
+            .rows = 5,
+            .actions = &.{
+                .{ .feed = "\x1b]133;A\x07\x1b[>1u\x1b[?2026h╭─\x1b[1mAgent\x1b[0m─\x1b[6b╮\r\n│ ⠋ 思考中...\x1b[16G│\r\n│ 已完成检查中文显示│\r\n╰─\x1b[12b╯\x1b[?2026l\x1b[<1u\x1b_app-meta\x07ignored\x1b\\\x1b]133;D;0\x07" },
+            },
+            .expected = "╭─Agent───────╮\n│ ⠋ 思考中...  │\n│ 已完成检查中文\n显示│\n╰─────────────╯",
+        },
+        .{
+            .cols = 20,
+            .rows = 3,
+            .actions = &.{
+                .{ .feed = "$ echo helo\x1b[10G\x1b[4hl\x1b[4l\x1b[12G world\x1b[13G\x1b[1@\x1b[13G!\r\na\tb\tc\x1b[1G\x1b[2X" },
+            },
+            .expected = "$ echo hell !world\n        b       c",
+        },
+    };
+    for (cases) |tc| {
+        for ([_]bool{ false, true }) |split| {
+            try expectScreen(tc.cols, tc.rows, tc.actions, split, tc.expected);
+        }
+    }
+}
+
+test "VtTracker reattachment: RIS reset, both-screens TUI, resized wrap, and byte-split checkpoint" {
+    const a = std.testing.allocator;
+
+    // 1. RIS (\x1bc) clears restored title and cwd_reported after split OSC 7501.
+    {
+        var live = try VtTracker.init(a, 80, 24, "", "/tmp");
+        defer live.deinit();
+        var next = try VtTracker.init(a, 1, 1, "", "/tmp");
+        defer next.deinit();
+        _ = try live.feed("\x1b]0;editor\x07\x1b]7;file://host/tmp/path%20here\x07\x1b]7501;state=w");
+        var snap = try live.snapshot(a, null);
+        defer snap.deinit(a);
+        const dr = try next.restore(snap.bytes);
+        try std.testing.expect(dr.title_changed and dr.cwd_changed);
+        try std.testing.expectEqualStrings("editor", next.title);
+        try std.testing.expectEqualStrings("/tmp/path here", next.cwd);
+
+        const d2 = try next.feed("orking:app=agent\x07");
+        try std.testing.expect(d2.status_changed);
+        try std.testing.expectEqualStrings("working", next.status.status.?.state);
+        try std.testing.expect(next.cwd_reported);
+
+        const d3 = try next.feed("\x1bc");
+        try std.testing.expect(d3.title_changed);
+        try std.testing.expectEqualStrings("", next.title);
+        try std.testing.expect(!next.cwd_reported);
+    }
+
+    // 2. Both screens TUI checkpoint.
+    {
+        var live = try runVt(a, 20, 4, &.{
+            .{ .feed = "\x1b[?1049h\x1b[?1000;1002;1006h\x1b[?25lHeader" },
+            .{ .feed = "\x1b[2;1H\x1b[32mDone\x1b[0m" },
+        }, true);
+        defer live.deinit();
+        var snap = try live.snapshot(a, null);
+        defer snap.deinit(a);
+        var viewer = try VtTracker.init(a, 20, 4, "", "/tmp");
+        defer viewer.deinit();
+        _ = try viewer.restore(snap.bytes);
+        const s0 = try viewer.readText(a, 0);
+        defer a.free(s0);
+        try std.testing.expectEqualStrings("Header\nDone", s0);
+        _ = try viewer.feed("!");
+        const s1 = try viewer.readText(a, 0);
+        defer a.free(s1);
+        try std.testing.expectEqualStrings("Header\nDone!", s1);
+        _ = try viewer.feed("\x1b[?1049l");
+        const s2 = try viewer.readText(a, 0);
+        defer a.free(s2);
+        try std.testing.expectEqualStrings("", s2);
+    }
+
+    // 3. Resized TUI next-write wrap parity.
+    {
+        var live = try runVt(a, 8, 4, &.{ .{ .feed = "\x1b[?1049h12345678\x1b[3;1Habc好" }, .{ .resize = .{ .cols = 5, .rows = 4 } } }, false);
+        defer live.deinit();
+        var snap = try live.snapshot(a, null);
+        defer snap.deinit(a);
+        var viewer = try VtTracker.init(a, 5, 4, "", "/tmp");
+        defer viewer.deinit();
+        _ = try viewer.restore(snap.bytes);
+        _ = try viewer.feed("!");
+        _ = try live.feed("!");
+        const vt1 = try viewer.readText(a, 0);
+        defer a.free(vt1);
+        const vt2 = try live.readText(a, 0);
+        defer a.free(vt2);
+        try std.testing.expectEqualStrings(vt2, vt1);
+    }
+
+    // 4. Byte-by-byte split checkpoint across CSI + UTF-8.
+    const raw = "A\x1b[2;3H好";
+    for (1..raw.len) |i| {
+        var live = try VtTracker.init(a, 10, 3, "", "/tmp");
+        defer live.deinit();
+        var viewer = try VtTracker.init(a, 10, 3, "", "/tmp");
+        defer viewer.deinit();
+        _ = try live.feed(raw[0..i]);
+        var snap = try live.snapshot(a, null);
+        defer snap.deinit(a);
+        _ = try viewer.restore(snap.bytes);
+        _ = try viewer.feed(raw[i..]);
+        const got = try viewer.readText(a, 0);
+        defer a.free(got);
+        try std.testing.expectEqualStrings("A\n  好", got);
+    }
 }

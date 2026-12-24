@@ -209,18 +209,29 @@ pub const Store = struct {
 
     pub fn open(alloc: std.mem.Allocator, db_path: []const u8) StoreError!Store {
         if (std.mem.lastIndexOfScalar(u8, db_path, '/')) |slash| {
-            if (slash > 0 and !sys.mkdirP0700(db_path[0..slash])) {
-                return mapErrno(sys.getErrno());
+            if (slash > 0) {
+                const parent = db_path[0..slash];
+                if (!sys.mkdirP0700(parent)) {
+                    return mapErrno(sys.getErrno());
+                }
+                var parent_buf: [sys.PATH_MAX]u8 = undefined;
+                const parent_z = sys.bufPrintZ(&parent_buf, "{s}", .{parent}) catch return error.SqliteError;
+                var pst: sys.Stat = undefined;
+                if (!sys.lstatPath(parent_z.ptr, &pst) or !sys.isDirMode(pst.mode) or pst.uid != c.geteuid()) {
+                    return error.SymlinkRejected;
+                }
+                _ = c.chmod(parent_z.ptr, 0o700);
             }
         }
         const path_z = try alloc.dupeSentinel(u8, db_path, 0);
         errdefer alloc.free(path_z);
 
-        // Reject symlink at DB path (and -wal / -shm sidecars).
-        try rejectSymlink(path_z);
+        // Verify any existing DB and sidecar files (-wal, -shm, -journal) are owned regular files, never symlinks.
+        try verifyOwnedRegularOrAbsent(path_z);
         var side_buf: [sys.PATH_MAX]u8 = undefined;
-        if (sys.bufPrintZ(&side_buf, "{s}-wal", .{db_path})) |wal| try rejectSymlink(wal) else |_| {}
-        if (sys.bufPrintZ(&side_buf, "{s}-shm", .{db_path})) |shm| try rejectSymlink(shm) else |_| {}
+        if (sys.bufPrintZ(&side_buf, "{s}-wal", .{db_path})) |wal| try verifyOwnedRegularOrAbsent(wal) else |_| {}
+        if (sys.bufPrintZ(&side_buf, "{s}-shm", .{db_path})) |shm| try verifyOwnedRegularOrAbsent(shm) else |_| {}
+        if (sys.bufPrintZ(&side_buf, "{s}-journal", .{db_path})) |jrn| try verifyOwnedRegularOrAbsent(jrn) else |_| {}
 
         var raw_db: ?*sqlite3 = null;
         const old_umask = c.umask(0o077);
@@ -237,17 +248,20 @@ pub const Store = struct {
         _ = c.chmod(path_z.ptr, 0o600);
 
         var self: Store = .{ .alloc = alloc, .db = db, .path = path_z };
-        try self.execSql("PRAGMA journal_mode=WAL;");
+        try self.execSqlRetryBusy("PRAGMA journal_mode=WAL;", 5000);
         try self.execSql("PRAGMA synchronous=NORMAL;");
         try self.execSql("PRAGMA foreign_keys=ON;");
 
         if (sys.bufPrintZ(&side_buf, "{s}-wal", .{db_path})) |wal| _ = c.chmod(wal.ptr, 0o600) else |_| {}
         if (sys.bufPrintZ(&side_buf, "{s}-shm", .{db_path})) |shm| _ = c.chmod(shm.ptr, 0o600) else |_| {}
+        if (sys.bufPrintZ(&side_buf, "{s}-journal", .{db_path})) |jrn| _ = c.chmod(jrn.ptr, 0o600) else |_| {}
 
         // Schema migration matching `backend/shared/store/store.ts` (user_version = 1).
         const ver = try self.queryInt64("PRAGMA user_version;") orelse 0;
         if (ver > 1) return error.UnsupportedSchemaVersion;
         if (ver == 0) {
+            // Configure incremental auto-vacuum on fresh databases before creating tables.
+            _ = self.execSql("PRAGMA auto_vacuum=INCREMENTAL;") catch {};
             try self.execSql("BEGIN IMMEDIATE;");
             errdefer self.execSql("ROLLBACK;") catch {};
             const cur = try self.queryInt64("PRAGMA user_version;") orelse 0;
@@ -267,6 +281,12 @@ pub const Store = struct {
         self.* = undefined;
     }
 
+    pub fn setMaxPages(self: *Store, max_pages: u64) StoreError!void {
+        var buf: [64]u8 = undefined;
+        const sql = sys.bufPrintZ(&buf, "PRAGMA max_page_count = {d};", .{max_pages}) catch return error.SqliteError;
+        try self.execSql(sql.ptr);
+    }
+
     pub fn lastErrMsg(self: *const Store) []const u8 {
         return std.mem.span(sqlite3_errmsg(self.db));
     }
@@ -276,6 +296,22 @@ pub const Store = struct {
         const rc = sqlite3_exec(self.db, sql, null, null, &errmsg);
         if (errmsg) |p| sqlite3_free(p);
         if (rc != SQLITE_OK) return mapSqliteRc(rc);
+    }
+
+    fn execSqlRetryBusy(self: *Store, sql: [*:0]const u8, budget_ms: i64) StoreError!void {
+        const deadline = sys.nowMs() + budget_ms;
+        while (true) {
+            var errmsg: ?[*:0]u8 = null;
+            const rc = sqlite3_exec(self.db, sql, null, null, &errmsg);
+            if (errmsg) |p| sqlite3_free(p);
+            if (rc == SQLITE_OK) return;
+            const primary = rc & 0xff;
+            if ((primary == 5 or primary == 6) and sys.nowMs() < deadline) { // SQLITE_BUSY / SQLITE_LOCKED
+                sys.sleepMs(25);
+                continue;
+            }
+            return mapSqliteRc(rc);
+        }
     }
 
     fn prepare(self: *Store, sql: []const u8) StoreError!*sqlite3_stmt {
@@ -651,14 +687,14 @@ pub const Store = struct {
             .rows = if (rows_raw > 0 and rows_raw <= 65535) @intCast(rows_raw) else 24,
             .created_ms = colOptInt64(stmt, 8) orelse 0,
             .finished_ms = colOptInt64(stmt, 9),
-            .pid = if (colOptInt64(stmt, 10)) |p| @intCast(p) else null,
+            .pid = if (colOptInt64(stmt, 10)) |p| std.math.cast(i32, p) else null,
             .parent = try colTextAlloc(alloc, stmt, 11),
             .labels = .empty,
             .title = title,
             .keep = (colOptInt64(stmt, 14) orelse 0) == 1,
             .reason = try colTextAlloc(alloc, stmt, 15),
-            .exit_code = if (colOptInt64(stmt, 16)) |ec| @intCast(ec) else null,
-            .signal = if (colOptInt64(stmt, 17)) |sig| @intCast(sig) else null,
+            .exit_code = if (colOptInt64(stmt, 16)) |ec| std.math.cast(i32, ec) else null,
+            .signal = if (colOptInt64(stmt, 17)) |sig| std.math.cast(i32, sig) else null,
         };
         errdefer rec.deinit(alloc);
 
@@ -683,10 +719,10 @@ pub fn stripLocalPrefix(target: []const u8, core_id: []const u8, session: []cons
     return null;
 }
 
-fn rejectSymlink(path_z: [:0]const u8) StoreError!void {
+fn verifyOwnedRegularOrAbsent(path_z: [:0]const u8) StoreError!void {
     var st: sys.Stat = undefined;
     if (sys.lstatPath(path_z.ptr, &st)) {
-        if ((st.mode & c.S.IFMT) == c.S.IFLNK) return error.SymlinkRejected;
+        if (!sys.isRegMode(st.mode) or st.uid != c.geteuid()) return error.SymlinkRejected;
     }
 }
 
@@ -874,4 +910,17 @@ test "Store schema v1, watermark, docs CAS, terminals, recordTermination, saveRe
 
     try std.testing.expect(try s.deleteTerminal("t1"));
     try std.testing.expect((try s.getTerminal("t1")) == null);
+
+    // SQLITE_FULL via PRAGMA max_page_count maps to error.SqliteFull.
+    try s.setMaxPages(4);
+    const big_title = try a.alloc(u8, 32 * 1024);
+    defer a.free(big_title);
+    @memset(big_title, 'X');
+    const big_rec: PersistedTerminal = .{
+        .address = @constCast("t99"),
+        .state = @constCast("live"),
+        .cwd = @constCast("/tmp"),
+        .title = big_title,
+    };
+    try std.testing.expectError(error.SqliteFull, s.upsertTerminal(&big_rec));
 }
