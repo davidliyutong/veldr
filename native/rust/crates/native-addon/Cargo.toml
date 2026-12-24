@@ -1,0 +1,18 @@
+[package]
+name = "native-addon"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "native_addon"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi = { version = "3.18.0", default-features = false, features = ["napi4", "dyn-symbols"] }
+napi-derive = "3.9.0"
+
+[build-dependencies]
+napi-build = "2.8.0"

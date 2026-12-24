@@ -11,7 +11,7 @@ import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
 
-export type Helper = 'pty-holder' | 'termcore' | 'vt' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick';
+export type Helper = 'pty-holder' | 'termcore' | 'vt' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick' | 'native';
 
 const DARWIN_LINUX = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64'] as const;
 const LINUX = ['linux-amd64', 'linux-arm64'] as const;
@@ -25,6 +25,7 @@ export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
   rtc: [...DARWIN_LINUX, 'windows-amd64'],
   'gui-helper': LINUX,
   gpupick: LINUX,
+  native: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl', 'windows-amd64'],
 };
 
 /** The file of a helper for a platform. */
@@ -41,6 +42,8 @@ export function nativeFile(helper: Helper, platform: string): string {
       return platform.startsWith('windows-') ? `${helper}-${platform}.exe` : `${helper}-${platform}`;
     case 'gpupick':
       return `gpupick-${platform}.so`;
+    case 'native':
+      return `native-${platform}.node`;
   }
 }
 
@@ -118,6 +121,35 @@ export function goRequirements(root = REPO): string[] {
   return out.sort();
 }
 
+/** The third-party registry crates native/rust/Cargo.lock pins ("<name> <version>"). */
+export function rustRequirements(root = REPO): string[] {
+  const lock = readFileSync(join(root, 'native', 'rust', 'Cargo.lock'), 'utf8');
+  const out: string[] = [];
+  let name = '';
+  let version = '';
+  let isRegistry = false;
+  const flush = () => {
+    if (name && version && isRegistry) out.push(`${name} ${version}`);
+    name = '';
+    version = '';
+    isRegistry = false;
+  };
+  for (const raw of lock.split('\n')) {
+    const line = raw.trim();
+    if (line === '[[package]]') {
+      flush();
+      continue;
+    }
+    const nm = /^name = "([^"]+)"$/.exec(line);
+    if (nm) name = nm[1]!;
+    const vm = /^version = "([^"]+)"$/.exec(line);
+    if (vm) version = vm[1]!;
+    if (line.startsWith('source = "registry+')) isRegistry = true;
+  }
+  flush();
+  return [...new Set(out)].sort();
+}
+
 /** What --check finds wrong; empty when nothing. */
 export function checkNative(root = REPO): string[] {
   const problems: string[] = [];
@@ -129,6 +161,9 @@ export function checkNative(root = REPO): string[] {
   }
   const goLine = /^go (\S+)$/m.exec(readFileSync(join(root, 'native', 'go.mod'), 'utf8'))?.[1];
   if (goLine !== pins.GO_VERSION) problems.push(`native/go.mod says go ${goLine}, toolchains.env GO_VERSION=${pins.GO_VERSION}`);
+  const rustLine = /^rust-version = "([^"]+)"$/m.exec(readFileSync(join(root, 'native', 'rust', 'Cargo.toml'), 'utf8'))?.[1];
+  if (rustLine !== pins.RUST_VERSION)
+    problems.push(`native/rust/Cargo.toml says rust-version = "${rustLine}", toolchains.env RUST_VERSION=${pins.RUST_VERSION}`);
   const modulesFile = join(root, 'licenses', 'native-go', 'MODULES');
   if (!existsSync(modulesFile)) problems.push(`${modulesFile} is missing; run native/scripts/go-notices.sh`);
   else {
@@ -139,6 +174,18 @@ export function checkNative(root = REPO): string[] {
     );
     for (const req of goRequirements(root)) {
       if (!listed.has(req)) problems.push(`licenses/native-go/MODULES lacks ${req}; run native/scripts/go-notices.sh`);
+    }
+  }
+  const cratesFile = join(root, 'licenses', 'native-rust', 'CRATES');
+  if (!existsSync(cratesFile)) problems.push(`${cratesFile} is missing; run native/scripts/rust-notices.sh`);
+  else {
+    const listed = new Set(
+      readFileSync(cratesFile, 'utf8')
+        .split('\n')
+        .filter((l) => l !== ''),
+    );
+    for (const req of rustRequirements(root)) {
+      if (!listed.has(req)) problems.push(`licenses/native-rust/CRATES lacks ${req}; run native/scripts/rust-notices.sh`);
     }
   }
   const dir = join(root, 'dist', 'native');

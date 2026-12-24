@@ -1,0 +1,402 @@
+// Pure Node/Bun loader for the core Rust N-API addon (`<slug>-native.node`).
+// Uses Node built-ins only (zero `bun:` imports or `Bun.*` references) so the
+// same module runs in Electron Main (Node V8) and in the Bun hub/node binary.
+//
+// Resolution order:
+//   1. Explicit `addonPath` option or `${ENV_PREFIX}NATIVE_ADDON`
+//   2. Sibling `<slug>-native.node` beside `process.execPath` or Electron
+//      `Contents/Helpers/` (macOS) / `resources/bin/` (Linux & Windows)
+//   3. Embedded `native.node.gz` (compiled standalone executable only),
+//      atomically extracted and SHA-256 verified at
+//      `<hostDir>/<slug>-native-<sha16>.node`
+//   4. Repository `dist/native/native-<platform>.node` (source runs only)
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, posix, resolve, win32 } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import { dirsFor, ensurePrivateDirSync } from '#shared/host/hostdirs.ts';
+import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
+import { nativeDevDir } from '#shared/lib/nativedev.ts';
+import { nativeDevFile } from '#shared/lib/nativefile.ts';
+import { isNativeAddon, NATIVE_ABI_VERSION, type NativeAddon } from './types.ts';
+
+export { isNativeAddon, NATIVE_ABI_VERSION, type NativeAddon } from './types.ts';
+
+/** Embedded asset name inside compiled executables (`backend/scripts/build.ts`). */
+export const NATIVE_ADDON_EMBED_NAME = 'native.node.gz';
+/** Upper bound on unpacked native addon size (64 MiB). */
+export const MAX_NATIVE_ADDON_BYTES = 64 << 20;
+/** Stale atomic extraction temp files older than this are pruned. */
+const STAGING_RETENTION_MS = 60 * 60_000;
+
+export type NativeAddonSource = 'explicit' | 'env' | 'sibling' | 'embedded' | 'dev';
+
+export interface ResolvedNativeAddon {
+  readonly path: string;
+  readonly source: NativeAddonSource;
+  readonly digest?: string;
+}
+
+export interface EmbeddedAddonFile {
+  readonly name?: string;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+interface StandaloneRuntime {
+  readonly isStandaloneExecutable?: boolean;
+  readonly embeddedFiles?: readonly EmbeddedAddonFile[];
+}
+
+export type DlopenFn = (module: { exports: unknown }, filename: string) => void;
+
+export interface ResolveNativeAddonOptions {
+  /** Explicit path override (takes precedence over everything else). */
+  readonly addonPath?: string;
+  /** Environment variables (checked for `${ENV_PREFIX}NATIVE_ADDON`). */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Running executable path (defaults to `process.execPath`). */
+  readonly execPath?: string;
+  /** Electron `process.resourcesPath` when running inside a packaged desktop app. */
+  readonly resourcesPath?: string | null;
+  /** Host-private directory for SHA-256 verified embedded extraction. */
+  readonly hostDir?: string;
+  /** Hub/node instance name used to derive `hostDir` if not passed explicitly. */
+  readonly instance?: string;
+  /** Repository `dist/native` directory for source runs (`null` disables dev lookup). */
+  readonly devDir?: string | null;
+  /** Target platform (defaults to `process.platform`). */
+  readonly platform?: NodeJS.Platform;
+  /** Target CPU architecture (defaults to `process.arch`). */
+  readonly arch?: string;
+  /** Override Linux musl detection (defaults to runtime probe on Linux). */
+  readonly isMusl?: boolean;
+  /** Override standalone compiled-executable detection. */
+  readonly standalone?: boolean;
+  /** Explicit gzipped embedded addon bytes or reader (tests / custom host embedding). */
+  readonly embeddedGz?: Uint8Array | (() => Uint8Array | null | Promise<Uint8Array | null>) | null;
+  /** Regular-file check (injectable for tests). */
+  readonly exists?: (path: string) => boolean;
+}
+
+export interface LoadNativeAddonOptions extends ResolveNativeAddonOptions {
+  /** Native module loader (defaults to `process.dlopen`). */
+  readonly dlopen?: DlopenFn;
+  /** Bypass the process-wide resolved-path cache. */
+  readonly bypassCache?: boolean;
+}
+
+function runtimeHandle(): StandaloneRuntime | undefined {
+  return (globalThis as { Bun?: StandaloneRuntime }).Bun;
+}
+
+/** Whether the current process is a compiled standalone executable. */
+export function isStandaloneProcess(override?: boolean): boolean {
+  if (override !== undefined) return override;
+  return runtimeHandle()?.isStandaloneExecutable === true;
+}
+
+/** Detects whether the current Linux process runs against musl libc (vs glibc)
+ * without spawning subprocesses or using runtime-specific APIs. */
+export function detectLinuxMusl(opts?: {
+  readonly platform?: NodeJS.Platform;
+  readonly readMaps?: () => string | null;
+  readonly glibcVersion?: string | null;
+}): boolean {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'linux') return false;
+
+  const maps =
+    opts?.readMaps !== undefined
+      ? opts.readMaps()
+      : (() => {
+          try {
+            return readFileSync('/proc/self/maps', 'utf8');
+          } catch {
+            return null;
+          }
+        })();
+  if (maps) {
+    if (/ld-musl-[^/\s]+\.so/.test(maps)) return true;
+    if (/ld-linux-[^/\s]+\.so|\/libc\.so\.6\b/.test(maps)) return false;
+  }
+
+  const glibc =
+    opts?.glibcVersion !== undefined
+      ? opts.glibcVersion
+      : (() => {
+          try {
+            const report = (process.report?.getReport?.() as { header?: { glibcVersionRuntime?: unknown } } | undefined)?.header;
+            return typeof report?.glibcVersionRuntime === 'string' ? report.glibcVersionRuntime : null;
+          } catch {
+            return null;
+          }
+        })();
+  if (glibc) return false;
+  return false;
+}
+
+function isRegularFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Candidate sibling `<slug>-native.node` paths beside `execPath` and inside
+ * Electron app bundles (`Contents/Helpers/` on macOS, `resources/bin/` on
+ * Linux/Windows). */
+export function siblingAddonCandidates(opts: {
+  readonly execPath?: string;
+  readonly resourcesPath?: string | null;
+  readonly platform?: NodeJS.Platform;
+}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const pathMod = platform === 'win32' ? win32 : posix;
+  const filename = `${SLUG}-native.node`;
+  const out: string[] = [];
+  const add = (p: string) => {
+    if (p && !out.includes(p)) out.push(p);
+  };
+
+  const execPath = opts.execPath?.trim();
+  if (execPath) {
+    const execDir = pathMod.dirname(execPath);
+    add(pathMod.join(execDir, filename));
+    if (platform === 'darwin') {
+      // Electron Main executable lives in Contents/MacOS/<Name>; native helpers live in Contents/Helpers/.
+      add(pathMod.join(execDir, '..', 'Helpers', filename));
+    }
+  }
+
+  const resources = opts.resourcesPath?.trim();
+  if (resources) {
+    if (platform === 'darwin') {
+      add(pathMod.join(resources, '..', 'Helpers', filename));
+    } else {
+      add(pathMod.join(resources, 'bin', filename));
+    }
+  }
+
+  return out;
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function verifyExistingAddon(path: string, expectedDigest: string, platform: NodeJS.Platform): boolean {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_NATIVE_ADDON_BYTES) return false;
+    if (platform !== 'win32' && typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    const raw = readFileSync(path);
+    return sha256Hex(raw) === expectedDigest;
+  } catch {
+    return false;
+  }
+}
+
+/** Atomically extracts a gzip-compressed embedded addon into
+ * `<hostDir>/<slug>-native-<sha16>.node`, verifying its full SHA-256 digest
+ * both before reuse and after atomic rename. */
+export function extractEmbeddedAddon(
+  gzBytes: Uint8Array,
+  hostDir: string,
+  opts?: { readonly platform?: NodeJS.Platform },
+): { readonly path: string; readonly digest: string; readonly extracted: boolean } {
+  const platform = opts?.platform ?? process.platform;
+  if (!gzBytes.length) throw new Error('Embedded native addon payload is empty');
+  const raw = gunzipSync(gzBytes, { maxOutputLength: MAX_NATIVE_ADDON_BYTES });
+  if (!raw.length) throw new Error('Unpacked native addon payload is empty');
+  const digest = sha256Hex(raw);
+  const sha16 = digest.slice(0, 16);
+  const filename = `${SLUG}-native-${sha16}.node`;
+  const dest = join(hostDir, filename);
+
+  if (verifyExistingAddon(dest, digest, platform)) {
+    return { path: dest, digest, extracted: false };
+  }
+
+  if (platform === 'win32') {
+    mkdirSync(hostDir, { recursive: true });
+  } else {
+    ensurePrivateDirSync(hostDir, 'native addon host directory');
+  }
+
+  const tmpPrefix = `.${SLUG}-native-`;
+  try {
+    for (const entry of readdirSync(hostDir)) {
+      if (!entry.startsWith(tmpPrefix) || !entry.includes('.tmp-')) continue;
+      const p = join(hostDir, entry);
+      if (Date.now() - statSync(p).mtimeMs > STAGING_RETENTION_MS) rmSync(p, { force: true });
+    }
+  } catch {
+    // Best-effort pruning of stale temp files.
+  }
+
+  const tmp = join(hostDir, `${tmpPrefix}${sha16}.tmp-${process.pid}-${randomUUID()}`);
+  try {
+    writeFileSync(tmp, raw, { flag: 'wx', mode: 0o700 });
+    if (platform !== 'win32') chmodSync(tmp, 0o700);
+    try {
+      renameSync(tmp, dest);
+    } catch (err) {
+      // On Windows, a concurrent process may already have renamed or loaded the same file.
+      if (!verifyExistingAddon(dest, digest, platform)) throw err;
+    }
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+
+  if (!verifyExistingAddon(dest, digest, platform)) {
+    throw new Error(`Extracted native addon at ${dest} failed SHA-256 verification`);
+  }
+  return { path: dest, digest, extracted: true };
+}
+
+function defaultResourcesPath(): string | undefined {
+  const rp = (process as { resourcesPath?: unknown }).resourcesPath;
+  return typeof rp === 'string' && rp.trim() ? rp : undefined;
+}
+
+async function readEmbeddedGzAsync(opts: ResolveNativeAddonOptions, standalone: boolean): Promise<Uint8Array | null> {
+  if (opts.embeddedGz === null) return null;
+  if (opts.embeddedGz instanceof Uint8Array) return opts.embeddedGz;
+  if (typeof opts.embeddedGz === 'function') return await opts.embeddedGz();
+  if (!standalone) return null;
+  const files = runtimeHandle()?.embeddedFiles;
+  if (!Array.isArray(files)) return null;
+  const entry = files.find((f) => f?.name === NATIVE_ADDON_EMBED_NAME);
+  if (!entry) return null;
+  return new Uint8Array(await entry.arrayBuffer());
+}
+
+function resolveBeforeEmbedded(opts: ResolveNativeAddonOptions): ResolvedNativeAddon | null {
+  const explicit = opts.addonPath?.trim();
+  if (explicit) return { path: explicit, source: 'explicit' };
+
+  const env = opts.env ?? process.env;
+  const fromEnv = env[brandEnv('NATIVE_ADDON')]?.trim();
+  if (fromEnv) return { path: fromEnv, source: 'env' };
+
+  const exists = opts.exists ?? isRegularFile;
+  const platform = opts.platform ?? process.platform;
+  const resourcesPath = opts.resourcesPath === undefined ? defaultResourcesPath() : (opts.resourcesPath ?? undefined);
+  const candidates = siblingAddonCandidates({
+    execPath: opts.execPath ?? process.execPath,
+    resourcesPath,
+    platform,
+  });
+  for (const candidate of candidates) {
+    if (exists(candidate)) return { path: candidate, source: 'sibling' };
+  }
+  return null;
+}
+
+function resolveDev(opts: ResolveNativeAddonOptions, standalone: boolean): ResolvedNativeAddon | null {
+  if (standalone) return null;
+  const platform = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  const musl = opts.isMusl ?? detectLinuxMusl({ platform });
+  const file = nativeDevFile('native', platform, arch, musl);
+  const devDir = opts.devDir === undefined ? nativeDevDir(false) : opts.devDir;
+  if (!file || !devDir) return null;
+  const pathMod = platform === 'win32' ? win32 : posix;
+  const candidate = pathMod.join(devDir, file);
+  const exists = opts.exists ?? isRegularFile;
+  return exists(candidate) ? { path: candidate, source: 'dev' } : null;
+}
+
+/** Resolves the core native addon path asynchronously across all 4 tiers
+ * (including SHA-256 verified atomic extraction of embedded payloads in
+ * compiled executables). Returns `null` if no addon binary is present. */
+export async function resolveNativeAddon(opts: ResolveNativeAddonOptions = {}): Promise<ResolvedNativeAddon | null> {
+  const early = resolveBeforeEmbedded(opts);
+  if (early) return early;
+
+  const standalone = isStandaloneProcess(opts.standalone);
+  const gz = await readEmbeddedGzAsync(opts, standalone);
+  if (gz) {
+    const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
+    const extracted = extractEmbeddedAddon(gz, hostDir, { platform: opts.platform ?? process.platform });
+    return { path: extracted.path, source: 'embedded', digest: extracted.digest };
+  }
+
+  return resolveDev(opts, standalone);
+}
+
+/** Synchronous counterpart to `resolveNativeAddon`. Supports embedded
+ * extraction when `embeddedGz` is provided as a `Uint8Array` or synchronous
+ * factory; use `resolveNativeAddon` when reading from compiled standalone
+ * `embeddedFiles`. */
+export function resolveNativeAddonSync(opts: ResolveNativeAddonOptions = {}): ResolvedNativeAddon | null {
+  const early = resolveBeforeEmbedded(opts);
+  if (early) return early;
+
+  const standalone = isStandaloneProcess(opts.standalone);
+  let gz: Uint8Array | null = null;
+  if (opts.embeddedGz instanceof Uint8Array) {
+    gz = opts.embeddedGz;
+  } else if (typeof opts.embeddedGz === 'function') {
+    const maybe = opts.embeddedGz();
+    if (maybe instanceof Uint8Array) gz = maybe;
+  }
+  if (gz) {
+    const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
+    const extracted = extractEmbeddedAddon(gz, hostDir, { platform: opts.platform ?? process.platform });
+    return { path: extracted.path, source: 'embedded', digest: extracted.digest };
+  }
+
+  return resolveDev(opts, standalone);
+}
+
+const loadedByPath = new Map<string, NativeAddon>();
+
+/** Clears the cached loaded addon instances (tests only). */
+export function resetNativeAddonCache(): void {
+  loadedByPath.clear();
+}
+
+/** Loads the native N-API addon at `addonPath` via `process.dlopen` and checks
+ * that its exported ABI version matches `NATIVE_ABI_VERSION`. */
+export function loadNativeAddonAt(addonPath: string, opts?: { readonly dlopen?: DlopenFn; readonly bypassCache?: boolean }): NativeAddon {
+  const fullPath = isAbsolute(addonPath) ? addonPath : resolve(addonPath);
+  if (!opts?.bypassCache) {
+    const cached = loadedByPath.get(fullPath);
+    if (cached) return cached;
+  }
+
+  const dlopen = opts?.dlopen ?? (process.dlopen as DlopenFn);
+  const mod: { exports: unknown } = { exports: {} };
+  dlopen(mod, fullPath);
+  if (!isNativeAddon(mod.exports)) {
+    throw new Error(`Native addon at ${fullPath} does not export required ping/abiVersion symbols`);
+  }
+  const gotAbi = mod.exports.abiVersion();
+  if (gotAbi !== NATIVE_ABI_VERSION) {
+    throw new Error(`Native addon ABI mismatch at ${fullPath}: expected ${NATIVE_ABI_VERSION}, got ${gotAbi}`);
+  }
+  if (!opts?.bypassCache) loadedByPath.set(fullPath, mod.exports);
+  return mod.exports;
+}
+
+/** Resolves and loads the core native addon asynchronously. Throws when no
+ * addon binary can be located or if ABI validation fails. */
+export async function loadNativeAddon(opts: LoadNativeAddonOptions = {}): Promise<NativeAddon> {
+  const resolved = await resolveNativeAddon(opts);
+  if (!resolved) {
+    throw new Error(`Native addon not found (set ${brandEnv('NATIVE_ADDON')} or run native/build.sh release native)`);
+  }
+  return loadNativeAddonAt(resolved.path, { dlopen: opts.dlopen, bypassCache: opts.bypassCache });
+}
+
+/** Resolves and loads the core native addon synchronously (non-embedded or
+ * pre-extracted paths). */
+export function loadNativeAddonSync(opts: LoadNativeAddonOptions = {}): NativeAddon {
+  const resolved = resolveNativeAddonSync(opts);
+  if (!resolved) {
+    throw new Error(`Native addon not found (set ${brandEnv('NATIVE_ADDON')} or run native/build.sh release native)`);
+  }
+  return loadNativeAddonAt(resolved.path, { dlopen: opts.dlopen, bypassCache: opts.bypassCache });
+}

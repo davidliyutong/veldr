@@ -107,7 +107,7 @@ if [[ -n "$hits" ]]; then
 fi
 # The helpers of native/ carry no product name: the hub's build and the
 # desktop packaging name them.
-hits=$(grep -rniE --include='*.go' --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' "\b${slug}\b" native 2>/dev/null || true)
+hits=$(grep -rniE --include='*.go' --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' --include='*.rs' --include='*.toml' "\b${slug}\b" native 2>/dev/null || true)
 if [[ -n "$hits" ]]; then
   echo "the product name in native/ (helpers carry none):"
   echo "$hits"

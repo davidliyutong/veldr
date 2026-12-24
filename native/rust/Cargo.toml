@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/native-addon",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.101.0"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
