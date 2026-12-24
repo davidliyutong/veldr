@@ -956,5 +956,23 @@ mod tests {
         assert_eq!(out_crlf.match_count, 0);
         assert_eq!(out_crlf.skipped_long_lines, None);
         assert_eq!(out_crlf.reason, None);
+
+        // Regression test (#109): `(?:^|a){2}` must match both `"a"` and `"aa"`,
+        // and lazy `a*?` must yield 0 non-empty matches.
+        let t_rep = TempTree::new(&[("rep.txt", b"a\naa\n")]);
+        let mut opts_look = t_rep.opts(r"(?:^|a){2}");
+        opts_look.regex = true;
+        let out_look = run_search(&opts_look, &cancel).unwrap();
+        let look_hits: Vec<(u32, String)> = out_look
+            .files
+            .into_iter()
+            .flat_map(|f| f.matches.into_iter().map(|m| (m.line, m.preview)))
+            .collect();
+        assert_eq!(look_hits, vec![(1, "a".to_string()), (2, "aa".to_string())]);
+
+        let mut opts_lazy = t_rep.opts(r"a*?");
+        opts_lazy.regex = true;
+        let out_lazy = run_search(&opts_lazy, &cancel).unwrap();
+        assert_eq!(out_lazy.match_count, 0);
     }
 }

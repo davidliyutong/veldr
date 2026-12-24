@@ -140,6 +140,31 @@ fn non_empty_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
             if rep.max == Some(0) {
                 return Ok(None);
             }
+            // Lazy `min == 0` repetitions (e.g. `a*?`, `a??`) prefer 0 reps in
+            // leftmost-first semantics; fall back cleanly to `BoundedMatcher`.
+            if !rep.greedy && rep.min == 0 {
+                return Err(());
+            }
+            // When `min >= 2` and the body contains lookaround assertions (e.g.
+            // `(?:^|a){2}` on `"a"`), a zero-width assertion may match before a
+            // non-empty iteration. Unroll `min` copies into `Concat` (within
+            // small bound) so the exact `Concat` rule preserves both orderings.
+            if rep.min >= 2 && !rep.sub.properties().look_set().is_empty() {
+                if rep.min > 8 {
+                    return Err(());
+                }
+                let mut parts: Vec<Hir> = (0..rep.min).map(|_| (*rep.sub).clone()).collect();
+                let tail_max = rep.max.map(|m| m.saturating_sub(rep.min));
+                if tail_max != Some(0) {
+                    parts.push(Hir::repetition(Repetition {
+                        min: 0,
+                        max: tail_max,
+                        greedy: rep.greedy,
+                        sub: rep.sub.clone(),
+                    }));
+                }
+                return non_empty_hir(&Hir::concat(parts), budget);
+            }
             let Some(ne_sub) = non_empty_hir(&rep.sub, budget)? else {
                 return Ok(None);
             };

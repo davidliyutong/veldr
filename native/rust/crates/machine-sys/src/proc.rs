@@ -459,35 +459,48 @@ mod darwin {
             i += 1;
         }
 
-        let mut used_bytes = 0usize;
-        let mut argv = Vec::with_capacity((argc as usize).min(4096));
+        let mut argv_bytes = 0usize;
+        let mut argv_full = max_bytes == 0;
+        let mut argv = Vec::with_capacity(if max_bytes == 0 {
+            0
+        } else {
+            (argc as usize).min(4096)
+        });
         for _ in 0..argc {
             let arg = next_str(&mut i)?;
-            used_bytes = used_bytes.saturating_add(arg.len() + 1);
-            if max_bytes > 0 && used_bytes > max_bytes && !argv.is_empty() {
-                break;
+            if !argv_full {
+                let next_bytes = argv_bytes.saturating_add(arg.len() + 1);
+                if next_bytes > max_bytes && !argv.is_empty() {
+                    argv_full = true;
+                } else {
+                    argv_bytes = next_bytes;
+                    argv.push(arg);
+                }
             }
-            argv.push(arg);
         }
 
         let mut env = Vec::new();
-        while let Some(entry) = next_str(&mut i) {
-            if entry.is_empty() {
-                break;
-            }
-            if let Some(eq) = entry.find('=') {
-                if eq > 0 {
-                    let k = &entry[..eq];
-                    let allowed = match env_allowlist {
-                        Some(list) => list.iter().any(|want| want == k),
-                        None => true,
-                    };
-                    if allowed {
-                        used_bytes = used_bytes.saturating_add(entry.len() + 1);
-                        if max_bytes > 0 && used_bytes > max_bytes {
-                            break;
+        if max_bytes > 0 {
+            let mut env_bytes = 0usize;
+            while let Some(entry) = next_str(&mut i) {
+                if entry.is_empty() {
+                    break;
+                }
+                if let Some(eq) = entry.find('=') {
+                    if eq > 0 {
+                        let k = &entry[..eq];
+                        let allowed = match env_allowlist {
+                            Some(list) => list.iter().any(|want| want == k),
+                            None => true,
+                        };
+                        if allowed {
+                            let next_bytes = env_bytes.saturating_add(entry.len() + 1);
+                            if next_bytes > max_bytes {
+                                break;
+                            }
+                            env_bytes = next_bytes;
+                            env.push((k.to_string(), entry[eq + 1..].to_string()));
                         }
-                        env.push((k.to_string(), entry[eq + 1..].to_string()));
                     }
                 }
             }
@@ -1145,7 +1158,24 @@ mod tests {
         let self_pid = std::process::id() as i32;
         let argv_small = argv_of(self_pid, 4096, None).expect("argv_of with 4096 max_bytes");
         assert!(!argv_small.is_empty());
+        assert_eq!(argv_of(self_pid, 0, None), Some(Vec::new()));
+        assert_eq!(environ_of(self_pid, 0, None, None), Some(Vec::new()));
         assert_eq!(open_files_of(self_pid, 0, None), Some(Vec::new()));
+
+        // Regression test (#109): on macOS, `environ_of` with `max_bytes` smaller
+        // than `argv` must still advance past all `argc` entries and read `envp`.
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                let entry_len = "HOME=".len() + home.len() + 1;
+                let argv0_len = argv_small[0].len();
+                let small_cap = entry_len.min(argv0_len.saturating_sub(1)).max(entry_len);
+                let allow = vec!["HOME".to_string()];
+                let env = environ_of(self_pid, small_cap, Some(&allow), None)
+                    .expect("environ_of with max_bytes < argv len");
+                assert_eq!(env, vec![("HOME".to_string(), home)]);
+            }
+        }
 
         // Regression test (#7): small `max_procs` must still return results (not ENOMEM/0).
         let five = list_procs(None, 5);

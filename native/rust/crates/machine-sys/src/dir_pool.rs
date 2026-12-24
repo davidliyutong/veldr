@@ -316,11 +316,6 @@ impl OpenDirState {
     fn parse_record(&self) -> Option<(u64, String, u8, usize)> {
         None
     }
-
-    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
-    fn parse_record(&self) -> Option<(String, u8, usize)> {
-        None
-    }
 }
 
 #[cfg(unix)]
