@@ -82,6 +82,7 @@ const DEP_LABEL_KEY: Record<ManagedDepId, DepsMessageKey> = {
   'subscription-gates': 'deps.dep.subscription-gates',
   'code-server': 'deps.dep.code-server',
   'ai-runtime': 'deps.dep.ai-runtime',
+  'js-runtime': 'deps.dep.js-runtime',
   'model-catalog': 'deps.dep.model-catalog',
 };
 
@@ -132,7 +133,11 @@ function connectionLabel(status: string): string {
   return hasMessage(k) ? t(k) : dt('deps.doctor.connection.other');
 }
 
-const SDK_STATUS: Record<MachineDepDoctorItem['sdk']['state'], Status> = { ready: 'ready', failed: 'error', unknown: 'unavailable' };
+const SDK_STATUS: Record<MachineDepDoctorItem['sdk']['state'], Status> = {
+  ready: 'ready',
+  failed: 'error',
+  unknown: 'unavailable',
+};
 
 /** A provider of the hub as the user reads it: off when turned off, asking
  * for a sign-in, else unavailable. */
@@ -242,7 +247,10 @@ function OverrideDialog({
   onCancel(): void;
   onSaved(): void;
 }) {
-  const [form, setForm] = useState<OverrideFormState>({ ...EMPTY_FORM, version: dep.overrideVersion ?? dep.effectiveVersion });
+  const [form, setForm] = useState<OverrideFormState>({
+    ...EMPTY_FORM,
+    version: dep.overrideVersion ?? dep.effectiveVersion,
+  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const set = (patch: Partial<OverrideFormState>) => setForm((prev) => ({ ...prev, ...patch }));
@@ -280,7 +288,12 @@ function OverrideDialog({
       data-dep-override-form={dep.id}
     >
       <div className="dialog-body form">
-        <div className="muted small">{dt('deps.override.inUse', { version: dep.effectiveVersion, source: sourceLabel(dep.source) })}</div>
+        <div className="muted small">
+          {dt('deps.override.inUse', {
+            version: dep.effectiveVersion,
+            source: sourceLabel(dep.source),
+          })}
+        </div>
         <div className="callout warning" role="note" data-dep-override-warning>
           <AlertTriangle />
           <span>{dt('deps.override.warning')}</span>
@@ -553,7 +566,10 @@ export function DependenciesPanel() {
     setRollingBackId(dep.id);
     setError(null);
     try {
-      await rollbackDepOverride(dep.id, { expectedRevision: doctor?.overrideRevision, signal });
+      await rollbackDepOverride(dep.id, {
+        expectedRevision: doctor?.overrideRevision,
+        signal,
+      });
       if (!signal.aborted) report.refresh();
     } catch (error) {
       if (!signal.aborted) setError(depsErrorText(error));
@@ -572,7 +588,15 @@ export function DependenciesPanel() {
           <span className="ellipsis">{depLabel(dep.id)}</span>
           {dep.override && (
             <span className="muted small ellipsis" data-dep-pinned>
-              <When iso={dep.override.pinnedAt} words={(when) => dt('deps.override.pinnedMeta', { by: dep.override!.pinnedBy, when })} />
+              <When
+                iso={dep.override.pinnedAt}
+                words={(when) =>
+                  dt('deps.override.pinnedMeta', {
+                    by: dep.override!.pinnedBy,
+                    when,
+                  })
+                }
+              />
               {dep.override.reason ? ` · ${dep.override.reason}` : ''}
             </span>
           )}
@@ -717,7 +741,11 @@ export function DependenciesPanel() {
             ? m.clis
                 .map((c) => {
                   const name = agentKind(c.kind)?.title ?? c.kind;
-                  if (c.version) return dt('deps.doctor.cliVersion', { name, version: c.version });
+                  if (c.version)
+                    return dt('deps.doctor.cliVersion', {
+                      name,
+                      version: c.version,
+                    });
                   return c.available ? name : dt('deps.doctor.cliMissing', { name });
                 })
                 .join(', ')
@@ -748,7 +776,10 @@ export function DependenciesPanel() {
           <CheckCircle2 className="deps-done" />
           <span>
             {checkResult.changed.length === 0
-              ? dt('deps.channel.upToDate', { seq: checkResult.seq, channel: channelName(checkResult.channel) })
+              ? dt('deps.channel.upToDate', {
+                  seq: checkResult.seq,
+                  channel: channelName(checkResult.channel),
+                })
               : dt('deps.channel.updated', {
                   seq: checkResult.seq,
                   channel: channelName(checkResult.channel),
@@ -914,7 +945,10 @@ export function DependenciesPanel() {
               {doctor.hubProviders.map((p) => {
                 const isolation = p.isolation ? word('deps.doctor.isolation', p.isolation, 'deps.doctor.isolation.other') : undefined;
                 const label = isolation
-                  ? dt('deps.doctor.provider.withIsolation', { name: providerLabel(p, providerNames), isolation })
+                  ? dt('deps.doctor.provider.withIsolation', {
+                      name: providerLabel(p, providerNames),
+                      isolation,
+                    })
                   : undefined;
                 return (
                   <span key={p.id} data-doctor-provider={p.id}>

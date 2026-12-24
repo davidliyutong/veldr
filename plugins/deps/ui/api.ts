@@ -6,7 +6,7 @@ import { onReconnect } from '@host/reconnect';
 
 export type DepsChannel = 'pinned' | 'stable' | 'beta';
 export type ManifestChannel = 'stable' | 'beta';
-export type ManagedDepId = 'claude-agent-sdk' | 'subscription-gates' | 'code-server' | 'ai-runtime' | 'model-catalog';
+export type ManagedDepId = 'claude-agent-sdk' | 'subscription-gates' | 'code-server' | 'ai-runtime' | 'js-runtime' | 'model-catalog';
 export type PinSource = 'compiled' | 'manifest' | 'override';
 export type DepHealthStatus = 'ok' | 'update_available' | 'overridden' | 'degraded';
 
@@ -54,6 +54,7 @@ export interface DepsStatusResponse {
     };
     'code-server': { version: string; source: PinSource };
     'ai-runtime': { version: string; source: PinSource };
+    'js-runtime': { version: string; source: PinSource };
     'model-catalog': {
       version: string;
       sha256: string;
@@ -218,7 +219,10 @@ export async function rollbackDepOverride(
   if (opts.expectedRevision !== undefined) params.set('expectedRevision', opts.expectedRevision);
   const qs = params.size ? '?' + params.toString() : '';
   return answer<DepsRollbackResponse>(
-    await request(`/api/p/deps/override/${encodeURIComponent(id)}${qs}`, { method: 'DELETE', signal: opts.signal }),
+    await request(`/api/p/deps/override/${encodeURIComponent(id)}${qs}`, {
+      method: 'DELETE',
+      signal: opts.signal,
+    }),
   );
 }
 

@@ -44,6 +44,7 @@ export const zhCN = {
   'deps.dep.subscription-gates': '订阅隔离门槛',
   'deps.dep.code-server': 'VS Code (code-server)',
   'deps.dep.ai-runtime': '本地 AI 运行时',
+  'deps.dep.js-runtime': '对话 JS 运行时',
   'deps.dep.model-catalog': '本地模型目录',
   'deps.dep.other': '其他依赖项',
 

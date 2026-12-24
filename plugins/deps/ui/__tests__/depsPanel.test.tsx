@@ -45,7 +45,12 @@ function makeStatus(overrides: Partial<DepsStatusResponse> = {}): DepsStatusResp
       },
       'code-server': { version: '4.144.0', source: 'compiled' },
       'ai-runtime': { version: '0.1.0', source: 'compiled' },
-      'model-catalog': { version: 'abi-1-deadbeef', sha256: 'b'.repeat(64), source: 'compiled' },
+      'js-runtime': { version: '1.4.5', source: 'compiled' },
+      'model-catalog': {
+        version: 'abi-1-deadbeef',
+        sha256: 'b'.repeat(64),
+        source: 'compiled',
+      },
     },
     ...overrides,
   };
@@ -87,11 +92,39 @@ function makeDoctor(overrides: Partial<DependencyDoctorReport> = {}): Dependency
         source: 'compiled',
         status: 'ok',
       },
+      {
+        id: 'js-runtime',
+        compiledVersion: '1.4.5',
+        manifestVersion: null,
+        overrideVersion: null,
+        effectiveVersion: '1.4.5',
+        source: 'compiled',
+        status: 'ok',
+      },
     ],
     hubProviders: [
-      { id: 'sub_claude', type: 'agent', enabled: true, available: true, isolation: 'strict' },
-      { id: 'sub_kimi', type: 'agent', enabled: true, available: true, isolation: 'ephemeral_home' },
-      { id: 'sub_agy', type: 'agent', enabled: true, available: false, isolation: 'opt_in', reason: 'opt_in_required' },
+      {
+        id: 'sub_claude',
+        type: 'agent',
+        enabled: true,
+        available: true,
+        isolation: 'strict',
+      },
+      {
+        id: 'sub_kimi',
+        type: 'agent',
+        enabled: true,
+        available: true,
+        isolation: 'ephemeral_home',
+      },
+      {
+        id: 'sub_agy',
+        type: 'agent',
+        enabled: true,
+        available: false,
+        isolation: 'opt_in',
+        reason: 'opt_in_required',
+      },
     ],
     machines: [
       {
@@ -99,7 +132,11 @@ function makeDoctor(overrides: Partial<DependencyDoctorReport> = {}): Dependency
         label: 'This computer',
         status: 'ready',
         platform: 'darwin/arm64',
-        sdk: { state: 'ready', version: '0.3.330', checkedAt: '2026-12-05T00:00:00Z' },
+        sdk: {
+          state: 'ready',
+          version: '0.3.330',
+          checkedAt: '2026-12-05T00:00:00Z',
+        },
         clis: [{ kind: 'claude', available: true, version: '2.1.5' }],
       },
     ],
@@ -168,7 +205,9 @@ describe('DependenciesPanel', () => {
       }
       if (url === '/api/p/deps/check' && method === 'POST') {
         currentStatus = makeStatus({ manifestSeq: 13 });
-        currentDoctor = makeDoctor({ manifest: { ...currentDoctor.manifest, seq: 13 } });
+        currentDoctor = makeDoctor({
+          manifest: { ...currentDoctor.manifest, seq: 13 },
+        });
         return new Response(
           JSON.stringify({
             ok: true,
@@ -185,7 +224,11 @@ describe('DependenciesPanel', () => {
         );
       }
       if (url === '/api/p/deps/override' && method === 'PUT') {
-        const reqBody = body as { id: 'code-server'; version: string; reason?: string };
+        const reqBody = body as {
+          id: 'code-server';
+          version: string;
+          reason?: string;
+        };
         currentDoctor = makeDoctor({
           dependencies: currentDoctor.dependencies.map((d) =>
             d.id === reqBody.id
@@ -209,7 +252,12 @@ describe('DependenciesPanel', () => {
           JSON.stringify({
             ok: true,
             id: reqBody.id,
-            override: { version: reqBody.version, pinnedAt: '2026-12-05T02:00:00Z', pinnedBy: 'admin', reason: reqBody.reason },
+            override: {
+              version: reqBody.version,
+              pinnedAt: '2026-12-05T02:00:00Z',
+              pinnedBy: 'admin',
+              reason: reqBody.reason,
+            },
             status: currentStatus,
           }),
           { status: 200 },
@@ -217,11 +265,22 @@ describe('DependenciesPanel', () => {
       }
       if (url.startsWith('/api/p/deps/override/') && method === 'DELETE') {
         currentDoctor = makeDoctor();
-        return new Response(JSON.stringify({ ok: true, id: 'code-server', rolledBack: true, mode: 'removed', status: currentStatus }), {
-          status: 200,
-        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            id: 'code-server',
+            rolledBack: true,
+            mode: 'removed',
+            status: currentStatus,
+          }),
+          {
+            status: 200,
+          },
+        );
       }
-      return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+      return new Response(JSON.stringify({ error: 'not_found' }), {
+        status: 404,
+      });
     });
   });
 
@@ -230,7 +289,10 @@ describe('DependenciesPanel', () => {
   });
 
   it('updates the Agent SDK in one action, asking before a version the app was not tested with', async () => {
-    const answers = { '/api/p/deps/sdk/check': { version: '0.3.355' as string | null }, '/api/p/deps/sdk/update': { ok: true } };
+    const answers = {
+      '/api/p/deps/sdk/check': { version: '0.3.355' as string | null },
+      '/api/p/deps/sdk/update': { ok: true },
+    };
     const sent: unknown[] = [];
     const hub = globalThis.fetch;
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -251,7 +313,9 @@ describe('DependenciesPanel', () => {
     const news = () => ui.host.querySelector('[data-deps-sdk-news]')?.textContent;
 
     await press();
-    expect(useDialog.getState().current).toMatchObject({ message: expect.stringContaining('0.3.322') });
+    expect(useDialog.getState().current).toMatchObject({
+      message: expect.stringContaining('0.3.322'),
+    });
     await answer(false);
     expect([sent, news()]).toEqual([[], undefined]);
 
@@ -273,13 +337,32 @@ describe('DependenciesPanel', () => {
       useStore.setState(windowState, true);
     });
     onTestFinished(mountResidents(install));
-    const common = { owner: 'backend', scope: 'app', section: 'deps', group: 'depsChannel', admin: true } as const;
+    const common = {
+      owner: 'backend',
+      scope: 'app',
+      section: 'deps',
+      group: 'depsChannel',
+      admin: true,
+    } as const;
     useSettings.setState({
       loaded: true,
       sections: [{ id: 'deps', order: 92, domain: 'system' }],
       defs: [
-        { ...common, key: 'deps.channel', type: 'enum', enum: ['pinned', 'stable', 'beta'], default: 'pinned', order: 10 },
-        { ...common, key: 'deps.autoCheck', type: 'bool', default: false, order: 12 },
+        {
+          ...common,
+          key: 'deps.channel',
+          type: 'enum',
+          enum: ['pinned', 'stable', 'beta'],
+          default: 'pinned',
+          order: 10,
+        },
+        {
+          ...common,
+          key: 'deps.autoCheck',
+          type: 'bool',
+          default: false,
+          order: 12,
+        },
       ],
     });
     useStore.getState().setConnected(true);
@@ -301,6 +384,8 @@ describe('DependenciesPanel', () => {
     expect(ui.host.querySelector('[data-deps-manifest-seq]')?.textContent).toBe('#12');
     expect(ui.host.querySelector('[data-deps-table] [data-sel-id="claude-agent-sdk"]')?.textContent).toContain('0.3.330');
     expect(ui.host.querySelector('[data-deps-table] [data-sel-id="code-server"]')?.textContent).toContain('4.144.0');
+    expect(ui.host.querySelector('[data-deps-table] [data-sel-id="js-runtime"]')?.textContent).toContain(depsEn['deps.dep.js-runtime']);
+    expect(ui.host.querySelector('[data-deps-table] [data-sel-id="js-runtime"]')?.textContent).toContain('1.4.5');
     expect(ui.host.querySelector('[data-deps-fallback-section]')).toBeNull();
     expect(ui.host.querySelector('[data-deps-doctor-machines] [data-sel-id="local"]')?.textContent).toContain('This computer');
     expect(ui.host.querySelector('[data-deps-doctor-machines] [data-sel-id="local"]')?.textContent).toContain('0.3.330');
@@ -315,7 +400,10 @@ describe('DependenciesPanel', () => {
   });
 
   it('says times as how long ago, the exact time in a tooltip, never raw', async () => {
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-05T03:00:00Z') });
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: Date.parse('2026-12-05T03:00:00Z'),
+    });
     try {
       currentDoctor = makeDoctor({
         dependencies: [
@@ -327,7 +415,12 @@ describe('DependenciesPanel', () => {
             effectiveVersion: '4.150.0',
             source: 'override',
             status: 'overridden',
-            override: { pinnedAt: '2026-12-05T01:00:00Z', pinnedBy: 'admin', reason: 'hotfix', hasPrevious: false },
+            override: {
+              pinnedAt: '2026-12-05T01:00:00Z',
+              pinnedBy: 'admin',
+              reason: 'hotfix',
+              hasPrevious: false,
+            },
           },
         ],
       });
@@ -376,7 +469,11 @@ describe('DependenciesPanel', () => {
           id: 'm1',
           label: 'Build box',
           status: 'auth_required',
-          sdk: { state: 'failed', errorCode: 'sdk_unavailable', checkedAt: '2026-12-05T00:00:00Z' },
+          sdk: {
+            state: 'failed',
+            errorCode: 'sdk_unavailable',
+            checkedAt: '2026-12-05T00:00:00Z',
+          },
           clis: [
             { kind: 'claude', available: false },
             { kind: 'codex', available: true, version: '0.172.0' },
@@ -478,7 +575,11 @@ describe('DependenciesPanel', () => {
     await flush();
 
     const putCall = calls.find((c) => c.method === 'PUT' && c.url === '/api/p/deps/override');
-    expect(putCall?.body).toMatchObject({ id: 'code-server', version: '4.155.0', expectedRevision: 'seen' });
+    expect(putCall?.body).toMatchObject({
+      id: 'code-server',
+      version: '4.155.0',
+      expectedRevision: 'seen',
+    });
     // Saved: the dialog closes and the row shows the override.
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(ui.host.querySelector('[data-deps-table] [data-sel-id="code-server"] [data-dep-status="overridden"]')?.textContent).toBe(
@@ -539,7 +640,11 @@ describe('DependenciesPanel', () => {
   });
 
   it('explains an invalid manifest cache on a pinned channel', async () => {
-    currentDoctor = makeDoctor({ channel: 'pinned', manifestUrl: '', manifestCacheIssue: 'invalid' });
+    currentDoctor = makeDoctor({
+      channel: 'pinned',
+      manifestUrl: '',
+      manifestCacheIssue: 'invalid',
+    });
     await ui.renderAsync(<DependenciesPanel />);
     await flush();
 

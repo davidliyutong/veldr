@@ -25,3 +25,27 @@ export {
   type CodeServerPinResolution,
   type Extension,
 } from './code-server.ts';
+
+export {
+  JS_RUNTIME,
+  JS_RUNTIME_BIN_NAME,
+  JS_RUNTIME_DEFAULT_VERSION,
+  JS_RUNTIME_DIR,
+  JS_RUNTIME_MIN_BUN,
+  JS_RUNTIME_MIN_NODE,
+  JS_RUNTIME_PLATFORMS,
+  JS_RUNTIME_URL_TEMPLATE,
+  MAX_JS_RUNTIME_ARCHIVE,
+  MAX_JS_RUNTIME_UNPACKED,
+  detectHostJsRuntimePlatform,
+  isQualifiedRuntimeVersion,
+  jsRuntimeBin,
+  jsRuntimeDefaultArchiveName,
+  jsRuntimeDir,
+  jsRuntimePlatformFromMachine,
+  jsRuntimeUrlOf,
+  parseRuntimeVersionOutput,
+  type JsRuntimeArtifact,
+  type JsRuntimePlatform,
+  type JsRuntimeRelease,
+} from './js-runtime.ts';

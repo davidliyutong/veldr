@@ -76,6 +76,7 @@ describe('housekeeping', () => {
     for (const name of ['idle', 'gone']) writeFileSync(join(dir, name, 'node.log'), '');
     writeFileSync(join(dir, 'idle', 'pty-holder'), '');
     writeFileSync(join(dir, 'idle', 'termcore'), '');
+    writeFileSync(join(dir, 'idle', 'chat-host.mjs'), '');
     age(join(dir, 'idle'), 40 * DAY);
     age(join(dir, 'gone'), 200 * DAY);
     age(join(dir, 'me'), 400 * DAY);
@@ -83,6 +84,7 @@ describe('housekeeping', () => {
     expect(existsSync(join(dir, 'idle', 'hc'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'pty-holder'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'termcore'))).toBe(true);
+    expect(existsSync(join(dir, 'idle', 'chat-host.mjs'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'node.log'))).toBe(false);
     expect(Date.now() - statSync(join(dir, 'idle')).mtimeMs).toBeGreaterThan(39 * DAY);
     expect(existsSync(join(dir, 'gone'))).toBe(false);

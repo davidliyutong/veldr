@@ -50,6 +50,7 @@ export const en = {
   'deps.dep.subscription-gates': 'Subscription Gates',
   'deps.dep.code-server': 'VS Code (code-server)',
   'deps.dep.ai-runtime': 'Local AI Runtime',
+  'deps.dep.js-runtime': 'Chat JS Runtime',
   'deps.dep.model-catalog': 'Local Model Catalog',
   'deps.dep.other': 'Other dependency',
 

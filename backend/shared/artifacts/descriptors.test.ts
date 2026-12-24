@@ -46,6 +46,7 @@ describe('DEPENDENCY_DESCRIPTORS', () => {
     expect(() => DEPENDENCY_DESCRIPTOR_MAP['subscription-gates'].validateCompat({}, meta)).toThrow();
     expect(() => DEPENDENCY_DESCRIPTOR_MAP['code-server'].validateCompat({ version: 'bad' }, meta)).toThrow();
     expect(() => DEPENDENCY_DESCRIPTOR_MAP['ai-runtime'].validateCompat({ version: 'bad' }, meta)).toThrow();
+    expect(() => DEPENDENCY_DESCRIPTOR_MAP['js-runtime'].validateCompat({ version: 'bad' }, meta)).toThrow();
     expect(() => DEPENDENCY_DESCRIPTOR_MAP['model-catalog'].validateCompat({ version: '../bad' }, meta)).toThrow();
   });
 });

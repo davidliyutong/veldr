@@ -37,6 +37,7 @@ import { writePayloadArchive } from './payload-archive.ts';
 import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENCODER_PLATFORMS } from './deps.ts';
 import { missingEmbeddedHelper, nativeFile, readNativeSums, verified } from './native.ts';
+import { buildChatHostBundle, CHAT_HOST_EMBED_NAME, SDK_MARKER } from './chat-host-bundle.ts';
 import { sha256Hex } from './script-utils.ts';
 
 const { values: o } = parseArgs({
@@ -65,8 +66,6 @@ function ownKey(target: string): string {
   return `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 }
 
-/** A string of the Agent SDK's code (sdk.mjs), in no source of ours. */
-const SDK_MARKER = 'CLAUDE_SDK_CAN_USE_TOOL' + '_SHADOWED';
 const entries: Record<string, Uint8Array> = {};
 /** Files embedded beside the payload archive (Bun.embeddedFiles). */
 const extra: Record<string, Uint8Array> = {};
@@ -103,6 +102,12 @@ if (key && o.native) {
     extra['gpupick.so'] = verified(o.native, nativeFile('gpupick', `linux-${arch}`), sums);
   }
 } else if (key) console.warn(`${o.out}: no native helpers (--native): its node runs no terminal core of its own`);
+if (key) {
+  // Standalone ESM chat-host.mjs (node:* built-ins only, zero Agent SDK code),
+  // staged to <hostDir>/chat-host.mjs at runtime when an external/managed JS runtime is used.
+  const chatHostMjs = await buildChatHostBundle({ version: o.version });
+  extra[CHAT_HOST_EMBED_NAME] = gzipSync(chatHostMjs, { level: 9 });
+}
 if (o.ext) for (const name of readdirSync(o.ext)) if (name.endsWith('.vsix')) entries[`ext/${name}`] = readFileSync(join(o.ext, name));
 if (o.encoder) {
   if (!existsSync(o.encoder)) throw new Error(`${o.encoder} is missing; run 'bun backend/scripts/fetch-deps.ts'`);
@@ -182,6 +187,10 @@ try {
       rmSync(o.out, { force: true });
       throw new Error(`Compiled ${key} executable lacks the staged ${missing}`);
     }
+  }
+  if (key && extra[CHAT_HOST_EMBED_NAME] && !image.includes(extra[CHAT_HOST_EMBED_NAME])) {
+    rmSync(o.out, { force: true });
+    throw new Error(`Compiled ${key} executable lacks the staged ${CHAT_HOST_EMBED_NAME}`);
   }
   if (image.includes(SDK_MARKER)) {
     rmSync(o.out, { force: true });

@@ -844,6 +844,8 @@ The [pricing plugin](features/57-model-pricing.md) supplies rates and context li
 - `DEEPSEEK_API_KEY`: DeepSeek's key for AI usage, after the key file the usage panel writes.
 - `VELDR_AI_RUNTIME_DIR`: a directory with the hub's native AI workers, searched first (in the desktop app, by a development instance only).
 - `VELDR_PTY_HOLDER_BIN`, `VELDR_TERMCORE_BIN`, `VELDR_NATIVE_ADDON`: a `pty-holder`, `termcore` or core Rust N-API addon (`native.node`) instead of the build's.
+- `VELDR_JS_RUNTIME`: explicit absolute path to a `node` (>=22) or `bun` (>=1.2) executable for standalone `chat-host.mjs`, probed before `PATH` and common user locations.
+- `VELDR_CHAT_HOST_BUNDLE`: explicit absolute path to a standalone `chat-host.mjs` bundle (for development and testing).
 
 The desktop app in development ([16](features/16-desktop-packaging.md)):
 
@@ -876,12 +878,13 @@ On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 - `hub-<host>.db`: the hub's SQLite database ([38](features/38-sqlite-state.md)); `hub-<host>.lock`, held while the namespace's hub runs on the host, so that a second one does not start.
 - `audit.log`: the desktop app's built-in hub's audit log (`serve` writes `--audit-log`).
 
-Elsewhere on the hub host: ssh control sockets and the hub's ssh configuration (`ssh_config`, written at each start, which every ssh of the hub reads with `-F`) in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance); machine release archives and the Agent SDK tarball for machines in `~/.veldr/cache/`; code-server downloads, local AI models and the downloaded AI runtime in `veldr/` of the user cache directory.
+Elsewhere on the hub host: ssh control sockets and the hub's ssh configuration (`ssh_config`, written at each start, which every ssh of the hub reads with `-F`) in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance); machine release archives, the Agent SDK tarball and managed `js-runtime` archives for machines in `~/.veldr/cache/`; code-server downloads, local AI models and the downloaded AI runtime in `veldr/` of the user cache directory.
 
 On machines:
 
 - `~/.veldr/agent/<build>/`, `~/.veldr/code-server/`: machine builds and code-server releases, shared by the instances.
-- `<data>/hosts/<host>/`: a host's own files: the terminal cores' executables, logs, VS Code's state.
+- `<data>/deps/js-runtime/<version>/`: independently installed managed JS runtime for standalone `chat-host.mjs` when no qualifying remote `node`/`bun` is found (`<data>/js-runtime.pin.json` records an overridden pin).
+- `<data>/hosts/<host>/`: a host's own files: the terminal cores' executables, standalone `chat-host.mjs`, logs, VS Code's state.
 - `<run>/`: sockets, locks and the display's files.
 - `<data>/termcore-<host id>.db`, `<data>/machine-<host>.db`, `<data>/chat-<host>.db`: the node's terminal core's, the node's and the chat host's SQLite databases.
 - `<data>/bin/`: `veldr` and `veldr-mcp` for the terminals.

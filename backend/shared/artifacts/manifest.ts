@@ -22,7 +22,14 @@ export const MANIFEST_CHANNELS = ['stable', 'beta'] as const;
 export type ManifestChannel = (typeof MANIFEST_CHANNELS)[number];
 
 /** All managed dependency identifiers controlled by manifests and overrides. */
-export const MANAGED_DEP_IDS = ['claude-agent-sdk', 'subscription-gates', 'code-server', 'ai-runtime', 'model-catalog'] as const;
+export const MANAGED_DEP_IDS = [
+  'claude-agent-sdk',
+  'subscription-gates',
+  'code-server',
+  'ai-runtime',
+  'js-runtime',
+  'model-catalog',
+] as const;
 export type ManagedDepId = (typeof MANAGED_DEP_IDS)[number];
 
 export interface ManifestPublicKey {
@@ -74,6 +81,13 @@ export interface AiRuntimePin {
   readonly artifacts: Readonly<Record<string, AiRuntimeArtifactPin>>;
 }
 
+export type JsRuntimeArtifactPin = AiRuntimeArtifactPin;
+
+export interface JsRuntimePin {
+  readonly version: string;
+  readonly artifacts: Readonly<Record<string, JsRuntimeArtifactPin>>;
+}
+
 export interface ModelCatalogPin {
   readonly version: string;
   readonly sha256: string;
@@ -85,6 +99,7 @@ export interface DepsManifestArtifacts {
   readonly 'subscription-gates'?: Readonly<Record<string, SubscriptionGatePin>>;
   readonly 'code-server'?: CodeServerPin;
   readonly 'ai-runtime'?: AiRuntimePin;
+  readonly 'js-runtime'?: JsRuntimePin;
   readonly 'model-catalog'?: ModelCatalogPin;
 }
 
@@ -209,6 +224,9 @@ export const aiRuntimePinSchema = z.object({
   artifacts: z.record(safeKeySchema, aiRuntimeArtifactPinSchema),
 });
 
+export const jsRuntimeArtifactPinSchema = aiRuntimeArtifactPinSchema;
+export const jsRuntimePinSchema = aiRuntimePinSchema;
+
 export const modelCatalogPinSchema = z.object({
   version: versionTagSchema,
   sha256: sha256Schema,
@@ -226,6 +244,7 @@ export const manifestV1Schema = z.object({
     'subscription-gates': subscriptionGatesPinSchema.optional(),
     'code-server': codeServerPinSchema.optional(),
     'ai-runtime': aiRuntimePinSchema.optional(),
+    'js-runtime': jsRuntimePinSchema.optional(),
     'model-catalog': modelCatalogPinSchema.optional(),
   }),
 });

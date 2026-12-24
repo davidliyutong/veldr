@@ -24,6 +24,7 @@ import {
   extensionFile,
   tarballFile,
 } from '../shared/artifacts/pins/code-server.ts';
+import { JS_RUNTIME, JS_RUNTIME_PLATFORMS, jsRuntimeUrlOf } from '../shared/artifacts/pins/js-runtime.ts';
 import { LITELLM_URL, STATUS_URLS, strictUrlRefusal } from '../shared/lib/http.ts';
 import { VERSION as HC_VERSION, PLATFORMS as HC_PLATFORMS, forPlatform as hcForPlatform, urlOf as hcUrlOf } from './hcdist.ts';
 import {
@@ -212,6 +213,12 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       host: 'open-vsx.org',
       category: 'artifact-pin',
       purpose: 'Pinned default VS Code extension downloads (SHA-256 verified)',
+    },
+    {
+      file: 'backend/shared/artifacts/pins/js-runtime.ts',
+      host: 'github.com',
+      category: 'artifact-pin',
+      purpose: 'Pinned managed JS runtime archives across all POSIX machine targets (SHA-256 verified)',
     },
     {
       file: 'backend/shared/ai-runtime/manifest.ts',
@@ -803,6 +810,32 @@ export function checkEmbeddedPins(): string[] {
   for (const file of Object.keys(CODE_SERVER_PINNED)) {
     if (!expectedCodeServerFiles.has(file)) {
       errors.push(`code-server.ts: PINNED has stale/unreferenced entry "${file}"`);
+    }
+  }
+
+  // 2b. Managed JS runtime pins (all 6 POSIX machine targets).
+  if (!SEMVER.test(JS_RUNTIME.version)) {
+    errors.push(`js-runtime.ts: JS_RUNTIME.version "${JS_RUNTIME.version}" is not valid semver`);
+  }
+  const expectedJsPlatforms = new Set<string>(JS_RUNTIME_PLATFORMS);
+  for (const plat of JS_RUNTIME_PLATFORMS) {
+    const art = JS_RUNTIME.artifacts[plat];
+    if (!art) {
+      errors.push(`js-runtime.ts: JS_RUNTIME.artifacts is missing platform "${plat}"`);
+      continue;
+    }
+    if (!HEX_64.test(art.sha256)) {
+      errors.push(`js-runtime.ts: ${plat} has invalid sha256 "${art.sha256}"`);
+    }
+    if (art.sizeBytes !== undefined && (!Number.isInteger(art.sizeBytes) || art.sizeBytes <= 0)) {
+      errors.push(`js-runtime.ts: ${plat} has invalid sizeBytes ${art.sizeBytes}`);
+    }
+    const urlWhy = strictUrlRefusal(jsRuntimeUrlOf(art, JS_RUNTIME), { label: `js-runtime ${plat}` });
+    if (urlWhy) errors.push(`js-runtime.ts: ${urlWhy}`);
+  }
+  for (const plat of Object.keys(JS_RUNTIME.artifacts)) {
+    if (!expectedJsPlatforms.has(plat)) {
+      errors.push(`js-runtime.ts: JS_RUNTIME.artifacts has unreferenced platform "${plat}"`);
     }
   }
 

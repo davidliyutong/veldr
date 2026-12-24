@@ -63,18 +63,39 @@ async function liveTerminal(conn: Conn, name: string, signal: AbortSignal): Prom
   }
 }
 
+/** Parses the `(base, run)` arguments of either a built-in `chat-host`
+ * command or a standalone `<runtime> .../chat-host.mjs` command. */
+function chatHostScope(argv: readonly string[]): { base: string; run: string } | null {
+  for (let i = 1; i < argv.length; i++) {
+    const tok = argv[i]!;
+    if (tok === 'chat-host' || tok === 'chat-host.mjs' || tok.endsWith('/chat-host.mjs')) {
+      if (argv.length === i + 5 && argv[i + 1] === '--base' && argv[i + 3] === '--run') {
+        return { base: argv[i + 2]!, run: argv[i + 4]! };
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+const isChatHostName = (name: string): boolean => name === CHAT_HOST_NAME || name.startsWith(`${CHAT_HOST_NAME}-`);
+
 /** Whether rec is the helper name runs with argv (its program's path may
- * be an older build's). */
-function isHelper(rec: Terminal | null, name: string, argv: string[]): boolean {
+ * be an older build's, or for the chat host may transition between built-in
+ * `chat-host` and standalone `<runtime> .../chat-host.mjs` for the same
+ * `--base` and `--run`). */
+export function isHelper(rec: Terminal | null, name: string, argv: string[]): boolean {
   if (!rec || rec.state !== 'live') return false;
   if (rec.name != null && rec.name !== name) return false;
+  if ((rec.labels ?? {})[HIDDEN_LABEL] !== hiddenValue(name)) return false;
   const a = rec.argv ?? [];
-  return (
-    (rec.labels ?? {})[HIDDEN_LABEL] === hiddenValue(name) &&
-    a.length === argv.length &&
-    argv.length > 0 &&
-    a.slice(1).every((x, i) => x === argv[i + 1])
-  );
+  if (a.length === argv.length && argv.length > 0 && a.slice(1).every((x, i) => x === argv[i + 1])) return true;
+  if (isChatHostName(name)) {
+    const live = chatHostScope(a);
+    const want = chatHostScope(argv);
+    if (live && want && live.base === want.base && live.run === want.run) return true;
+  }
+  return false;
 }
 
 const candidates = (name: string): string[] =>

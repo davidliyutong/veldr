@@ -37,6 +37,7 @@
 // Hosts and nodes of other releases read the records: fields are added,
 // never changed, and a record of a later format (v) is left to a build
 // that knows it.
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
@@ -45,6 +46,33 @@ import { sleep } from '../../../backend/shared/lib/wait.ts';
 import { folders } from '../../../backend/machine/sys/dirnames.ts';
 import { darwin, linux } from '../../../backend/machine/sys/libc.ts';
 import { pgidOf, processGroup, startToken } from '../../../backend/machine/sys/proc.ts';
+
+const PS_TOKEN_PREFIX = 'ps:';
+const PS_ENV: NodeJS.ProcessEnv = { LC_ALL: 'C', TZ: 'UTC', PATH: '/bin:/usr/bin' };
+
+/** Reads a macOS process start token via `/bin/ps` for records written by
+ * standalone Node chat-host.mjs (which lacks sysctl FFI). */
+function psStartToken(pid: number): string | null {
+  if (!darwin || !(pid > 0)) return null;
+  try {
+    const out = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: PS_ENV,
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out ? `${PS_TOKEN_PREFIX}${out.replace(/\s+/g, ' ')}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Matches a recorded start token against process pid, supporting both native
+ * tokens (`sec.usec` / `bootId:ticks`) and standalone `ps:` tokens on macOS. */
+function tokenOf(pid: number, expected: string): string | null {
+  if (expected.startsWith(PS_TOKEN_PREFIX)) return psStartToken(pid);
+  return startToken(pid);
+}
 
 /** The records' directory in the run directory. */
 export const GROUPS_DIR = 'chat-agents';
@@ -119,7 +147,7 @@ function groupThere(pgid: number): boolean {
  * is read again after its group: the number may have gone to another
  * process in between. */
 function inGroup(pid: number, start: string, pgid: number): boolean {
-  return startToken(pid) === start && pgidOf(pid) === pgid && startToken(pid) === start;
+  return tokenOf(pid, start) === start && pgidOf(pid) === pgid && tokenOf(pid, start) === start;
 }
 
 /** Whether one of the processes known (pid → start) is still in group
@@ -616,7 +644,7 @@ export async function sweepGroups(o: { dir: string; logger: Logger; timing?: Par
         continue;
       }
       // Its host runs: its own.
-      if (startToken(rec.host) === rec.hostStart) continue;
+      if (tokenOf(rec.host, rec.hostStart) === rec.hostStart) continue;
       stale.push({ file, rec, known: known(rec) });
     } catch (e) {
       o.logger(`${GROUPS_DIR} ${name}: ${(e as Error).message}`);

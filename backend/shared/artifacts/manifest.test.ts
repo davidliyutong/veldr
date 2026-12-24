@@ -61,6 +61,16 @@ function sampleManifest(overrides: Partial<DepsManifestV1> = {}): DepsManifestV1
           },
         },
       },
+      'js-runtime': {
+        version: '1.5.0',
+        artifacts: {
+          'darwin-arm64': {
+            name: 'bun-darwin-aarch64.zip',
+            sha256: VALID_SHA256,
+            sizeBytes: 40_000_000,
+          },
+        },
+      },
       'model-catalog': {
         version: '2026-12',
         sha256: VALID_SHA256,
@@ -253,6 +263,18 @@ describe('Ed25519 signed dependency manifest verification', () => {
             version: '0.2.0',
             artifacts: {
               'linux-amd64': { name: 'sub/evil.tar.gz', sha256: VALID_SHA256, sizeBytes: 1024 },
+            },
+          },
+        },
+      },
+      // Path traversal in js-runtime artifact name
+      {
+        ...sampleManifest(),
+        artifacts: {
+          'js-runtime': {
+            version: '1.5.0',
+            artifacts: {
+              'linux-amd64-musl': { name: '../evil.zip', sha256: VALID_SHA256, sizeBytes: 1024 },
             },
           },
         },
