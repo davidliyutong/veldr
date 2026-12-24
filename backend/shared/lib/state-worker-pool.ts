@@ -111,6 +111,7 @@ type WorkerState =
 
 const DEFAULT_MAX_PENDING = 16;
 const DEFAULT_CLOSE_GRACE_MS = 5_000;
+const MAX_HIGH_BURST = 4;
 
 /** Canonicalizes a fault-domain key. For absolute paths, resolves the nearest
  * existing ancestor directory via realpathSync (never following a symlinked
@@ -157,6 +158,7 @@ export class StateWorkerPool {
   private closing?: Promise<void>;
   private nextCallId = 0;
   private nextSlotSeq = 0;
+  private highBurst = 0;
   private readonly slots = new Map<string, SlotRecord>();
   private readonly rrOrder: SlotRecord[] = [];
 
@@ -312,6 +314,7 @@ export class StateWorkerPool {
         if (this.workerState.kind === 'running' && this.workerState.worker === worker) {
           this.workerState.closingSlots.delete(slot.id);
         }
+        this.removeSlot(slot);
         resolveClose();
       };
       const timer = setTimeout(() => {
@@ -326,7 +329,6 @@ export class StateWorkerPool {
       }
     });
 
-    this.removeSlot(slot);
     this.pump();
   }
 
@@ -371,18 +373,27 @@ export class StateWorkerPool {
     else entry.resolve(outcome);
   }
 
-  /** Picks the next runnable slot: 'high' priority first, then 'normal',
-   * using rotate-to-back round-robin within each priority tier. */
+  /** Picks the next runnable slot: 'high' priority preempts 'normal' up to
+   * MAX_HIGH_BURST consecutive turns while 'normal' work is queued, using
+   * rotate-to-back round-robin within each priority tier so neither tier starves. */
   private pickNextSlot(): SlotRecord | undefined {
-    for (const tier of ['high', 'normal'] as const) {
-      const idx = this.rrOrder.findIndex((s) => s.priority === tier && !s.closing && s.queue.length > 0);
-      if (idx >= 0) {
-        const [slot] = this.rrOrder.splice(idx, 1);
-        this.rrOrder.push(slot!);
-        return slot;
-      }
+    const find = (tier: PoolSlotPriority) => this.rrOrder.findIndex((s) => s.priority === tier && !s.closing && s.queue.length > 0);
+    const highIdx = find('high');
+    const normalIdx = find('normal');
+    let idx: number;
+    if (highIdx >= 0 && (normalIdx < 0 || this.highBurst < MAX_HIGH_BURST)) {
+      idx = highIdx;
+      this.highBurst = normalIdx >= 0 ? this.highBurst + 1 : 0;
+    } else if (normalIdx >= 0) {
+      idx = normalIdx;
+      this.highBurst = 0;
+    } else {
+      this.highBurst = 0;
+      return undefined;
     }
-    return undefined;
+    const [slot] = this.rrOrder.splice(idx, 1);
+    this.rrOrder.push(slot!);
+    return slot;
   }
 
   private pump(): void {
@@ -499,6 +510,14 @@ export class StateWorkerPool {
         this.pump();
         return;
       }
+      if (state.closingSlots.size > 0) {
+        // Hold dispatch while a sibling slot is closing so this call recovers on
+        // respawn if that sibling hangs in dispose().
+        state.inFlight = null;
+        entry.state = 'queued';
+        slot.queue.unshift(entry);
+        return;
+      }
       this.dispatchCall(state, slot, entry);
       return;
     }
@@ -546,6 +565,7 @@ export class StateWorkerPool {
             this.drainQueue(slot, error);
           }
         }
+        this.highBurst = 0;
         this.workerState = { kind: 'idle' };
         for (const waiter of waiters) waiter.settle();
         // Lazily respawn only if a surviving slot already has queued work waiting.
@@ -604,7 +624,9 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
     }
 
     if (m.type === 'open') {
-      const p = (async () => {
+      let done = false;
+      let p: Promise<Operations | undefined> | undefined;
+      p = (async () => {
         try {
           const ops = await open(m.data);
           slots.set(m.slot, ops);
@@ -616,10 +638,11 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
           port.postMessage({ type: 'opened', slot: m.slot, ...reply } satisfies PoolReply);
           return undefined;
         } finally {
-          opening.delete(m.slot);
+          done = true;
+          if (p && opening.get(m.slot) === p) opening.delete(m.slot);
         }
       })();
-      opening.set(m.slot, p);
+      if (!done) opening.set(m.slot, p);
       return;
     }
 
@@ -655,7 +678,7 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
       const pendingOpen = opening.get(m.slot);
       if (pendingOpen) await pendingOpen;
       const ops = slots.get(m.slot);
-      if (!ops || m.op === 'dispose' || typeof ops[m.op] !== 'function') {
+      if (!ops || m.op === 'dispose' || !Object.hasOwn(ops, m.op) || typeof ops[m.op] !== 'function') {
         port.postMessage({
           type: 'result',
           id: m.id,

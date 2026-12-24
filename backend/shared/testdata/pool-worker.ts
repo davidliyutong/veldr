@@ -11,11 +11,15 @@ export interface PoolFixtureSlotData {
   readonly counters?: Int32Array;
   /** When true, opening the slot fails with a typed Fail error. */
   readonly failOpen?: boolean;
+  /** When set and gate[0] === 0, open throws synchronously until flipped to 1. */
+  readonly failOpenUntil?: Int32Array;
   /** Optional gate that blocks during slot open until notified. */
   readonly openGate?: Int32Array;
   /** When true, dispose() blocks on hangGate until the worker is terminated. */
   readonly hangDispose?: boolean;
   readonly hangGate?: Int32Array;
+  /** When true, dispose() triggers an uncaught worker crash. */
+  readonly crashOnDispose?: boolean;
 }
 
 export function fixtureOperations(data: PoolFixtureSlotData) {
@@ -23,7 +27,7 @@ export function fixtureOperations(data: PoolFixtureSlotData) {
     stateLog(`open-blocked:${data.name}`);
     Atomics.wait(data.openGate, 0, 0);
   }
-  if (data.failOpen) {
+  if (data.failOpen || (data.failOpenUntil && Atomics.load(data.failOpenUntil, 0) === 0)) {
     throw new Fail('bad_config', 400, `open failed: ${data.name}`);
   }
   let state = 0;
@@ -72,6 +76,12 @@ export function fixtureOperations(data: PoolFixtureSlotData) {
     },
     dispose: () => {
       if (data.counters) Atomics.add(data.counters, 1, 1);
+      if (data.crashOnDispose) {
+        setTimeout(() => {
+          throw new Error('simulated crash during dispose');
+        }, 0);
+        return new Promise<never>(() => {});
+      }
       if (data.hangDispose && data.hangGate) {
         stateLog(`dispose-blocked:${data.name}`);
         Atomics.wait(data.hangGate, 0, 0);

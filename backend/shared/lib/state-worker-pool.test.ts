@@ -848,7 +848,7 @@ describe('StateWorkerPool', () => {
       expect(maintErr).toBeInstanceOf(Fail);
       expect(maintErr).toMatchObject({ code: 'io', status: 500 });
 
-      // Runtime guard: 'dispose' cannot be invoked via regular RPC call messages.
+      // Runtime guard: 'dispose' and Object.prototype methods cannot be invoked via RPC call messages.
       const rawSlot = pool.open<Record<string, (s: AbortSignal) => unknown>>({ kind: 'providers', path: hubDb }, { name: 'providers-raw' });
       const disposeErr = await rawSlot.request('dispose' as never, sig).catch((e) => e);
       expect(disposeErr).toBeInstanceOf(Fail);
@@ -857,10 +857,150 @@ describe('StateWorkerPool', () => {
         status: 500,
         message: 'unknown state worker operation: dispose',
       });
+      const protoErr = await rawSlot.request('toString' as never, sig).catch((e) => e);
+      expect(protoErr).toBeInstanceOf(Fail);
+      expect(protoErr).toMatchObject({
+        code: 'io',
+        status: 500,
+        message: 'unknown state worker operation: toString',
+      });
       await Promise.all([whiteboardSlot.close(), maintenanceSlot.close(), rawSlot.close()]);
       expect(pool.threadId).toBe(t1);
     } finally {
       await Promise.all([providers.close(), usage.close(), vault.close(), ai.close()]);
+      await pool.close();
+    }
+  });
+
+  test('holds sibling dispatch after open when another slot is closing, recovers on respawn, and updates activeSlots before respawn', async () => {
+    const { onLog, waitForLog } = logWaiter();
+    const stuckDisposeGate = new Int32Array(new SharedArrayBuffer(4));
+    const gateForOpenB = new Int32Array(new SharedArrayBuffer(4));
+    const countersB = new Int32Array(new SharedArrayBuffer(16));
+    const activeSlotsAtSpawn: number[] = [];
+    let pool!: StateWorkerPool;
+    pool = new StateWorkerPool({
+      domain: 'open-during-close',
+      onLog,
+      closeGraceMs: 40,
+      openWorker: () => {
+        activeSlotsAtSpawn.push(pool.activeSlots);
+        return new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'pool' } });
+      },
+    });
+
+    try {
+      const slotA = pool.open<PoolFixtureOps>({ name: 'slotA', hangDispose: true, hangGate: stuckDisposeGate }, { name: 'slotA' });
+      const slotB = pool.open<PoolFixtureOps>({ name: 'slotB', openGate: gateForOpenB, counters: countersB }, { name: 'slotB' });
+      const sig = AbortSignal.timeout(5_000);
+
+      const t1 = (await slotA.request('info', sig)).threadId;
+      expect(activeSlotsAtSpawn).toEqual([2]);
+
+      // Start opening slotB (blocks on gateForOpenB), then begin closing slotA while slotB is opening.
+      const callB = slotB.request('info', sig);
+      await waitForLog('open-blocked:slotB');
+      const closingA = slotA.close();
+
+      // Release slotB's open: worker posts 'opened' for slotB then enters slotA's hung dispose().
+      // Because closingSlots.size > 0, callB is re-queued instead of being sent behind hung dispose().
+      openGate(gateForOpenB);
+      await waitForLog('dispose-blocked:slotA');
+
+      await closingA;
+      const resB = await callB;
+      expect(resB.threadId).not.toBe(t1);
+      expect(Atomics.load(countersB, 0)).toBe(2); // opened once on T1, re-opened on T2
+      // On respawn, slotA was already removed so openWorker() observed activeSlots === 1.
+      expect(activeSlotsAtSpawn).toEqual([2, 1]);
+    } finally {
+      openGate(gateForOpenB);
+      await pool.close();
+    }
+  });
+
+  test('re-opens a slot whose synchronous open() previously failed without leaking worker state', async () => {
+    const pool = fixturePool({ onLog: discard });
+    const allowOpen = new Int32Array(new SharedArrayBuffer(4));
+    const counters = new Int32Array(new SharedArrayBuffer(16));
+    try {
+      const flaky = pool.open<PoolFixtureOps>({ name: 'flaky', failOpenUntil: allowOpen, counters }, { name: 'flaky' });
+      const sig = AbortSignal.timeout(5_000);
+
+      const firstErr = await flaky.request('info', sig).catch((e) => e);
+      expect(firstErr).toBeInstanceOf(Fail);
+      expect(firstErr).toMatchObject({ code: 'bad_config', status: 400 });
+      expect(Atomics.load(counters, 0)).toBe(0);
+
+      // Flip the flag and retry on the exact same slot: succeeds cleanly and disposes once on close.
+      Atomics.store(allowOpen, 0, 1);
+      const ok = await flaky.request('info', sig);
+      expect(ok.name).toBe('flaky');
+      expect(Atomics.load(counters, 0)).toBe(1);
+      await flaky.close();
+      expect(Atomics.load(counters, 1)).toBe(1);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test('sustained high-priority burst yields to normal slots after burst cap instead of starving them', async () => {
+    const { onLog, waitForLog } = logWaiter();
+    const pool = fixturePool({ onLog });
+    const counters = new Int32Array(new SharedArrayBuffer(16));
+    const gate = new Int32Array(new SharedArrayBuffer(4));
+
+    try {
+      const vault = pool.open<PoolFixtureOps>({ name: 'vault', counters }, { name: 'vault', priority: 'high' });
+      const usage = pool.open<PoolFixtureOps>({ name: 'usage', counters }, { name: 'usage', priority: 'normal' });
+      const ai = pool.open<PoolFixtureOps>({ name: 'ai', counters }, { name: 'ai', priority: 'normal' });
+      const sig = AbortSignal.timeout(5_000);
+
+      await Promise.all([vault.request('info', sig), usage.request('info', sig), ai.request('info', sig)]);
+      Atomics.store(counters, 2, 0);
+
+      // Block the single worker turn with ai#1, then flood 8 high-priority vault writes alongside normal work.
+      const blocker = ai.write('waitGate', sig, gate, 'burst-gate');
+      await waitForLog('blocked:burst-gate');
+      const vaultCalls = Array.from({ length: 8 }, () => vault.write('info', sig));
+      const normal1 = usage.request('info', sig);
+      const normal2 = ai.request('info', sig);
+
+      openGate(gate);
+      const [blockerRes, vaultRes, n1Res, n2Res] = await Promise.all([blocker, Promise.all(vaultCalls), normal1, normal2]);
+
+      expect(blockerRes.seq).toBe(1);
+      // First 4 high-priority calls preempt normal work (seqs 2..5), then normal1 runs at seq 6 before vault[4..7].
+      expect(vaultRes.slice(0, 4).map((r) => r.seq)).toEqual([2, 3, 4, 5]);
+      expect(n1Res.seq).toBe(6);
+      expect(vaultRes.slice(4, 8).map((r) => r.seq)).toEqual([7, 8, 9, 10]);
+      expect(n2Res.seq).toBe(11);
+    } finally {
+      openGate(gate);
+      await pool.close();
+    }
+  });
+
+  test('worker crash mid-closeSlot resolves slot.close() promptly (< closeGraceMs) and lets surviving slots recover lazily', async () => {
+    // Use a large closeGraceMs (30s) so this test can only pass if crash teardown resolves close() immediately.
+    const pool = fixturePool({ onLog: discard, closeGraceMs: 30_000 });
+    const survivorCounters = new Int32Array(new SharedArrayBuffer(16));
+    try {
+      const crashClose = pool.open<PoolFixtureOps>({ name: 'crash-close', crashOnDispose: true }, { name: 'crash-close' });
+      const survivor = pool.open<PoolFixtureOps>({ name: 'survivor', counters: survivorCounters }, { name: 'survivor' });
+      const sig = AbortSignal.timeout(5_000);
+
+      const t1 = (await crashClose.request('info', sig)).threadId;
+      expect((await survivor.request('info', sig)).threadId).toBe(t1);
+
+      await crashClose.close();
+      expect(pool.threadId).toBeNull();
+      expect(pool.activeSlots).toBe(1);
+
+      const recovered = await survivor.request('info', sig);
+      expect(recovered.threadId).not.toBe(t1);
+      expect(Atomics.load(survivorCounters, 0)).toBe(2);
+    } finally {
       await pool.close();
     }
   });
