@@ -501,3 +501,42 @@ export const desktopEndpoints = {
   expect(emptyRepo.read('desktop/src/plugins.ts')).toContain('builtinDesktopPlugins: readonly DesktopPlugin[] = []');
   expect(emptyRepo.read('desktop/src/pluginEndpoints.ts')).toContain('builtinDesktopPluginEndpoints: PluginEndpointRegistry = {}');
 });
+
+test('native Rust plugins are auto-discovered, validated for Cargo.toml/Cargo.lock, and emitted without hardcoded lists', async () => {
+  const repo = makeHostRepo(
+    'native-plugin-',
+    {
+      'spec/languages.json': '[]',
+      'plugins/fast/manifest.json': JSON.stringify({
+        id: 'fast',
+        order: 10,
+        operation: 'search',
+        hub: {},
+        machine: true,
+        native: { rust: 'native', targets: ['machine'] },
+      }),
+      'plugins/fast/hub/index.ts': 'export const fastPlugin = () => ({ load: async () => ({}) });',
+      'plugins/fast/hub/declarations.ts': 'export const declarations = { id: "fast", routes: [] };',
+      'plugins/fast/machine/index.ts': 'export const fastMachine = () => ({ protocol: { id: "fast" }, start: () => ({ actions: {} }) });',
+    },
+    { dirs: ['backend/kernel/config/keybindings', 'renderer/src/i18n', 'renderer/src/core'] },
+  );
+  // Missing Cargo.toml / Cargo.lock fails discovery.
+  expect(() => discover(repo.root)).toThrow();
+  repo.writeFiles({
+    'plugins/fast/native/Cargo.toml': '[package]\nname = "fast-native"\nversion = "0.1.0"\n',
+    'plugins/fast/native/Cargo.lock': 'version = 4\n',
+  });
+  await generate(repo.root, false);
+  await generate(repo.root, true);
+  expect(repo.read('backend/hosts/common/native-plugins.ts')).toContain("id: 'fast', rust: 'plugins/fast/native', targets: ['machine']");
+
+  // Undeclared plugins/<id>/native/Cargo.toml is rejected.
+  repo.write('plugins/fast/manifest.json', JSON.stringify({ id: 'fast', order: 10, operation: 'search', hub: {}, machine: true }));
+  expect(() => discover(repo.root)).toThrow('undeclared native contribution');
+
+  // Target mismatch (machine target without machine entry) is rejected.
+  expect(() =>
+    ordered([{ id: 'fast', order: 10, operation: 'search', hub: {}, native: { rust: 'native', targets: ['machine'] } }]),
+  ).toThrow('native machine target requires machine contribution');
+});

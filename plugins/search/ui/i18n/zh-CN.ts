@@ -4,7 +4,7 @@ import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
   'settings.plugins.search.enabled': '项目搜索',
-  'settings.plugins.search.enabled.desc': '搜索面板，在主机上某个文件夹的文件中查找文本（有 ripgrep 时使用 ripgrep）。',
+  'settings.plugins.search.enabled.desc': '搜索面板，在主机上某个文件夹的文件中查找文本。',
   'command.view.panel.search': '显示搜索',
   'settings.section.search': '搜索',
   'settings.search.respectIgnoreFiles': '遵循忽略文件',
@@ -37,6 +37,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'search.hint': '输入内容以搜索该文件夹下的文件。.git、node_modules 等文件夹会被跳过。',
   'search.hint.noIgnore':
     '输入内容以搜索该文件夹下的所有文件，包括 .gitignore 忽略的文件和 node_modules（.git 等版本控制目录仍会被跳过）。',
+  'search.engine.native': '原生搜索（遵循 .gitignore）',
+  'search.engine.native.noIgnore': '原生搜索（包含被忽略的文件）',
   'search.engine.rg': 'ripgrep（遵循 .gitignore）',
   'search.engine.rg.noIgnore': 'ripgrep（包含被忽略的文件）',
   'search.engine.builtin': '内置搜索（主机上没有 ripgrep）：仅搜索不超过 1 MiB 的文件，遵循顶层 .gitignore',

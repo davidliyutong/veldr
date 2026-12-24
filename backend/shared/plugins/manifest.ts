@@ -23,6 +23,21 @@ export const hubManifest = z
   })
   .refine((h) => !(h.toggle === false && h.defaultOff !== undefined), 'always-on plugin cannot declare defaultOff');
 
+export const NATIVE_TARGETS = ['hub', 'machine'] as const;
+export type NativeTarget = (typeof NATIVE_TARGETS)[number];
+export const nativeManifest = z.strictObject({
+  rust: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/),
+  targets: z
+    .array(z.enum(NATIVE_TARGETS))
+    .min(1)
+    .refine((values) => new Set(values).size === values.length, 'duplicate native target'),
+});
+export type NativeManifest = z.output<typeof nativeManifest>;
+
 // Both the repository build and the standalone packer extend this contract.
 // UI and machine bootstrapping differ between source trees and compiled ESM.
 export const pluginManifest = z.strictObject({
@@ -31,6 +46,7 @@ export const pluginManifest = z.strictObject({
   hub: hubManifest.optional(),
   operation: z.enum(OPERATIONS).optional(),
   extension: z.literal(true).optional(),
+  native: nativeManifest.optional(),
 });
 
 type Hub = z.output<typeof hubManifest>;

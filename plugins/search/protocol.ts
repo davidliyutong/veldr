@@ -1,11 +1,11 @@
 // Project Search's action on a machine
 // (docs/features/41-project-search.md), as the machine side serves it
-// (features/search/machine): a search of the contents of the files below a
-// directory, with ripgrep when the machine has it and a walker of the
-// agent's own otherwise. The agent stops a search after 30 s and answers
-// what it found; it runs at most 4 at once (busy). The hub passes the
-// result on to the page as the agent wrote it: a loose object, typed, whose
-// members a later agent adds still reach the page.
+// (plugins/search/machine): a search of the contents of the files below a
+// directory using the plugin's native Rust N-API search engine. The agent
+// stops a search after 30 s and answers what it found; it runs at most 4 at
+// once (busy). The hub passes the result on to the page as the agent wrote
+// it: a loose object, typed, whose members a later agent adds still reach
+// the page.
 import { z } from '../../backend/shared/vendor/zod.ts';
 import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
@@ -54,7 +54,7 @@ const match = z.looseObject({
 });
 
 export const searchResult = z.looseObject({
-  /** "rg" or "builtin". */
+  /** "native" (or "rg"/"builtin" from older nodes). */
   engine: z.string(),
   /** The directory searched, absolute. */
   dir: z.string(),
@@ -63,7 +63,7 @@ export const searchResult = z.looseObject({
   truncated: z.boolean().optional(),
   /** Why the search stopped early: max_results, timeout, max_files, rules or long_line. */
   reason: z.string().optional(),
-  /** Match lines skipped because they exceeded MAX_RG_LINE (e.g. minified files). */
+  /** Match lines skipped because they exceeded MAX_LINE (e.g. minified files). */
   skippedLongLines: z.int().optional(),
 });
 

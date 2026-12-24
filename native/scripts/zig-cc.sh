@@ -48,7 +48,7 @@ case "$target" in
         -arch "$mach_arch"
         -platform_version macos 12.0 26.6
         -dylib
-        -install_name @rpath/native.node
+        -install_name "${RUST_DYLIB_INSTALL_NAME:-@rpath/native.node}"
         -S -x
         -adhoc_codesign
       )

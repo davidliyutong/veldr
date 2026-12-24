@@ -12,6 +12,7 @@ export const manifest = {
   operation: 'search',
   machine: true,
   machineOrder: 125,
+  native: { rust: 'native', targets: ['machine'] },
   shortcuts: [
     {
       id: 'view.panel.search',

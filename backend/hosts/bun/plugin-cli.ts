@@ -19,7 +19,7 @@ import { packPlugin, checkModule, generateSigningKey, openSigningKey } from './p
 
 const usage = `usage: ${HUB_BIN} plugin init DIR [--id ID]
        ${HUB_BIN} plugin keygen FILE.pem
-       ${HUB_BIN} plugin pack DIR [--key FILE.pem] [--out FILE.zip]
+       ${HUB_BIN} plugin pack DIR [--key FILE.pem] [--native DIR] [--out FILE.zip]
        ${HUB_BIN} plugin export ID [--out FILE.zip]\n       ${HUB_BIN} plugin inspect FILE.zip
        ${HUB_BIN} plugin sources [--instance NAME]
        ${HUB_BIN} plugin source add DIR [--instance NAME]
@@ -109,6 +109,7 @@ async function command(argv: string[]) {
     allowPositionals: true,
     options: {
       key: { type: 'string' },
+      native: { type: 'string' },
       'allow-unsigned': { type: 'string' },
       approve: { type: 'string' },
       source: { type: 'string' },
@@ -127,6 +128,7 @@ async function command(argv: string[]) {
     (values.out !== undefined && action !== 'pack' && action !== 'export') ||
     (values.id !== undefined && action !== 'init') ||
     (values.key !== undefined && (action !== 'pack' || !values.key)) ||
+    (values.native !== undefined && (action !== 'pack' || !values.native)) ||
     (!installing && (values['allow-unsigned'] !== undefined || values.approve !== undefined || values.source !== undefined)) ||
     (values.instance !== undefined && ['init', 'keygen', 'pack', 'export', 'inspect'].includes(action))
   )
@@ -135,7 +137,8 @@ async function command(argv: string[]) {
   if (action === 'init') return initPlugin(resolve(arg), values.id);
   if (action === 'pack' || action === 'export') {
     const key = values.key ? await openSigningKey(resolve(values.key)) : undefined;
-    const bytes = action === 'pack' ? (await packPlugin(arg, key)).bytes : await shippedArchive(arg);
+    const packOpts = values.native ? { nativeDir: resolve(values.native) } : undefined;
+    const bytes = action === 'pack' ? (await packPlugin(arg, key, packOpts)).bytes : await shippedArchive(arg);
     const { manifest, signer } = await readPackage(bytes, checkModule);
     const output = resolve(values.out ?? manifest.id + '-' + manifest.version + '.zip');
     if (!output.endsWith('.zip')) throw Error('output must end in .zip');

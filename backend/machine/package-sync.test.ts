@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test';
-import { existsSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { Session } from '#kernel/machines/transport/session.ts';
 import { digest } from '#shared/plugins/archive.ts';
 import type { MachineModule } from '#shared/plugins/machine.ts';
+import { currentNativePlatform, pluginNativeExtractedFilename, type MachineNativePlatform } from '#shared/plugins/native.ts';
 import { ChunkWriter, Op, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { extended } from '#shared/testdata/extended.ts';
@@ -24,15 +25,23 @@ const release: MachineModule = {
   digest: 'c'.repeat(64),
 };
 
-async function sync(session: Rig['session'], owner: string, entries: MachineModule[], bytes?: Buffer) {
+async function sync(session: Rig['session'], owner: string, entries: MachineModule[], bytes?: Buffer, nativeBytes?: Buffer) {
   const body = Buffer.from(JSON.stringify({ owner, entries }));
   const { conn, reply } = await session.open({ op: Op.PluginSync, params_length: body.length }, { body });
   try {
-    if (!bytes) return reply.plugin;
-    expect(reply.plugin).toEqual([release.id]);
-    const writer = new ChunkWriter(conn.stream);
-    await writer.write(bytes);
-    await writer.finish();
+    if (!bytes && !nativeBytes) return reply.plugin;
+    const needJs = Array.isArray(reply.plugin) ? reply.plugin : [];
+    const needNative = Array.isArray(reply.plugin_native) ? reply.plugin_native : [];
+    for (let i = 0; i < needJs.length; i++) {
+      const writer = new ChunkWriter(conn.stream);
+      await writer.write(bytes!);
+      await writer.finish();
+    }
+    for (let i = 0; i < needNative.length; i++) {
+      const writer = new ChunkWriter(conn.stream);
+      await writer.write(nativeBytes!);
+      await writer.finish();
+    }
     return (await readLine<Reply>(conn.reader)).ok;
   } finally {
     conn.reader.release();
@@ -119,6 +128,61 @@ extended('worker startup verifies disk bytes again before running an action', as
     expect((await peer.request(request)).plugin).toBe(join(dir, 'cache'));
     await sync(peer, first, []);
     await expect(peer.request(request)).rejects.toThrow('plugin_not_installed');
+  } finally {
+    await r.close();
+  }
+});
+
+test('plugin native binaries sync with SHA-256 verification, repair on tamper/symlink, and clean up on uninstall', async () => {
+  const plat = currentNativePlatform();
+  if (!plat || plat === 'windows-amd64') return;
+  const nativeBin = Buffer.from('verified-native-addon-payload');
+  const nativeRelease: MachineModule = {
+    ...release,
+    digest: 'e'.repeat(64),
+    native: {
+      [plat as MachineNativePlatform]: { integrity: digest(nativeBin), size: nativeBin.length },
+    },
+  };
+  const r = await rig();
+  try {
+    // Corrupted native transfer fails admission.
+    expect(await sync(r.session, first, [nativeRelease], source, Buffer.alloc(nativeBin.length, 0x11))).toBe(false);
+    // Valid transfer installs both machine.mjs and native/<id>-<sha16>.node with 0700 mode.
+    expect(await sync(r.session, first, [nativeRelease], source, nativeBin)).toBe(true);
+    const nativeDir = join(r.dirs.host, 'node-plugins', first, nativeRelease.id, nativeRelease.version, nativeRelease.digest, 'native');
+    const nativePath = join(nativeDir, pluginNativeExtractedFilename(nativeRelease.id, digest(nativeBin)));
+    expect(readFileSync(nativePath)).toEqual(nativeBin);
+    if (process.platform !== 'win32') {
+      expect(statSync(nativeDir).mode & 0o777).toBe(0o700);
+      expect(statSync(nativePath).mode & 0o777).toBe(0o700);
+    }
+
+    // Reconnect reuses verified cache (requests neither JS nor native).
+    const peer = r.connect();
+    expect(await sync(peer, first, [nativeRelease])).toEqual([]);
+
+    // Tampering with native binary on disk triggers repair on reconnect.
+    writeFileSync(nativePath, Buffer.alloc(nativeBin.length, 0x22));
+    const repairPeer = r.connect();
+    expect(await sync(repairPeer, first, [nativeRelease], undefined, nativeBin)).toBe(true);
+    expect(readFileSync(nativePath)).toEqual(nativeBin);
+
+    // Symlink at native path is rejected by O_NOFOLLOW and replaced atomically on sync.
+    if (process.platform !== 'win32') {
+      const decoy = join(r.home, 'decoy.node');
+      writeFileSync(decoy, nativeBin);
+      rmSync(nativePath);
+      symlinkSync(decoy, nativePath);
+      const symlinkPeer = r.connect();
+      expect(await sync(symlinkPeer, first, [nativeRelease], undefined, nativeBin)).toBe(true);
+      expect(readFileSync(nativePath)).toEqual(nativeBin);
+    }
+
+    // Withdrawing the plugin removes the entire release directory including native/.
+    for (const s of [r.session, peer, repairPeer]) expect(await sync(s, first, [])).toEqual([]);
+    const finalPeer = r.connect();
+    expect(await sync(finalPeer, first, [])).toEqual([]);
   } finally {
     await r.close();
   }

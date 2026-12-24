@@ -27,6 +27,7 @@ import type { NativeAddon } from '#shared/native/index.ts';
 import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
 import { createYamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
+import { createPluginNativeLoader } from '#shared/plugins/native.ts';
 import { NodePackages, reapPackages } from './package-sync.ts';
 import { expandPath } from './paths.ts';
 import { cleanEnv } from './env.ts';
@@ -248,9 +249,8 @@ export class Agent {
     });
     this.fs = { ...FS_CALLS, ...o.fs };
     this.exe = o.exe;
-    const env = this.env();
     for (const side of o.features) {
-      const served = side.start(env);
+      const served = side.start(this.env(side.protocol.id));
       this.features.set(side.protocol.id, { protocol: side.protocol, served });
       for (const [op, handler] of Object.entries(served.ops ?? {})) this.ops.set(op, handler);
     }
@@ -341,7 +341,7 @@ export class Agent {
   }
 
   /** What the machine sides of features get. */
-  env(): MachineEnv {
+  env(pluginId?: string): MachineEnv {
     const hidden = (signal?: AbortSignal) => ({
       sock: this.hc.socket,
       home: this.dirs.home,
@@ -349,6 +349,11 @@ export class Agent {
       logger: this.logger,
       signal,
     });
+    const loadNativeAddon = pluginId
+      ? createPluginNativeLoader({ pluginId })
+      : <T = Record<string, unknown>>(): T => {
+          throw new Error('loadNativeAddon requires a plugin context');
+        };
     return {
       instance: this.instance,
       home: this.dirs.home,
@@ -366,6 +371,7 @@ export class Agent {
       sessions: () => this.liveSessions(),
       signal: this.stop.signal,
       uploads: this.uploads,
+      loadNativeAddon,
     };
   }
 
@@ -456,8 +462,8 @@ export class Agent {
         .catch(() => {});
   }
 
-  private ctx(s: AgentSession, signal: AbortSignal, taskTrace?: string): ActionContext {
-    const { signal: _, ...env } = this.env();
+  private ctx(s: AgentSession, signal: AbortSignal, taskTrace?: string, pluginId?: string): ActionContext {
+    const { signal: _, ...env } = this.env(pluginId);
     return { ...env, client: s.client, session: s, signal, taskTrace };
   }
 
@@ -548,7 +554,7 @@ export class Agent {
           break;
         case Op.Plugin:
           close = false;
-          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig, h.task_trace), signal, this.logger, s.packages);
+          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig, h.task_trace, h.plugin), signal, this.logger, s.packages);
           break;
         case Op.Logs:
           await serveLogs(conn, h, this.logPaths);

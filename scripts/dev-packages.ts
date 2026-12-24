@@ -36,6 +36,7 @@ const outputs = [
   'backend/hosts/common/extensions.ts',
   'backend/hosts/common/source-fixtures.ts',
   'backend/hosts/common/distributions.ts',
+  'backend/hosts/common/native-plugins.ts',
   'backend/hosts/common/workbench-sdk.ts',
   'backend/hosts/machine/workbench-sdk.ts',
   'renderer/src/plugin-host/packageOrder.gen.ts',

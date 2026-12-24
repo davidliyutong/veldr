@@ -1,4 +1,5 @@
 import type { PackageManifest } from '#shared/plugins/package.ts';
+import type { VerifiedPluginNative } from '#shared/plugins/native.ts';
 import type { BinaryPort, Method } from '../../../../packages/services/src/rpc.ts';
 import type { ActivationId } from '../../../../packages/hub-contract/src/plugins.ts';
 import type { Who, AuditFields } from '../../audit.ts';
@@ -53,6 +54,7 @@ export type ToExtension = {
     {
       key: string;
       manifest?: PackageManifest;
+      native?: VerifiedPluginNative;
       activation: ActivationId;
       hubId: string;
       offline: boolean;

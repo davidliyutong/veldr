@@ -73,6 +73,9 @@ export interface MachineEnv {
   readonly signal: AbortSignal;
   /** Shared leased upload store for resumable uploads on this node. */
   readonly uploads?: LeasedUploadStore;
+  /** Loads this plugin's SHA-256 verified native N-API addon for the current
+   * machine platform (same loader for built-in and packaged plugins). */
+  loadNativeAddon?<T = Record<string, unknown>>(): T;
 }
 
 /** What one action gets besides its params. */

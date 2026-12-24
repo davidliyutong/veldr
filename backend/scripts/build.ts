@@ -119,8 +119,9 @@ extra[iconFile] = gzipSync(await iconSource(), { level: 9 });
 const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
 const sums: string[] = [];
 if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
+const packNative = o.native ? { nativeDir: o.native, requireAllNative: true, requireNativeSums: true } : { nativeDir: null };
 for (const id of distributedIds) {
-  const bytes = await shippedArchive(id, signingKey);
+  const bytes = await shippedArchive(id, signingKey, packNative);
   extra[archiveName(id)] = bytes;
   if (o['plugins-out']) {
     const name = id + '.zip';

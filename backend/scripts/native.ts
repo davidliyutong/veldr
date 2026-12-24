@@ -7,17 +7,26 @@
 //                                           and, when built, dist/native
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { NativeTarget } from '#shared/plugins/manifest.ts';
+import { nativePlatformsFor, pluginNativeFile } from '#shared/plugins/native.ts';
 import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
 
-export type Helper = 'pty-holder' | 'termcore' | 'vt' | 'native' | 'gui-helper' | 'gpupick';
+export type CoreHelper = 'pty-holder' | 'termcore' | 'vt' | 'native' | 'gui-helper' | 'gpupick';
+export type Helper = CoreHelper | (string & {});
+
+export interface NativePluginEntry {
+  readonly id: string;
+  readonly rust: string;
+  readonly targets: readonly NativeTarget[];
+}
 
 const DARWIN_LINUX = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64'] as const;
 const LINUX = ['linux-amd64', 'linux-arm64'] as const;
 
-/** Each helper's platforms, as native/build.sh --print-matrix lists them. */
-export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
+/** Each core helper's platforms, as native/build.sh --print-matrix lists them. */
+export const NATIVE_PLATFORMS: Readonly<Record<CoreHelper, readonly string[]>> = {
   'pty-holder': [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   termcore: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   vt: ['wasm32-freestanding'],
@@ -26,7 +35,15 @@ export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
   gpupick: LINUX,
 };
 
-/** The file of a helper for a platform. */
+/** Reads declared plugin native crates from `spec/generated/registry.json`. */
+export function readNativePlugins(root = REPO): readonly NativePluginEntry[] {
+  const regPath = join(root, 'spec', 'generated', 'registry.json');
+  if (!existsSync(regPath)) return [];
+  const doc = JSON.parse(readFileSync(regPath, 'utf8')) as { nativePlugins?: NativePluginEntry[] };
+  return doc.nativePlugins ?? [];
+}
+
+/** The file of a helper (core or plugin native addon) for a platform. */
 export function nativeFile(helper: Helper, platform: string): string {
   switch (helper) {
     case 'vt':
@@ -39,6 +56,8 @@ export function nativeFile(helper: Helper, platform: string): string {
       return `gpupick-${platform}.so`;
     case 'native':
       return `native-${platform}.node`;
+    default:
+      return pluginNativeFile(helper, platform as Parameters<typeof pluginNativeFile>[1]);
   }
 }
 
@@ -48,9 +67,23 @@ export interface MatrixEntry {
   file: string;
 }
 
-export const NATIVE_MATRIX: readonly MatrixEntry[] = (Object.keys(NATIVE_PLATFORMS) as Helper[]).flatMap((helper) =>
-  NATIVE_PLATFORMS[helper].map((platform) => ({ helper, platform, file: nativeFile(helper, platform) })),
-);
+/** Full native helper matrix for `root`: core helpers plus every declared plugin
+ * native Rust addon from `spec/generated/registry.json`. */
+export function nativeMatrix(root = REPO): MatrixEntry[] {
+  const core: MatrixEntry[] = (Object.keys(NATIVE_PLATFORMS) as CoreHelper[]).flatMap((helper) =>
+    NATIVE_PLATFORMS[helper].map((platform) => ({ helper, platform, file: nativeFile(helper, platform) })),
+  );
+  const plugins: MatrixEntry[] = readNativePlugins(root).flatMap((p) =>
+    nativePlatformsFor(p.targets).map((platform) => ({
+      helper: p.id,
+      platform,
+      file: pluginNativeFile(p.id, platform),
+    })),
+  );
+  return [...core, ...plugins];
+}
+
+export const NATIVE_MATRIX: readonly MatrixEntry[] = nativeMatrix(REPO);
 
 /** Verify the staged bytes actually reached the compiled POSIX binary.
  * An input checksum alone cannot detect a missing compiler argument. */
@@ -101,9 +134,8 @@ export function toolchainPins(root = REPO): Record<string, string> {
   return out;
 }
 
-/** The third-party registry crates native/rust/Cargo.lock pins ("<name> <version>"). */
-export function rustRequirements(root = REPO): string[] {
-  const lock = readFileSync(join(root, 'native', 'rust', 'Cargo.lock'), 'utf8');
+function parseCargoLockRequirements(lockPath: string): string[] {
+  const lock = readFileSync(lockPath, 'utf8');
   const out: string[] = [];
   let name = '';
   let version = '';
@@ -127,6 +159,15 @@ export function rustRequirements(root = REPO): string[] {
     if (line.startsWith('source = "registry+')) isRegistry = true;
   }
   flush();
+  return out;
+}
+
+/** The third-party registry crates `native/rust/Cargo.lock` and every declared
+ * plugin native `Cargo.lock` pin ("<name> <version>"). */
+export function rustRequirements(root = REPO): string[] {
+  const locks = [join(root, 'native', 'rust', 'Cargo.lock'), ...readNativePlugins(root).map((p) => join(root, p.rust, 'Cargo.lock'))];
+  const out: string[] = [];
+  for (const lock of locks) out.push(...parseCargoLockRequirements(lock));
   return [...new Set(out)].sort();
 }
 
@@ -139,9 +180,12 @@ export function checkNative(root = REPO): string[] {
     if (k.includes('_SHA256_') && !hex64.test(v)) problems.push(`toolchains.env: ${k} is not a SHA-256`);
     if (k.includes('_URL_') && !/^https:\/\/[^\s"'\\]+$/.test(v)) problems.push(`toolchains.env: ${k} is not an https URL`);
   }
-  const rustLine = /^rust-version = "([^"]+)"$/m.exec(readFileSync(join(root, 'native', 'rust', 'Cargo.toml'), 'utf8'))?.[1];
-  if (rustLine !== pins.RUST_VERSION)
-    problems.push(`native/rust/Cargo.toml says rust-version = "${rustLine}", toolchains.env RUST_VERSION=${pins.RUST_VERSION}`);
+  const rustManifests = ['native/rust/Cargo.toml', ...readNativePlugins(root).map((p) => `${p.rust}/Cargo.toml`)];
+  for (const rel of rustManifests) {
+    const rustLine = /^rust-version = "([^"]+)"$/m.exec(readFileSync(join(root, rel), 'utf8'))?.[1];
+    if (rustLine !== pins.RUST_VERSION)
+      problems.push(`${rel} says rust-version = "${rustLine}", toolchains.env RUST_VERSION=${pins.RUST_VERSION}`);
+  }
   const cratesFile = join(root, 'licenses', 'native-rust', 'CRATES');
   if (!existsSync(cratesFile)) problems.push(`${cratesFile} is missing; run native/scripts/rust-notices.sh`);
   else {
@@ -163,7 +207,7 @@ export function checkNative(root = REPO): string[] {
       problems.push((e as Error).message);
       return problems;
     }
-    const known = new Set(NATIVE_MATRIX.map((e) => e.file));
+    const known = new Set(nativeMatrix(root).map((e) => e.file));
     for (const file of sums.keys()) {
       if (!known.has(file)) problems.push(`dist/native/SHA256SUMS lists ${file}, which no helper builds`);
       else if (existsSync(join(dir, file))) {

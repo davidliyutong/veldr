@@ -105,11 +105,15 @@ if [[ -n "$hits" ]]; then
   echo "$hits"
   fail=1
 fi
-# The helpers of native/ carry no product name: the hub's build and the
-# desktop packaging name them.
-hits=$(grep -rniE --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' --include='*.rs' --include='*.toml' "\b${slug}\b" native 2>/dev/null || true)
+# The helpers of native/ and plugin native crates carry no product name: the
+# hub's build and the desktop packaging name them.
+native_dirs=(native)
+for d in plugins/*/native; do
+  [[ -d "$d" ]] && native_dirs+=("$d")
+done
+hits=$(grep -rniE --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' --include='*.rs' --include='*.toml' "\b${slug}\b" "${native_dirs[@]}" 2>/dev/null || true)
 if [[ -n "$hits" ]]; then
-  echo "the product name in native/ (helpers carry none):"
+  echo "the product name in native/ or plugins/*/native (helpers carry none):"
   echo "$hits"
   fail=1
 fi

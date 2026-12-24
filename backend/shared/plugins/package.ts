@@ -3,6 +3,7 @@ import { z } from 'zod';
 import semver from 'semver';
 import { OPERATIONS } from './operations.ts';
 import { pluginId, pluginManifest, PLATFORMS, WHENS } from './manifest.ts';
+import { HUB_NATIVE_PLATFORMS, MAX_PLUGIN_NATIVE_BYTES, nativePlatformsFor, pluginNativeZipPath } from './native.ts';
 import { validCapabilities } from '../proto/hublink/hello.ts';
 
 // The API injected into plugins is versioned independently of the client
@@ -187,6 +188,8 @@ function check(m: Source, ctx: z.RefinementCtx) {
   if ((m.panel || m.shortcuts || m.ui) && !files.ui) reject('missing ui entry');
   if (m.machine && !files.machine) reject('missing machine entry');
   if (!!files.machine !== !!c.actions || (files.machine && !files.hub)) reject('machine actions require hub and machine entries');
+  if (m.native?.targets.includes('machine') && !files.machine) reject('native machine target requires machine entry');
+  if (m.native?.targets.includes('hub') && !files.hub) reject('native hub target requires hub entry');
   if (files.extension && !files.ui && !c.commands) reject('local extension requires commands or a ui entry');
   if (c.commands && !files.ui && !files.extension) reject('commands require a ui or extension entry');
   for (const ids of [c.commands?.map((command) => command.id), c.actions, c.capabilities])
@@ -200,6 +203,13 @@ function check(m: Source, ctx: z.RefinementCtx) {
     if (!key.startsWith(m.id + '.')) reject('contribution must start with ' + m.id + '.');
 }
 
+const nativePlatformSchema = z.enum(HUB_NATIVE_PLATFORMS);
+const nativeArtifactEntry = z.strictObject({
+  path: z.string().regex(/^native\/[a-z][a-z0-9]*-[a-z0-9-]+\.node$/),
+  integrity: z.string().regex(/^[0-9a-f]{64}$/),
+  size: z.int().positive().max(MAX_PLUGIN_NATIVE_BYTES),
+});
+
 export const sourceManifest = projectManifest.superRefine(check);
 export const packageManifest = projectManifest
   .omit({ defaultInstall: true })
@@ -208,6 +218,7 @@ export const packageManifest = projectManifest
     signingKey: z.string().length(60).optional(),
     imports: z.array(z.string().max(162)).max(512).optional(),
     integrity: z.partialRecord(side, z.string().regex(/^[0-9a-f]{64}$/)),
+    nativeArtifacts: z.partialRecord(nativePlatformSchema, nativeArtifactEntry).optional(),
   })
   .superRefine(check)
   .superRefine((m, ctx) => {
@@ -217,6 +228,25 @@ export const packageManifest = projectManifest
       const entry = m.entrypoints[part];
       if (!!entry !== !!m.integrity[part] || (entry && entry !== modulePath(part)))
         ctx.addIssue({ code: 'custom', message: 'invalid compiled entry: ' + part });
+    }
+    if (m.nativeArtifacts) {
+      if (!m.native) {
+        ctx.addIssue({ code: 'custom', message: 'nativeArtifacts requires a native declaration' });
+      } else {
+        const allowed = new Set<string>(nativePlatformsFor(m.native.targets));
+        const entries = Object.entries(m.nativeArtifacts);
+        if (!entries.length) {
+          ctx.addIssue({ code: 'custom', message: 'nativeArtifacts must not be empty' });
+        }
+        for (const [plat, info] of entries) {
+          if (!info) continue;
+          if (!allowed.has(plat)) {
+            ctx.addIssue({ code: 'custom', message: 'unsupported native artifact platform: ' + plat });
+          } else if (info.path !== pluginNativeZipPath(m.id, plat as (typeof HUB_NATIVE_PLATFORMS)[number])) {
+            ctx.addIssue({ code: 'custom', message: 'invalid native artifact path: ' + info.path });
+          }
+        }
+      }
     }
   });
 export type PackageManifest = z.output<typeof packageManifest>;

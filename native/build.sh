@@ -41,6 +41,48 @@ RUST_TARGETS=(
   windows-amd64:x86_64-pc-windows-gnu:x86_64-windows-gnu
 )
 
+PYTHON=${PYTHON:-python3}
+command -v "$PYTHON" >/dev/null 2>&1 || PYTHON=python
+
+# Discovers declared plugin native Rust crates from spec/generated/registry.json.
+# Emits "<id> <rust_dir> <targets_csv>" lines (zero hardcoded plugin lists).
+list_plugin_natives() {
+  local reg="$root/spec/generated/registry.json"
+  [[ -f "$reg" ]] || return 0
+  "$PYTHON" - "$reg" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+for item in doc.get("nativePlugins") or []:
+    print(f"{item['id']} {item['rust']} {','.join(item['targets'])}")
+PY
+}
+
+plugin_native_field() { # id field(rust|targets)
+  local want=$1 field=$2 id rust targets
+  while read -r id rust targets; do
+    [[ -z "$id" ]] && continue
+    if [[ "$id" == "$want" ]]; then
+      if [[ "$field" == "rust" ]]; then echo "$rust"; else echo "$targets"; fi
+      return 0
+    fi
+  done < <(list_plugin_natives)
+  return 1
+}
+
+is_plugin_native() { # name
+  plugin_native_field "$1" rust >/dev/null 2>&1
+}
+
+all_helpers() {
+  local h id _rest
+  for h in "${HELPERS[@]}"; do echo "$h"; done
+  while read -r id _rest; do
+    [[ -z "$id" ]] && continue
+    echo "$id"
+  done < <(list_plugin_natives)
+}
+
 file_of() { # helper platform
   case "$1" in
     pty-holder) echo "pty-holder-$2" ;;
@@ -49,23 +91,46 @@ file_of() { # helper platform
     gui-helper) echo "gui-helper-$2" ;;
     gpupick) echo "gpupick-$2.so" ;;
     native) echo "native-$2.node" ;;
+    *)
+      if is_plugin_native "$1"; then
+        echo "$1-$2.node"
+      else
+        echo "native/build.sh: unknown helper $1" >&2; exit 2
+      fi
+      ;;
   esac
 }
 
 platforms_of() {
+  local targets t p
   case "$1" in
     pty-holder | termcore) for t in "${PTY_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
     vt) echo "wasm32-freestanding" ;;
     gui-helper | gpupick) printf '%s\n' "${LINUX_TARGETS[@]}" ;;
     native) for t in "${RUST_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
-    *) echo "native/build.sh: unknown helper $1" >&2; exit 2 ;;
+    *)
+      if targets=$(plugin_native_field "$1" targets); then
+        for t in "${RUST_TARGETS[@]}"; do
+          p=${t%%:*}
+          if [[ ",$targets," == *",hub,"* ]]; then
+            echo "$p"
+          elif [[ "$p" != windows-* ]]; then
+            echo "$p"
+          fi
+        done
+      else
+        echo "native/build.sh: unknown helper $1" >&2; exit 2
+      fi
+      ;;
   esac
 }
 
 print_matrix() {
-  for h in "${HELPERS[@]}"; do
+  local h p
+  while read -r h; do
+    [[ -z "$h" ]] && continue
     while read -r p; do echo "$h $p $(file_of "$h" "$p")"; done < <(platforms_of "$h")
-  done
+  done < <(all_helpers)
 }
 
 toolchains_dir() { echo "${NATIVE_TOOLCHAINS:-$root/.toolchains}"; }
@@ -138,8 +203,31 @@ rust_target_info() { # platform -> "<triple>:<zig_target>"
   return 1
 }
 
-build_native_target() { # platform rust_triple zig_target dest
-  local platform=$1 triple=$2 zig_target=$3 dest=$4
+rust_cdylib_info() { # manifest_path -> "<pkg_name> <lib_stem>"
+  local manifest=$1 tmp
+  tmp=$(mktemp)
+  cargo metadata --no-deps --locked --manifest-path "$manifest" --format-version 1 > "$tmp"
+  "$PYTHON" - "$tmp" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+for pkg in meta.get("packages", []):
+    for tgt in pkg.get("targets", []):
+        if "cdylib" in (tgt.get("crate_types") or []):
+            name = pkg["name"]
+            stem = tgt["name"].replace("-", "_")
+            print(f"{name} {stem}")
+            sys.exit(0)
+sys.stderr.write("native/build.sh: no cdylib target found in Cargo.toml\n")
+sys.exit(1)
+PY
+  local rc=$?
+  rm -f "$tmp"
+  return $rc
+}
+
+build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_triple zig_target dest
+  local manifest=$1 pkg=$2 lib_stem=$3 install_name=$4 platform=$5 triple=$6 zig_target=$7 dest=$8
   local zig_bin sysroot linker_dir linker_script
   zig_bin=$(command -v zig)
   sysroot=$(rustc --print sysroot)
@@ -239,6 +327,7 @@ build_native_target() { # platform rust_triple zig_target dest
     export PATH="$linker_dir:$PATH"
     export RUSTC_WRAPPER="$here/scripts/rustc-repro.sh"
     export RUST_LD64_LLD="$rust_ld64_lld"
+    export RUST_DYLIB_INSTALL_NAME="$install_name"
     export "CARGO_TARGET_${host_upper}_LINKER=$host_linker"
     export "CC_${host_lower}=$host_linker"
     export "AR_${host_lower}=$ar_script"
@@ -254,21 +343,25 @@ build_native_target() { # platform rust_triple zig_target dest
       export "${extra_env[@]}"
     fi
     cargo build \
-      --manifest-path "$here/rust/Cargo.toml" \
+      --manifest-path "$manifest" \
       --locked \
       --release \
-      -p native-addon \
+      -p "$pkg" \
       --target "$triple" \
       --config "target.${triple}.rustflags=${rustflags_toml}"
   )
 
   local artifact
   case "$platform" in
-    darwin-*) artifact="$CARGO_TARGET_DIR/$triple/release/libnative_addon.dylib" ;;
-    linux-*) artifact="$CARGO_TARGET_DIR/$triple/release/libnative_addon.so" ;;
-    windows-*) artifact="$CARGO_TARGET_DIR/$triple/release/native_addon.dll" ;;
+    darwin-*) artifact="$CARGO_TARGET_DIR/$triple/release/lib${lib_stem}.dylib" ;;
+    linux-*) artifact="$CARGO_TARGET_DIR/$triple/release/lib${lib_stem}.so" ;;
+    windows-*) artifact="$CARGO_TARGET_DIR/$triple/release/${lib_stem}.dll" ;;
   esac
   install -m 0755 "$artifact" "$dest"
+}
+
+build_native_target() { # platform rust_triple zig_target dest
+  build_rust_cdylib_target "$here/rust/Cargo.toml" native-addon native_addon "@rpath/native.node" "$1" "$2" "$3" "$4"
 }
 
 build_native_all() { # destdir
@@ -281,6 +374,23 @@ build_native_all() { # destdir
     echo "    native ($platform / $triple)" >&2
     build_native_target "$platform" "$triple" "$zig_target" "$dest/$(file_of native "$platform")"
   done
+}
+
+build_plugin_native_all() { # id destdir
+  local id=$1 dest=$2 rust_dir manifest info pkg lib_stem platform rest triple zig_target
+  rust_dir=$(plugin_native_field "$id" rust)
+  manifest="$root/$rust_dir/Cargo.toml"
+  info=$(rust_cdylib_info "$manifest")
+  pkg=${info%% *}
+  lib_stem=${info#* }
+  while read -r platform; do
+    [[ -z "$platform" ]] && continue
+    rest=$(rust_target_info "$platform")
+    triple=${rest%%:*}
+    zig_target=${rest#*:}
+    echo "    $id ($platform / $triple)" >&2
+    build_rust_cdylib_target "$manifest" "$pkg" "$lib_stem" "@rpath/${id}.node" "$platform" "$triple" "$zig_target" "$dest/$(file_of "$id" "$platform")"
+  done < <(platforms_of "$id")
 }
 
 build_termcore_zig() { # only(pty-holder|termcore|all) destdir
@@ -355,8 +465,12 @@ write_sums() {
 }
 
 release() {
-  local helpers=("$@")
-  [[ ${#helpers[@]} -eq 0 ]] && helpers=("${HELPERS[@]}")
+  local helpers=("$@") h
+  if [[ ${#helpers[@]} -eq 0 ]]; then
+    while read -r h; do
+      [[ -n "$h" ]] && helpers+=("$h")
+    done < <(all_helpers)
+  fi
   mkdir -p "$out"
   local need_zig=0 need_rust=0 has_holder=0 has_core=0
   for h in "${helpers[@]}"; do
@@ -365,7 +479,8 @@ release() {
       native) need_zig=1; need_rust=1 ;;
       pty-holder) need_zig=1; has_holder=1 ;;
       termcore) need_zig=1; has_core=1 ;;
-      *) need_zig=1 ;;
+      vt | gui-helper | gpupick) need_zig=1 ;;
+      *) need_zig=1; need_rust=1 ;;
     esac
   done
   ((need_zig)) && use_zig
@@ -403,6 +518,10 @@ release() {
         echo "==> $h" >&2
         build_native_all "$out"
         ;;
+      *)
+        echo "==> $h (plugin native)" >&2
+        build_plugin_native_all "$h" "$out"
+        ;;
     esac
   done
   write_sums "${helpers[@]}"
@@ -435,25 +554,41 @@ host() { # helper out
       ;;
     native)
       use_zig
-      local platform entry p rest triple="" zig_target=""
+      local platform rest triple zig_target
       platform=$(host_native_platform)
-      for entry in "${RUST_TARGETS[@]}"; do
-        p=${entry%%:*}
-        if [[ "$p" == "$platform" ]]; then
-          rest=${entry#*:}
-          triple=${rest%%:*}
-          zig_target=${rest#*:}
-          break
-        fi
-      done
-      if [[ -z "$triple" ]]; then
-        echo "native/build.sh: unsupported host platform for native: $platform" >&2
-        exit 1
-      fi
+      rest=$(rust_target_info "$platform")
+      triple=${rest%%:*}
+      zig_target=${rest#*:}
       use_rust "$triple"
       build_native_target "$platform" "$triple" "$zig_target" "$dest"
       ;;
-    *) echo "native/build.sh: $h has no host build; use release" >&2; exit 2 ;;
+    *)
+      if is_plugin_native "$h"; then
+        use_zig
+        local platform supported=0 p rest triple zig_target rust_dir manifest info pkg lib_stem
+        platform=$(host_native_platform)
+        while read -r p; do
+          [[ "$p" == "$platform" ]] && supported=1
+        done < <(platforms_of "$h")
+        if ((supported == 0)); then
+          echo "native/build.sh: plugin $h does not target host platform $platform" >&2
+          exit 1
+        fi
+        rest=$(rust_target_info "$platform")
+        triple=${rest%%:*}
+        zig_target=${rest#*:}
+        use_rust "$triple"
+        rust_dir=$(plugin_native_field "$h" rust)
+        manifest="$root/$rust_dir/Cargo.toml"
+        info=$(rust_cdylib_info "$manifest")
+        pkg=${info%% *}
+        lib_stem=${info#* }
+        build_rust_cdylib_target "$manifest" "$pkg" "$lib_stem" "@rpath/${h}.node" "$platform" "$triple" "$zig_target" "$dest"
+      else
+        echo "native/build.sh: $h has no host build; use release" >&2
+        exit 2
+      fi
+      ;;
   esac
 }
 
@@ -483,6 +618,14 @@ run_tests() {
   (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$here/rust" && cargo clippy --locked --workspace --all-targets -- -D warnings)
   echo "==> cargo test" >&2
   (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$here/rust" && cargo test --locked --workspace)
+  local pid prust _ptargets
+  while read -r pid prust _ptargets; do
+    [[ -z "$pid" ]] && continue
+    echo "==> plugin native ($pid): cargo fmt --check / clippy / test" >&2
+    (cd "$root/$prust" && cargo fmt --check)
+    (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$root/$prust" && cargo clippy --locked --all-targets -- -D warnings)
+    (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$root/$prust" && cargo test --locked)
+  done < <(list_plugin_natives)
   echo "==> cross-build pty-holder + termcore (6 POSIX targets)" >&2
   tmp=$(mktemp -d)
   build_termcore_zig all "$tmp"

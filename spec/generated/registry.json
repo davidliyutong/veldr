@@ -2043,6 +2043,15 @@
       }
     ]
   },
+  "nativePlugins": [
+    {
+      "id": "search",
+      "rust": "plugins/search/native",
+      "targets": [
+        "machine"
+      ]
+    }
+  ],
   "sections": {
     "ai": {
       "domain": "ai",

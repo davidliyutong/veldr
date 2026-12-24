@@ -3,8 +3,7 @@
 
 export const en = {
   'settings.plugins.search.enabled': 'Project Search',
-  'settings.plugins.search.enabled.desc':
-    'A Search panel that finds text in the files of a folder on the machines (ripgrep when there is one).',
+  'settings.plugins.search.enabled.desc': 'A Search panel that finds text in the files of a folder on the machines.',
   'command.view.panel.search': 'Show Search',
   'settings.section.search': 'Search',
   'settings.search.respectIgnoreFiles': 'Respect ignore files',
@@ -37,6 +36,8 @@ export const en = {
   'search.hint': 'Type to search the files below the folder. Folders such as .git and node_modules are skipped.',
   'search.hint.noIgnore':
     'Type to search all files below the folder, including .gitignore ignored files and node_modules (.git and other VCS folders stay skipped).',
+  'search.engine.native': 'native search (respects .gitignore)',
+  'search.engine.native.noIgnore': 'native search (including ignored files)',
   'search.engine.rg': 'ripgrep (respects .gitignore)',
   'search.engine.rg.noIgnore': 'ripgrep (including ignored files)',
   'search.engine.builtin': 'built-in search (no ripgrep on the machine): files up to 1 MiB, the top-level .gitignore',
