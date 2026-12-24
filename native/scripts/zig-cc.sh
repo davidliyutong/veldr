@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Reproducible Zig C-compiler linker wrapper for Rust cross-compilation.
+#
+#   zig-cc.sh <zig-target> [linker-args...]
+#
+# Translates rustc linker invocations onto the pinned `zig cc -target <target>`
+# so every target links against pinned libc/sysroot headers without host SDKs:
+#   - macOS: pins `macos.12.0` and drops conflicting `-arch` / `-mmacosx-version-min`
+#   - Linux glibc: links against Zig's `glibc 2.17` target
+#   - Linux musl: dynamic `cdylib` against `libc.musl-*.so.1`
+#   - Windows GNU: strips `-lnode` (emitted by `napi`'s build.rs even when
+#     `dyn-symbols` resolves Node-API symbols dynamically from the host process)
+#     and sets `--no-insert-timestamp` for reproducible PE COFF headers.
+set -euo pipefail
+
+target=${1:?usage: zig-cc.sh <zig-target> [args...]}
+shift
+
+zig=${ZIG_BIN:-zig}
+export SOURCE_DATE_EPOCH=0
+args=(-target "$target")
+extra=()
+
+case "$target" in
+  *-macos*)
+    is_dylib=0
+    for arg in "$@"; do
+      if [[ "$arg" == "-dynamiclib" ]]; then
+        is_dylib=1
+        break
+      fi
+    done
+
+    # For Mach-O cdylibs (`.node` addons), link with rustc's bundled `ld64.lld`
+    # against Zig's pinned `libSystem.tbd`. Unlike `zig cc`'s Mach-O linker,
+    # `ld64.lld` honors `-exported_symbols_list`, strips internal Rust symbols
+    # (`-S -x`), and computes `LC_UUID` purely from output bytes so macOS and
+    # Linux hosts produce byte-for-byte identical binaries.
+    if ((is_dylib)) && [[ -n "${RUST_LD64_LLD:-}" && -x "${RUST_LD64_LLD}" ]]; then
+      zig_dir=$(cd "$(dirname "$zig")" && pwd)
+      tbd="$zig_dir/lib/libc/darwin/libSystem.tbd"
+      case "$target" in
+        aarch64-macos*) mach_arch=arm64 ;;
+        x86_64-macos*) mach_arch=x86_64 ;;
+        *) echo "zig-cc.sh: unsupported macos target $target" >&2; exit 2 ;;
+      esac
+      lld_args=(
+        -arch "$mach_arch"
+        -platform_version macos 12.0 26.6
+        -dylib
+        -install_name @rpath/native.node
+        -S -x
+        -adhoc_codesign
+      )
+      skip_next=0
+      for arg in "$@"; do
+        if ((skip_next)); then
+          skip_next=0
+          continue
+        fi
+        case "$arg" in
+          -arch | -isysroot | -syslibroot)
+            skip_next=1
+            ;;
+          -dynamiclib | -nodefaultlibs | -m64 | -mmacosx-version-min=* | -liconv | -lSystem | -lc | -lm | -Wl)
+            ;;
+          -Wl,-macosx_version_min,* | -Wl,-syslibroot,*)
+            ;;
+          -Wl,*)
+            IFS=',' read -ra wl_parts <<< "${arg#-Wl,}"
+            lld_args+=("${wl_parts[@]}")
+            ;;
+          *)
+            lld_args+=("$arg")
+            ;;
+        esac
+      done
+      lld_args+=("$tbd")
+      exec "$RUST_LD64_LLD" "${lld_args[@]}"
+    fi
+
+    skip_next=0
+    for arg in "$@"; do
+      if ((skip_next)); then
+        skip_next=0
+        continue
+      fi
+      case "$arg" in
+        -arch | -isysroot | -syslibroot)
+          skip_next=1
+          ;;
+        -mmacosx-version-min=* | -m64 | -Wl,-macosx_version_min,* | -Wl,-syslibroot,* | -liconv | -Wl)
+          ;;
+        *)
+          args+=("$arg")
+          ;;
+      esac
+    done
+    ;;
+  *-windows-gnu*)
+    # Strip `-lnode` (from napi's build.rs) so the PE import table never binds
+    # to `node.dll`/`libnode.dll`/`node.exe`; napi-sys loads symbols dynamically
+    # from the current host executable (`bun.exe`, `node.exe`, `electron.exe`).
+    skip_next=0
+    tmp_rsp=()
+    cleanup() {
+      if ((${#tmp_rsp[@]} > 0)); then
+        rm -f "${tmp_rsp[@]}"
+      fi
+    }
+    trap cleanup EXIT
+    for arg in "$@"; do
+      if ((skip_next)); then
+        skip_next=0
+        continue
+      fi
+      case "$arg" in
+        -lnode | -Wl,-lnode | -l:libnode.dll | -l:libnode.dll.a | -Wl,-Bdynamic | -Wl,--disable-auto-image-base | -nodefaultlibs | -l:libpthread.a | -lmsvcrt | -lgcc | -lmingwex | -lmingw32)
+          ;;
+        -lgcc_eh)
+          # Zig ships LLVM libunwind (with Windows SEH _GCC_specific_handler)
+          # instead of GCC's libgcc_eh.
+          args+=(-lunwind)
+          ;;
+        -lsynchronization)
+          # Zig's mingw-w64 ships the WaitOnAddress/WakeByAddress imports in
+          # api-ms-win-core-synch-l1-2-0 rather than a monolithic synchronization.a.
+          args+=(-lapi-ms-win-core-synch-l1-2-0)
+          ;;
+        -Wl,*.def)
+          # zig cc takes .def export files as direct inputs rather than via -Wl,.
+          args+=("${arg#-Wl,}")
+          ;;
+        @*)
+          rsp=${arg#@}
+          if [[ -f "$rsp" ]]; then
+            filtered=$(mktemp)
+            tmp_rsp+=("$filtered")
+            grep -vE '^"?(-lnode|-Wl,-lnode|-l:libnode\.dll(\.a)?|-Wl,-Bdynamic|-Wl,--disable-auto-image-base|-nodefaultlibs|-l:libpthread\.a|-lmsvcrt|-lgcc|-lmingwex|-lmingw32)"?$' "$rsp" \
+              | sed -E 's/^("-Wl,)(.*\.def")$/"\2/; s/^-Wl,(.*\.def)$/\1/; s/^("?)-lsynchronization("?)$/\1-lapi-ms-win-core-synch-l1-2-0\2/; s/^("?)-lgcc_eh("?)$/\1-lunwind\2/' > "$filtered" || true
+            args+=("@$filtered")
+          else
+            args+=("$arg")
+          fi
+          ;;
+        *)
+          args+=("$arg")
+          ;;
+      esac
+    done
+    exec "$zig" cc "${args[@]}" "${extra[@]}"
+    ;;
+  *)
+    args+=("$@")
+    ;;
+esac
+
+exec "$zig" cc "${args[@]}" "${extra[@]}"

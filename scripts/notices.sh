@@ -30,7 +30,7 @@ trap 'rm -f "$tmp"' EXIT
   echo "Each executable for Linux and macOS embeds the unmodified herdr-core executable of its platform (https://github.com/herdrdev/herdr-core, Apache-2.0); release archives carry its license and dependency notices in licenses/herdr-core/."
   echo "The machine side carries herdr's agent detection rules (herdr v0.9.5, https://github.com/herdrdev/herdr, Apache-2.0), unchanged; see licenses/herdr-detect/."
   echo "The hub also embeds a video encoder for Linux machines (https://github.com/davidliyutong/veldr-encoder), built from FFmpeg (LGPL-2.1-or-later), libvpx, libva, libdrm and nv-codec-headers; see licenses/encoder/ for their licenses and sources."
-  echo "The helpers built from native/ in this repository go with it: pty-holder and termcore (each machine's standalone terminal core and per-terminal PTY owners, built with Zig), gpupick and the GUI helper (Linux machines; the GUI helper is a static executable built with Zig that includes parts of Zig's standard library, MIT, and Go's image/jpeg encoder ported, BSD-3-Clause, both below), and the QUIC and WebRTC transport helpers, built with Go (its runtime and standard library, BSD-3-Clause, below) and the modules listed after it."
+  echo "The helpers built from native/ in this repository go with it: pty-holder and termcore (each machine's standalone terminal core and per-terminal PTY owners, built with Zig), gpupick and the GUI helper (Linux machines; the GUI helper is a static executable built with Zig that includes parts of Zig's standard library, MIT, and Go's image/jpeg encoder ported, BSD-3-Clause, both below), the QUIC and WebRTC transport helpers built with Go (its runtime and standard library, BSD-3-Clause, below) and the Go modules listed after it, and the Rust N-API native addon (built with Rust, MIT OR Apache-2.0, below, and the crates listed after it)."
   echo
   echo "## LiteLLM model pricing data (downloaded at runtime)"
   echo
@@ -72,6 +72,27 @@ trap 'rm -f "$tmp"' EXIT
       echo
     done
   done < licenses/native-go/MODULES
+  echo "## Rust standard library (in the native N-API addon)"
+  echo
+  for f in licenses/rust/LICENSE-MIT licenses/rust/LICENSE-APACHE; do
+    echo '```text'
+    cat "$f"
+    echo '```'
+    echo
+  done
+  echo "## Rust crates of the native N-API addon"
+  echo
+  while read -r name version; do
+    [[ -z "$name" ]] && continue
+    echo "### $name $version"
+    echo
+    for f in licenses/native-rust/"$name-$version"/*; do
+      echo '```text'
+      cat "$f"
+      echo '```'
+      echo
+    done
+  done < licenses/native-rust/CRATES
   (cd backend && bun scripts/notices.ts)
 } > "$tmp"
 

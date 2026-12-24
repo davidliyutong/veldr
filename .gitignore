@@ -42,3 +42,4 @@ wrangler.local.jsonc
 /.toolchains/
 .zig-cache/
 zig-pkg/
+/native/rust/target/

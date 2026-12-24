@@ -6,7 +6,16 @@ import { extended } from '../shared/testdata/extended.ts';
 import { MACHINE_KEYS, keyOfTarget } from '../kernel/machines/transport/builds.ts';
 import { compileTarget } from './targets.ts';
 import { createTestRepo } from './test-repo.ts';
-import { missingEmbeddedHelper, NATIVE_PLATFORMS, goRequirements, NATIVE_MATRIX, readNativeSums, REPO, verified } from './native.ts';
+import {
+  missingEmbeddedHelper,
+  NATIVE_PLATFORMS,
+  goRequirements,
+  rustRequirements,
+  NATIVE_MATRIX,
+  readNativeSums,
+  REPO,
+  verified,
+} from './native.ts';
 
 describe('native helpers', () => {
   extended('the matrix is the one native/build.sh builds', () => {
@@ -47,6 +56,13 @@ describe('native helpers', () => {
     const reqs = goRequirements();
     expect(reqs.some((r) => r.startsWith('github.com/quic-go/quic-go '))).toBe(true);
     expect(reqs.some((r) => r.startsWith('github.com/pion/webrtc/v4 '))).toBe(true);
+  });
+
+  test('native Rust addon targets cover all 6 POSIX machine targets plus windows-amd64', () => {
+    expect([...NATIVE_PLATFORMS.native].sort()).toEqual([...MACHINE_KEYS, 'windows-amd64'].sort());
+    const reqs = rustRequirements();
+    expect(reqs.some((r) => r.startsWith('napi '))).toBe(true);
+    expect(reqs.some((r) => r.startsWith('napi-sys '))).toBe(true);
   });
 
   test('verified refuses files SHA256SUMS does not record', () => {
