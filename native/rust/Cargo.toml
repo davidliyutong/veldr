@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/native-addon",
+    "crates/net-quic",
+    "crates/net-yamux",
+    "crates/net-splice",
 ]
 
 [workspace.package]
