@@ -18,7 +18,7 @@ The hub owns installation records. The workspace Extension Host opens one SQLite
 
 ### Off the event loop
 
-Keep synchronous `node:sqlite` work off the event loop for the hub and machine state databases. Pairing registration is a bounded synchronous operation. Store the device and consume its pending request in one durable transaction. Only publish the key for handshakes after commit.
+Keep synchronous `node:sqlite` work off the event loop for the hub and machine state databases. Built-in hub stores that already share `hub-<host>.db` share one fault-domain `StateWorkerPool` with per-slot backpressure and priority scheduling so bulk cache writes cannot starve vault access-log writes, while plugins with independent databases and one-shot maintenance tasks keep separate workers for fault isolation. Pairing registration is a bounded synchronous operation. Store the device and consume its pending request in one durable transaction. Only publish the key for handshakes after commit.
 
 ### Write-ahead log, durable where it matters
 

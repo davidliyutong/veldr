@@ -17,5 +17,6 @@ export function operations({ path }: ProvidersWorkerData) {
     put: (_signal: AbortSignal, provider: string, models: ModelInfo[], fetchedAt: number, source: string) =>
       store.put(provider, models, fetchedAt, source),
     delete: (_signal: AbortSignal, provider: string) => store.delete(provider),
+    dispose: () => store.close(),
   };
 }

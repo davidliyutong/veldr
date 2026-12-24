@@ -1,9 +1,13 @@
-import { hubWorker } from '../../../backend/plugin-api/worker.ts';
-import { StateWorker } from '../../../backend/plugin-api/worker.ts';
+import { hubWorker, StateWorker, type StateWorkerClient, type StateWorkerPool } from '../../../backend/plugin-api/worker.ts';
 import type { AccessLogWorkerData, operations } from './state-worker.ts';
 import { AccessLog, Result, type Access, type AccessLogOptions } from './accesslog.ts';
 
-type Worker = StateWorker<ReturnType<typeof operations>>;
+type Worker = StateWorkerClient<ReturnType<typeof operations>>;
+
+export interface WorkerAccessLogOptions extends AccessLogOptions {
+  /** Shared hub-db state worker pool (priority: high so audit writes are never starved). */
+  pool?: StateWorkerPool;
+}
 
 /** The persisted log runs on the hub's worker, including durable releases. */
 export class WorkerAccessLog {
@@ -11,11 +15,15 @@ export class WorkerAccessLog {
   private readonly memory?: AccessLog;
   private readonly options: AccessLogOptions;
 
-  constructor(options: AccessLogOptions) {
+  constructor(options: WorkerAccessLogOptions) {
     this.options = options;
-    const { logger, ...opts } = options;
-    if (opts.db) this.worker = new StateWorker(() => hubWorker<AccessLogWorkerData>({ kind: 'vault', options: opts }), logger);
-    else this.memory = new AccessLog(options);
+    const { logger, pool, ...opts } = options;
+    if (opts.db) {
+      const data: AccessLogWorkerData = { kind: 'vault', options: opts };
+      this.worker = pool?.ownsDomain(opts.db)
+        ? pool.open<ReturnType<typeof operations>>(data, { name: 'vault', priority: 'high', onLog: logger })
+        : new StateWorker(() => hubWorker<AccessLogWorkerData>(data), logger);
+    } else this.memory = new AccessLog(options);
   }
 
   async add(rec: Omit<Access, 'id'>, coalesce: boolean, durable: boolean): Promise<{ kept: Access; ok: boolean }> {

@@ -22,6 +22,8 @@ import { restartRequest } from '../../../packages/hub-contract/src/plugins.ts';
 import { payloads as payloadsOf } from '#kernel/payloads.ts';
 import { rig } from '../../../plugins/terminals/tests/fixtures/testing.ts';
 import { composeHub, phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
+import type { StateWorkerPool } from '#shared/lib/state-worker-pool.ts';
+import { hubDBBeside } from '#shared/store/hubdb.ts';
 
 describe('selectSpecs', () => {
   const ssh = (id: string, label = id, target = id): Spec => ({ id, label, kind: 'ssh', target, enabled: true });
@@ -302,6 +304,47 @@ test('composeHub prunes aged unreferenced staged temp files on startup', async (
     expect(fs.existsSync(oldStaged)).toBe(false);
     expect(fs.existsSync(freshStaged)).toBe(true);
     expect(logs.some((m) => m.includes('.ai-credentials.json-0123456789ab'))).toBe(true);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+  }
+});
+
+test('composeHub creates a hub-db StateWorkerPool for built-in stores and closes it on shutdown', async () => {
+  const home = tempDir('compose-pool-');
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  try {
+    let observedPool: StateWorkerPool | undefined;
+    const probe = defineHubPlugin({ id: 'probe', order: 1, hub: {} }, { id: 'probe', routes: [] }, (ctx) => {
+      observedPool = ctx.host.stateWorkerPool;
+    });
+    const composed = composeHub({
+      nodeInstance: 'dev',
+      catalog: [probe],
+      payloads: payloadsOf({ files: { get: async () => null } }),
+      controlDir: '',
+      localMachineOnly: true,
+      only: ['__none__'],
+      guard: new Guard(),
+      audit: memoryAudit().audit,
+      maintenanceDelayMs: 60_000,
+      logger: discard,
+    });
+    await composed.hub.ready;
+    expect(observedPool).toBeDefined();
+    const expectedDb = hubDBBeside(settingsPath(home, 'dev'), 'settings');
+    expect(observedPool!.ownsDomain(expectedDb)).toBe(true);
+    expect(observedPool!.ownsDomain(join(home, 'other-plugin.db'))).toBe(false);
+
+    const ac = new AbortController();
+    ac.abort();
+    await composed.run(ac.signal);
+    expect(() => observedPool!.open({ kind: 'providers', path: expectedDb })).toThrow('closed');
   } finally {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;

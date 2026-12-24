@@ -460,6 +460,7 @@ export class AiStore implements AiPersistence {
   private readonly ttlMs: number;
   private readonly readOnly: boolean;
   private newerTold = false;
+  private closed = false;
 
   constructor(file: string, log: (line: string) => void, limits: AiStoreLimits = {}) {
     this.file = file;
@@ -470,7 +471,7 @@ export class AiStore implements AiPersistence {
   }
 
   private use<T>(fn: (db: DB, writable: boolean) => T): T | undefined {
-    if (!this.file || this.readOnly) return undefined;
+    if (!this.file || this.readOnly || this.closed) return undefined;
     let db: DB | undefined;
     try {
       const feature = openSharedFeature(this.file, FEATURE, MIGRATIONS);
@@ -496,6 +497,7 @@ export class AiStore implements AiPersistence {
    * DB failures or read-only/newer schemas into a 200 OK no-op. */
   private useStrict<T>(fn: (db: DB) => T): T {
     if (this.readOnly) throw new Fail('read_only', 403, 'AI database is read-only');
+    if (this.closed) throw new Fail('io', 500, 'AI database is closed');
     if (!this.file) throw new Fail('io', 500, 'AI database path is not configured');
     let db: DB | undefined;
     try {
@@ -521,7 +523,7 @@ export class AiStore implements AiPersistence {
   /** Opens an existing database purely read-only (PRAGMA query_only = 1),
    * never creating the file, running migrations, or touching metadata. */
   private useReadOnly<T>(fn: (db: ReadOnlyDB) => T): T | undefined {
-    if (!this.file || !exists(this.file)) return undefined;
+    if (!this.file || this.closed || !exists(this.file)) return undefined;
     let sqlite: DatabaseSync | undefined;
     try {
       if (!lstatSync(this.file).isFile()) return undefined;
@@ -927,6 +929,10 @@ export class AiStore implements AiPersistence {
       }
       return removed;
     });
+  }
+
+  dispose(): void {
+    this.closed = true;
   }
 }
 

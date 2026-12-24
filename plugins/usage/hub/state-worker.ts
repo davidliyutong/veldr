@@ -17,5 +17,6 @@ export function operations({ path }: UsageWorkerData) {
     saveMachineCost: (_signal: AbortSignal, key: string, machine: string, entry: unknown, evicted: readonly string[]) =>
       store.saveMachineCost(key, machine, entry, evicted),
     deleteMachineCosts: (_signal: AbortSignal, machine: string) => store.deleteMachineCosts(machine),
+    dispose: () => store.close(),
   };
 }

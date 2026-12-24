@@ -37,6 +37,7 @@ import { hubDBBeside, hubDBName } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
+import { StateWorkerPool } from '#shared/lib/state-worker-pool.ts';
 import type { maintenance } from './hub-state-worker.ts';
 import { lockHub } from '#kernel/config/hublock.ts';
 import { besideSettings, settingsPath } from '#kernel/config/paths.ts';
@@ -382,6 +383,7 @@ export function composeHub(o: ComposeOptions): Composed {
   const lock = settingsFile ? lockHub(settingsFile) : undefined;
   let stopSettingsPush: (() => void) | undefined;
   let stopNotifications: (() => void) | undefined;
+  let ownHubDbPool: StateWorkerPool | undefined;
   try {
     if (settingsFile) {
       reportAdoption(settingsFile, logger);
@@ -502,6 +504,15 @@ export function composeHub(o: ComposeOptions): Composed {
     const catalog = o.catalog;
     const packages = base && o.checkModule ? new PluginPackages(base, catalog, o.checkModule, o.distributions) : undefined;
     let closePackages: (() => Promise<void>) | undefined;
+    const hubDbPath = settingsFile ? hubDBBeside(settingsFile, 'settings') : '';
+    if (!o.inputs?.stateWorkerPool && hubDbPath) {
+      ownHubDbPool = new StateWorkerPool({
+        domain: hubDbPath,
+        openWorker: () => hubWorker({ kind: 'pool' }),
+        onLog: logger,
+      });
+    }
+    const stateWorkerPool = o.inputs?.stateWorkerPool ?? ownHubDbPool;
     const hub = createHub({
       hubId: identity.hubId,
       guard: o.guard,
@@ -529,7 +540,16 @@ export function composeHub(o: ComposeOptions): Composed {
               report(error);
             }
           },
-      host: { offline: payloads.offline, controlDir, hubSSH: o.hubSSH, payloads, home: () => userHomeDir(), verifyKey: '', ...o.inputs },
+      host: {
+        offline: payloads.offline,
+        controlDir,
+        hubSSH: o.hubSSH,
+        payloads,
+        home: () => userHomeDir(),
+        verifyKey: '',
+        stateWorkerPool,
+        ...o.inputs,
+      },
     });
     const hublink = new HublinkServer({ hub, identity, access, audit: o.audit, logger });
     const publisher = new HubPublisher({
@@ -644,6 +664,11 @@ export function composeHub(o: ComposeOptions): Composed {
           await hublink.close();
         } finally {
           try {
+            await ownHubDbPool?.close();
+          } catch (e) {
+            logger(`hub state worker pool: ${(e as Error).message}`);
+          }
+          try {
             stopNotifications?.();
           } finally {
             try {
@@ -660,6 +685,7 @@ export function composeHub(o: ComposeOptions): Composed {
       },
     };
   } catch (e) {
+    void ownHubDbPool?.close().catch(() => {});
     try {
       stopNotifications?.();
     } finally {
