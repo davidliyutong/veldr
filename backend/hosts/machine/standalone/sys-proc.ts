@@ -6,7 +6,8 @@
 // On macOS, /bin/ps (with TZ=UTC) supplies process group queries and `ps:`-
 // prefixed start tokens understood by plugins/chat/machine/groups.ts.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { posix } from 'node:path';
 import type { Socket } from 'node:net';
 import { darwin, linux } from './sys-libc.ts';
 
@@ -60,12 +61,36 @@ export function parentOf(pid: number): { ppid: number; name: string } | null {
   return { ppid: Number(f[1]) || 0, name: s.slice(open + 1, end) };
 }
 
-export function startOf(pid: number): number | null {
-  if (!(pid > 0) || !darwin) return null;
-  const out = runPs(['-o', 'lstart=', '-p', String(pid)])?.trim();
-  if (!out) return null;
-  const ms = Date.parse(`${out} UTC`);
-  return Number.isFinite(ms) ? ms : null;
+export function startOf(pid: number, procRoot?: string): number | null {
+  if (!(pid > 0)) return null;
+  if (darwin && !procRoot) {
+    const out = runPs(['-o', 'lstart=', '-p', String(pid)])?.trim();
+    if (!out) return null;
+    const ms = Date.parse(`${out} UTC`);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (!linux && !procRoot) return null;
+  const root = procRoot ?? '/proc';
+  try {
+    const s = readFileSync(posix.join(root, String(pid), 'stat'), 'latin1');
+    const ticks = Number(
+      s
+        .slice(s.lastIndexOf(')') + 1)
+        .trim()
+        .split(/\s+/)[19],
+    );
+    if (!Number.isFinite(ticks) || ticks < 0) return null;
+    const stat = readFileSync(posix.join(root, 'stat'), 'latin1');
+    const m = /^btime (\d+)$/m.exec(stat);
+    if (!m) return null;
+    return Number(m[1]) * 1000 + Math.round((ticks / 100) * 1000);
+  } catch {
+    return null;
+  }
+}
+
+export async function startOfAsync(pid: number, procRoot?: string): Promise<number | null> {
+  return startOf(pid, procRoot);
 }
 
 let bootId: string | undefined;
@@ -110,16 +135,99 @@ export function processGroup(pgid: number, max: number): Array<{ pid: number; pp
   return procs;
 }
 
-export function openFiles(_pid: number, _max: number): string[] | null {
+export async function processGroupAsync(pgid: number, max: number): Promise<Array<{ pid: number; ppid: number; pgid: number }> | null> {
+  return processGroup(pgid, max);
+}
+
+export async function listProcsAsync(procRoot?: string, maxProcs = 65536): Promise<Array<{ pid: number; ppid: number; pgid: number }>> {
+  if (!linux && !procRoot) return [];
+  const root = procRoot ?? '/proc';
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return [];
+  }
+  const out: Array<{ pid: number; ppid: number; pgid: number }> = [];
+  for (const name of names) {
+    if (out.length >= maxProcs) break;
+    if (!/^[1-9]\d*$/.test(name)) continue;
+    try {
+      const s = readFileSync(posix.join(root, name, 'stat'), 'latin1');
+      const f = s
+        .slice(s.lastIndexOf(')') + 1)
+        .trim()
+        .split(/\s+/);
+      const ppid = Number(f[1]);
+      const pgid = Number(f[2]);
+      if (Number.isInteger(ppid) && Number.isInteger(pgid)) {
+        out.push({ pid: Number(name), ppid, pgid });
+      }
+    } catch {
+      // process exited
+    }
+  }
+  return out;
+}
+
+export function openFiles(pid: number, max: number, procRoot?: string): string[] | null {
+  if (!(pid > 0) || (!linux && !procRoot)) return null;
+  const fdDir = posix.join(procRoot ?? '/proc', String(pid), 'fd');
+  let names: string[];
+  try {
+    names = readdirSync(fdDir);
+  } catch {
+    return null;
+  }
+  const out: string[] = [];
+  for (const name of names) {
+    if (out.length >= max) break;
+    try {
+      const target = readlinkSync(posix.join(fdDir, name));
+      if (target.startsWith('/')) out.push(target);
+    } catch {
+      // closed
+    }
+  }
+  return out;
+}
+
+export async function openFilesAsync(pid: number, max: number, procRoot?: string): Promise<string[] | null> {
+  return openFiles(pid, max, procRoot);
+}
+
+export function cwdOf(_pid: number, _procRoot?: string): string | null {
   return null;
 }
 
-export function cwdOf(_pid: number): string | null {
-  return null;
+export function environOf(pid: number, max: number, allowlist?: readonly string[], procRoot?: string): Map<string, string> | null {
+  if (!(pid > 0) || (!linux && !procRoot)) return null;
+  let raw: Buffer;
+  try {
+    raw = readFileSync(posix.join(procRoot ?? '/proc', String(pid), 'environ'));
+  } catch {
+    return null;
+  }
+  if (raw.length > max) raw = raw.subarray(0, max);
+  const allow = allowlist ? new Set(allowlist) : null;
+  const out = new Map<string, string>();
+  for (const entry of raw.toString('utf8').split('\0')) {
+    const eq = entry.indexOf('=');
+    if (eq <= 0) continue;
+    const k = entry.slice(0, eq);
+    if (allow && !allow.has(k)) continue;
+    out.set(k, entry.slice(eq + 1));
+  }
+  return out;
 }
 
-export function environOf(_pid: number, _max: number): Map<string, string> | null {
-  return null;
+export async function environOfAsync(
+  pid: number,
+  max: number,
+  allowlist?: readonly string[],
+  procRoot?: string,
+): Promise<Map<string, string> | null> {
+  return environOf(pid, max, allowlist, procRoot);
 }
 
 export function tpgidOf(_pid: number): number | null {

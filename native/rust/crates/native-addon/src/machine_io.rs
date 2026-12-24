@@ -698,6 +698,13 @@ pub struct NativeFileChunkBatch {
     pub done: bool,
 }
 
+#[napi(object)]
+pub struct NativeFileBytesBatch {
+    pub data: Buffer,
+    pub ended_off: f64,
+    pub done: bool,
+}
+
 #[napi]
 pub struct NativeFileLineReader {
     inner: Arc<Mutex<Option<FileLineReader>>>,
@@ -783,6 +790,30 @@ impl NativeFileLineReader {
         .map_err(sys_error)?;
         Ok(NativeFileChunkBatch {
             text: b.text,
+            ended_off: b.ended_off as f64,
+            done: b.done,
+        })
+    }
+
+    #[napi]
+    pub async fn next_bytes(&self) -> Result<NativeFileBytesBatch> {
+        let inner = Arc::clone(&self.inner);
+        let b = tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap();
+            let Some(reader) = guard.as_mut() else {
+                return Ok(machine_io::FileBytesBatch {
+                    data: Vec::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            };
+            reader.next_bytes()
+        })
+        .await
+        .map_err(|_| Error::new(Status::GenericFailure, "line reader task failed"))?
+        .map_err(sys_error)?;
+        Ok(NativeFileBytesBatch {
+            data: Buffer::from(b.data),
             ended_off: b.ended_off as f64,
             done: b.done,
         })
@@ -886,6 +917,30 @@ impl NativeGzLineReader {
         .map_err(sys_error)?;
         Ok(NativeFileChunkBatch {
             text: b.text,
+            ended_off: b.ended_off as f64,
+            done: b.done,
+        })
+    }
+
+    #[napi]
+    pub async fn next_bytes(&self) -> Result<NativeFileBytesBatch> {
+        let inner = Arc::clone(&self.inner);
+        let b = tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().unwrap();
+            let Some(reader) = guard.as_mut() else {
+                return Ok(machine_io::FileBytesBatch {
+                    data: Vec::new(),
+                    ended_off: 0,
+                    done: true,
+                });
+            };
+            reader.next_bytes()
+        })
+        .await
+        .map_err(|_| Error::new(Status::GenericFailure, "gz line reader task failed"))?
+        .map_err(sys_error)?;
+        Ok(NativeFileBytesBatch {
+            data: Buffer::from(b.data),
             ended_off: b.ended_off as f64,
             done: b.done,
         })

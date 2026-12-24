@@ -25,6 +25,7 @@ function makeNodeShimPlugin(repoRoot: string): BunPlugin {
     [resolve(repoRoot, 'backend/machine/sys/proc.ts'), join(standaloneDir, 'sys-proc.ts')],
     [resolve(repoRoot, 'backend/machine/sys/dirnames.ts'), join(standaloneDir, 'sys-dirnames.ts')],
     [resolve(repoRoot, 'backend/machine/agents/sqlworker.ts'), join(standaloneDir, 'sqlworker.ts')],
+    [resolve(repoRoot, 'backend/machine/agents/version.ts'), join(standaloneDir, 'version.ts')],
   ]);
 
   const aliases: Record<string, string> = {

@@ -640,10 +640,17 @@ export interface NativeFileChunkBatch {
   readonly done: boolean;
 }
 
+export interface NativeFileBytesBatch {
+  readonly data: Buffer;
+  readonly endedOff: number;
+  readonly done: boolean;
+}
+
 export interface NativeFileLineReader {
   readonly endedOff: number;
   nextBatch(): Promise<NativeFileLineBatch>;
   nextChunk(): Promise<NativeFileChunkBatch>;
+  nextBytes(): Promise<NativeFileBytesBatch>;
   finishHashHex(): string | null;
   close(): void;
 }
@@ -655,6 +662,7 @@ export interface NativeFileLineReaderConstructor {
 export interface NativeGzLineReader {
   nextBatch(): Promise<NativeFileLineBatch>;
   nextChunk(): Promise<NativeFileChunkBatch>;
+  nextBytes(): Promise<NativeFileBytesBatch>;
   close(): void;
 }
 

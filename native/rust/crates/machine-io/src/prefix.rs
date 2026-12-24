@@ -776,6 +776,98 @@ impl LineSplitter {
             }
         }
     }
+
+    fn push_bytes(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        let mut start = 0usize;
+        if self.long {
+            match data.iter().position(|&b| b == b'\n') {
+                Some(nl) => {
+                    self.long = false;
+                    start = nl + 1;
+                    self.ended = self.seen + start as u64;
+                }
+                None => {
+                    self.seen += data.len() as u64;
+                    return;
+                }
+            }
+        }
+
+        if !self.carry.is_empty() && start < data.len() {
+            match data[start..].iter().position(|&b| b == b'\n') {
+                Some(rel) => {
+                    let nl = start + rel;
+                    if self.carry.len() + rel <= self.max_line_bytes {
+                        out.extend_from_slice(&self.carry);
+                        out.extend_from_slice(&data[start..=nl]);
+                    }
+                    self.carry.clear();
+                    start = nl + 1;
+                    self.ended = self.seen + start as u64;
+                }
+                None => {
+                    let rest = &data[start..];
+                    if self.carry.len() + rest.len() > self.max_line_bytes {
+                        self.carry.clear();
+                        self.long = true;
+                    } else {
+                        self.carry.extend_from_slice(rest);
+                    }
+                    self.seen += data.len() as u64;
+                    return;
+                }
+            }
+        }
+
+        let rem = &data[start..];
+        if rem.len() <= self.max_line_bytes {
+            // Fast path: every complete line within `rem` is guaranteed
+            // <= `max_line_bytes`, so a single reverse scan suffices.
+            if let Some(rel) = rem.iter().rposition(|&b| b == b'\n') {
+                out.extend_from_slice(&rem[..=rel]);
+                let after = start + rel + 1;
+                self.ended = self.seen + after as u64;
+                let tail = &rem[rel + 1..];
+                if !tail.is_empty() {
+                    self.carry.extend_from_slice(tail);
+                }
+            } else if !rem.is_empty() {
+                self.carry.extend_from_slice(rem);
+            }
+            self.seen += data.len() as u64;
+            return;
+        }
+
+        while let Some(rel) = data[start..].iter().position(|&b| b == b'\n') {
+            let nl = start + rel;
+            if rel <= self.max_line_bytes {
+                out.extend_from_slice(&data[start..=nl]);
+            }
+            start = nl + 1;
+            self.ended = self.seen + start as u64;
+        }
+        self.seen += data.len() as u64;
+        let rest = &data[start..];
+        if rest.is_empty() {
+            return;
+        }
+        if rest.len() > self.max_line_bytes {
+            self.long = true;
+        } else {
+            self.carry.extend_from_slice(rest);
+        }
+    }
+
+    fn finish_bytes(&mut self, out: &mut Vec<u8>) {
+        if !self.long && !self.carry.is_empty() && self.carry.len() <= self.max_line_bytes {
+            out.extend_from_slice(&self.carry);
+            out.push(b'\n');
+        }
+        self.carry.clear();
+    }
 }
 
 /// One batch of trimmed non-empty lines returned by [`FileLineReader`] or
@@ -792,6 +884,16 @@ pub struct FileLineBatch {
 #[derive(Debug, Clone)]
 pub struct FileChunkBatch {
     pub text: String,
+    pub ended_off: u64,
+    pub done: bool,
+}
+
+/// One packed raw-byte chunk of `\n`-terminated lines (`<= max_line_bytes`),
+/// returned as raw bytes so callers can decode UTF-8 once without extra N-API
+/// string transcoding.
+#[derive(Debug, Clone)]
+pub struct FileBytesBatch {
+    pub data: Vec<u8>,
     pub ended_off: u64,
     pub done: bool,
 }
@@ -1059,6 +1161,61 @@ impl FileLineReader {
         Err(SysError::unsupported("readLines", None))
     }
 
+    /// Reads up to `batch_bytes` of raw `\n`-terminated lines (skipping lines
+    /// longer than `max_line_bytes`), avoiding double UTF-8 validation across N-API.
+    #[cfg(unix)]
+    pub fn next_bytes(&mut self) -> Result<FileBytesBatch, SysError> {
+        let mut out = Vec::with_capacity(self.batch_bytes.min(4 << 20));
+
+        while let Some(line) = self.queued.pop_front() {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+            if out.len() >= self.batch_bytes {
+                return Ok(FileBytesBatch {
+                    data: out,
+                    ended_off: self.from_off + self.splitter.ended,
+                    done: false,
+                });
+            }
+        }
+
+        while !self.eof && out.len() < self.batch_bytes {
+            if self.pos >= self.size {
+                self.eof = true;
+                break;
+            }
+            let want = ((self.size - self.pos) as usize).min(self.read_buf.len());
+            let n = pread_some(self.fd, &mut self.read_buf[..want], self.pos)?;
+            if n == 0 {
+                self.eof = true;
+                break;
+            }
+            self.pos += n as u64;
+            let mut tmp = std::mem::take(&mut self.read_buf);
+            let slice = &tmp[..n];
+            self.feed_hash(slice);
+            self.splitter.push_bytes(slice, &mut out);
+            self.read_buf = std::mem::take(&mut tmp);
+        }
+
+        if self.eof && self.include_final {
+            self.splitter.finish_bytes(&mut out);
+            self.include_final = false;
+        }
+
+        let done = self.eof && self.queued.is_empty();
+        Ok(FileBytesBatch {
+            data: out,
+            ended_off: self.from_off + self.splitter.ended,
+            done,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn next_bytes(&mut self) -> Result<FileBytesBatch, SysError> {
+        Err(SysError::unsupported("readLines", None))
+    }
+
     /// Consumes the inline SHA-256 digest (if enabled and not overflowed).
     pub fn finish_hash_hex(&mut self) -> Option<String> {
         if self.hash_overflowed {
@@ -1318,6 +1475,44 @@ impl GzLineReader {
             done,
         })
     }
+
+    /// Reads up to `batch_bytes` of decompressed raw `\n`-terminated lines
+    /// (skipping lines longer than `max_line_bytes`).
+    pub fn next_bytes(&mut self) -> Result<FileBytesBatch, SysError> {
+        let mut out = Vec::with_capacity(self.batch_bytes.min(4 << 20));
+
+        while let Some(line) = self.queued.pop_front() {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+            if out.len() >= self.batch_bytes {
+                return Ok(FileBytesBatch {
+                    data: out,
+                    ended_off: self.splitter.ended,
+                    done: false,
+                });
+            }
+        }
+
+        while !self.eof && out.len() < self.batch_bytes {
+            let n = self
+                .decoder
+                .read(&mut self.read_buf)
+                .map_err(|e| SysError::from_io(e, "gunzip", None))?;
+            if n == 0 {
+                self.eof = true;
+                self.splitter.finish_bytes(&mut out);
+                break;
+            }
+            self.splitter.push_bytes(&self.read_buf[..n], &mut out);
+        }
+
+        let done = self.eof && self.queued.is_empty();
+        Ok(FileBytesBatch {
+            data: out,
+            ended_off: self.splitter.ended,
+            done,
+        })
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1428,6 +1623,64 @@ mod tests {
             }
         }
         assert_eq!(all_lines, vec!["line-1-你好", "line-2", "line-3-世界"]);
+
+        // `next_bytes` with small `max_line_bytes`, chunk boundaries, oversized lines, and inline hash.
+        let bp = dir.join("bytes.jsonl");
+        let raw_content = "ok-1\n".to_string()
+            + &"X".repeat(80)
+            + "\nok-2-你好\n"
+            + &"Y".repeat(90)
+            + "\ntail-no-nl";
+        fs::write(&bp, &raw_content).unwrap();
+        let bf = File::open(&bp).unwrap();
+        let mut reader = FileLineReader::from_fd(
+            bf.as_raw_fd(),
+            FileLineReaderOptions {
+                from_off: 0,
+                size: raw_content.len() as u64,
+                include_final: true,
+                max_line_bytes: 32,
+                batch_bytes: 1024,
+                hash_prefix: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let mut got_bytes = Vec::new();
+        let mut last_ended;
+        loop {
+            let b = reader.next_bytes().unwrap();
+            got_bytes.extend_from_slice(&b.data);
+            last_ended = b.ended_off;
+            if b.done {
+                break;
+            }
+        }
+        let got_lines: Vec<&str> = std::str::from_utf8(&got_bytes).unwrap().lines().collect();
+        assert_eq!(got_lines, vec!["ok-1", "ok-2-你好", "tail-no-nl"]);
+        let expected_ended = raw_content.rfind('\n').unwrap() as u64 + 1;
+        assert_eq!(last_ended, expected_ended);
+        let expected_hash = hex::encode(Sha256::digest(
+            &raw_content.as_bytes()[..expected_ended as usize],
+        ));
+        assert_eq!(
+            reader.finish_hash_hex().as_deref(),
+            Some(expected_hash.as_str())
+        );
+
+        // Multi-member .gz via `next_bytes`.
+        let mut gz_b = GzLineReader::from_path(gz_path.to_str().unwrap(), MAX_LINE_BYTES).unwrap();
+        let mut gz_raw = Vec::new();
+        loop {
+            let b = gz_b.next_bytes().unwrap();
+            gz_raw.extend_from_slice(&b.data);
+            if b.done {
+                break;
+            }
+        }
+        let gz_lines: Vec<&str> = std::str::from_utf8(&gz_raw).unwrap().lines().collect();
+        assert_eq!(gz_lines, vec!["line-1-你好", "line-2", "line-3-世界"]);
 
         fs::remove_dir_all(&dir).unwrap();
     }

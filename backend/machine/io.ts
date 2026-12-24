@@ -24,6 +24,7 @@ export type {
   NativeDirWatchOptions as DirWatchNativeOptions,
   NativeDiskUsageItem as DiskUsageItem,
   NativeDiskUsageResult as DiskUsageResult,
+  NativeFileBytesBatch as FileBytesBatch,
   NativeFileChunkBatch as FileChunkBatch,
   NativeFileLineBatch as FileLineBatch,
   NativeFileLineReader as FileLineReader,

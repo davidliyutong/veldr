@@ -66,6 +66,21 @@ export interface InlinePrefixHash {
   overflowed: boolean;
 }
 
+function emitBufferLines(buf: Buffer, fn: (line: string) => void): void {
+  let start = 0;
+  const len = buf.length;
+  while (start < len) {
+    const nl = buf.indexOf(10, start);
+    const end = nl >= 0 ? nl : len;
+    if (end > start) {
+      const line = buf.subarray(start, end).toString('utf8').trim();
+      if (line) fn(line);
+    }
+    if (nl < 0) break;
+    start = nl + 1;
+  }
+}
+
 /** Reads fh's lines from byte from up to size, handing each complete one
  * to fn (with final also a last one without a newline); the offset after
  * the last newline. Stops, failing with the signal's reason, once signal
@@ -103,12 +118,9 @@ export async function readLines(
   try {
     for (;;) {
       signal?.throwIfAborted();
-      const batch = await reader.nextChunk();
+      const batch = await reader.nextBytes();
       endedOff = batch.endedOff;
-      if (batch.text) {
-        const lines = batch.text.split('\n');
-        for (let i = 0; i < lines.length; i++) fn(lines[i]!);
-      }
+      if (batch.data.length > 0) emitBufferLines(batch.data, fn);
       if (batch.done) break;
     }
     if (hash && !final) {
@@ -130,11 +142,8 @@ export async function readGzLines(fh: FileHandle, fn: (line: string) => void, si
   try {
     for (;;) {
       signal?.throwIfAborted();
-      const batch = await reader.nextChunk();
-      if (batch.text) {
-        const lines = batch.text.split('\n');
-        for (let i = 0; i < lines.length; i++) fn(lines[i]!);
-      }
+      const batch = await reader.nextBytes();
+      if (batch.data.length > 0) emitBufferLines(batch.data, fn);
       if (batch.done) break;
     }
   } finally {

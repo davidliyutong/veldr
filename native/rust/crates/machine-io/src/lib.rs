@@ -21,8 +21,8 @@ pub use du::{
 };
 pub use prefix::{
     advance_file_prefix_fd, compute_file_prefix_fd, mutable_file_stamp, sample_offsets,
-    verify_file_prefix_fd, verify_file_prefix_path, FileChunkBatch, FileLineBatch, FileLineReader,
-    FileLineReaderOptions, GzLineReader, PrefixHasher, PrefixOptions, PrefixProof,
+    verify_file_prefix_fd, verify_file_prefix_path, FileBytesBatch, FileChunkBatch, FileLineBatch,
+    FileLineReader, FileLineReaderOptions, GzLineReader, PrefixHasher, PrefixOptions, PrefixProof,
     PrefixVerifyResult, MAX_FULL_PREFIX_BYTES, MAX_LINE_BYTES, SAMPLE_ANCHORS, SAMPLE_WINDOW_BYTES,
 };
 pub use sqlite::{

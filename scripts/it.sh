@@ -59,7 +59,13 @@ if [[ -z "${IT_SKIP_FETCH:-}" ]]; then
   pnpm -C packages/terminal install --frozen-lockfile
 fi
 bun backend/scripts/fetch-deps.ts --only vt
-[[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release pty-holder termcore
+if [[ -z "${SKIP_NATIVE:-}" ]]; then
+  plugin_natives=()
+  while IFS= read -r id; do
+    [[ -n "$id" ]] && plugin_natives+=("$id")
+  done < <(bun -e 'import { readNativePlugins } from "./backend/scripts/native.ts"; for (const p of readNativePlugins()) console.log(p.id);')
+  native/build.sh release pty-holder termcore native "${plugin_natives[@]+"${plugin_natives[@]}"}"
+fi
 (cd backend && IT_CORE=internal bun test hosts/bun/integration.test.ts)
 
 echo "==> herdr-core integration tests"

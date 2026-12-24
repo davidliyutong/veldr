@@ -16,7 +16,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { CHAT_HOST_NAME, HIDDEN_CHAT_HOST, HIDDEN_LABEL, Op } from '#shared/proto/agentproto/index.ts';
-import { dataDir } from '#shared/lib/brand.ts';
+import { dataDir, env as brandEnv } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { call } from '#kernel/agent.ts';
@@ -95,6 +95,9 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
       XDG_RUNTIME_DIR: undefined,
       SSH_CONNECTION: undefined,
       CLAUDE_CONFIG_DIR: undefined,
+      ...(CORE === 'herdr-core' && !process.env[brandEnv('NATIVE_ADDON')]
+        ? { [brandEnv('NATIVE_ADDON')]: join(NATIVE, `native-${key}.node`) }
+        : {}),
     })) {
       saved[k] = process.env[k];
       if (v === undefined) delete process.env[k];
