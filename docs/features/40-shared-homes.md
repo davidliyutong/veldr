@@ -20,7 +20,7 @@ A machine's state is in the user's home (`~/.veldr[-<instance>]`, [02](02-multi-
 - **This host's**, `<data>/hosts/<host>/`: executables replaced while another host runs them, code-server's state, logs.
 - **Shared**, `<data>/`: what is named per host (databases, [38](38-sqlite-state.md); the hub's lock, so each host runs one hub of the namespace, [39](39-nodes.md#namespaces)) or by content (agent builds), and the hub's files (settings, keybindings, machines, vault), which the namespace's hubs on every host of the home share.
 
-Another host's directory unused for long loses its files except the terminal cores' executables and the QUIC helper, since a process may still run from them and removing one on NFS would end it ([deployment](../deployment.md#remote-resources), `backend/machine/housekeeping.ts`).
+Another host's directory unused for long loses its files except the terminal cores' executables, since a process may still run from them and removing one on NFS would end it ([deployment](../deployment.md#remote-resources), `backend/machine/housekeeping.ts`).
 
 ### The host's name in its files
 

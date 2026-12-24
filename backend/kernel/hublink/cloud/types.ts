@@ -92,6 +92,8 @@ export interface HubCloudConnectorOptions {
   readonly credentialsFile: string;
   /** Optional explicit path to the core native addon (`native.node`) for tests. */
   readonly nativeAddonPath?: string;
+  /** Hub/node instance name used to derive hostDir for embedded native addon extraction. */
+  readonly instance?: string;
   /** Returns the hub's display name (e.g. hostname). */
   readonly hubName: () => string;
   /** Returns current direct offer endpoints (trusted WSS endpoints included in cloud registration & QR). */

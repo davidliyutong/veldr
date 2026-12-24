@@ -38,6 +38,7 @@
 //
 // A forwarded service is another site than the UI: it gets a port of its
 // own, hence an origin of its own, which the hub's Origin guard refuses.
+import type { PassThrough, Readable } from 'node:stream';
 import { manifest } from '../manifest.gen.ts';
 import { declarations } from './declarations.ts';
 import { z } from '../../../backend/shared/vendor/zod.ts';
@@ -149,26 +150,44 @@ const dial =
   (open: Context['open']): ForwardDialer =>
   async (mc, port, signal) => {
     const { conn } = await open(mc, browserProtocol, 'dial', { port }, { signal });
-    const readable = conn.reader.release();
+    let released: Readable | undefined;
+    const ensureReadable = (): Readable => (released ??= conn.reader.release());
     return {
-      readable,
+      get readable() {
+        return ensureReadable();
+      },
       writable: conn.stream,
       ...(conn.stream.takeNativeSpliceHandle
         ? {
             takeNativeSplice: async () => {
-              // Acquire the native splice handle *before* disconnecting `readable`
-              // so a `null` return leaves the TS fallback stream intact.
+              // Detach without piping into a PassThrough when `readable` has not
+              // been accessed yet (avoids Readable.read() double-delivering chunks
+              // into a piped PassThrough while taking the native splice handle).
+              const preRead = released ? Buffer.alloc(0) : conn.reader.releaseRaw();
+              if (released && released !== conn.stream) {
+                conn.stream.unpipe(released as PassThrough);
+              }
               const handoff = await conn.stream.takeNativeSpliceHandle!();
-              if (!handoff) return null;
+              if (!handoff) {
+                // Restore cleanly for TS relay fallback.
+                if (released && released !== conn.stream) {
+                  if (conn.stream.readableEnded) (released as PassThrough).end();
+                  else conn.stream.pipe(released as PassThrough);
+                } else {
+                  if (preRead.length > 0) conn.reader.unread(preRead);
+                  ensureReadable();
+                }
+                return null;
+              }
               const prefix: Buffer[] = [];
-              if (readable !== conn.stream) {
-                conn.stream.unpipe();
+              if (preRead.length > 0) prefix.push(preRead);
+              if (released && released !== conn.stream) {
                 for (;;) {
-                  const c = readable.read() as Buffer | null;
+                  const c = released.read() as Buffer | null;
                   if (!c) break;
                   prefix.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
                 }
-                readable.destroy();
+                released.destroy();
               }
               if (handoff.initialReadBytes?.length) prefix.push(handoff.initialReadBytes);
               return {
@@ -181,7 +200,7 @@ const dial =
         : {}),
       close: () => {
         closeStream(conn.stream);
-        if (readable !== conn.stream) readable.destroy();
+        if (released && released !== conn.stream) released.destroy();
       },
     };
   };

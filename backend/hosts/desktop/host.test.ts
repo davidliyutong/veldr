@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test';
 import { PassThrough } from 'node:stream';
 import { MessageChannel } from 'node:worker_threads';
 import { SLUG } from '#shared/lib/brand.ts';
+import { loadNativeAddonSync, resolveNativeAddonSync } from '#shared/native/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { Fail } from '#kernel/fail.ts';
 import { testHub, waitFor } from '#kernel/testing.ts';
@@ -25,7 +26,7 @@ import {
 } from '#shared/proto/hublink/bridge.ts';
 import type { FromHub, HubStart, ToHub } from './control.ts';
 import { startProblem } from './check.ts';
-import { muxChild, muxParent } from './mux.ts';
+import { createStdioMux, muxChild, muxParent } from './mux.ts';
 import { defineHubPlugin } from '#kernel/plugins/plugin.ts';
 import { serveParent } from './serve.ts';
 
@@ -616,6 +617,65 @@ describe('channels of the app over stdio mux', () => {
     }
     await waitFor('all stdio streams retired', () => parent.stats().openStreams === 0);
     parent.close();
+  });
+
+  test('re-entrant stream.end() inside m1 handler preserves m2 and onEnd in same batch', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+
+    // Buffer all child->parent bytes into a single coalesced wire chunk carrying
+    // m1 + m2 + FIN so NativeStdioL1Mux returns them in one NativeStdioBatch.
+    const heldChunks: Buffer[] = [];
+    let holdWire = true;
+    const coalescedToParent = new PassThrough();
+    fromChild.on('data', (chunk: Buffer) => {
+      if (holdWire) heldChunks.push(Buffer.from(chunk));
+      else coalescedToParent.write(chunk);
+    });
+
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          s.trySend(Buffer.from('m1'));
+          s.trySend(Buffer.from('m2'));
+          s.end();
+        },
+      },
+    );
+
+    const parent = createStdioMux('initiator', coalescedToParent, toChild, {}, {});
+    const stream = parent.openStream({ kind: 'request', payload: Buffer.from('req') });
+    const received: string[] = [];
+    let ended = false;
+    const done = Promise.withResolvers<void>();
+    stream.onMessage((data) => {
+      const msg = Buffer.from(data).toString('utf8');
+      received.push(msg);
+      if (msg === 'm1') {
+        // Re-entrantly end the local write half inside the first message handler;
+        // outer batch must still deliver m2 and onEnd before retiring the stream.
+        stream.end();
+      }
+    });
+    stream.onEnd(() => {
+      ended = true;
+      done.resolve();
+    });
+
+    await waitFor('child emitted coalesced response', () => child.stats().framesSent.control >= 3 && heldChunks.length > 0);
+    holdWire = false;
+    coalescedToParent.write(Buffer.concat(heldChunks));
+    await done.promise;
+    expect(received).toEqual(['m1', 'm2']);
+    expect(ended).toBe(true);
+    await waitFor('coalesced stream retired', () => parent.stats().openStreams === 0);
+    parent.close();
+    child.close();
   });
 });
 

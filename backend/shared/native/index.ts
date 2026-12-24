@@ -24,6 +24,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join, posix, resolve, win32 } from 'node:path';
@@ -243,13 +244,17 @@ function verifyExistingAddon(path: string, expectedDigest: string, platform: Nod
 
 const EXTRACTED_ADDON_RE = new RegExp(`^${SLUG.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-native-[0-9a-f]{16}\\.node$`);
 
-function pruneSupersededAddons(hostDir: string, keepFilename: string): void {
+function pruneSupersededAddons(hostDir: string, keepFilename: string, graceMs = STAGING_RETENTION_MS): void {
   try {
+    const now = Date.now();
     for (const entry of readdirSync(hostDir)) {
       if (entry === keepFilename || !EXTRACTED_ADDON_RE.test(entry)) continue;
       const p = join(hostDir, entry);
       try {
-        if (lstatSync(p).isFile()) rmSync(p, { force: true });
+        const st = lstatSync(p);
+        // Honor a grace window so a concurrent build/takeover sharing hostDir
+        // never has its freshly extracted `.node` unlinked before `dlopen`.
+        if (st.isFile() && now - st.mtimeMs >= graceMs) rmSync(p, { force: true });
       } catch {
         // Ignore racing removal or busy file on Windows.
       }
@@ -265,9 +270,10 @@ function pruneSupersededAddons(hostDir: string, keepFilename: string): void {
 export function extractEmbeddedAddon(
   gzBytes: Uint8Array,
   hostDir: string,
-  opts?: { readonly platform?: NodeJS.Platform },
+  opts?: { readonly platform?: NodeJS.Platform; readonly pruneGraceMs?: number },
 ): { readonly path: string; readonly digest: string; readonly extracted: boolean } {
   const platform = opts?.platform ?? process.platform;
+  const pruneGraceMs = opts?.pruneGraceMs ?? STAGING_RETENTION_MS;
   if (!gzBytes.length) throw new Error('Embedded native addon payload is empty');
   const raw = gunzipSync(gzBytes, { maxOutputLength: MAX_NATIVE_ADDON_BYTES });
   if (!raw.length) throw new Error('Unpacked native addon payload is empty');
@@ -284,7 +290,13 @@ export function extractEmbeddedAddon(
   }
 
   if (verifyExistingAddon(dest, digest, platform)) {
-    pruneSupersededAddons(hostDir, filename);
+    try {
+      const now = new Date();
+      utimesSync(dest, now, now);
+    } catch {
+      // Best-effort touch so active builds stay within grace window.
+    }
+    pruneSupersededAddons(hostDir, filename, pruneGraceMs);
     return { path: dest, digest, extracted: false };
   }
 
@@ -321,7 +333,7 @@ export function extractEmbeddedAddon(
   if (!verifyExistingAddon(dest, digest, platform)) {
     throw new Error(`Extracted native addon at ${dest} failed SHA-256 verification`);
   }
-  pruneSupersededAddons(hostDir, filename);
+  pruneSupersededAddons(hostDir, filename, pruneGraceMs);
   return { path: dest, digest, extracted: true };
 }
 
@@ -493,6 +505,12 @@ export async function preloadNativeAddon(opts: LoadNativeAddonOptions = {}): Pro
   const addon = loadNativeAddonAt(resolved.path, { dlopen: opts.dlopen, bypassCache: opts.bypassCache });
   if (!opts.bypassCache) preloadedAddon = addon;
   return addon;
+}
+
+/** Returns true when `preloadNativeAddon` or `getLoadedNativeAddonSync` has
+ * already loaded the native addon into this process (side-effect-free). */
+export function hasPreloadedNativeAddon(): boolean {
+  return preloadedAddon !== null;
 }
 
 /** Returns the preloaded addon (if `preloadNativeAddon` succeeded earlier in

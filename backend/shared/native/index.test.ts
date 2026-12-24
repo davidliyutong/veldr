@@ -228,10 +228,18 @@ describe('native addon resolution and loading', () => {
       expect(statSync(dest).mode & 0o022).toBe(0);
     }
 
-    // Upgrading to a new digest prunes superseded `<slug>-native-<old>.node` files.
+    // Upgrading to a new digest retains a recently-used sibling within the grace window
+    // (avoiding unlinking/failing active concurrent processes), and prunes it once aged.
     const nextGz = gzipSync(Buffer.from('upgraded-native-addon-bytes'));
     const upgraded = extractEmbeddedAddon(nextGz, hostDir);
     expect(upgraded.extracted).toBe(true);
+    expect(existsSync(upgraded.path)).toBe(true);
+    expect(existsSync(first.path)).toBe(true);
+
+    const aged = new Date(Date.now() - 2 * 60 * 60_000);
+    utimesSync(first.path, aged, aged);
+    const pruned = extractEmbeddedAddon(nextGz, hostDir);
+    expect(pruned.extracted).toBe(false);
     expect(existsSync(upgraded.path)).toBe(true);
     expect(existsSync(first.path)).toBe(false);
   });

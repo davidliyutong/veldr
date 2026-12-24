@@ -112,6 +112,7 @@ struct StreamEntry {
     recv_queue: VecDeque<Bytes>,
     queued_bytes: usize,
     unconfirmed: u64,
+    needs_ack: bool,
     write_pending: bool,
     pending_fin: bool,
     read_half_alive: bool,
@@ -132,6 +133,7 @@ impl StreamEntry {
             recv_queue: VecDeque::new(),
             queued_bytes: 0,
             unconfirmed: 0,
+            needs_ack: phase == StreamPhase::SynReceived,
             write_pending: false,
             pending_fin: false,
             read_half_alive: true,
@@ -144,17 +146,18 @@ impl StreamEntry {
     }
 
     fn send_flags(&mut self) -> u16 {
-        match self.phase {
-            StreamPhase::Init => {
-                self.phase = StreamPhase::SynSent;
-                flags::SYN
-            }
-            StreamPhase::SynReceived => {
-                self.phase = StreamPhase::Established;
-                flags::ACK
-            }
-            _ => 0,
+        if self.phase == StreamPhase::Init {
+            self.phase = StreamPhase::SynSent;
+            return flags::SYN;
         }
+        if self.needs_ack {
+            self.needs_ack = false;
+            if self.phase == StreamPhase::SynReceived {
+                self.phase = StreamPhase::Established;
+            }
+            return flags::ACK;
+        }
+        0
     }
 
     fn is_recv_open(&self) -> bool {
@@ -384,11 +387,17 @@ impl SessionCore {
                 return;
             }
         }
+        let ack_flag = if entry.needs_ack {
+            entry.needs_ack = false;
+            flags::ACK
+        } else {
+            0
+        };
         entry.clear_open_timer();
         entry.pending_fin = false;
         entry.wake_all();
 
-        let hdr = FrameHeader::new(FrameType::WindowUpdate, flags::FIN, id, 0).encode();
+        let hdr = FrameHeader::new(FrameType::WindowUpdate, flags::FIN | ack_flag, id, 0).encode();
         self.enqueue_control_locked(st, hdr);
 
         if done {
@@ -591,7 +600,13 @@ impl YamuxSession {
         }
         {
             let mut st = core.state.lock().expect("yamux state poisoned");
-            st.background_tasks = tasks;
+            if st.closed {
+                for h in tasks {
+                    h.abort();
+                }
+            } else {
+                st.background_tasks = tasks;
+            }
         }
 
         Ok(Self { core })
@@ -1082,6 +1097,8 @@ async fn writer_loop<W: AsyncWrite + Unpin>(mut writer: W, core: Arc<SessionCore
 
     loop {
         let notified = core.writer_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let next = {
             let mut st = core.state.lock().expect("yamux state poisoned");
             if let Some(item) = st.wire_queue.pop_front() {
@@ -1428,7 +1445,10 @@ fn grow_stream_window(core: &Arc<SessionCore>, id: u32, bytes: u32) {
     entry.max_window = entry.max_window.max(bytes);
     if matches!(
         entry.phase,
-        StreamPhase::Established | StreamPhase::SynReceived
+        StreamPhase::SynSent
+            | StreamPhase::SynReceived
+            | StreamPhase::Established
+            | StreamPhase::LocalClose
     ) {
         core.send_window_update_locked(&mut st, id);
     }
@@ -1455,10 +1475,7 @@ fn reset_stream(core: &Arc<SessionCore>, id: u32) {
         return;
     }
     let should_rst = if let Some(entry) = st.streams.get_mut(&id) {
-        if !matches!(
-            entry.phase,
-            StreamPhase::Closed | StreamPhase::Reset | StreamPhase::LocalClose
-        ) {
+        if !matches!(entry.phase, StreamPhase::Closed | StreamPhase::Reset) {
             entry.phase = StreamPhase::Reset;
             true
         } else {

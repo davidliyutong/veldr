@@ -794,7 +794,7 @@ fn parse_stun_packet(buf: &[u8]) -> Result<ParsedStun, ()> {
     }
     let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
     let body_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    if STUN_HEADER_LEN + body_len > buf.len() {
+    if body_len % 4 != 0 || STUN_HEADER_LEN + body_len > buf.len() {
         return Err(());
     }
     let tid: [u8; 12] = buf[8..20].try_into().map_err(|_| ())?;
@@ -819,7 +819,7 @@ fn parse_stun_packet(buf: &[u8]) -> Result<ParsedStun, ()> {
         let attr_len = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
         off += 4;
         if off + attr_len > end {
-            break;
+            return Err(());
         }
         let val = &buf[off..off + attr_len];
         match attr_type {
@@ -837,7 +837,7 @@ fn parse_stun_packet(buf: &[u8]) -> Result<ParsedStun, ()> {
             ATTR_LIFETIME if val.len() == 4 => {
                 out.lifetime = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
             }
-            ATTR_ERROR_CODE if val.len() >= 4 => {
+            ATTR_ERROR_CODE if val.len() >= 4 && val[3] < 100 => {
                 let class = (val[2] & 0x07) as u16;
                 let number = val[3] as u16;
                 out.error_code = Some(class * 100 + number);

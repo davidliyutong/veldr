@@ -86,14 +86,17 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
     addon = opts.nativeAddon;
   } else {
     try {
-      const resolved = await resolveNativeAddon({
-        addonPath: opts.nativeAddonPath,
-        hostDir: opts.hostDir,
-      });
-      if (resolved) {
-        addon = await loadNativeAddon({ addonPath: resolved.path });
-      } else {
+      if (!opts.nativeAddonPath) {
         addon = getLoadedNativeAddonSync({ hostDir: opts.hostDir });
+      }
+      if (!addon) {
+        const resolved = await resolveNativeAddon({
+          addonPath: opts.nativeAddonPath,
+          hostDir: opts.hostDir,
+        });
+        if (resolved) {
+          addon = await loadNativeAddon({ addonPath: resolved.path });
+        }
       }
     } catch (e) {
       loadErr = e;

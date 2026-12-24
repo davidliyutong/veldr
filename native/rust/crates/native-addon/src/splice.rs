@@ -147,8 +147,57 @@ pub fn splice_streams(
 
     spawn(async move {
         let res = async move {
-            let ep_a = taker_a().await?;
-            let ep_b = taker_b().await?;
+            // Await both takers without short-circuiting so that if either fails
+            // (or cancel fires concurrently), the sibling endpoint is always dropped
+            // and reset cleanly instead of leaking open.
+            let (res_a, res_b) = tokio::join!(taker_a(), taker_b());
+            let (ep_a, ep_b) = match (res_a, res_b) {
+                (Ok(a), Ok(b)) if !cancel_bg.is_cancelled() => (a, b),
+                (a_opt, b_opt) => {
+                    let mut first_err: Option<napi::Error> = None;
+                    match a_opt {
+                        Ok(ep) => {
+                            let SpliceEndpoint {
+                                reader,
+                                writer,
+                                reset,
+                            } = ep;
+                            drop(reader);
+                            drop(writer);
+                            reset(&SpliceCancelReason::TokenCancelled);
+                        }
+                        Err(e) => first_err = Some(e),
+                    }
+                    match b_opt {
+                        Ok(ep) => {
+                            let SpliceEndpoint {
+                                reader,
+                                writer,
+                                reset,
+                            } = ep;
+                            drop(reader);
+                            drop(writer);
+                            reset(&SpliceCancelReason::TokenCancelled);
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    return Ok(NativeSpliceReport {
+                        outcome: "cancelled".to_string(),
+                        reason: Some(SpliceCancelReason::TokenCancelled.to_string()),
+                        a_to_b_bytes: 0.0,
+                        b_to_a_bytes: 0.0,
+                        a_to_b_chunks: 0.0,
+                        b_to_a_chunks: 0.0,
+                    });
+                }
+            };
 
             let reader_b: Box<dyn AsyncRead + Send + Unpin> = if prefix_b.is_empty() {
                 ep_b.reader

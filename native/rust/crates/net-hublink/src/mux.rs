@@ -204,6 +204,7 @@ struct StreamEntry {
     peer_credit: u64,
     bytes_sent: u64,
     lifecycle: StreamLifecycle,
+    remote_end_delivered: bool,
     paused: Option<PauseState>,
     in_ready_queue: bool,
     recv_notify: Arc<Notify>,
@@ -542,6 +543,7 @@ impl MuxInner {
                 },
                 remote: RemoteStreamState::Open,
             },
+            remote_end_delivered: false,
             paused: None,
             in_ready_queue: false,
             recv_notify: recv_notify.clone(),
@@ -670,6 +672,7 @@ impl MuxInner {
                     result = Some(StreamEvent::Message(msg));
                 } else if let StreamLifecycle::Active { local, remote } = st.lifecycle {
                     if remote == RemoteStreamState::Draining {
+                        st.remote_end_delivered = true;
                         if local == LocalStreamState::Ended {
                             st.lifecycle = StreamLifecycle::Closed;
                             retire = true;
@@ -681,6 +684,7 @@ impl MuxInner {
                         }
                         result = Some(StreamEvent::End);
                     } else if remote == RemoteStreamState::Ended {
+                        st.remote_end_delivered = true;
                         result = Some(StreamEvent::End);
                     }
                 }
@@ -713,7 +717,7 @@ impl MuxInner {
     /// or replenishing flow credit. Used by N-API stream wrappers before a JS
     /// `onMessage` listener is attached or before zero-copy splicing takes over.
     pub(crate) fn poll_stream_terminal_unattached(&mut self, id: u32) -> Option<StreamEvent> {
-        if let Some(st) = self.streams.get(&id) {
+        if let Some(st) = self.streams.get_mut(&id) {
             if st.paused.is_none()
                 && st.recv_queue.is_empty()
                 && st.bypass_queue.is_empty()
@@ -725,6 +729,7 @@ impl MuxInner {
                     }
                 )
             {
+                st.remote_end_delivered = true;
                 return Some(StreamEvent::End);
             }
             return None;
@@ -1021,13 +1026,14 @@ impl MuxInner {
 
     fn commit_frame(&mut self, commit: FrameCommit) {
         if commit.fin {
-            let mut retire = false;
+            let mut retire_notify: Option<(bool, Arc<Notify>)> = None;
             if let Some(st) = self.streams.get_mut(&commit.stream_id) {
                 if let StreamLifecycle::Active { local, remote } = st.lifecycle {
                     if local != LocalStreamState::Ended {
                         if remote == RemoteStreamState::Ended {
                             st.lifecycle = StreamLifecycle::Closed;
-                            retire = true;
+                            retire_notify =
+                                Some((!st.remote_end_delivered, st.recv_notify.clone()));
                         } else {
                             st.lifecycle = StreamLifecycle::Active {
                                 local: LocalStreamState::Ended,
@@ -1037,10 +1043,13 @@ impl MuxInner {
                     }
                 }
             }
-            if retire {
+            if let Some((needs_terminal, notify)) = retire_notify {
                 self.streams.remove(&commit.stream_id);
-                // Record Closed only if handle hasn't yet received End — remote was already
-                // Ended, meaning End was already delivered or observed; no extra entry needed.
+                if needs_terminal {
+                    self.terminal_streams
+                        .insert(commit.stream_id, StreamLifecycle::Closed);
+                    notify.notify_waiters();
+                }
             }
         }
         if let Some(tx) = commit.done {
@@ -1312,6 +1321,7 @@ impl MuxInner {
                     RemoteStreamState::Open
                 },
             },
+            remote_end_delivered: false,
             paused: None,
             in_ready_queue: false,
             recv_notify: recv_notify.clone(),
@@ -1415,7 +1425,11 @@ impl MuxInner {
                     ));
                 } else if more {
                     if would_overflow_reasm
-                        || st.recv_buffered.saturating_add(next_msg_bytes) > max_stream_recv
+                        || st
+                            .recv_buffered
+                            .saturating_add(st.bypass_buffered)
+                            .saturating_add(next_msg_bytes)
+                            > max_stream_recv
                         || would_overflow_sess
                     {
                         cancel_req = Some((CancelCode::Overflow, "receive buffer overflow"));
@@ -1627,7 +1641,7 @@ fn mark_remote_ended(st: &mut StreamEntry) -> bool {
     if remote != RemoteStreamState::Open {
         return false;
     }
-    if !st.recv_queue.is_empty() {
+    if !st.recv_queue.is_empty() || !st.bypass_queue.is_empty() {
         st.lifecycle = StreamLifecycle::Active {
             local,
             remote: RemoteStreamState::Draining,

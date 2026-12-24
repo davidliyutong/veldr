@@ -232,6 +232,7 @@ export class HubPublisher {
       hubName: () => this.hubName() ?? o.identity.hubId,
       offerEndpoints: () => this.offerEndpoints(),
       onStateChange: () => o.access.notify('remote'),
+      instance: o.host.nodeInstance,
       platform: this.sys.platform,
       env: this.sys.env,
       ...(o.host.offline ? { offline: o.host.offline } : {}),

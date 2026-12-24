@@ -196,75 +196,84 @@ function makeNativeStdioMux(
     applyBatch(native.setWritable(true));
   };
 
-  const applyBatch = (batch: NativeStdioBatch): void => {
-    if (batch.outboundWire.length > 0 && !closed) {
-      let backpressured = false;
-      for (const wire of batch.outboundWire) {
-        try {
-          if (!writable.write(wire)) backpressured = true;
-        } catch (err) {
-          closeWith(err instanceof Error ? err.message : String(err));
-          return;
+  const pendingBatches: NativeStdioBatch[] = [];
+  let applyingBatch = false;
+
+  const applyBatch = (initial: NativeStdioBatch): void => {
+    pendingBatches.push(initial);
+    if (applyingBatch) return;
+    applyingBatch = true;
+    try {
+      while (pendingBatches.length > 0) {
+        const batch = pendingBatches.shift()!;
+        if (batch.outboundWire.length > 0 && !closed) {
+          let backpressured = false;
+          for (const wire of batch.outboundWire) {
+            try {
+              if (!writable.write(wire)) backpressured = true;
+            } catch (err) {
+              closeWith(err instanceof Error ? err.message : String(err));
+              break;
+            }
+          }
+          if (!closed && backpressured && writableOpen) {
+            writableOpen = false;
+            const pausedBatch = native.setWritable(false);
+            if (!drainAttached) {
+              drainAttached = true;
+              writable.once('drain', onDrain);
+            }
+            pendingBatches.push(pausedBatch);
+          }
+        }
+
+        if (batch.yieldBulk && writableOpen && !bulkYieldScheduled && !closed && !native.isClosed) {
+          bulkYieldScheduled = true;
+          setImmediate(() => {
+            bulkYieldScheduled = false;
+            if (!closed && writableOpen && !native.isClosed) {
+              applyBatch(native.flushOutbound());
+            }
+          });
+        }
+
+        for (const msg of batch.sessionMessages) {
+          handlers.onSessionMessage?.(msg);
+        }
+
+        for (const info of batch.newStreams) {
+          const st = new NativeStdioStream(info, native, applyBatch);
+          streams.set(info.id, st);
+          if (handlers.onStream) handlers.onStream(st);
+          else st.cancel(CancelCode.REFUSED, 'incoming streams not accepted');
+        }
+
+        for (const { streamId, event } of batch.streamEvents) {
+          const st = streams.get(streamId);
+          if (!st) continue;
+          if (event.kind === 'message') {
+            st.deliverMessage(event.data ?? EMPTY_U8, event.aux ?? 0);
+          } else if (event.kind === 'end') {
+            st.deliverEnd();
+            if (st.closed) streams.delete(streamId);
+          } else if (event.kind === 'cancelled') {
+            st.deliverCancel((event.code ?? CancelCode.CANCELLED) as CancelCodeValue, event.reason ?? '');
+            streams.delete(streamId);
+          }
+        }
+
+        for (const retiredId of batch.retiredStreamIds) {
+          streams.delete(retiredId);
+        }
+
+        if (batch.closedReason !== undefined) {
+          closed = true;
+          streams.clear();
+          notifyDisconnect();
         }
       }
-      if (backpressured && writableOpen) {
-        writableOpen = false;
-        const pausedBatch = native.setWritable(false);
-        if (!drainAttached) {
-          drainAttached = true;
-          writable.once('drain', onDrain);
-        }
-        // Drain any non-wire events from the pause call without recursing infinitely.
-        if (pausedBatch.closedReason !== undefined) {
-          closeWith(pausedBatch.closedReason);
-          return;
-        }
-      }
-    }
-
-    if (batch.yieldBulk && writableOpen && !bulkYieldScheduled && !closed && !native.isClosed) {
-      bulkYieldScheduled = true;
-      setImmediate(() => {
-        bulkYieldScheduled = false;
-        if (!closed && writableOpen && !native.isClosed) {
-          applyBatch(native.flushOutbound());
-        }
-      });
-    }
-
-    for (const msg of batch.sessionMessages) {
-      handlers.onSessionMessage?.(msg);
-    }
-
-    for (const info of batch.newStreams) {
-      const st = new NativeStdioStream(info, native, applyBatch);
-      streams.set(info.id, st);
-      if (handlers.onStream) handlers.onStream(st);
-      else st.cancel(CancelCode.REFUSED, 'incoming streams not accepted');
-    }
-
-    for (const { streamId, event } of batch.streamEvents) {
-      const st = streams.get(streamId);
-      if (!st) continue;
-      if (event.kind === 'message') {
-        st.deliverMessage(event.data ?? EMPTY_U8, event.aux ?? 0);
-      } else if (event.kind === 'end') {
-        st.deliverEnd();
-        if (st.closed) streams.delete(streamId);
-      } else if (event.kind === 'cancelled') {
-        st.deliverCancel((event.code ?? CancelCode.CANCELLED) as CancelCodeValue, event.reason ?? '');
-        streams.delete(streamId);
-      }
-    }
-
-    for (const retiredId of batch.retiredStreamIds) {
-      streams.delete(retiredId);
-    }
-
-    if (batch.closedReason !== undefined) {
-      closed = true;
-      streams.clear();
-      notifyDisconnect();
+    } finally {
+      applyingBatch = false;
     }
   };
 
@@ -372,6 +381,20 @@ function streamKindFor(m: ToHub): StreamKind {
     return classifyHttpStreamKind(m.head.method, pathname);
   }
   return 'request';
+}
+
+/** Low-level stdio L1 multiplexer (native Rust addon when loaded, TS fallback otherwise). */
+export function createStdioMux(
+  role: 'initiator' | 'responder',
+  readable: NodeJS.ReadableStream,
+  writable: NodeJS.WritableStream,
+  opts: MuxOptions,
+  handlers: {
+    onStream?: (s: MuxStream) => void;
+    onSessionMessage?: (msg: Uint8Array) => void;
+  },
+) {
+  return makeMux(role, readable, writable, opts, handlers).mux;
 }
 
 /** Main process side of the hublink stdio multiplex to the spawned hub binary. */

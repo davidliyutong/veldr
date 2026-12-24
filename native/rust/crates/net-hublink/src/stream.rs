@@ -99,6 +99,12 @@ pub enum StreamEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalDelivered {
+    End,
+    Cancelled,
+}
+
 /// Lifecycle handle for a single bidirectional hublink L1 stream.
 pub struct MuxStream {
     id: u32,
@@ -110,7 +116,7 @@ pub struct MuxStream {
     wake_driver: Arc<Notify>,
     recv_notify: Arc<Notify>,
     write_notify: Arc<Notify>,
-    terminal_delivered: bool,
+    terminal_delivered: Option<TerminalDelivered>,
 }
 
 impl std::fmt::Debug for MuxStream {
@@ -147,7 +153,7 @@ impl MuxStream {
             wake_driver,
             recv_notify,
             write_notify,
-            terminal_delivered: false,
+            terminal_delivered: None,
         }
     }
 
@@ -177,7 +183,7 @@ impl MuxStream {
     }
 
     pub fn is_terminal_delivered(&self) -> bool {
-        self.terminal_delivered
+        self.terminal_delivered.is_some()
     }
 
     pub fn recv_buffered_bytes(&self) -> usize {
@@ -302,7 +308,7 @@ impl MuxStream {
     /// Receives the next event on this stream (`Message`, `End`, or `Cancelled`).
     /// Returns `None` once the terminal event (`End` or `Cancelled`) has been yielded.
     pub async fn recv(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered {
+        if self.terminal_delivered.is_some() {
             return None;
         }
         loop {
@@ -318,8 +324,12 @@ impl MuxStream {
                 self.wake_driver.notify_one();
             }
             if let Some(event) = ev {
-                if matches!(event, StreamEvent::End | StreamEvent::Cancelled { .. }) {
-                    self.terminal_delivered = true;
+                match &event {
+                    StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
+                    StreamEvent::Cancelled { .. } => {
+                        self.terminal_delivered = Some(TerminalDelivered::Cancelled);
+                    }
+                    StreamEvent::Message(_) => {}
                 }
                 return Some(event);
             }
@@ -329,7 +339,7 @@ impl MuxStream {
 
     /// Non-blocking poll for the next stream event.
     pub fn try_recv(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered {
+        if self.terminal_delivered.is_some() {
             return None;
         }
         let (ev, wake_driver) = {
@@ -340,8 +350,12 @@ impl MuxStream {
             self.wake_driver.notify_one();
         }
         if let Some(ref event) = ev {
-            if matches!(event, StreamEvent::End | StreamEvent::Cancelled { .. }) {
-                self.terminal_delivered = true;
+            match event {
+                StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
+                StreamEvent::Cancelled { .. } => {
+                    self.terminal_delivered = Some(TerminalDelivered::Cancelled);
+                }
+                StreamEvent::Message(_) => {}
             }
         }
         ev
@@ -350,7 +364,7 @@ impl MuxStream {
     /// Waits ONLY for cancellation or a pure remote FIN with zero buffered
     /// messages, leaving all queued messages and flow credit untouched.
     pub async fn wait_terminal_while_unattached(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered {
+        if self.terminal_delivered.is_some() {
             return None;
         }
         loop {
@@ -363,7 +377,13 @@ impl MuxStream {
                 guard.poll_stream_terminal_unattached(self.id)
             };
             if let Some(event) = ev {
-                self.terminal_delivered = true;
+                match &event {
+                    StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
+                    StreamEvent::Cancelled { .. } => {
+                        self.terminal_delivered = Some(TerminalDelivered::Cancelled);
+                    }
+                    StreamEvent::Message(_) => {}
+                }
                 return Some(event);
             }
             notified.await;
@@ -372,15 +392,21 @@ impl MuxStream {
 
     /// Non-blocking poll for cancellation or pure remote FIN with zero buffered messages.
     pub fn try_recv_terminal_unattached(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered {
+        if self.terminal_delivered.is_some() {
             return None;
         }
         let ev = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.poll_stream_terminal_unattached(self.id)
         };
-        if ev.is_some() {
-            self.terminal_delivered = true;
+        if let Some(ref event) = ev {
+            match event {
+                StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
+                StreamEvent::Cancelled { .. } => {
+                    self.terminal_delivered = Some(TerminalDelivered::Cancelled);
+                }
+                StreamEvent::Message(_) => {}
+            }
         }
         ev
     }
@@ -574,11 +600,16 @@ impl MuxStreamIo {
             let guard = stream.inner().lock().unwrap_or_else(|e| e.into_inner());
             guard.initial_stream_window.max(64 * 1024)
         };
+        let (read_eof, read_err) = match stream.terminal_delivered {
+            Some(TerminalDelivered::End) => (true, None),
+            Some(TerminalDelivered::Cancelled) => (false, Some(io::ErrorKind::ConnectionReset)),
+            None => (false, None),
+        };
         Self {
             stream,
             read_buf: Bytes::new(),
-            read_eof: false,
-            read_err: None,
+            read_eof,
+            read_err,
             write_high_water,
             read_waiter: None,
             write_waiter: None,
@@ -622,9 +653,11 @@ impl AsyncRead for MuxStreamIo {
                 .unwrap_or_else(|| Box::pin(self.stream.recv_notify.clone().notified_owned()));
             waiter.as_mut().enable();
 
-            let (ev, wake) = {
+            let (ev, wake, retired) = {
                 let mut guard = self.stream.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.poll_stream_recv(self.stream.id)
+                let (ev, wake) = guard.poll_stream_recv(self.stream.id);
+                let retired = ev.is_none() && guard.is_stream_closed(self.stream.id);
+                (ev, wake, retired)
             };
             if wake {
                 self.stream.wake_driver.notify_one();
@@ -652,6 +685,10 @@ impl AsyncRead for MuxStreamIo {
                         io::ErrorKind::ConnectionReset,
                         format!("hublink stream cancelled ({}): {reason}", code.as_u8()),
                     )));
+                }
+                None if retired => {
+                    self.read_eof = true;
+                    return Poll::Ready(Ok(()));
                 }
                 None => match waiter.as_mut().poll(cx) {
                     Poll::Ready(()) => continue,

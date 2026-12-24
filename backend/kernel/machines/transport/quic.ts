@@ -185,7 +185,7 @@ export async function tryUpgradeToQuic(sshSession: Session, opts: TryUpgradeToQu
     return null;
   }
 
-  let addon = opts.addon ?? (!opts.addonPath && !opts.hostDir && !opts.instance ? getLoadedNativeAddonSync() : null);
+  let addon = opts.addon ?? (!opts.addonPath ? getLoadedNativeAddonSync({ hostDir: opts.hostDir, instance: opts.instance }) : null);
   if (!addon) {
     try {
       addon = await loadNativeAddon({

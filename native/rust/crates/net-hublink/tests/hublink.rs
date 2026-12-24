@@ -967,6 +967,68 @@ fn paused_bypass_queue_enforces_cap_and_credits_only_on_pop() {
 }
 
 #[test]
+fn commit_frame_preserves_undelivered_end_and_bypass_fin_drains_cleanly() {
+    use net_hublink::{
+        bridge_control_bypass, encode_frame, encode_open_aux, flags, FrameType, LaneClass,
+        MuxEngine, MuxOptions, PollOutbound, Role, StreamEvent, StreamKind,
+    };
+
+    // 1. Remote OPEN|FIN followed by local FIN committed BEFORE consumer calls recv():
+    //    terminal_streams MUST record Closed so try_recv() yields StreamEvent::End (no deadlock).
+    let (mut engine, mux, mut incoming, _sess_msgs) =
+        MuxEngine::new(MuxOptions::new(Role::Responder, false)).unwrap();
+    let open_fin = encode_frame(
+        FrameType::Open,
+        flags::FIN,
+        1,
+        encode_open_aux(StreamKind::Request, StreamKind::Request.default_lanes()),
+        b"get",
+    )
+    .unwrap();
+    engine.handle_incoming(LaneClass::Control, open_fin, false);
+    let mut st = incoming.try_recv().unwrap();
+    // Local half-close commits before consumer reads remote End.
+    st.end();
+    while let PollOutbound::Frame { commit, .. } = engine.poll_outbound([true; 3]) {
+        if let Some(c) = commit {
+            engine.commit_frame(c);
+        }
+    }
+    assert!(st.is_closed());
+    assert_eq!(st.try_recv(), Some(StreamEvent::End));
+    assert_eq!(mux.stats().open_streams, 0);
+
+    // 2. Paused stream receiving a bypass frame with FIN must keep the queued bypass
+    //    message until popped and restore session_recv_bytes back to 0.
+    let open2 = encode_frame(
+        FrameType::Open,
+        0,
+        3,
+        encode_open_aux(StreamKind::Request, StreamKind::Request.default_lanes()),
+        b"",
+    )
+    .unwrap();
+    engine.handle_incoming(LaneClass::Control, open2, false);
+    let mut st2 = incoming.try_recv().unwrap();
+    st2.pause(Some(bridge_control_bypass()));
+    st2.end();
+    while let PollOutbound::Frame { commit, .. } = engine.poll_outbound([true; 3]) {
+        if let Some(c) = commit {
+            engine.commit_frame(c);
+        }
+    }
+    let bypass_fin = encode_frame(FrameType::Data, flags::FIN, 3, 0, br#"{"t":"abort"}"#).unwrap();
+    engine.handle_incoming(LaneClass::Control, bypass_fin, false);
+    assert!(!st2.is_closed());
+    let ev = st2.try_recv().expect("bypass frame must not be dropped");
+    assert!(matches!(ev, StreamEvent::Message(m) if m.data.as_ref() == br#"{"t":"abort"}"#));
+    assert_eq!(mux.stats().session_recv_bytes, 0);
+    st2.resume();
+    assert_eq!(st2.try_recv(), Some(StreamEvent::End));
+    assert!(st2.is_closed());
+}
+
+#[test]
 fn cipher_state_rekey_and_nonce_exhaustion() {
     use net_hublink::{CipherState, CryptoError, MAX_NONCE};
 
@@ -984,4 +1046,52 @@ fn cipher_state_rekey_and_nonce_exhaustion() {
         a.encrypt_with_ad(b"", b"x"),
         Err(CryptoError::NonceExhausted)
     );
+}
+
+#[tokio::test]
+async fn into_io_after_unattached_end_and_local_shutdown_returns_clean_eof() {
+    let (client_l0, server_l0) = memory_transport_pair(MemoryTransportConfig::default());
+    let (client, _c_in, _c_sm) =
+        Multiplexer::spawn_l1_only(client_l0, MuxOptions::new(Role::Initiator, false)).unwrap();
+    let (_server, mut s_in, _s_sm) =
+        Multiplexer::spawn_l1_only(server_l0, MuxOptions::new(Role::Responder, false)).unwrap();
+
+    // Client opens a half-open forward stream (OPEN + FIN).
+    let mut c_st = client
+        .open_stream(OpenStreamOptions {
+            kind: StreamKind::Forward,
+            payload: Bytes::from_static(b"fwd"),
+            fin: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut s_st = s_in.recv().await.expect("server accepted stream");
+    // Unattached watcher consumes remote FIN before splicing takes over.
+    assert_eq!(
+        s_st.wait_terminal_while_unattached().await,
+        Some(StreamEvent::End)
+    );
+
+    // Server writes banner + shuts down write half BEFORE reading, retiring the stream
+    // in MuxInner, then reads to EOF (must return Ok(0) immediately without hanging).
+    let mut s_io = s_st.into_io();
+    s_io.write_all(b"banner").await.unwrap();
+    s_io.shutdown().await.unwrap();
+    let mut read_back = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), s_io.read_to_end(&mut read_back))
+        .await
+        .expect("read_to_end must not hang")
+        .unwrap();
+    assert_eq!(n, 0);
+
+    let mut got = Vec::new();
+    while let Some(ev) = c_st.recv().await {
+        match ev {
+            StreamEvent::Message(m) => got.extend_from_slice(&m.data),
+            StreamEvent::End => break,
+            StreamEvent::Cancelled { .. } => panic!("unexpected cancel"),
+        }
+    }
+    assert_eq!(got, b"banner");
 }

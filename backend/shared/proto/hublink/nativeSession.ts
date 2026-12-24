@@ -146,9 +146,11 @@ export class NativeHublinkStreamAdapter implements MuxStream {
   }
 
   /** Transfers ownership of this unattached stream directly to Rust `net-splice`
-   * without popping any message from the Rust receive queue. */
+   * without popping any message from the Rust receive queue. Half-open remote
+   * `FIN` (`this.ended`) is still spliceable because `MuxStreamIo::poll_read`
+   * yields clean EOF while the local write direction remains open. */
   async takeNativeSpliceHandle(): Promise<number | null> {
-    if (this.attached || this.spliced || this.closed || this.ended || this.cancelled) return null;
+    if (this.attached || this.spliced || this.closed || this.cancelled) return null;
     const handle = this.native.spliceHandle;
     if (!handle) return null;
     this.spliced = true;
@@ -156,7 +158,7 @@ export class NativeHublinkStreamAdapter implements MuxStream {
     if (this.idleTask) {
       await this.idleTask;
     }
-    if (this.closed || this.ended || this.cancelled) {
+    if (this.closed || this.cancelled) {
       this.native.cancel(CancelCode.CANCELLED, 'aborted');
       return null;
     }

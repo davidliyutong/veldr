@@ -1560,4 +1560,65 @@ describe('Cloud QR pairing lifecycle', () => {
     expect(fetches).toBe(0);
     expect(h.sockets).toHaveLength(0);
   });
+
+  test('CloudRtcBridge reports rtcAvailable=true with host env/platform when native addon is preloaded', async () => {
+    const { CloudRtcBridge } = await import('./cloud/rtc.ts');
+    const { CloudHttpClient } = await import('#shared/cloud/http.ts');
+    const { hasPreloadedNativeAddon, NATIVE_ABI_VERSION, preloadNativeAddon, resetNativeAddonCache } =
+      await import('#shared/native/index.ts');
+    resetNativeAddonCache();
+    expect(hasPreloadedNativeAddon()).toBe(false);
+    await preloadNativeAddon({
+      addonPath: '/tmp/mock-cloud-rtc-embedded.node',
+      dlopen(mod) {
+        mod.exports = {
+          ping: () => 'pong',
+          abiVersion: () => NATIVE_ABI_VERSION,
+          NativeQuicPeer: class {},
+          NativeYamuxSession: class {},
+          NativeStdioL1Mux: class {},
+          rtcCreatePeer: async () => ({}),
+          rtcStartFusedClient: async () => ({}),
+          rtcStartFusedServer: async () => ({}),
+          spliceStreams: () => ({}),
+        };
+      },
+    });
+    expect(hasPreloadedNativeAddon()).toBe(true);
+    try {
+      const h = makeHarness();
+      const baseDeps = {
+        hubId: h.identity.hubId,
+        hublink: h.hublink,
+        logger: discard,
+        http: new CloudHttpClient(() => Promise.reject(new Error('unused')), 15_000),
+        now: () => Date.now(),
+        rtcOpenTimeoutMs: 5_000,
+        env: process.env,
+        platform: process.platform,
+        instance: 'dev',
+        isClosed: () => false,
+        getCloudUrl: () => '',
+        getCreds: () => null,
+        getSignalPeer: () => undefined,
+        sendSignal: () => {},
+        setLastError: () => {},
+        onStateChange: () => {},
+      };
+      // Host defaults (`env === process.env` and `platform === process.platform`)
+      // recognize the preloaded embedded addon without re-resolving on disk.
+      const hostBridge = new CloudRtcBridge(baseDeps);
+      expect(hostBridge.isAvailable).toBe(true);
+
+      // Explicit custom `env` or `devDir: null` bypasses the preloaded cache.
+      const disabledBridge = new CloudRtcBridge({
+        ...baseDeps,
+        env: {},
+        devDir: null,
+      });
+      expect(disabledBridge.isAvailable).toBe(false);
+    } finally {
+      resetNativeAddonCache();
+    }
+  });
 });

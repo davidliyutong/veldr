@@ -1,7 +1,9 @@
 use std::io::{self, Cursor};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use napi::bindgen_prelude::{spawn, Buffer, Uint8Array};
@@ -12,7 +14,7 @@ use net_quic::{
     QuicSendStream, QuicSession, QuicStream, DEFAULT_ACCEPT_TIMEOUT, DEFAULT_DIAL_TIMEOUT,
     STREAM_ERR_RESET,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{coded_error, quic_error};
@@ -215,6 +217,75 @@ impl NativeQuicSession {
     }
 }
 
+/// Wraps a spliced `QuicRecvStream` so dropping it before observing clean EOF
+/// sends QUIC `STOP_SENDING(STREAM_ERR_RESET)` instead of code 0.
+struct SpliceQuicRecv {
+    inner: QuicRecvStream,
+    eof: bool,
+}
+
+impl AsyncRead for SpliceQuicRecv {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            if buf.filled().len() == before && buf.remaining() > 0 {
+                self.eof = true;
+            }
+        }
+        poll
+    }
+}
+
+impl Drop for SpliceQuicRecv {
+    fn drop(&mut self) {
+        if !self.eof {
+            self.inner.stop(STREAM_ERR_RESET);
+        }
+    }
+}
+
+/// Wraps a spliced `QuicSendStream` so dropping it before clean `poll_shutdown`
+/// sends QUIC `RESET_STREAM(STREAM_ERR_RESET)` instead of quinn's default clean FIN.
+struct SpliceQuicSend {
+    inner: QuicSendStream,
+    finished: bool,
+}
+
+impl AsyncWrite for SpliceQuicSend {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if let Poll::Ready(Ok(())) = &poll {
+            self.finished = true;
+        }
+        poll
+    }
+}
+
+impl Drop for SpliceQuicSend {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.inner.reset(STREAM_ERR_RESET);
+        }
+    }
+}
+
 struct QuicStreamState {
     recv: Arc<tokio::sync::Mutex<Option<QuicRecvStream>>>,
     send: Arc<tokio::sync::Mutex<Option<QuicSendStream>>>,
@@ -269,17 +340,26 @@ impl NativeQuicStream {
                     std::mem::take(&mut *u)
                 };
 
-                let reader: Box<dyn AsyncRead + Send + Unpin> = if unread.is_empty() {
-                    Box::new(recv_stream)
-                } else {
-                    Box::new(Cursor::new(unread).chain(recv_stream))
+                let recv_wrapped = SpliceQuicRecv {
+                    inner: recv_stream,
+                    eof: false,
+                };
+                let send_wrapped = SpliceQuicSend {
+                    inner: send_stream,
+                    finished: false,
                 };
 
-                // Note: quinn drops SendStream/RecvStream on drop which triggers
-                // RESET_STREAM / STOP_SENDING automatically when unfinished.
+                let reader: Box<dyn AsyncRead + Send + Unpin> = if unread.is_empty() {
+                    Box::new(recv_wrapped)
+                } else {
+                    Box::new(Cursor::new(unread).chain(recv_wrapped))
+                };
+
+                // Dropping SpliceQuicSend / SpliceQuicRecv before clean shutdown/EOF
+                // emits RESET_STREAM / STOP_SENDING(STREAM_ERR_RESET).
                 Ok(SpliceEndpoint {
                     reader,
-                    writer: Box::new(send_stream),
+                    writer: Box::new(send_wrapped),
                     reset: Box::new(|_| {}),
                 })
             })
@@ -296,6 +376,38 @@ impl NativeQuicStream {
 impl Drop for NativeQuicStream {
     fn drop(&mut self) {
         unregister_splice_handle(self.splice_handle);
+        // If JS called prepareSplice() and dropped the handle without handing it
+        // to spliceStreams() or calling reset(), abort cleanly with RESET_STREAM /
+        // STOP_SENDING instead of letting quinn's SendStream::drop send a clean FIN.
+        if self.state.splicing.load(Ordering::Acquire) {
+            let code = self.state.reset_code.load(Ordering::Acquire);
+            if let Ok(mut guard) = self.state.send.try_lock() {
+                if let Some(mut send) = guard.take() {
+                    send.reset(code);
+                }
+            } else {
+                let send_arc = self.state.send.clone();
+                spawn(async move {
+                    let mut guard = send_arc.lock().await;
+                    if let Some(mut send) = guard.take() {
+                        send.reset(code);
+                    }
+                });
+            }
+            if let Ok(mut guard) = self.state.recv.try_lock() {
+                if let Some(mut recv) = guard.take() {
+                    recv.stop(code);
+                }
+            } else {
+                let recv_arc = self.state.recv.clone();
+                spawn(async move {
+                    let mut guard = recv_arc.lock().await;
+                    if let Some(mut recv) = guard.take() {
+                        recv.stop(code);
+                    }
+                });
+            }
+        }
     }
 }
 

@@ -181,12 +181,18 @@ async function relay(
   // or mock streams.
   const addon = stream.takeNativeSpliceHandle && conn.takeNativeSplice ? getLoadedNativeAddonSync() : null;
   if (addon && stream.takeNativeSpliceHandle && conn.takeNativeSplice) {
-    const targetHandoff = await conn.takeNativeSplice();
+    let targetHandoff: NativeSpliceHandoff | null;
+    try {
+      targetHandoff = await conn.takeNativeSplice();
+    } catch {
+      tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'splice_handoff_failed' });
+      return;
+    }
     if (targetHandoff) {
       // Once `targetHandoff` is taken, `conn.stream` is irreversibly detached
       // from JS: NEVER fall through to the TS relay, and ALWAYS reset/abort
       // native endpoints and clean up listeners on every exit path.
-      let spliceStarted = false;
+      let spliceCompleted = false;
       let cancelSplice: (() => void) | undefined;
       try {
         if (tracker.finished || stream.closed || signal.aborted || deps.sessionSignal.aborted) {
@@ -197,7 +203,6 @@ async function relay(
           return;
         }
         const splice = addon.spliceStreams(hublinkHandle, targetHandoff.handle, targetHandoff.initialReadBytes, MAX_CHUNK_BYTES);
-        spliceStarted = true;
         cancelSplice = () => splice.cancel();
         if (tracker.finished || signal.aborted || deps.sessionSignal.aborted) {
           cancelSplice();
@@ -205,13 +210,12 @@ async function relay(
           signal.addEventListener('abort', cancelSplice, { once: true });
           deps.sessionSignal.addEventListener('abort', cancelSplice, { once: true });
         }
-        try {
-          await splice.wait();
-        } catch {
-          // Splice already reset endpoints on error/cancel.
-        }
+        await splice.wait();
+        spliceCompleted = true;
+      } catch {
+        // Splice or taker failed; finally ensures both endpoints are reset/cancelled.
       } finally {
-        if (!spliceStarted) {
+        if (!spliceCompleted) {
           targetHandoff.abort?.();
           try {
             conn.close();

@@ -1,5 +1,5 @@
 // An executable the node keeps at a fixed path of its own (herdr-core,
-// pty-holder, the QUIC helper): its SHA-256, read again only when the file
+// pty-holder, termcore): its SHA-256, read again only when the file
 // changed, and installs that write a gzip-compressed copy beside it, check
 // its digest and rename it into place. A rename replaces only the directory
 // entry: processes started from the old file keep running from it (a

@@ -512,8 +512,12 @@ async fn run_fused_loop(
                     }
                     None => {
                         cmd_closed = true;
-                        // Signaling handle dropped; keep session alive while MuxEngine is open!
-                        if !matches!(phase, FusedPhase::Established(_)) {
+                        // Signaling handle dropped; keep Established sessions and
+                        // bounded RejectDraining flushes alive until they complete.
+                        if !matches!(
+                            phase,
+                            FusedPhase::Established(_) | FusedPhase::RejectDraining { .. }
+                        ) {
                             core.close("signaling_dropped");
                         }
                     }

@@ -232,8 +232,13 @@ pub fn parse_spki_sha256(hex_str: &str) -> Result<[u8; 32], QuicError> {
 /// Computes the SHA-256 digest over a DER X.509 certificate's raw
 /// `SubjectPublicKeyInfo` structure (matching Go's `leaf.RawSubjectPublicKeyInfo`).
 pub fn extract_spki_sha256(cert_der: &[u8]) -> Result<[u8; 32], QuicError> {
-    let (_, cert) = parse_x509_certificate(cert_der)
+    let (rem, cert) = parse_x509_certificate(cert_der)
         .map_err(|e| QuicError::CertError(format!("parse X.509 certificate: {e}")))?;
+    if !rem.is_empty() {
+        return Err(QuicError::CertError(
+            "trailing bytes after X.509 certificate".to_string(),
+        ));
+    }
     let digest = Sha256::digest(cert.public_key().raw);
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);

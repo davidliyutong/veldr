@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import { PassThrough, Writable } from 'node:stream';
+import { Reader } from '#shared/lib/streamio.ts';
 import { resolveNativeAddonSync } from '#shared/native/index.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { CancelCode, type CancelCodeValue } from '#shared/proto/hublink/frame.ts';
@@ -510,11 +511,83 @@ describe.skipIf(!hasNativeSplice)('serveForwardStream native Rust net-splice fas
       const served2 = serveForwardStream(s2, cancelDeps);
       await c2.send(Buffer.from('wake'));
       const qst2 = await srvAccepted;
-      qst2.on('error', () => {});
+      const qst2Err = Promise.withResolvers<Error | null>();
+      qst2.on('error', (err) => qst2Err.resolve(err));
+      qst2.on('end', () => qst2Err.resolve(null));
+      qst2.resume();
       active.abort('off');
       await Promise.all([c2Cancel.promise, served2]);
+      // Cancelled QUIC splice MUST deliver RESET_STREAM (not clean EOF)!
+      const err2 = await qst2Err.promise;
+      expect(err2).not.toBeNull();
 
-      // 3. Aborted/null hublink splice handoff aborts taken target handoff cleanly
+      // 3. Half-open OPEN+FIN forward stream + >16 KiB immediate target banner
+      //    read ahead via Reader.releaseRaw() splices cleanly with zero duplication!
+      const banner = randomBytes(24 * 1024);
+      const tail = randomBytes(8 * 1024);
+      const srv3 = (async () => {
+        const st = await quic.qServer.accept();
+        // Send JSON dial reply + immediate 24 KiB banner back-to-back before client writes!
+        st.write(Buffer.concat([Buffer.from('{"ok":true}\n'), banner]));
+        // Wait for remote half-close EOF from the OPEN+FIN client stream, then send tail + FIN.
+        await new Promise<void>((resolve, reject) => {
+          st.on('data', () => {})
+            .once('end', resolve)
+            .once('error', reject);
+          st.resume();
+        });
+        st.end(tail);
+      })();
+
+      const { deps: halfOpenDeps } = makeDeps({
+        dial: async () => {
+          const qs = await quic.qClient.open();
+          // Emit the dial request header so QUIC opens the stream on the server.
+          qs.write('{"op":"dial"}\n');
+          const reader = new Reader(qs);
+          // Read only the JSON dial reply line, leaving the 24 KiB banner buffered in Reader.
+          let line = '';
+          for (;;) {
+            const c = await reader.chunk(1);
+            if (!c) break;
+            const ch = c.toString('utf8');
+            if (ch === '\n') break;
+            line += ch;
+          }
+          expect(line).toBe('{"ok":true}');
+          return {
+            get readable() {
+              return reader.release();
+            },
+            writable: qs,
+            takeNativeSplice: async () => {
+              const pre = reader.releaseRaw();
+              const h = await qs.takeNativeSpliceHandle();
+              if (!h) return null;
+              const prefix =
+                pre.length > 0 && h.initialReadBytes?.length
+                  ? Buffer.concat([pre, h.initialReadBytes])
+                  : pre.length > 0
+                    ? pre
+                    : h.initialReadBytes;
+              return { handle: h.handle, initialReadBytes: prefix, abort: h.abort };
+            },
+            close: () => qs.destroy(),
+          };
+        },
+      });
+      const cOpenFin = rtc.cSession.openStream({ kind: 'forward', payload, fin: true });
+      const sOpenFin = await rtc.nextServerStream();
+      const gotBanner: Buffer[] = [];
+      const openFinDone = Promise.withResolvers<void>();
+      cOpenFin.onMessage((m) => gotBanner.push(Buffer.from(m)));
+      cOpenFin.onEnd(() => openFinDone.resolve());
+      await Promise.all([srv3, openFinDone.promise, serveForwardStream(sOpenFin, halfOpenDeps)]);
+      const combined = Buffer.concat(gotBanner);
+      expect(combined.length).toBe(banner.length + tail.length);
+      expect(combined.equals(Buffer.concat([banner, tail]))).toBe(true);
+
+      // 4. Aborted/null hublink splice handoff aborts taken target handoff cleanly
       //    without falling through to TS relay or leaking native target streams.
       let targetAborted = false;
       let targetClosed = false;

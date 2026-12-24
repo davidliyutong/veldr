@@ -1052,6 +1052,71 @@ mod tests {
             assert!(got.iter().all(|&b| b == 0x5A));
             client.close();
         }
+
+        // 5. reset() in LocalClose emits RST immediately so peer read/write aborts promptly.
+        {
+            let (client, server) = duplex_pair(
+                Config {
+                    keep_alive: Duration::ZERO,
+                    ..Config::default()
+                },
+                Config {
+                    keep_alive: Duration::ZERO,
+                    ..Config::default()
+                },
+            );
+            let mut cs = client.open_stream().await.unwrap();
+            let mut ss = server.accept_stream().await.unwrap();
+            cs.write_all(b"req").await.unwrap();
+            cs.shutdown().await.unwrap(); // LocalClose
+            let mut req = Vec::new();
+            ss.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"req");
+
+            // Now abort from LocalClose via reset(); peer must observe ConnectionReset immediately.
+            cs.reset();
+            let write_res = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Err(e) = ss.write_all(b"reply-chunk").await {
+                        return e;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("peer did not observe RST from LocalClose");
+            assert_eq!(write_res.kind(), io::ErrorKind::ConnectionReset);
+            client.close();
+            server.close();
+        }
+
+        // 6. SYN|FIN still sends ACK on accept so opener's inflight_syns never deadlocks.
+        {
+            let (client, server) = duplex_pair(
+                Config {
+                    keep_alive: Duration::ZERO,
+                    accept_backlog: 4,
+                    ..Config::default()
+                },
+                Config {
+                    keep_alive: Duration::ZERO,
+                    accept_backlog: 4,
+                    ..Config::default()
+                },
+            );
+            let mut held_server = Vec::new();
+            // Open 8 streams (> accept_backlog=4) that half-close immediately before server replies.
+            for _ in 0..8 {
+                let mut cs = client.open_stream().await.unwrap();
+                cs.shutdown().await.unwrap();
+                let ss = server.accept_stream().await.unwrap();
+                // Keep server stream open (not writing/closing yet); accept's WindowUpdate must carry ACK.
+                held_server.push((cs, ss));
+            }
+            drop(held_server);
+            client.close();
+            server.close();
+        }
     }
 
     #[test]

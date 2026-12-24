@@ -5,7 +5,7 @@
 import { buildIceServers } from '#shared/cloud/ice.ts';
 import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { getLoadedNativeAddonSync, resolveNativeAddonSync, type LoadNativeAddonOptions } from '#shared/native/index.ts';
+import { hasPreloadedNativeAddon, resolveNativeAddonSync, type LoadNativeAddonOptions } from '#shared/native/index.ts';
 import type { FusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
 import type { RtcIceCandidate, RtcIceServer, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import { isLoopbackCloudUrl } from '../listen.ts';
@@ -38,6 +38,7 @@ export interface CloudRtcBridgeDeps {
   /** Default: RTC_FAILED_GRACE_MS. */
   readonly rtcFailedGraceMs?: number;
   readonly nativeAddonPath?: string;
+  readonly instance?: string;
   readonly env?: NodeJS.ProcessEnv;
   /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
   readonly devDir?: string | null;
@@ -72,7 +73,12 @@ export class CloudRtcBridge {
   get isAvailable(): boolean {
     if (this.rtcHelper) return true;
     const addonOpts = this.addonResolveOpts();
-    if (!addonOpts.addonPath && !addonOpts.env && addonOpts.devDir === undefined && !addonOpts.platform && getLoadedNativeAddonSync()) {
+    const usesHostDefaults =
+      !addonOpts.addonPath &&
+      addonOpts.devDir === undefined &&
+      (!addonOpts.env || addonOpts.env === process.env) &&
+      (!addonOpts.platform || addonOpts.platform === process.platform);
+    if (usesHostDefaults && hasPreloadedNativeAddon()) {
       return true;
     }
     return Boolean(resolveNativeAddonSync(addonOpts));
@@ -391,6 +397,7 @@ export class CloudRtcBridge {
   private addonResolveOpts(): LoadNativeAddonOptions {
     return {
       ...(this.d.nativeAddonPath ? { addonPath: this.d.nativeAddonPath } : {}),
+      ...(this.d.instance ? { instance: this.d.instance } : {}),
       ...(this.d.env ? { env: this.d.env } : {}),
       ...(this.d.devDir !== undefined ? { devDir: this.d.devDir } : {}),
       ...(this.d.platform ? { platform: this.d.platform } : {}),
