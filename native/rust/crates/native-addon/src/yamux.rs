@@ -259,6 +259,13 @@ pub struct NativeYamuxSession {
     bridge: Arc<ChannelBridge>,
 }
 
+impl Drop for NativeYamuxSession {
+    fn drop(&mut self) {
+        self.session.close();
+        self.bridge.end_inbound();
+    }
+}
+
 #[napi]
 impl NativeYamuxSession {
     #[napi(constructor)]
@@ -346,12 +353,11 @@ impl NativeYamuxSession {
     #[napi]
     pub async fn ping(&self, timeout_ms: Option<u32>) -> Result<f64> {
         let dur = match timeout_ms {
-            Some(ms) if ms > 0 => {
-                tokio::time::timeout(Duration::from_millis(u64::from(ms)), self.session.ping())
-                    .await
-                    .map_err(|_| coded_error("ETIMEDOUT", "ping timeout"))?
-                    .map_err(yamux_error)?
-            }
+            Some(ms) if ms > 0 => self
+                .session
+                .ping_with_timeout(Duration::from_millis(u64::from(ms)))
+                .await
+                .map_err(yamux_error)?,
             _ => self.session.ping().await.map_err(yamux_error)?,
         };
         Ok(dur.as_secs_f64() * 1000.0)

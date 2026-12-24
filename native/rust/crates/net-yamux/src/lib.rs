@@ -942,6 +942,118 @@ mod tests {
         server.close();
     }
 
+    #[tokio::test]
+    async fn local_close_preserves_data_with_fin_and_validates_syn_and_grow_window() {
+        // 1. Config rejects accept_backlog == 0.
+        let (_a, b) = tokio::io::duplex(4096);
+        let err = YamuxSession::client(
+            b,
+            Config {
+                accept_backlog: 0,
+                ..Config::default()
+            },
+        )
+        .err()
+        .expect("accept_backlog 0 must fail");
+        assert_eq!(err.code(), "EINVAL");
+
+        // 2. Receiving T_DATA | FIN while in LocalClose preserves final body bytes.
+        {
+            let (mut raw_peer, sess_end) = tokio::io::duplex(64 * 1024);
+            let client = YamuxSession::client(
+                sess_end,
+                Config {
+                    keep_alive: Duration::ZERO,
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+            let mut st = client.open_stream().await.unwrap();
+            let sid = st.id();
+            // Client half-closes write -> LocalClose.
+            st.shutdown().await.unwrap();
+            // Drain client's SYN + FIN control frames from raw_peer.
+            let mut drain = [0u8; 24];
+            raw_peer.read_exact(&mut drain).await.unwrap();
+
+            // Server sends single T_DATA | ACK | FIN frame containing final response bytes.
+            let payload = b"final-body-with-fin";
+            let hdr = FrameHeader::new(
+                FrameType::Data,
+                flags::ACK | flags::FIN,
+                sid,
+                payload.len() as u32,
+            )
+            .encode();
+            raw_peer.write_all(&hdr).await.unwrap();
+            raw_peer.write_all(payload).await.unwrap();
+
+            let mut got = Vec::new();
+            st.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, payload);
+            client.close();
+        }
+
+        // 3. Peer SYN with stream ID 0 or wrong parity (odd ID sent to client) fails with EPROTO.
+        for bad_id in [0u32, 3u32] {
+            let (mut raw_peer, sess_end) = tokio::io::duplex(4096);
+            let client = YamuxSession::client(
+                sess_end,
+                Config {
+                    keep_alive: Duration::ZERO,
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+            let bad_syn = FrameHeader::new(FrameType::WindowUpdate, flags::SYN, bad_id, 0).encode();
+            raw_peer.write_all(&bad_syn).await.unwrap();
+            let close_err = tokio::time::timeout(Duration::from_secs(2), client.closed())
+                .await
+                .expect("session should close on invalid SYN stream id")
+                .expect("expected protocol error");
+            assert_eq!(close_err.code(), "EPROTO");
+        }
+
+        // 4. grow_window allows single T_DATA frame larger than default max_stream_window.
+        {
+            let (mut raw_peer, sess_end) = tokio::io::duplex(2 << 20);
+            let client = YamuxSession::client(
+                sess_end,
+                Config {
+                    keep_alive: Duration::ZERO,
+                    max_stream_window: INITIAL_WINDOW,
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+            let mut st = client.open_stream().await.unwrap();
+            let sid = st.id();
+            // Send a frame of size INITIAL_WINDOW + 1024 (> config.max_stream_window, <= grown window).
+            let big_len = (INITIAL_WINDOW as usize) + 1024;
+            let big = vec![0x5Au8; big_len];
+            let hdr = FrameHeader::new(FrameType::Data, flags::FIN, sid, big_len as u32).encode();
+            let ack = FrameHeader::new(FrameType::WindowUpdate, flags::ACK, sid, 0).encode();
+            let mut syn = [0u8; 12];
+            raw_peer.read_exact(&mut syn).await.unwrap();
+            raw_peer.write_all(&ack).await.unwrap();
+            // Wait briefly for client reader_loop to establish the stream, then grow window.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            st.grow_window(INITIAL_WINDOW * 2);
+            let writer = tokio::spawn(async move {
+                let mut wu = [0u8; 12];
+                raw_peer.read_exact(&mut wu).await.unwrap();
+                raw_peer.write_all(&hdr).await.unwrap();
+                raw_peer.write_all(&big).await.unwrap();
+            });
+            let mut got = Vec::with_capacity(big_len);
+            st.read_to_end(&mut got).await.unwrap();
+            writer.await.unwrap();
+            assert_eq!(got.len(), big_len);
+            assert!(got.iter().all(|&b| b == 0x5A));
+            client.close();
+        }
+    }
+
     #[test]
     fn stream_implements_async_read_write_send_unpin() {
         fn assert_stream<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>() {}

@@ -19,6 +19,7 @@ import type { Server, Socket } from 'node:net';
 import { posix } from 'node:path';
 import { dirsFor, makeDirs } from '#shared/host/hostdirs.ts';
 import { takeNodeReadyFd, writeNodeReady, writeNodeReadyError } from '#shared/host/nodestart.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { NodeOp, readLine, writeLine, type NodeHello, type NodeInfo, type Reply } from '#shared/proto/agentproto/index.ts';
@@ -114,6 +115,12 @@ export async function runNode(o: NodeOptions): Promise<void> {
   try {
     dirs = dirsFor(o.instance);
     makeDirs(dirs);
+    // Preload the embedded/sibling Rust native addon into the process cache so
+    // synchronous callers (e.g. `createYamux` on accepted connections) use Rust
+    // `net-yamux` with 50ms LEDBAT instead of falling back to pure-TS Yamux.
+    await preloadNativeAddon({ hostDir: dirs.host, instance: o.instance }).catch((e) => {
+      log(`native addon preload skipped: ${(e as Error).message}`);
+    });
     sock = nodeSocket(dirs.run);
     lock = openSync(posix.join(dirs.run, 'node.lock'), 'a+', 0o600);
     if (!tryLock(lock)) {

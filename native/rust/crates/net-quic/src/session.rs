@@ -15,6 +15,7 @@ use quinn_proto::VarInt;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{perform_client_auth, perform_server_auth, validate_token};
 use crate::error::{
@@ -58,6 +59,10 @@ pub const INITIAL_CONN_RECV_WINDOW: u32 = 4 << 20;
 
 /// Maximum connection-level receive window (32 MiB).
 pub const MAX_CONN_RECV_WINDOW: u32 = 32 << 20;
+
+/// Maximum concurrent in-flight QUIC handshakes on a single-shot listener
+/// (bounds memory/CPU against handshake floods while keeping legitimate peer unblocked).
+const MAX_INFLIGHT_HANDSHAKES: usize = 64;
 
 /// Synthetic SNI passed to `quinn::Endpoint::connect` (certificates are
 /// self-signed and verified strictly by pinned SPKI SHA-256, not hostname).
@@ -112,6 +117,12 @@ impl ListenConfig {
     }
 }
 
+impl Drop for ListenConfig {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 /// Configuration for an outbound QUIC dialer.
 #[derive(Debug, Clone)]
 pub struct DialConfig {
@@ -120,6 +131,12 @@ pub struct DialConfig {
     pub peer_spki: [u8; 32],
     pub token: Vec<u8>,
     pub timeout: Duration,
+}
+
+impl Drop for DialConfig {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 impl DialConfig {
@@ -206,7 +223,7 @@ fn make_endpoint_config() -> Result<EndpointConfig, QuicError> {
 pub struct QuicListener {
     endpoint: Option<Endpoint>,
     info: ListenInfo,
-    token: Vec<u8>,
+    token: Zeroizing<Vec<u8>>,
     accept_timeout: Duration,
     reject_slot: RejectSlot,
 }
@@ -253,7 +270,7 @@ impl QuicListener {
         Ok(Self {
             endpoint: Some(endpoint),
             info,
-            token: cfg.token,
+            token: Zeroizing::new(cfg.token.clone()),
             accept_timeout,
             reject_slot,
         })
@@ -311,6 +328,10 @@ impl QuicListener {
                             return Err(QuicError::AcceptFailed("endpoint closed".to_string()));
                         }
                         Ok(Some(incoming)) => {
+                            if handshakes.len() >= MAX_INFLIGHT_HANDSHAKES {
+                                incoming.refuse();
+                                continue;
+                            }
                             let Ok(connecting) = incoming.accept() else {
                                 continue;
                             };

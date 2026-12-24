@@ -584,6 +584,39 @@ describe('channels of the app over stdio mux', () => {
     term.client.close();
     parent.close();
   });
+
+  test('retires streams in both half-close orders with zero leaked openStreams', async () => {
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+
+    const child = muxChild(toChild, fromChild);
+    child.on('message', (e) => {
+      const m = e.data as ToHub;
+      const port = e.ports[0];
+      if (m.t === 'request' && port) {
+        void serveHublinkRequest(port, m.head, async () => Response.json({ ok: true }));
+      }
+    });
+
+    const parent = muxParent(fromChild, toChild);
+    const head: RequestHead = {
+      method: 'GET',
+      url: `${ORIGIN}/api/ping`,
+      headers: [
+        ['host', `${SLUG}.localhost`],
+        ['origin', ORIGIN],
+      ],
+      body: false,
+    };
+    for (let i = 0; i < 20; i++) {
+      const port = parent.send({ t: 'request', head }, true)!;
+      const res = await request(port, head, null);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+    }
+    await waitFor('all stdio streams retired', () => parent.stats().openStreams === 0);
+    parent.close();
+  });
 });
 
 describe('start', () => {

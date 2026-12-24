@@ -382,12 +382,19 @@ impl RtcCore {
                         "setRemoteDescription(answer) without pending offer".into(),
                     ));
                 };
-                let answer = SdpAnswer::from_sdp_string(&desc.sdp)
-                    .map_err(|e| RtcError::RemoteDescFailed(format!("invalid SDP answer: {e}")))?;
+                let answer = SdpAnswer::from_sdp_string(&desc.sdp).map_err(|e| {
+                    if self.restarting {
+                        self.fail_restart(&e.to_string());
+                    }
+                    RtcError::RemoteDescFailed(format!("invalid SDP answer: {e}"))
+                })?;
                 self.rtc
                     .sdp_api()
                     .accept_answer(pending, answer)
                     .map_err(|e| {
+                        if self.restarting {
+                            self.fail_restart(&e.to_string());
+                        }
                         RtcError::RemoteDescFailed(format!("accept answer failed: {e}"))
                     })?;
             }
@@ -775,18 +782,23 @@ impl RtcCore {
         };
 
         // Validate reliability contract: every hublink DataChannel MUST be ordered & reliable.
-        if let Some(ch) = self.rtc.channel(cid) {
-            if let Some(cfg) = ch.config() {
-                if !cfg.ordered || cfg.reliability != Reliability::Reliable {
-                    self.rtc.direct_api().close_data_channel(cid);
-                    self.emit_error(
-                        "invalid_channel_config",
-                        format!("lane {label:?} must be ordered and reliable"),
-                        None,
-                    );
-                    return;
-                }
-            }
+        // Fail closed when channel metadata is absent.
+        let valid_cfg = self
+            .rtc
+            .channel(cid)
+            .and_then(|ch| {
+                ch.config()
+                    .map(|cfg| cfg.ordered && cfg.reliability == Reliability::Reliable)
+            })
+            .unwrap_or(false);
+        if !valid_cfg {
+            self.rtc.direct_api().close_data_channel(cid);
+            self.emit_error(
+                "invalid_channel_config",
+                format!("lane {label:?} must be ordered and reliable"),
+                None,
+            );
+            return;
         }
 
         let idx = lane.index();

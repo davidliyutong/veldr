@@ -184,12 +184,22 @@ describe.skipIf(!hasNative)('in-process fused Rust WebRTC + Noise IK + L1 Mux', 
     clientReady = true;
     for (const c of toClient.splice(0)) client.addIceCandidate(c);
 
-    const serverStreams =
-      Promise.withResolvers<Awaited<ReturnType<typeof server.waitSession>>['openStream'] extends (...a: never[]) => infer R ? R : never>();
+    type StreamT = Awaited<ReturnType<typeof server.waitSession>>['openStream'] extends (...a: never[]) => infer R ? R : never;
+    const incomingStreams: StreamT[] = [];
+    const streamWaiters: Array<(st: StreamT) => void> = [];
+    const nextServerStream = (): Promise<StreamT> => {
+      const queued = incomingStreams.shift();
+      if (queued) return Promise.resolve(queued);
+      return new Promise<StreamT>((resolve) => streamWaiters.push(resolve));
+    };
     const [cSession, sSession] = await Promise.all([
       client.waitSession(),
       server.waitSession({
-        onStream: (st) => serverStreams.resolve(st),
+        onStream: (st) => {
+          const waiter = streamWaiters.shift();
+          if (waiter) waiter(st);
+          else incomingStreams.push(st);
+        },
       }),
     ]);
 
@@ -209,7 +219,7 @@ describe.skipIf(!hasNative)('in-process fused Rust WebRTC + Noise IK + L1 Mux', 
 
       // L1 stream round-trip
       const outStream = cSession.openStream({ kind: 'request', payload: new TextEncoder().encode('hello-open') });
-      const inStream = await serverStreams.promise;
+      const inStream = await nextServerStream();
       expect(new TextDecoder().decode(inStream.openPayload)).toBe('hello-open');
       inStream.onMessage((msg, aux) => {
         expect(aux).toBe(7);
@@ -221,6 +231,17 @@ describe.skipIf(!hasNative)('in-process fused Rust WebRTC + Noise IK + L1 Mux', 
       });
       await outStream.send(new TextEncoder().encode('world'), { fin: true, aux: 7 });
       expect(await reply).toEqual({ text: 'echo:world', aux: 8 });
+
+      // Pure remote OPEN+FIN stream delivers onEnd even when onMessage attaches synchronously
+      // (regression test for watchIdleTerminal race).
+      const openFinClient = cSession.openStream({ kind: 'request', payload: Buffer.from('get'), fin: true });
+      const openFinServer = await nextServerStream();
+      const emptyFinDone = Promise.withResolvers<void>();
+      openFinServer.onMessage(() => {});
+      openFinServer.onEnd(() => emptyFinDone.resolve());
+      await emptyFinDone.promise;
+      openFinServer.end();
+      openFinClient.end();
     } finally {
       cSession.close('done');
       sSession.close('done');
@@ -228,11 +249,13 @@ describe.skipIf(!hasNative)('in-process fused Rust WebRTC + Noise IK + L1 Mux', 
       server.close('done');
     }
 
-    // 2. Revoked device rejected with typed HublinkHandshakeError('device_revoked')
+    // 3. Revoked device rejected with typed HublinkHandshakeError('device_revoked')
+    //    AND untrusted peer build containing '}]' preserves peer metadata cleanly.
+    const trickyBuild = 'peer-v1}]{"injected":true}';
     const revClient = await startFusedRtcClient(
       { includeLoopback: true },
       {
-        hello: TEST_HELLO,
+        hello: { ...TEST_HELLO, build: trickyBuild },
         staticKeyPair: clientKp,
         serverStaticPubKey: serverKp.publicKey,
         handshakeTimeoutMs: 10_000,
@@ -241,7 +264,7 @@ describe.skipIf(!hasNative)('in-process fused Rust WebRTC + Noise IK + L1 Mux', 
     const revServer = await startFusedRtcServer(
       { includeLoopback: true },
       {
-        hello: TEST_HELLO,
+        hello: { ...TEST_HELLO, build: trickyBuild },
         staticKeyPair: serverKp,
         lookupDevice: () => ({ status: 'revoked' }),
         handshakeTimeoutMs: 10_000,
@@ -275,9 +298,12 @@ describe.skipIf(!hasNative)('in-process fused Rust WebRTC + Noise IK + L1 Mux', 
     const clientWait = revClient.waitSession().catch((e) => e);
     const serverWait = revServer.waitSession().catch((e) => e);
     const clientErr = await clientWait;
-    await serverWait;
+    const serverErr = await serverWait;
     expect(clientErr).toBeInstanceOf(HublinkHandshakeError);
     expect((clientErr as HublinkHandshakeError).code).toBe('device_revoked');
+    expect((clientErr as HublinkHandshakeError).peerBuild).toBe(trickyBuild);
+    expect(serverErr).toBeInstanceOf(HublinkHandshakeError);
+    expect((serverErr as HublinkHandshakeError).peerBuild).toBe(trickyBuild);
     revClient.close('done');
     revServer.close('done');
   }, 15_000);

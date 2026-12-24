@@ -513,6 +513,54 @@ describe.skipIf(!hasNativeSplice)('serveForwardStream native Rust net-splice fas
       qst2.on('error', () => {});
       active.abort('off');
       await Promise.all([c2Cancel.promise, served2]);
+
+      // 3. Aborted/null hublink splice handoff aborts taken target handoff cleanly
+      //    without falling through to TS relay or leaking native target streams.
+      let targetAborted = false;
+      let targetClosed = false;
+      let tsWritableUsed = false;
+      const { deps: nullHandoffDeps } = makeDeps({
+        dial: async () => {
+          const qs = await quic.qClient.open();
+          const baseClose = () => {
+            targetClosed = true;
+            qs.destroy();
+          };
+          return {
+            readable: qs,
+            writable: new Writable({
+              write(_c, _e, cb) {
+                tsWritableUsed = true;
+                cb();
+              },
+            }),
+            takeNativeSplice: async () => {
+              const h = await qs.takeNativeSpliceHandle();
+              if (!h) return null;
+              return {
+                handle: h.handle,
+                initialReadBytes: h.initialReadBytes,
+                abort: () => {
+                  targetAborted = true;
+                  h.abort?.();
+                },
+              };
+            },
+            close: baseClose,
+          };
+        },
+      });
+      const c3 = rtc.cSession.openStream({ kind: 'forward', payload });
+      const s3 = await rtc.nextServerStream();
+      // Force takeNativeSpliceHandle() on hublink stream to return null after target handoff succeeds.
+      s3.takeNativeSpliceHandle = async () => null;
+      const c3Cancel = Promise.withResolvers<void>();
+      c3.onCancel(() => c3Cancel.resolve());
+      await serveForwardStream(s3, nullHandoffDeps);
+      await c3Cancel.promise;
+      expect(targetAborted).toBe(true);
+      expect(targetClosed).toBe(true);
+      expect(tsWritableUsed).toBe(false);
     } finally {
       rtc.close();
       quic.close();

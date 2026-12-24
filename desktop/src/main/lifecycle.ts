@@ -19,6 +19,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { electronPort, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
+import { getLoadedNativeAddonSync } from '../../../backend/shared/native/index';
 import { dataDir, NAME, SLUG } from '../../../backend/shared/lib/brand';
 import type { OpenedFolders } from '@workspace/desktop-contract';
 import { BrowserCdpController } from '../browserCdp';
@@ -309,6 +310,17 @@ export async function bootApp(
     platform,
     standalone: app.isPackaged,
   };
+  try {
+    getLoadedNativeAddonSync(nativeAddon);
+  } catch (err) {
+    state.diagnostics.record({
+      channel: 'shell:hub',
+      level: 'warn',
+      code: 'native_addon_preload',
+      message: 'native addon preload failed; falling back to pure-TS stdio mux',
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
   const hubSpawn = hubSpawnSpec(devMode.hubCommand, devMode.hubArgs, platform);
   const spawner: HubSpawner = {
     fork: () =>

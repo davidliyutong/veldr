@@ -247,6 +247,16 @@ pub enum PendingIceTxn {
     },
 }
 
+impl PendingIceTxn {
+    fn server_addr(&self) -> SocketAddr {
+        match self {
+            PendingIceTxn::StunBinding { server_addr, .. }
+            | PendingIceTxn::TurnAllocateInitial { server_addr, .. }
+            | PendingIceTxn::TurnAllocateAuth { server_addr, .. } => *server_addr,
+        }
+    }
+}
+
 /// Result produced when an incoming UDP packet is consumed by STUN/TURN gathering
 /// or unwrapped from a TURN Data Indication.
 pub enum GatherPacketOutcome {
@@ -285,7 +295,7 @@ impl IceGatherer {
         &mut self,
         servers: &[RtcIceServer],
         sockets: &[BoundSocket],
-        include_loopback: bool,
+        _include_loopback: bool,
     ) {
         let endpoints = parse_ice_servers(servers);
         if endpoints.is_empty() || sockets.is_empty() {
@@ -305,12 +315,11 @@ impl IceGatherer {
                 };
                 addr
             };
-            // Choose a matching IP-family socket (preferring non-loopback unless targeting loopback).
+            // Choose a matching IP-family socket whose loopback scope matches the server
+            // (never send public STUN/TURN requests out of a loopback-bound socket).
             let Some((sock_idx, bound)) = sockets.iter().enumerate().find(|(_, b)| {
                 b.local_addr.is_ipv4() == server_addr.is_ipv4()
-                    && (server_addr.ip().is_loopback() == b.local_addr.ip().is_loopback()
-                        || (!server_addr.ip().is_loopback() && !b.local_addr.ip().is_loopback())
-                        || include_loopback)
+                    && b.local_addr.ip().is_loopback() == server_addr.ip().is_loopback()
             }) else {
                 continue;
             };
@@ -384,7 +393,15 @@ impl IceGatherer {
             };
         }
 
-        // Check if this transaction ID belongs to one of our gathering requests.
+        // Verify both transaction ID and source address before consuming the transaction
+        // so spoofed off-path packets cannot cancel a pending STUN/TURN gathering request.
+        if self
+            .txns
+            .get(&parsed.tid)
+            .is_none_or(|txn| txn.server_addr() != from)
+        {
+            return GatherPacketOutcome::PassToRtc;
+        }
         let Some(txn) = self.txns.remove(&parsed.tid) else {
             return GatherPacketOutcome::PassToRtc;
         };
@@ -811,8 +828,12 @@ fn parse_stun_packet(buf: &[u8]) -> Result<ParsedStun, ()> {
             ATTR_XOR_RELAYED_ADDRESS => out.xor_relayed_addr = decode_xor_addr(val, &tid),
             ATTR_XOR_PEER_ADDRESS => out.xor_peer_addr = decode_xor_addr(val, &tid),
             ATTR_DATA => out.data = Some(val.to_vec()),
-            ATTR_REALM => out.realm = std::str::from_utf8(val).ok().map(String::from),
-            ATTR_NONCE => out.nonce = std::str::from_utf8(val).ok().map(String::from),
+            ATTR_REALM if val.len() <= 763 => {
+                out.realm = std::str::from_utf8(val).ok().map(String::from);
+            }
+            ATTR_NONCE if val.len() <= 763 => {
+                out.nonce = std::str::from_utf8(val).ok().map(String::from);
+            }
             ATTR_LIFETIME if val.len() == 4 => {
                 out.lifetime = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
             }

@@ -245,6 +245,7 @@ export interface NativeStdioBatch {
   readonly sessionMessages: Buffer[];
   readonly newStreams: NativeStdioStreamInfo[];
   readonly streamEvents: NativeStdioStreamEvent[];
+  readonly retiredStreamIds: number[];
   readonly closedReason?: string;
 }
 

@@ -131,18 +131,97 @@ impl HublinkSession {
     }
 }
 
-/// Reads the first control-lane message from `l0` while buffering any racing
-/// `events`/`bulk` messages in bounded queues (preserving wire order across
-/// handshake completion, matching `firstControl` in `transport.ts`).
+/// Sends a Noise handshake message on `LaneClass::Control`, retrying on
+/// `SendOutcome::WouldBlock` once `L0Event::Drain` fires while preserving any
+/// racing inbound messages in `pre_queued`.
+async fn send_control_handshake_msg(
+    l0: &mut L0Transport,
+    msg: Bytes,
+    pre_queued: &mut [BoundedLaneQueue; 3],
+    timeout: Duration,
+    label: &str,
+) -> Result<(), HandshakeError> {
+    let send_fut = async {
+        loop {
+            match l0.sender.try_send(LaneClass::Control, msg.clone()) {
+                SendOutcome::Sent | SendOutcome::Backpressured => return Ok(()),
+                SendOutcome::Closed => {
+                    return Err(HandshakeError::new(
+                        HandshakeErrorCode::HandshakeFailed,
+                        format!("transport closed before sending {label}"),
+                    )
+                    .with_transport_lost(true));
+                }
+                SendOutcome::WouldBlock => match l0.events.recv().await {
+                    Some(L0Event::Drain {
+                        lane: LaneClass::Control,
+                    }) => continue,
+                    Some(L0Event::Drain { .. }) => continue,
+                    Some(L0Event::Message { lane, payload }) => {
+                        if pre_queued[lane.index()].push(payload).is_err() {
+                            l0.sender.close("pre_handler_overflow");
+                            return Err(HandshakeError::new(
+                                HandshakeErrorCode::HandshakeFailed,
+                                "transport closed during handshake: pre_handler_overflow",
+                            )
+                            .with_transport_lost(true));
+                        }
+                    }
+                    Some(L0Event::Closed { reason }) => {
+                        return Err(HandshakeError::new(
+                            HandshakeErrorCode::HandshakeFailed,
+                            format!("transport closed while sending {label}: {reason}"),
+                        )
+                        .with_transport_lost(true));
+                    }
+                    None => {
+                        return Err(HandshakeError::new(
+                            HandshakeErrorCode::HandshakeFailed,
+                            format!("transport closed while sending {label}: eof"),
+                        )
+                        .with_transport_lost(true));
+                    }
+                },
+            }
+        }
+    };
+
+    if timeout.is_zero() {
+        return send_fut.await;
+    }
+    tokio::time::timeout(timeout, send_fut).await.map_err(|_| {
+        l0.sender.close("handshake timeout");
+        HandshakeError::new(
+            HandshakeErrorCode::HandshakeFailed,
+            format!("handshake timed out while sending {label}"),
+        )
+        .with_transport_lost(true)
+    })?
+}
+
 async fn recv_first_control(
     l0: &mut L0Transport,
     timeout: Duration,
 ) -> Result<(Bytes, [BoundedLaneQueue; 3]), HandshakeError> {
-    let mut pre_queued = [
+    let pre_queued = [
         BoundedLaneQueue::new(DEFAULT_PENDING_BYTES, MAX_PENDING_MESSAGES),
         BoundedLaneQueue::new(DEFAULT_PENDING_BYTES, MAX_PENDING_MESSAGES),
         BoundedLaneQueue::new(DEFAULT_PENDING_BYTES, MAX_PENDING_MESSAGES),
     ];
+    recv_first_control_with_queue(l0, pre_queued, timeout).await
+}
+
+/// Reads the first control-lane message from `l0` while buffering any racing
+/// `events`/`bulk` messages in bounded queues (preserving wire order across
+/// handshake completion, matching `firstControl` in `transport.ts`).
+async fn recv_first_control_with_queue(
+    l0: &mut L0Transport,
+    mut pre_queued: [BoundedLaneQueue; 3],
+    timeout: Duration,
+) -> Result<(Bytes, [BoundedLaneQueue; 3]), HandshakeError> {
+    if let Some(early) = pre_queued[LaneClass::Control.index()].pop() {
+        return Ok((early, pre_queued));
+    }
 
     let recv_fut = async {
         loop {
@@ -268,20 +347,22 @@ pub async fn open_client_session(
     );
     let msg1 = noise.write_message_1(&client_hello_bytes)?;
 
-    if matches!(
-        l0.sender.try_send(LaneClass::Control, Bytes::from(msg1)),
-        SendOutcome::Closed
-    ) {
-        return Err(HublinkError::Handshake(
-            HandshakeError::new(
-                HandshakeErrorCode::HandshakeFailed,
-                "transport closed before sending Noise msg1",
-            )
-            .with_transport_lost(true),
-        ));
-    }
+    let mut pre_queued = [
+        BoundedLaneQueue::new(DEFAULT_PENDING_BYTES, MAX_PENDING_MESSAGES),
+        BoundedLaneQueue::new(DEFAULT_PENDING_BYTES, MAX_PENDING_MESSAGES),
+        BoundedLaneQueue::new(DEFAULT_PENDING_BYTES, MAX_PENDING_MESSAGES),
+    ];
+    send_control_handshake_msg(
+        &mut l0,
+        Bytes::from(msg1),
+        &mut pre_queued,
+        opts.handshake_timeout,
+        "Noise msg1",
+    )
+    .await?;
 
-    let (msg2, pre_queued) = recv_first_control(&mut l0, opts.handshake_timeout).await?;
+    let (msg2, pre_queued) =
+        recv_first_control_with_queue(&mut l0, pre_queued, opts.handshake_timeout).await?;
 
     let (decrypted_payload, result) = match noise.read_message_2(&msg2) {
         Ok(pair) => pair,
@@ -564,7 +645,15 @@ where
 
     // Send Noise msg2 BEFORE starting outbound encrypted frames, while `l0.events`
     // is handed straight to the encrypted mux driver so zero pipelined client frames are missed.
-    let _ = l0.sender.try_send(LaneClass::Control, Bytes::from(msg2));
+    let mut pre_queued = pre_queued;
+    send_control_handshake_msg(
+        &mut l0,
+        Bytes::from(msg2),
+        &mut pre_queued,
+        opts.handshake_timeout,
+        "Noise msg2",
+    )
+    .await?;
     spawn_l0_mux_driver(l0, engine, Some(ciphers), Some(pre_queued));
 
     Ok(HublinkSession {

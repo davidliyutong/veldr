@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
 import { nativeDevFile } from '../../backend/shared/lib/nativefile';
+import { resolveNativeAddonSync } from '../../backend/shared/native/index';
 import type { HubStart, ToHub } from '../../backend/hosts/desktop/control';
 import { muxChild } from '../../backend/hosts/desktop/mux';
 import {
@@ -28,7 +29,6 @@ import {
   DesktopError,
   isChannelId,
   nodeInstance,
-  resolveNativeAddonBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -574,143 +574,152 @@ test('HubHost.restart cancels a pending crash-backoff retry without forking a du
   await host.stop();
 });
 
-test('resolveNativeAddonBin follows ENV -> hub sibling -> dev dist/native priority across platforms and degrades gracefully', () => {
+test('resolveNativeAddonSync follows ENV -> hub sibling -> dev dist/native priority for Electron Main', () => {
   const nativeEnvKey = `${ENV_PREFIX}NATIVE_ADDON`;
   const envPath = `/custom/${SLUG}-native.node`;
   const macHubBin = `/Applications/App.app/Contents/Helpers/${SLUG}`;
   const macSibling = `/Applications/App.app/Contents/Helpers/${SLUG}-native.node`;
+  const devDir = '/repo/dist/native';
   const devPath = '/repo/dist/native/native-darwin-arm64.node';
 
-  // 1. Explicit env var wins when present and existing.
+  // 1. Explicit env var wins when set.
   assert.equal(
-    resolveNativeAddonBin({
+    resolveNativeAddonSync({
       env: { [nativeEnvKey]: `  ${envPath}  ` },
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === envPath || p === macSibling || p === devPath,
-    }),
+    })?.path,
     envPath,
   );
 
-  // 2. Missing or blank env var falls through to bundled sibling next to hub executable.
+  // 2. Blank env var falls through to bundled sibling next to hub executable.
   assert.equal(
-    resolveNativeAddonBin({
-      env: { [nativeEnvKey]: '/missing/native.node' },
+    resolveNativeAddonSync({
+      env: { [nativeEnvKey]: '   ' },
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === macSibling || p === devPath,
-    }),
+    })?.path,
     macSibling,
   );
   assert.equal(
-    resolveNativeAddonBin({
+    resolveNativeAddonSync({
       env: { [nativeEnvKey]: '   ' },
       hubBin: `/opt/app/resources/bin/${SLUG}`,
-      repoRoot: '/repo',
-      isPackaged: true,
+      devDir: null,
+      standalone: true,
       platform: 'linux',
+      isMusl: false,
       exists: (p) => p === `/opt/app/resources/bin/${SLUG}-native.node`,
-    }),
+    })?.path,
     `/opt/app/resources/bin/${SLUG}-native.node`,
   );
 
   // 3. Windows uses win32 path semantics with .node extension.
   const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${SLUG}.exe`;
   const winSibling = `C:\\Program Files\\App\\resources\\bin\\${SLUG}-native.node`;
+  const winDevDir = 'C:\\repo\\dist\\native';
   const winDev = 'C:\\repo\\dist\\native\\native-windows-amd64.node';
   assert.equal(
-    resolveNativeAddonBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: winHubBin,
-      repoRoot: 'C:\\repo',
-      isPackaged: true,
+      devDir: null,
+      standalone: true,
       platform: 'win32',
       arch: 'x64',
       exists: (p) => p === winSibling,
-    }),
+    })?.path,
     winSibling,
   );
   assert.equal(
-    resolveNativeAddonBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: winHubBin,
-      repoRoot: 'C:\\repo',
-      isPackaged: false,
+      devDir: winDevDir,
+      standalone: false,
       platform: 'win32',
       arch: 'x64',
       exists: (p) => p === winDev,
-    }),
+    })?.path,
     winDev,
   );
 
   // 4. Dev fallback is used when unpackaged, but skipped when packaged.
   assert.equal(
-    resolveNativeAddonBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === devPath,
-    }),
+    })?.path,
     devPath,
   );
   assert.equal(
-    resolveNativeAddonBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: true,
+      devDir: null,
+      standalone: true,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === devPath,
     }),
-    undefined,
+    null,
   );
 
-  // 5. Returns undefined cleanly when absent everywhere.
+  // 5. Returns null cleanly when absent everywhere.
   assert.equal(
-    resolveNativeAddonBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: () => false,
     }),
-    undefined,
+    null,
   );
 });
 
-test('resolveNativeAddonBin checks real regular files on disk', async () => {
+test('resolveNativeAddonSync checks real regular files on disk', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-native-bin-'));
   try {
     const binName = nativeDevFile('native');
     const nativeDir = join(dir, 'dist', 'native');
     mkdirSync(nativeDir, { recursive: true });
-    const fakeDirAsEnv = join(dir, 'not-a-file');
-    mkdirSync(fakeDirAsEnv);
     assert.equal(
-      resolveNativeAddonBin({
-        env: { [`${ENV_PREFIX}NATIVE_ADDON`]: fakeDirAsEnv },
-        repoRoot: dir,
-        isPackaged: false,
+      resolveNativeAddonSync({
+        env: {},
+        execPath: join(dir, 'missing-exe'),
+        resourcesPath: null,
+        devDir: nativeDir,
+        standalone: false,
       }),
-      undefined,
+      null,
     );
 
     const nativePath = join(nativeDir, binName);
     writeFileSync(nativePath, 'placeholder');
-    const resolved = resolveNativeAddonBin({ env: {}, repoRoot: dir, isPackaged: false });
-    assert.equal(resolved, nativePath);
+    const resolved = resolveNativeAddonSync({
+      env: {},
+      execPath: join(dir, 'missing-exe'),
+      resourcesPath: null,
+      devDir: nativeDir,
+      standalone: false,
+    });
+    assert.equal(resolved?.path, nativePath);
 
     const host = new HubHost({ spawner: spawner(['ready']).s, start: START, lost: () => assert.fail('lost') });
     await host.start();

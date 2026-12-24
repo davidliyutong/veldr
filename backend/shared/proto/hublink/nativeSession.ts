@@ -148,13 +148,17 @@ export class NativeHublinkStreamAdapter implements MuxStream {
   /** Transfers ownership of this unattached stream directly to Rust `net-splice`
    * without popping any message from the Rust receive queue. */
   async takeNativeSpliceHandle(): Promise<number | null> {
-    if (this.attached || this.spliced || this.closed) return null;
+    if (this.attached || this.spliced || this.closed || this.ended || this.cancelled) return null;
     const handle = this.native.spliceHandle;
     if (!handle) return null;
     this.spliced = true;
     this.native.prepareSplice();
     if (this.idleTask) {
       await this.idleTask;
+    }
+    if (this.closed || this.ended || this.cancelled) {
+      this.native.cancel(CancelCode.CANCELLED, 'aborted');
+      return null;
     }
     return handle;
   }
@@ -166,7 +170,10 @@ export class NativeHublinkStreamAdapter implements MuxStream {
     } catch {
       return;
     }
-    if (!ev || this.attached || this.spliced) return;
+    // Always surface an already-consumed terminal event even if onMessage()
+    // attached (or splice started) before this continuation ran, so End/Cancel
+    // is never lost after Rust sets terminal_delivered = true.
+    if (!ev) return;
     if (ev.kind === 'end') this.fireEnd();
     else if (ev.kind === 'cancelled') this.fireCancel((ev.code ?? CancelCode.CANCELLED) as CancelCodeValue, ev.reason ?? '');
   }

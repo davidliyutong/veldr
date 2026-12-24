@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::error::QuicError;
 
@@ -53,7 +54,7 @@ pub async fn perform_client_auth(conn: &quinn::Connection, token: &[u8]) -> Resu
             )));
         }
 
-        let mut payload = Vec::with_capacity(2 + token.len());
+        let mut payload = Zeroizing::new(Vec::with_capacity(2 + token.len()));
         payload.extend_from_slice(&(token.len() as u16).to_be_bytes());
         payload.extend_from_slice(token);
 
@@ -112,7 +113,7 @@ pub async fn perform_server_auth(
             )));
         }
 
-        let mut got_token = vec![0u8; tok_len];
+        let mut got_token = Zeroizing::new(vec![0u8; tok_len]);
         recv.read_exact(&mut got_token)
             .await
             .map_err(|e| classify_read_exact_err("read auth token", &e))?;

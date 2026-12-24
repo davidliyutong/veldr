@@ -275,6 +275,12 @@ pub struct NativeHublinkSession {
     session_messages: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>>,
 }
 
+impl Drop for NativeHublinkSession {
+    fn drop(&mut self) {
+        self.mux.close("handle_dropped");
+    }
+}
+
 impl NativeHublinkSession {
     pub(crate) fn from_session(s: HublinkSession) -> Self {
         Self {
@@ -632,6 +638,7 @@ impl NativeHublinkStream {
 
     #[napi]
     pub fn cancel(&self, code: Option<u32>, reason: Option<String>) {
+        unregister_splice_handle(self.splice_handle);
         self.state
             .control
             .cancel(cancel_code_from_u32(code), reason.as_deref().unwrap_or(""));
@@ -724,6 +731,7 @@ pub struct NativeStdioBatch {
     pub session_messages: Vec<Buffer>,
     pub new_streams: Vec<NativeStdioStreamInfo>,
     pub stream_events: Vec<NativeStdioStreamEvent>,
+    pub retired_stream_ids: Vec<u32>,
     pub closed_reason: Option<String>,
 }
 
@@ -786,7 +794,7 @@ impl StdioL1Inner {
         }
 
         let mut stream_events = Vec::new();
-        let mut retired_ids = Vec::new();
+        let mut retired_stream_ids = Vec::new();
         let mut ids: Vec<u32> = self.streams.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
@@ -800,22 +808,21 @@ impl StdioL1Inner {
                     let Some(event) = ev else {
                         break;
                     };
-                    let is_cancelled = matches!(event, StreamEvent::Cancelled { .. });
-                    let is_term = is_cancelled || matches!(event, StreamEvent::End);
+                    let is_term = matches!(event, StreamEvent::Cancelled { .. } | StreamEvent::End);
                     stream_events.push(NativeStdioStreamEvent {
                         stream_id: id,
                         event: convert_stream_event(event),
                     });
                     if is_term {
-                        if is_cancelled || entry.stream.is_closed() {
-                            retired_ids.push(id);
-                        }
                         break;
                     }
                 }
+                if entry.stream.is_closed() && entry.stream.is_terminal_delivered() {
+                    retired_stream_ids.push(id);
+                }
             }
         }
-        for id in retired_ids {
+        for &id in &retired_stream_ids {
             self.streams.remove(&id);
         }
 
@@ -849,6 +856,20 @@ impl StdioL1Inner {
             }
         }
 
+        // Retire any stream whose local FIN just finished closing a previously
+        // remote-ended stream so neither Rust nor JS retains dead entries.
+        let post_retired: Vec<u32> = self
+            .streams
+            .iter()
+            .filter_map(|(&id, entry)| {
+                (entry.stream.is_closed() && entry.stream.is_terminal_delivered()).then_some(id)
+            })
+            .collect();
+        for id in post_retired {
+            self.streams.remove(&id);
+            retired_stream_ids.push(id);
+        }
+
         let closed_reason = if self.engine.is_closed() && !self.close_delivered {
             self.close_delivered = true;
             // Drain any remaining cancellation events caused by transport close.
@@ -862,6 +883,7 @@ impl StdioL1Inner {
                             event: convert_stream_event(ev),
                         });
                     }
+                    retired_stream_ids.push(id);
                 }
             }
             Some(
@@ -879,6 +901,7 @@ impl StdioL1Inner {
             session_messages,
             new_streams,
             stream_events,
+            retired_stream_ids,
             closed_reason,
         }
     }

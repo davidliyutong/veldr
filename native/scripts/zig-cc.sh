@@ -9,8 +9,8 @@
 #   - Linux glibc: links against Zig's `glibc 2.17` target
 #   - Linux musl: dynamic `cdylib` against `libc.musl-*.so.1`
 #   - Windows GNU: strips `-lnode` (emitted by `napi`'s build.rs even when
-#     `dyn-symbols` resolves Node-API symbols dynamically from the host process)
-#     and sets `--no-insert-timestamp` for reproducible PE COFF headers.
+#     `dyn-symbols` resolves Node-API symbols dynamically from the host process);
+#     `SOURCE_DATE_EPOCH=0` zeroes the PE COFF header timestamp.
 set -euo pipefail
 
 target=${1:?usage: zig-cc.sh <zig-target> [args...]}

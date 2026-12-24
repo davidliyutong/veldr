@@ -11,7 +11,21 @@
 //      `<hostDir>/<slug>-native-<sha16>.node`
 //   4. Repository `dist/native/native-<platform>.node` (source runs only)
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { dirsFor, ensurePrivateDirSync } from '../host/hostdirs.ts';
@@ -194,20 +208,60 @@ function sha256Hex(bytes: Uint8Array): string {
 }
 
 function verifyExistingAddon(path: string, expectedDigest: string, platform: NodeJS.Platform): boolean {
+  if (platform === 'win32') {
+    try {
+      const st = lstatSync(path);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_NATIVE_ADDON_BYTES) return false;
+      const raw = readFileSync(path);
+      return sha256Hex(raw) === expectedDigest;
+    } catch {
+      return false;
+    }
+  }
+  let fd: number | undefined;
   try {
-    const st = lstatSync(path);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_NATIVE_ADDON_BYTES) return false;
-    if (platform !== 'win32' && typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
-    const raw = readFileSync(path);
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    fd = openSync(path, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_NATIVE_ADDON_BYTES) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+    const raw = readFileSync(fd);
     return sha256Hex(raw) === expectedDigest;
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+const EXTRACTED_ADDON_RE = new RegExp(`^${SLUG.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-native-[0-9a-f]{16}\\.node$`);
+
+function pruneSupersededAddons(hostDir: string, keepFilename: string): void {
+  try {
+    for (const entry of readdirSync(hostDir)) {
+      if (entry === keepFilename || !EXTRACTED_ADDON_RE.test(entry)) continue;
+      const p = join(hostDir, entry);
+      try {
+        if (lstatSync(p).isFile()) rmSync(p, { force: true });
+      } catch {
+        // Ignore racing removal or busy file on Windows.
+      }
+    }
+  } catch {
+    // Best-effort pruning of superseded addon digests.
   }
 }
 
 /** Atomically extracts a gzip-compressed embedded addon into
- * `<hostDir>/<slug>-native-<sha16>.node`, verifying its full SHA-256 digest
- * both before reuse and after atomic rename. */
+ * `<hostDir>/<slug>-native-<sha16>.node`, verifying parent directory ownership,
+ * mode, and full SHA-256 digest both before reuse and after atomic rename. */
 export function extractEmbeddedAddon(
   gzBytes: Uint8Array,
   hostDir: string,
@@ -222,14 +276,16 @@ export function extractEmbeddedAddon(
   const filename = `${SLUG}-native-${sha16}.node`;
   const dest = join(hostDir, filename);
 
-  if (verifyExistingAddon(dest, digest, platform)) {
-    return { path: dest, digest, extracted: false };
-  }
-
+  // Always verify/create private hostDir before checking or reusing `dest`.
   if (platform === 'win32') {
     mkdirSync(hostDir, { recursive: true });
   } else {
     ensurePrivateDirSync(hostDir, 'native addon host directory');
+  }
+
+  if (verifyExistingAddon(dest, digest, platform)) {
+    pruneSupersededAddons(hostDir, filename);
+    return { path: dest, digest, extracted: false };
   }
 
   const tmpPrefix = `.${SLUG}-native-`;
@@ -237,7 +293,12 @@ export function extractEmbeddedAddon(
     for (const entry of readdirSync(hostDir)) {
       if (!entry.startsWith(tmpPrefix) || !entry.includes('.tmp-')) continue;
       const p = join(hostDir, entry);
-      if (Date.now() - statSync(p).mtimeMs > STAGING_RETENTION_MS) rmSync(p, { force: true });
+      try {
+        const st = lstatSync(p);
+        if (Date.now() - st.mtimeMs > STAGING_RETENTION_MS) rmSync(p, { force: true });
+      } catch {
+        // Ignore racing removal.
+      }
     }
   } catch {
     // Best-effort pruning of stale temp files.
@@ -260,6 +321,7 @@ export function extractEmbeddedAddon(
   if (!verifyExistingAddon(dest, digest, platform)) {
     throw new Error(`Extracted native addon at ${dest} failed SHA-256 verification`);
   }
+  pruneSupersededAddons(hostDir, filename);
   return { path: dest, digest, extracted: true };
 }
 

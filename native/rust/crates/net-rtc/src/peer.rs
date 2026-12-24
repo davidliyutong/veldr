@@ -352,6 +352,8 @@ async fn run_peer_loop(
     let mut gatherer = IceGatherer::new();
 
     let (mut udp_rx, reader_handles) = spawn_udp_readers(&sockets);
+    let mut cmd_closed = false;
+    let mut udp_closed = false;
 
     for bound in &sockets {
         if let Ok(cand) = Candidate::host(bound.local_addr, Protocol::Udp) {
@@ -446,7 +448,7 @@ async fn run_peer_loop(
 
         tokio::select! {
             biased;
-            cmd = cmd_rx.recv() => {
+            cmd = cmd_rx.recv(), if !cmd_closed => {
                 match cmd {
                     Some(PeerCmd::CreateOffer { ice_restart, reply }) => {
                         let _ = reply.send(core.create_offer(ice_restart));
@@ -495,34 +497,41 @@ async fn run_peer_loop(
                         core.handle_connection_state(state, Instant::now());
                     }
                     None => {
+                        cmd_closed = true;
                         core.close("handle_dropped");
                     }
                 }
             }
-            pkt = udp_rx.recv() => {
-                if let Some(pkt) = pkt {
-                    let now = Instant::now();
-                    match gatherer.handle_udp_packet(pkt.from, &pkt.data, now) {
-                        GatherPacketOutcome::PassToRtc => {
-                            if let Ok(recv) = Receive::new(Protocol::Udp, pkt.from, pkt.local_addr, &pkt.data) {
-                                core.handle_receive(now, recv);
-                            }
-                        }
-                        GatherPacketOutcome::UnwrappedTurnData { peer_addr, relayed_addr, data } => {
-                            if let Ok(recv) = Receive::new(Protocol::Udp, peer_addr, relayed_addr, &data) {
-                                core.handle_receive(now, recv);
-                            }
-                        }
-                        GatherPacketOutcome::Consumed { new_candidate, outbound_reply } => {
-                            if let Some((idx, dst, data)) = outbound_reply {
-                                if let Some(b) = sockets.get(idx) {
-                                    let _ = b.socket.send_to(&data, dst).await;
+            pkt = udp_rx.recv(), if !udp_closed => {
+                match pkt {
+                    Some(pkt) => {
+                        let now = Instant::now();
+                        match gatherer.handle_udp_packet(pkt.from, &pkt.data, now) {
+                            GatherPacketOutcome::PassToRtc => {
+                                if let Ok(recv) = Receive::new(Protocol::Udp, pkt.from, pkt.local_addr, &pkt.data) {
+                                    core.handle_receive(now, recv);
                                 }
                             }
-                            if let Some(cand) = new_candidate {
-                                core.add_local_candidate(cand);
+                            GatherPacketOutcome::UnwrappedTurnData { peer_addr, relayed_addr, data } => {
+                                if let Ok(recv) = Receive::new(Protocol::Udp, peer_addr, relayed_addr, &data) {
+                                    core.handle_receive(now, recv);
+                                }
+                            }
+                            GatherPacketOutcome::Consumed { new_candidate, outbound_reply } => {
+                                if let Some((idx, dst, data)) = outbound_reply {
+                                    if let Some(b) = sockets.get(idx) {
+                                        let _ = b.socket.send_to(&data, dst).await;
+                                    }
+                                }
+                                if let Some(cand) = new_candidate {
+                                    core.add_local_candidate(cand);
+                                }
                             }
                         }
+                    }
+                    None => {
+                        udp_closed = true;
+                        core.close("udp_closed");
                     }
                 }
             }

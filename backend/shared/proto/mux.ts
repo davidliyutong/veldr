@@ -9,6 +9,9 @@ export type TransportKind = 'yamux' | 'quic';
 export interface NativeSpliceHandoff {
   readonly handle: number;
   readonly initialReadBytes?: Buffer;
+  /** Resets the underlying native stream and unregisters its splice handle if
+   * the handoff is aborted before `spliceStreams` consumes it. */
+  readonly abort?: () => void;
 }
 
 /** A bidirectional byte stream multiplexed over a StreamMux (Node Duplex with

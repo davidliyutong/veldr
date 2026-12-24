@@ -909,6 +909,64 @@ fn mux_engine_cancel_before_open_ooo_watermark_and_single_pipe_priority() {
 }
 
 #[test]
+fn paused_bypass_queue_enforces_cap_and_credits_only_on_pop() {
+    use net_hublink::{
+        bridge_control_bypass, encode_frame, encode_open_aux, FrameType, LaneClass, MuxEngine,
+        MuxOptions, PollOutbound, Role, StreamEvent, StreamKind,
+    };
+
+    let mut opts = MuxOptions::new(Role::Responder, false);
+    opts.initial_stream_window = 4096;
+    opts.max_stream_recv_bytes = 256;
+    opts.max_session_recv_bytes = 512;
+    let (mut engine, _mux, mut incoming, _sess_msgs) = MuxEngine::new(opts).unwrap();
+
+    let open = encode_frame(
+        FrameType::Open,
+        0,
+        1,
+        encode_open_aux(StreamKind::Request, StreamKind::Request.default_lanes()),
+        b"",
+    )
+    .unwrap();
+    engine.handle_incoming(LaneClass::Control, open, false);
+    let mut st = incoming.try_recv().unwrap();
+    st.pause(Some(bridge_control_bypass()));
+
+    // Drain any initial control frames.
+    while let PollOutbound::Frame { commit, .. } = engine.poll_outbound([true; 3]) {
+        if let Some(c) = commit {
+            engine.commit_frame(c);
+        }
+    }
+
+    // Push a bypass control message while paused: credit must NOT be sent before consumer pops it.
+    let ctrl_msg = br#"{"t":"credit","bytes":1024}"#;
+    let f1 = encode_frame(FrameType::Data, 0, 1, 0, ctrl_msg).unwrap();
+    engine.handle_incoming(LaneClass::Control, f1, false);
+    assert!(matches!(
+        engine.poll_outbound([true; 3]),
+        PollOutbound::None
+    ));
+    assert_eq!(st.recv_buffered_bytes(), ctrl_msg.len());
+
+    // Flood bypass messages beyond max_stream_recv_bytes (256B) without popping -> Overflow cancel!
+    for _ in 0..16 {
+        let f = encode_frame(FrameType::Data, 0, 1, 0, ctrl_msg).unwrap();
+        engine.handle_incoming(LaneClass::Control, f, false);
+    }
+    assert!(st.is_closed());
+    let ev = st.try_recv().expect("expected Cancelled(Overflow)");
+    assert!(matches!(
+        ev,
+        StreamEvent::Cancelled {
+            code: net_hublink::CancelCode::Overflow,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn cipher_state_rekey_and_nonce_exhaustion() {
     use net_hublink::{CipherState, CryptoError, MAX_NONCE};
 

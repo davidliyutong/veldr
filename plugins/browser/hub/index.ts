@@ -156,13 +156,13 @@ const dial =
       ...(conn.stream.takeNativeSpliceHandle
         ? {
             takeNativeSplice: async () => {
-              if (readable !== conn.stream) {
-                conn.stream.unpipe();
-              }
+              // Acquire the native splice handle *before* disconnecting `readable`
+              // so a `null` return leaves the TS fallback stream intact.
               const handoff = await conn.stream.takeNativeSpliceHandle!();
               if (!handoff) return null;
               const prefix: Buffer[] = [];
               if (readable !== conn.stream) {
+                conn.stream.unpipe();
                 for (;;) {
                   const c = readable.read() as Buffer | null;
                   if (!c) break;
@@ -174,6 +174,7 @@ const dial =
               return {
                 handle: handoff.handle,
                 ...(prefix.length > 0 ? { initialReadBytes: Buffer.concat(prefix) } : {}),
+                abort: handoff.abort,
               };
             },
           }

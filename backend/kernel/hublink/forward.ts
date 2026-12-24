@@ -183,14 +183,22 @@ async function relay(
   if (addon && stream.takeNativeSpliceHandle && conn.takeNativeSplice) {
     const targetHandoff = await conn.takeNativeSplice();
     if (targetHandoff) {
-      if (tracker.finished || stream.closed) {
-        conn.close();
-        return;
-      }
-      const hublinkHandle = await stream.takeNativeSpliceHandle();
-      if (hublinkHandle !== null) {
+      // Once `targetHandoff` is taken, `conn.stream` is irreversibly detached
+      // from JS: NEVER fall through to the TS relay, and ALWAYS reset/abort
+      // native endpoints and clean up listeners on every exit path.
+      let spliceStarted = false;
+      let cancelSplice: (() => void) | undefined;
+      try {
+        if (tracker.finished || stream.closed || signal.aborted || deps.sessionSignal.aborted) {
+          return;
+        }
+        const hublinkHandle = await stream.takeNativeSpliceHandle();
+        if (hublinkHandle === null || tracker.finished || stream.closed || signal.aborted || deps.sessionSignal.aborted) {
+          return;
+        }
         const splice = addon.spliceStreams(hublinkHandle, targetHandoff.handle, targetHandoff.initialReadBytes, MAX_CHUNK_BYTES);
-        const cancelSplice = () => splice.cancel();
+        spliceStarted = true;
+        cancelSplice = () => splice.cancel();
         if (tracker.finished || signal.aborted || deps.sessionSignal.aborted) {
           cancelSplice();
         } else {
@@ -201,15 +209,32 @@ async function relay(
           await splice.wait();
         } catch {
           // Splice already reset endpoints on error/cancel.
-        } finally {
+        }
+      } finally {
+        if (!spliceStarted) {
+          targetHandoff.abort?.();
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+          if (!stream.closed) {
+            try {
+              stream.cancel(CancelCode.CANCELLED, 'aborted');
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (cancelSplice) {
           signal.removeEventListener('abort', cancelSplice);
           deps.sessionSignal.removeEventListener('abort', cancelSplice);
-          signal.removeEventListener('abort', onRetire);
-          deps.sessionSignal.removeEventListener('abort', onSessionAbort);
-          abort.abort();
         }
-        return;
+        signal.removeEventListener('abort', onRetire);
+        deps.sessionSignal.removeEventListener('abort', onSessionAbort);
+        abort.abort();
       }
+      return;
     }
   }
 

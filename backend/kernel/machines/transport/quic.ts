@@ -20,7 +20,7 @@ const UPGRADE_REPLY_TIMEOUT_MS = 5_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 1_500;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 10_000;
 
-/** Formats a host (IPv4, IPv6, or hostname) and UDP port into a Go net.JoinHostPort address. */
+/** Formats a host (IPv4, IPv6, or hostname) and UDP port into a `host:port` socket address. */
 export function formatHostPort(host: string, port: number): string {
   if (host.startsWith('[') && host.endsWith(']')) return `${host}:${port}`;
   if (host.includes(':')) return `[${host}]:${port}`;

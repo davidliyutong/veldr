@@ -32,13 +32,9 @@ use crate::protocol::{
     RtcEvent, RtcIceCandidate, RtcRole, RtcSessionConfig, RtcSessionDescription,
 };
 
-type LookupFn = Box<
-    dyn FnOnce(
-            [u8; DH_LEN],
-            Hello,
-        ) -> Pin<Box<dyn Future<Output = Result<DeviceLookupResult, String>> + Send>>
-        + Send,
->;
+type LookupFuture = Pin<Box<dyn Future<Output = Result<DeviceLookupResult, String>> + Send>>;
+
+type LookupFn = Box<dyn FnOnce([u8; DH_LEN], Hello) -> LookupFuture + Send>;
 
 enum FusedCmd {
     CreateOffer {
@@ -271,6 +267,16 @@ enum FusedPhase {
         deadline: Instant,
         queued: [BoundedLaneQueue; 3],
     },
+    ServerAwaitingLookup {
+        noise: NoiseIKResponder,
+        opts: ServerSessionOptions,
+        client_hello: Hello,
+        client_peer: PeerMetadata,
+        remote_static_pub_key: [u8; DH_LEN],
+        deadline: Instant,
+        queued: [BoundedLaneQueue; 3],
+        lookup_fut: LookupFuture,
+    },
     /// Server rejected client with an encrypted HelloReject; waiting for grace delay to flush.
     RejectDraining {
         close_at: Instant,
@@ -307,6 +313,8 @@ async fn run_fused_loop(
     let idle_wake = Arc::new(Notify::new());
 
     let (mut udp_rx, reader_handles) = spawn_udp_readers(&sockets);
+    let mut cmd_closed = false;
+    let mut udp_closed = false;
 
     for bound in &sockets {
         if let Ok(cand) = Candidate::host(bound.local_addr, Protocol::Udp) {
@@ -368,8 +376,7 @@ async fn run_fused_loop(
                             &mut session_tx,
                             max_msg,
                             Instant::now(),
-                        )
-                        .await;
+                        );
                     }
                     if let Some(reason) = closed_reason {
                         fail_or_close_fused(&mut phase, &mut session_tx, &reason);
@@ -387,8 +394,7 @@ async fn run_fused_loop(
                         lane,
                         payload,
                         Instant::now(),
-                    )
-                    .await;
+                    );
                 }
                 CoreAction::Timeout(t) => break t,
             }
@@ -422,7 +428,8 @@ async fn run_fused_loop(
         let now = Instant::now();
         match &phase {
             FusedPhase::ClientAwaitingMsg2 { deadline, .. }
-            | FusedPhase::ServerAwaitingMsg1 { deadline, .. } => {
+            | FusedPhase::ServerAwaitingMsg1 { deadline, .. }
+            | FusedPhase::ServerAwaitingLookup { deadline, .. } => {
                 if now >= *deadline {
                     core.close("handshake timeout");
                     continue;
@@ -470,9 +477,11 @@ async fn run_fused_loop(
         let timer = tokio::time::sleep(sleep_dur);
         tokio::pin!(timer);
 
+        let awaiting_lookup = matches!(phase, FusedPhase::ServerAwaitingLookup { .. });
+
         tokio::select! {
             biased;
-            cmd = cmd_rx.recv() => {
+            cmd = cmd_rx.recv(), if !cmd_closed => {
                 match cmd {
                     Some(FusedCmd::CreateOffer { ice_restart, reply }) => {
                         let _ = reply.send(core.create_offer(ice_restart));
@@ -502,6 +511,7 @@ async fn run_fused_loop(
                         core.handle_connection_state(state, Instant::now());
                     }
                     None => {
+                        cmd_closed = true;
                         // Signaling handle dropped; keep session alive while MuxEngine is open!
                         if !matches!(phase, FusedPhase::Established(_)) {
                             core.close("signaling_dropped");
@@ -509,30 +519,45 @@ async fn run_fused_loop(
                     }
                 }
             }
-            pkt = udp_rx.recv() => {
-                if let Some(pkt) = pkt {
-                    let now = Instant::now();
-                    match gatherer.handle_udp_packet(pkt.from, &pkt.data, now) {
-                        GatherPacketOutcome::PassToRtc => {
-                            if let Ok(recv) = Receive::new(Protocol::Udp, pkt.from, pkt.local_addr, &pkt.data) {
-                                core.handle_receive(now, recv);
-                            }
-                        }
-                        GatherPacketOutcome::UnwrappedTurnData { peer_addr, relayed_addr, data } => {
-                            if let Ok(recv) = Receive::new(Protocol::Udp, peer_addr, relayed_addr, &data) {
-                                core.handle_receive(now, recv);
-                            }
-                        }
-                        GatherPacketOutcome::Consumed { new_candidate, outbound_reply } => {
-                            if let Some((idx, dst, data)) = outbound_reply {
-                                if let Some(b) = sockets.get(idx) {
-                                    let _ = b.socket.send_to(&data, dst).await;
+            lookup_res = poll_server_lookup(&mut phase), if awaiting_lookup => {
+                finish_server_lookup(
+                    lookup_res,
+                    &mut core,
+                    &mut phase,
+                    &mut session_tx,
+                    Instant::now(),
+                );
+            }
+            pkt = udp_rx.recv(), if !udp_closed => {
+                match pkt {
+                    Some(pkt) => {
+                        let now = Instant::now();
+                        match gatherer.handle_udp_packet(pkt.from, &pkt.data, now) {
+                            GatherPacketOutcome::PassToRtc => {
+                                if let Ok(recv) = Receive::new(Protocol::Udp, pkt.from, pkt.local_addr, &pkt.data) {
+                                    core.handle_receive(now, recv);
                                 }
                             }
-                            if let Some(cand) = new_candidate {
-                                core.add_local_candidate(cand);
+                            GatherPacketOutcome::UnwrappedTurnData { peer_addr, relayed_addr, data } => {
+                                if let Ok(recv) = Receive::new(Protocol::Udp, peer_addr, relayed_addr, &data) {
+                                    core.handle_receive(now, recv);
+                                }
+                            }
+                            GatherPacketOutcome::Consumed { new_candidate, outbound_reply } => {
+                                if let Some((idx, dst, data)) = outbound_reply {
+                                    if let Some(b) = sockets.get(idx) {
+                                        let _ = b.socket.send_to(&data, dst).await;
+                                    }
+                                }
+                                if let Some(cand) = new_candidate {
+                                    core.add_local_candidate(cand);
+                                }
                             }
                         }
+                    }
+                    None => {
+                        udp_closed = true;
+                        core.close("udp_closed");
                     }
                 }
             }
@@ -544,7 +569,14 @@ async fn run_fused_loop(
     }
 }
 
-async fn on_rtc_open(
+async fn poll_server_lookup(phase: &mut FusedPhase) -> Result<DeviceLookupResult, String> {
+    match phase {
+        FusedPhase::ServerAwaitingLookup { lookup_fut, .. } => lookup_fut.as_mut().await,
+        _ => std::future::pending().await,
+    }
+}
+
+fn on_rtc_open(
     core: &mut RtcCore,
     phase: &mut FusedPhase,
     session_tx: &mut Option<oneshot::Sender<Result<HublinkSession, RtcError>>>,
@@ -606,7 +638,7 @@ async fn on_rtc_open(
                 queued,
             };
             if let Some(msg2) = early_ctrl {
-                handle_fused_data(core, phase, session_tx, LaneClass::Control, msg2, now).await;
+                handle_fused_data(core, phase, session_tx, LaneClass::Control, msg2, now);
             }
         }
         FusedRoleConfig::Server { opts, lookup } => {
@@ -625,13 +657,42 @@ async fn on_rtc_open(
                 queued,
             };
             if let Some(msg1) = early_ctrl {
-                handle_fused_data(core, phase, session_tx, LaneClass::Control, msg1, now).await;
+                handle_fused_data(core, phase, session_tx, LaneClass::Control, msg1, now);
             }
         }
     }
 }
 
-async fn handle_fused_data(
+#[allow(clippy::too_many_arguments)]
+fn send_server_reject(
+    noise: NoiseIKResponder,
+    opts: &ServerSessionOptions,
+    rej: HelloReject,
+    detail: String,
+    peer: PeerMetadata,
+    core: &mut RtcCore,
+    phase: &mut FusedPhase,
+    session_tx: &mut Option<oneshot::Sender<Result<HublinkSession, RtcError>>>,
+    now: Instant,
+) {
+    let code = rej.error;
+    if let Ok(bytes) = encode_hello_reply(&HelloReply::Reject(rej)) {
+        if let Ok((msg2, _)) = noise.write_message_2(&bytes) {
+            let _ = core.try_send_lane(LaneClass::Control, &msg2);
+        }
+    }
+    if let Some(tx) = session_tx.take() {
+        let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(
+            HandshakeError::new(code, detail).with_peer(peer),
+        ))));
+    }
+    *phase = FusedPhase::RejectDraining {
+        close_at: now + opts.reject_close_delay,
+        reason: code.as_str().to_string(),
+    };
+}
+
+fn handle_fused_data(
     core: &mut RtcCore,
     phase: &mut FusedPhase,
     session_tx: &mut Option<oneshot::Sender<Result<HublinkSession, RtcError>>>,
@@ -640,7 +701,8 @@ async fn handle_fused_data(
     now: Instant,
 ) {
     match phase {
-        FusedPhase::WaitingForRtcOpen { queued, .. } => {
+        FusedPhase::WaitingForRtcOpen { queued, .. }
+        | FusedPhase::ServerAwaitingLookup { queued, .. } => {
             if queued[lane.index()].push(payload).is_err() {
                 core.close("pre_handler_overflow");
             }
@@ -776,8 +838,8 @@ async fn handle_fused_data(
                 mut noise,
                 opts,
                 lookup,
-                mut queued,
-                ..
+                deadline,
+                queued,
             } = std::mem::replace(phase, FusedPhase::Closed)
             else {
                 unreachable!()
@@ -796,37 +858,12 @@ async fn handle_fused_data(
                 }
             };
 
-            let send_reject = |noise: NoiseIKResponder,
-                               rej: HelloReject,
-                               detail: String,
-                               peer: PeerMetadata,
-                               core: &mut RtcCore,
-                               phase: &mut FusedPhase,
-                               session_tx: &mut Option<
-                oneshot::Sender<Result<HublinkSession, RtcError>>,
-            >| {
-                let code = rej.error;
-                if let Ok(bytes) = encode_hello_reply(&HelloReply::Reject(rej)) {
-                    if let Ok((msg2, _)) = noise.write_message_2(&bytes) {
-                        let _ = core.try_send_lane(LaneClass::Control, &msg2);
-                    }
-                }
-                if let Some(tx) = session_tx.take() {
-                    let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(
-                        HandshakeError::new(code, detail).with_peer(peer),
-                    ))));
-                }
-                *phase = FusedPhase::RejectDraining {
-                    close_at: now + opts.reject_close_delay,
-                    reason: code.as_str().to_string(),
-                };
-            };
-
             let client_hello = match decode_hello(&client_payload) {
                 Ok(h) => h,
                 Err(_) => {
-                    send_reject(
+                    send_server_reject(
                         noise,
+                        &opts,
                         HelloReject {
                             error: HandshakeErrorCode::BadHello,
                             proto: None,
@@ -838,6 +875,7 @@ async fn handle_fused_data(
                         core,
                         phase,
                         session_tx,
+                        now,
                     );
                     return;
                 }
@@ -849,206 +887,19 @@ async fn handle_fused_data(
                 build: Some(client_hello.build.clone()),
             };
 
-            let lookup_res = match lookup(remote_static_pub_key, client_hello.clone()).await {
-                Ok(r) => r,
-                Err(msg) => {
-                    if let Some(tx) = session_tx.take() {
-                        let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(
-                            HandshakeError::new(HandshakeErrorCode::HandshakeFailed, msg)
-                                .with_peer(client_peer),
-                        ))));
-                    }
-                    core.close("device lookup failed");
-                    return;
-                }
+            // Hand device lookup off to the main select! loop so close(), UDP I/O,
+            // str0m timers, and handshake_timeout remain live while lookup awaits JS.
+            let lookup_fut = lookup(remote_static_pub_key, client_hello.clone());
+            *phase = FusedPhase::ServerAwaitingLookup {
+                noise,
+                opts,
+                client_hello,
+                client_peer,
+                remote_static_pub_key,
+                deadline,
+                queued,
+                lookup_fut,
             };
-
-            let (mode, device_id) = match lookup_res {
-                DeviceLookupResult::Drop { reason } => {
-                    if let Some(tx) = session_tx.take() {
-                        let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(
-                            HandshakeError::new(
-                                HandshakeErrorCode::HandshakeFailed,
-                                format!("connection dropped: {reason}"),
-                            )
-                            .with_peer(client_peer),
-                        ))));
-                    }
-                    core.close(&reason);
-                    return;
-                }
-                DeviceLookupResult::Revoked => {
-                    send_reject(
-                        noise,
-                        HelloReject {
-                            error: HandshakeErrorCode::DeviceRevoked,
-                            proto: None,
-                            api: None,
-                            build: Some(opts.hello.build.clone()),
-                        },
-                        "device is revoked".into(),
-                        client_peer,
-                        core,
-                        phase,
-                        session_tx,
-                    );
-                    return;
-                }
-                DeviceLookupResult::Unknown {
-                    allow_pairing: false,
-                } => {
-                    send_reject(
-                        noise,
-                        HelloReject {
-                            error: HandshakeErrorCode::DeviceUnknown,
-                            proto: None,
-                            api: None,
-                            build: Some(opts.hello.build.clone()),
-                        },
-                        "device is unknown".into(),
-                        client_peer,
-                        core,
-                        phase,
-                        session_tx,
-                    );
-                    return;
-                }
-                DeviceLookupResult::Unknown {
-                    allow_pairing: true,
-                } => (SessionMode::Pairing, None),
-                DeviceLookupResult::Ok { device_id } => (SessionMode::Normal, Some(device_id)),
-            };
-
-            let negotiated = match negotiate_hello(&client_hello, &opts.hello) {
-                NegotiationOutcome::Ok(n) => n,
-                NegotiationOutcome::Err(code) => {
-                    send_reject(
-                        noise,
-                        HelloReject {
-                            error: code,
-                            proto: Some(opts.hello.proto),
-                            api: Some(opts.hello.api),
-                            build: Some(opts.hello.build.clone()),
-                        },
-                        format!("negotiation failed: {}", code.as_str()),
-                        client_peer,
-                        core,
-                        phase,
-                        session_tx,
-                    );
-                    return;
-                }
-            };
-
-            let accept = HelloAccept {
-                proto: negotiated.proto,
-                api: negotiated.api,
-                caps: negotiated.caps.clone(),
-                build: opts.hello.build.clone(),
-                mode: Some(mode),
-                peer: Some(PeerRanges {
-                    proto: opts.hello.proto,
-                    api: opts.hello.api,
-                }),
-            };
-            let accept_bytes = match encode_hello_reply(&HelloReply::Accept(accept)) {
-                Ok(b) => b,
-                Err(e) => {
-                    if let Some(tx) = session_tx.take() {
-                        let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(e))));
-                    }
-                    core.close("bad_hello");
-                    return;
-                }
-            };
-
-            let (msg2, result) = match noise.write_message_2(&accept_bytes) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    if let Some(tx) = session_tx.take() {
-                        let _ = tx.send(Err(RtcError::Hublink(HublinkError::Crypto(e))));
-                    }
-                    core.close("noise_msg2_failed");
-                    return;
-                }
-            };
-
-            let mut ciphers = result.derive_per_lane_ciphers(Role::Responder);
-            let handshake_hash = result.handshake_hash;
-            let verify_key = derive_session_verify_key(&handshake_hash);
-            drop(result);
-
-            let max_wire = (core.negotiated_max_message() as usize).min(MAX_WIRE_FRAME);
-            let max_frame = max_wire.saturating_sub(ENCRYPTED_OVERHEAD);
-
-            let mut mux_opts = opts
-                .mux
-                .unwrap_or_else(|| MuxOptions::new(Role::Responder, false));
-            mux_opts.role = Role::Responder;
-            mux_opts.single_pipe = false;
-            mux_opts.max_frame_bytes = mux_opts.max_frame_bytes.min(max_frame);
-
-            let Ok((mut engine, mux, incoming_streams, session_messages)) =
-                MuxEngine::new(mux_opts)
-            else {
-                core.close("mux_init_failed");
-                return;
-            };
-            let wake = engine.wake_handle();
-
-            // Write Noise msg2 on control DataChannel BEFORE any encrypted L1 frames.
-            if let Err(e) = core.try_send_lane(LaneClass::Control, &msg2) {
-                if let Some(tx) = session_tx.take() {
-                    let _ = tx.send(Err(e));
-                }
-                core.close("send_msg2_failed");
-                return;
-            }
-
-            // Drain any pipelined encrypted frames queued during handshake.
-            for q_lane in LaneClass::ALL {
-                while let Some(wire) = queued[q_lane.index()].pop() {
-                    match ciphers.decrypt_lane_frame(Some(q_lane), &wire) {
-                        Ok((dec_lane, plain)) => engine.handle_incoming(dec_lane, plain, false),
-                        Err(e) => {
-                            let reason = e.to_string();
-                            engine.on_transport_closed(&reason);
-                            core.close(&reason);
-                            return;
-                        }
-                    }
-                }
-            }
-
-            let session = HublinkSession {
-                role: Role::Responder,
-                transport_kind: TransportKind::Rtc,
-                encrypted: true,
-                mode,
-                proto: negotiated.proto,
-                api: negotiated.api,
-                caps: negotiated.caps,
-                peer_build: client_hello.build,
-                peer_static_pub_key: Some(remote_static_pub_key),
-                device_id,
-                handshake_hash: Some(handshake_hash),
-                verify_key: Some(verify_key),
-                mux,
-                incoming_streams,
-                session_messages,
-            };
-
-            *phase = FusedPhase::Established(Box::new(EstablishedMux {
-                ciphers,
-                engine,
-                wake,
-                max_wire,
-                pending_wire: [None, None, None],
-            }));
-
-            if let Some(tx) = session_tx.take() {
-                let _ = tx.send(Ok(session));
-            }
         }
         FusedPhase::Established(est) => {
             match est.ciphers.decrypt_lane_frame(Some(lane), &payload) {
@@ -1063,6 +914,232 @@ async fn handle_fused_data(
             }
         }
         FusedPhase::RejectDraining { .. } | FusedPhase::Closed => {}
+    }
+}
+
+fn finish_server_lookup(
+    lookup_res: Result<DeviceLookupResult, String>,
+    core: &mut RtcCore,
+    phase: &mut FusedPhase,
+    session_tx: &mut Option<oneshot::Sender<Result<HublinkSession, RtcError>>>,
+    now: Instant,
+) {
+    let FusedPhase::ServerAwaitingLookup {
+        noise,
+        opts,
+        client_hello,
+        client_peer,
+        remote_static_pub_key,
+        mut queued,
+        ..
+    } = std::mem::replace(phase, FusedPhase::Closed)
+    else {
+        return;
+    };
+
+    let lookup_res = match lookup_res {
+        Ok(r) => r,
+        Err(msg) => {
+            if let Some(tx) = session_tx.take() {
+                let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(
+                    HandshakeError::new(HandshakeErrorCode::HandshakeFailed, msg)
+                        .with_peer(client_peer),
+                ))));
+            }
+            core.close("device lookup failed");
+            return;
+        }
+    };
+
+    let (mode, device_id) = match lookup_res {
+        DeviceLookupResult::Drop { reason } => {
+            if let Some(tx) = session_tx.take() {
+                let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(
+                    HandshakeError::new(
+                        HandshakeErrorCode::HandshakeFailed,
+                        format!("connection dropped: {reason}"),
+                    )
+                    .with_peer(client_peer),
+                ))));
+            }
+            core.close(&reason);
+            return;
+        }
+        DeviceLookupResult::Revoked => {
+            send_server_reject(
+                noise,
+                &opts,
+                HelloReject {
+                    error: HandshakeErrorCode::DeviceRevoked,
+                    proto: None,
+                    api: None,
+                    build: Some(opts.hello.build.clone()),
+                },
+                "device is revoked".into(),
+                client_peer,
+                core,
+                phase,
+                session_tx,
+                now,
+            );
+            return;
+        }
+        DeviceLookupResult::Unknown {
+            allow_pairing: false,
+        } => {
+            send_server_reject(
+                noise,
+                &opts,
+                HelloReject {
+                    error: HandshakeErrorCode::DeviceUnknown,
+                    proto: None,
+                    api: None,
+                    build: Some(opts.hello.build.clone()),
+                },
+                "device is unknown".into(),
+                client_peer,
+                core,
+                phase,
+                session_tx,
+                now,
+            );
+            return;
+        }
+        DeviceLookupResult::Unknown {
+            allow_pairing: true,
+        } => (SessionMode::Pairing, None),
+        DeviceLookupResult::Ok { device_id } => (SessionMode::Normal, Some(device_id)),
+    };
+
+    let negotiated = match negotiate_hello(&client_hello, &opts.hello) {
+        NegotiationOutcome::Ok(n) => n,
+        NegotiationOutcome::Err(code) => {
+            send_server_reject(
+                noise,
+                &opts,
+                HelloReject {
+                    error: code,
+                    proto: Some(opts.hello.proto),
+                    api: Some(opts.hello.api),
+                    build: Some(opts.hello.build.clone()),
+                },
+                format!("negotiation failed: {}", code.as_str()),
+                client_peer,
+                core,
+                phase,
+                session_tx,
+                now,
+            );
+            return;
+        }
+    };
+
+    let accept = HelloAccept {
+        proto: negotiated.proto,
+        api: negotiated.api,
+        caps: negotiated.caps.clone(),
+        build: opts.hello.build.clone(),
+        mode: Some(mode),
+        peer: Some(PeerRanges {
+            proto: opts.hello.proto,
+            api: opts.hello.api,
+        }),
+    };
+    let accept_bytes = match encode_hello_reply(&HelloReply::Accept(accept)) {
+        Ok(b) => b,
+        Err(e) => {
+            if let Some(tx) = session_tx.take() {
+                let _ = tx.send(Err(RtcError::Hublink(HublinkError::Handshake(e))));
+            }
+            core.close("bad_hello");
+            return;
+        }
+    };
+
+    let (msg2, result) = match noise.write_message_2(&accept_bytes) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(tx) = session_tx.take() {
+                let _ = tx.send(Err(RtcError::Hublink(HublinkError::Crypto(e))));
+            }
+            core.close("noise_msg2_failed");
+            return;
+        }
+    };
+
+    let mut ciphers = result.derive_per_lane_ciphers(Role::Responder);
+    let handshake_hash = result.handshake_hash;
+    let verify_key = derive_session_verify_key(&handshake_hash);
+    drop(result);
+
+    let max_wire = (core.negotiated_max_message() as usize).min(MAX_WIRE_FRAME);
+    let max_frame = max_wire.saturating_sub(ENCRYPTED_OVERHEAD);
+
+    let mut mux_opts = opts
+        .mux
+        .unwrap_or_else(|| MuxOptions::new(Role::Responder, false));
+    mux_opts.role = Role::Responder;
+    mux_opts.single_pipe = false;
+    mux_opts.max_frame_bytes = mux_opts.max_frame_bytes.min(max_frame);
+
+    let Ok((mut engine, mux, incoming_streams, session_messages)) = MuxEngine::new(mux_opts) else {
+        core.close("mux_init_failed");
+        return;
+    };
+    let wake = engine.wake_handle();
+
+    // Write Noise msg2 on control DataChannel BEFORE any encrypted L1 frames.
+    if let Err(e) = core.try_send_lane(LaneClass::Control, &msg2) {
+        if let Some(tx) = session_tx.take() {
+            let _ = tx.send(Err(e));
+        }
+        core.close("send_msg2_failed");
+        return;
+    }
+
+    // Drain any pipelined encrypted frames queued during handshake/lookup.
+    for q_lane in LaneClass::ALL {
+        while let Some(wire) = queued[q_lane.index()].pop() {
+            match ciphers.decrypt_lane_frame(Some(q_lane), &wire) {
+                Ok((dec_lane, plain)) => engine.handle_incoming(dec_lane, plain, false),
+                Err(e) => {
+                    let reason = e.to_string();
+                    engine.on_transport_closed(&reason);
+                    core.close(&reason);
+                    return;
+                }
+            }
+        }
+    }
+
+    let session = HublinkSession {
+        role: Role::Responder,
+        transport_kind: TransportKind::Rtc,
+        encrypted: true,
+        mode,
+        proto: negotiated.proto,
+        api: negotiated.api,
+        caps: negotiated.caps,
+        peer_build: client_hello.build,
+        peer_static_pub_key: Some(remote_static_pub_key),
+        device_id,
+        handshake_hash: Some(handshake_hash),
+        verify_key: Some(verify_key),
+        mux,
+        incoming_streams,
+        session_messages,
+    };
+
+    *phase = FusedPhase::Established(Box::new(EstablishedMux {
+        ciphers,
+        engine,
+        wake,
+        max_wire,
+        pending_wire: [None, None, None],
+    }));
+
+    if let Some(tx) = session_tx.take() {
+        let _ = tx.send(Ok(session));
     }
 }
 

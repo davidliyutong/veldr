@@ -257,6 +257,10 @@ function makeNativeStdioMux(
       }
     }
 
+    for (const retiredId of batch.retiredStreamIds) {
+      streams.delete(retiredId);
+    }
+
     if (batch.closedReason !== undefined) {
       closed = true;
       streams.clear();

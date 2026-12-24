@@ -93,7 +93,7 @@ function handshakeFailure(err: unknown, stderr?: string): HubOffline {
       return { state: 'upgrade_required', errorCode, error };
     case 'handshake_failed':
       // SSH's own failure can also break Noise before the peer responds.
-      return !stderr && /noise handshake failed|AEAD|decrypt|static/i.test(error)
+      return !stderr && /noise handshake failed|AEAD|decrypt|static|ChaCha20-Poly1305|authentication failed/i.test(error)
         ? { state: 'key_mismatch', errorCode: 'key_mismatch', error }
         : { state: 'disconnected', errorCode, error };
     default:

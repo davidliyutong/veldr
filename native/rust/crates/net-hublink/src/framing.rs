@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::error::FramingError;
 use crate::transport::{
@@ -229,6 +229,7 @@ struct ByteStreamSender {
     writer_tx: mpsc::UnboundedSender<WriterCmd>,
     event_tx: mpsc::UnboundedSender<L0Event>,
     closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
     queued_bytes: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
 }
@@ -276,6 +277,7 @@ impl L0Sender for ByteStreamSender {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.close_notify.notify_waiters();
         let _ = self.writer_tx.send(WriterCmd::Close);
         let r = if reason.is_empty() {
             "closed".to_string()
@@ -301,6 +303,7 @@ where
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (writer_tx, mut writer_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(AtomicBool::new(false));
+    let close_notify = Arc::new(Notify::new());
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     let paused = Arc::new(AtomicBool::new(false));
 
@@ -312,6 +315,7 @@ where
         writer_tx: writer_tx.clone(),
         event_tx: event_tx.clone(),
         closed: closed.clone(),
+        close_notify: close_notify.clone(),
         queued_bytes: queued_bytes.clone(),
         paused: paused.clone(),
     });
@@ -320,6 +324,7 @@ where
     let r_sender = sender.clone();
     let r_event_tx = event_tx.clone();
     let r_closed = closed.clone();
+    let r_close_notify = close_notify;
     let initial = opts.initial_bytes;
     tokio::spawn(async move {
         if !initial.is_empty() {
@@ -335,10 +340,18 @@ where
         }
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            let close_notified = r_close_notify.notified();
+            tokio::pin!(close_notified);
+            close_notified.as_mut().enable();
             if r_closed.load(Ordering::Acquire) {
                 break;
             }
-            match reader.read(&mut buf).await {
+            let read_res = tokio::select! {
+                biased;
+                _ = &mut close_notified => break,
+                res = reader.read(&mut buf) => res,
+            };
+            match read_res {
                 Ok(0) => {
                     r_sender.close("eof");
                     break;

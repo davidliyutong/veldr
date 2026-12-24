@@ -981,6 +981,206 @@ async fn stun_uri_parsing_and_localhost_stun_srflx_gathering() {
     stun_task.await.unwrap();
 }
 
+#[tokio::test]
+async fn fused_signaling_drop_after_established_and_close_during_pending_lookup() {
+    let client_kp = X25519KeyPair::generate();
+    let server_kp = X25519KeyPair::generate();
+
+    // 1. Dropping signaling handle after Established must NOT busy-spin or freeze the session.
+    let mut c_cfg = RtcSessionConfig::new(RtcRole::Offerer);
+    c_cfg.include_loopback = true;
+    let mut s_cfg = RtcSessionConfig::new(RtcRole::Answerer);
+    s_cfg.include_loopback = true;
+
+    let mut c_opts = ClientSessionOptions::new(
+        test_hello("client"),
+        client_kp.clone(),
+        server_kp.public_key,
+    );
+    c_opts.handshake_timeout = Duration::from_secs(10);
+    let mut s_opts = ServerSessionOptions::new(test_hello("server"), server_kp.clone());
+    s_opts.handshake_timeout = Duration::from_secs(10);
+
+    let client = RtcHublinkSession::start_client(c_cfg, c_opts)
+        .await
+        .unwrap();
+    let server = RtcHublinkSession::start_server(s_cfg, s_opts, |_pk, _h| async {
+        Ok(DeviceLookupResult::Ok {
+            device_id: "dev-1".into(),
+        })
+    })
+    .await
+    .unwrap();
+
+    let (c_sig, mut c_events, c_rx) = (client.signaling, client.events, client.session_rx);
+    let (s_sig, mut s_events, s_rx) = (server.signaling, server.events, server.session_rx);
+
+    let c_sig_ice = c_sig.clone();
+    let s_sig_ice = s_sig.clone();
+    let c_ev_task = tokio::spawn(async move {
+        while let Some(ev) = c_events.recv().await {
+            if let RtcEvent::IceCandidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment,
+            } = ev
+            {
+                let _ = s_sig_ice
+                    .add_ice_candidate(RtcIceCandidate {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                        username_fragment,
+                    })
+                    .await;
+            }
+        }
+    });
+    let s_ev_task = tokio::spawn(async move {
+        while let Some(ev) = s_events.recv().await {
+            if let RtcEvent::IceCandidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment,
+            } = ev
+            {
+                let _ = c_sig_ice
+                    .add_ice_candidate(RtcIceCandidate {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                        username_fragment,
+                    })
+                    .await;
+            }
+        }
+    });
+
+    let offer = c_sig.create_offer(false).await.unwrap();
+    s_sig.set_remote_description(offer).await.unwrap();
+    let answer = s_sig.create_answer().await.unwrap();
+    c_sig.set_remote_description(answer).await.unwrap();
+
+    let (c_sess, s_sess) =
+        tokio::try_join!(async { c_rx.await.unwrap() }, async { s_rx.await.unwrap() },).unwrap();
+
+    // Drop ALL signaling handles + event tasks so cmd_rx closes while Established!
+    drop(c_sig);
+    drop(s_sig);
+    c_ev_task.abort();
+    s_ev_task.abort();
+
+    // Ping & data must continue working promptly with zero freeze.
+    let rtt = tokio::time::timeout(
+        Duration::from_secs(5),
+        c_sess.ping(b"alive", Duration::from_secs(3)),
+    )
+    .await
+    .expect("session frozen after signaling drop")
+    .unwrap();
+    assert!(rtt < Duration::from_secs(3));
+    c_sess.close("done");
+    s_sess.close("done");
+
+    // 2. Closing a server fused session while async device lookup is parked completes immediately.
+    let mut c2_cfg = RtcSessionConfig::new(RtcRole::Offerer);
+    c2_cfg.include_loopback = true;
+    let mut s2_cfg = RtcSessionConfig::new(RtcRole::Answerer);
+    s2_cfg.include_loopback = true;
+
+    let mut c2_opts =
+        ClientSessionOptions::new(test_hello("client"), client_kp, server_kp.public_key);
+    c2_opts.handshake_timeout = Duration::from_secs(10);
+    let mut s2_opts = ServerSessionOptions::new(test_hello("server"), server_kp);
+    s2_opts.handshake_timeout = Duration::from_secs(10);
+
+    let (lookup_started_tx, lookup_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let client2 = RtcHublinkSession::start_client(c2_cfg, c2_opts)
+        .await
+        .unwrap();
+    let server2 = RtcHublinkSession::start_server(s2_cfg, s2_opts, move |_pk, _h| async move {
+        let _ = lookup_started_tx.send(());
+        std::future::pending::<Result<DeviceLookupResult, String>>().await
+    })
+    .await
+    .unwrap();
+
+    let c2_sig_ice = client2.signaling.clone();
+    let s2_sig_ice = server2.signaling.clone();
+    let mut c2_events = client2.events;
+    let mut s2_events = server2.events;
+    let t1 = tokio::spawn(async move {
+        while let Some(ev) = c2_events.recv().await {
+            if let RtcEvent::IceCandidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment,
+            } = ev
+            {
+                let _ = s2_sig_ice
+                    .add_ice_candidate(RtcIceCandidate {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                        username_fragment,
+                    })
+                    .await;
+            }
+        }
+    });
+    let t2 = tokio::spawn(async move {
+        while let Some(ev) = s2_events.recv().await {
+            if let RtcEvent::IceCandidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment,
+            } = ev
+            {
+                let _ = c2_sig_ice
+                    .add_ice_candidate(RtcIceCandidate {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                        username_fragment,
+                    })
+                    .await;
+            }
+        }
+    });
+
+    let offer2 = client2.signaling.create_offer(false).await.unwrap();
+    server2
+        .signaling
+        .set_remote_description(offer2)
+        .await
+        .unwrap();
+    let answer2 = server2.signaling.create_answer().await.unwrap();
+    client2
+        .signaling
+        .set_remote_description(answer2)
+        .await
+        .unwrap();
+
+    // Wait until server enters ServerAwaitingLookup, then close server immediately!
+    tokio::time::timeout(Duration::from_secs(10), lookup_started_rx)
+        .await
+        .expect("server never entered lookup")
+        .unwrap();
+    server2.signaling.close("shutdown_during_lookup");
+    let srv_res = tokio::time::timeout(Duration::from_secs(3), server2.session_rx)
+        .await
+        .expect("server hung ignoring close() during pending lookup")
+        .unwrap();
+    assert!(srv_res.is_err());
+    client2.signaling.close("done");
+    t1.abort();
+    t2.abort();
+}
+
 #[test]
 fn sdp_description_serde_roundtrip() {
     let desc = RtcSessionDescription {

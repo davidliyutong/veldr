@@ -197,6 +197,7 @@ struct StreamEntry {
     bypass_queue: VecDeque<InboundMessage>,
     partial: Option<FragmentBuffer>,
     recv_buffered: usize,
+    bypass_buffered: usize,
     received_bytes: u64,
     consumed_bytes: u64,
     advertised_credit: u64,
@@ -223,7 +224,7 @@ impl StreamEntry {
     }
 
     fn recv_buffered_bytes(&self) -> usize {
-        self.recv_buffered + self.partial.as_ref().map_or(0, |p| p.bytes)
+        self.recv_buffered + self.bypass_buffered + self.partial.as_ref().map_or(0, |p| p.bytes)
     }
 }
 
@@ -527,6 +528,7 @@ impl MuxInner {
             bypass_queue: VecDeque::new(),
             partial: None,
             recv_buffered: 0,
+            bypass_buffered: 0,
             received_bytes: 0,
             consumed_bytes: 0,
             advertised_credit: self.initial_stream_window as u64,
@@ -637,12 +639,26 @@ impl MuxInner {
         let mut result: Option<StreamEvent> = None;
 
         if let Some(st) = self.streams.get_mut(&id) {
-            // 1. Bypass frames always deliver first, even while paused.
+            // 1. Bypass frames always deliver first, even while paused, and
+            // advance consumed_bytes/credit only when popped by the consumer.
             if let Some(msg) = st.bypass_queue.pop_front() {
-                return (Some(StreamEvent::Message(msg)), false);
-            }
-            // 2. When unpaused, deliver queued inbound messages in order and replenish credit.
-            if st.paused.is_none() {
+                let len = msg.data.len();
+                st.bypass_buffered = st.bypass_buffered.saturating_sub(len);
+                self.session_recv_bytes = self.session_recv_bytes.saturating_sub(len);
+                st.consumed_bytes += len as u64;
+                if matches!(
+                    st.lifecycle,
+                    StreamLifecycle::Active {
+                        remote: RemoteStreamState::Open,
+                        ..
+                    }
+                ) {
+                    let desired = st.consumed_bytes + st.recv_window as u64;
+                    credit_frame = maybe_build_credit(st, desired);
+                }
+                result = Some(StreamEvent::Message(msg));
+            } else if st.paused.is_none() {
+                // 2. When unpaused, deliver queued inbound messages in order and replenish credit.
                 if let Some(msg) = st.recv_queue.pop_front() {
                     let len = msg.data.len();
                     st.recv_buffered = st.recv_buffered.saturating_sub(len);
@@ -724,6 +740,10 @@ impl MuxInner {
             })
     }
 
+    pub(crate) fn drop_stream_handle(&mut self, id: u32) {
+        self.terminal_streams.remove(&id);
+    }
+
     pub(crate) fn cancel_stream_by_id(
         &mut self,
         id: u32,
@@ -740,9 +760,11 @@ impl MuxInner {
         if let Some(partial) = st.partial.take() {
             partial.release(&mut self.session_reassembly_bytes);
         }
-        if st.recv_buffered > 0 {
-            self.session_recv_bytes = self.session_recv_bytes.saturating_sub(st.recv_buffered);
+        let queued_total = st.recv_buffered.saturating_add(st.bypass_buffered);
+        if queued_total > 0 {
+            self.session_recv_bytes = self.session_recv_bytes.saturating_sub(queued_total);
             st.recv_buffered = 0;
+            st.bypass_buffered = 0;
         }
         st.recv_queue.clear();
         st.bypass_queue.clear();
@@ -1276,6 +1298,7 @@ impl MuxInner {
             bypass_queue: VecDeque::new(),
             partial: None,
             recv_buffered: 0,
+            bypass_buffered: 0,
             received_bytes: 0,
             consumed_bytes: 0,
             advertised_credit: advertised,
@@ -1435,12 +1458,24 @@ impl MuxInner {
                         && (next_msg_bytes > max_stream_recv
                             || next_msg_bytes > max_session_reassembly
                             || would_overflow_sess);
+                    let overflow_bypass = is_bypass
+                        && (st.bypass_queue.len() >= MAX_PENDING_MESSAGES
+                            || st
+                                .recv_buffered
+                                .saturating_add(st.bypass_buffered)
+                                .saturating_add(next_msg_bytes)
+                                > max_stream_recv
+                            || would_overflow_sess);
                     let overflow_queue = !is_bypass
                         && (st.recv_queue.len() >= MAX_PENDING_MESSAGES
-                            || st.recv_buffered.saturating_add(next_msg_bytes) > max_stream_recv
+                            || st
+                                .recv_buffered
+                                .saturating_add(st.bypass_buffered)
+                                .saturating_add(next_msg_bytes)
+                                > max_stream_recv
                             || would_overflow_sess);
 
-                    if overflow_partial || overflow_queue {
+                    if overflow_partial || overflow_bypass || overflow_queue {
                         cancel_req = Some((CancelCode::Overflow, "receive buffer overflow"));
                     } else {
                         let aux = st.partial.as_ref().map_or(frame.aux, |p| p.aux);
@@ -1451,15 +1486,12 @@ impl MuxInner {
                             None => frame.payload,
                         };
                         st.received_bytes += len as u64;
+                        let msg_len = msg.len();
                         if is_bypass {
-                            st.consumed_bytes += msg.len() as u64;
-                            if !fin {
-                                let desired = st.consumed_bytes + st.recv_window as u64;
-                                credit_frame = maybe_build_credit(st, desired);
-                            }
                             st.bypass_queue.push_back(InboundMessage { data: msg, aux });
+                            st.bypass_buffered += msg_len;
+                            self.session_recv_bytes += msg_len;
                         } else {
-                            let msg_len = msg.len();
                             st.recv_queue.push_back(InboundMessage { data: msg, aux });
                             st.recv_buffered += msg_len;
                             self.session_recv_bytes += msg_len;

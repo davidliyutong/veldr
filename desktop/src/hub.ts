@@ -25,9 +25,8 @@ import {
   type Port,
   type RequestHead,
 } from '../../backend/shared/proto/hublink/bridge';
-import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import { withoutForeignRuntimeVars } from '../../backend/shared/lib/bunenv';
-import { ENV_PREFIX, SLUG } from '../../backend/shared/lib/brand';
+import { ENV_PREFIX } from '../../backend/shared/lib/brand';
 import type { ShellKey } from '@workspace/desktop-contract/shell';
 import { windowChannelHead } from './protocol';
 import { uiPath } from '@workspace/hub-contract/path';
@@ -138,54 +137,6 @@ function isExistingFile(path: string): boolean {
   } catch {
     return false;
   }
-}
-
-export interface ResolveNativeAddonBinOptions {
-  /** Environment variables (checked for `${ENV_PREFIX}NATIVE_ADDON`). */
-  env?: NodeJS.ProcessEnv;
-  /** Path to the hub executable; checks for a sibling `<slug>-native.node` beside it. */
-  hubBin?: string;
-  /** Repository root directory; checks `dist/native/native-<os>-<arch>[-musl].node` in development. */
-  repoRoot?: string;
-  /** Whether the desktop app is packaged (skips the dev `dist/native` fallback when true). */
-  isPackaged?: boolean;
-  /** Target architecture (defaults to process.arch). */
-  arch?: string;
-  /** Target platform (defaults to process.platform). */
-  platform?: Platform;
-  /** Override Linux musl detection (defaults to runtime probe on Linux). */
-  isMusl?: boolean;
-  /** File-existence predicate (injectable for tests). */
-  exists?: (path: string) => boolean;
-}
-
-/** Resolves the core Rust N-API addon (`<slug>-native.node`) for Electron Main
- * in priority order:
- * 1. `${ENV_PREFIX}NATIVE_ADDON` environment variable (when non-empty and exists)
- * 2. Bundled sibling `<slug>-native.node` next to the hub executable
- * 3. `dist/native/native-<os>-<arch>[-musl].node` in `repoRoot` (development only) */
-export function resolveNativeAddonBin(opts: ResolveNativeAddonBinOptions = {}): string | undefined {
-  const platform = opts.platform ?? (process.platform as Platform);
-  const pathMod = platform === 'win32' ? win32 : posix;
-  const binName = `${SLUG}-native.node`;
-  const exists = opts.exists ?? isExistingFile;
-
-  const fromEnv = opts.env?.[`${ENV_PREFIX}NATIVE_ADDON`]?.trim();
-  if (fromEnv && exists(fromEnv)) return fromEnv;
-
-  const hubBin = opts.hubBin?.trim();
-  if (hubBin) {
-    const sibling = pathMod.join(pathMod.dirname(hubBin), binName);
-    if (exists(sibling)) return sibling;
-  }
-
-  const dev = nativeDevFile('native', platform, opts.arch ?? process.arch, opts.isMusl ?? false);
-  if (!opts.isPackaged && opts.repoRoot && dev) {
-    const devCandidate = pathMod.join(opts.repoRoot, 'dist', 'native', dev);
-    if (exists(devCandidate)) return devCandidate;
-  }
-
-  return undefined;
 }
 
 /** The spawned hub process as the host uses it. */

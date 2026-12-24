@@ -1,14 +1,14 @@
 // Full-stack offline L4 integration test for Scenario 2:
 //   Desktop main process and Mobile PWA -> Local Cloud Server (Hono + SQLite + Mock OIDC + Signaling WS)
 //   -> Real Hub (composeHub + HubPublisher + HubCloudConnector + HublinkServer)
-//   -> Real WebRTC DataChannels (Go/Pion <-> Go/Pion) + Noise IK + L1 Mux + Mobile Ops
+//   -> Real WebRTC DataChannels (in-process Rust str0m <-> str0m) + Noise IK + L1 Mux + Mobile Ops
 //   -> Lock-screen notifications: the phone's push target on the Hub, an agent
 //      that blocks (held while the app is shown, told once the phone says its
 //      page is hidden), the Hub's HPKE ciphertext through the Cloud's relay to a
 //      fake Web Push service on loopback, opened as the phone's Service Worker does
 //
 // Zero external network access, temporary HOME, free ephemeral loopback ports.
-// Needs the rtc helper of this host (native/build.sh release rtc). Run directly with:
+// Needs the native addon of this host (native/build.sh release native). Run directly with:
 //   bun test e2e/cloud-mobile.test.ts
 // Set CLOUD_TEST_COTURN to a local turnserver executable to force the desktop through a relay.
 
@@ -1480,7 +1480,7 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
     await waitUntil(() => composed.hub.machines.get(LOCAL_ID)!.state().status === 'disabled', 15_000, 'the local machine disabled');
 
     // =========================================================================
-    // 4. Real WebRTC DataChannel (Go/Pion <-> Go/Pion) + Cloud Signaling
+    // 4. Real WebRTC DataChannel (Rust str0m <-> str0m) + Cloud Signaling
     //    + Noise IK + ICE Restart + Hublink Mobile Ops + Revocation
     // =========================================================================
 
@@ -1526,7 +1526,7 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
     expect(rtcClient.ticket.lease).toBeDefined();
     const initialLease = rtcClient.ticket.lease!;
 
-    // Open real Noise IK + L1 Mux session over the real Pion <-> Pion WebRTC DataChannels,
+    // Open real Noise IK + L1 Mux session over the real Rust str0m WebRTC DataChannels,
     // strictly authenticating against the Hub's pinned static X25519 public key.
     const mobileSession = await openMobileHublinkSession(rtcClient.transport, {
       staticKeyPair: {

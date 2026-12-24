@@ -241,6 +241,7 @@ struct SessionState {
 }
 
 struct SessionCore {
+    role: Role,
     config: Config,
     clock: Clock,
     rt: tokio::runtime::Handle,
@@ -533,6 +534,11 @@ impl YamuxSession {
                 config.max_stream_window
             )));
         }
+        if config.accept_backlog == 0 {
+            return Err(YamuxError::InvalidConfig(
+                "accept_backlog must be at least 1".to_string(),
+            ));
+        }
 
         let origin = Instant::now();
         let clock: Clock = config
@@ -548,6 +554,7 @@ impl YamuxSession {
 
         let rt = tokio::runtime::Handle::current();
         let core = Arc::new(SessionCore {
+            role,
             config,
             clock,
             rt: rt.clone(),
@@ -765,10 +772,20 @@ async fn reader_loop<R: AsyncRead + Unpin>(mut reader: R, core: Arc<SessionCore>
             }
         };
 
-        // Check maxStreamWindow immediately upon receiving a complete T_DATA header
-        // before allocating or reading the body.
+        // Check the stream's effective max window (accounting for grow_window)
+        // immediately upon receiving a complete T_DATA header before allocating or
+        // reading the body.
         let body = if header.frame_type == FrameType::Data {
-            if header.length > core.config.max_stream_window {
+            let effective_max = {
+                let st = core.state.lock().expect("yamux state poisoned");
+                let stream_max = st
+                    .streams
+                    .get(&header.stream_id)
+                    .map(|e| e.max_window)
+                    .unwrap_or(0);
+                core.config.max_stream_window.max(stream_max)
+            };
+            if header.length > effective_max {
                 send_proto_goaway_and_shutdown(
                     &core,
                     YamuxError::Protocol(
@@ -837,8 +854,8 @@ fn handle_incoming_frame(
             if !st.streams.contains_key(&header.stream_id) {
                 return Ok(());
             }
-            process_stream_flags(&mut st, header.stream_id, header.flags)?;
-            if !st.streams.contains_key(&header.stream_id) {
+            // Apply ACK/RST first; if RST fired, stream is reset and payload is dropped.
+            if !process_pre_payload_flags(&mut st, header.stream_id, header.flags) {
                 return Ok(());
             }
             if header.frame_type == FrameType::WindowUpdate {
@@ -851,6 +868,12 @@ fn handle_incoming_frame(
             } else if !body.is_empty() {
                 let len = body.len();
                 let entry = st.streams.get_mut(&header.stream_id).expect("checked");
+                if !entry.is_recv_open() {
+                    return Err(YamuxError::Protocol(format!(
+                        "data received after remote FIN (stream {})",
+                        header.stream_id
+                    )));
+                }
                 if len > entry.recv_window as usize {
                     return Err(YamuxError::Protocol(format!(
                         "receive window exceeded (stream {})",
@@ -863,6 +886,11 @@ fn handle_incoming_frame(
                 if let Some(w) = entry.read_waker.take() {
                     w.wake();
                 }
+            }
+            // Process FIN *after* enqueuing any T_DATA body so a LocalClose +
+            // T_DATA|FIN frame moves its final bytes into detached.recv_queue.
+            if (header.flags & flags::FIN) != 0 {
+                process_fin_flag(&mut st, header.stream_id)?;
             }
         }
         FrameType::Ping => {
@@ -914,6 +942,17 @@ fn handle_incoming_syn(
     st: &mut SessionState,
     id: u32,
 ) -> Result<(), YamuxError> {
+    // Reject stream ID 0 (reserved for session frames) and wrong peer parity
+    // (client opens odd IDs, server opens even IDs).
+    let expected_peer_parity = match core.role {
+        Role::Client => 0,
+        Role::Server => 1,
+    };
+    if id == 0 || (id & 1) != expected_peer_parity {
+        return Err(YamuxError::Protocol(format!(
+            "invalid incoming stream id ({id})"
+        )));
+    }
     if st.streams.contains_key(&id) {
         return Err(YamuxError::Protocol(format!(
             "duplicate stream declared ({id})"
@@ -939,7 +978,9 @@ fn handle_incoming_syn(
     Ok(())
 }
 
-fn process_stream_flags(st: &mut SessionState, id: u32, f: u16) -> Result<(), YamuxError> {
+/// Processes `ACK` and `RST` before frame payload handling. Returns `false` if
+/// the stream was reset and removed (so caller skips payload & FIN).
+fn process_pre_payload_flags(st: &mut SessionState, id: u32, f: u16) -> bool {
     if (f & flags::ACK) != 0 {
         if let Some(entry) = st.streams.get_mut(&id) {
             if entry.phase == StreamPhase::SynSent {
@@ -948,31 +989,6 @@ fn process_stream_flags(st: &mut SessionState, id: u32, f: u16) -> Result<(), Ya
             entry.clear_open_timer();
         }
         SessionCore::establish_locked(st, id);
-    }
-
-    if (f & flags::FIN) != 0 {
-        let mut forget = false;
-        if let Some(entry) = st.streams.get_mut(&id) {
-            match entry.phase {
-                StreamPhase::SynSent | StreamPhase::SynReceived | StreamPhase::Established => {
-                    entry.phase = StreamPhase::RemoteClose;
-                }
-                StreamPhase::LocalClose => {
-                    entry.phase = StreamPhase::Closed;
-                    forget = true;
-                }
-                other => {
-                    return Err(YamuxError::Protocol(format!(
-                        "unexpected FIN in state {other:?}"
-                    )));
-                }
-            }
-            entry.wake_all();
-        }
-        if forget {
-            SessionCore::forget_locked(st, id, false);
-            return Ok(());
-        }
     }
 
     if (f & flags::RST) != 0 {
@@ -989,8 +1005,34 @@ fn process_stream_flags(st: &mut SessionState, id: u32, f: u16) -> Result<(), Ya
             entry.phase = StreamPhase::Reset;
         }
         SessionCore::forget_locked(st, id, true);
+        return false;
     }
 
+    true
+}
+
+fn process_fin_flag(st: &mut SessionState, id: u32) -> Result<(), YamuxError> {
+    let mut forget = false;
+    if let Some(entry) = st.streams.get_mut(&id) {
+        match entry.phase {
+            StreamPhase::SynSent | StreamPhase::SynReceived | StreamPhase::Established => {
+                entry.phase = StreamPhase::RemoteClose;
+            }
+            StreamPhase::LocalClose => {
+                entry.phase = StreamPhase::Closed;
+                forget = true;
+            }
+            other => {
+                return Err(YamuxError::Protocol(format!(
+                    "unexpected FIN in state {other:?}"
+                )));
+            }
+        }
+        entry.wake_all();
+    }
+    if forget {
+        SessionCore::forget_locked(st, id, false);
+    }
     Ok(())
 }
 
@@ -1443,18 +1485,17 @@ fn drop_stream_half(core: &Arc<SessionCore>, id: u32, is_read: bool) {
         }
         if !entry.read_half_alive && !entry.write_half_alive {
             let phase = entry.phase;
+            let local_closing = phase == StreamPhase::LocalClose || entry.pending_fin;
             let should_rst = !closed
-                && !matches!(
-                    phase,
-                    StreamPhase::Closed | StreamPhase::Reset | StreamPhase::LocalClose
-                );
+                && !local_closing
+                && !matches!(phase, StreamPhase::Closed | StreamPhase::Reset);
             if should_rst {
                 entry.phase = StreamPhase::Reset;
                 let rst = FrameHeader::new(FrameType::WindowUpdate, flags::RST, id, 0).encode();
                 core.enqueue_control_locked(&mut st, rst);
                 SessionCore::forget_locked(&mut st, id, true);
-            } else if phase != StreamPhase::LocalClose {
-                // Keep in streams until peer FIN if in LocalClose, else forget.
+            } else if !local_closing {
+                // Keep in streams until pending_fin flushes / peer FIN arrives, else forget.
                 SessionCore::forget_locked(&mut st, id, phase == StreamPhase::Reset);
             }
         }

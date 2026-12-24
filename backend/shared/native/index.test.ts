@@ -220,7 +220,20 @@ describe('native addon resolution and loading', () => {
       const fourth = extractEmbeddedAddon(gz, linkDir);
       expect(fourth.extracted).toBe(true);
       expect(readFileSync(dest)).toEqual(raw);
+
+      // Group-writable existing addon is refused and replaced cleanly with 0700.
+      chmodSync(dest, 0o770);
+      const fifth = extractEmbeddedAddon(gz, linkDir);
+      expect(fifth.extracted).toBe(true);
+      expect(statSync(dest).mode & 0o022).toBe(0);
     }
+
+    // Upgrading to a new digest prunes superseded `<slug>-native-<old>.node` files.
+    const nextGz = gzipSync(Buffer.from('upgraded-native-addon-bytes'));
+    const upgraded = extractEmbeddedAddon(nextGz, hostDir);
+    expect(upgraded.extracted).toBe(true);
+    expect(existsSync(upgraded.path)).toBe(true);
+    expect(existsSync(first.path)).toBe(false);
   });
 
   test('loadNativeAddonAt checks exports and ABI version and caches by path', async () => {

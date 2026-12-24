@@ -26,20 +26,33 @@ pub(crate) fn handshake_error(err: &HandshakeError) -> Error {
         serde_json_str(err.code.as_str()),
         err.transport_lost
     ));
-    if let Some(proto) = err.peer.proto {
-        meta.push_str(&format!(
-            ",\"proto\":{{\"min\":{},\"max\":{}}}",
-            proto.min, proto.max
-        ));
-    }
-    if let Some(api) = err.peer.api {
-        meta.push_str(&format!(
-            ",\"api\":{{\"min\":{},\"max\":{}}}",
-            api.min, api.max
-        ));
-    }
-    if let Some(ref build) = err.peer.build {
-        meta.push_str(&format!(",\"build\":{}", serde_json_str(build)));
+    if err.peer.proto.is_some() || err.peer.api.is_some() || err.peer.build.is_some() {
+        meta.push_str(",\"peer\":{");
+        let mut first = true;
+        if let Some(proto) = err.peer.proto {
+            meta.push_str(&format!(
+                "\"proto\":{{\"min\":{},\"max\":{}}}",
+                proto.min, proto.max
+            ));
+            first = false;
+        }
+        if let Some(api) = err.peer.api {
+            if !first {
+                meta.push(',');
+            }
+            meta.push_str(&format!(
+                "\"api\":{{\"min\":{},\"max\":{}}}",
+                api.min, api.max
+            ));
+            first = false;
+        }
+        if let Some(ref build) = err.peer.build {
+            if !first {
+                meta.push(',');
+            }
+            meta.push_str(&format!("\"build\":{}", serde_json_str(build)));
+        }
+        meta.push('}');
     }
     meta.push('}');
     Error::new(
@@ -69,6 +82,7 @@ fn serde_json_str(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            ']' => out.push_str("\\u005d"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),

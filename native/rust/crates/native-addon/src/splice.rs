@@ -139,7 +139,7 @@ pub fn splice_streams(
         .map(|b| b.as_ref().to_vec())
         .unwrap_or_default();
     let chunk = chunk_size
-        .map(|c| (c as usize).max(1))
+        .map(|c| (c as usize).clamp(1, 1 << 20))
         .unwrap_or(DEFAULT_CHUNK_BYTES);
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();

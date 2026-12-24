@@ -251,6 +251,9 @@ export class QuicStream extends Duplex implements MuxStream {
     return {
       handle,
       ...(chunks.length > 0 ? { initialReadBytes: Buffer.concat(chunks) } : {}),
+      abort: () => {
+        this.native.reset();
+      },
     };
   }
 }

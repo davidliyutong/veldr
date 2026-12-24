@@ -176,6 +176,10 @@ impl MuxStream {
         guard.is_stream_closed(self.id)
     }
 
+    pub fn is_terminal_delivered(&self) -> bool {
+        self.terminal_delivered
+    }
+
     pub fn recv_buffered_bytes(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.stream_recv_buffered_bytes(self.id)
@@ -407,6 +411,13 @@ impl MuxStream {
 
     pub(crate) fn wake_driver(&self) -> &Arc<Notify> {
         &self.wake_driver
+    }
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drop_stream_handle(self.id);
     }
 }
 

@@ -6,8 +6,9 @@ use napi::bindgen_prelude::{Buffer, Uint8Array};
 use napi::Result;
 use napi_derive::napi;
 use net_hublink::{
-    ClientSessionOptions, DeviceLookupResult, Hello, HublinkSession, Role, ServerSessionOptions,
-    X25519KeyPair, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REJECT_CLOSE_DELAY, DH_LEN,
+    x25519_public_from_private, ClientSessionOptions, DeviceLookupResult, Hello, HublinkSession,
+    Role, ServerSessionOptions, X25519KeyPair, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_REJECT_CLOSE_DELAY, DH_LEN,
 };
 use net_rtc::{
     IceRestartPhase, LanePacket, RtcError, RtcEvent, RtcHublinkSession, RtcIceCandidate,
@@ -309,9 +310,18 @@ fn to_key_32(bytes: &[u8], label: &str) -> Result<[u8; DH_LEN]> {
 }
 
 fn to_keypair(priv_bytes: &[u8], pub_bytes: &[u8]) -> Result<X25519KeyPair> {
+    let private_key = to_key_32(priv_bytes, "static_private_key")?;
+    let public_key = to_key_32(pub_bytes, "static_public_key")?;
+    let derived = x25519_public_from_private(&private_key);
+    if derived != public_key {
+        return Err(coded_error(
+            "invalid_config",
+            "static_public_key does not match static_private_key",
+        ));
+    }
     Ok(X25519KeyPair {
-        private_key: to_key_32(priv_bytes, "static_private_key")?,
-        public_key: to_key_32(pub_bytes, "static_public_key")?,
+        private_key,
+        public_key,
     })
 }
 

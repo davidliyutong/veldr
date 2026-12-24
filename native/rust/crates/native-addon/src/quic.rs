@@ -433,11 +433,27 @@ impl NativeQuicStream {
             if let Some(mut send) = guard.take() {
                 send.reset(c);
             }
+        } else {
+            let send_arc = self.state.send.clone();
+            spawn(async move {
+                let mut guard = send_arc.lock().await;
+                if let Some(mut send) = guard.take() {
+                    send.reset(c);
+                }
+            });
         }
         if let Ok(mut guard) = self.state.recv.try_lock() {
             if let Some(mut recv) = guard.take() {
                 recv.stop(c);
             }
+        } else {
+            let recv_arc = self.state.recv.clone();
+            spawn(async move {
+                let mut guard = recv_arc.lock().await;
+                if let Some(mut recv) = guard.take() {
+                    recv.stop(c);
+                }
+            });
         }
     }
 }
