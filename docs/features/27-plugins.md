@@ -36,6 +36,10 @@ Keep DOM, editor and command operations in the workbench. A local Extension Host
 
 Compiled-in desktop plugins attach through one generated catalog (`manifest.json` `"desktop": true`, `desktop/index.ts`, and an optional sandbox-safe `desktop/contract.ts`), with no runtime code loading. Each plugin declares its own IPC endpoints under `desktop:plugin:<id>:*` and its own native shell copy (`desktop/i18n/`), validated through the same main-process and preload allowlist path as core endpoints. Removing a desktop plugin from the catalog requires no core shell or renderer edits.
 
+### Plugin native Rust extensions
+
+First-party and third-party plugins attach native Rust N-API addons through the same `manifest.json` `"native": { "rust": "<dir>", "targets": ["machine" | "hub"] }` declaration, keeping plugin-specific Rust crates inside `plugins/<id>/` with their own `Cargo.toml` and `Cargo.lock` rather than inside `native/rust/`. `make tokens` auto-discovers declared plugin crates into `spec/generated/registry.json`, `native/build.sh` builds `<id>-<platform>.node` with the pinned Rust + Zig toolchain and shared Cargo target cache into `dist/native/` (`SHA256SUMS`), and `native/scripts/rust-notices.sh` collects their crate licenses into `licenses/native-rust/`. Packaged ZIPs carry per-platform `native/<id>-<platform>.node` entries bound by `nativeArtifacts` SHA-256 digests under the signed manifest; nodes request only their own platform binary during `Op.PluginSync`, extract atomically (`O_NOFOLLOW`, `0700`, retention grace window), re-verify SHA-256 before `dlopen`, and expose `loadNativeAddon()` on the standard host context. Hub-targeted addons extract into the plugin's private `cache/native/` directory and are removed on uninstall.
+
 ### Host context
 
 Each host exposes the operations its contributors need. An extension receives request identities and typed asynchronous operations. The host retains the live page, machine and cancellation handles. A callback from a previous activation cannot reach a replacement even if both use the same plugin ID.

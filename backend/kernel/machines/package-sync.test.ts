@@ -57,3 +57,63 @@ test('a Node keeps its acknowledged release during a retry and a request can fin
   }
   expect(packages.status(node)).toEqual({ id: 'local', label: 'Desktop', status: 'offline' });
 });
+
+test('SessionPackages streams requested platform native addons after machine modules', async () => {
+  const machine = Buffer.from('export const actions={read(){}}');
+  const hub = Buffer.from('export function activate(){}');
+  const nativeBin = Buffer.from('fake-linux-native-addon');
+  const entry: Distribution = {
+    manifest: {
+      format: 1,
+      id: 'sample',
+      version: '1.0.0',
+      engines: { host: '^1' },
+      entrypoints: { hub: 'dist/hub.mjs', machine: 'dist/machine.mjs' },
+      contributes: { actions: ['read'] },
+      native: { rust: 'native', targets: ['machine'] },
+      integrity: { hub: digest(hub), machine: digest(machine) },
+      nativeArtifacts: {
+        'linux-amd64': {
+          path: 'native/sample-linux-amd64.node',
+          integrity: digest(nativeBin),
+          size: nativeBin.length,
+        },
+      },
+    },
+    digest: digest(Buffer.from('1.0.0-native')),
+    modules: { machine, hub },
+    native: { 'linux-amd64': nativeBin },
+  };
+  const received: Buffer[] = [];
+  const { ChunkReader } = await import('#shared/proto/agentproto/index.ts');
+  const { session } = fakeAgent({
+    async serve(header, { reader, stream }) {
+      try {
+        await reader.exactly(header.params_length!);
+        await writeLine(stream, {
+          ok: true,
+          plugin: ['sample'],
+          plugin_native: [{ id: 'sample', platform: 'linux-amd64' }],
+        } satisfies Reply);
+        for (let i = 0; i < 2; i++) {
+          const chunks: Buffer[] = [];
+          for await (const chunk of new ChunkReader(reader)) chunks.push(chunk);
+          received.push(Buffer.concat(chunks));
+        }
+        await writeLine(stream, { ok: true, plugin: [] } satisfies Reply);
+      } finally {
+        reader.release();
+        closeStream(stream);
+      }
+    },
+  });
+  const packages = new SessionPackages(session);
+  try {
+    const target = { body: encodeCatalog('c'.repeat(64), [entry]), code: new Map([[entry.manifest.id, entry]]) };
+    packages.select(target, () => {});
+    await packages.ready('sample', entry.digest);
+    expect(received).toEqual([machine, nativeBin]);
+  } finally {
+    session.close();
+  }
+});

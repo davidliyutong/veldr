@@ -76,3 +76,86 @@ test('source and distribution disagree only about compiled paths and integrity',
   for (const patch of [{ format: format + 1 }, { integrity: {} }, { integrity: { ...integrity, machine: digest(source) } }, project])
     expect(packageManifest.safeParse({ ...manifest, ...patch }).success).toBe(false);
 });
+
+test('native plugin archives validate per-platform binary paths, sizes, and SHA-256 digests', async () => {
+  const machineCode = Buffer.from('export const actions={run(){return true;}};');
+  const nativeBin = Buffer.from('mock-native-cdylib-bytes');
+  const nativeManifest = {
+    format: 1,
+    id: 'example',
+    version: '1.0.0',
+    engines: { host: '^1.0.0' },
+    entrypoints: { hub: 'dist/hub.mjs', machine: 'dist/machine.mjs' },
+    contributes: { actions: ['run'] },
+    native: { rust: 'native', targets: ['machine'] },
+    integrity: { hub: digest(source), machine: digest(machineCode) },
+    nativeArtifacts: {
+      'linux-amd64': {
+        path: 'native/example-linux-amd64.node',
+        integrity: digest(nativeBin),
+        size: nativeBin.length,
+      },
+    },
+  };
+  const validZip = await archive([
+    ['manifest.json', Buffer.from(JSON.stringify(nativeManifest))],
+    ['dist/hub.mjs', source],
+    ['dist/machine.mjs', machineCode],
+    ['native/example-linux-amd64.node', nativeBin, 0o100755],
+  ]);
+  const dist = await readPackage(validZip);
+  expect(dist.native?.['linux-amd64']).toEqual(nativeBin);
+
+  // Tampered native bytes fail SHA-256 verification.
+  const tamperedZip = await archive([
+    ['manifest.json', Buffer.from(JSON.stringify(nativeManifest))],
+    ['dist/hub.mjs', source],
+    ['dist/machine.mjs', machineCode],
+    ['native/example-linux-amd64.node', Buffer.alloc(nativeBin.length, 0x42), 0o100755],
+  ]);
+  await expect(readPackage(tamperedZip)).rejects.toThrow('mismatched plugin native addon');
+
+  // Undeclared native ZIP entry is rejected.
+  const extraZip = await archive([
+    ['manifest.json', Buffer.from(JSON.stringify(nativeManifest))],
+    ['dist/hub.mjs', source],
+    ['dist/machine.mjs', machineCode],
+    ['native/example-linux-amd64.node', nativeBin, 0o100755],
+    ['native/example-darwin-arm64.node', nativeBin, 0o100755],
+  ]);
+  await expect(readPackage(extraZip)).rejects.toThrow('undeclared plugin native ZIP entry');
+
+  // Machine-only native plugin cannot declare a Windows artifact.
+  expect(
+    packageManifest.safeParse({
+      ...nativeManifest,
+      nativeArtifacts: {
+        'windows-amd64': {
+          path: 'native/example-windows-amd64.node',
+          integrity: digest(nativeBin),
+          size: nativeBin.length,
+        },
+      },
+    }).success,
+  ).toBe(false);
+
+  // Source manifest rejects invalid native declarations.
+  expect(
+    sourceManifest.safeParse({
+      id: 'example',
+      version: '1.0.0',
+      engines: { host: '^1.0.0' },
+      entrypoints: { hub: 'hub/index.ts' },
+      native: { rust: 'native', targets: ['machine'] },
+    }).success,
+  ).toBe(false);
+  expect(
+    sourceManifest.safeParse({
+      id: 'example',
+      version: '1.0.0',
+      engines: { host: '^1.0.0' },
+      entrypoints: { hub: 'hub/index.ts' },
+      native: { rust: '../escape', targets: ['hub'] },
+    }).success,
+  ).toBe(false);
+});

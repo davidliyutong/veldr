@@ -1,4 +1,7 @@
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { currentNativePlatform, extractPluginNativeAddon, type VerifiedPluginNative } from '#shared/plugins/native.ts';
+import { pluginPaths } from '#shared/plugins/storage.ts';
 import { RpcPeer } from '../../../../packages/services/src/rpc.ts';
 import { Fail, forbidden } from '../../fail.ts';
 import { readBody } from '../../http/app.ts';
@@ -247,11 +250,25 @@ export class ExtensionHost {
     const keys = Object.keys(info.settings?.settings ?? {});
     const snapshot = (selection = keys) => Object.fromEntries(selection.map((key) => [key, ctx.settings.get(key)]));
     const settings = snapshot();
+    let native: VerifiedPluginNative | undefined;
+    if (typeof source !== 'string' && source.manifest.native?.targets.includes('hub') && ctx.settings.path) {
+      const plat = currentNativePlatform();
+      const bin = plat ? source.native?.[plat] : undefined;
+      const spec = plat ? source.manifest.nativeArtifacts?.[plat] : undefined;
+      if (bin && spec) {
+        const paths = pluginPaths(dirname(ctx.settings.path), info.id);
+        if (paths) {
+          const extracted = extractPluginNativeAddon(bin, join(paths.cachePath, 'native'), info.id, spec.integrity);
+          native = { path: extracted.path, integrity: extracted.integrity, size: extracted.size };
+        }
+      }
+    }
     const { value } = await peer.call(
       'prepare',
       {
         key: typeof source === 'string' ? source : source.digest,
         manifest: typeof source === 'string' ? undefined : source.manifest,
+        ...(native && { native }),
         activation: ctx.activation,
         hubId: ctx.hubId,
         offline: ctx.host.offline,

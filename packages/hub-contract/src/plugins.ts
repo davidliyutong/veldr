@@ -146,7 +146,7 @@ export const packageRoutes = {
 } as const;
 export const pluginEntryPoints = ['hub', 'extension', 'ui', 'machine'] as const;
 export type PluginSide = (typeof pluginEntryPoints)[number];
-export const pluginZipLimit = 16 << 20;
+export const pluginZipLimit = 32 << 20;
 export const packageIssues = [
   'invalid',
   'signature',

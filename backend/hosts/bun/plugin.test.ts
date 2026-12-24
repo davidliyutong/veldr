@@ -19,6 +19,8 @@ import { restartRequest, packageRoutes, type PackageChange, type PackageSnapshot
 import { PluginPackages } from '../common/plugin-packages.ts';
 import { requestPackages, servePackages } from '../common/plugin-control.ts';
 import { pluginPaths } from '#shared/plugins/storage.ts';
+import { currentNativePlatform, pluginNativeExtractedFilename, pluginNativeFile, pluginNativeZipPath } from '#shared/plugins/native.ts';
+import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { initPlugin } from './plugin-cli.ts';
 import { checkModule, packPlugin, openSigningKey, generateSigningKey } from './plugin-build.ts';
 
@@ -685,3 +687,95 @@ test('missing, cyclic and pending dependencies are rejected before writing to th
     await close();
   }
 });
+
+extended('third-party plugin pack bundles signed per-platform native addons with SHA-256 verification', async () => {
+  const root = tempDir('pkg-native-thirdparty-');
+  initPlugin(root, 'nativeplug');
+  const manifestPath = join(root, 'manifest.json');
+  const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  writeFileSync(manifestPath, JSON.stringify({ ...rawManifest, native: { rust: 'native', targets: ['machine'] } }, null, 2));
+  const nativeDist = join(root, 'native', 'dist');
+  const darwinBin = Buffer.from('mock-darwin-arm64-addon');
+  const linuxBin = Buffer.from('mock-linux-amd64-addon');
+  write(join(nativeDist, 'nativeplug-darwin-arm64.node'), darwinBin, { private: true, lock: false });
+  write(join(nativeDist, 'nativeplug-linux-amd64.node'), linuxBin, { private: true, lock: false });
+  write(
+    join(nativeDist, 'SHA256SUMS'),
+    `${digest(darwinBin)}  nativeplug-darwin-arm64.node\n${digest(linuxBin)}  nativeplug-linux-amd64.node\n`,
+    { private: true, lock: false },
+  );
+
+  const packed = await packPlugin(root, publisher);
+  const verified = await readPackage(packed.bytes, checkModule);
+  expect(verified.signer).toBe(digest(publicBytes(publisher)));
+  expect(verified.manifest.native).toEqual({ rust: 'native', targets: ['machine'] });
+  expect(verified.manifest.nativeArtifacts).toEqual({
+    'darwin-arm64': { path: 'native/nativeplug-darwin-arm64.node', integrity: digest(darwinBin), size: darwinBin.length },
+    'linux-amd64': { path: 'native/nativeplug-linux-amd64.node', integrity: digest(linuxBin), size: linuxBin.length },
+  });
+  expect(verified.native?.['darwin-arm64']).toEqual(darwinBin);
+  expect(verified.native?.['linux-amd64']).toEqual(linuxBin);
+  // Deterministic archive output across repeated packs.
+  expect((await packPlugin(root, publisher)).bytes).toEqual(packed.bytes);
+
+  // Tampering with a binary against SHA256SUMS fails packing.
+  writeFileSync(join(nativeDist, 'nativeplug-linux-amd64.node'), Buffer.from('tampered'));
+  await expect(packPlugin(root, publisher)).rejects.toThrow(/SHA256SUMS/);
+});
+
+extended(
+  'Extension Host extracts, loads via ctx.loadNativeAddon(), and removes hub-targeted plugin native addons on uninstall',
+  async () => {
+    const plat = currentNativePlatform();
+    if (!plat) return;
+    const searchAddonPath = join(REPO_ROOT, 'dist', 'native', pluginNativeFile('search', plat));
+    if (!existsSync(searchAddonPath)) return;
+    const nativeBin = readFileSync(searchAddonPath);
+    const nativeHash = digest(nativeBin);
+    const code = `export function activate(ctx) {
+    const addon = ctx.loadNativeAddon();
+    ctx.http.api.get('/', (c) => c.json({ ping: addon.ping(), abi: addon.abiVersion() }));
+  }`;
+    const zip = new ZipFile();
+    const manifest = {
+      signingKey: publicBytes(publisher).toString('base64'),
+      format: 1,
+      id: 'hubnative',
+      version: '1.0.0',
+      engines: { host: '^1' },
+      hub: { host: 'extension', reload: false },
+      native: { rust: 'native', targets: ['hub'] },
+      entrypoints: { hub: 'dist/hub.mjs' },
+      integrity: { hub: digest(Buffer.from(code)) },
+      nativeArtifacts: {
+        [plat]: { path: pluginNativeZipPath('hubnative', plat), integrity: nativeHash, size: nativeBin.length },
+      },
+      contributes: {
+        routes: [{ method: 'GET', path: '/' }],
+        settings: { 'hubnative.enabled': true },
+      },
+    };
+    const raw = Buffer.from(JSON.stringify(manifest));
+    zip.addBuffer(raw, 'manifest.json', { compress: false });
+    zip.addBuffer(signPlugin(raw, publisher), signatureFile, { compress: false });
+    zip.addBuffer(Buffer.from(code), 'dist/hub.mjs', { compress: false });
+    zip.addBuffer(nativeBin, pluginNativeZipPath('hubnative', plat), { mode: 0o100755, compress: false });
+    const zipPromise = buffer(zip.outputStream);
+    zip.end();
+    const zipBytes = await zipPromise;
+
+    const base = tempDir('pkg-hub-native-');
+    const { packages, request, close } = await live(base);
+    try {
+      await packages.run({ action: 'install' }, zipBytes);
+      const res = (await (await request('GET', '/api/p/hubnative')).json()) as { ping: string; abi: number };
+      expect(res).toEqual({ ping: 'pong', abi: 1 });
+      const extracted = join(pluginPaths(base, 'hubnative')!.cachePath, 'native', pluginNativeExtractedFilename('hubnative', nativeHash));
+      expect(existsSync(extracted)).toBe(true);
+      await packages.run({ action: 'uninstall', id: 'hubnative' });
+      expect(existsSync(extracted)).toBe(false);
+    } finally {
+      await close();
+    }
+  },
+);

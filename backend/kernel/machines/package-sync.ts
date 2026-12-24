@@ -4,6 +4,7 @@ import { closeStream } from '#shared/proto/yamux.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
 import { digest, type Distribution } from '#shared/plugins/archive.ts';
 import { encodeCatalog, SYNC_TIMEOUT } from '#shared/plugins/machine.ts';
+import type { NativePlatform } from '#shared/plugins/native.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Fail } from '../fail.ts';
 import type { Session } from './transport/session.ts';
@@ -117,11 +118,27 @@ export class SessionPackages {
     try {
       signal.throwIfAborted();
       const need = reply.plugin;
+      const needNative = reply.plugin_native ?? [];
       if (!Array.isArray(need) || need.length > code.size || new Set(need).size !== need.length) throw Error('invalid machine inventory');
-      if (!need.length) return;
+      if (!Array.isArray(needNative) || needNative.length > code.size) throw Error('invalid machine native inventory');
+      const seenNative = new Set<string>();
+      for (const item of needNative) {
+        if (!item || typeof item.id !== 'string' || typeof item.platform !== 'string') throw Error('invalid machine native inventory');
+        const key = `${item.id}:${item.platform}`;
+        if (seenNative.has(key)) throw Error('invalid machine native inventory');
+        seenNative.add(key);
+      }
+      if (!need.length && !needNative.length) return;
       for (const id of need) {
         const bytes = code.get(id)?.modules.machine;
         if (!bytes) throw Error('unknown machine module');
+        const writer = new ChunkWriter(conn.stream);
+        await writer.write(bytes);
+        await writer.finish();
+      }
+      for (const { id, platform } of needNative) {
+        const bytes = code.get(id)?.native?.[platform as NativePlatform];
+        if (!bytes) throw Error('unknown machine native addon');
         const writer = new ChunkWriter(conn.stream);
         await writer.write(bytes);
         await writer.finish();

@@ -497,13 +497,17 @@ export function SearchPanel() {
             )}
             <div className="search-engine muted">
               {t(
-                result.engine === 'rg'
+                result.engine === 'native'
                   ? resultNoIgnore
-                    ? 'search.engine.rg.noIgnore'
-                    : 'search.engine.rg'
-                  : resultNoIgnore
-                    ? 'search.engine.builtin.noIgnore'
-                    : 'search.engine.builtin',
+                    ? 'search.engine.native.noIgnore'
+                    : 'search.engine.native'
+                  : result.engine === 'rg'
+                    ? resultNoIgnore
+                      ? 'search.engine.rg.noIgnore'
+                      : 'search.engine.rg'
+                    : resultNoIgnore
+                      ? 'search.engine.builtin.noIgnore'
+                      : 'search.engine.builtin',
               )}
             </div>
           </>

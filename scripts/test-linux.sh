@@ -21,7 +21,13 @@ if [[ ! -d backend/node_modules ]]; then
   echo "backend/node_modules is missing; run 'make deps' or 'pnpm -C backend install'" >&2
   exit 1
 fi
-[[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release gpupick gui-helper pty-holder termcore
+if [[ -z "${SKIP_NATIVE:-}" ]]; then
+  plugin_natives=()
+  while IFS= read -r id; do
+    [[ -n "$id" ]] && plugin_natives+=("$id")
+  done < <(bun -e 'import { readNativePlugins } from "./backend/scripts/native.ts"; for (const p of readNativePlugins()) console.log(p.id);')
+  native/build.sh release gpupick gui-helper pty-holder termcore "${plugin_natives[@]+"${plugin_natives[@]}"}"
+fi
 if ! command -v docker >/dev/null 2>&1 || ! darch=$(docker info --format '{{.Architecture}}' 2>/dev/null); then
   echo "Docker is not available (make test-linux needs it)" >&2
   exit 1
@@ -78,6 +84,8 @@ else
     ../plugins/gui/machine/__tests__/pick.test.ts
     ../plugins/gui/machine/__tests__/display.test.ts
     ../plugins/gui/tests/integration/integration.test.ts
+    ../plugins/search/machine/__tests__/machine.test.ts
+    ../plugins/search/machine/__tests__/project.test.ts
   )
 fi
 

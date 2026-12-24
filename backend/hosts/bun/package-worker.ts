@@ -9,7 +9,26 @@ import { z } from 'zod';
 import { Fail } from '#shared/lib/fail.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { importModule } from '#shared/plugins/loader.ts';
+import { createPluginNativeLoader, currentNativePlatform, pluginNativeExtractedFilename } from '#shared/plugins/native.ts';
 import type { PackageActions, PackageWorkerData } from '#machine/package-action.ts';
+
+function packagedNativeLoader(m: PackageWorkerData['module'], directory: string): <T = Record<string, unknown>>() => T {
+  const plat = currentNativePlatform();
+  const spec = plat && plat !== 'windows-amd64' ? m.native?.[plat] : undefined;
+  if (spec) {
+    return createPluginNativeLoader({
+      pluginId: m.id,
+      installed: {
+        path: path.join(directory, 'native', pluginNativeExtractedFilename(m.id, spec.integrity)),
+        integrity: spec.integrity,
+        size: spec.size,
+      },
+    });
+  }
+  return <T = Record<string, unknown>>(): T => {
+    throw new Error(`Native addon for plugin "${m.id}" is not available for platform ${plat ?? `${process.platform}-${process.arch}`}`);
+  };
+}
 
 // Only the session's verified cache can supply code. Recheck after opening
 // the file on the worker and import those exact bytes, never a filesystem URL.
@@ -17,6 +36,7 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
   const cachePath = path.join(directory, 'cache');
   const stop = new AbortController();
   const session = { client: target.client };
+  const loadNativeAddon = packagedNativeLoader(m, directory);
   async function load() {
     const code = await readRegular(path.join(directory, 'machine.mjs'), m.size, { noFollow: true });
     if (!code || code.length !== m.size) throw new Fail('plugin_not_installed', 409);
@@ -34,6 +54,7 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
       signal: stop.signal,
       environ: () => cleanEnv(),
       expand: (p: string) => expandPath(target.home, p),
+      loadNativeAddon,
     };
     const served = plugin.start(env);
     if (!served) throw new Fail('bad_params');
@@ -63,6 +84,7 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
         instance: target.instance,
         platform: process.platform,
         arch: process.arch,
+        loadNativeAddon,
       } satisfies MachineContext);
       return z.json().parse(result);
     },

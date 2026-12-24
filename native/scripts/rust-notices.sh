@@ -27,35 +27,58 @@ trap 'rm -rf "$tmp"' EXIT
 out="$tmp/native-rust"
 mkdir -p "$out"
 
-# Ensure every locked crate is unpacked in CARGO_HOME before inspecting licenses.
-cargo fetch --manifest-path "$root/native/rust/Cargo.toml" --locked >/dev/null
-meta_json="$tmp/metadata.json"
-cargo metadata --manifest-path "$root/native/rust/Cargo.toml" --locked --format-version 1 > "$meta_json"
+# Collect native/rust plus every plugin native Rust crate declared in
+# spec/generated/registry.json (auto-discovered by `make tokens`).
+manifests=("$root/native/rust/Cargo.toml")
+reg="$root/spec/generated/registry.json"
+if [[ -f "$reg" ]]; then
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] && manifests+=("$root/$rel/Cargo.toml")
+  done < <(python3 - "$reg" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+for item in doc.get("nativePlugins") or []:
+    print(item["rust"])
+PY
+  )
+fi
 
-python3 - "$meta_json" "$out" <<'PY'
+meta_files=()
+idx=0
+for manifest in "${manifests[@]}"; do
+  # Ensure every locked crate is unpacked in CARGO_HOME before inspecting licenses.
+  cargo fetch --manifest-path "$manifest" --locked >/dev/null
+  meta_json="$tmp/metadata-$idx.json"
+  cargo metadata --manifest-path "$manifest" --locked --format-version 1 > "$meta_json"
+  meta_files+=("$meta_json")
+  idx=$((idx + 1))
+done
+
+python3 - "$out" "${meta_files[@]}" <<'PY'
 import glob
 import json
 import os
-import shutil
 import sys
 
-meta_path, out_dir = sys.argv[1], sys.argv[2]
-with open(meta_path, "r", encoding="utf-8") as fh:
-    meta = json.load(fh)
+out_dir, meta_paths = sys.argv[1], sys.argv[2:]
 
 crates = []
 seen = set()
-for pkg in meta.get("packages", []):
-    source = pkg.get("source") or ""
-    if not source.startswith("registry+"):
-        continue
-    name = pkg["name"]
-    version = pkg["version"]
-    key = (name, version)
-    if key in seen:
-        continue
-    seen.add(key)
-    crates.append((name, version, pkg))
+for meta_path in meta_paths:
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    for pkg in meta.get("packages", []):
+        source = pkg.get("source") or ""
+        if not source.startswith("registry+"):
+            continue
+        name = pkg["name"]
+        version = pkg["version"]
+        key = (name, version)
+        if key in seen:
+            continue
+        seen.add(key)
+        crates.append((name, version, pkg))
 
 crates.sort(key=lambda item: (item[0], item[1]))
 
@@ -98,7 +121,10 @@ for name, version, pkg in crates:
     else:
         for src in found:
             dst = os.path.join(crate_out, os.path.basename(src))
-            shutil.copyfile(src, dst)
+            with open(src, "rb") as sfh:
+                data = sfh.read().replace(b"\r\n", b"\n")
+            with open(dst, "wb") as dfh:
+                dfh.write(data)
             os.chmod(dst, 0o644)
 PY
 

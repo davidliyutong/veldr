@@ -250,6 +250,8 @@ export interface Reply {
   /** term.open probe: when a client of the hub typed into the terminal. */
   open?: OpenProbe;
   plugin?: unknown;
+  /** plugin.sync: per-platform native addons requested from the hub. */
+  plugin_native?: Array<{ id: string; platform: string }>;
   plugin_length?: number;
   entries_length?: number;
   transport_upgrade?: TransportUpgradeReply;

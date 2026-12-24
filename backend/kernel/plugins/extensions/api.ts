@@ -36,6 +36,8 @@ export type ExtensionContext = Pick<
     subscribe(listener: Pick<MachinesListener, 'forgotten'>): () => void;
   };
   pages: Pick<Context['pages'], 'on' | 'onOpen'>;
+  /** Loads this plugin's SHA-256 verified native N-API addon for the current host platform. */
+  loadNativeAddon<T = Record<string, unknown>>(): T;
 };
 
 type Activate = (context: ExtensionContext) => void | Promise<void>;

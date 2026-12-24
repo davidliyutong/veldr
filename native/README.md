@@ -10,6 +10,7 @@ The helpers in this tree share wire protocols or ABIs with the hub. Ghostty is b
 | `rust/` (`native`) | Rust `napi-rs` in-process native addon linked with Zig: fused WebRTC (`str0m`) + Hublink Noise IK + 3-lane L1 mux ([46](../docs/features/46-remote-mode.md)), QUIC (`quinn` + `rustls`), Yamux (LEDBAT) ([02](../docs/features/02-multi-machine-transport.md)), and authorized raw byte splice | darwin, linux (glibc 2.17 and dynamic musl), windows-amd64 | embedded per platform in POSIX executables (`native.node.gz`); staged beside the hub as `<slug>-native.node` in the desktop app (`backend/shared/native/`) |
 | `gui-helper/` | Zig window manager, capture, compositor and keeper of program windows ([14](../docs/features/14-gui-windows.md)) | linux amd64 and arm64, static | embedded in Linux executables |
 | `gpupick/` | C `LD_PRELOAD` library choosing NVIDIA GPUs ([14](../docs/features/14-gui-windows.md)) | linux amd64 and arm64, glibc 2.17 | embedded in Linux executables |
+| `plugins/<id>/native/` | Plugin-owned Rust `napi-rs` addons auto-discovered from `manifest.json` `"native"` (e.g. `plugins/search/native/`) ([27](../docs/features/27-plugins.md)) | 6 POSIX targets (`targets: ["machine"]`) or all 7 (`"hub"`) | packed per platform into `dist/plugins/<id>.zip` (`native/<id>-<platform>.node`, SHA-256 verified) |
 
 ## Building
 
@@ -30,8 +31,9 @@ The toolchains are the official Zig and Rust archives pinned with their SHA-256 
 
 Ghostty and uucode licenses are under `licenses/ghostty/`. Both the standalone and web notices include them.
 
-The Rust crates the native addon links are listed with their license files in `licenses/native-rust/`. After changing `native/rust/Cargo.lock`, run `native/scripts/rust-notices.sh` (CI runs it with `--check`) and then `scripts/notices.sh`, which copies them into `THIRD_PARTY_NOTICES.md`.
+The Rust crates linked by `native/rust/` and any declared plugin native crate (`plugins/<id>/native/`) are listed with their license files in `licenses/native-rust/`. After changing any `Cargo.lock`, run `native/scripts/rust-notices.sh` (CI runs it with `--check`) and then `scripts/notices.sh`, which copies them into `THIRD_PARTY_NOTICES.md`.
 
 ## Adding a helper
 
-Add its directory and its build and platforms to `native/build.sh` (`platforms_of`, `file_of`, `release`) and to `NATIVE_PLATFORMS` in `backend/scripts/native.ts` (`native.test.ts` compares them), embed it (`backend/scripts/build.ts`) or stage it (`scripts/desktop.sh`), and add it to the table above.
+- **Core helper**: Add its directory and its build and platforms to `native/build.sh` (`platforms_of`, `file_of`, `release`) and to `NATIVE_PLATFORMS` in `backend/scripts/native.ts` (`native.test.ts` compares them), embed it (`backend/scripts/build.ts`) or stage it (`scripts/desktop.sh`), and add it to the table above.
+- **Plugin native Rust addon**: Place a standalone `Cargo.toml` + `Cargo.lock` crate under `plugins/<id>/native/`, declare `"native": { "rust": "native", "targets": ["machine"] }` in `plugins/<id>/manifest.json`, and run `make tokens` (auto-discovered into `spec/generated/registry.json` with zero edits to `native/build.sh` or `backend/scripts/native.ts`).

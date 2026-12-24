@@ -8,6 +8,13 @@ import { SerialQueue } from '#shared/lib/wait.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { digest } from '#shared/plugins/archive.ts';
 import { decodeCatalog, MAX_CATALOG_BYTES, SYNC_TIMEOUT, type MachineModule } from '#shared/plugins/machine.ts';
+import {
+  currentNativePlatform,
+  extractPluginNativeAddon,
+  pluginNativeExtractedFilename,
+  verifyPluginNativeFile,
+  type MachineNativePlatform,
+} from '#shared/plugins/native.ts';
 import { ChunkReader, readBody, writeLine, type Header } from '#shared/proto/agentproto/index.ts';
 import { MachineProgram } from './package-action.ts';
 import type { Conn } from './stream.ts';
@@ -30,8 +37,13 @@ async function cached(dir: string, m: MachineModule) {
   return bytes?.length === m.size && digest(bytes) === m.integrity;
 }
 
-async function install(conn: Conn, dir: string, m: MachineModule, signal: AbortSignal) {
-  const bytes = Buffer.alloc(m.size);
+function cachedNative(dir: string, id: string, spec: { integrity: string; size: number }) {
+  const file = path.join(dir, 'native', pluginNativeExtractedFilename(id, spec.integrity));
+  return verifyPluginNativeFile(file, spec.integrity, spec.size);
+}
+
+async function readChunkedExact(conn: Conn, size: number, expectedDigest: string, signal: AbortSignal): Promise<Buffer> {
+  const bytes = Buffer.alloc(size);
   let offset = 0;
   for await (const chunk of new ChunkReader(conn.reader)) {
     signal.throwIfAborted();
@@ -39,7 +51,12 @@ async function install(conn: Conn, dir: string, m: MachineModule, signal: AbortS
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
-  if (offset !== m.size || digest(bytes) !== m.integrity) throw new Fail('bad_digest');
+  if (offset !== size || digest(bytes) !== expectedDigest) throw new Fail('bad_digest');
+  return bytes;
+}
+
+async function install(conn: Conn, dir: string, m: MachineModule, signal: AbortSignal) {
+  const bytes = await readChunkedExact(conn, m.size, m.integrity, signal);
   const tmp = path.join(dir, '.tmp-' + randomUUID());
   try {
     await writeFile(tmp, bytes, { mode: 0o600, flag: 'wx' });
@@ -48,6 +65,12 @@ async function install(conn: Conn, dir: string, m: MachineModule, signal: AbortS
   } finally {
     await rm(tmp, { force: true });
   }
+}
+
+async function installNative(conn: Conn, dir: string, id: string, spec: { integrity: string; size: number }, signal: AbortSignal) {
+  const bytes = await readChunkedExact(conn, spec.size, spec.integrity, signal);
+  signal.throwIfAborted();
+  extractPluginNativeAddon(bytes, path.join(dir, 'native'), id, spec.integrity);
 }
 
 async function directories(dir: string) {
@@ -176,14 +199,30 @@ export class NodePackages {
           candidates.push(p);
         }
       }, signal);
+      const plat = currentNativePlatform();
       const missing: MachineProgram[] = [];
+      const missingNative: Array<{ program: MachineProgram; platform: MachineNativePlatform; spec: { integrity: string; size: number } }> =
+        [];
       for (const p of candidates) {
         signal.throwIfAborted();
         if (!(await cached(p.directory, p.module))) missing.push(p);
+        if (plat && plat !== 'windows-amd64' && p.module.native) {
+          const spec = p.module.native[plat];
+          if (spec && !cachedNative(p.directory, p.module.id, spec)) {
+            missingNative.push({ program: p, platform: plat, spec });
+          }
+        }
       }
-      if (missing.length) {
-        await writeLine(conn.stream, { ok: true, plugin: missing.map((p) => p.module.id) });
+      if (missing.length || missingNative.length) {
+        await writeLine(conn.stream, {
+          ok: true,
+          plugin: missing.map((p) => p.module.id),
+          ...(missingNative.length && {
+            plugin_native: missingNative.map((n) => ({ id: n.program.module.id, platform: n.platform })),
+          }),
+        });
         for (const p of missing) await install(conn, p.directory, p.module, signal);
+        for (const { program, spec } of missingNative) await installNative(conn, program.directory, program.module.id, spec, signal);
       }
       signal.throwIfAborted();
       await Promise.all([...this.#programs].map(([id, p]) => (next.get(id) === p ? undefined : p.close())));

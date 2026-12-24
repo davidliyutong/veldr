@@ -89,6 +89,8 @@ const descriptor = pluginManifest.extend({
 });
 type Builtin = z.output<typeof descriptor>;
 
+const RESERVED_NATIVE_IDS = new Set(['native', 'vt', 'termcore', 'gpupick']);
+
 export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] {
   const rank = (e: Builtin) => (side === 'machine' ? (e.machineOrder ?? e.order) : e.order);
   const entries = inputs.map((v) => descriptor.parse(v)).sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1));
@@ -127,6 +129,11 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
       throw new Error('missing contribution or operation: ' + id);
     if (new Set(e.commands).size !== e.commands.length) throw Error('duplicate command contribution: ' + id);
     if (e.editorExtensions?.length && !e.panel) throw Error('editor extensions require a panel: ' + id);
+    if (e.native) {
+      if (RESERVED_NATIVE_IDS.has(id)) throw Error('reserved native helper id: ' + id);
+      if (e.native.targets.includes('machine') && !e.machine) throw Error('native machine target requires machine contribution: ' + id);
+      if (e.native.targets.includes('hub') && !e.hub) throw Error('native hub target requires hub contribution: ' + id);
+    }
   }
   const primary = (e: Builtin) =>
     side === 'hub' ? e.operation : side === 'machine' ? e.machine : e.ui || e.panel || e.commands.length || e.desktop;
@@ -595,6 +602,13 @@ function discoverProject(root: string) {
     if (contribution.hub?.stateWorker) read(root, worker);
     else if (lstatSync(join(root, worker), { throwIfNoEntry: false })) throw Error('undeclared hub state worker: ' + id);
     if (machine) read(root, 'plugins/' + id + '/machine/index.ts');
+    if (contribution.native) {
+      const nativeBase = 'plugins/' + id + '/' + contribution.native.rust;
+      read(root, nativeBase + '/Cargo.toml');
+      read(root, nativeBase + '/Cargo.lock');
+    } else if (lstatSync(join(root, 'plugins', id, 'native', 'Cargo.toml'), { throwIfNoEntry: false })) {
+      throw Error('undeclared native contribution: ' + id);
+    }
     if (panel || commands.length) {
       if (panel) read(root, base + 'index.tsx');
       if (commands.length) read(root, base + 'commands.ts');
@@ -792,6 +806,23 @@ export async function generate(root: string, check: boolean) {
     'export const defaultIds: ReadonlySet<string> = new Set<string>(' +
       JSON.stringify(distributed.filter((e) => e.defaultInstall).map((e) => e.id)) +
       ');',
+  ].join('\n');
+  const nativeEntries = entries
+    .filter((e) => e.native)
+    .map(({ id, native }) => ({
+      id,
+      rust: 'plugins/' + id + '/' + native!.rust,
+      targets: [...native!.targets].sort(),
+    }))
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  outputs['backend/hosts/common/native-plugins.ts'] = [
+    "import type { NativeTarget } from '#shared/plugins/manifest.ts';",
+    'export interface NativePluginContribution {',
+    '  readonly id: string;',
+    '  readonly rust: string;',
+    '  readonly targets: readonly NativeTarget[];',
+    '}',
+    'export const nativePlugins: readonly NativePluginContribution[] = ' + JSON.stringify(nativeEntries) + ';',
   ].join('\n');
   const owners = hubs.filter((e) => e.hub!.machineState && !e.api);
   const nodes = ordered(entries, 'machine').filter((e) => e.machine && !e.api);

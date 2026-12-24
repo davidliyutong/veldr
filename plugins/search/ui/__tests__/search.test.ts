@@ -127,11 +127,13 @@ describe('the panel', () => {
   let requests: Array<{ p: SearchParams; signal?: AbortSignal }>;
   /** Answers held until released (a slow machine). */
   let hold: Promise<void> | undefined;
+  let reply: SearchResult;
   const ws = () => hub.model.layout('a')!.workspaces[0];
 
   beforeEach(async () => {
     requests = [];
     hold = undefined;
+    reply = result;
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       if (url.pathname === '/api/m/a/p/search/search' || url.pathname === '/api/m/b/p/search/search') {
@@ -143,7 +145,7 @@ describe('the panel', () => {
           return new Response(JSON.stringify({ error: 'bad_regex', message: 'bad_regex: missing )', detail: 'missing )' }), {
             status: 400,
           });
-        return new Response(JSON.stringify({ ...result, dir: p.dir }));
+        return new Response(JSON.stringify({ ...reply, dir: p.dir }));
       }
       return new Response('{}');
     });
@@ -257,6 +259,18 @@ describe('the panel', () => {
       { dir: '/home/u/w1', query: 'needle', noIgnore: true },
     ]);
     expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg.noIgnore'));
+  });
+
+  it('shows the native search engine label for both ignore modes', async () => {
+    reply = { ...result, engine: 'native' };
+    setSearch({ query: 'needle' });
+    await ui.renderAsync(inPanel(SearchPanel));
+    await act(async () => settle());
+    expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.native'));
+    const item = (await moreItems()).find((i) => i.label === t('search.noIgnore'))!;
+    await act(async () => item.run!());
+    await act(async () => settle());
+    expect(ui.host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.native.noIgnore'));
   });
 
   it('draws its match options as icon toggles named by their tooltips, and what it searches in its header’s scope row', async () => {
