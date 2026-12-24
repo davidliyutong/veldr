@@ -29,6 +29,7 @@ import { createChatControl } from './control.ts';
 import type { Opener } from './hostconn.ts';
 import { ChatSwitchboard } from './switchboard.ts';
 import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './sdkprovision.ts';
+import { RuntimeProvision, type RuntimeProvisionOptions } from './runtimeprovision.ts';
 import { chatProtocol } from '../protocol.ts';
 import { routes } from './routes.ts';
 import { Handovers, MemoryHandoverStore, SavedHandoverStore, type HandoverStore } from './handover.ts';
@@ -50,6 +51,9 @@ export interface ChatOptions {
    * (sdkprovision.ts): the operator's directories, offline, the registry,
    * the cache (~/.<slug>/cache/npm by default). */
   sdk?: Partial<SdkProvisionOptions>;
+  /** How machines get the managed JS runtime for standalone chat-host.mjs
+   * (runtimeprovision.ts): seedDirs, offline, cache (~/.<slug>/cache/js-runtime). */
+  runtime?: Partial<RuntimeProvisionOptions>;
   /** Where each user's hidden sessions are kept (hidden.ts). */
   hidden?: HiddenSessions;
   /** Where handed-over read-only chat state is kept (handover.ts). */
@@ -123,6 +127,21 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
         ...o.sdk,
         logger: ctx.logger,
       }),
+      ...(!o.open || o.runtime
+        ? {
+            runtime: new RuntimeProvision({
+              transport: ctx,
+              cacheDir: join(userHomeDir(), DATA_DIR_NAME, 'cache', 'js-runtime'),
+              now: o.now,
+              offline: ctx.host.offline,
+              seedDirs: ctx.host.seedDirs,
+              resolveRelease: () => deps.resolve('js-runtime').pin,
+              extraSeedDirs: () => deps.artifactDirs('js-runtime'),
+              ...o.runtime,
+              logger: ctx.logger,
+            }),
+          }
+        : {}),
       now: o.now ?? Date.now,
       timing,
       limits: { ...DEFAULT_LIMITS, ...o.limits },
@@ -199,6 +218,7 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
       transfers.removeMachine(m);
       h.forget(m);
       h.o.sdk.forget(m);
+      h.o.runtime?.forget(m);
     });
   });
   const onStates = (fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void) => {

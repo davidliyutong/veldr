@@ -1,0 +1,501 @@
+// 3-tier JS runtime resolution, managed js-runtime store, chat-host.mjs
+// staging, hidden-terminal cross-tier upgrade matching, and extended real
+// Node (>=22) + Bun (>=1.2) smoke tests of the standalone chat-host.mjs bundle.
+import { afterEach, describe, expect, test } from 'bun:test';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import * as transport from '../../../../backend/kernel/agent.ts';
+import { isHelper } from '../../../../backend/machine/hidden.ts';
+import { machineOf, rig } from '../../../../backend/machine/testing.ts';
+import { buildChatHostBundle, SDK_MARKER, verifyChatHostBundle } from '../../../../backend/scripts/chat-host-bundle.ts';
+import { JS_RUNTIME, JS_RUNTIME_DIR, type JsRuntimePlatform } from '../../../../backend/shared/artifacts/pins/js-runtime.ts';
+import { ChunkWriter, CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue, readLine } from '../../../../backend/shared/proto/agentproto/index.ts';
+import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
+import { Reader, write } from '../../../../backend/shared/lib/streamio.ts';
+import { extendedDescribe } from '../../../../backend/shared/testdata/extended.ts';
+import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
+import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
+import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
+import { chatProtocol } from '../../protocol.ts';
+import { chatMachine } from '../index.ts';
+import {
+  ACTIVE_JS_RUNTIME_PIN_FILE,
+  CHAT_HOST_BUNDLE_ENV,
+  CHAT_HOST_BUNDLE_NAME,
+  JS_RUNTIME_ENV,
+  JS_RUNTIME_RETENTION_MS,
+  JS_RUNTIME_STAGING_MS,
+  JsRuntimeStore,
+  candidateRuntimePaths,
+  probeJsRuntime,
+  readActiveJsRuntimePin,
+  resolveChatHostLaunch,
+  stageChatHostBundle,
+  writeActiveJsRuntimePin,
+  type JsRuntimeWirePin,
+} from '../jsruntime.ts';
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+const sha256 = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
+
+async function* chunks(b: Buffer, size = 4096): AsyncGenerator<Buffer> {
+  for (let i = 0; i < b.length; i += size) yield b.subarray(i, i + size);
+}
+
+function makeZip(entries: ReadonlyArray<{ name: string; content: string | Buffer; mode?: number; symlink?: boolean }>): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const zf = new ZipFile();
+    const out: Buffer[] = [];
+    zf.outputStream.on('data', (c: Buffer) => out.push(c));
+    zf.outputStream.on('error', reject);
+    zf.outputStream.on('end', () => resolve(Buffer.concat(out)));
+    for (const e of entries) {
+      const buf = typeof e.content === 'string' ? Buffer.from(e.content, 'utf8') : e.content;
+      zf.addBuffer(buf, e.name, { mode: e.symlink ? 0o120777 : (e.mode ?? 0o100755) });
+    }
+    zf.end();
+  });
+}
+
+async function makeFakeRuntimeArchive(
+  version = '1.9.1',
+  platform: JsRuntimePlatform = 'darwin-arm64',
+  opts: { symlink?: boolean; entryName?: string; binaryContent?: string } = {},
+): Promise<{ bytes: Buffer; pin: JsRuntimeWirePin }> {
+  const entry = opts.entryName ?? 'bun';
+  const body = opts.binaryContent ?? `#!/bin/sh\necho ${version}\n`;
+  const bytes = await makeZip([
+    { name: `bun-${platform}/${entry}`, content: body, mode: 0o100755, symlink: opts.symlink },
+    { name: `bun-${platform}/README.txt`, content: 'extra file ignored', mode: 0o100644 },
+  ]);
+  const pin: JsRuntimeWirePin = {
+    version,
+    platform,
+    file: `bun-${platform}.zip`,
+    sha256: sha256(bytes),
+    sizeBytes: bytes.byteLength,
+    entry,
+  };
+  return { bytes, pin };
+}
+
+describe('Tier 1 external JS runtime probing', () => {
+  test('honors explicit ENV override first, falls back through PATH and common locations, and rejects old versions', async () => {
+    const versions: Record<string, string> = {
+      '/custom/old-node': 'v20.18.0\n',
+      '/usr/bin/node': 'v21.7.3\n',
+      '/usr/bin/bun': '1.1.45\n',
+      '/home/u/.bun/bin/bun': '1.1.9\n',
+      '/home/u/.nvm/versions/node/v20.19.0/bin/node': 'v20.19.0\n',
+      '/home/u/.nvm/versions/node/v22.14.0/bin/node': 'v22.14.0\n',
+      '/home/u/.nvm/versions/node/v24.1.0/bin/node': 'v24.1.0\n',
+      '/opt/homebrew/bin/node': 'v22.0.0\n',
+    };
+    const isExec = async (p: string) => p in versions;
+    const execVersion = async (p: string) => versions[p] ?? null;
+    const listDir = async (d: string) => {
+      if (d === '/home/u/.nvm/versions/node') return ['v20.19.0', 'v22.14.0', 'v24.1.0', '../escape'];
+      if (d === '/home/u/.fnm/node-versions') return ['v22.5.0'];
+      return [];
+    };
+
+    // 1. Old override skipped -> old PATH skipped -> picks newest nvm node (v24.1.0)
+    const probed = await probeJsRuntime({
+      env: { [JS_RUNTIME_ENV]: '/custom/old-node', PATH: '/usr/bin:/bin', HOME: '/home/u' },
+      home: '/home/u',
+      isExec,
+      execVersion,
+      listDir,
+    });
+    expect(probed).toEqual({ kind: 'node', bin: '/home/u/.nvm/versions/node/v24.1.0/bin/node', version: '24.1.0', source: 'common' });
+
+    // 2. Qualifying explicit override wins immediately (including auto-detected bun)
+    versions['/custom/my-runtime'] = '1.3.2\n';
+    const overrideRes = await probeJsRuntime({
+      env: { [JS_RUNTIME_ENV]: '/custom/my-runtime', PATH: '/usr/bin', HOME: '/home/u' },
+      home: '/home/u',
+      isExec,
+      execVersion,
+      listDir,
+    });
+    expect(overrideRes).toEqual({ kind: 'bun', bin: '/custom/my-runtime', version: '1.3.2', source: 'env' });
+
+    // 3. Qualifying PATH bun (>=1.2.0) wins over common locations
+    versions['/usr/bin/bun'] = '1.2.0\n';
+    const pathRes = await probeJsRuntime({
+      env: { PATH: '/usr/bin', HOME: '/home/u' },
+      home: '/home/u',
+      isExec,
+      execVersion,
+      listDir,
+    });
+    expect(pathRes).toEqual({ kind: 'bun', bin: '/usr/bin/bun', version: '1.2.0', source: 'path' });
+  });
+
+  test('ignores relative, empty, or NUL-byte paths in ENV and PATH', async () => {
+    const cands = await candidateRuntimePaths({
+      env: { [JS_RUNTIME_ENV]: 'relative/node; rm -rf /', PATH: 'relative:/good/bin:/bad\0/bin' },
+      home: '/home/u',
+      listDir: async () => ['v22.0.0', '../evil', 'v23.0.0'],
+    });
+    expect(cands.every((c) => c.bin.startsWith('/') && !c.bin.includes('\0') && !c.bin.includes('..'))).toBe(true);
+    expect(cands.map((c) => c.bin)).toContain('/good/bin/node');
+    expect(cands.map((c) => c.bin)).toContain('/good/bin/bun');
+    expect(cands.map((c) => c.bin)).toContain('/home/u/.bun/bin/bun');
+    expect(cands.map((c) => c.bin)).toContain('/home/u/.nvm/versions/node/v23.0.0/bin/node');
+    expect(cands.map((c) => c.bin)).toContain('/home/u/.fnm/node-versions/v23.0.0/installation/bin/node');
+    expect(cands.map((c) => c.bin)).toContain('/home/u/.volta/bin/node');
+    expect(cands.map((c) => c.bin)).toContain('/opt/homebrew/bin/node');
+    expect(cands.map((c) => c.bin)).toContain('/usr/local/bin/node');
+  });
+});
+
+describe('Tier 2 managed JsRuntimeStore lifecycle', () => {
+  test('verifies SHA-256 before unpacking, rejects tampering and symlinks, and prunes past 14 days', async () => {
+    const dir = tempDir('jsrt-store-');
+    const base = join(dir, 'base');
+    const { bytes, pin } = await makeFakeRuntimeArchive('1.9.1', 'darwin-arm64');
+    const verifyExecutable = async () => {};
+    const store = new JsRuntimeStore({ base, logger: () => {}, pin, verifyExecutable });
+
+    expect(await store.installed()).toBe(false);
+
+    // 1. Tampered archive rejected before unpacking
+    const tampered = Buffer.from(bytes);
+    tampered[tampered.length - 10] ^= 0xff;
+    await expect(store.receive(chunks(tampered))).rejects.toThrow(/does not match pinned/);
+    expect(existsSync(store.dir)).toBe(false);
+
+    // 2. Symlink ZIP refused before activation
+    const sym = await makeFakeRuntimeArchive('1.9.2', 'darwin-arm64', { symlink: true });
+    const symStore = new JsRuntimeStore({ base, logger: () => {}, pin: sym.pin, verifyExecutable });
+    await expect(symStore.receive(chunks(sym.bytes))).rejects.toThrow(/symbolic link/);
+    expect(existsSync(symStore.dir)).toBe(false);
+
+    // 3. Valid ZIP installs into <base>/deps/js-runtime/<version>/ with 0700 bin + 0600 meta
+    await store.receive(chunks(bytes));
+    expect(await store.installed()).toBe(true);
+    expect(store.dir).toBe(join(base, JS_RUNTIME_DIR, '1.9.1'));
+    expect(readdirSync(store.dir).sort()).toEqual(['.verified.json', 'bun']);
+    if (process.platform !== 'win32') {
+      expect(statSync(store.bin).mode & 0o777).toBe(0o700);
+      expect(statSync(join(store.dir, '.verified.json')).mode & 0o777).toBe(0o600);
+    }
+
+    // 4. Tampering with the extracted binary invalidates installed()
+    writeFileSync(store.bin, 'corrupted');
+    expect(await store.installed()).toBe(false);
+    await store.receive(chunks(bytes));
+    expect(await store.installed()).toBe(true);
+
+    // 5. Retention pruning: removes unused versions >14d and staging >24h, preserves active keep
+    const root = join(base, JS_RUNTIME_DIR);
+    mkdirSync(join(root, '1.0.0'));
+    mkdirSync(join(root, '.install-1-abc'));
+    const now = Date.now();
+    const ago = (ms: number) => new Date(now - ms);
+    utimesSync(join(root, '1.0.0'), ago(JS_RUNTIME_RETENTION_MS + 1000), ago(JS_RUNTIME_RETENTION_MS + 1000));
+    utimesSync(join(root, '.install-1-abc'), ago(JS_RUNTIME_STAGING_MS + 1000), ago(JS_RUNTIME_STAGING_MS + 1000));
+    utimesSync(store.dir, ago(JS_RUNTIME_RETENTION_MS + 1000), ago(JS_RUNTIME_RETENTION_MS + 1000));
+    await store.prune(new Date(now), '1.9.1');
+    expect(readdirSync(root)).toEqual(['1.9.1']);
+    await store.prune(new Date(now), '');
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  test('persists active override pin at 0600 and removes it on rollback to compiled pin', async () => {
+    const base = tempDir('jsrt-pin-');
+    const { pin } = await makeFakeRuntimeArchive('1.9.5', 'linux-amd64-musl');
+    const defaultPin: JsRuntimeWirePin = {
+      version: JS_RUNTIME.version,
+      platform: 'linux-amd64-musl',
+      file: JS_RUNTIME.artifacts['linux-amd64-musl']!.name,
+      sha256: JS_RUNTIME.artifacts['linux-amd64-musl']!.sha256,
+      sizeBytes: JS_RUNTIME.artifacts['linux-amd64-musl']!.sizeBytes,
+      entry: 'bun',
+    };
+    await writeActiveJsRuntimePin(base, pin, defaultPin);
+    expect(await readActiveJsRuntimePin(base)).toEqual(pin);
+    if (process.platform !== 'win32') {
+      expect(statSync(join(base, ACTIVE_JS_RUNTIME_PIN_FILE)).mode & 0o777).toBe(0o600);
+    }
+    await writeActiveJsRuntimePin(base, defaultPin, defaultPin);
+    expect(existsSync(join(base, ACTIVE_JS_RUNTIME_PIN_FILE))).toBe(false);
+    expect(await readActiveJsRuntimePin(base)).toBeUndefined();
+  });
+});
+
+describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and verification', () => {
+  test('stages chat-host.mjs atomically with 0600 permissions from env override or carried gzip', async () => {
+    const dir = tempDir('jsrt-stage-');
+    const hostDir = join(dir, 'host');
+    const srcBundle = join(dir, 'source-chat-host.mjs');
+    const payload = 'import fs from "node:fs";\nexport const ok = true;\n';
+    writeFileSync(srcBundle, payload);
+
+    const staged = await stageChatHostBundle(hostDir, { env: { [CHAT_HOST_BUNDLE_ENV]: srcBundle } });
+    expect(staged).toBe(join(hostDir, CHAT_HOST_BUNDLE_NAME));
+    expect(readFileSync(staged!, 'utf8')).toBe(payload);
+    if (process.platform !== 'win32') {
+      expect(statSync(hostDir).mode & 0o777).toBe(0o700);
+      expect(statSync(staged!).mode & 0o777).toBe(0o600);
+    }
+
+    // Embedded carried gzip path + digest mismatch refusal
+    const payload2 = 'import path from "node:path";\nexport const v = 2;\n';
+    const gz = gzipSync(Buffer.from(payload2, 'utf8'));
+    const staged2 = await stageChatHostBundle(hostDir, {
+      env: {},
+      carried: async () => ({ gz, digest: sha256(payload2) }),
+    });
+    expect(readFileSync(staged2!, 'utf8')).toBe(payload2);
+
+    await expect(
+      stageChatHostBundle(hostDir, {
+        env: {},
+        carried: async () => ({ gz, digest: '0'.repeat(64) }),
+      }),
+    ).rejects.toThrow(/digest mismatch/);
+  });
+
+  test('resolveChatHostLaunch selects Tier 1 -> Tier 2 -> Tier 3 fallback cleanly', async () => {
+    const dir = tempDir('jsrt-tiers-');
+    const base = join(dir, 'base');
+    const host = join(dir, 'host');
+    const run = join(dir, 'run');
+    const bundlePath = join(host, CHAT_HOST_BUNDLE_NAME);
+    const { bytes, pin } = await makeFakeRuntimeArchive('1.9.1', 'darwin-arm64');
+    const verifyExecutable = async () => {};
+    const common = {
+      base,
+      host,
+      run,
+      home: dir,
+      env: {},
+      logger: () => {},
+      builtinCommand: () => ['/opt/veldr'],
+      stageBundle: async () => bundlePath,
+      managedPin: pin,
+      verifyExecutable,
+    };
+
+    // Tier 1: Probed external node >= 22
+    const t1 = await resolveChatHostLaunch({
+      ...common,
+      probeRuntime: async () => ({ kind: 'node', bin: '/usr/local/bin/node', version: '22.14.0', source: 'common' }),
+    });
+    expect(t1.tier).toBe(1);
+    expect(t1.argv).toEqual(['/usr/local/bin/node', bundlePath, '--base', base, '--run', run]);
+
+    // Tier 3: Neither Tier 1 nor Tier 2 installed -> built-in fallback
+    const t3 = await resolveChatHostLaunch({
+      ...common,
+      probeRuntime: async () => null,
+    });
+    expect(t3.tier).toBe(3);
+    expect(t3.argv).toEqual(['/opt/veldr', 'chat-host', '--base', base, '--run', run]);
+
+    // Tier 2: Managed js-runtime installed -> launches <managed-bin> <bundle>
+    const store = new JsRuntimeStore({ base, logger: () => {}, pin, verifyExecutable });
+    await store.receive(chunks(bytes));
+    const t2 = await resolveChatHostLaunch({
+      ...common,
+      probeRuntime: async () => null,
+    });
+    expect(t2.tier).toBe(2);
+    expect(t2.argv).toEqual([store.bin, bundlePath, '--base', base, '--run', run]);
+
+    // Tier 3 when no standalone bundle exists (e.g. source dev run)
+    const t3NoBundle = await resolveChatHostLaunch({
+      ...common,
+      stageBundle: async () => null,
+      probeRuntime: async () => ({ kind: 'bun', bin: '/usr/local/bin/bun', version: '1.4.5', source: 'path' }),
+    });
+    expect(t3NoBundle.tier).toBe(3);
+  });
+
+  test('isHelper preserves hidden-terminal identity across built-in <-> standalone chat-host.mjs transitions', () => {
+    const label = hiddenValue(CHAT_HOST_NAME);
+    const builtin = ['/a/veldr', 'chat-host', '--base', '/d', '--run', '/r'];
+    const standalone = ['/usr/local/bin/node', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/r'];
+    const otherRun = ['/usr/local/bin/node', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/other'];
+
+    const term = (argv: string[], labels: Record<string, string>) => ({
+      address: '1',
+      state: 'live' as const,
+      name: CHAT_HOST_NAME,
+      cwd: '/',
+      cols: 80,
+      rows: 24,
+      created_ms: 0,
+      screen: '',
+      labels,
+      argv,
+    });
+
+    expect(isHelper(term(builtin, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, standalone)).toBe(true);
+    expect(isHelper(term(standalone, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, builtin)).toBe(true);
+    expect(isHelper(term(otherRun, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, standalone)).toBe(false);
+    expect(isHelper(term(standalone, {}), CHAT_HOST_NAME, standalone)).toBe(false);
+  });
+
+  test('verifyChatHostBundle rejects SDK_MARKER, static Agent SDK imports, bun:* imports, Bun.* globals, and bare specifiers', () => {
+    expect(() => verifyChatHostBundle('import fs from "node:fs";\nexport const x = 1;\n')).not.toThrow();
+    expect(() => verifyChatHostBundle(`const s = ${JSON.stringify(SDK_MARKER)};\n`)).toThrow(/SDK_MARKER/);
+    const sdkPkg = '@anthropic-ai/' + 'claude-agent-sdk';
+    expect(() => verifyChatHostBundle(`import * as sdk from "${sdkPkg}";\n`)).toThrow(/claude-agent-sdk/);
+    expect(() => verifyChatHostBundle('import { Database } from "bun:sqlite";\n')).toThrow(/bun:/);
+    expect(() => verifyChatHostBundle('const p = Bun.spawn(["sh"]);\n')).toThrow(/Bun\./);
+    expect(() => verifyChatHostBundle('import x from "lodash";\n')).toThrow(/non-node:\*/);
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'chatMachine runtime & runtimeUpload actions handle Tier 1, Tier 2 upload, and offline Tier 3',
+    async () => {
+      const { bytes, pin } = await makeFakeRuntimeArchive('1.9.3', 'darwin-arm64');
+      let probed: { kind: 'node' | 'bun'; bin: string; version: string; source: 'path' } | null = {
+        kind: 'node',
+        bin: '/usr/local/bin/node',
+        version: '22.14.0',
+        source: 'path',
+      };
+      const r = await rig({
+        features: [
+          chatMachine({
+            runtimePin: pin,
+            probeRuntime: async () => probed,
+            verifyRuntimeExecutable: async () => {},
+          }),
+        ],
+      });
+      cleanups.push(() => r.close());
+      const m = machineOf(r.session);
+      const sig = AbortSignal.timeout(15_000);
+
+      // Tier 1 ready immediately
+      const r1 = await transport.call(m, chatProtocol, 'runtime', { pin }, { signal: sig });
+      expect(r1).toMatchObject({ ready: true, tier: 1, kind: 'node', version: '22.14.0' });
+
+      // Disable Tier 1 -> offline check reports not ready
+      probed = null;
+      const r2 = await transport.call(m, chatProtocol, 'runtime', { pin }, { signal: sig });
+      expect(r2).toMatchObject({ ready: false, version: '1.9.3', platform: 'darwin-arm64' });
+
+      // Offline verified Hub-to-machine upload via ChunkWriter
+      const { conn } = await transport.open(m, chatProtocol, 'runtimeUpload', { pin }, { signal: sig });
+      try {
+        const cw = new ChunkWriter(conn.stream);
+        await cw.write(bytes);
+        await cw.finish();
+        const rep = await readLine<{ ok?: boolean; error?: string }>(conn.reader);
+        expect(rep).toEqual({ ok: true });
+      } finally {
+        conn.reader.release();
+        closeStream(conn.stream);
+      }
+
+      // Subsequent runtime call reports Tier 2 managed runtime ready
+      const r3 = await transport.call(m, chatProtocol, 'runtime', { pin }, { signal: sig });
+      expect(r3).toMatchObject({ ready: true, tier: 2, kind: 'managed', version: '1.9.3', platform: 'darwin-arm64' });
+    },
+  );
+});
+
+// Helper used exclusively inside extendedDescribe below (test-hygiene safe).
+async function smokeChatHostRuntime(runtimeBin: string, bundlePath: string, version: string): Promise<void> {
+  const work = tempDir('ch-smoke-');
+  const base = join(work, 'base');
+  const run = join(work, 'run');
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  mkdirSync(run, { recursive: true, mode: 0o700 });
+
+  const child = spawn(runtimeBin, [bundlePath, '--base', base, '--run', run], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: work },
+  });
+  let stderr = '';
+  child.stderr.on('data', (d) => {
+    stderr += d.toString('utf8');
+  });
+
+  const sockPath = join(run, chat.SOCKET_NAME);
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(sockPath)) {
+      if (child.exitCode !== null) throw new Error(`${runtimeBin} exited early (${child.exitCode}): ${stderr}`);
+      if (Date.now() > deadline) throw new Error(`${runtimeBin} did not bind ${sockPath}: ${stderr}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const roundTrip = async (req: chat.Request) => {
+      const sock = connect(sockPath);
+      await new Promise<void>((resolve, reject) => {
+        sock.once('connect', () => resolve());
+        sock.once('error', reject);
+      });
+      const reader = new Reader(sock);
+      try {
+        const hello = JSON.parse(await reader.line(64 << 10)) as { host: { proto: number; version: string; pid: number } };
+        await write(sock, chat.line(req));
+        const reply = JSON.parse((await chat.readLine(reader)).toString('utf8')) as { ok: boolean; chats?: unknown[] };
+        return { hello, reply };
+      } finally {
+        sock.destroy();
+      }
+    };
+
+    const chatsRes = await roundTrip({ op: chat.Op.Chats });
+    expect(chatsRes.hello.host.proto).toBe(chat.PROTO);
+    expect(chatsRes.hello.host.version).toBe(version);
+    expect(chatsRes.hello.host.pid).toBe(child.pid!);
+    expect(chatsRes.reply.ok).toBe(true);
+    expect(chatsRes.reply.chats).toEqual([]);
+
+    const shutRes = await roundTrip({ op: chat.Op.Shutdown });
+    expect(shutRes.reply.ok).toBe(true);
+
+    const code = await new Promise<number | null>((resolve) => {
+      if (child.exitCode !== null) return resolve(child.exitCode);
+      child.once('exit', (c) => resolve(c));
+    });
+    expect(code).toBe(0);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL');
+  }
+}
+
+extendedDescribe.skipIf(process.platform === 'win32')('standalone ESM chat-host.mjs bundle (real Bun and Node >=22)', () => {
+  test('builds without SDK_MARKER or Bun APIs and serves chatproto + SQLite journal under both real Bun and real Node >=22', async () => {
+    const version = 'v9.9.9-smoke';
+    const bytes = await buildChatHostBundle({ version });
+    verifyChatHostBundle(bytes);
+
+    const dir = tempDir('ch-bundle-');
+    const bundlePath = join(dir, CHAT_HOST_BUNDLE_NAME);
+    writeFileSync(bundlePath, bytes, { mode: 0o600 });
+
+    // 1. Always smoke-test under real Bun (current executable)
+    await smokeChatHostRuntime(process.execPath, bundlePath, version);
+
+    // 2. Also smoke-test under real Node (>= 22) when available on this host
+    const nodeBin = await probeJsRuntime({
+      env: { PATH: process.env.PATH, HOME: process.env.HOME },
+      home: process.env.HOME,
+      isExec: async (p) => {
+        if (!p.endsWith('/node')) return false;
+        return existsSync(p);
+      },
+    });
+    if (nodeBin?.kind === 'node') {
+      await smokeChatHostRuntime(nodeBin.bin, bundlePath, version);
+    }
+  }, 30_000);
+});

@@ -1,7 +1,8 @@
 // Host configuration types, timing defaults, request option/env validation,
 // unix socket locking/binding, and response formatting helpers.
-import { constants as fsc, lstatSync, openSync, statSync } from 'node:fs';
+import { constants as fsc, lstatSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { connect, type Server, type Socket } from 'node:net';
+import { posix } from 'node:path';
 import { requiresFull, type ChatSpec } from '../../../../../backend/shared/agents/kinds.ts';
 import type { Logger } from '../../../../../backend/shared/lib/log.ts';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
@@ -204,10 +205,50 @@ export function fitBytes(evs: chat.Event[], max: number): chat.Event[] {
   return out;
 }
 
+const START_LOCK_FILE = '.chat-start.lock';
+const START_LOCK_STALE_MS = 15_000;
+
+function lockHolderAlive(lockPath: string): boolean {
+  try {
+    const st = lstatSync(lockPath);
+    if (!st.isFile()) return false;
+    if (Date.now() - st.mtimeMs > START_LOCK_STALE_MS) return false;
+    const pid = Number(readFileSync(lockPath, 'utf8').trim());
+    if (!Number.isInteger(pid) || pid <= 1) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function tryAcquireStartLockFile(lockPath: string): boolean {
+  try {
+    const lfd = openSync(lockPath, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
+    try {
+      writeSync(lfd, `${process.pid}\n`);
+    } finally {
+      closeQuietly(lfd);
+    }
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return false;
+    if (!lockHolderAlive(lockPath)) {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {
+        // raced with another starter
+      }
+    }
+    return false;
+  }
+}
+
 /** Makes the host's socket (0600) in the run directory, served by accept.
  * Hosts that start at the same time take turns, by a lock on the
- * directory: the second one finds the first one's socket answering. The
- * directory must be the user's alone (0700). */
+ * directory (and an atomic cross-process lockfile for standalone runtimes
+ * without flock): the second one finds the first one's socket answering.
+ * The directory must be the user's alone (0700). */
 export async function listenHostSocket(run: string, path: string, accept: (c: Socket) => void): Promise<{ server: Server; ino: bigint }> {
   let fd: number;
   try {
@@ -215,6 +256,8 @@ export async function listenHostSocket(run: string, path: string, accept: (c: So
   } catch (e) {
     throw new Error(`chathost: ${run}: ${(e as Error).message}`);
   }
+  const lockPath = posix.join(run, START_LOCK_FILE);
+  let lockedFile = false;
   try {
     const st = statSync(run);
     if (!st.isDirectory() || (st.mode & 0o077) !== 0) throw new Error(`chathost: ${run} is not a directory of the user alone (0700)`);
@@ -224,6 +267,11 @@ export async function listenHostSocket(run: string, path: string, accept: (c: So
       if (Date.now() > deadline) throw new Error(`chathost: lock ${run}: another host holds it`);
       await new Promise((r) => setTimeout(r, 50));
     }
+    while (!tryAcquireStartLockFile(lockPath)) {
+      if (Date.now() > deadline) throw new Error(`chathost: lock ${run}: another host holds it`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    lockedFile = true;
     let there = false;
     try {
       const l = lstatSync(path);
@@ -241,6 +289,7 @@ export async function listenHostSocket(run: string, path: string, accept: (c: So
     }
     return await listenUnix(path, accept);
   } finally {
+    if (lockedFile) rmSync(lockPath, { force: true });
     closeQuietly(fd);
   }
 }

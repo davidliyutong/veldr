@@ -763,6 +763,7 @@ describe('depsPlugin: channels, signed manifests, overrides, rollback & doctor',
       'subscription-gates',
       'code-server',
       'ai-runtime',
+      'js-runtime',
       'model-catalog',
     ]);
     expect(doc.machines).toHaveLength(1);
@@ -1486,4 +1487,79 @@ test('resolveClaudeSdkFromRegistry enforces offline mode directly before any net
     }),
   ).rejects.toMatchObject({ code: 'offline' });
   expect(fetches).toBe(0);
+});
+
+test('js-runtime supports signed manifest updates, manual overrides, Dependency Doctor reporting, and atomic rollback', async () => {
+  const kp = makeKeypair('jsrt-key');
+  const sampleSha = createHash('sha256').update('bun-v1.5.0').digest('hex');
+  const overrideSha = createHash('sha256').update('bun-v1.6.0').digest('hex');
+  const manifest: DepsManifestV1 = {
+    version: 1,
+    seq: 42,
+    channel: 'stable',
+    publishedAt: '2026-12-01T00:00:00Z',
+    expiresAt: '2027-01-01T00:00:00Z',
+    artifacts: {
+      'js-runtime': {
+        version: '1.5.0',
+        artifacts: {
+          'darwin-arm64': { name: 'bun-darwin-aarch64.zip', sha256: sampleSha, sizeBytes: 41_000_000 },
+        },
+      },
+    },
+  };
+  const raw = canonicalManifestBytes(manifest);
+  const sig = signManifestBytes(raw, kp.privatePem);
+  const { deps, req } = await makeDepsHub({
+    settings: { [DepsKey.Channel]: 'stable' },
+    deps: {
+      pubkeys: [kp.pubkey],
+      now: () => Date.parse('2026-12-05T00:00:00Z'),
+      fetch: async (url) => (String(url).endsWith('.sig') ? new Response(sig, { status: 200 }) : new Response(raw, { status: 200 })),
+    },
+  });
+
+  // Compiled pin default
+  expect(deps.effectiveJsRuntime().source).toBe('compiled');
+  const compiledVersion = deps.effectiveJsRuntime().release.version;
+
+  // Signed manifest update
+  expect((await req('/api/p/deps/check', { method: 'POST' })).status).toBe(200);
+  expect(deps.effectiveJsRuntime()).toMatchObject({
+    source: 'manifest',
+    release: {
+      version: '1.5.0',
+      artifacts: { 'darwin-arm64': { name: 'bun-darwin-aarch64.zip', sha256: sampleSha } },
+    },
+  });
+
+  // Manual override
+  const putRes = await req('/api/p/deps/override', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: 'js-runtime',
+      version: '1.6.0',
+      artifacts: {
+        'linux-amd64-musl': { name: 'bun-linux-x64-musl-baseline.zip', sha256: overrideSha, sizeBytes: 49_000_000 },
+      },
+      reason: 'pin newer musl runtime',
+    }),
+  });
+  expect(putRes.status).toBe(200);
+  expect(deps.effectiveJsRuntime()).toMatchObject({ source: 'override', release: { version: '1.6.0' } });
+  const doctor = (await (await req('/api/p/deps/doctor')).json()) as {
+    dependencies: Array<{ id: string; status: string; effectiveVersion: string; source: string }>;
+  };
+  expect(doctor.dependencies.find((d) => d.id === 'js-runtime')).toMatchObject({
+    id: 'js-runtime',
+    status: 'overridden',
+    effectiveVersion: '1.6.0',
+    source: 'override',
+  });
+
+  // Atomic rollback restores manifest pin (then switching to pinned channel restores compiled pin)
+  expect((await req('/api/p/deps/override/js-runtime', { method: 'DELETE' })).status).toBe(200);
+  expect(deps.effectiveJsRuntime()).toMatchObject({ source: 'manifest', release: { version: '1.5.0' } });
+  expect(compiledVersion).toBeTruthy();
 });

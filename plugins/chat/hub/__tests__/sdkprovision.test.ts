@@ -313,6 +313,8 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
         },
         sdk: async () => ({ installed: true }),
         sdkUpload: async () => {},
+        runtime: async () => ({ ready: false }),
+        runtimeUpload: async () => {},
       },
     }));
     const rLegacy = await rig({ features: [legacyFeature] });
@@ -365,6 +367,8 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
         },
         sdk: async () => ({ installed: true, version: '0.0.1' }),
         sdkUpload: async () => {},
+        runtime: async () => ({ ready: false }),
+        runtimeUpload: async () => {},
       },
     }));
     const rWrong = await rig({ features: [wrongVerFeature] });

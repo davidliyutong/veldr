@@ -35,6 +35,19 @@ import { startToken } from '../../../backend/machine/sys/proc.ts';
 import { selfCommand } from '../../../backend/machine/self.ts';
 import { CLAUDE_SDK, type NpmTarball } from '../shared/claudesdk.ts';
 import { GROUPS_DIR, sweepGroups, type SweepTiming } from './groups.ts';
+import {
+  JsRuntimeStore,
+  defaultJsRuntimePin,
+  jsRuntimePinKey,
+  normalizeJsRuntimePin,
+  probeJsRuntime,
+  readActiveJsRuntimePin,
+  resolveChatHostLaunch,
+  sameJsRuntimePin,
+  writeActiveJsRuntimePin,
+  type JsRuntimeWirePin,
+  type ProbedRuntime,
+} from './jsruntime.ts';
 import { normalizeSdkPin, readActiveSdkPin, sameSdkPin, sdkPinKey, SdkStore, writeActiveSdkPin } from './sdkstore.ts';
 import { NOT_RUNNING, chatProtocol } from '../protocol.ts';
 
@@ -118,6 +131,12 @@ export interface ChatMachineOptions {
    * machine's download of it may take. */
   sdkPin?: NpmTarball;
   sdkDownloadMs?: number;
+  /** Managed JS runtime pin & hooks for 3-tier standalone chat-host.mjs resolution (tests). */
+  runtimePin?: JsRuntimeWirePin | null;
+  runtimeDownloadMs?: number;
+  stageBundle?: () => Promise<string | null>;
+  probeRuntime?: (signal?: AbortSignal) => Promise<ProbedRuntime | null>;
+  verifyRuntimeExecutable?: (bin: string, signal?: AbortSignal) => Promise<void>;
   /** The times of the housekeeping's end of the groups a killed host left
    * (tests). */
   groupsTiming?: Partial<SweepTiming>;
@@ -369,6 +388,36 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       }
       return s;
     };
+    const defaultRuntimePin = o.runtimePin !== undefined ? o.runtimePin : defaultJsRuntimePin();
+    const defaultRuntimeStore = defaultRuntimePin
+      ? new JsRuntimeStore({
+          base: env.base,
+          logger: env.logger,
+          pin: defaultRuntimePin,
+          downloadMs: o.runtimeDownloadMs,
+          verifyExecutable: o.verifyRuntimeExecutable,
+        })
+      : null;
+    const runtimeStores = new Map<string, JsRuntimeStore>();
+    const storeForRuntimePin = (rawPin: unknown): JsRuntimeStore | null => {
+      if (rawPin === undefined) return defaultRuntimeStore;
+      const pin = normalizeJsRuntimePin(rawPin);
+      if (!pin) throw new Fail('bad_request', 400, 'invalid js-runtime pin');
+      if (defaultRuntimePin && sameJsRuntimePin(pin, defaultRuntimePin) && defaultRuntimeStore) return defaultRuntimeStore;
+      const key = jsRuntimePinKey(pin);
+      let s = runtimeStores.get(key);
+      if (!s) {
+        s = new JsRuntimeStore({
+          base: env.base,
+          logger: env.logger,
+          pin,
+          downloadMs: o.runtimeDownloadMs,
+          verifyExecutable: o.verifyRuntimeExecutable,
+        });
+        runtimeStores.set(key, s);
+      }
+      return s;
+    };
     // Held while a host is started or replaced: the streams the hub opens
     // at the same time find the host the first of them started, instead
     // of each asking the terminal core for one. One start at a time.
@@ -544,7 +593,33 @@ export function chatMachine(o: ChatMachineOptions = {}) {
      * then the terminal that holds it is killed (killHidden), and the
      * terminal core asked again. */
     async function start(signal: AbortSignal, old?: HostConn): Promise<HostConn> {
-      const argv = [...(o.command ?? selfCommand)(), 'chat-host', '--base', env.base, '--run', env.run];
+      let argv: string[];
+      if (o.command) {
+        argv = [...o.command(), 'chat-host', '--base', env.base, '--run', env.run];
+      } else {
+        const launch = await resolveChatHostLaunch({
+          base: env.base,
+          host: env.host,
+          run: env.run,
+          home: env.home,
+          env: env.environ(),
+          logger: env.logger,
+          signal,
+          builtinCommand: selfCommand,
+          stageBundle: o.stageBundle,
+          probeRuntime: o.probeRuntime,
+          managedPin: o.runtimePin,
+          verifyExecutable: o.verifyRuntimeExecutable,
+        });
+        argv = launch.argv;
+        if (launch.tier === 1) {
+          env.logger(
+            `chat: starting chat-host.mjs via external ${launch.runtime.kind} ${launch.runtime.version} (${launch.runtime.source})`,
+          );
+        } else if (launch.tier === 2) {
+          env.logger(`chat: starting chat-host.mjs via managed js-runtime ${launch.runtime.version}`);
+        }
+      }
       const began = Date.now();
       let deadline = began + t.startMs;
       let ask = Date.now();
@@ -712,17 +787,70 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           await writeLine(s.stream, out);
         },
+        // Checks Tier 1 external runtime (node >= 22 / bun >= 1.2) first, then
+        // Tier 2 managed js-runtime; installs via url when online and missing.
+        runtime: async (p, ctx) => {
+          const probed = await (o.probeRuntime
+            ? o.probeRuntime(ctx.signal)
+            : probeJsRuntime({ env: ctx.environ(), home: env.home, signal: ctx.signal, logger: env.logger }));
+          if (probed) {
+            return { ready: true, tier: 1, kind: probed.kind, version: probed.version };
+          }
+          const store = storeForRuntimePin(p.pin);
+          if (!store) {
+            return { ready: false, tier: 3, kind: 'builtin', error: 'no managed js-runtime pin for this platform' };
+          }
+          if (await store.installed()) {
+            if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
+            return { ready: true, tier: 2, kind: 'managed', version: store.pin.version, platform: store.pin.platform };
+          }
+          if (!p.url) {
+            return { ready: false, version: store.pin.version, platform: store.pin.platform };
+          }
+          try {
+            const fetched = await store.fetch(p.url, { env: ctx.environ(), signal: ctx.signal });
+            if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
+            return {
+              ready: true,
+              tier: 2,
+              kind: 'managed',
+              version: store.pin.version,
+              platform: store.pin.platform,
+              ...(fetched ? { fetched: true } : {}),
+            };
+          } catch (e) {
+            if (e instanceof Fail) throw e;
+            return { ready: false, version: store.pin.version, platform: store.pin.platform, error: (e as Error).message };
+          }
+        },
+        // Hub-uploaded verified js-runtime archive in chunks (offline transfer).
+        runtimeUpload: async (p, ctx, s) => {
+          const store = storeForRuntimePin(p.pin);
+          if (!store) throw new Fail('bad_request', 400, 'no managed js-runtime pin for this platform');
+          await s.reply();
+          let out: { ok: boolean; error?: string } = { ok: true };
+          try {
+            await store.receive(new ChunkReader(s.reader), ctx.signal);
+            if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
+          } catch (e) {
+            out = { ok: false, error: (e as Error).message };
+            s.reader.release().resume();
+          }
+          await writeLine(s.stream, out);
+        },
       },
-      // A version of the Agent SDK unused for 14 days goes; the agents'
-      // groups that a chat host that was killed left go too, while they
-      // are provably its own (machine/groups.ts), also when no host starts
-      // again.
+      // A version of the Agent SDK or managed js-runtime unused for 14 days
+      // goes; the agents' groups that a chat host that was killed left go too,
+      // while they are provably its own (machine/groups.ts), also when no host
+      // starts again.
       housekeep: async (now) => {
         // Only a start-authorized demand can schedule this retry. Passive
         // observers cannot create a host or replace an unrelated process.
         if (deferred) await retryDeferred(deferred);
         const active = await readActiveSdkPin(env.base);
         await sdk.prune(now, active?.version ?? '');
+        const activeRuntime = await readActiveJsRuntimePin(env.base);
+        if (defaultRuntimeStore) await defaultRuntimeStore.prune(now, activeRuntime?.version ?? '');
         await sweepGroups({ dir: posix.join(env.run, GROUPS_DIR), logger: env.logger, timing: o.groupsTiming });
       },
     };

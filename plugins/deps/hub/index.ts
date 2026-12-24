@@ -38,6 +38,7 @@ import {
   type EffectiveAiRuntimePin,
   type EffectiveCodeServerPin,
   type EffectiveDepStatusMap,
+  type EffectiveJsRuntimePin,
   type EffectiveModelCatalogPin,
   type EffectivePin,
   type ManagedDepId,
@@ -76,7 +77,7 @@ import {
 import { OverridesStore, isManagedDepId, type DepOverrideRecord, type RollbackResult, type SetOverrideInput } from './overrides.ts';
 import { DEPS_CHANNELS, DepsKey, type DepsChannel } from './settings.ts';
 
-export type { EffectiveAiRuntimePin, EffectiveCodeServerPin, EffectiveModelCatalogPin };
+export type { EffectiveAiRuntimePin, EffectiveCodeServerPin, EffectiveJsRuntimePin, EffectiveModelCatalogPin };
 
 /** Daily opt-in manifest auto-check cadence (24 hours). */
 export const DEFAULT_AUTO_CHECK_MS = 24 * 60 * 60 * 1000;
@@ -185,6 +186,8 @@ export interface Dependencies extends DepsResolver {
   effectiveCodeServer(): EffectiveCodeServerPin;
   /** Effective Hub AI runtime pin (override -> verified manifest -> compiled defaults). */
   effectiveAiRuntime(): EffectiveAiRuntimePin;
+  /** Effective managed chat JS runtime pin (override -> verified manifest -> compiled defaults). */
+  effectiveJsRuntime(): EffectiveJsRuntimePin;
   /** Effective model catalog version & model list (override -> verified manifest -> compiled defaults). */
   effectiveModelCatalog(): EffectiveModelCatalogPin;
   /** Disk directory for cached dependency artifacts (optional namespace subdir), or '' when in-memory. */
@@ -837,6 +840,10 @@ export const depsPlugin = (o: DepsOptions = {}) =>
       effectiveCodeServer: () => resolveDep('code-server').pin,
       effectiveAiRuntime: () => {
         const { pin, source } = resolveDep('ai-runtime');
+        return { release: pin, source };
+      },
+      effectiveJsRuntime: () => {
+        const { pin, source } = resolveDep('js-runtime');
         return { release: pin, source };
       },
       effectiveModelCatalog: () => resolveDep('model-catalog').pin,

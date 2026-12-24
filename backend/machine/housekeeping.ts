@@ -75,7 +75,7 @@ async function entries(dir: string): Promise<string[]> {
 }
 
 /** Entries of another host's directory kept as long as the directory. */
-const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', 'pty-holder', 'termcore']);
+const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', 'pty-holder', 'termcore', 'chat-host.mjs']);
 
 /** The node's own terminal core's state (termcore/store.ts): one database
  * per host id beside the hosts' directories; another host's goes once it

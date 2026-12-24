@@ -16,6 +16,7 @@ import { dirname, join, posix } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { extract } from 'tar';
+import { openPromise as openZip } from 'yauzl';
 import { artifactBusy, sameArtifact, withArtifactPaths } from './paths.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { createOutboundFetch } from '#shared/lib/outbound.ts';
@@ -154,6 +155,88 @@ export async function unpackTarGzSafe(
       }
     },
   );
+}
+
+/** Unpacks a ZIP archive asynchronously into dest, refusing path traversal,
+ * symlinks, special file types, encrypted entries, header mismatches, and
+ * zip bombs past maxUnpacked bytes. */
+export async function unpackZipSafe(
+  zipFile: string,
+  dest: string,
+  maxUnpacked: number,
+  opts: { strip?: number; keep?: (rel: string) => boolean; defaultFileMode?: number } = {},
+): Promise<void> {
+  const strip = opts.strip ?? 1;
+  const zip = await openZip(zipFile, { strictFileNames: true, validateEntrySizes: true });
+  let totalUnpacked = 0;
+  try {
+    for await (const entry of zip.eachEntry()) {
+      const name = entry.fileName;
+      if (entry.isEncrypted()) throw new Error(`the zip has ${name}: an encrypted entry`);
+      if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) {
+        throw new Error(`the zip has ${name}: unsupported compression method ${entry.compressionMethod}`);
+      }
+      const unixMode = (entry.externalFileAttributes >>> 16) & 0o177777;
+      const fileType = unixMode & 0o170000;
+      if (fileType === 0o120000) throw new Error(`the zip has ${name}: a symbolic link`);
+      if (fileType !== 0 && fileType !== 0o100000 && fileType !== 0o040000) {
+        throw new Error(`the zip has ${name}: an unsupported entry type`);
+      }
+      const isDir = name.endsWith('/') || fileType === 0o040000 || (entry.externalFileAttributes & 0x10) !== 0;
+      const why = refusal(name.replace(/\/+$/, '') || name, isDir ? 'Directory' : 'File', '', strip);
+      if (why) throw new Error(`the zip has ${why}`);
+
+      const cleanParts = name
+        .replace(/\/+$/, '')
+        .split('/')
+        .filter((seg) => seg.length > 0 && seg !== '.');
+      if (cleanParts.length <= strip) continue;
+      const rel = cleanParts.slice(strip).join('/');
+      if (!rel || (opts.keep && !opts.keep(rel))) continue;
+
+      const local = await zip.readLocalFileHeaderPromise(entry);
+      if (
+        !local.fileName.equals(entry.fileNameRaw) ||
+        local.compressionMethod !== entry.compressionMethod ||
+        local.generalPurposeBitFlag !== entry.generalPurposeBitFlag
+      ) {
+        throw new Error(`the zip has ${name}: inconsistent local and central headers`);
+      }
+
+      const target = join(dest, ...rel.split('/'));
+      if (isDir) {
+        await mkdir(target, { recursive: true, mode: 0o700 });
+        continue;
+      }
+
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      const rawPerms = unixMode & 0o777;
+      const mode = rawPerms ? entryMode(rawPerms, false) : (opts.defaultFileMode ?? 0o600);
+      const stream = await zip.openReadStreamPromise(entry);
+      const fh = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), mode);
+      let wrote = 0;
+      try {
+        for await (const raw of stream) {
+          const chunk = raw as Buffer;
+          wrote += chunk.byteLength;
+          totalUnpacked += chunk.byteLength;
+          if (totalUnpacked > maxUnpacked) {
+            stream.destroy();
+            throw new Error(`the zip unpacks to more than ${maxUnpacked} bytes`);
+          }
+          await writeAllAsync(fh, chunk);
+        }
+        if (entry.uncompressedSize >= 0 && wrote !== entry.uncompressedSize) {
+          throw new Error(`the zip has ${name}: size mismatch`);
+        }
+      } finally {
+        await fh.close().catch(() => {});
+      }
+      if (process.platform !== 'win32') await chmod(target, mode);
+    }
+  } finally {
+    zip.close();
+  }
 }
 
 // ---- Streaming resumable artifact downloader ----

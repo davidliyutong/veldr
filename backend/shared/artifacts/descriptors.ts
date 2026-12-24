@@ -25,6 +25,7 @@ import {
   isValidSha256,
   isValidSha512Sri,
   isValidVersionTag,
+  jsRuntimePinSchema,
   modelCatalogPinSchema,
   npmTarballPinSchema,
   subscriptionGatesPinSchema,
@@ -38,7 +39,12 @@ import {
   CLAUDE_SDK,
   CODE_SERVER_DEFAULT_VERSION,
   CODE_SERVER_PINNED,
+  JS_RUNTIME,
+  detectHostJsRuntimePlatform,
+  jsRuntimeDefaultArchiveName,
   type CodeServerPinResolution,
+  type JsRuntimeArtifact,
+  type JsRuntimeRelease,
   isSdkUpdate,
   type NpmTarball,
 } from './pins/index.ts';
@@ -131,6 +137,11 @@ export interface EffectiveAiRuntimePin {
   readonly source: PinSource;
 }
 
+export interface EffectiveJsRuntimePin {
+  readonly release: JsRuntimeRelease;
+  readonly source: PinSource;
+}
+
 export interface EffectiveModelCatalogPin {
   readonly version: string;
   readonly sha256: string;
@@ -159,6 +170,10 @@ export interface EffectiveDepStatusMap {
     readonly version: string;
     readonly source: PinSource;
   };
+  readonly 'js-runtime': {
+    readonly version: string;
+    readonly source: PinSource;
+  };
   readonly 'model-catalog': {
     readonly version: string;
     readonly sha256: string;
@@ -172,6 +187,7 @@ export interface ManagedDepPinMap {
   readonly 'subscription-gates': Readonly<Record<string, SubscriptionGatePin>>;
   readonly 'code-server': EffectiveCodeServerPin;
   readonly 'ai-runtime': AiRuntimeRelease;
+  readonly 'js-runtime': JsRuntimeRelease;
   readonly 'model-catalog': EffectiveModelCatalogPin;
 }
 
@@ -674,6 +690,76 @@ export const aiRuntimeDescriptor: DependencyDescriptor<AiRuntimeRelease, 'ai-run
   keepArtifacts: (pin) => Object.values(pin.artifacts).flatMap((a) => [`ai-runtime/${a.name}`, a.name]),
 };
 
+export const jsRuntimeDescriptor: DependencyDescriptor<JsRuntimeRelease, 'js-runtime', EffectiveDepStatusMap['js-runtime']> = {
+  id: 'js-runtime',
+  bundled: () => JS_RUNTIME,
+  schema: jsRuntimePinSchema,
+  validateCompat(input, meta) {
+    if (!input.version || !isValidSemver(input.version)) {
+      throw bad('js-runtime override requires a valid semver version');
+    }
+    if (input.sha256 !== undefined && !isValidSha256(input.sha256)) {
+      throw bad('js-runtime override sha256 must be a 64-character lowercase hex digest');
+    }
+    const artifacts = input.artifacts ? validateRuntimeArtifacts(input.artifacts) : undefined;
+    return {
+      ...meta,
+      version: input.version,
+      ...(input.sha256 ? { sha256: input.sha256 } : {}),
+      ...(artifacts ? { artifacts } : {}),
+    };
+  },
+  resolve({ manifest, override }) {
+    if (override) {
+      let artifacts: Readonly<Record<string, JsRuntimeArtifact>>;
+      if (override.artifacts) {
+        artifacts = override.artifacts;
+      } else if (override.sha256) {
+        const plat = detectHostJsRuntimePlatform();
+        artifacts = plat ? { [plat]: { name: jsRuntimeDefaultArchiveName(plat), sha256: override.sha256 } } : {};
+      } else if (override.version === JS_RUNTIME.version) {
+        artifacts = JS_RUNTIME.artifacts;
+      } else {
+        // Never pair a new runtime version with compiled digests of another version.
+        artifacts = {};
+      }
+      return {
+        source: 'override',
+        pin: {
+          version: override.version,
+          urlTemplate: JS_RUNTIME.urlTemplate,
+          artifacts,
+        },
+      };
+    }
+    const m = manifest?.artifacts['js-runtime'];
+    if (m) {
+      return {
+        source: 'manifest',
+        pin: {
+          version: m.version,
+          urlTemplate: JS_RUNTIME.urlTemplate,
+          artifacts: m.artifacts,
+        },
+      };
+    }
+    return { source: 'compiled', pin: JS_RUNTIME };
+  },
+  statusView({ pin, source }) {
+    return { version: pin.version, source };
+  },
+  doctor({ manifest, manifestActive, override }) {
+    return buildDoctorItem({
+      id: 'js-runtime',
+      compiledVersion: JS_RUNTIME.version,
+      manifestVersion: manifest?.artifacts['js-runtime']?.version ?? null,
+      override,
+      manifestActive,
+    });
+  },
+  keepArtifacts: (pin) => Object.values(pin.artifacts).flatMap((a) => [`js-runtime/${a.name}`, a.name]),
+};
+
 export const modelCatalogDescriptor: DependencyDescriptor<
   EffectiveModelCatalogPin,
   'model-catalog',
@@ -744,6 +830,7 @@ export const DEPENDENCY_DESCRIPTORS = [
   subscriptionGatesDescriptor,
   codeServerDescriptor,
   aiRuntimeDescriptor,
+  jsRuntimeDescriptor,
   modelCatalogDescriptor,
 ] as const;
 
@@ -755,5 +842,6 @@ export const DEPENDENCY_DESCRIPTOR_MAP: {
   'subscription-gates': subscriptionGatesDescriptor,
   'code-server': codeServerDescriptor,
   'ai-runtime': aiRuntimeDescriptor,
+  'js-runtime': jsRuntimeDescriptor,
   'model-catalog': modelCatalogDescriptor,
 };

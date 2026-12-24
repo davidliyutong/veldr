@@ -20,7 +20,7 @@ import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { RunningError, serveHost } from '../../../plugins/chat/machine/host/host.ts';
 import { LogFile, teeLogger } from '../../../plugins/chat/machine/host/log.ts';
 import { collabMcpServer } from './collabmcp.ts';
-import { chatAdapters } from './features.ts';
+import { chatAdapters } from './chat-adapters.ts';
 
 const USAGE = `usage: ${HUB_BIN} chat-host --base DIR --run DIR\n`;
 
