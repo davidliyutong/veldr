@@ -1,3 +1,4 @@
+use machine_sys::SysError;
 use napi::{Error, Status};
 use net_hublink::{HandshakeError, HublinkError};
 use net_quic::QuicError;
@@ -8,6 +9,16 @@ use net_yamux::YamuxError;
 /// recover exact domain error codes across the N-API boundary.
 pub(crate) fn coded_error(code: &str, message: impl std::fmt::Display) -> Error {
     Error::new(Status::GenericFailure, format!("[{code}] {message}"))
+}
+
+/// Formats a POSIX `SysError` with `[sys:<errno>:<code>:<syscall>] <message>`
+/// so TypeScript reconstructs exact `SysError` instances (`code`, `errno`,
+/// `syscall`, `path`).
+pub(crate) fn sys_error(err: SysError) -> Error {
+    Error::new(
+        Status::GenericFailure,
+        format!("[sys:{}:{}:{}] {}", err.errno, err.code, err.syscall, err),
+    )
 }
 
 pub(crate) fn quic_error(err: QuicError) -> Error {

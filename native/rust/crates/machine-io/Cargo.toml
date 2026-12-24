@@ -1,0 +1,24 @@
+[package]
+name = "machine-io"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+globset = "0.4"
+hex = "0.4"
+ignore = "0.4"
+machine-sys = { path = "../machine-sys" }
+notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -19,7 +19,7 @@
 // between. The node's other sessions get the thread between chunks, and
 // the summing yields every few milliseconds.
 import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
-import { randomBytes, createHash, type Hash } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { readdir, lstat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import {
@@ -27,6 +27,7 @@ import {
   advancePrefix,
   mutableFileStamp,
   verifyPrefix,
+  type PrefixHash,
   type ValidationPolicy,
 } from '../../../backend/machine/agents/version.ts';
 import {
@@ -48,7 +49,7 @@ import { piFileId } from '../../../backend/machine/agents/pi.ts';
 import { grokHome } from './grok.ts';
 import { claudeDir, codexHomes } from './limits.ts';
 import { kimiHome } from './kimi.ts';
-import { logStamp, NotRegular, openRegular, readGzLines, readLines, walk } from './logs.ts';
+import { logStamp, NotRegular, openRegular, readGzLines, readLines, walk, type InlinePrefixHash } from './logs.ts';
 import {
   LOG,
   claudeLine,
@@ -318,7 +319,7 @@ export async function readLogLines(
   maxFullPrefixBytes?: number,
 ): Promise<number> {
   let from = 0;
-  let verifiedHash: Hash | undefined;
+  let verifiedHash: PrefixHash | undefined;
   const companionMatches = session !== undefined || ent.companion === old?.companion;
   if (
     old &&
@@ -355,15 +356,13 @@ export async function readLogLines(
       }
     : p.line;
   const maxFull = maxFullPrefixBytes ?? MAX_FULL_PREFIX_BYTES;
-  const inlineHash =
-    ent.size <= maxFull && (from === 0 || verifiedHash !== undefined)
-      ? { h: verifiedHash ?? createHash('sha256'), overflowed: false }
-      : undefined;
+  const inlineHash: InlinePrefixHash | undefined =
+    ent.size <= maxFull && (from === 0 || verifiedHash !== undefined) ? { prior: verifiedHash, overflowed: false } : undefined;
   ent.off = await readLines(fh, from, ent.size, false, line, signal, inlineHash);
   p.done();
   if (ent.off) {
-    if (inlineHash && !inlineHash.overflowed && ent.off <= maxFull) {
-      ent.prefix = { mode: 'full', off: ent.off, sha256: inlineHash.h.digest('hex') };
+    if (inlineHash && !inlineHash.overflowed && inlineHash.digest && ent.off <= maxFull) {
+      ent.prefix = { mode: 'full', off: ent.off, sha256: inlineHash.digest };
     } else {
       ent.prefix = await advancePrefix(fh, from, ent.off, undefined, {
         maxFullPrefixBytes: maxFull,

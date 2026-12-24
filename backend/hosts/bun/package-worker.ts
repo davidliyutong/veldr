@@ -7,6 +7,7 @@ import { expandPath } from '#machine/paths.ts';
 import type { Protocol } from '#shared/proto/protocol.ts';
 import { z } from 'zod';
 import { Fail } from '#shared/lib/fail.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { importModule } from '#shared/plugins/loader.ts';
 import type { PackageActions, PackageWorkerData } from '#machine/package-action.ts';
@@ -18,6 +19,7 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
   const stop = new AbortController();
   const session = { client: target.client };
   async function load() {
+    await preloadNativeAddon({ instance: target.instance }).catch(() => {});
     const code = await readRegular(path.join(directory, 'machine.mjs'), m.size, { noFollow: true });
     if (!code || code.length !== m.size) throw new Fail('plugin_not_installed', 409);
     const module = await importModule(code, m.integrity, sdk);

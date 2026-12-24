@@ -40,6 +40,7 @@ export const backendModules = {
     ...common,
     'machine/feature',
     'machine/guard',
+    'machine/io',
     'machine/programs',
     'machine/sys/file-identity',
     'machine/sys/file-stamp',

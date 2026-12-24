@@ -4,7 +4,7 @@
 //
 // Reads are strictly read-only, bounded in bytes and time, and never expose
 // host filesystem paths or prose errors (error codes only).
-import { createHash, type Hash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { watch as fsWatch, type FSWatcher } from 'node:fs';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -30,6 +30,7 @@ import {
   hashRowSnapshot,
   isNewlineBoundary,
   verifyPrefix,
+  type PrefixHash,
   type PrefixProof,
 } from '../../../backend/machine/agents/version.ts';
 
@@ -249,7 +250,7 @@ async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOption
     const prev = prevRaw?.kind === 'jsonl' && prevRaw.identity === identity ? prevRaw : undefined;
     let epoch = prev?.epoch ?? 0;
     let effectiveFrom = from;
-    let verifiedHash: Hash | undefined;
+    let verifiedHash: PrefixHash | undefined;
     let reusedProof = false;
 
     if (!back && from > 0) {

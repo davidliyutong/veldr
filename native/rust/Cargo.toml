@@ -7,6 +7,8 @@ members = [
     "crates/net-quic",
     "crates/net-yamux",
     "crates/net-splice",
+    "crates/machine-sys",
+    "crates/machine-io",
 ]
 
 [workspace.package]

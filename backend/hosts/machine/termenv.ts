@@ -7,6 +7,7 @@
 import { connect } from 'node:net';
 import { posix } from 'node:path';
 import { Reader } from '#shared/lib/streamio.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { SysError } from '#machine/sys/libc.ts';
 import { execReplace } from '#machine/sys/exec.ts';
@@ -70,6 +71,7 @@ export async function termEnvCommand(argv: string[]): Promise<number> {
   }
   // The program does not see the core's session and socket (CORE_VARS).
   for (const k of CORE_VARS) delete merged[k];
+  await preloadNativeAddon().catch(() => {});
   try {
     execReplace(cmd, merged);
   } catch (e) {

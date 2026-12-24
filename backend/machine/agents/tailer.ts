@@ -15,7 +15,6 @@
 //     decoding, so multi-byte characters split across chunk boundaries are never
 //     corrupted into U+FFFD.
 //   - Oversized lines are discarded cleanly through their terminating newline.
-import type { Hash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync } from 'node:fs';
 import { posix } from 'node:path';
 import { openNoLinks } from '#machine/sys/fs.ts';
@@ -25,6 +24,7 @@ import {
   computePrefixSync,
   fileStatProof,
   verifyPrefixSync,
+  type PrefixHash,
   type PrefixProof,
 } from './version.ts';
 
@@ -210,7 +210,7 @@ export class SafeFileTailer {
     if (!opened) return { items: [], bytesRead: 0, more: false };
     try {
       let reset = false;
-      let verifiedHash: Hash | undefined;
+      let verifiedHash: PrefixHash | undefined;
 
       const identityChanged = this.identity !== null && this.identity !== opened.identity;
       const truncated = opened.size < this.offset;
