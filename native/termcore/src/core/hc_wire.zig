@@ -1,0 +1,330 @@
+//! `hc` Generation 1 wire framing, NDJSON hello handshake, JSON-RPC parsing,
+//! and parameter validation for `termcore`.
+const std = @import("std");
+const c = std.c;
+const proto = @import("../common/proto.zig");
+const queue = @import("../common/queue.zig");
+const json = @import("../common/json.zig");
+const sys = @import("../common/sys.zig");
+const output = @import("output.zig");
+const events = @import("events.zig");
+
+pub const GENERATION: u32 = 1;
+pub const HEADER_LEN: usize = 9;
+pub const MAX_PAYLOAD: usize = 16 << 20;
+pub const MAX_HELLO: usize = 1 << 20;
+pub const HANDSHAKE_TIMEOUT_MS: i64 = 10_000;
+pub const CLIENT_OUT_MAX: usize = 8 << 20;
+
+pub const SUPPORTED_METHODS = [_][]const u8{
+    "hello",
+    "terminal.run",
+    "terminal.list",
+    "terminal.get",
+    "terminal.read",
+    "terminal.kill",
+    "terminal.rm",
+    "terminal.keep",
+    "terminal.label",
+    "terminal.interrupt",
+    "terminal.attach",
+    "events.subscribe",
+    "doc.get",
+    "doc.set",
+    "templates.list",
+    "machine.exec",
+};
+
+pub const SUPPORTED_FEATURES = [_][]const u8{
+    "paint_end",
+    "internal",
+    "vt_snapshot",
+};
+
+pub const ClientPhase = enum { handshake, framed, closing };
+
+pub const HcClient = struct {
+    alloc: std.mem.Allocator,
+    id: u64,
+    fd: c_int,
+    phase: ClientPhase = .handshake,
+    handshake_deadline_ms: i64,
+    in: queue.ByteQueue = .{},
+    out: queue.ByteQueue = .{},
+    next_channel: u32 = 1,
+    streams: std.AutoArrayHashMapUnmanaged(u32, *output.CreditStream) = .empty,
+    subs: std.AutoArrayHashMapUnmanaged(u32, *events.EventSubscription) = .empty,
+    closed: bool = false,
+
+    pub fn create(alloc: std.mem.Allocator, id: u64, fd: c_int) !*HcClient {
+        const self = try alloc.create(HcClient);
+        self.* = .{
+            .alloc = alloc,
+            .id = id,
+            .fd = fd,
+            .handshake_deadline_ms = sys.nowMs() + HANDSHAKE_TIMEOUT_MS,
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *HcClient) void {
+        const alloc = self.alloc;
+        if (self.fd >= 0) {
+            _ = c.close(self.fd);
+            self.fd = -1;
+        }
+        self.in.deinit(alloc);
+        self.out.deinit(alloc);
+        self.streams.deinit(alloc);
+        self.subs.deinit(alloc);
+        alloc.destroy(self);
+    }
+
+    pub fn frameSink(self: *HcClient) output.FrameSink {
+        return .{ .ctx = self, .writeFn = &sinkWriteFrame };
+    }
+
+    fn sinkWriteFrame(ctx: *anyopaque, channel: u32, kind: u8, payload: []const u8) void {
+        const self: *HcClient = @ptrCast(@alignCast(ctx));
+        self.queueFrame(channel, kind, payload);
+    }
+
+    pub fn queueRaw(self: *HcClient, data: []const u8) void {
+        if (self.closed or self.fd < 0 or data.len == 0) return;
+        if (!self.out.append(self.alloc, data, CLIENT_OUT_MAX)) {
+            self.flushWrite();
+            if (!self.closed and !self.out.append(self.alloc, data, CLIENT_OUT_MAX)) {
+                self.closed = true;
+            }
+            return;
+        }
+        self.flushWrite();
+    }
+
+    pub fn queueFrame(self: *HcClient, channel: u32, kind: u8, payload: []const u8) void {
+        if (self.closed or self.fd < 0) return;
+        var hdr: [HEADER_LEN]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], channel, .little);
+        hdr[4] = kind;
+        std.mem.writeInt(u32, hdr[5..9], @intCast(payload.len), .little);
+        const total = HEADER_LEN + payload.len;
+        if (self.out.pending() + total > CLIENT_OUT_MAX) {
+            self.flushWrite();
+            if (self.closed) return;
+        }
+        if (!self.out.reserve(self.alloc, total, CLIENT_OUT_MAX)) {
+            self.closed = true;
+            return;
+        }
+        self.out.appendReserved(&hdr);
+        self.out.appendReserved(payload);
+        self.flushWrite();
+    }
+
+    pub fn replyRaw(self: *HcClient, id_json: []const u8, result_json: []const u8) void {
+        var w = json.Writer.init(self.alloc);
+        defer w.deinit();
+        w.beginObject() catch return;
+        w.field("jsonrpc") catch return;
+        w.string("2.0") catch return;
+        w.field("id") catch return;
+        w.raw(id_json) catch return;
+        w.field("result") catch return;
+        w.raw(result_json) catch return;
+        w.endObject() catch return;
+        self.queueFrame(0, output.HcKind.data, w.items());
+    }
+
+    pub fn fail(self: *HcClient, id_json: []const u8, kind: []const u8, message: []const u8, code: i64) void {
+        var w = json.Writer.init(self.alloc);
+        defer w.deinit();
+        w.beginObject() catch return;
+        w.field("jsonrpc") catch return;
+        w.string("2.0") catch return;
+        w.field("id") catch return;
+        w.raw(id_json) catch return;
+        w.field("error") catch return;
+        w.beginObject() catch return;
+        w.field("code") catch return;
+        w.int(code) catch return;
+        w.field("message") catch return;
+        w.string(message) catch return;
+        w.field("data") catch return;
+        w.beginObject() catch return;
+        w.field("kind") catch return;
+        w.string(kind) catch return;
+        w.endObject() catch return;
+        w.endObject() catch return;
+        w.endObject() catch return;
+        self.queueFrame(0, output.HcKind.data, w.items());
+    }
+
+    pub fn flushWrite(self: *HcClient) void {
+        while (!self.closed and self.fd >= 0 and self.out.pending() > 0) {
+            const slice = self.out.readable();
+            const n = c.write(self.fd, slice.ptr, slice.len);
+            if (n > 0) {
+                self.out.consume(self.alloc, @intCast(n));
+                continue;
+            }
+            if (n < 0) {
+                const e = sys.getErrno();
+                if (e == sys.errInt(.INTR)) continue;
+                if (e == sys.errInt(.AGAIN)) break;
+            }
+            self.closed = true;
+            return;
+        }
+        if (self.phase == .closing and self.out.pending() == 0) {
+            self.closed = true;
+        }
+    }
+};
+
+pub fn writeHelloResult(w: *json.Writer, version: []const u8, framed: bool, core_id: []const u8, session: []const u8) !void {
+    try w.beginObject();
+    try w.field("generation");
+    try w.uint(GENERATION);
+    try w.field("version");
+    try w.string(version);
+    try w.field("framed");
+    try w.boolean(framed);
+    try w.field("core");
+    try w.beginObject();
+    try w.field("id");
+    try w.string(core_id);
+    try w.field("name");
+    try w.string(session);
+    try w.endObject();
+    try w.field("methods");
+    try w.beginArray();
+    for (SUPPORTED_METHODS) |m| try w.string(m);
+    try w.endArray();
+    try w.field("features");
+    try w.beginArray();
+    for (SUPPORTED_FEATURES) |f| try w.string(f);
+    try w.endArray();
+    try w.endObject();
+}
+
+pub fn formatJsonId(alloc: std.mem.Allocator, val: std.json.Value) !?[]u8 {
+    return switch (val) {
+        .integer => |n| try std.fmt.allocPrint(alloc, "{d}", .{n}),
+        .float => |f| if (std.math.isFinite(f)) try std.fmt.allocPrint(alloc, "{d}", .{@as(i64, @intFromFloat(@trunc(f)))}) else null,
+        .number_string => |s| try alloc.dupe(u8, s),
+        .string => |s| blk: {
+            var w = json.Writer.init(alloc);
+            defer w.deinit();
+            try w.string(s);
+            break :blk try w.toOwnedSlice();
+        },
+        else => null,
+    };
+}
+
+/// Parses a `Display` facts object (`{ fg, bg, cursor, cell }`) into the 14-byte `PTY_MSG_DISPLAY` payload.
+pub fn encodeDisplayFacts(obj: std.json.ObjectMap) ?[14]u8 {
+    var bytes: [14]u8 = @splat(0);
+    var flags: u8 = 0;
+
+    if (obj.get("cell")) |cell_v| {
+        if (cell_v == .array and cell_v.array.items.len == 2) {
+            const c0 = jsonValToU16Pos(cell_v.array.items[0]);
+            const c1 = jsonValToU16Pos(cell_v.array.items[1]);
+            if (c0 != null and c1 != null) {
+                proto.putU16Be(bytes[0..2], c0.?);
+                proto.putU16Be(bytes[2..4], c1.?);
+                flags |= 8;
+            }
+        }
+    }
+    const keys = [_][]const u8{ "fg", "bg", "cursor" };
+    for (keys, 0..) |k, idx| {
+        if (json.getString(obj, k)) |rgb| {
+            if (parseHexRgb(rgb)) |vals| {
+                const base = 4 + 3 * idx;
+                bytes[base] = vals[0];
+                bytes[base + 1] = vals[1];
+                bytes[base + 2] = vals[2];
+                flags |= @as(u8, 1) << @intCast(idx);
+            }
+        }
+    }
+    bytes[13] = flags;
+    return bytes;
+}
+
+fn jsonValToU16Pos(v: std.json.Value) ?u16 {
+    const n: i64 = switch (v) {
+        .integer => |i| i,
+        .float => |f| if (std.math.isFinite(f) and @trunc(f) == f) @intFromFloat(f) else return null,
+        else => return null,
+    };
+    if (n <= 0 or n > 65535) return null;
+    return @intCast(n);
+}
+
+fn parseHexRgb(s: []const u8) ?[3]u8 {
+    if (s.len != 7 or s[0] != '#') return null;
+    const r = std.fmt.parseInt(u8, s[1..3], 16) catch return null;
+    const g = std.fmt.parseInt(u8, s[3..5], 16) catch return null;
+    const b = std.fmt.parseInt(u8, s[5..7], 16) catch return null;
+    return .{ r, g, b };
+}
+
+/// Validates and parses `attach.sync` (`true` or `{ epoch: string, seq: decimal-u64 }`).
+pub fn parseSyncParam(alloc: std.mem.Allocator, val: std.json.Value) !?output.SyncMode {
+    switch (val) {
+        .bool => |b| return if (b) .fresh else null,
+        .object => |obj| {
+            const epoch = json.getString(obj, "epoch") orelse return null;
+            if (epoch.len == 0 or epoch.len > 64) return null;
+            const seq_str = json.getString(obj, "seq") orelse return null;
+            if (!isCanonicalUintStr(seq_str)) return null;
+            const seq = std.fmt.parseInt(u64, seq_str, 10) catch return null;
+            return .{ .cursor = .{ .epoch = try alloc.dupe(u8, epoch), .seq = seq } };
+        },
+        else => return null,
+    }
+}
+
+fn isCanonicalUintStr(s: []const u8) bool {
+    if (s.len == 0 or s.len > 20) return false;
+    if (s.len == 1) return s[0] >= '0' and s[0] <= '9';
+    if (s[0] < '1' or s[0] > '9') return false;
+    for (s[1..]) |ch| {
+        if (ch < '0' or ch > '9') return false;
+    }
+    return true;
+}
+
+pub fn isStringMap(v: std.json.Value) bool {
+    const obj = switch (v) {
+        .object => |o| o,
+        else => return false,
+    };
+    var it = obj.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .string) return false;
+    }
+    return true;
+}
+
+test "encodeDisplayFacts and parseSyncParam" {
+    const a = std.testing.allocator;
+    var p = try std.json.parseFromSlice(std.json.Value, a, "{\"fg\":\"#112233\",\"bg\":\"#ffffff\",\"cell\":[9,18]}", .{});
+    defer p.deinit();
+    const b = encodeDisplayFacts(p.value.object).?;
+    try std.testing.expectEqual(@as(u16, 9), proto.getU16Be(b[0..2]));
+    try std.testing.expectEqual(@as(u16, 18), proto.getU16Be(b[2..4]));
+    try std.testing.expectEqual(@as(u8, 0x11), b[4]);
+    try std.testing.expectEqual(@as(u8, 0xff), b[7]);
+    try std.testing.expectEqual(@as(u8, 1 | 2 | 8), b[13]);
+
+    var p2 = try std.json.parseFromSlice(std.json.Value, a, "{\"epoch\":\"abc\",\"seq\":\"42\"}", .{});
+    defer p2.deinit();
+    var sm = (try parseSyncParam(a, p2.value)).?;
+    defer sm.deinit(a);
+    try std.testing.expectEqual(@as(u64, 42), sm.cursor.seq);
+    try std.testing.expectEqualStrings("abc", sm.cursor.epoch);
+}

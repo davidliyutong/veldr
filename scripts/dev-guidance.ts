@@ -103,7 +103,7 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
   };
   for (const file of files) {
     if (pluginScenario(file)) continue;
-    if (file.startsWith('native/pty-holder/') || file.startsWith('backend/machine/termcore/'))
+    if (file.startsWith('native/pty-holder/') || file.startsWith('native/termcore/') || file.startsWith('backend/machine/termcore/'))
       add(
         file,
         'cd backend && EXTENDED_TESTS=1 bun test machine/termcore',

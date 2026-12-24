@@ -380,6 +380,12 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       purpose: 'Pinned Ghostty source for native and WebAssembly terminal snapshots',
     },
     {
+      file: 'native/scripts/sqlite.sh',
+      host: 'www.sqlite.org',
+      category: 'build-download',
+      purpose: 'Pinned official SQLite amalgamation source for standalone termcore (SHA-256 verified)',
+    },
+    {
       file: 'native/scripts/toolchains.env',
       host: 'ziglang.org',
       category: 'toolchain-pin',

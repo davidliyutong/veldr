@@ -174,8 +174,12 @@ export interface AgentOptions {
   carryHC?: () => { gz: Buffer; digest: string } | null;
   /** Gives the pty-holder this build carries (tests give another). */
   carryPtyHolder?: () => { gz: Buffer; digest: string } | null;
+  /** Gives the termcore daemon this build carries (tests give another). */
+  carryTermcore?: () => { gz: Buffer; digest: string } | null;
   /** A pty-holder to run instead of the installed one (tests). */
   ptyHolderBin?: string;
+  /** A termcore daemon to run instead of the installed one (tests). */
+  termcoreBin?: string;
   /** Runs when one of its sessions ended (the node counts the sessions
    * that did not come through its socket, a QUIC one's, as its clients). */
   onSessionEnd?: () => void;
@@ -232,7 +236,9 @@ export class Agent {
     this.hc = new TerminalCore(o.instance, o.dirs, {
       carryHC: o.carryHC,
       carryPtyHolder: o.carryPtyHolder,
+      carryTermcore: o.carryTermcore,
       ptyHolderBin: o.ptyHolderBin,
+      termcoreBin: o.termcoreBin,
       logger: o.logger,
     });
     this.fs = { ...FS_CALLS, ...o.fs };
@@ -311,8 +317,8 @@ export class Agent {
     });
     if (!(await raceTimeout(Promise.all(ends), this.closeMs)))
       this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
-    const core = this.hc.close().catch((e) => this.logger(`termcore: close: ${(e as Error).message}`));
-    if (!(await raceTimeout(core, this.closeMs))) this.logger(`termcore: close: did not end within ${this.closeMs / 1000} s`);
+    // Standalone termcore outlives normal idle node exits (like herdr-core);
+    // cross-version takeover detaches it explicitly in node.ts takenOver().
   }
 
   /** How many sessions it serves, those that came another way than its

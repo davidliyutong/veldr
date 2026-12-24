@@ -19,7 +19,7 @@ import { FakeCore, type FakeTerminal } from './testdata/fakehc.ts';
 function isolatedCore(opts: ConstructorParameters<typeof TerminalCore>[2] = {}) {
   const dirs = dirsOf(join(tempDir('/tmp/hcto-'), '.state'));
   makeDirs(dirs);
-  return new TerminalCore('it', dirs, { ptyHolderBin: process.execPath, ...opts });
+  return new TerminalCore('it', dirs, { ptyHolderBin: process.execPath, termcoreBin: process.execPath, ...opts });
 }
 
 async function callServeHC(core: TerminalCore, header: Header): Promise<Reply> {
@@ -71,6 +71,8 @@ test('observeTakeoverState classifies absent, occupied, internal and legacy obse
     phase: 'adopted-internal',
     coreId: 'internal-1',
     version: 'internal-1.0.0',
+    pid: 4242,
+    startToken: 'tok-1',
     socketId: '1/2/3',
     hostedHere: true,
   });
@@ -135,6 +137,8 @@ test('decideCoreStart adopts running cores, refuses occupied-unknown, and only s
     phase: 'adopted-internal',
     coreId: 'int-1',
     version: 'internal-1.0.0',
+    pid: 4242,
+    startToken: 'tok-1',
     socketId: '1/2/3',
     hostedHere: false,
   };

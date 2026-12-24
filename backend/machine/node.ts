@@ -247,9 +247,12 @@ export async function runNode(o: NodeOptions): Promise<void> {
    * are told to move. */
   const takenOver = (next: NodeInfo) => {
     log(`taken over by build ${next.build} (version ${next.version}, pid ${next.pid ?? 0}); draining`);
-    // The terminal core goes with the socket: the next node's adopts the
-    // terminals once this one let go (its lock).
-    void agent?.hc.close().catch((e) => log(`termcore: ${(e as Error).message}`));
+    // Detach standalone termcore only when handing over to a different build
+    // (upgrade or rollback to an older release). A same-build restart keeps
+    // standalone termcore running so active terminal viewers never disconnect.
+    if (next.build !== me.build) {
+      void agent?.hc.close().catch((e) => log(`termcore: ${(e as Error).message}`));
+    }
     leave(false);
     agent?.drain(next);
     // Ends once its clients left: the one that asked is one of them.

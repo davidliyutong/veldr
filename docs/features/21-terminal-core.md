@@ -6,17 +6,24 @@ A machine's terminals must survive SSH loss, hub restarts and [node replacement]
 
 ## Decisions
 
-### A pty-holder per terminal
+### Standalone termcore and a pty-holder per terminal
 
-A detached [pty-holder](../../native/pty-holder/README.md) owns the PTY, its process group and the native Ghostty terminal. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while the node is absent.
+The built-in terminal core runs as a standalone Zig daemon (`termcore`, in `native/termcore/`) serving `hc` Generation 1 on `<run>/hc.sock` with pure-Zig Ghostty VT and SQLite WAL persistence, over one detached [pty-holder](../../native/pty-holder/README.md) per terminal. Running `termcore` outside the node isolates terminal I/O and VT parsing from Bun's event loop, removes WebAssembly from the machine side, and lets terminals and live viewer connections survive same-version node restarts and idle node exits without disconnecting.
+
+Each detached `pty-holder` owns the PTY, its process group and the authoritative Ghostty terminal state. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while `termcore` is absent.
 
 Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration, the product's command and the chat host find their terminal through them, and nothing fails visibly at spawn when they are missing.
 
 ### Whichever core answers is adopted
 
-Always adopt the core answering on `hc.sock`. A connection with an inconclusive handshake still indicates a possible owner. Never publish a replacement over an occupied socket. Serialize takeover through the instance's core lock and release the built-in core before handing over the node listener.
+Always adopt the core answering on `hc.sock`. A connection with an inconclusive handshake still indicates a possible owner. Never publish a replacement over an occupied socket. Serialize takeover through the instance's core lock (`termcore.lock`, handed off atomically to `termcore` via `--lock-fd`).
 
-When no core is running, use the built-in implementation if holders survive or the [build](42-typescript-backend.md#the-machine-side) includes the holder. An older hub's preference cannot restart herdr-core after migration. Only a development build lacking the bundled holder can select the fallback.
+Three generations interoperate without losing user terminals:
+- A live `herdr-core` on `hc.sock` is always adopted and never displaced.
+- A running Generation-2 in-node TS server detaches on `--takeover`, releases `termcore.lock`, and the successor starts standalone `termcore` adopting all running `protocol.h` v1 `pty-holder` sockets and `termcore-<hostid>.db` v1.
+- A running standalone `termcore` matching the node's version and executable digests (checked via `<run>/termcore.meta`) is reused directly with zero client disconnect; a mismatched version is detached cleanly with `SIGTERM` (leaving all `pty-holder`s alive) before starting the replacement. On cross-version takeover (including rollback to an earlier TS release), the outgoing node detaches `termcore` so the incoming node can adopt the `protocol.h` v1 `pty-holder`s.
+
+When no core is running, use the built-in implementation if holders survive or the [build](42-typescript-backend.md#the-machine-side) includes `pty-holder` and `termcore`. An older hub's preference cannot restart herdr-core after migration. Only a development build lacking the bundled helpers can select the fallback.
 
 ### Starting and stopping
 

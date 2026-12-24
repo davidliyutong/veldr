@@ -135,11 +135,15 @@ export interface MacSigningResult {
 export function checkTransitionRepo(root = REPO): RepoCheckResult {
   const errors: string[] = [];
 
-  // 1. All POSIX machine targets have a pty-holder entry in NATIVE_PLATFORMS.
+  // 1. All POSIX machine targets have pty-holder and termcore entries in NATIVE_PLATFORMS.
   const holderPlatforms = new Set(NATIVE_PLATFORMS['pty-holder']);
+  const corePlatforms = new Set(NATIVE_PLATFORMS.termcore);
   for (const key of MACHINE_KEYS) {
     if (!holderPlatforms.has(key)) {
       errors.push(`NATIVE_PLATFORMS['pty-holder'] is missing machine target ${key}`);
+    }
+    if (!corePlatforms.has(key)) {
+      errors.push(`NATIVE_PLATFORMS['termcore'] is missing machine target ${key}`);
     }
   }
 

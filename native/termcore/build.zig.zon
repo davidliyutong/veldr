@@ -1,0 +1,15 @@
+.{
+    .name = .termcore,
+    .version = "0.1.0",
+    .fingerprint = 0xf93766241fa15ace,
+    .paths = .{""},
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Pinned to the exact uucode archive referenced by the pinned Ghostty
+        // source tree so Zig reuses the cached tarball without another fetch.
+        .uucode = .{
+            .url = "https://deps.files.ghostty.org/uucode-1fb73433bba5d93366c57f23ff2e9d7939746500.tar.gz",
+            .hash = "uucode-0.2.0-ZZjBPm6FVgBcY-79AHV8ckQj86z0JwOyVyj89VeZrEiv",
+        },
+    },
+}

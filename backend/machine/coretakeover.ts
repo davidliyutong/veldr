@@ -32,6 +32,8 @@ export type CoreTakeoverState =
       readonly phase: 'adopted-internal';
       readonly coreId: string;
       readonly version: string;
+      readonly pid: number;
+      readonly startToken: string | null;
       readonly socketId: string;
       readonly hostedHere: boolean;
     };
@@ -85,6 +87,8 @@ export function observeTakeoverState(observation: TakeoverObservation): CoreTake
           phase: 'adopted-internal',
           coreId: hello.core.id,
           version: hello.version,
+          pid,
+          startToken: token,
           socketId,
           hostedHere,
         };

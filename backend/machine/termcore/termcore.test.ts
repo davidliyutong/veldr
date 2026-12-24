@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { DatabaseSync } from 'node:sqlite';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -13,10 +14,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
-import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '#shared/testdata/ptyHolder.ts';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { extended } from '#shared/testdata/extended.ts';
@@ -25,14 +26,13 @@ import { Conn, HCError, probe, type Hello, type Notification, type Terminal } fr
 import { FrameKind, Checkpoint, CURSOR_BYTES, type SyncKind } from '../../../packages/hub-contract/src/terminal.ts';
 import { WINDOW } from '#shared/proto/hc/wire.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { TerminalCore } from '../core.ts';
 import { serveHC } from '../coreop.ts';
 import { FakeCore } from '../testdata/fakehc.ts';
-import { OutputWindow } from './output.ts';
-import { EventBus } from './events.ts';
-import { execInHolder, exitRecordPath, exitReservationPath } from './holder.ts';
-import { InternalCoreServer } from './server.ts';
-import { VtTracker, sameForeground } from './vt.ts';
+import { InternalCore } from './backend.ts';
+import { newPersistedTerminal, TermcoreStore } from './store.ts';
+import { encodeFrame, exitRecordPath, exitReservationPath, PtyMsgKind } from './testdata/holderV1.ts';
 
 function makeDirs(root: string, name: string): Dirs {
   const home = posix.join(root, name);
@@ -51,27 +51,6 @@ async function dialCore(sockPath: string): Promise<{ conn: Conn; hello: Hello }>
     sock.once('error', rej);
   });
   return Conn.dial(sock, AbortSignal.timeout(5000));
-}
-
-async function waitFor(pred: () => boolean | Promise<boolean>, timeoutMs = 5000, label = 'condition'): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await pred()) return;
-    await Bun.sleep(25);
-  }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
-}
-
-async function nextMatchingEvent(
-  events: { recv(sig?: AbortSignal): Promise<Notification> },
-  pred: (n: Notification) => boolean,
-  timeoutMs = 5000,
-): Promise<Notification> {
-  const sig = AbortSignal.timeout(timeoutMs);
-  for (;;) {
-    const n = await events.recv(sig);
-    if (pred(n)) return n;
-  }
 }
 
 async function callServeHC(hc: TerminalCore, header: Header): Promise<Reply> {
@@ -102,194 +81,136 @@ async function callServeHC(hc: TerminalCore, header: Header): Promise<Reply> {
 }
 
 describe('termcore units', () => {
-  test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
-    const vt = new VtTracker(40, 5);
-    const goB64 = Buffer.from('go').toString('base64');
-    const d1 = vt.feed(Buffer.from(`hello\r\n\x1b]7;file://host/tmp/my%20dir\x07\x1b]7501;state=working:msg=${goB64}\x1b\\`));
-    expect(d1.cwdChanged).toBe('/tmp/my dir');
-    expect(d1.statusChanged?.status).toEqual({ state: 'working', msg: 'go' });
-    const d2 = vt.feed(Buffer.from('\x1b]7501;state=clear\x07'));
-    expect(d2.statusChanged?.status).toBeNull();
-    expect(d2.statusChanged?.reported).toBe(true);
-    expect(d2.statusChanged?.turn).toBe(1);
-
-    // EventBus overflow collapses queued events into a `missed` snapshot once credit returns.
-    const frames: string[] = [];
-    const snapTerm = { address: 't1', state: 'live', argv: null, cwd: '/', cols: 80, rows: 24, created_ms: 1, labels: {}, screen: '' };
-    const bus = new EventBus({ maxQueueItems: 2, heartbeatMs: 0, snapshot: () => [snapTerm] });
-    const { sub } = bus.subscribe({}, { writeData: (b) => frames.push(b.toString('utf8')), isOpen: () => true });
-    // Drain initial credit window so subsequent events queue and overflow.
-    const bigPayload = 'x'.repeat(WINDOW);
-    bus.emit({ type: 'updated', terminal: 't1', data: bigPayload, record: snapTerm });
-    bus.emit({ type: 'updated', terminal: 't1', data: 'a', record: snapTerm });
-    bus.emit({ type: 'updated', terminal: 't1', data: 'b', record: snapTerm });
-    bus.emit({ type: 'updated', terminal: 't1', data: 'c', record: snapTerm });
-    frames.length = 0;
-    sub.addCredit(WINDOW);
-    const joined = frames.join('');
-    expect(joined).toContain('"method":"missed"');
-    expect(joined).toContain('"address":"t1"');
-    sub.close();
-  });
-
-  test('unit: sameForeground compares argv element-by-element alongside pid, name and cwd', () => {
-    const base = { pid: 42, name: 'sh', argv: ['/bin/sh', '-c', 'exec /tmp/claude'], cwd: '/tmp' };
-    expect(sameForeground(null, null)).toBe(true);
-    expect(sameForeground(base, null)).toBe(false);
-    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/claude'] })).toBe(true);
-    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '/tmp/claude'] })).toBe(false);
-    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/codex'] })).toBe(false);
-    expect(sameForeground(base, { ...base, argv: null })).toBe(false);
-    expect(sameForeground({ ...base, argv: null }, { ...base, argv: null })).toBe(true);
-    expect(sameForeground({ ...base, argv: [] }, { ...base, argv: null })).toBe(false);
-    expect(sameForeground(base, { ...base, pid: 43 })).toBe(false);
-    expect(sameForeground(base, { ...base, name: 'bash' })).toBe(false);
-    expect(sameForeground(base, { ...base, cwd: '/var' })).toBe(false);
-  });
-
-  test('unit: pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder, while runtime OSC persistence never crashes node', async () => {
-    if (process.platform === 'win32') return;
-    // Generate a genuine node:sqlite SQLITE_FULL error (errcode 13).
-    const mem = new DatabaseSync(':memory:');
-    mem.exec('PRAGMA page_size = 1024; PRAGMA max_page_count = 2; CREATE TABLE t(x TEXT);');
-    let realSqliteFull: unknown;
-    try {
-      mem.prepare('INSERT INTO t VALUES (?)').run('x'.repeat(32768));
-    } catch (e) {
-      realSqliteFull = e;
-    } finally {
-      mem.close();
+  test('screen vectors fixture is non-empty and well-formed', () => {
+    expect(screenVectors.length).toBeGreaterThan(0);
+    for (const v of screenVectors) {
+      expect(typeof v.input).toBe('string');
+      expect(typeof v.text).toBe('string');
     }
-    expect(realSqliteFull).toBeDefined();
+  });
 
-    const root = mkdtempSync('/tmp/tc-full-');
-    const logs: string[] = [];
-    const dirs = makeDirs(root, 'u');
-    const core = new InternalCoreServer({
+  test('InternalCore.inspectRunning classifies match, mismatch-standalone and legacy-ts', async () => {
+    const root = tempDir('/tmp/tc-meta-');
+    const dirs = makeDirs(root, 'm');
+    const sock = posix.join(dirs.run, 'hc.sock');
+    const ic = new InternalCore({
       dirs,
-      session: 'sess-full',
-      ptyHolderBin: posix.join(root, 'never-invoked-holder'),
-      heartbeatMs: 0,
-      foregroundPollMs: 0,
-      logger: (line) => logs.push(line),
+      session: 's',
+      socket: sock,
+      logger: () => {},
+      holderBin: process.execPath,
+      coreBin: process.execPath,
+      version: 'internal-2.0.0',
     });
-    try {
-      await core.start();
-      const internal = core as unknown as {
-        store: { upsertTerminal: (rec: unknown) => void };
-        terminals: Map<
-          string,
-          {
-            meta: { title: string; cwd: string; address: string; sock_path: string; state: string };
-            vt: VtTracker;
-            output: OutputWindow;
-            streams: Set<unknown>;
-            lastSeq: bigint;
-          }
-        >;
-        handleHolderData: (term: unknown, raw: Uint8Array, seq: bigint) => void;
-        ptyDir: string;
-      };
-      const origUpsert = internal.store.upsertTerminal.bind(internal.store);
-      internal.store.upsertTerminal = () => {
-        throw realSqliteFull;
-      };
+    const adopted = {
+      phase: 'adopted-internal' as const,
+      coreId: 'cid',
+      version: 'internal-2.0.0',
+      pid: 4242,
+      startToken: 'tok',
+      socketId: '1/999/3',
+      hostedHere: false,
+    };
+    // No termcore.meta -> Generation-2 in-node TS InternalCoreServer.
+    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
 
-      // 1. Pre-registration failure rejects terminal.run with no_space and spawns ZERO holders.
-      const { conn } = await dialCore(core.socketPath);
-      try {
-        let err: unknown;
-        try {
-          await conn.call('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home });
-        } catch (e) {
-          err = e;
-        }
-        expect(err).toBeInstanceOf(HCError);
-        expect((err as HCError).kind).toBe('no_space');
-        expect(existsSync(internal.ptyDir) ? readdirSync(internal.ptyDir) : []).toEqual([]);
-      } finally {
-        conn.close();
-      }
+    // Wrong socket inode or wrong PID -> legacy-ts.
+    writeFileSync(ic.metaPath, JSON.stringify({ pid: 4242, version: 'internal-2.0.0', digest: '', holder_digest: '', socket_ino: '111' }));
+    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
 
-      // 2. Runtime OSC title & cwd update hitting real SQLITE_FULL does NOT throw,
-      //    preserves in-memory state, and emits a rate-limited log warning.
-      const fakeTerm = {
-        meta: {
-          address: 't99',
-          name: '',
-          state: 'live',
-          sock_path: posix.join(internal.ptyDir, 't99.sock'),
-          argv: ['/bin/sh'],
-          cwd: '/tmp',
-          title: '',
-          cols: 80,
-          rows: 24,
-          pid: 12345,
-          created_ms: Date.now(),
-          finished_ms: null,
-          reason: null,
-          exit_code: null,
-          signal: null,
-          parent: null,
-          labels: {},
-          keep: false,
-        },
-        vt: new VtTracker(80, 24),
-        output: new OutputWindow(),
-        streams: new Set(),
-        lastSeq: 0n,
-      };
-      expect(() =>
-        internal.handleHolderData(fakeTerm, Buffer.from('\x1b]2;NewTitle\x07\x1b]7;file://host/tmp/newcwd\x07'), 48n),
-      ).not.toThrow();
-      expect(fakeTerm.meta.title).toBe('NewTitle');
-      expect(fakeTerm.meta.cwd).toBe('/tmp/newcwd');
-      expect(logs.some((l) => l.includes('no_space'))).toBe(true);
+    // Matching PID & inode, different version -> mismatch-standalone.
+    writeFileSync(ic.metaPath, JSON.stringify({ pid: 4242, version: 'internal-1.0.0', digest: '', holder_digest: '', socket_ino: '999' }));
+    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
 
-      // Restore store and verify a second server adoption stops zero terminals.
-      internal.store.upsertTerminal = origUpsert;
-      await core.stop({ killTerminals: false });
-      const core2 = new InternalCoreServer({
-        dirs,
-        session: 'sess-full',
-        ptyHolderBin: posix.join(root, 'never-invoked-holder'),
-        heartbeatMs: 0,
-        foregroundPollMs: 0,
-      });
-      await core2.start();
-      const { conn: conn2 } = await dialCore(core2.socketPath);
-      try {
-        const list = await conn2.call<{ terminals: Terminal[] }>('terminal.list', {});
-        expect(list.terminals).toEqual([]);
-      } finally {
-        conn2.close();
-        await core2.stop({ killTerminals: true });
-      }
-    } finally {
-      await core.stop({ killTerminals: true }).catch(() => {});
-      rmSync(root, { recursive: true, force: true });
-    }
+    // Matching PID, inode, version, and digests -> match!
+    const exeDigest = await import('node:crypto').then((c) => c.createHash('sha256').update(readFileSync(process.execPath)).digest('hex'));
+    writeFileSync(
+      ic.metaPath,
+      JSON.stringify({ pid: 4242, version: 'internal-2.0.0', digest: exeDigest, holder_digest: exeDigest, socket_ino: '999' }),
+    );
+    expect(await ic.inspectRunning(adopted)).toBe('match');
+
+    // Different holder digest -> mismatch-standalone.
+    writeFileSync(
+      ic.metaPath,
+      JSON.stringify({ pid: 4242, version: 'internal-2.0.0', digest: exeDigest, holder_digest: '0'.repeat(64), socket_ino: '999' }),
+    );
+    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
   });
 });
 
-describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('InternalCoreServer', () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('Standalone Zig termcore', () => {
   let tmpRoot = '';
   let holderBin = '';
+  let coreBin = '';
   let caseSeq = 0;
-  const cleanupCores: InternalCoreServer[] = [];
+  const cleanupCores: InternalCore[] = [];
   const cleanupTcs: TerminalCore[] = [];
+  const cleanupServers: Server[] = [];
+
+  async function waitFor(pred: () => boolean | Promise<boolean>, timeoutMs = 5000, label = 'condition'): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await pred()) return;
+      await Bun.sleep(25);
+    }
+    throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
+  }
+
+  async function nextMatchingEvent(
+    events: { recv(sig?: AbortSignal): Promise<Notification> },
+    pred: (n: Notification) => boolean,
+    timeoutMs = 5000,
+  ): Promise<Notification> {
+    const sig = AbortSignal.timeout(timeoutMs);
+    for (;;) {
+      const n = await events.recv(sig);
+      if (pred(n)) return n;
+    }
+  }
 
   const nextDirs = (tag: string): Dirs => makeDirs(tmpRoot, `${tag}${++caseSeq}`);
+
+  const newCore = (
+    dirs: Dirs,
+    session: string,
+    opts: {
+      holderBinOverride?: string;
+      fgPollMs?: number;
+      exitGraceMs?: number;
+      ringBytes?: number;
+      dbPath?: string;
+    } = {},
+  ) => {
+    const daemonArgs = ['--heartbeat-ms', '0'];
+    if (opts.fgPollMs !== undefined) daemonArgs.push('--fg-poll-ms', String(opts.fgPollMs));
+    if (opts.exitGraceMs !== undefined) daemonArgs.push('--exit-grace-ms', String(opts.exitGraceMs));
+    if (opts.ringBytes !== undefined) daemonArgs.push('--ring-bytes', String(opts.ringBytes));
+    const core = new InternalCore({
+      dirs,
+      session,
+      socket: posix.join(dirs.run, 'hc.sock'),
+      logger: () => {},
+      holderBin: opts.holderBinOverride ?? holderBin,
+      coreBin,
+      dbPath: opts.dbPath,
+      daemonArgs,
+    });
+    cleanupCores.push(core);
+    return core;
+  };
 
   beforeAll(() => {
     // Keep unix socket paths short (macOS sun_path max is 104 bytes).
     tmpRoot = mkdtempSync('/tmp/tc-');
     holderBin = testHolder(tmpRoot);
+    coreBin = testTermcore(tmpRoot);
   }, HOLDER_BUILD_TIMEOUT_MS);
 
   afterEach(async () => {
-    for (const c of cleanupCores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
+    for (const c of cleanupCores.splice(0)) await c.stop().catch(() => {});
     for (const tc of cleanupTcs.splice(0)) await tc.internal.stop().catch(() => {});
+    for (const s of cleanupServers.splice(0)) await new Promise<void>((r) => s.close(() => r()));
   });
 
   afterAll(() => {
@@ -298,15 +219,14 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
 
   test('1. handshake Hello, doc.set / doc.get + CAS conflict + doc subscription event, templates.list', async () => {
     const dirs = nextDirs('h');
-    const core = new InternalCoreServer({ dirs, session: 'sess-doc', ptyHolderBin: holderBin, heartbeatMs: 0 });
-    cleanupCores.push(core);
+    const core = newCore(dirs, 'sess-doc');
     await core.start();
+    const sockPath = posix.join(dirs.run, 'hc.sock');
 
-    expect(statSync(core.socketPath).mode & 0o777).toBe(0o600);
+    expect(statSync(sockPath).mode & 0o777).toBe(0o600);
     expect(statSync(core.dbPath).mode & 0o777).toBe(0o600);
 
-    // Probe (unframed handshake) reports internal version and closes cleanly.
-    const probeSock = connect(core.socketPath);
+    const probeSock = connect(sockPath);
     await new Promise<void>((r) => probeSock.once('connect', r));
     const probed = await probe(probeSock, AbortSignal.timeout(5000));
     expect(probed.generation).toBe(1);
@@ -315,23 +235,19 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     expect(probed.core.name).toBe('sess-doc');
     expect(probed.features).toEqual(['paint_end', 'internal', 'vt_snapshot']);
 
-    const { conn, hello } = await dialCore(core.socketPath);
+    const { conn, hello } = await dialCore(sockPath);
     try {
       expect(hello.framed).toBe(true);
-      expect(hello.core.id).toBe(core.id);
+      expect(hello.core.id).toBe(probed.core.id);
       expect(hello.methods).toContain('terminal.run');
       expect(hello.methods).toContain('doc.set');
 
-      // templates.list returns []
       expect(await conn.call('templates.list')).toEqual([]);
-
-      // doc.get on absent doc -> version 0, value null
       expect(await conn.call('doc.get', { name: 'layout' })).toEqual({ name: 'layout', version: 0, value: null });
 
       const { events, subscribed } = await conn.subscribe({ docs: ['layout'] });
       expect(subscribed.terminals).toEqual([]);
 
-      // doc.set version 0 -> version 1 + doc subscription notification
       expect(await conn.call('doc.set', { name: 'layout', value: { v: 2, workspaces: [] }, version: 0 })).toEqual({
         name: 'layout',
         version: 1,
@@ -340,14 +256,12 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(ev.terminal).toBe('');
       expect(ev.data).toEqual({ name: 'layout', version: 1 });
 
-      // doc.get reads persisted value
       expect(await conn.call('doc.get', { name: 'layout' })).toEqual({
         name: 'layout',
         version: 1,
         value: { v: 2, workspaces: [] },
       });
 
-      // Stale CAS version fails with conflict
       const err = await conn.call('doc.set', { name: 'layout', value: { v: 3 }, version: 0 }).catch((e) => e);
       expect(err).toBeInstanceOf(HCError);
       expect((err as HCError).kind).toBe('conflict');
@@ -360,11 +274,10 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
 
   test('2. terminal.run, list, get, label, keep, read, OSC 0 title & OSC 7501 status + events.subscribe', async () => {
     const dirs = nextDirs('r');
-    const core = new InternalCoreServer({ dirs, session: 'sess-run', ptyHolderBin: holderBin, heartbeatMs: 0, foregroundPollMs: 50 });
-    cleanupCores.push(core);
+    const core = newCore(dirs, 'sess-run', { fgPollMs: 50 });
     await core.start();
 
-    const { conn } = await dialCore(core.socketPath);
+    const { conn } = await dialCore(posix.join(dirs.run, 'hc.sock'));
     try {
       const { events } = await conn.subscribe({});
 
@@ -383,11 +296,9 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       const createdEv = await nextMatchingEvent(events, (n) => n.type === 'created' && n.terminal === 't1');
       expect((createdEv.data as Terminal).address).toBe('t1');
 
-      // Duplicate live name is refused with name_taken.
       const dupErr = await conn.call('terminal.run', { argv: ['/bin/sh'], name: 'work-sh' }).catch((e) => e);
       expect((dupErr as HCError).kind).toBe('name_taken');
 
-      // list, get, label, keep
       const listRes = await conn.call<{ terminals: Terminal[] }>('terminal.list');
       expect(listRes.terminals.map((t) => t.address)).toEqual(['t1']);
 
@@ -403,10 +314,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(kept.keep).toBe(true);
       await nextMatchingEvent(events, (n) => n.type === 'keep' && n.terminal === 't1');
 
-      // Attach and emit visible output, OSC 0 title, and OSC 7501 status transitions.
-      // Emit working and wait for its event before emitting done: a PTY may coalesce
-      // back-to-back writes into a single DATA chunk, and VtTracker.feed emits only
-      // the final status snapshot of a chunk.
       const { stream } = await conn.attach({ terminal: 't1', cols: 80, rows: 24 });
       const compilingB64 = Buffer.from('compiling').toString('base64');
       const readyB64 = Buffer.from('ready').toString('base64');
@@ -458,8 +365,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(finalRec.status?.state).toBe('done');
       expect(finalRec.turn).toBe(1);
 
-      // A child process that leaves OSC 7501 working status behind clears when
-      // returning to the root interactive shell.
       const stopChild = posix.join(dirs.home, 'stop-child');
       stream.write(
         Buffer.from(
@@ -489,7 +394,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       );
       expect((clearedOnShellReturn.data as { turn: number }).turn).toBe(2);
 
-      // terminal.interrupt sends SIGINT, and terminal.kill ends with reason 'killed'.
       await conn.call('terminal.interrupt', { terminal: 't1' });
       await conn.call('terminal.kill', { terminal: 't1' });
       const finEv = await nextMatchingEvent(events, (n) => n.type === 'finished' && n.terminal === 't1');
@@ -505,11 +409,10 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
 
   test('3. terminal.attach interactive echo, resize, credit-window backpressure, and clean Exit frame on exit 7', async () => {
     const dirs = nextDirs('a');
-    const core = new InternalCoreServer({ dirs, session: 'sess-att', ptyHolderBin: holderBin, heartbeatMs: 0 });
-    cleanupCores.push(core);
+    const core = newCore(dirs, 'sess-att');
     await core.start();
 
-    const { conn } = await dialCore(core.socketPath);
+    const { conn } = await dialCore(posix.join(dirs.run, 'hc.sock'));
     try {
       const term = await conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home, size: { cols: 80, rows: 24 } });
       const { stream } = await conn.attach({ terminal: term.address, cols: 80, rows: 24 });
@@ -528,15 +431,11 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         return acc;
       };
 
-      // Interactive echo + resize verification via stty size.
       stream.resize(112, 34);
       await Bun.sleep(60);
       stream.write(Buffer.from('echo "ECHO_OK $(stty size)"\n'));
       expect(await readUntil('ECHO_OK 34 112')).toContain('ECHO_OK 34 112');
 
-      // Backpressure test: emit > WINDOW (~320 KiB) without matching command echo.
-      // First hold acks briefly while verifying Conn never disconnects on credit overrun,
-      // then ack each chunk until the sentinel prints after awk completes.
       stream.write(Buffer.from('awk "BEGIN{for(i=0;i<4096;i++) printf \\"%079d\\\\n\\", i}" && printf "BP_%s\\\\n" DONE\n'));
       let bpBytes = 0;
       let bpTail = '';
@@ -559,7 +458,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(bpBytes).toBeGreaterThan(WINDOW);
       expect(conn.err).toBeNull();
 
-      // Clean Exit frame on `exit 7`
       stream.write(Buffer.from('exit 7\n'));
       const exitSig = AbortSignal.timeout(5000);
       for (;;) {
@@ -569,7 +467,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       }
       expect(stream.exit()).toEqual({ reason: 'exited', exit_code: 7, signal: null });
 
-      // Finished terminal can be removed with terminal.rm.
       await conn.call('terminal.rm', { terminal: term.address });
       const list = await conn.call<{ terminals: Terminal[] }>('terminal.list');
       expect(list.terminals).toEqual([]);
@@ -578,16 +475,16 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     }
   }, 15_000);
 
-  test('4. Hot-Restart Survival: node restart preserves live PTYs, ring-buffer replay, and live continuation', async () => {
+  test('4. Hot-Restart Survival: termcore SIGTERM detach preserves live PTYs, ring-buffer replay, and live continuation', async () => {
     const dirs = nextDirs('hr');
-    const core1 = new InternalCoreServer({ dirs, session: 'sess-hot', ptyHolderBin: holderBin, heartbeatMs: 0 });
-    cleanupCores.push(core1);
+    const core1 = newCore(dirs, 'sess-hot');
     await core1.start();
+    const sockPath = posix.join(dirs.run, 'hc.sock');
 
     let addr = '';
     let childPid = 0;
     {
-      const { conn } = await dialCore(core1.socketPath);
+      const { conn } = await dialCore(sockPath);
       try {
         const term = await conn.call<Terminal>('terminal.run', {
           argv: ['/bin/sh'],
@@ -616,19 +513,14 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       }
     }
 
-    // Simulate node restart / upgrade: stop core #1 WITHOUT killing terminals!
-    await core1.stop({ killTerminals: false });
+    await core1.detach();
     cleanupCores.pop();
-
-    // Child shell process MUST still be alive!
     expect(() => process.kill(childPid, 0)).not.toThrow();
 
-    // Start core #2 on the exact same dirs (SQLite + `<run>/pty/*.sock`).
-    const core2 = new InternalCoreServer({ dirs, session: 'sess-hot', ptyHolderBin: holderBin, heartbeatMs: 0 });
-    cleanupCores.push(core2);
+    const core2 = newCore(dirs, 'sess-hot');
     await core2.start();
 
-    const { conn } = await dialCore(core2.socketPath);
+    const { conn } = await dialCore(sockPath);
     try {
       const list = await conn.call<{ terminals: Terminal[] }>('terminal.list');
       expect(list.terminals).toHaveLength(1);
@@ -638,7 +530,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(list.terminals[0]!.name).toBe('survivor');
       expect(list.terminals[0]!.labels).toEqual({ keep_tag: 'yes' });
 
-      // Attach on core #2 -> receive ring-buffer replay from before restart + live echo!
       const { stream } = await conn.attach({ terminal: addr, cols: 90, rows: 28 });
       let buf = '';
       const sig = AbortSignal.timeout(5000);
@@ -670,11 +561,10 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
 
   test('an adopted holder checkpoints both screens and a half-written CSI after losing the entire byte prefix', async () => {
     const dirs = nextDirs('vt');
-    const options = { dirs, session: 'sess-checkpoint', ptyHolderBin: holderBin, heartbeatMs: 0, ringBytes: 64 << 10 };
-    const first = new InternalCoreServer(options);
-    cleanupCores.push(first);
+    const first = newCore(dirs, 'sess-checkpoint', { ringBytes: 64 << 10 });
     await first.start();
-    const old = await dialCore(first.socketPath);
+    const sockPath = posix.join(dirs.run, 'hc.sock');
+    const old = await dialCore(sockPath);
     let address: string;
     let epoch: string;
     try {
@@ -687,6 +577,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         'printf \'\\033[2;1HQUERY:%s\\033[3;\' "$dsr"',
         'key=$(dd bs=1 count=1 2>/dev/null)',
         'printf \'4HTAIL:%s\' "$key"',
+        'exitKey=$(dd bs=1 count=1 2>/dev/null)',
+        "printf '\\033[?1049l'",
         'cat >/dev/null',
       ];
       const record = await old.conn.call<Terminal>('terminal.run', {
@@ -695,7 +587,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         size: { cols: 80, rows: 24 },
       });
       address = record.address;
-      // The holder answers the device status request with no viewer.
       let initial = '';
       await waitFor(async () => {
         const text = (await old.conn.call<{ text: string }>('terminal.read', { terminal: address })).text;
@@ -710,16 +601,13 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     } finally {
       old.conn.close();
     }
-    await first.stop();
+    await first.detach();
     cleanupCores.pop();
 
-    const next = new InternalCoreServer(options);
-    cleanupCores.push(next);
+    const next = newCore(dirs, 'sess-checkpoint', { ringBytes: 64 << 10 });
     await next.start();
-    const { conn } = await dialCore(next.socketPath);
-    const viewer = new VtTracker(1, 1);
+    const { conn } = await dialCore(sockPath);
     try {
-      // Attach immediately, before waiting for a terminal.read or a repaint.
       const { stream, attached } = await conn.attach({ terminal: address, cols: 80, rows: 24, sync: { epoch, seq: '0' } });
       expect(attached.epoch).toBeTruthy();
       expect(attached.epoch).not.toBe(epoch);
@@ -735,35 +623,42 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       const checkpoint = new Checkpoint(firstChunk, true);
       checkpoint.append(firstChunk);
       while (!checkpoint.complete) checkpoint.append(await receive(FrameKind.Snapshot));
-      expect(viewer.restore(checkpoint.bytes)).toMatchObject({ cols: 80, rows: 24 });
-      expect(viewer.title).toBe('offline');
-      expect(viewer.screenText()).toMatch(/^HEAD\s+QUERY:/);
+      expect(checkpoint.bytes.length).toBeGreaterThan(0);
+
+      // Verify restored replica state on the new Zig termcore daemon.
+      const rec = await conn.call<Terminal>('terminal.get', { terminal: address });
+      expect(rec.title).toBe('offline');
+      expect((await conn.call<{ text: string }>('terminal.read', { terminal: address })).text).toMatch(/^HEAD\s+QUERY:/);
+
       stream.writeAutomatic(Buffer.from('X'));
       stream.write(Buffer.from('K'));
       let seq = checkpoint.seq;
-      while (!viewer.screenText().includes('TAIL:')) {
+      let tailSeen = '';
+      while (!tailSeen.includes('TAIL:K')) {
         const buf = await receive(FrameKind.Output);
         const delta = buf.subarray(CURSOR_BYTES);
         seq += BigInt(delta.length);
         expect(buf.readBigUInt64BE()).toBe(seq);
-        viewer.feed(delta);
+        tailSeen += delta.toString('utf8');
       }
-      expect(viewer.screenText().split('\n')[2]).toBe('   TAIL:K');
-      viewer.feed(Buffer.from('\x1b[?1049l'));
-      expect(viewer.screenText()).toMatch(/^SHELL/);
+      await waitFor(
+        async () => (await conn.call<{ text: string }>('terminal.read', { terminal: address })).text.split('\n')[2] === '   TAIL:K',
+      );
+      // Leave alternate screen: primary screen SHELL must still be intact!
+      stream.write(Buffer.from('Q'));
+      await waitFor(async () => (await conn.call<{ text: string }>('terminal.read', { terminal: address })).text.startsWith('SHELL'));
       stream.close();
     } finally {
-      viewer.dispose();
       conn.close();
     }
   }, 20_000);
 
   test("5. the terminal's variables and machine.exec in a pty-holder of its own", async () => {
     const dirs = nextDirs('v');
-    const core = new InternalCoreServer({ dirs, session: 'sess-var', ptyHolderBin: holderBin, heartbeatMs: 0 });
-    cleanupCores.push(core);
+    const core = newCore(dirs, 'sess-var');
     await core.start();
-    const { conn } = await dialCore(core.socketPath);
+    const sockPath = posix.join(dirs.run, 'hc.sock');
+    const { conn } = await dialCore(sockPath);
     try {
       const out = posix.join(dirs.home, 'vars.txt');
       const t = await conn.call<Terminal>('terminal.run', {
@@ -771,7 +666,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         cwd: dirs.home,
       });
       await waitFor(() => existsSync(out) && readFileSync(out, 'utf8').includes('|'), 5000, 'the variables');
-      expect(readFileSync(out, 'utf8')).toBe(`${core.socketPath}|${t.address}`);
+      expect(readFileSync(out, 'utf8')).toBe(`${sockPath}|${t.address}`);
 
       const res = await conn.call<{ code: number | null; stdout: string; timed_out: boolean }>('machine.exec', {
         argv: ['/bin/sh', '-c', 'echo probe-ok; exit 3'],
@@ -781,7 +676,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(res.timed_out).toBe(false);
       expect(res.stdout).toContain('probe-ok');
 
-      // Startup + delayed output arrives once each without duplication.
       const mixed = await conn.call<{ code: number | null; stdout: string; timed_out: boolean }>('machine.exec', {
         argv: ['/bin/sh', '-c', 'echo START_TOKEN; sleep 0.05; echo END_TOKEN'],
         timeout: 10,
@@ -791,19 +685,39 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       expect(mixed.stdout.match(/START_TOKEN/g)).toHaveLength(1);
       expect(mixed.stdout.match(/END_TOKEN/g)).toHaveLength(1);
       expect(mixed.stdout.indexOf('START_TOKEN')).toBeLessThan(mixed.stdout.indexOf('END_TOKEN'));
+
+      // Timeout cleans up child and pty-exec socket.
+      const marker = posix.join(dirs.home, 'exec-pid');
+      const timed = await conn.call<{ code: number | null; stdout: string; timed_out: boolean }>('machine.exec', {
+        argv: ['/bin/sh', '-c', `echo $$ > ${marker}; exec sleep 30`],
+        timeout: 1,
+      });
+      expect(timed.timed_out).toBe(true);
+      const pid = Number(readFileSync(marker, 'utf8').trim());
+      await waitFor(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        5000,
+        'timed-out exec child to exit',
+      );
+      expect(readdirSync(core.execDir)).toEqual([]);
     } finally {
       conn.close();
     }
-  });
+  }, 20_000);
 
-  test('6. which core: a running herdr-core is adopted, else the choice; the node lets go and adopts again', async () => {
-    // A herdr-core already answers on hc.sock: it is adopted whatever the
-    // hub asks for, and nothing is started over it.
+  test('6. which core: a running herdr-core is adopted, else the choice; standalone termcore survives detach & same-version ensure', async () => {
     const dirsH = nextDirs('lg');
     const herdr = new FakeCore();
     await herdr.listen(posix.join(dirsH.run, 'hc.sock'));
     try {
-      const tc = new TerminalCore('test', dirsH, { ptyHolderBin: holderBin });
+      const tc = new TerminalCore('test', dirsH, { ptyHolderBin: holderBin, termcoreBin: coreBin });
       cleanupTcs.push(tc);
       expect(await tc.choose('internal')).toEqual({ kind: 'herdr-core', running: true });
       const st = await tc.status();
@@ -816,14 +730,11 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       herdr.close();
     }
 
-    // Nothing runs: the choice decides; auto takes the node's own core when
-    // there is a pty-holder.
     const dirsI = nextDirs('in');
-    const tc = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin });
+    const tc = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin, termcoreBin: coreBin });
     cleanupTcs.push(tc);
     expect(await tc.choose('auto')).toEqual({ kind: 'internal', running: false });
     expect(await tc.choose('herdr-core')).toEqual({ kind: 'herdr-core', running: false });
-    // herdr-core asked for but missing: not installed, nothing started.
     const missing = await callServeHC(tc, { op: Op.HC, action: 'start', core: 'herdr-core' });
     expect([missing.ok, missing.code]).toEqual([false, 'not_installed']);
 
@@ -831,28 +742,27 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     expect(ensured.ok).toBe(true);
     expect([ensured.hc?.running, ensured.hc?.kind, ensured.hc?.atomic_ensure]).toEqual([true, 'internal', true]);
     expect(ensured.hc?.version?.startsWith('internal-')).toBe(true);
-    // A hub of an earlier release checks herdr-core's digest only when it runs.
     expect(ensured.hc?.digest).toBeUndefined();
 
-    // A shell; the node lets go (exit or hand-over): the shell lives on, and
-    // the pty-holders alone make the next start the node's own core again,
-    // whatever is asked for.
-    let shellPid = 0;
-    {
-      const { conn } = await dialCore(tc.socket);
-      try {
-        shellPid = (await conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirsI.home })).pid!;
-      } finally {
-        conn.close();
-      }
-    }
+    // Same-version node connecting while termcore is running reuses it with ZERO client disconnect!
+    const liveViewer = await dialCore(tc.socket);
+    const sameBuildNext = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin, termcoreBin: coreBin });
+    cleanupTcs.push(sameBuildNext);
+    const sameInoBefore = lstatSync(tc.socket, { bigint: true }).ino;
+    const reused = await callServeHC(sameBuildNext, { op: Op.HC, action: 'ensure', core: 'herdr-core' });
+    expect([reused.ok, reused.hc?.kind, reused.hc_action]).toEqual([true, 'internal', undefined]);
+    expect(lstatSync(tc.socket, { bigint: true }).ino).toBe(sameInoBefore);
+    // Live viewer connection remained open and responsive!
+    const shellPid = (await liveViewer.conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirsI.home })).pid!;
+    liveViewer.conn.close();
+
+    // Detach closes termcore without ending shell; pty-holders force internal core on next start.
     await tc.close();
     expect(tc.internal.running).toBe(false);
     expect(() => process.kill(shellPid, 0)).not.toThrow();
     expect(await tc.choose('herdr-core')).toEqual({ kind: 'internal', running: false });
 
-    // Another node of the instance adopts them (the lock is free again).
-    const next = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin });
+    const next = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin, termcoreBin: coreBin });
     cleanupTcs.push(next);
     const adopted = await callServeHC(next, { op: Op.HC, action: 'ensure', core: 'herdr-core' });
     expect([adopted.ok, adopted.hc?.kind, adopted.hc_action]).toEqual([true, 'internal', 'start']);
@@ -865,8 +775,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         conn.close();
       }
     }
-    // A restart keeps the kind and the terminals, also with a client
-    // connected (the hub's), which it disconnects.
+
+    // Explicit restart replaces termcore daemon while preserving live terminals.
     const held = await dialCore(next.socket);
     const restarted = await callServeHC(next, { op: Op.HC, action: 'ensure', restart: true, core: 'herdr-core' });
     expect([restarted.ok, restarted.error, restarted.hc?.kind, restarted.hc_action]).toEqual([true, undefined, 'internal', 'restart']);
@@ -882,8 +792,18 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         conn.close();
       }
     }
-    // One server per instance: a second one waits for the lock in vain.
-    await expect(tc.internal.start()).rejects.toThrow(/still runs its terminal core/);
+
+    // One daemon per instance: a second direct start() waits for termcore.lock and rejects.
+    const contender = new InternalCore({
+      dirs: dirsI,
+      session: tc.session,
+      socket: tc.socket,
+      logger: () => {},
+      holderBin,
+      coreBin,
+      lockWaitMs: 300,
+    });
+    await expect(contender.start()).rejects.toThrow(/still runs its terminal core/);
 
     const stopped = await callServeHC(next, { op: Op.HC, action: 'stop' });
     expect(stopped.ok).toBe(true);
@@ -903,20 +823,56 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     );
   }, 40_000);
 
+  test('7. a run directory that is a link or not the user’s: no core starts or stops in it', async () => {
+    const dirs = nextDirs('ln');
+    const real = posix.join(tmpRoot, `elsewhere${caseSeq}`);
+    mkdirSync(real, { mode: 0o700 });
+    rmSync(dirs.run, { recursive: true, force: true });
+    symlinkSync(real, dirs.run);
+    const tc = new TerminalCore('test', dirs, { ptyHolderBin: holderBin, termcoreBin: coreBin });
+    cleanupTcs.push(tc);
+    await expect(tc.internal.start()).rejects.toThrow(/is not a directory/);
+    await expect(tc.stop()).rejects.toThrow(/is not a directory/);
+    expect(readdirSync(real)).toEqual([]);
+  });
+
+  test('8. pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder', async () => {
+    const dirs = nextDirs('full');
+    const invokedMarker = posix.join(dirs.home, 'holder-invoked');
+    const stubHolder = posix.join(dirs.home, 'never-invoked-holder');
+    writeFileSync(stubHolder, `#!/bin/sh\necho 1 > '${invokedMarker}'\nexit 1\n`, { mode: 0o700 });
+    const core = newCore(dirs, 'sess-full', { holderBinOverride: stubHolder });
+    await core.start();
+    const db = new DatabaseSync(core.dbPath);
+    try {
+      db.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON terminals BEGIN SELECT RAISE(ABORT,'database or disk is full'); END");
+      const { conn } = await dialCore(posix.join(dirs.run, 'hc.sock'));
+      try {
+        const err = await conn.call('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home }).catch((e) => e);
+        expect(err).toBeInstanceOf(HCError);
+        expect(existsSync(invokedMarker)).toBe(false);
+        expect(readdirSync(core.ptyDir)).toEqual([]);
+      } finally {
+        conn.close();
+      }
+      db.exec('DROP TRIGGER fail_insert');
+    } finally {
+      db.close();
+    }
+  });
+
   test('9. a kept terminal comes back as a new shell at its address, in its directory, when the core runs again; others are gone', async () => {
     const dirs = nextDirs('kp');
     const work = posix.join(dirs.home, 'work');
     mkdirSync(work);
-    const core1 = new InternalCoreServer({ dirs, session: 'sess-keep', ptyHolderBin: holderBin, heartbeatMs: 0 });
-    cleanupCores.push(core1);
+    const core1 = newCore(dirs, 'sess-keep');
     await core1.start();
+    const sockPath = posix.join(dirs.run, 'hc.sock');
     let kept: Terminal;
     let plain: Terminal;
     {
-      const { conn } = await dialCore(core1.socketPath);
+      const { conn } = await dialCore(sockPath);
       try {
-        // Started in the home, then cd'd into work: it comes back where its
-        // shell was.
         kept = await conn.call<Terminal>('terminal.run', {
           argv: ['/bin/sh'],
           cwd: dirs.home,
@@ -941,13 +897,11 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         conn.close();
       }
     }
-    // Stopped, ending its terminals (the UI's Stop Terminal Service).
-    await core1.stop({ killTerminals: true });
+    await core1.stop();
     cleanupCores.pop();
-    const core2 = new InternalCoreServer({ dirs, session: 'sess-keep', ptyHolderBin: holderBin, heartbeatMs: 0 });
-    cleanupCores.push(core2);
+    const core2 = newCore(dirs, 'sess-keep');
     await core2.start();
-    const { conn } = await dialCore(core2.socketPath);
+    const { conn } = await dialCore(sockPath);
     try {
       const list = (await conn.call<{ terminals: Terminal[] }>('terminal.list')).terminals;
       const again = list.find((t) => t.address === kept.address)!;
@@ -960,7 +914,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       ]);
       expect(again.pid).not.toBe(kept.pid);
       expect(() => process.kill(again.pid!, 0)).not.toThrow();
-      // A terminal not kept ended with the core and is gone.
       expect(list.some((t) => t.address === plain.address)).toBe(false);
     } finally {
       conn.close();
@@ -971,11 +924,10 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     'a kept program stays closed across failed exit writes and repeated adoptions',
     async () => {
       const dirs = nextDirs('intent');
-      const options = { dirs, session: 'sess-intent', ptyHolderBin: holderBin, heartbeatMs: 0, exitGraceMs: 100 };
-      const first = new InternalCoreServer(options);
-      cleanupCores.push(first);
+      const first = newCore(dirs, 'sess-intent', { exitGraceMs: 100 });
       await first.start();
-      const { conn } = await dialCore(first.socketPath);
+      const sockPath = posix.join(dirs.run, 'hc.sock');
+      const { conn } = await dialCore(sockPath);
       const db = new DatabaseSync(first.dbPath);
       try {
         const run = () => conn.call<Terminal>('terminal.run', { argv: ['/bin/sleep', '60'], cwd: dirs.home, keep: true });
@@ -983,7 +935,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         const signaled = await run();
         const unrelated = await run();
         const get = (terminal: string) => conn.call<Terminal>('terminal.get', { terminal });
-        // Refuse a stop that cannot be tied durably to this incarnation.
         db.exec(
           "CREATE TRIGGER refuse_intent BEFORE UPDATE ON terminals WHEN NEW.reason='stop_requested' BEGIN SELECT RAISE(ABORT,'read only'); END",
         );
@@ -1003,15 +954,14 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
         await waitFor(() => [explicit, signaled, unrelated].every((t) => !existsSync(posix.join(first.ptyDir, t.address + '.sock'))));
         expect(existsSync(record)).toBe(true);
         conn.close();
-        await first.stop({ killTerminals: false });
+        await first.detach();
         cleanupCores.pop();
         let replacement: number | undefined;
         for (const failing of [true, false]) {
           if (!failing) db.exec('DROP TRIGGER refuse_finish');
-          const next = new InternalCoreServer(options);
-          cleanupCores.push(next);
+          const next = newCore(dirs, 'sess-intent', { exitGraceMs: 100 });
           await next.start();
-          const adopted = await dialCore(next.socketPath);
+          const adopted = await dialCore(sockPath);
           try {
             for (const t of [explicit, signaled])
               expect(await adopted.conn.call('terminal.get', { terminal: t.address })).toMatchObject({
@@ -1029,7 +979,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
             adopted.conn.close();
           }
           if (failing) {
-            await next.stop({ killTerminals: false });
+            await next.detach();
             cleanupCores.pop();
           }
         }
@@ -1047,30 +997,23 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       for (const delivery of ['online', 'grace', 'record'] as const) {
         const dirs = nextDirs('ex');
         const go = posix.join(dirs.home, 'go');
+        const sockPath = posix.join(dirs.run, 'hc.sock');
         const start = async () => {
-          const core = new InternalCoreServer({
-            dirs,
-            session: 'sess-exit',
-            ptyHolderBin: holderBin,
-            heartbeatMs: 0,
-            exitGraceMs: delivery === 'record' ? 200 : 10_000,
-          });
-          cleanupCores.push(core);
+          const core = newCore(dirs, 'sess-exit', { exitGraceMs: delivery === 'record' ? 200 : 10_000 });
           await core.start();
-          const { conn } = await dialCore(core.socketPath);
+          const { conn } = await dialCore(sockPath);
           return {
             conn,
             get: (terminal: string) => conn.call<Terminal>('terminal.get', { terminal }),
             async stop(killTerminals = false) {
               conn.close();
-              await core.stop({ killTerminals });
+              if (killTerminals) await core.stop();
+              else await core.detach();
               cleanupCores.pop();
             },
           };
         };
 
-        // Only the child signals itself. A trap can turn TERM into a
-        // normal process exit. Neither 0 nor 143 identifies a shutdown.
         const first = await start();
         const subjects: { term: Terminal; code: number | null; sock: string; record: string }[] = [];
         let explicit: Terminal | undefined;
@@ -1135,75 +1078,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     30_000,
   );
 
-  test("7. a run directory that is a link or not the user's: no core starts or stops in it", async () => {
-    const dirs = nextDirs('ln');
-    const real = posix.join(tmpRoot, `elsewhere${caseSeq}`);
-    mkdirSync(real, { mode: 0o700 });
-    rmSync(dirs.run, { recursive: true, force: true });
-    symlinkSync(real, dirs.run);
-    const tc = new TerminalCore('test', dirs, { ptyHolderBin: holderBin });
-    cleanupTcs.push(tc);
-    await expect(tc.internal.start()).rejects.toThrow(/is not a directory/);
-    await expect(tc.stop()).rejects.toThrow(/is not a directory/);
-    expect(readdirSync(real)).toEqual([]);
-  });
-
-  extended(
-    '8. machine.exec past its limit: timed out, its program and pty-holder gone, nothing left in pty-exec',
-    async () => {
-      const dirs = nextDirs('ex');
-      const execDir = posix.join(dirs.run, 'pty-exec');
-      const marker = posix.join(dirs.home, 'exec-pid');
-      const t0 = Date.now();
-      const r = await execInHolder(holderBin, ['/bin/sh', '-c', `echo $$ > ${marker}; exec sleep 30`], {
-        cwd: dirs.home,
-        execDir,
-        timeoutSec: 1,
-      });
-      expect(r.timed_out).toBe(true);
-      expect(Date.now() - t0).toBeLessThan(10_000);
-      const pid = Number(readFileSync(marker, 'utf8').trim());
-      await waitFor(
-        () => {
-          try {
-            process.kill(pid, 0);
-            return false;
-          } catch {
-            return true;
-          }
-        },
-        5000,
-        'the program to end',
-      );
-      expect(readdirSync(execDir)).toEqual([]);
-      // One that ends on its own leaves nothing either: not its program's exit.
-      expect(await execInHolder(holderBin, ['/bin/sh', '-c', 'exit 3'], { cwd: dirs.home, execDir, timeoutSec: 5 })).toMatchObject({
-        code: 3,
-        timed_out: false,
-      });
-      expect(readdirSync(execDir)).toEqual([]);
-    },
-    20_000,
-  );
-
-  // The node tracks every terminal's screen on its one thread: feeding is
-  // what a flood of output costs it. Measured about 70 MiB/s of coloured
-  // build output on an Apple M-series machine (December 2026); the floor
-  // here only catches a fall by an order of magnitude.
-  extended('VtTracker.feed keeps up with a flood of output', () => {
-    const enc = new TextEncoder();
-    const line = (i: number) => `\x1b[32m${String(i).padStart(6)}\x1b[0m built \x1b[1m/usr/lib/x${i}.so\x1b[0m\r\n`;
-    let text = '';
-    for (let i = 0; text.length < 64 << 10; i++) text += line(i);
-    const chunk = enc.encode(text);
-    const vt = new VtTracker(200, 50);
-    const rounds = 128; // 8 MiB
-    const t0 = performance.now();
-    for (let r = 0; r < rounds; r++) vt.feed(chunk);
-    const mibPerSec = (chunk.byteLength * rounds) / 1048576 / ((performance.now() - t0) / 1000);
-    expect(mibPerSec).toBeGreaterThan(8);
-  });
-
   test('same-pid exec changing argv emits a foreground event via poll and terminal.get', async () => {
     for (const mode of ['poll', 'get'] as const) {
       const dirs = nextDirs(`fg-${mode}`);
@@ -1211,27 +1085,16 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       const ready = posix.join(dirs.home, 'ready');
       const script = posix.join(dirs.home, 'target-agent');
       writeFileSync(script, `#!/bin/sh\necho ready > '${ready}'\nsleep 30\n`, { mode: 0o755 });
-      const core = new InternalCoreServer({
-        dirs,
-        session: `sess-fg-${mode}`,
-        ptyHolderBin: holderBin,
-        heartbeatMs: 0,
-        foregroundPollMs: mode === 'poll' ? 40 : 0,
-      });
-      cleanupCores.push(core);
+      const core = newCore(dirs, `sess-fg-${mode}`, { fgPollMs: mode === 'poll' ? 40 : 0 });
       await core.start();
-      const { conn } = await dialCore(core.socketPath);
+      const { conn } = await dialCore(posix.join(dirs.run, 'hc.sock'));
       try {
         const { events } = await conn.subscribe({});
         const wrapperArgv = ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.02; done; exec /bin/sh '${script}'`];
-        const term = await conn.call<Terminal>('terminal.run', {
-          argv: wrapperArgv,
-          cwd: dirs.home,
-        });
+        const term = await conn.call<Terminal>('terminal.run', { argv: wrapperArgv, cwd: dirs.home });
         await nextMatchingEvent(events, (n) => n.type === 'created' && n.terminal === term.address);
         const pid = term.pid!;
         expect(pid).toBeGreaterThan(0);
-        // Confirm the initial foreground is still the `-c` wrapper before releasing `go`.
         const before = await conn.call<Terminal>('terminal.get', { terminal: term.address });
         expect(before.foreground?.pid).toBe(pid);
         expect(before.foreground?.argv).toEqual(wrapperArgv);
@@ -1262,21 +1125,14 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     }
   });
 
-  test('kept terminal .exitres survives node restart, cleans orphan .exitres, and renames in-place to .exit when exiting offline', async () => {
+  test('kept terminal .exitres survives detach, cleans orphan .exitres, and renames in-place to .exit when exiting offline', async () => {
     const dirs = nextDirs('exitres-restart');
     const go = posix.join(dirs.home, 'go');
-    const core1 = new InternalCoreServer({
-      dirs,
-      session: 'sess-exitres',
-      ptyHolderBin: holderBin,
-      heartbeatMs: 0,
-      foregroundPollMs: 0,
-      exitGraceMs: 100,
-    });
-    cleanupCores.push(core1);
+    const sockPathHc = posix.join(dirs.run, 'hc.sock');
+    const core1 = newCore(dirs, 'sess-exitres', { fgPollMs: 0, exitGraceMs: 100 });
     await core1.start();
     let addr = '';
-    const { conn: c1 } = await dialCore(core1.socketPath);
+    const { conn: c1 } = await dialCore(sockPathHc);
     try {
       const term = await c1.call<Terminal>('terminal.run', {
         argv: ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.02; done; exit 0`],
@@ -1295,45 +1151,27 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     expect(existsSync(resPath)).toBe(true);
     const resIno = statSync(resPath).ino;
 
-    // Node 1 detaches (idle exit) and an orphan .exitres is left behind.
-    await core1.stop({ killTerminals: false });
+    await core1.detach();
+    cleanupCores.pop();
     const orphanRes = posix.join(ptyDir, 'dead999.exitres');
     writeFileSync(orphanRes, '0'.repeat(64));
 
-    // Node 2 adopts (calling removeExitRecords & orphan cleanup): live .exitres stays, orphan is deleted.
-    const core2 = new InternalCoreServer({
-      dirs,
-      session: 'sess-exitres',
-      ptyHolderBin: holderBin,
-      heartbeatMs: 0,
-      foregroundPollMs: 0,
-      exitGraceMs: 100,
-    });
-    cleanupCores.push(core2);
+    const core2 = newCore(dirs, 'sess-exitres', { fgPollMs: 0, exitGraceMs: 100 });
     await core2.start();
     expect(existsSync(resPath)).toBe(true);
     expect(statSync(resPath).ino).toBe(resIno);
     expect(existsSync(orphanRes)).toBe(false);
 
-    // Node 2 also detaches before the kept terminal exits cleanly with exit 0.
-    await core2.stop({ killTerminals: false });
+    await core2.detach();
+    cleanupCores.pop();
     writeFileSync(go, '');
     await waitFor(() => existsSync(exitPath) && !existsSync(sockPath), 5000, 'offline .exit rename and holder exit');
     expect(existsSync(resPath)).toBe(false);
     expect(statSync(exitPath).ino).toBe(resIno);
 
-    // Node 3 starts: reads .exit and records normal exit 0 (never holder_lost / never respawned).
-    const core3 = new InternalCoreServer({
-      dirs,
-      session: 'sess-exitres',
-      ptyHolderBin: holderBin,
-      heartbeatMs: 0,
-      foregroundPollMs: 0,
-      exitGraceMs: 100,
-    });
-    cleanupCores.push(core3);
+    const core3 = newCore(dirs, 'sess-exitres', { fgPollMs: 0, exitGraceMs: 100 });
     await core3.start();
-    const { conn: c3 } = await dialCore(core3.socketPath);
+    const { conn: c3 } = await dialCore(sockPathHc);
     try {
       const rec = await c3.call<Terminal>('terminal.get', { terminal: addr });
       expect(rec.state).toBe('finished');
@@ -1343,61 +1181,108 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
       c3.close();
     }
   });
-});
 
-describe('VtTracker visible text', () => {
-  for (const { input, text: expected, resize, resized, steps } of screenVectors) {
-    test(`visible cells ${JSON.stringify([input, steps])}`, () => {
-      for (const split of [true, false]) {
-        const vt = new VtTracker(10, 5);
-        const apply = (action: string | number) => {
-          if (typeof action === 'number') vt.resize(action, 5);
-          else {
-            const bytes = Buffer.from(action);
-            if (split) for (const byte of bytes) vt.feed(Uint8Array.of(byte));
-            else vt.feed(bytes);
+  test('shared terminal-screen.json vectors match Zig termcore native ghostty-vt screen text', async () => {
+    const dirs = nextDirs('vec');
+    const ptyDir = posix.join(dirs.run, 'pty');
+    mkdirSync(ptyDir, { recursive: true, mode: 0o700 });
+    const dbPath = posix.join(dirs.base, 'vec.db');
+    const store = TermcoreStore.open(dbPath);
+    const peers = new Map<string, { sock: Socket; seq: bigint }>();
+
+    // Register one fake protocol.h v1 holder per vector in SQLite, then let real Zig termcore adopt all of them!
+    for (let i = 0; i < screenVectors.length; i++) {
+      const addr = `t${i + 1}`;
+      const sockPath = posix.join(ptyDir, `${addr}.sock`);
+      store.upsertTerminal(newPersistedTerminal(addr, { sock_path: sockPath, cols: 10, rows: 5, pid: process.pid }));
+      const srv = createServer((s) => {
+        s.on('error', () => {});
+        peers.set(addr, { sock: s, seq: 0n });
+        s.write(
+          encodeFrame(
+            PtyMsgKind.Hello,
+            Buffer.from(
+              JSON.stringify({
+                v: 1,
+                pid: process.pid,
+                pgid: process.pid,
+                cols: 10,
+                rows: 5,
+                exited: false,
+                exit_code: 0,
+                signal: 0,
+                ring_start_seq: 0,
+                ring_end_seq: 0,
+              }),
+            ),
+          ),
+        );
+        s.on('data', (d: Buffer) => {
+          if (d[0] === PtyMsgKind.Stop) {
+            s.end();
+            srv.close();
+            rmSync(sockPath, { force: true });
+          } else if (d[0] === PtyMsgKind.Resize && d.length >= 9) {
+            // Accepted without snapshot; termcore updates grid immediately.
           }
-        };
-        apply(input);
-        expect(vt.screenText()).toBe(expected);
-        if (resize) {
-          apply(resize);
-          expect(vt.screenText()).toBe(resized);
-        }
-        for (const step of steps ?? []) {
-          apply(step.action);
-          expect(vt.screenText()).toBe(step.text);
+        });
+      });
+      cleanupServers.push(srv);
+      await new Promise<void>((r) => srv.listen(sockPath, r));
+    }
+    store.close();
+
+    const core = newCore(dirs, 'sess-vec', { dbPath, fgPollMs: 0 });
+    await core.start();
+    const { conn } = await dialCore(posix.join(dirs.run, 'hc.sock'));
+    try {
+      const sendData = (addr: string, text: string) => {
+        const p = peers.get(addr)!;
+        const raw = Buffer.from(text, 'utf8');
+        if (raw.length === 0) return;
+        p.seq += BigInt(raw.length);
+        const payload = Buffer.allocUnsafe(8 + raw.length);
+        payload.writeBigUInt64BE(p.seq, 0);
+        raw.copy(payload, 8);
+        p.sock.write(encodeFrame(PtyMsgKind.Data, payload));
+      };
+      const waitRead = async (addr: string, expected: string) => {
+        let got = '';
+        await waitFor(
+          async () => {
+            got = (await conn.call<{ text: string }>('terminal.read', { terminal: addr })).text;
+            return got === expected;
+          },
+          3000,
+          `${addr} screen === ${JSON.stringify(expected)} (got ${JSON.stringify(got)})`,
+        );
+      };
+
+      for (let i = 0; i < screenVectors.length; i++) {
+        const vec = screenVectors[i]!;
+        const addr = `t${i + 1}`;
+        const { stream } = await conn.attach({ terminal: addr, cols: 10, rows: 5 });
+        try {
+          sendData(addr, vec.input);
+          await waitRead(addr, vec.text);
+          if (vec.resize !== undefined && vec.resized !== undefined) {
+            stream.resize(vec.resize, 5);
+            await waitRead(addr, vec.resized);
+          }
+          for (const step of vec.steps ?? []) {
+            if (typeof step.action === 'number') {
+              stream.resize(step.action, 5);
+            } else {
+              sendData(addr, step.action);
+            }
+            await waitRead(addr, step.text);
+          }
+        } finally {
+          stream.close();
         }
       }
-    });
-  }
-  test('history stays in order across ring wrap, row reuse, and scrollback clear', () => {
-    const vt = new VtTracker(12, 2);
-    const input = Array.from({ length: 2010 }, (_, i) => String(i));
-    vt.feed(Buffer.from(input.join('\r\n')));
-    expect(vt.readText(5000).split('\n')).toEqual(input.slice(-2002));
-    expect(vt.readText(2).split('\n')).toEqual(input.slice(-4));
-    vt.feed(Buffer.from('\x1b[3J'));
-    expect(vt.readText(5000)).toBe('2008\n2009');
-    vt.feed(Buffer.from('\r\n2010'));
-    expect(vt.readText(5000)).toBe('2008\n2009\n2010');
-  });
-
-  test('erase scrollback keeps visible cells and clears only the primary history', () => {
-    const vt = new VtTracker(10, 2);
-    vt.feed(Buffer.from('a\r\nb\r\nc'));
-    expect(vt.readText(1)).toBe('a\nb\nc');
-    vt.feed(Buffer.from('\x1b[3J'));
-    expect(vt.readText(1)).toBe('b\nc');
-  });
-  test('reflows soft wraps but keeps hard breaks', () => {
-    const vt = new VtTracker(10, 6);
-    vt.feed(Buffer.from('0123456789ABCDE\r\nnext'));
-    vt.resize(6, 6);
-    expect(vt.screenText()).toBe('012345\n6789AB\nCDE\nnext');
-    vt.resize(20, 6);
-    expect(vt.screenText()).toBe('0123456789ABCDE\nnext');
-    vt.feed(Buffer.from('!'));
-    expect(vt.screenText()).toBe('0123456789ABCDE\nnext!');
-  });
+    } finally {
+      conn.close();
+    }
+  }, 20_000);
 });

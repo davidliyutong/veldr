@@ -125,7 +125,7 @@ const LEVEL_TONE: Record<ReturnType<typeof metricLevel>, Tone> = { ok: 'neutral'
  * terminals' holders, chat host): ending it ends terminals and agents too. */
 export function ownProcess(proc: Pick<ProcessInfo, 'name' | 'command'>): boolean {
   const text = `${proc.name} ${proc.command ?? ''}`;
-  return text.includes(APP_NAME) || /\bpty-holder\b/.test(text) || /\bherdr-core\b/.test(text);
+  return text.includes(APP_NAME) || /\bpty-holder\b/.test(text) || /\btermcore\b/.test(text) || /\bherdr-core\b/.test(text);
 }
 
 /** How many processes a question names before "and N more". */
