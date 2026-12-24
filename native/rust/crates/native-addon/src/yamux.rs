@@ -466,7 +466,10 @@ impl NativeYamuxStream {
 
 impl Drop for NativeYamuxStream {
     fn drop(&mut self) {
-        unregister_splice_handle(self.splice_handle);
+        let unclaimed = unregister_splice_handle(self.splice_handle);
+        if unclaimed && self.state.splicing.load(Ordering::Acquire) {
+            self.state.control.reset();
+        }
     }
 }
 

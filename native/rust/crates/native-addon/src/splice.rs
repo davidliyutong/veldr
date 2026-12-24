@@ -47,12 +47,12 @@ pub(crate) fn register_splice_handle(taker: SpliceTaker) -> u32 {
     }
 }
 
-pub(crate) fn unregister_splice_handle(id: u32) {
+pub(crate) fn unregister_splice_handle(id: u32) -> bool {
     if id == 0 {
-        return;
+        return false;
     }
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    map.remove(&id);
+    map.remove(&id).is_some()
 }
 
 fn take_splice_handle(id: u32) -> Option<SpliceTaker> {

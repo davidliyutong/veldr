@@ -551,21 +551,14 @@ impl NativeHublinkStream {
 
 impl Drop for NativeHublinkStream {
     fn drop(&mut self) {
-        unregister_splice_handle(self.splice_handle);
-        // If prepareSplice() was called and the handle was dropped without being
-        // consumed by spliceStreams(), cancel the active stream so it cannot leak.
-        if self.state.splice_cancel.is_cancelled() {
-            let still_held = self
-                .state
-                .stream
-                .try_lock()
-                .map(|g| g.is_some())
-                .unwrap_or(true);
-            if still_held {
-                self.state
-                    .control
-                    .cancel(CancelCode::Cancelled, "splice_abandoned");
-            }
+        let unclaimed = unregister_splice_handle(self.splice_handle);
+        // If prepareSplice() was called and the handle was dropped before
+        // spliceStreams() claimed it from the registry, cancel the stream so it
+        // cannot leak (if claimed, spliceStreams() owns its lifecycle).
+        if unclaimed && self.state.splice_cancel.is_cancelled() {
+            self.state
+                .control
+                .cancel(CancelCode::Cancelled, "splice_abandoned");
         }
     }
 }

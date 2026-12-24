@@ -375,11 +375,11 @@ impl NativeQuicStream {
 
 impl Drop for NativeQuicStream {
     fn drop(&mut self) {
-        unregister_splice_handle(self.splice_handle);
-        // If JS called prepareSplice() and dropped the handle without handing it
-        // to spliceStreams() or calling reset(), abort cleanly with RESET_STREAM /
-        // STOP_SENDING instead of letting quinn's SendStream::drop send a clean FIN.
-        if self.state.splicing.load(Ordering::Acquire) {
+        let unclaimed = unregister_splice_handle(self.splice_handle);
+        // If JS called prepareSplice() and dropped the handle before
+        // spliceStreams() claimed it from the registry, abort cleanly with
+        // RESET_STREAM / STOP_SENDING instead of letting quinn send a clean FIN.
+        if unclaimed && self.state.splicing.load(Ordering::Acquire) {
             let code = self.state.reset_code.load(Ordering::Acquire);
             if let Ok(mut guard) = self.state.send.try_lock() {
                 if let Some(mut send) = guard.take() {

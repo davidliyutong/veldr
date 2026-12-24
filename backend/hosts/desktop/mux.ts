@@ -208,14 +208,17 @@ function makeNativeStdioMux(
         const batch = pendingBatches.shift()!;
         if (batch.outboundWire.length > 0 && !closed) {
           let backpressured = false;
+          let writeFailed = false;
           for (const wire of batch.outboundWire) {
             try {
               if (!writable.write(wire)) backpressured = true;
             } catch (err) {
+              writeFailed = true;
               closeWith(err instanceof Error ? err.message : String(err));
               break;
             }
           }
+          if (writeFailed) continue;
           if (!closed && backpressured && writableOpen) {
             writableOpen = false;
             const pausedBatch = native.setWritable(false);
@@ -268,22 +271,21 @@ function makeNativeStdioMux(
 
         if (batch.closedReason !== undefined) {
           closed = true;
-          streams.clear();
-          notifyDisconnect();
         }
       }
     } finally {
       applyingBatch = false;
+      if (closed) {
+        streams.clear();
+        notifyDisconnect();
+      }
     }
   };
 
   const closeWith = (reason: string) => {
     if (closed) return;
     closed = true;
-    const batch = native.onTransportClosed(reason);
-    applyBatch(batch);
-    streams.clear();
-    notifyDisconnect();
+    applyBatch(native.onTransportClosed(reason));
   };
 
   readable.on('data', (chunk: Buffer | Uint8Array | string) => {
@@ -317,10 +319,7 @@ function makeNativeStdioMux(
     close(reason = 'closed'): void {
       if (closed) return;
       closed = true;
-      const batch = native.close(reason);
-      applyBatch(batch);
-      streams.clear();
-      notifyDisconnect();
+      applyBatch(native.close(reason));
     },
   };
 }

@@ -677,6 +677,68 @@ describe('channels of the app over stdio mux', () => {
     parent.close();
     child.close();
   });
+
+  test('re-entrant mux.close() and throwing writable.write() cancel open sibling streams', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+
+    // 1. Re-entrant mux.close() inside onMessage cancels all open sibling streams.
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    let childDisconnected = false;
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      { onDisconnect: () => (childDisconnected = true) },
+      {
+        onStream(s) {
+          s.trySend(Buffer.from('trigger'));
+        },
+      },
+    );
+    let parentDisconnected = false;
+    const parent = createStdioMux('initiator', fromChild, toChild, { onDisconnect: () => (parentDisconnected = true) }, {});
+    const s1 = parent.openStream({ kind: 'request', payload: Buffer.from('a') });
+    const s2 = parent.openStream({ kind: 'request', payload: Buffer.from('b') });
+    const cancelled: string[] = [];
+    const bothCancelled = Promise.withResolvers<void>();
+    const markCancelled = (label: string) => {
+      cancelled.push(label);
+      if (cancelled.length === 2) bothCancelled.resolve();
+    };
+    s1.onCancel(() => markCancelled('s1'));
+    s2.onCancel(() => markCancelled('s2'));
+    s1.onMessage(() => {
+      // Synchronously close the mux while inside applyBatch().
+      parent.close('reentrant_close');
+    });
+    await bothCancelled.promise;
+    expect(cancelled.sort()).toEqual(['s1', 's2']);
+    expect(parentDisconnected).toBe(true);
+    child.close();
+    expect(childDisconnected).toBe(true);
+
+    // 2. Synchronous throw from writable.write() inside applyBatch cancels open streams.
+    const badReadable = new PassThrough();
+    const badWritable = new PassThrough();
+    let shouldThrow = false;
+    const origWrite = badWritable.write.bind(badWritable);
+    badWritable.write = ((...args: Parameters<typeof origWrite>) => {
+      if (shouldThrow) throw new Error('broken_pipe');
+      return origWrite(...args);
+    }) as typeof badWritable.write;
+
+    let brokenDisconnected = false;
+    const brokenMux = createStdioMux('initiator', badReadable, badWritable, { onDisconnect: () => (brokenDisconnected = true) }, {});
+    const openSibling = brokenMux.openStream({ kind: 'request', payload: Buffer.from('sib') });
+    const siblingCancelled = Promise.withResolvers<string>();
+    openSibling.onCancel((_code, reason) => siblingCancelled.resolve(reason));
+    shouldThrow = true;
+    // Trigger outbound write inside applyBatch(); synchronous throw must cancel sibling.
+    openSibling.trySend(Buffer.from('boom'));
+    expect(await siblingCancelled.promise).toContain('broken_pipe');
+    expect(brokenDisconnected).toBe(true);
+  });
 });
 
 describe('start', () => {
