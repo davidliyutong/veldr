@@ -90,7 +90,7 @@ export function aiPlugin(options: AiOptions = {}) {
     const o = { offline: ctx.host.offline, runtimeDir: ctx.host.aiRuntimeDir, seedDirs: ctx.host.seedDirs, ...options };
     const registry = ctx.required(registryToken);
     const deps = ctx.required(resolver);
-    const store = o.store ?? new WorkerAiStore(aiHubDBFile(ctx.settings.path), ctx.logger);
+    const store = o.store ?? new WorkerAiStore(aiHubDBFile(ctx.settings.path), ctx.logger, false, { pool: ctx.host.stateWorkerPool });
     const limits: AiLimits = {
       ...DEFAULT_AI_LIMITS,
       ...o.limits,

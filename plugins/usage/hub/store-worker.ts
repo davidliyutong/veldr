@@ -1,11 +1,10 @@
-import { hubWorker } from '../../../backend/plugin-api/worker.ts';
-import { StateWorker } from '../../../backend/plugin-api/worker.ts';
+import { hubWorker, StateWorker, type StateWorkerClient, type StateWorkerPool } from '../../../backend/plugin-api/worker.ts';
 import type { Logger } from '../../../backend/plugin-api/log.ts';
 import type { Kept } from './history.ts';
 import type { UsageWorkerData, operations } from './state-worker.ts';
 import type { HistoryRecords, UsageStore } from './store.ts';
 
-type Worker = StateWorker<ReturnType<typeof operations>>;
+type Worker = StateWorkerClient<ReturnType<typeof operations>>;
 
 /** Hub-side access to usage history and retained cost reports. */
 export class WorkerStore implements UsageStore {
@@ -13,10 +12,15 @@ export class WorkerStore implements UsageStore {
   readonly file: string;
   private readonly log: Logger;
 
-  constructor(file: string, log: Logger) {
+  constructor(file: string, log: Logger, pool?: StateWorkerPool) {
     this.file = file;
     this.log = log;
-    if (file) this.worker = new StateWorker(() => hubWorker<UsageWorkerData>({ kind: 'usage', path: file }), log);
+    if (file) {
+      const data: UsageWorkerData = { kind: 'usage', path: file };
+      this.worker = pool?.ownsDomain(file)
+        ? pool.open<ReturnType<typeof operations>>(data, { name: 'usage', onLog: log })
+        : new StateWorker(() => hubWorker<UsageWorkerData>(data), log);
+    }
   }
 
   private async use<T>(f: (worker: Worker, signal: AbortSignal) => Promise<T>): Promise<T | undefined> {

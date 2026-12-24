@@ -13,5 +13,6 @@ export function operations({ options }: AccessLogWorkerData) {
     add: (_signal: AbortSignal, ...args: Parameters<AccessLog['add']>) => log.add(...args),
     list: (_signal: AbortSignal) => log.list(),
     close: (_signal: AbortSignal) => log.close(),
+    dispose: () => log.close(),
   };
 }

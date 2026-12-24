@@ -5,6 +5,7 @@ import { sdk } from './workbench-sdk.ts';
 import { importModule } from '#shared/plugins/loader.ts';
 import { workerData } from 'node:worker_threads';
 import { serveStateWorker, stateLog } from '#shared/lib/state-worker.ts';
+import { serveStateWorkerPool } from '#shared/lib/state-worker-pool.ts';
 import { tidyHubDBs } from '#shared/store/hubdb.ts';
 import { forgetStored } from '#kernel/plugins/machines.ts';
 import { machineEntries } from './machine-state.ts';
@@ -26,7 +27,12 @@ export const maintenance = {
 };
 
 const data = workerData as
-  PluginWorkerData | { kind: 'maintenance' } | { kind: 'package'; bytes: Uint8Array; integrity: string; config: unknown };
-if (data.kind === 'package') {
+  | PluginWorkerData
+  | { kind: 'pool' }
+  | { kind: 'maintenance' }
+  | { kind: 'package'; bytes: Uint8Array; integrity: string; config: unknown };
+if (data.kind === 'pool') {
+  serveStateWorkerPool((slotData) => pluginOperations(slotData as PluginWorkerData));
+} else if (data.kind === 'package') {
   void importModule(data.bytes, data.integrity, sdk).then(({ operations }) => serveStateWorker(operations(data.config)));
 } else serveStateWorker(data.kind === 'maintenance' ? maintenance : pluginOperations(data));

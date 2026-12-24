@@ -1,8 +1,7 @@
 // Hub-side worker proxy for AI usage statistics and review cache persistence,
 // offloading synchronous node:sqlite statements onto a dedicated thread.
 import { Fail } from '../../../backend/plugin-api/errors.ts';
-import { hubWorker } from '../../../backend/plugin-api/worker.ts';
-import { StateWorker } from '../../../backend/plugin-api/worker.ts';
+import { hubWorker, StateWorker, type StateWorkerClient, type StateWorkerPool } from '../../../backend/plugin-api/worker.ts';
 import type { Logger } from '../../../backend/plugin-api/log.ts';
 import type { ClearCacheRequest, UsageRange } from '../protocol.ts';
 import type { AiWorkerData, operations } from './state-worker.ts';
@@ -22,13 +21,15 @@ import {
   type UsageSummary,
 } from './store.ts';
 
-type Worker = StateWorker<ReturnType<typeof operations>>;
+type Worker = StateWorkerClient<ReturnType<typeof operations>>;
 
 export interface WorkerAiStoreOptions {
   /** Override per-request worker timeout in ms (default 15_000; tests). */
   timeoutMs?: number;
   /** Override StateWorker instance (tests). */
   worker?: Worker;
+  /** Shared hub-db state worker pool. */
+  pool?: StateWorkerPool;
 }
 
 const DEFAULT_WORKER_TIMEOUT_MS = 15_000;
@@ -47,8 +48,12 @@ export class WorkerAiStore implements AiPersistence {
     this.readOnly = readOnly;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
     if (opts.worker) this.worker = opts.worker;
-    else if (file) this.worker = new StateWorker(() => hubWorker<AiWorkerData>({ kind: 'ai', path: file, readOnly }), log);
-    else this.fallback = new MemoryAiStore({ readOnly });
+    else if (file) {
+      const data: AiWorkerData = { kind: 'ai', path: file, readOnly };
+      this.worker = opts.pool?.ownsDomain(file)
+        ? opts.pool.open<ReturnType<typeof operations>>(data, { name: 'ai', onLog: log })
+        : new StateWorker(() => hubWorker<AiWorkerData>(data), log);
+    } else this.fallback = new MemoryAiStore({ readOnly });
   }
 
   private async use<T>(f: (worker: Worker, signal: AbortSignal) => Promise<T>, fallbackValue: T): Promise<T> {

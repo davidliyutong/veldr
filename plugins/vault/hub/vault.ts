@@ -183,7 +183,12 @@ export class Vault {
   }
 
   accessLog(): WorkerAccessLog {
-    this.#alog ??= new WorkerAccessLog({ db: hubDBBeside(this.path()), logger: this.ctx.logger, ...this.o.accessLog });
+    this.#alog ??= new WorkerAccessLog({
+      db: hubDBBeside(this.path()),
+      logger: this.ctx.logger,
+      pool: this.ctx.host.stateWorkerPool,
+      ...this.o.accessLog,
+    });
     return this.#alog;
   }
 

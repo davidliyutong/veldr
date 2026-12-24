@@ -147,6 +147,7 @@ export class Store {
   private readonly log: (line: string) => void;
   private newerTold = false;
   private saved?: ReturnType<typeof historyRows>;
+  private closed = false;
 
   constructor(file: string, log: (line: string) => void) {
     this.file = file;
@@ -157,7 +158,7 @@ export class Store {
    * may be written; undefined when it cannot be opened (logged) or for a
    * hub without a database. */
   use<T>(fn: (db: DB, writable: boolean) => T): T | undefined {
-    if (!this.file) return undefined;
+    if (!this.file || this.closed) return undefined;
     let db: DB | undefined;
     try {
       const feature = openSharedFeature(this.file, FEATURE, MIGRATIONS);
@@ -314,5 +315,10 @@ export class Store {
     this.use((db, writable) => {
       if (writable) db.run('DELETE FROM usage_machine_costs WHERE machine = ?', machine);
     });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.saved = undefined;
   }
 }
