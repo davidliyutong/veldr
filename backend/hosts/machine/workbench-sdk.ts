@@ -12,16 +12,17 @@ import * as module9 from '../../shared/lib/wait.ts';
 import * as module10 from '../../shared/vendor/zod.ts';
 import * as module11 from '../../machine/feature.ts';
 import * as module12 from '../../machine/guard.ts';
-import * as module13 from '../../machine/programs.ts';
-import * as module14 from '../../machine/sys/file-identity.ts';
-import * as module15 from '../../machine/sys/file-stamp.ts';
-import * as module16 from '../../machine/sys/fs.ts';
-import * as module17 from '../../machine/sys/ignore.ts';
-import * as module18 from '../../machine/sys/proc.ts';
-import * as module19 from '../../machine/sys/project.ts';
-import * as module20 from '../../machine/taskSlots.ts';
-import * as module21 from '../../shared/vendor/execa.ts';
-import * as module22 from '../../shared/vendor/re2.ts';
+import * as module13 from '../../machine/io.ts';
+import * as module14 from '../../machine/programs.ts';
+import * as module15 from '../../machine/sys/file-identity.ts';
+import * as module16 from '../../machine/sys/file-stamp.ts';
+import * as module17 from '../../machine/sys/fs.ts';
+import * as module18 from '../../machine/sys/ignore.ts';
+import * as module19 from '../../machine/sys/proc.ts';
+import * as module20 from '../../machine/sys/project.ts';
+import * as module21 from '../../machine/taskSlots.ts';
+import * as module22 from '../../shared/vendor/execa.ts';
+import * as module23 from '../../shared/vendor/re2.ts';
 export const sdk: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   ['plugin-api/schema', module0],
   ['shared/contracts/errors', module1],
@@ -36,14 +37,15 @@ export const sdk: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   ['shared/vendor/zod', module10],
   ['machine/feature', module11],
   ['machine/guard', module12],
-  ['machine/programs', module13],
-  ['machine/sys/file-identity', module14],
-  ['machine/sys/file-stamp', module15],
-  ['machine/sys/fs', module16],
-  ['machine/sys/ignore', module17],
-  ['machine/sys/proc', module18],
-  ['machine/sys/project', module19],
-  ['machine/taskSlots', module20],
-  ['shared/vendor/execa', module21],
-  ['shared/vendor/re2', module22],
+  ['machine/io', module13],
+  ['machine/programs', module14],
+  ['machine/sys/file-identity', module15],
+  ['machine/sys/file-stamp', module16],
+  ['machine/sys/fs', module17],
+  ['machine/sys/ignore', module18],
+  ['machine/sys/proc', module19],
+  ['machine/sys/project', module20],
+  ['machine/taskSlots', module21],
+  ['shared/vendor/execa', module22],
+  ['shared/vendor/re2', module23],
 ]);

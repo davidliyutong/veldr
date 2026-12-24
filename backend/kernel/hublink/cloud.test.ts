@@ -1581,6 +1581,13 @@ describe('Cloud QR pairing lifecycle', () => {
           rtcStartFusedClient: async () => ({}),
           rtcStartFusedServer: async () => ({}),
           spliceStreams: () => ({}),
+          sysOpenNoLinks: () => ({ fd: 0, refusedEverywhere: true }),
+          NativeDirReader: class {},
+          NativeDirPool: class {},
+          ioWalkDir: async () => ({}),
+          ioMeasureDiskUsage: async () => ({}),
+          NativeDirWatch: class {},
+          NativeSqliteReader: class {},
         };
       },
     });

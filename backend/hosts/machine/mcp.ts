@@ -12,6 +12,7 @@
 import { parseArgs } from 'node:util';
 import { HUB_BIN, validInstance } from '#shared/lib/brand.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { parentOf } from '#machine/sys/proc.ts';
 import { dialMcpSocket } from '#machine/mcp.ts';
 import { mcpSocketPath } from '../../../plugins/vault/machine/link.ts';
@@ -62,5 +63,6 @@ export async function mcpCommand(argv0: string, argv: string[]): Promise<number>
       return 1;
     }
   }
+  await preloadNativeAddon({ instance }).catch(() => {});
   return runMcp(serveMcp, { dial: dialMcpSocket(path), client: parentName(), terminal: process.env.HC_TERMINAL_ID ?? '' });
 }

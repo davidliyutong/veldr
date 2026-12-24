@@ -59,10 +59,10 @@ case "$target" in
           continue
         fi
         case "$arg" in
-          -arch | -isysroot | -syslibroot)
+          -arch | -isysroot | -syslibroot | -target)
             skip_next=1
             ;;
-          -dynamiclib | -nodefaultlibs | -m64 | -mmacosx-version-min=* | -liconv | -lSystem | -lc | -lm | -Wl)
+          --target=* | -dynamiclib | -nodefaultlibs | -m64 | -mmacosx-version-min=* | -liconv | -lSystem | -lc | -lm | -Wl)
             ;;
           -Wl,-macosx_version_min,* | -Wl,-syslibroot,*)
             ;;
@@ -86,10 +86,10 @@ case "$target" in
         continue
       fi
       case "$arg" in
-        -arch | -isysroot | -syslibroot)
+        -arch | -isysroot | -syslibroot | -target)
           skip_next=1
           ;;
-        -mmacosx-version-min=* | -m64 | -Wl,-macosx_version_min,* | -Wl,-syslibroot,* | -liconv | -Wl)
+        --target=* | -mmacosx-version-min=* | -m64 | -Wl,-macosx_version_min,* | -Wl,-syslibroot,* | -liconv | -Wl)
           ;;
         *)
           args+=("$arg")
@@ -115,7 +115,10 @@ case "$target" in
         continue
       fi
       case "$arg" in
-        -lnode | -Wl,-lnode | -l:libnode.dll | -l:libnode.dll.a | -Wl,-Bdynamic | -Wl,--disable-auto-image-base | -nodefaultlibs | -l:libpthread.a | -lmsvcrt | -lgcc | -lmingwex | -lmingw32)
+        -target)
+          skip_next=1
+          ;;
+        --target=* | -lnode | -Wl,-lnode | -l:libnode.dll | -l:libnode.dll.a | -Wl,-Bdynamic | -Wl,--disable-auto-image-base | -nodefaultlibs | -l:libpthread.a | -lmsvcrt | -lgcc | -lmingwex | -lmingw32)
           ;;
         -lgcc_eh)
           # Zig ships LLVM libunwind (with Windows SEH _GCC_specific_handler)
@@ -151,7 +154,23 @@ case "$target" in
     exec "$zig" cc "${args[@]}" "${extra[@]}"
     ;;
   *)
-    args+=("$@")
+    skip_next=0
+    for arg in "$@"; do
+      if ((skip_next)); then
+        skip_next=0
+        continue
+      fi
+      case "$arg" in
+        -target)
+          skip_next=1
+          ;;
+        --target=*)
+          ;;
+        *)
+          args+=("$arg")
+          ;;
+      esac
+    done
     ;;
 esac
 

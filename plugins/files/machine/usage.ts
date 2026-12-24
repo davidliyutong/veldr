@@ -29,6 +29,7 @@ import { lstat } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Pending } from '../../../backend/shared/lib/wait.ts';
 import { errCode } from '../../../backend/machine/guard.ts';
+import { measureDiskUsage } from '../../../backend/machine/io.ts';
 import { closeFolder, DirNames, openFolder, type Folder } from '../../../backend/machine/sys/dirnames.ts';
 import type { Usage, UsageItem } from '../protocol.ts';
 
@@ -81,11 +82,39 @@ function itemOf(p: string, st: Stats): UsageItem {
 /** What paths hold, themselves included (protocol.ts usage). */
 export async function measure(o: UsageOptions): Promise<Usage> {
   const pending = o.pending ?? new Pending();
+  const max = Math.max(1, o.maxEntries ?? USAGE_MAX_ENTRIES);
+  const timeoutMs = o.timeoutMs ?? USAGE_TIMEOUT_MS;
+  if (!o.lstat && !o.opendir) {
+    const req = measureDiskUsage({ paths: [...o.paths], maxEntries: max, timeoutMs, signal: o.signal });
+    void pending.track(req);
+    const res = await req;
+    const items: UsageItem[] = res.items.map((it) => ({
+      path: it.path,
+      exists: it.exists,
+      ...(it.isDir ? { is_dir: true } : {}),
+      ...(it.isLink ? { is_link: true } : {}),
+      size: it.size,
+      mtime: it.mtime,
+      ...(it.mode !== undefined ? { mode: it.mode } : {}),
+      ...(it.error !== undefined ? { error: it.error } : {}),
+    }));
+    return {
+      items,
+      files: res.files,
+      dirs: res.dirs,
+      links: res.links,
+      others: res.others,
+      size: res.size,
+      disk: res.disk,
+      skipped: res.skipped,
+      unreadable: res.unreadable,
+      ...(res.partial !== undefined ? { partial: res.partial } : {}),
+    };
+  }
   const ls = o.lstat ?? ((p: string) => lstat(p));
   let reader: DirNames | undefined;
   const opendir = o.opendir ?? ((p: string) => (reader ??= new DirNames()).open(p));
-  const max = Math.max(1, o.maxEntries ?? USAGE_MAX_ENTRIES);
-  const timeout = AbortSignal.timeout(o.timeoutMs ?? USAGE_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const stop = AbortSignal.any([o.signal, timeout]);
   const u: Usage = { items: [], files: 0, dirs: 0, links: 0, others: 0, size: 0, disk: 0, skipped: 0, unreadable: 0 };
   /** Folders counted, and files with several links whose bytes are. */

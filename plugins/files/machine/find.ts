@@ -20,6 +20,7 @@
 // return, for the walks' bound (machine.ts) to include them.
 import { Stopped } from '../../../backend/machine/sys/ignore.ts';
 import { walkCalls, walkProject } from '../../../backend/machine/sys/project.ts';
+import { walkDir } from '../../../backend/machine/io.ts';
 import type { Stats } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { posix } from 'node:path';
@@ -186,50 +187,97 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
   const matchPath = q.includes('/');
   const firstSeg = q.split('/')[0] ?? '';
   const allowHidden = o.hidden ?? (!isNameMode && (q.startsWith('.') || q.includes('/.')));
-  const isExcluded = isNameMode ? compileExclude(o.exclude ?? DEFAULT_EXCLUDE) : o.exclude ? compileExclude(o.exclude) : () => false;
   const hits: Array<{ match: FindMatch; score: number }> = [];
   let truncated = false;
-  const result = await walkProject({
-    dir: o.dir,
-    calls: w,
-    pending,
-    ignore: !isNameMode,
-    maxEntries: maxVisited,
-    opendir: o.opendir,
-    initial: null,
-    defer: (name) => isNameMode && DEFERRED_DIRS.has(name),
-    accept({ name, directory }) {
-      if (!isNameMode && directory && DEFAULT_SKIP.has(name) && firstSeg !== name.toLowerCase()) return false;
-      if (name.startsWith('.') && !allowHidden && (isNameMode || name !== '.env.example')) return false;
-      return !isExcluded(name);
-    },
-    visit({ name, rel, directory: entIsDir }) {
-      const abs = posix.join(o.dir, rel);
+  if (!o.stat && !o.lstat && !o.opendir) {
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const skipDirs = !isNameMode ? [...DEFAULT_SKIP].filter((name) => firstSeg !== name.toLowerCase()) : [];
+    const deferDirs = isNameMode ? [...DEFERRED_DIRS] : [];
+    const excludeGlobs = isNameMode ? [...(o.exclude ?? DEFAULT_EXCLUDE)] : o.exclude ? [...o.exclude] : [];
+    const allowNames = !isNameMode ? ['.env.example'] : [];
+    const req = walkDir({
+      dir: o.dir,
+      mode: 'bfs',
+      respectGitignore: !isNameMode,
+      includeHidden: allowHidden,
+      allowNames,
+      skipDirs,
+      deferDirs,
+      excludeGlobs,
+      maxEntries: maxVisited,
+      timeoutMs: remainingMs,
+      signal: stop,
+    });
+    void pending.track(req);
+    const walked = await req;
+    if (walked.truncated) truncated = true;
+    for (const ent of walked.entries) {
       const score = regex
-        ? scoreRegex(rel, name, regex, matchPath)
+        ? scoreRegex(ent.rel, ent.name, regex, matchPath)
         : isNameMode
-          ? scoreName(rel, name, q, matchPath)
-          : scoreMatch(rel, name, q);
+          ? scoreName(ent.rel, ent.name, q, matchPath)
+          : scoreMatch(ent.rel, ent.name, q);
       if (score >= 0) {
         hits.push({
           score,
           match: {
-            path: abs,
-            rel,
-            name,
-            ...(entIsDir ? { is_dir: true } : {}),
+            path: posix.join(o.dir, ent.rel),
+            rel: ent.rel,
+            name: ent.name,
+            ...(ent.isDir ? { is_dir: true } : {}),
           },
         });
         if (hits.length >= MAX_HITS) {
           truncated = true;
-          return false;
+          break;
         }
       }
+      if (!q && hits.length >= limit * 2) break;
+    }
+  } else {
+    const isExcluded = isNameMode ? compileExclude(o.exclude ?? DEFAULT_EXCLUDE) : o.exclude ? compileExclude(o.exclude) : () => false;
+    const result = await walkProject({
+      dir: o.dir,
+      calls: w,
+      pending,
+      ignore: !isNameMode,
+      maxEntries: maxVisited,
+      opendir: o.opendir,
+      initial: null,
+      defer: (name) => isNameMode && DEFERRED_DIRS.has(name),
+      accept({ name, directory }) {
+        if (!isNameMode && directory && DEFAULT_SKIP.has(name) && firstSeg !== name.toLowerCase()) return false;
+        if (name.startsWith('.') && !allowHidden && (isNameMode || name !== '.env.example')) return false;
+        return !isExcluded(name);
+      },
+      visit({ name, rel, directory: entIsDir }) {
+        const abs = posix.join(o.dir, rel);
+        const score = regex
+          ? scoreRegex(rel, name, regex, matchPath)
+          : isNameMode
+            ? scoreName(rel, name, q, matchPath)
+            : scoreMatch(rel, name, q);
+        if (score >= 0) {
+          hits.push({
+            score,
+            match: {
+              path: abs,
+              rel,
+              name,
+              ...(entIsDir ? { is_dir: true } : {}),
+            },
+          });
+          if (hits.length >= MAX_HITS) {
+            truncated = true;
+            return false;
+          }
+        }
 
-      return !!q || hits.length < limit * 2;
-    },
-  });
-  if (result !== 'done') truncated = true;
+        return !!q || hits.length < limit * 2;
+      },
+    });
+    if (result !== 'done') truncated = true;
+  }
 
   hits.sort((a, b) => {
     if (a.score !== b.score) return a.score - b.score;

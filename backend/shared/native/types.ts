@@ -3,7 +3,7 @@
 // Pure TypeScript types and runtime type guards: safe for Bun, Node, and Electron Main.
 
 /** Current native addon ABI version verified at load time. */
-export const NATIVE_ABI_VERSION = 2;
+export const NATIVE_ABI_VERSION = 3;
 
 // ---------------------------------------------------------------------------
 // QUIC (`net-quic`)
@@ -423,6 +423,283 @@ export interface NativeSpliceSession {
 }
 
 // ---------------------------------------------------------------------------
+// Machine OS primitives (`machine-sys`)
+// ---------------------------------------------------------------------------
+
+export interface NativeOpenNoLinksResult {
+  readonly fd: number;
+  readonly refusedEverywhere: boolean;
+}
+
+export interface NativePeerCred {
+  readonly pid: number;
+  readonly uid: number;
+}
+
+export interface NativeProcParent {
+  readonly ppid: number;
+  readonly name: string;
+}
+
+export interface NativeProcEntry {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly pgid: number;
+}
+
+export interface NativeEnvEntry {
+  readonly key: string;
+  readonly value: string;
+}
+
+export interface NativeDirEntry {
+  readonly name: string;
+  readonly kind: 'file' | 'dir' | 'link' | 'other' | 'unknown' | string;
+}
+
+export interface NativeDirBatch {
+  readonly entries: NativeDirEntry[];
+  readonly end: boolean;
+}
+
+export interface NativeDirPoolOptions {
+  readonly size?: number;
+  readonly waitMs?: number;
+  readonly idleMs?: number;
+}
+
+export interface NativeDirReader {
+  open(path: string, follow?: boolean | null, resolved?: boolean | null): Promise<number>;
+  read(id: number, max: number, path: string): Promise<NativeDirBatch | null>;
+  closeFolder(id: number): Promise<void>;
+  end(): Promise<void>;
+}
+
+export interface NativeDirReaderConstructor {
+  new (): NativeDirReader;
+  supported(): boolean;
+}
+
+export interface NativeDirPool {
+  readonly readers: number;
+  list(path: string, max: number): Promise<NativeDirEntry[]>;
+}
+
+export interface NativeDirPoolConstructor {
+  new (opts?: NativeDirPoolOptions | null): NativeDirPool;
+}
+
+// ---------------------------------------------------------------------------
+// Machine domain-agnostic I/O primitives (`machine-io`)
+// ---------------------------------------------------------------------------
+
+export interface NativeCancelToken {
+  readonly isCancelled: boolean;
+  cancel(): void;
+}
+
+export interface NativeCancelTokenConstructor {
+  new (): NativeCancelToken;
+}
+
+export interface NativeWalkOptions {
+  readonly dir: string;
+  readonly mode?: 'parallel' | 'bfs' | string;
+  readonly respectGitignore?: boolean;
+  readonly includeHidden?: boolean;
+  readonly allowNames?: string[];
+  readonly skipDirs?: string[];
+  readonly deferDirs?: string[];
+  readonly excludeGlobs?: string[];
+  readonly maxDepth?: number;
+  readonly maxEntries?: number;
+  readonly timeoutMs?: number;
+  readonly threads?: number;
+  readonly filesOnly?: boolean;
+  readonly sort?: boolean;
+}
+
+export interface NativeWalkEntry {
+  readonly rel: string;
+  readonly name: string;
+  readonly isDir: boolean;
+}
+
+export interface NativeWalkResult {
+  readonly entries: NativeWalkEntry[];
+  readonly visited: number;
+  readonly truncated: boolean;
+  readonly reason?: string;
+}
+
+export interface NativeDiskUsageOptions {
+  readonly paths: string[];
+  readonly maxEntries?: number;
+  readonly timeoutMs?: number;
+}
+
+export interface NativeDiskUsageItem {
+  readonly path: string;
+  readonly exists: boolean;
+  readonly isDir?: boolean;
+  readonly isLink?: boolean;
+  readonly size: number;
+  readonly mtime: number;
+  readonly mode?: number;
+  readonly error?: string;
+}
+
+export interface NativeDiskUsageResult {
+  readonly items: NativeDiskUsageItem[];
+  readonly files: number;
+  readonly dirs: number;
+  readonly links: number;
+  readonly others: number;
+  readonly size: number;
+  readonly disk: number;
+  readonly skipped: number;
+  readonly unreadable: number;
+  readonly partial?: string;
+}
+
+export interface NativeCopyTreeOutcome {
+  readonly made: boolean;
+  readonly errorCode?: string;
+  readonly errorErrno?: number;
+  readonly errorSyscall?: string;
+  readonly errorMessage?: string;
+}
+
+export interface NativeDirWatchOptions {
+  readonly checkWatchable?: boolean;
+  readonly recursive?: boolean;
+  readonly settleMs?: number;
+}
+
+export interface NativeDirWatchEvent {
+  readonly kind: 'change' | 'error' | string;
+  readonly name?: string;
+  readonly message?: string;
+}
+
+export interface NativeDirWatch {
+  nextEvent(): Promise<NativeDirWatchEvent | null>;
+  close(): void;
+}
+
+export interface NativeDirWatchConstructor {
+  start(dir: string, opts?: NativeDirWatchOptions | null): NativeDirWatch;
+}
+
+export interface NativePrefixProof {
+  readonly mode: 'full' | 'sampled' | string;
+  readonly off: number;
+  readonly sha256: string;
+  readonly window?: number;
+  readonly anchors?: number;
+  readonly identity?: string;
+  readonly ctimeNs?: string;
+}
+
+export interface NativePrefixOptions {
+  readonly maxFullPrefixBytes?: number;
+  readonly windowBytes?: number;
+  readonly anchors?: number;
+  readonly requireNewline?: boolean;
+}
+
+export interface NativePrefixHasher {
+  update(data: Uint8Array): void;
+  digestHex(): string | null;
+}
+
+export interface NativePrefixVerifyResult {
+  readonly ok: boolean;
+  takeHasher(): NativePrefixHasher | null;
+}
+
+export interface NativeFileLineReaderOptions {
+  readonly fromOff?: number;
+  readonly size?: number;
+  readonly includeFinal?: boolean;
+  readonly maxLineBytes?: number;
+  readonly batchLines?: number;
+  readonly batchBytes?: number;
+  readonly hashPrefix?: boolean;
+}
+
+export interface NativeFileLineBatch {
+  readonly lines: string[];
+  readonly endedOff: number;
+  readonly done: boolean;
+}
+
+export interface NativeFileChunkBatch {
+  readonly text: string;
+  readonly endedOff: number;
+  readonly done: boolean;
+}
+
+export interface NativeFileLineReader {
+  readonly endedOff: number;
+  nextBatch(): Promise<NativeFileLineBatch>;
+  nextChunk(): Promise<NativeFileChunkBatch>;
+  finishHashHex(): string | null;
+  close(): void;
+}
+
+export interface NativeFileLineReaderConstructor {
+  fromFd(fd: number, opts?: NativeFileLineReaderOptions | null, prior?: NativePrefixHasher | null): NativeFileLineReader;
+}
+
+export interface NativeGzLineReader {
+  nextBatch(): Promise<NativeFileLineBatch>;
+  nextChunk(): Promise<NativeFileChunkBatch>;
+  close(): void;
+}
+
+export interface NativeGzLineReaderConstructor {
+  fromFd(fd: number, maxLineBytes?: number | null): NativeGzLineReader;
+  fromPath(path: string, maxLineBytes?: number | null): NativeGzLineReader;
+}
+
+export interface NativeSqliteFingerprint {
+  readonly wal: boolean;
+  readonly stamp: string;
+  readonly size: number;
+  readonly mtime: number;
+}
+
+export type NativeSqlValue = null | number | bigint | string | Uint8Array;
+export type NativeSqlRow = Record<string, NativeSqlValue>;
+export type NativeSqlParam = null | number | bigint | string | Uint8Array | boolean;
+
+export type NativeSqlReply =
+  | { readonly ok: true; readonly rows?: NativeSqlRow[]; readonly done?: boolean }
+  | { readonly ok: false; readonly errcode: number; readonly message?: string };
+
+export interface NativeSqliteReader {
+  readonly running: boolean;
+  open(target: string, isUri: boolean, timeoutMs: number): Promise<NativeSqlReply>;
+  all(sql: string, params: NativeSqlParam[], timeoutMs: number): Promise<NativeSqlReply>;
+  query(
+    sql: string,
+    params: NativeSqlParam[],
+    maxRows?: number | null,
+    maxBytes?: number | null,
+    timeoutMs?: number | null,
+  ): Promise<NativeSqlReply>;
+  more(timeoutMs: number): Promise<NativeSqlReply>;
+  closeDb(timeoutMs: number): Promise<NativeSqlReply>;
+  abortWorker(): void;
+  close(): void;
+}
+
+export interface NativeSqliteReaderConstructor {
+  new (): NativeSqliteReader;
+}
+
+// ---------------------------------------------------------------------------
 // Top-level NativeAddon contract
 // ---------------------------------------------------------------------------
 
@@ -439,6 +716,103 @@ export interface NativeAddon {
   rtcStartFusedClient(rtcCfg: NativeRtcSessionConfig, clientOpts: NativeFusedClientOptions): Promise<NativeFusedRtcClient>;
   rtcStartFusedServer(rtcCfg: NativeRtcSessionConfig, serverOpts: NativeFusedServerOptions): Promise<NativeFusedRtcServer>;
   spliceStreams(handleA: number, handleB: number, initialBToA?: Uint8Array | null, chunkSize?: number | null): NativeSpliceSession;
+
+  // machine-sys
+  sysOpenNoLinks(path: string, flags: number, mode?: number | null): NativeOpenNoLinksResult;
+  sysOpenDirAt(dirFd: number, dirPath: string, name: string): number;
+  sysUnlinkAt(dirFd: number, name: string, removeDir: boolean, errPath?: string | null): void;
+  sysRenameNoReplace(from: string, to: string): void;
+  sysFlock(fd: number, shared: boolean, nonblocking: boolean): boolean;
+  sysFunlock(fd: number): void;
+  sysPeerCred(fd: number): NativePeerCred;
+  sysSocketPair(): number[];
+  sysExecReplace(argv: string[], envEntries: NativeEnvEntry[]): never;
+  sysIsWatchableFs(path: string): boolean;
+  sysIsWatchableFsAsync(path: string, timeoutMs?: number | null): Promise<boolean>;
+  sysDarwinIsWatchableFs(path: string): boolean;
+  sysParentOf(pid: number): NativeProcParent | null;
+  sysStartOf(pid: number, procRoot?: string | null): number | null;
+  sysStartOfAsync(pid: number, procRoot?: string | null): Promise<number | null>;
+  sysStartToken(pid: number): string | null;
+  sysPgidOf(pid: number): number | null;
+  sysTpgidOf(pid: number): number | null;
+  sysProcessGroup(pgid: number, max: number): NativeProcEntry[] | null;
+  sysProcessGroupAsync(pgid: number, max: number): Promise<NativeProcEntry[] | null>;
+  sysListProcsAsync(procRoot?: string | null, maxProcs?: number | null): Promise<NativeProcEntry[]>;
+  sysOpenFilesOf(pid: number, maxFds: number, procRoot?: string | null): string[] | null;
+  sysOpenFilesOfAsync(pid: number, maxFds: number, procRoot?: string | null): Promise<string[] | null>;
+  sysCwdOf(pid: number, procRoot?: string | null): string | null;
+  sysEnvironOf(pid: number, maxBytes: number, allowlist?: string[] | null, procRoot?: string | null): NativeEnvEntry[] | null;
+  sysEnvironOfAsync(pid: number, maxBytes: number, allowlist?: string[] | null, procRoot?: string | null): Promise<NativeEnvEntry[] | null>;
+  sysArgvOf(pid: number, maxBytes?: number | null, procRoot?: string | null): string[] | null;
+  readonly NativeDirReader: NativeDirReaderConstructor;
+  readonly NativeDirPool: NativeDirPoolConstructor;
+
+  // machine-io
+  readonly NativeCancelToken: NativeCancelTokenConstructor;
+  ioWalkDir(opts: NativeWalkOptions, cancel?: NativeCancelToken | null): Promise<NativeWalkResult>;
+  ioMeasureDiskUsage(opts: NativeDiskUsageOptions, cancel?: NativeCancelToken | null): Promise<NativeDiskUsageResult>;
+  ioRemoveTree(path: string, cancel?: NativeCancelToken | null): Promise<void>;
+  ioCopyFile(src: string, dst: string, mode: number, cancel?: NativeCancelToken | null): Promise<void>;
+  ioCopyTree(src: string, dst: string, cancel?: NativeCancelToken | null): Promise<NativeCopyTreeOutcome>;
+  ioMoveNoReplace(src: string, dst: string, cancel?: NativeCancelToken | null): Promise<void>;
+  readonly NativeDirWatch: NativeDirWatchConstructor;
+  ioVerifyFilePrefixFd(
+    fd: number,
+    off: number,
+    proof: NativePrefixProof,
+    requireNewline: boolean,
+    checkStat: boolean,
+    cancel?: NativeCancelToken | null,
+  ): Promise<NativePrefixVerifyResult>;
+  ioVerifyFilePrefixFdSync(
+    fd: number,
+    off: number,
+    proof: NativePrefixProof,
+    requireNewline: boolean,
+    checkStat: boolean,
+  ): NativePrefixVerifyResult;
+  ioVerifyFilePrefixPath(
+    path: string,
+    off: number,
+    proof: NativePrefixProof,
+    requireNewline: boolean,
+    cancel?: NativeCancelToken | null,
+  ): Promise<boolean>;
+  ioComputeFilePrefixFd(
+    fd: number,
+    off: number,
+    opts?: NativePrefixOptions | null,
+    cancel?: NativeCancelToken | null,
+  ): Promise<NativePrefixProof | null>;
+  ioComputeFilePrefixFdSync(fd: number, off: number, opts?: NativePrefixOptions | null): NativePrefixProof | null;
+  ioAdvanceFilePrefixFd(
+    fd: number,
+    fromOff: number,
+    toOff: number,
+    prior?: NativePrefixHasher | null,
+    opts?: NativePrefixOptions | null,
+    cancel?: NativeCancelToken | null,
+  ): Promise<NativePrefixProof | null>;
+  ioAdvanceFilePrefixFdSync(
+    fd: number,
+    fromOff: number,
+    toOff: number,
+    prior?: NativePrefixHasher | null,
+    opts?: NativePrefixOptions | null,
+  ): NativePrefixProof | null;
+  ioMutableFileStamp(path: string, maxBytes: number, uid?: number | null): Promise<string>;
+  readonly NativeFileLineReader: NativeFileLineReaderConstructor;
+  readonly NativeGzLineReader: NativeGzLineReaderConstructor;
+  ioSqliteFingerprint(path: string, uid?: number | null): Promise<NativeSqliteFingerprint>;
+  readonly NativeSqliteReader: NativeSqliteReaderConstructor;
+  ioSqliteReadOnlyQuery(
+    target: string,
+    isUri: boolean,
+    sql: string,
+    params: NativeSqlParam[],
+    timeoutMs?: number | null,
+  ): Promise<NativeSqlReply>;
 }
 
 /** Runtime shape check applied immediately after `process.dlopen`. */
@@ -454,6 +828,13 @@ export function isNativeAddon(value: unknown): value is NativeAddon {
     typeof candidate.rtcCreatePeer === 'function' &&
     typeof candidate.rtcStartFusedClient === 'function' &&
     typeof candidate.rtcStartFusedServer === 'function' &&
-    typeof candidate.spliceStreams === 'function'
+    typeof candidate.spliceStreams === 'function' &&
+    typeof candidate.sysOpenNoLinks === 'function' &&
+    typeof candidate.NativeDirReader === 'function' &&
+    typeof candidate.NativeDirPool === 'function' &&
+    typeof candidate.ioWalkDir === 'function' &&
+    typeof candidate.ioMeasureDiskUsage === 'function' &&
+    typeof candidate.NativeDirWatch === 'function' &&
+    typeof candidate.NativeSqliteReader === 'function'
   );
 }

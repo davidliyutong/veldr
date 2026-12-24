@@ -10,6 +10,7 @@ import { parseArgs } from 'node:util';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { dirsFor, makeRun } from '#shared/host/hostdirs.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { dialNode, stopNodes } from '#machine/dial.ts';
 import { TerminalCore } from '#machine/core.ts';
 import { holdNodeLease } from '#machine/corelease.ts';
@@ -43,6 +44,9 @@ export async function nodeCommand(argv: string[]): Promise<number> {
   }
   const instance = flags.instance ?? '';
   const logger = stderrLogger(`${HUB_BIN} node: `);
+  if (sub !== '') {
+    await preloadNativeAddon({ instance }).catch(() => {});
+  }
   switch (sub) {
     case 'dial':
       return dial(instance, flags.client ?? '', logger);

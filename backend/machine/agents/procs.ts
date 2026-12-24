@@ -1,13 +1,11 @@
 // The processes the sessions are found from (sessions.ts): the process
 // table (a terminal's program may be a wrapper or a launcher whose child
 // is the agent), when a process started, its environment and the files it
-// holds open: on Linux read from /proc; macOS gives the table and the
-// start times through sysctl, a process's environment through sysctl
-// kern.procargs2 and its open files through libproc (proc_pidinfo,
-// proc_pidfdinfo, as lsof reads them), for the user's own processes.
+// holds open: off-thread OS inspection via Rust `machine-sys` (`/proc` on
+// Linux, `sysctl`/`libproc` on macOS) with caller-specified env allowlists.
 import { posix } from 'node:path';
 import { readlink } from 'node:fs/promises';
-import { environOf, openFiles, pgidOf, processGroup, startOf as sysStart } from '#machine/sys/proc.ts';
+import { environOfAsync, listProcsAsync, openFilesAsync, pgidOf, processGroupAsync, startOfAsync } from '#machine/sys/proc.ts';
 import type { Files } from './files.ts';
 
 /** A process of the table. */
@@ -64,37 +62,46 @@ export const PROC_LIMITS = {
 const CLOCK_TICKS = 100;
 const TABLE_TTL_MS = 500;
 
-/** The processes of this system: /proc on Linux, sysctl on macOS. */
-export function systemProcs(files: Files): ProcSource {
-  if (process.platform === 'linux') return procfs('/proc', files);
+/** The processes of this system: off-thread `/proc` on Linux, off-thread
+ * `sysctl`/`libproc` on macOS. */
+export function systemProcs(_files: Files): ProcSource {
+  if (process.platform === 'linux') {
+    let table: Promise<ProcEntry[]> | undefined;
+    let tableUntil = 0;
+    return {
+      readsFiles: true,
+      async table() {
+        if (!table || performance.now() >= tableUntil) {
+          tableUntil = Infinity;
+          table = listProcsAsync('/proc', PROC_LIMITS.procs).finally(() => (tableUntil = performance.now() + TABLE_TTL_MS));
+        }
+        return (await table).slice();
+      },
+      start: async (pid) => (pid > 0 ? startOfAsync(pid, '/proc') : null),
+      environ: async (pid) => (pid > 0 ? environOfAsync(pid, PROC_LIMITS.environ, ENVIRON_KEYS, '/proc') : null),
+      fds: async (pid) => (pid > 0 ? ((await openFilesAsync(pid, PROC_LIMITS.fds, '/proc')) ?? []) : []),
+    };
+  }
   const darwin = process.platform === 'darwin';
   return {
     readsFiles: darwin,
     table: async (pid) => {
       const pgid = pid > 0 ? pgidOf(pid) : null;
-      return pgid === null ? [] : (processGroup(pgid, PROC_LIMITS.procs) ?? []);
+      return pgid === null ? [] : ((await processGroupAsync(pgid, PROC_LIMITS.procs)) ?? []);
     },
-    start: async (pid) => (pid > 0 ? sysStart(pid) : null),
+    start: async (pid) => (pid > 0 ? startOfAsync(pid) : null),
     environ: async (pid) => {
       if (!darwin || pid <= 0) return null;
-      let all: Map<string, string> | null;
       try {
-        all = environOf(pid, PROC_LIMITS.environ);
+        return await environOfAsync(pid, PROC_LIMITS.environ, ENVIRON_KEYS);
       } catch {
         return null;
       }
-      if (!all) return null;
-      const env = new Map<string, string>();
-      for (const k of ENVIRON_KEYS) {
-        const v = all.get(k);
-        if (v !== undefined) env.set(k, v);
-      }
-      return env;
     },
     fds: async (pid) => {
       if (!darwin || pid <= 0) return null;
       try {
-        return openFiles(pid, PROC_LIMITS.fds)?.map((p) => posix.normalize(p)) ?? null;
+        return (await openFilesAsync(pid, PROC_LIMITS.fds)) ?? null;
       } catch {
         return null;
       }
@@ -131,7 +138,6 @@ export function procfs(root: string, files: Files): ProcSource {
   const readTable = async (): Promise<ProcEntry[]> => {
     const names = (await files.readDir(root, PROC_LIMITS.procs)).map((e) => e.name).filter((n) => /^[1-9]\d*$/.test(n));
     const out: ProcEntry[] = [];
-    // A few at a time: thousands of small reads.
     for (let i = 0; i < names.length; i += 32) {
       const batch = await Promise.all(names.slice(i, i + 32).map(async (n) => ({ pid: Number(n), st: await stat(Number(n)) })));
       for (const { pid, st } of batch) if (st) out.push({ pid, ppid: st.ppid, pgid: st.pgid });
@@ -196,12 +202,8 @@ export function procfs(root: string, files: Files): ProcSource {
 /** /proc/<pid>/stat's parent, process group and start time in clock ticks
  * after boot; null when it is not one. */
 export function parseStat(s: string): { ppid: number; pgid: number; start: number } | null {
-  // The command name (field 2) is in parentheses and may hold anything,
-  // ") " too: the other fields follow the last ')'.
   const i = s.lastIndexOf(')');
   if (i < 0) return null;
-  // f[0] is field 3 (state): the parent is field 4, the process group
-  // field 5 and the start time field 22.
   const f = s
     .slice(i + 1)
     .trim()

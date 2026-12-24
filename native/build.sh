@@ -162,15 +162,35 @@ build_native_target() { # platform rust_triple zig_target dest
   triple_upper=$(printf '%s' "$triple" | tr '[:lower:]-' '[:upper:]_')
   triple_lower=$(printf '%s' "$triple" | tr '-' '_')
 
+  local ar_script="$linker_dir/zig-ar" ar_body
+  ar_body=$(printf '#!/usr/bin/env bash\nexec "%s" ar "$@"\n' "$zig_bin")
+  if [[ ! -f "$ar_script" ]] || [[ "$(cat "$ar_script")" != "$ar_body" ]]; then
+    printf '%s\n' "$ar_body" > "$ar_script"
+    chmod 0755 "$ar_script"
+  fi
+  local ranlib_script="$linker_dir/zig-ranlib" ranlib_body
+  ranlib_body=$(printf '#!/usr/bin/env bash\nexec "%s" ranlib "$@"\n' "$zig_bin")
+  if [[ ! -f "$ranlib_script" ]] || [[ "$(cat "$ranlib_script")" != "$ranlib_body" ]]; then
+    printf '%s\n' "$ranlib_body" > "$ranlib_script"
+    chmod 0755 "$ranlib_script"
+  fi
+
+  local cargo_home_real sysroot_real
+  cargo_home_real=$(cd "$CARGO_HOME" 2>/dev/null && pwd -P || echo "$CARGO_HOME")
+  sysroot_real=$(cd "$sysroot" 2>/dev/null && pwd -P || echo "$sysroot")
+
   # Order matters: rustc evaluates --remap-path-prefix last-match-wins, so
   # put $root=/src first and nested .toolchains paths after it.
   local rustflags_items=(
     "--remap-path-prefix=$root=/src"
     "--remap-path-prefix=$CARGO_HOME=/cargo"
+    "--remap-path-prefix=$cargo_home_real=/cargo"
     "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
     "--remap-path-prefix=$sysroot=/rustc"
+    "--remap-path-prefix=$sysroot_real=/rustc"
     "-C" "symbol-mangling-version=v0"
   )
+  local cflags_repro="-fno-sanitize=undefined -DNDEBUG -ffile-prefix-map=$root=/src -ffile-prefix-map=$CARGO_HOME=/cargo -ffile-prefix-map=$cargo_home_real=/cargo -ffile-prefix-map=$CARGO_TARGET_DIR=/target"
   case "$platform" in
     linux-*-musl)
       rustflags_items+=("-C" "target-feature=-crt-static" "-C" "link-self-contained=no")
@@ -215,14 +235,20 @@ build_native_target() { # platform rust_triple zig_target dest
   fi
 
   (
-    unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+    unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
     export PATH="$linker_dir:$PATH"
     export RUSTC_WRAPPER="$here/scripts/rustc-repro.sh"
     export RUST_LD64_LLD="$rust_ld64_lld"
     export "CARGO_TARGET_${host_upper}_LINKER=$host_linker"
     export "CC_${host_lower}=$host_linker"
+    export "AR_${host_lower}=$ar_script"
+    export "RANLIB_${host_lower}=$ranlib_script"
+    export "CFLAGS_${host_lower}=$cflags_repro"
     export "CARGO_TARGET_${triple_upper}_LINKER=$linker_script"
     export "CC_${triple_lower}=$linker_script"
+    export "AR_${triple_lower}=$ar_script"
+    export "RANLIB_${triple_lower}=$ranlib_script"
+    export "CFLAGS_${triple_lower}=$cflags_repro"
     export ZIG_BIN="$zig_bin"
     if ((${#extra_env[@]} > 0)); then
       export "${extra_env[@]}"
@@ -454,9 +480,9 @@ run_tests() {
   echo "==> cargo fmt --check" >&2
   (cd "$here/rust" && cargo fmt --check)
   echo "==> cargo clippy" >&2
-  (cd "$here/rust" && cargo clippy --locked --workspace --all-targets -- -D warnings)
+  (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$here/rust" && cargo clippy --locked --workspace --all-targets -- -D warnings)
   echo "==> cargo test" >&2
-  (cd "$here/rust" && cargo test --locked --workspace)
+  (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$here/rust" && cargo test --locked --workspace)
   echo "==> cross-build pty-holder + termcore (6 POSIX targets)" >&2
   tmp=$(mktemp -d)
   build_termcore_zig all "$tmp"
