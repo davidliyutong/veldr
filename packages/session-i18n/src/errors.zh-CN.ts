@@ -45,6 +45,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.cloud_credentials_save': '无法在 Hub 上保存云端凭据。请检查设置目录后重新登录。',
   'error.cloud_login_denied': '云端登录请求已在浏览器中被拒绝。',
   'error.cloud_login_expired': '云端登录码在批准前已过期，请重试。',
+  'error.cloud_outdated': '云端服务器版本过旧，与当前版本不兼容。请先升级云端服务器再重试。',
   'error.cloud_publish_failed': '云端服务器拒绝了此 Hub 的注册或发布。',
   'error.cloud_rtc_unavailable': '此 Hub 上的 WebRTC 传输辅助程序不可用或启动失败。',
   'error.cloud_unreachable': '无法连接到云端服务器，请检查 URL 和网络连接。',

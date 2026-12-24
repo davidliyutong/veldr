@@ -2,7 +2,7 @@ import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import type { DesktopCloudCommand, DesktopCloudResult } from '@workspace/desktop-contract';
 import { cloudUrlRefusal, normalizeCloudUrl, RemoteErrorCode, type RemoteStatus } from '@workspace/hub-contract/remote';
 import { cloudNetwork, type CloudSession } from '../../../backend/shared/cloud/http';
-import { registerPublisher } from '../../../backend/shared/cloud/registration';
+import { registerPublisher, registrationError } from '../../../backend/shared/cloud/registration';
 import { CloudDeviceLogin } from '../../../backend/shared/cloud/login';
 import { CLOUD_REVOCATION_CODES, CloudApiError } from '../../../backend/shared/cloud/lease';
 import {
@@ -73,7 +73,7 @@ export function cloudError(error: unknown): string {
     )
       return error.code;
   }
-  return 'cloud_unreachable';
+  return registrationError(error) ?? 'cloud_unreachable';
 }
 
 export class DesktopCloud {

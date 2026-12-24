@@ -53,6 +53,7 @@ export const errorsEn = {
   'error.cloud_credentials_save': 'Could not save Cloud credentials on the hub. Sign in again after checking the settings directory.',
   'error.cloud_login_denied': 'The Cloud sign-in request was denied in the browser.',
   'error.cloud_login_expired': 'The Cloud sign-in code expired before it was approved; try again.',
+  'error.cloud_outdated': 'The Cloud server is too old for this version; update the Cloud server, then try again.',
   'error.cloud_publish_failed': 'The Cloud server rejected registering or publishing this Hub.',
   'error.cloud_rtc_unavailable': 'The WebRTC transport helper is unavailable or failed to start on this Hub.',
   'error.cloud_unreachable': 'Could not reach the Cloud server; check the URL and network connection.',

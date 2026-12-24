@@ -33,7 +33,9 @@ import {
   type CloudWebSocketLike,
   type CloudWebSocketOptions,
 } from './cloud.ts';
-import { hubSignalingWsUrl } from '#shared/cloud/http.ts';
+import { cloudNetwork, hubSignalingWsUrl } from '#shared/cloud/http.ts';
+import { CloudDeviceLogin } from '#shared/cloud/login.ts';
+import { registerPublisher } from '#shared/cloud/registration.ts';
 import { cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints } from './remote-types.ts';
 import { testHublink } from './testing.ts';
@@ -327,6 +329,37 @@ describe('cloud URL validation and derivation', () => {
     expect(hubSignalingWsUrl('https://cloud.example.com/base/', 'hub_1')).toBe('wss://cloud.example.com/base/v1/signal/hub_1');
     expect(hubSignalingWsUrl('http://127.0.0.1:8787', 'hub_1')).toBe('ws://127.0.0.1:8787/v1/signal/hub_1');
   });
+});
+
+test('a sign-in names a Cloud server without hub registration', async () => {
+  let error: string | undefined;
+  const failed = Promise.withResolvers<void>();
+  const { http } = cloudNetwork({
+    fetch: async (url) => {
+      if (url.endsWith('/poll')) return jsonRes({ token: 'account', user: { id: 'alice', username: 'Alice' } });
+      if (url.endsWith('/registration')) return jsonRes({ error: 'not_found' }, 404);
+      return jsonRes({ device_code: 'd', user_code: 'ABCD-1234', verification_url: 'https://cloud.example.com/device', interval: 0.05 });
+    },
+  });
+  const login = new CloudDeviceLogin({
+    clientName: () => 'Hub',
+    http,
+    now: Date.now,
+    isClosed: () => false,
+    getCloudUrl: () => 'https://cloud.example.com',
+    requireConfiguredUrl: () => 'https://cloud.example.com',
+    saveCredentials: async (session, signal) => {
+      await registerPublisher(http, session, { hubId: 'hub', hubPubkey: 'key', name: 'Hub' }, signal);
+    },
+    setLastError: (code) => {
+      error = code;
+      if (code) failed.resolve();
+    },
+    onStateChange: () => {},
+  });
+  await login.start();
+  await failed.promise;
+  expect(error).toBe('cloud_outdated');
 });
 
 describe('cloud credentials store (hub-cloud.json)', () => {

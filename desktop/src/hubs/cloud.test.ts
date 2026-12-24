@@ -166,6 +166,38 @@ test('a rejected enrollment expires the interactive session without signing the 
   );
 });
 
+test('a refused enrollment says why and keeps the sign-in', async () => {
+  for (const [status, code, error] of [
+    [404, 'not_found', 'cloud_outdated'],
+    [409, 'hub_changed', 'cloud_publish_failed'],
+    [500, 'internal', 'cloud_publish_failed'],
+    [0, '', 'cloud_unreachable'],
+  ] as const) {
+    await fixture(
+      {
+        localHub: async () =>
+          Response.json({
+            headless: false,
+            hubId: 'local',
+            name: 'Hub',
+            pubkey: '11'.repeat(32),
+            cloud: { signedIn: false, url: account.url },
+          }),
+        cloudNetwork: {
+          fetch: async () => {
+            if (!status) throw new TypeError('fetch failed');
+            return Response.json({ error: code }, { status });
+          },
+        },
+      },
+      async (manager) => {
+        assert.deepEqual(await manager.cloudCommand({ action: 'bind' }), { phase: 'error', error });
+        assert.equal((await manager.cloudCommand({ action: 'status' })).phase, 'signedIn');
+      },
+    );
+  }
+});
+
 test('an expired Cloud account session can be renewed and never reopens a different account route', async () => {
   await fixture({ cloudNetwork: { fetch: async () => Response.json({ error: 'expired' }, { status: 401 }) } }, async (manager, dir) => {
     assert.deepEqual(await manager.cloudCommand({ action: 'directory' }), { phase: 'error', error: 'cloud_auth_expired' });

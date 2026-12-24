@@ -3,6 +3,7 @@ import { Fail } from '../lib/fail.ts';
 import { sleep } from '../lib/wait.ts';
 import { RemoteErrorCode, type CloudLoginPending } from '../../../packages/hub-contract/src/remote.ts';
 import { isRecord, type CloudHttpClient, type CloudSession } from './http.ts';
+import { registrationError } from './registration.ts';
 
 export interface CloudLoginDeps {
   readonly clientName: () => string;
@@ -186,12 +187,12 @@ export class CloudDeviceLogin {
             if (signal.aborted || this.loginAbort?.signal !== signal) return;
             this.pendingLogin = undefined;
             this.loginAbort = undefined;
-          } catch {
+          } catch (error) {
             if (signal.aborted || this.loginAbort?.signal !== signal) return;
             this.pendingLogin = undefined;
             this.loginAbort = undefined;
             // A one-time device code has been consumed. Do not poll it again.
-            this.d.setLastError(RemoteErrorCode.CloudCredentialsSave);
+            this.d.setLastError(registrationError(error) ?? RemoteErrorCode.CloudCredentialsSave);
             this.d.onStateChange();
             return;
           }

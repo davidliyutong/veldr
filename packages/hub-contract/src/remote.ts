@@ -75,6 +75,8 @@ export const RemoteErrorCode = {
   CloudCredentialsSave: 'cloud_credentials_save',
   /** Device-code login expired before approval. */
   CloudLoginExpired: 'cloud_login_expired',
+  /** The Cloud server has no hub registration: it is older than this program. */
+  CloudOutdated: 'cloud_outdated',
   /** Cloud rejected hub registration or publication. */
   CloudPublishFailed: 'cloud_publish_failed',
   /** The WebRTC transport helper binary is unavailable or failed to start. */
