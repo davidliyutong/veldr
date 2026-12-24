@@ -152,6 +152,7 @@ export async function runNode(o: NodeOptions): Promise<void> {
   const busy = () => clients > 0 || (agent?.sessionCount ?? 0) > 0;
   const idleFrom = () => {
     clearTimeout(idle);
+    if (stopped.signal.aborted) return;
     idle = setTimeout(() => !busy() && stop(), t.idleMs);
   };
   /** The last client left: a node taken over ends, another waits idleMs. */
@@ -235,7 +236,7 @@ export async function runNode(o: NodeOptions): Promise<void> {
           stop();
           return;
         case NodeOp.Takeover:
-          if (hello.node) takenOver(hello.node);
+          if (hello.node) await takenOver(hello.node);
           return;
       }
     } finally {
@@ -243,13 +244,32 @@ export async function runNode(o: NodeOptions): Promise<void> {
     }
   };
 
+  let takingOver = false;
   /** Gives way to the node next: the socket and lock are its, and the hubs
    * are told to move. */
-  const takenOver = (next: NodeInfo) => {
+  const takenOver = async (next: NodeInfo) => {
+    if (takingOver) return;
+    takingOver = true;
     log(`taken over by build ${next.build} (version ${next.version}, pid ${next.pid ?? 0}); draining`);
-    // The terminal core goes with the socket: the next node's adopts the
-    // terminals once this one let go (its lock).
-    void agent?.hc.close().catch((e) => log(`termcore: ${(e as Error).message}`));
+    // Detach standalone termcore BEFORE releasing node.lock when handing over to
+    // a different build (upgrade or rollback), so the successor never probes a
+    // half-closing hc.sock or races an in-flight ensure. A same-build restart
+    // keeps standalone termcore running so active terminal viewers never disconnect.
+    if (next.build !== me.build && agent) {
+      const budgetMs = Math.min(Math.floor(t.takeoverWaitMs / 2), 3000);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          agent.hc.close().catch((e) => log(`termcore: ${(e as Error).message}`)),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, budgetMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
     leave(false);
     agent?.drain(next);
     // Ends once its clients left: the one that asked is one of them.

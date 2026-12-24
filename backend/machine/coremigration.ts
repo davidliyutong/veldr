@@ -154,6 +154,13 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
       (await core.internal.holder.digest(true)) !== holder.digest
     )
       throw new Error('missing verified terminal holder');
+    const daemon = await core.internal.embeddedCore();
+    if (
+      !daemon ||
+      (await core.internal.coreBinary()) !== core.internal.core.path ||
+      (await core.internal.core.digest(true)) !== daemon.digest
+    )
+      throw new Error('missing verified terminal core');
     const path = termcoreDbPath(dirs.base);
     await hooks?.onStage?.('before-import');
     const store = TermcoreStore.open(path);
@@ -174,7 +181,11 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
       check.close();
     }
     await hooks?.onStage?.('after-verify');
-    if ((await core.herdr.digest(true)) !== carried.digest || (await core.internal.holder.digest(true)) !== holder.digest)
+    if (
+      (await core.herdr.digest(true)) !== carried.digest ||
+      (await core.internal.holder.digest(true)) !== holder.digest ||
+      (await core.internal.core.digest(true)) !== daemon.digest
+    )
       throw new Error('terminal executable changed');
     await hooks?.onStage?.('before-stop');
     if ((await snapshot(core, signal)).hash !== old.hash) throw new Error('legacy state changed before stop');

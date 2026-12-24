@@ -5,8 +5,7 @@
 #                                         helpers without arguments) into
 #                                         ${NATIVE_OUT:-dist/native}, and its
 #                                         SHA256SUMS
-#   native/build.sh host <helper> <out>   one helper for this host, with
-#                                         ${CC:-cc} for C (tests)
+#   native/build.sh host <helper> <out>   one helper for this host (tests)
 #   native/build.sh test                  formatting, vet and the tests
 #   native/build.sh --print-matrix        "<helper> <platform> <file>" lines
 #
@@ -19,9 +18,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out=${NATIVE_OUT:-$root/dist/native}
 
-HELPERS=(pty-holder vt quic rtc gui-helper gpupick)
+HELPERS=(pty-holder termcore vt quic rtc gui-helper gpupick)
 
-# platform:zig target (pty-holder)
+# platform:zig target (pty-holder and termcore)
 PTY_TARGETS=(
   darwin-arm64:aarch64-macos
   darwin-amd64:x86_64-macos
@@ -36,6 +35,7 @@ LINUX_TARGETS=(linux-amd64 linux-arm64)
 file_of() { # helper platform
   case "$1" in
     pty-holder) echo "pty-holder-$2" ;;
+    termcore) echo "termcore-$2" ;;
     vt) echo "ghostty-vt.wasm" ;;
     quic | rtc) [[ "$2" == windows-* ]] && echo "$1-$2.exe" || echo "$1-$2" ;;
     gui-helper) echo "gui-helper-$2" ;;
@@ -45,7 +45,7 @@ file_of() { # helper platform
 
 platforms_of() {
   case "$1" in
-    pty-holder) for t in "${PTY_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
+    pty-holder | termcore) for t in "${PTY_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
     vt) echo "wasm32-freestanding" ;;
     quic | rtc) printf '%s\n' "${GO_TARGETS[@]}" ;;
     gui-helper | gpupick) printf '%s\n' "${LINUX_TARGETS[@]}" ;;
@@ -84,19 +84,35 @@ use_go() {
   export GOCACHE="${GOCACHE:-$tc/go-build}"
 }
 
-CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror)
-
-build_pty_holder() { # platform zig-target dest
-  # Stripped on every platform: symbol tables name the build's cache paths.
-  local extra=()
-  case "$1" in
-    linux-*-musl) extra=(-Os -s -static) ;;
-    linux-*) extra=(-s -lutil) ;;
-    darwin-*) extra=(-s) ;;
-  esac
-  local vt
-  vt=$("$here/scripts/vt.sh" "$2")
-  zig cc -target "$2" "${CFLAGS[@]}" "${extra[@]}" -I"$vt/include" -o "$3" "$here/pty-holder/pty-holder.c" "$vt/lib/libghostty-vt.a"
+build_termcore_zig() { # only(pty-holder|termcore|all) destdir
+  local only=$1 dest=$2
+  local ghostty_src sqlite_args=() prefix
+  ghostty_src=$("$here/scripts/vt.sh" --source-only)
+  if [[ "$only" != "pty-holder" ]]; then
+    local sqlite_src
+    sqlite_src=$("$here/scripts/sqlite.sh")
+    sqlite_args=(-Dsqlite-src="$sqlite_src")
+  fi
+  prefix=$(mktemp -d)
+  (cd "$here/termcore" && zig build \
+    -Donly="$only" \
+    -Dghostty-src="$ghostty_src" \
+    "${sqlite_args[@]+"${sqlite_args[@]}"}" \
+    --prefix "$prefix" \
+    --cache-dir "$ZIG_LOCAL_CACHE_DIR/termcore")
+  if [[ "$only" == "pty-holder" || "$only" == "all" ]]; then
+    for t in "${PTY_TARGETS[@]}"; do
+      local p=${t%%:*}
+      install -m 0755 "$prefix/bin/pty-holder-$p" "$dest/pty-holder-$p"
+    done
+  fi
+  if [[ "$only" == "termcore" || "$only" == "all" ]]; then
+    for t in "${PTY_TARGETS[@]}"; do
+      local p=${t%%:*}
+      install -m 0755 "$prefix/bin/termcore-$p" "$dest/termcore-$p"
+    done
+  fi
+  rm -rf "$prefix"
 }
 
 build_go() { # helper platform dest
@@ -152,32 +168,51 @@ release() {
   local helpers=("$@")
   [[ ${#helpers[@]} -eq 0 ]] && helpers=("${HELPERS[@]}")
   mkdir -p "$out"
-  local need_zig=0 need_go=0
+  local need_zig=0 need_go=0 has_holder=0 has_core=0
   for h in "${helpers[@]}"; do
     platforms_of "$h" > /dev/null
-    case "$h" in quic | rtc) need_go=1 ;; *) need_zig=1 ;; esac
+    case "$h" in
+      quic | rtc) need_go=1 ;;
+      pty-holder) need_zig=1; has_holder=1 ;;
+      termcore) need_zig=1; has_core=1 ;;
+      *) need_zig=1 ;;
+    esac
   done
   ((need_zig)) && use_zig
   ((need_go)) && use_go
+  local built_termcore_all=0
   for h in "${helpers[@]}"; do
-    echo "==> $h" >&2
     case "$h" in
-      pty-holder)
-        for t in "${PTY_TARGETS[@]}"; do
-          build_pty_holder "${t%%:*}" "${t#*:}" "$out/$(file_of pty-holder "${t%%:*}")"
-          chmod 0755 "$out/$(file_of pty-holder "${t%%:*}")"
-        done
+      pty-holder | termcore)
+        if ((has_holder && has_core)); then
+          if ((built_termcore_all == 0)); then
+            echo "==> pty-holder + termcore" >&2
+            build_termcore_zig all "$out"
+            built_termcore_all=1
+          fi
+        else
+          echo "==> $h" >&2
+          build_termcore_zig "$h" "$out"
+        fi
         ;;
       vt)
+        echo "==> $h" >&2
         local vt
         vt=$("$here/scripts/vt.sh" wasm32-freestanding)
         cp "$vt/bin/ghostty-vt.wasm" "$out/ghostty-vt.wasm"
         ;;
       quic | rtc)
+        echo "==> $h" >&2
         for p in "${GO_TARGETS[@]}"; do build_go "$h" "$p" "$out/$(file_of "$h" "$p")"; done
         ;;
-      gui-helper) build_gui_helper "$out" ;;
-      gpupick) for p in "${LINUX_TARGETS[@]}"; do build_gpupick "$p" "$out/$(file_of gpupick "$p")"; done ;;
+      gui-helper)
+        echo "==> $h" >&2
+        build_gui_helper "$out"
+        ;;
+      gpupick)
+        echo "==> $h" >&2
+        for p in "${LINUX_TARGETS[@]}"; do build_gpupick "$p" "$out/$(file_of gpupick "$p")"; done
+        ;;
     esac
   done
   write_sums "${helpers[@]}"
@@ -188,17 +223,25 @@ host() { # helper out
   local h=${1:?usage: native/build.sh host <helper> <out>} dest=${2:?usage: native/build.sh host <helper> <out>}
   mkdir -p "$(dirname "$dest")"
   case "$h" in
-    pty-holder)
-      local ld=() arch=x86_64 os=macos vt
-      case "$(uname -m)" in arm64 | aarch64) arch=aarch64 ;; esac
-      if [[ "$(uname -s)" == Linux ]]; then
-        os=linux-gnu.2.17
-        if ldd --version 2>&1 | grep -qi musl; then os=linux-musl; fi
-        ld=(-lutil -lm -lpthread)
+    pty-holder | termcore)
+      use_zig
+      local ghostty_src sqlite_args=() prefix
+      ghostty_src=$("$here/scripts/vt.sh" --source-only)
+      if [[ "$h" == "termcore" ]]; then
+        local sqlite_src
+        sqlite_src=$("$here/scripts/sqlite.sh")
+        sqlite_args=(-Dsqlite-src="$sqlite_src")
       fi
-      vt=$("$here/scripts/vt.sh" "$arch-$os")
-      "${CC:-cc}" "${CFLAGS[@]}" -I"$vt/include" -o "$dest" "$here/pty-holder/pty-holder.c" "$vt/lib/libghostty-vt.a" ${ld[@]+"${ld[@]}"}
-      chmod 0755 "$dest"
+      prefix=$(mktemp -d)
+      (cd "$here/termcore" && zig build \
+        -Dhost-only=true \
+        -Donly="$h" \
+        -Dghostty-src="$ghostty_src" \
+        "${sqlite_args[@]+"${sqlite_args[@]}"}" \
+        --prefix "$prefix" \
+        --cache-dir "$ZIG_LOCAL_CACHE_DIR/termcore")
+      install -m 0755 "$prefix/bin/$h" "$dest"
+      rm -rf "$prefix"
       ;;
     quic | rtc)
       use_go
@@ -224,17 +267,24 @@ run_tests() {
   (cd "$here" && CGO_ENABLED=1 go test -race ./...)
   echo "==> zig fmt --check" >&2
   (cd "$here/gui-helper" && zig fmt --check build.zig src ../vt)
+  (cd "$here/termcore" && zig fmt --check build.zig src)
   if [[ "$(uname -s)" == Linux ]]; then
     echo "==> zig build test (gui-helper)" >&2
     (cd "$here/gui-helper" && zig build test --cache-dir "$ZIG_LOCAL_CACHE_DIR/gui-helper")
   else
     echo "==> zig build test (gui-helper): skipped, its tests run on Linux" >&2
   fi
-  echo "==> pty-holder with ${CC:-cc} and zig cc" >&2
-  local tmp
+  echo "==> zig build test (termcore + pty-holder)" >&2
+  local ghostty_src sqlite_src tmp
+  ghostty_src=$("$here/scripts/vt.sh" --source-only)
+  sqlite_src=$("$here/scripts/sqlite.sh")
+  (cd "$here/termcore" && zig build test \
+    -Dghostty-src="$ghostty_src" \
+    -Dsqlite-src="$sqlite_src" \
+    --cache-dir "$ZIG_LOCAL_CACHE_DIR/termcore")
+  echo "==> cross-build pty-holder + termcore (6 POSIX targets)" >&2
   tmp=$(mktemp -d)
-  host pty-holder "$tmp/pty-holder-cc"
-  for t in "${PTY_TARGETS[@]}"; do build_pty_holder "${t%%:*}" "${t#*:}" "$tmp/pty-holder-${t%%:*}"; done
+  build_termcore_zig all "$tmp"
   echo "==> gpupick with zig cc" >&2
   for p in "${LINUX_TARGETS[@]}"; do build_gpupick "$p" "$tmp/gpupick-$p.so"; done
   rm -rf "$tmp"

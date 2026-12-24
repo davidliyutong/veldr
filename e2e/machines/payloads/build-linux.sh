@@ -18,7 +18,7 @@ done
 [ "$#" -gt 0 ] || { echo "no architectures selected" >&2; exit 1; }
 
 bun backend/scripts/fetch-deps.ts --only encoder,vt
-[ -n "${SKIP_NATIVE:-}" ] || native/build.sh release pty-holder quic gui-helper gpupick
+[ -n "${SKIP_NATIVE:-}" ] || native/build.sh release pty-holder termcore quic gui-helper gpupick
 rm -rf "$here/exe"
 mkdir -p "$here/exe"
 hc_dir=

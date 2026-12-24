@@ -1,6 +1,6 @@
 # pty-holder
 
-One process per built-in terminal ([21](../../docs/features/21-terminal-core.md)) owns the PTY, process group and native Ghostty state. It runs detached, so a replacement node can recover both output and input modes over the private unix socket (`<run>/pty/<addr>.sock`). `machine.exec` uses a byte stream without an emulator. The wire contract is `protocol.h`.
+One process per built-in terminal ([21](../../docs/features/21-terminal-core.md)) owns the PTY, process group and native Ghostty state. It is implemented in Zig in [`../termcore/`](../termcore/) alongside the standalone `termcore` daemon, and runs detached so a replacement core can recover both output and input modes over the private unix socket (`<run>/pty/<addr>.sock`). `machine.exec` uses a byte stream without an emulator. The wire contract is `protocol.h`.
 
 ## Invariants
 

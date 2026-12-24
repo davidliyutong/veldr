@@ -59,14 +59,14 @@ if [[ -z "${IT_SKIP_FETCH:-}" ]]; then
   pnpm -C packages/terminal install --frozen-lockfile
 fi
 bun backend/scripts/fetch-deps.ts --only vt
-[[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release pty-holder
+[[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release pty-holder termcore
 (cd backend && IT_CORE=internal bun test hosts/bun/integration.test.ts)
 
 echo "==> herdr-core integration tests"
 (cd backend && bun test hosts/bun/integration.test.ts)
 (cd backend && bun test ../plugins/history/tests/integration/integration.test.ts)
 (cd backend && bun test ../plugins/agents/tests/integration/integration.test.ts)
-(cd backend && IT_HOLDER_BIN="$PWD/../dist/native/pty-holder-$HOST_PLATFORM" bun test machine/integration.test.ts)
+(cd backend && IT_HOLDER_BIN="$PWD/../dist/native/pty-holder-$HOST_PLATFORM" IT_TERMCORE_BIN="$PWD/../dist/native/termcore-$HOST_PLATFORM" bun test machine/integration.test.ts)
 
 echo "==> GUI integration test"
 if [[ "$(uname -s)" == Linux ]] && (command -v Xvfb >/dev/null 2>&1 || [[ -x /usr/bin/Xvfb ]]); then

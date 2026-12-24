@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
-# Build the holder library and the browser module from the same Ghostty
-# revision. Snapshot format versions are independent of the public C ABI.
+# Fetch the pinned Ghostty source tree (--source-only) or build the browser
+# WebAssembly module from the same Ghostty revision. Snapshot format versions
+# are independent of the public C ABI.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-target=${1:?usage: vt.sh <zig-target>}
+target=${1:?usage: vt.sh --source-only|<zig-target>}
 base=${NATIVE_TOOLCHAINS:-$root/.toolchains}
 mkdir -p "$base"
 base=$(cd "$base" && pwd)
-zigbin=$("$here/toolchain.sh" zig)
-export PATH="$(cd "$zigbin" && pwd):$PATH"
-export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$base/zig-cache}"
-export ZIG_LOCAL_CACHE_DIR="$base/ghostty-vt/cache"
 # Pin source and both version strings. Otherwise upstream's build looks
 # up the enclosing checkout's git hash and embeds it in the library.
 rev=cf5519b22f910ddc7885d2ef62deb94d38d43f22
@@ -23,7 +20,6 @@ src="$dir/$rev"
 if [[ "$target" == wasm32-freestanding ]]; then
   src+="-$(sha256 "$root/native/vt/replica.zig")"
 fi
-prefix="$src/out/$target"
 mkdir -p "$dir"
 if [[ ! -d "$src" ]]; then
   tmp=$(mktemp -d "$dir/.build-XXXXXX")
@@ -43,6 +39,15 @@ if [[ ! -d "$src" ]]; then
   # Publish the whole tree once, including when test suites build concurrently.
   mv "$stage" "$dir/" 2>"$tmp/error" || [[ -d "$src" ]] || { cat "$tmp/error" >&2; exit 1; }
 fi
+if [[ "$target" == --source-only ]]; then
+  if command -v cygpath >/dev/null; then cygpath -m "$src"; else echo "$src"; fi
+  exit 0
+fi
+zigbin=$("$here/toolchain.sh" zig)
+export PATH="$(cd "$zigbin" && pwd):$PATH"
+export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$base/zig-cache}"
+export ZIG_LOCAL_CACHE_DIR="$base/ghostty-vt/cache"
+prefix="$src/out/$target"
 features=-all,+snapshot
 if [[ "$target" == wasm32-freestanding ]]; then
   features+=,+render-state,+input-encode,+selection,+color,+formatter,+search,+grid-introspection

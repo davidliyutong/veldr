@@ -1,140 +1,64 @@
+// Verifies Zig `pty-holder` against the normative `native/pty-holder/protocol.h`
+// v1 wire contract (including rollback safety: an older TS node speaking v1 can
+// adopt, interact with, and stop Zig `pty-holder`).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
-import { Socket } from 'node:net';
 import { posix } from 'node:path';
-import { extended } from '#shared/testdata/extended.ts';
 import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
 import {
-  attachPtyHolder,
+  attachHolderV1,
   exitRecordPath,
   exitReservationPath,
+  HolderV1Client,
   PtyHolderStartupError,
   readExitRecord,
-  removeOrphanExitReservations,
-  spawnPtyHolder,
+  spawnHolderV1,
   type PtyExit,
-  PtyHolderClient,
-  encodeFrame,
-  PtyMsgKind,
-} from './holder.ts';
+} from './testdata/holderV1.ts';
 
 const decoder = new TextDecoder();
 
-function waitFor(pred: () => boolean, timeoutMs = 5000, label = 'condition'): Promise<void> {
-  if (pred()) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const start = Date.now();
-    const timer = setInterval(() => {
-      if (pred()) {
-        clearInterval(timer);
-        resolve();
-        return;
-      }
-      if (Date.now() - start >= timeoutMs) {
-        clearInterval(timer);
-        reject(new Error(`timed out after ${timeoutMs}ms waiting for ${label}`));
-      }
-    }, 15);
-    timer.unref?.();
-  });
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function socketClient(socket: Socket, snapshot = false) {
-  return new PtyHolderClient(
-    'unused',
-    socket,
-    { v: 1, snapshot, pid: 5, pgid: 5, cols: 80, rows: 24, exited: false, exit_code: -1, signal: 0, ring_start_seq: 0n, ring_end_seq: 0n },
-    Buffer.alloc(0),
-  );
-}
-
-extended('a stalled checkpoint releases every attach waiting on the holder', async () => {
-  const socket = new Socket();
-  socket.write = (...args: unknown[]) => {
-    const callback = args.at(-1);
-    if (typeof callback === 'function') callback();
-    return true;
-  };
-  const client = socketClient(socket, true);
-  try {
-    const pending = Promise.allSettled([client.synchronize(20), client.synchronize()]);
-    // STATUS has overtaken the checkpoint. A second STATUS is still pending.
-    socket.emit('data', encodeFrame(PtyMsgKind.Hello, Buffer.from(JSON.stringify({ ...client.info, ring_start_seq: 1, ring_end_seq: 1 }))));
-    for (const result of await pending) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(Error) });
-    expect(socket.destroyed).toBe(true);
-  } finally {
-    client.disconnect();
-    socket.destroy();
-  }
-});
-
-test('closing before write callbacks resolves stop and rejects queued replay and status requests', async () => {
-  const socket = new Socket();
-  socket.write = () => true;
-  const client = socketClient(socket);
-  try {
-    const pending = Promise.allSettled([client.replay(), client.status()]);
-    const stopped = client.stop();
-    socket.emit('close');
-    await stopped;
-    for (const result of await pending) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(Error) });
-  } finally {
-    client.disconnect();
-    socket.destroy();
-  }
-});
-
-test('a holder yields between complete frames and preserves the final output before exit', async () => {
-  for (const close of [false, true]) {
-    const socket = new Socket();
-    const client = socketClient(socket);
-    const events: string[] = [];
-    const data = (bytes: number, end: number) => {
-      const payload = Buffer.alloc(bytes + 8);
-      payload.writeBigUInt64BE(BigInt(end));
-      return encodeFrame(PtyMsgKind.Data, payload);
-    };
-    try {
-      client.onData((bytes, seq) => events.push(`${bytes.length}@${seq}`));
-      client.onExit((e) => events.push('exit ' + e.exit_code));
-      client.onClose(() => events.push('close'));
-      const end = encodeFrame(PtyMsgKind.Exited, Buffer.from(JSON.stringify({ exit_code: 9, signal: 0 })));
-      const first = 64 * 1024;
-      socket.emit('data', Buffer.concat([data(first, first), data(3, first + 3), end]));
-      expect(events).toEqual(['65536@65536']);
-      expect(socket.isPaused()).toBe(true);
-      if (close) socket.emit('close');
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(events).toEqual(['65536@65536', '3@65539', 'exit 9', ...(close ? ['close'] : [])]);
-    } finally {
-      client.disconnect();
-      socket.destroy();
-    }
-  }
-});
-
-describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder', () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder (protocol.h v1)', () => {
   let tmpDir = '';
   let binPath = '';
   let seqCounter = 0;
-  const activeHolders: Array<{ sockPath: string; client?: PtyHolderClient; holderPid?: number }> = [];
+  const activeHolders: Array<{ sockPath: string; client?: HolderV1Client; holderPid?: number }> = [];
 
   const nextSock = (label: string): string => posix.join(tmpDir, `${label}-${++seqCounter}.sock`);
 
-  async function trackSpawn(label: string, opts: Omit<Parameters<typeof spawnPtyHolder>[1], 'sockPath'> & { sockPath?: string }) {
+  function waitFor(pred: () => boolean, timeoutMs = 5000, label = 'condition'): Promise<void> {
+    if (pred()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const start = Date.now();
+      const timer = setInterval(() => {
+        if (pred()) {
+          clearInterval(timer);
+          resolve();
+          return;
+        }
+        if (Date.now() - start >= timeoutMs) {
+          clearInterval(timer);
+          reject(new Error(`timed out after ${timeoutMs}ms waiting for ${label}`));
+        }
+      }, 15);
+      timer.unref?.();
+    });
+  }
+
+  function isProcessAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  }
+
+  async function trackSpawn(label: string, opts: Omit<Parameters<typeof spawnHolderV1>[1], 'sockPath'> & { sockPath?: string }) {
     const sockPath = opts.sockPath ?? nextSock(label);
-    const client = await spawnPtyHolder(binPath, { ...opts, sockPath });
+    const client = await spawnHolderV1(binPath, { ...opts, sockPath });
     activeHolders.push({ sockPath, client, holderPid: client.holderPid });
     return { sockPath, client };
   }
@@ -151,7 +75,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
         await entry.client.stop().catch(() => {});
       } else if (existsSync(entry.sockPath)) {
         try {
-          const c = await attachPtyHolder(entry.sockPath, { timeoutMs: 500 });
+          const c = await attachHolderV1(entry.sockPath, { timeoutMs: 500 });
           await c.stop();
         } catch {
           if (entry.holderPid) {
@@ -218,8 +142,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
       encoding: 'utf8',
     });
     activeHolders.push({ sockPath, holderPid: (JSON.parse(out) as { holder_pid: number }).holder_pid });
-    const client = await attachPtyHolder(sockPath, { timeoutMs: 2000 });
-    activeHolders[activeHolders.length - 1].client = client;
+    const client = await attachHolderV1(sockPath, { timeoutMs: 2000 });
+    activeHolders[activeHolders.length - 1]!.client = client;
     let text = '';
     client.onData((d) => (text += Buffer.from(d).toString('utf8')));
     await client.replay(0n);
@@ -267,15 +191,11 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
     await client1.write('printf "marker_1_%s\\n" persist\n');
     await waitFor(() => out1.includes('marker_1_persist'), 5000, 'marker_1_persist on client1');
 
-    // Simulate node crash/restart by detaching without STOP.
     client1.disconnect();
     expect(client1.closed).toBe(true);
-
-    // Child shell must remain alive after client disconnect.
     expect(isProcessAlive(childPid)).toBe(true);
 
-    // Hot-reattach a brand new client to the same socket.
-    const client2 = await attachPtyHolder(sockPath);
+    const client2 = await attachHolderV1(sockPath);
     activeHolders.push({ sockPath, client: client2 });
 
     expect(client2.info.pid).toBe(childPid);
@@ -323,7 +243,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
 
     await client.write('printf "BEFORE_%s\\n" SLEEP; sleep 30; printf "AFTER_%s\\n" SLEEP\n');
     await waitFor(() => output.includes('BEFORE_SLEEP'), 5000, 'BEFORE_SLEEP marker');
-    // Give the shell a moment to enter sleep 30 before delivering SIGINT.
     await new Promise((r) => setTimeout(r, 80));
 
     await client.signal('SIGINT');
@@ -334,7 +253,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
     const exit = await exitedPromise;
     expect(exit).toEqual({ exit_code: 42, signal: 0 });
 
-    // Disconnecting after receiving EXITED lets the holder unlink its socket and exit immediately.
     client.disconnect();
     await waitFor(() => !existsSync(sockPath), 3000, 'socket unlink after exit');
   });
@@ -361,7 +279,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
       client1.onClose(() => resolve());
     });
 
-    const client2 = await attachPtyHolder(sockPath);
+    const client2 = await attachHolderV1(sockPath);
     activeHolders.push({ sockPath, client: client2 });
 
     await c1Closed;
@@ -398,7 +316,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
 
     client1.disconnect();
 
-    const client2 = await attachPtyHolder(sockPath);
+    const client2 = await attachHolderV1(sockPath);
     activeHolders.push({ sockPath, client: client2 });
 
     let replayBytes = 0;
@@ -421,13 +339,11 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
       exitGraceMs: 3000,
     });
 
-    // Disconnect before child exits.
     client1.disconnect();
     await new Promise((r) => setTimeout(r, 350));
 
-    // Socket should still be open within exit-grace-ms.
     expect(existsSync(sockPath)).toBe(true);
-    const client2 = await attachPtyHolder(sockPath);
+    const client2 = await attachHolderV1(sockPath);
     activeHolders.push({ sockPath, client: client2 });
 
     expect(client2.info.exited).toBe(true);
@@ -481,19 +397,10 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
     expect(resStat.size).toBe(64);
     expect(resStat.mode & 0o777).toBe(0o600);
 
-    // An orphan .exitres without a live holder is removed while the live holder's .exitres stays.
-    const orphanPath = posix.join(tmpDir, 'orphan-dead.exitres');
-    writeFileSync(orphanPath, '0'.repeat(64));
-    const liveAddr = posix.basename(sockPath, '.sock');
-    await removeOrphanExitReservations(tmpDir, new Set([liveAddr]));
-    expect(existsSync(orphanPath)).toBe(false);
-    expect(existsSync(resPath)).toBe(true);
-
     client.disconnect();
     await waitFor(() => existsSync(exitPath), 3000, '.exit created via rename');
     expect(existsSync(resPath)).toBe(false);
     const exitStat = statSync(exitPath);
-    // Exact same inode proves in-place rename from the pre-allocated .exitres file.
     expect(exitStat.ino).toBe(resStat.ino);
     const parsed = await readExitRecord(sockPath);
     expect(parsed?.exit_code).toBe(0);

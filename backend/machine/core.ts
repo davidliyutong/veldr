@@ -1,7 +1,7 @@
 // The instance's terminal core on this host (docs/features/21-terminal-core.md).
-// Two serve the hc protocol on <run>/hc.sock: the node's own (InternalCore:
-// one detached pty-holder per terminal, the node serving the protocol), the
-// default, and herdr-core (HerdrCore), kept as a fallback until a future
+// Two serve the hc protocol on <run>/hc.sock: the built-in core (InternalCore:
+// a standalone `termcore` daemon over one detached `pty-holder` per terminal),
+// the default, and herdr-core (HerdrCore), kept as a fallback until a future
 // release removes it.
 // Whichever answers on the socket is adopted, whatever the hub asks for:
 // starting the other over it would leave its terminals unreachable. Which
@@ -47,8 +47,12 @@ export interface TerminalCoreOptions {
   carryHC?: () => Carried | null;
   /** Gives the pty-holder this build carries (tests give another). */
   carryPtyHolder?: () => Carried | null;
+  /** Gives the termcore daemon this build carries (tests give another). */
+  carryTermcore?: () => Carried | null;
   /** A pty-holder to run instead of the installed one. */
   ptyHolderBin?: string;
+  /** A termcore daemon to run instead of the installed one. */
+  termcoreBin?: string;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }
@@ -79,7 +83,9 @@ export class TerminalCore {
       socket: this.socket,
       logger: this.logger,
       carry: o.carryPtyHolder,
+      carryCore: o.carryTermcore,
       holderBin: o.ptyHolderBin,
+      coreBin: o.termcoreBin,
       env: o.env,
     });
   }
@@ -119,7 +125,6 @@ export class TerminalCore {
 
   /** The kind of the core that answers on the socket, null when none does. */
   async running(signal?: AbortSignal): Promise<CoreKind | null> {
-    if (this.internal.running) return 'internal';
     const h = await this.hello(signal);
     return h ? kindOf(h) : null;
   }
@@ -141,7 +146,7 @@ export class TerminalCore {
     const capabilities: CoreStartCapabilities =
       state.phase === 'absent'
         ? {
-            internalEmbedded: (await this.internal.embedded()) !== null,
+            internalEmbedded: (await this.internal.embedded()) !== null && (await this.internal.embeddedCore()) !== null,
             internalAvailable: await this.internal.available(),
           }
         : { internalEmbedded: false, internalAvailable: false };
@@ -151,7 +156,7 @@ export class TerminalCore {
   /** Fallback core kind when no core answers hello (does not authorize a start). */
   private async preferredKind(pref: CoreChoice): Promise<CoreKind> {
     const decision = decideCoreStart({ phase: 'absent', hasHolders: await this.internal.hasHolders() }, pref, {
-      internalEmbedded: (await this.internal.embedded()) !== null,
+      internalEmbedded: (await this.internal.embedded()) !== null && (await this.internal.embeddedCore()) !== null,
       internalAvailable: await this.internal.available(),
     });
     return decision.action === 'start' ? decision.kind : 'internal';
@@ -194,27 +199,22 @@ export class TerminalCore {
     return p;
   }
 
-  /** Ends the core that runs and its programs; whether one ran. The node's
-   * own is started first when pty-holders are alive without it, so that
-   * they end too. */
+  /** Ends the core that runs and its programs; whether one ran. */
   async stop(signal?: AbortSignal): Promise<boolean> {
     // Acts on what the run directory holds: only the user's own (a command
     // line's stop has not been through a node's checks).
     makeRun(this.dirs.run);
-    if (!this.internal.running) {
-      const now = await this.running(signal);
-      if (now === 'herdr-core') {
-        // This is an explicit stop. A broken layout must not prevent an
-        // administrator from shutting down a running legacy core.
-        await this.carryOver(signal).catch((e) => this.logger(`termcore: carry over herdr-core's layout: ${(e as Error).message}`));
-        signal?.throwIfAborted();
-        await this.herdr.stop(signal);
-        return true;
-      }
-      if (now === null && !(await this.internal.hasHolders())) return false;
-      await this.internal.start();
+    const now = await this.running(signal);
+    if (now === 'herdr-core') {
+      // This is an explicit stop. A broken layout must not prevent an
+      // administrator from shutting down a running legacy core.
+      await this.carryOver(signal).catch((e) => this.logger(`termcore: carry over herdr-core's layout: ${(e as Error).message}`));
+      signal?.throwIfAborted();
+      await this.herdr.stop(signal);
+      return true;
     }
-    await this.internal.stop();
+    if (now === null && !(await this.internal.hasHolders())) return false;
+    await this.internal.stop(signal);
     return true;
   }
 
@@ -252,8 +252,8 @@ export class TerminalCore {
   }
 
   /** Lets go of the node's own core without ending its terminals (the node
-   * ends or hands over). */
+   * ends or hands over). Serialized against in-flight ensure/start/stop. */
   async close(): Promise<void> {
-    await this.internal.detach();
+    await this.serialized(() => this.internal.detach());
   }
 }

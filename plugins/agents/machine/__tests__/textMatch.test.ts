@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { appendFileSync, utimesSync } from 'node:fs';
 import { sid, TestEnv } from '../../../../backend/machine/agents/testing.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
-import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '../../../../backend/shared/testdata/ptyHolder.ts';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '../../../../backend/shared/testdata/ptyHolder.ts';
 import { until } from '../../../../backend/machine/testing.ts';
 import { TextMatcher } from '../textMatch.ts';
 import { rankedSessions } from '../candidates.ts';
@@ -112,39 +112,56 @@ if (process.platform !== 'win32')
   extended(
     'a wrapped, styled PTY reply matches only after the first frame',
     async () => {
-      const { spawnPtyHolder } = await import('../../../../backend/machine/termcore/holder.ts');
-      const { GhosttyGrid } = await import('../../../../backend/machine/termcore/ghostty.ts');
+      const { mkdirSync } = await import('node:fs');
+      const { connect } = await import('node:net');
+      const { posix } = await import('node:path');
+      const { Conn } = await import('../../../../backend/shared/proto/hc/index.ts');
+      const { InternalCore } = await import('../../../../backend/machine/termcore/backend.ts');
       const text = 'The lighthouse requires a new green cable for the west tower.';
-      const client = await spawnPtyHolder(testHolder(env.home), {
-        sockPath: env.home + '/pty',
-        terminal: true,
-        cols: 24,
-        rows: 12,
-        argv: ['/bin/sh', '-c', `printf "ready\\n"; read value; printf "\\033[32m${text}\\033[0m\\n"; read more`],
-        env: { HOME: env.home, TERM: 'xterm-256color' },
-        replaceEnv: true,
-        cwd: env.home,
+      const run = posix.join(env.home, 'r');
+      const base = posix.join(env.home, '.s');
+      const host = posix.join(base, 'h');
+      for (const d of [run, base, host]) mkdirSync(d, { recursive: true, mode: 0o700 });
+      const sock = posix.join(run, 'hc.sock');
+      const ic = new InternalCore({
+        dirs: { home: env.home, base, host, run },
+        session: 'tm',
+        socket: sock,
+        logger: () => {},
+        holderBin: testHolder(env.home),
+        coreBin: testTermcore(env.home),
+        daemonArgs: ['--heartbeat-ms', '0', '--fg-poll-ms', '0'],
       });
-      let grid: InstanceType<typeof GhosttyGrid> | undefined;
+      await ic.start();
+      const s = connect(sock);
+      s.on('error', () => {});
+      await new Promise<void>((res, rej) => {
+        s.once('connect', res);
+        s.once('error', rej);
+      });
+      const { conn } = await Conn.dial(s, AbortSignal.timeout(5000));
       try {
-        const vt = (grid = new GhosttyGrid(24, 12));
-        client.onData((bytes) => vt.feed(bytes, () => {}));
-        await client.replay(0n);
-        const screen = () => vt.format().toString();
-        await until(() => screen().includes('ready'), 'initial PTY frame');
+        const created = await conn.call<{ address: string }>('terminal.run', {
+          argv: ['/bin/sh', '-c', `printf "ready\\n"; read value; printf "\\033[32m${text}\\033[0m\\n"; read more`],
+          cwd: env.home,
+          size: { cols: 24, rows: 12 },
+        });
+        const screen = async () => (await conn.call<{ text: string }>('terminal.read', { terminal: created.address })).text;
+        await until(async () => (await screen()).includes('ready'), 'initial PTY frame');
         const m = new TextMatcher();
-        m.observe(screen(), env.now++);
+        m.observe(await screen(), env.now++);
         const a = env.claudeTranscript('', p.cwd, sid(1), env.now);
         env.claudeTranscript('', p.cwd, sid(2), env.now);
-        await client.write('go\n');
-        await until(() => screen().includes('tower.'), 'styled PTY output');
-        m.observe(screen(), env.now++);
+        const { stream } = await conn.attach({ terminal: created.address, cols: 24, rows: 12 });
+        stream.write(Buffer.from('go\n'));
+        await until(async () => (await screen()).includes('tower.'), 'styled PTY output');
+        m.observe(await screen(), env.now++);
         append(a, text);
         expect(await m.recommend(env.r, 'claude', p, signal)).toBe(sid(1));
+        stream.close();
       } finally {
-        await client.stop();
-        client.disconnect();
-        grid?.dispose();
+        conn.close();
+        await ic.stop();
       }
     },
     HOLDER_BUILD_TIMEOUT_MS + 30_000,

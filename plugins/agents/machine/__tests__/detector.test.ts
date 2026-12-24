@@ -13,7 +13,6 @@ import type { AttachParams, Notification, Output, Terminal } from '../../../../b
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import type { ResolvedSession, Proc, ResolutionResult } from '../../../../backend/machine/agents/sessions.ts';
 import { SessionChoices } from '../choices.ts';
-import { VtTracker } from '../../../../backend/machine/termcore/vt.ts';
 import {
   DETECT_TIMING,
   Detector,
@@ -637,51 +636,39 @@ test('OSC status survives matching reads, which require new output and stop afte
   expect(core.reads).toHaveLength(3);
 });
 
-// New Codex CLI emits colon-separated OSC 7501 status reports (including
-// startup dialog sub-records with :id=startup/...). VtTracker must parse them
-// into root status / sub-records so Detector transitions through real states
-// rather than locking on unknown.
-test('codex OSC 7501 reports flow from VtTracker through Detector', async () => {
-  const vt = new VtTracker(80, 24);
-  try {
-    const { d, evs } = detector();
-    d.resync([
-      {
-        ...agentTerm('t1', 'codex', 42, '/w'),
-        foreground: { pid: 42, name: 'codex', argv: ['codex', '--remote', 'ws://127.0.0.1:9000'], cwd: '/w' },
-        status: null,
-        reported: false,
-      },
-    ]);
-    want(await evs.next(), 'codex', 'unknown');
+// Codex OSC 7501 status notifications (root status changes after startup
+// sub-records are ignored by termcore's OSC parser) transition Detector
+// through real states rather than locking on unknown.
+test('codex OSC 7501 status events transition Detector through real states', async () => {
+  const { d, evs } = detector();
+  d.resync([
+    {
+      ...agentTerm('t1', 'codex', 42, '/w'),
+      foreground: { pid: 42, name: 'codex', argv: ['codex', '--remote', 'ws://127.0.0.1:9000'], cwd: '/w' },
+      status: null,
+      reported: false,
+    },
+  ]);
+  want(await evs.next(), 'codex', 'unknown');
 
-    const emit = (seq: string) => {
-      const delta = vt.feed(Buffer.from(seq));
-      if (delta.statusChanged) d.event(ev('status', 't1', delta.statusChanged));
-    };
+  // Startup sub-record notifications carry root status: null and do not corrupt state.
+  d.event(ev('status', 't1', { status: null, reported: false, turn: 0 }));
+  await evs.none();
 
-    // Startup dialog sub-record does not corrupt root status.
-    emit('\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x1b\\');
-    emit('\x1b]7501;state=clear:id=startup/trust\x1b\\');
-    await evs.none();
+  d.event(ev('status', 't1', { status: { state: 'idle', app: 'codex' }, reported: true, turn: 0 }));
+  want(await evs.next(), 'codex', 'idle');
 
-    emit('\x1b]7501;state=idle:app=codex\x1b\\');
-    want(await evs.next(), 'codex', 'idle');
+  d.event(ev('status', 't1', { status: { state: 'working', app: 'codex' }, reported: true, turn: 0 }));
+  want(await evs.next(), 'codex', 'working');
 
-    emit('\x1b]7501;state=working:app=codex\x1b\\');
-    want(await evs.next(), 'codex', 'working');
+  d.event(ev('status', 't1', { status: { state: 'blocked', app: 'codex', kind: 'permission' }, reported: true, turn: 0 }));
+  want(await evs.next(), 'codex', 'blocked');
 
-    emit('\x1b]7501;state=blocked:app=codex:kind=permission\x1b\\');
-    want(await evs.next(), 'codex', 'blocked');
+  d.event(ev('status', 't1', { status: { state: 'working', app: 'codex' }, reported: true, turn: 0 }));
+  want(await evs.next(), 'codex', 'working');
 
-    emit('\x1b]7501;state=working:app=codex\x1b\\');
-    want(await evs.next(), 'codex', 'working');
-
-    emit('\x1b]7501;state=done:app=codex\x1b\\');
-    want(await evs.next(), 'codex', 'done');
-  } finally {
-    vt.dispose();
-  }
+  d.event(ev('status', 't1', { status: { state: 'done', app: 'codex' }, reported: true, turn: 1 }));
+  want(await evs.next(), 'codex', 'done');
 });
 
 test('strict ambiguity reports session_status ambiguous and recovers once resolved', async () => {

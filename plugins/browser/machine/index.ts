@@ -53,6 +53,7 @@ const SKIP_PROCESS_NAMES: ReadonlySet<string> = new Set([
   'agy',
   'antigravity',
   'pty-holder',
+  'termcore',
   SLUG,
 ]);
 const SEMVER_BIN_RE = /^\d+\.\d+\.\d+/;

@@ -43,7 +43,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         return ensure(conn, h, core, signal, failed);
       case 'start':
       case 'restart': {
-        const { decision } = await core.decide(pref, signal);
+        const { state, decision } = await core.decide(pref, signal);
         if (decision.action === 'refuse-occupied') {
           return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`));
         }
@@ -51,8 +51,8 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         const running = decision.action === 'adopt';
         if (kind === 'internal') {
           try {
-            if (h.action === 'restart') await core.internal.restart();
-            else await core.internal.start();
+            if (h.action === 'restart') await core.internal.restart(signal);
+            else await core.internal.ensureRunning(state, false, signal);
           } catch (e) {
             return failed(codeOf(e, HCCode.StartFailed), e);
           }
@@ -118,7 +118,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
  * the completed state. */
 async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSignal, failed: Failed): Promise<void> {
   const pref = h.core ?? 'auto';
-  const { decision } = await core.decide(pref, signal);
+  const { state, decision } = await core.decide(pref, signal);
   if (decision.action === 'refuse-occupied') {
     return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`), {
       hc_installed: false,
@@ -127,18 +127,13 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
   const kind = decision.kind;
   const running = decision.action === 'adopt';
   if (kind === 'internal') {
-    // Started when this node does not serve it yet (none runs, or another
-    // node of the instance still does, which lets go first).
-    const action: 'start' | 'restart' | undefined = !core.internal.running ? 'start' : h.restart ? 'restart' : undefined;
-    if (action) {
-      try {
-        signal.throwIfAborted();
-        if (action === 'restart') await core.internal.restart();
-        else await core.internal.start();
-      } catch (e) {
-        const sys = classifySystemError(e);
-        return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, { hc_installed: false });
-      }
+    let action: 'start' | 'restart' | undefined;
+    try {
+      signal.throwIfAborted();
+      action = await core.internal.ensureRunning(state, h.restart === true, signal);
+    } catch (e) {
+      const sys = classifySystemError(e);
+      return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, { hc_installed: false });
     }
     await writeLine(conn.stream, {
       ok: true,

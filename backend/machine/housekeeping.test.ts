@@ -75,12 +75,14 @@ describe('housekeeping', () => {
     for (const name of ['me', 'idle', 'gone', 'recent']) mkdirSync(join(dir, name, 'hc'), { recursive: true });
     for (const name of ['idle', 'gone']) writeFileSync(join(dir, name, 'node.log'), '');
     writeFileSync(join(dir, 'idle', 'pty-holder'), '');
+    writeFileSync(join(dir, 'idle', 'termcore'), '');
     age(join(dir, 'idle'), 40 * DAY);
     age(join(dir, 'gone'), 200 * DAY);
     age(join(dir, 'me'), 400 * DAY);
     await pruneHosts(dir, 'me', new Date(), discard);
     expect(existsSync(join(dir, 'idle', 'hc'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'pty-holder'))).toBe(true);
+    expect(existsSync(join(dir, 'idle', 'termcore'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'node.log'))).toBe(false);
     expect(Date.now() - statSync(join(dir, 'idle')).mtimeMs).toBeGreaterThan(39 * DAY);
     expect(existsSync(join(dir, 'gone'))).toBe(false);

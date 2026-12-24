@@ -189,7 +189,8 @@ test.skipIf(!BIN)(
     }
 
     const holder = process.env.IT_HOLDER_BIN;
-    if (holder) {
+    const termcore = process.env.IT_TERMCORE_BIN;
+    if (holder && termcore) {
       // This second start has no live programs. Drop every session before
       // taking the offline locks, then import and start a packaged node.
       await s.request({ op: Op.HC, action: 'start', digest }, { timeoutMs: 60_000 });
@@ -205,10 +206,12 @@ test.skipIf(!BIN)(
       await agent!.close();
       session = undefined;
       const native = readFileSync(holder);
+      const nativeCore = readFileSync(termcore);
       const options = {
         env: {},
         carryHC: () => ({ digest, gz: gzipSync(exe) }),
         carryPtyHolder: () => ({ digest: createHash('sha256').update(native).digest('hex'), gz: gzipSync(native) }),
+        carryTermcore: () => ({ digest: createHash('sha256').update(nativeCore).digest('hex'), gz: gzipSync(nativeCore) }),
       };
       const dirs = dirsFor(INSTANCE);
       const migrated = await migrateTerminalCore(INSTANCE, dirs, options);
