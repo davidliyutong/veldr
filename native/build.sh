@@ -44,12 +44,42 @@ RUST_TARGETS=(
 PYTHON=${PYTHON:-python3}
 command -v "$PYTHON" >/dev/null 2>&1 || PYTHON=python
 
+is_windows_host() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+to_win_mixed() {
+  if is_windows_host && command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+to_win_native() {
+  if is_windows_host && command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+toml_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '%s' "$s"
+}
+
 # Discovers declared plugin native Rust crates from spec/generated/registry.json.
 # Emits "<id> <rust_dir> <targets_csv>" lines (zero hardcoded plugin lists).
 list_plugin_natives() {
   local reg="$root/spec/generated/registry.json"
   [[ -f "$reg" ]] || return 0
-  "$PYTHON" - "$reg" <<'PY'
+  "$PYTHON" - "$(to_win_mixed "$reg")" <<'PY' | tr -d '\r'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     doc = json.load(fh)
@@ -179,8 +209,46 @@ host_native_platform() {
   echo "${os}-${arch}${suffix}"
 }
 
+ensure_win_exec() { # linker_dir zig_bin
+  local linker_dir=$1 zig_bin=$2
+  local exe="$linker_dir/win-exec.exe"
+  local src="$here/scripts/win-exec.c"
+  if [[ ! -x "$exe" || "$src" -nt "$exe" ]]; then
+    "$zig_bin" cc -O2 -Wall -Wextra -Werror -municode -o "$(to_win_mixed "$exe")" "$(to_win_mixed "$src")" >&2
+  fi
+  echo "$exe"
+}
+
+write_win_wrapper() { # linker_dir zig_bin name cfg_body
+  local linker_dir=$1 zig_bin=$2 name=$3 cfg_body=$4
+  local base_exe
+  base_exe=$(ensure_win_exec "$linker_dir" "$zig_bin")
+  local exe="$linker_dir/$name.exe"
+  local cfg="$linker_dir/$name.cfg"
+  if [[ ! -f "$exe" || "$base_exe" -nt "$exe" ]]; then
+    cp "$base_exe" "$exe"
+    chmod 0755 "$exe"
+  fi
+  if [[ ! -f "$cfg" ]] || [[ "$(cat "$cfg")" != "$cfg_body" ]]; then
+    printf '%s\n' "$cfg_body" > "$cfg"
+  fi
+  to_win_mixed "$exe"
+}
+
 write_zig_linker() { # linker_dir zig_bin platform zig_target
   local linker_dir=$1 zig_bin=$2 platform=$3 zig_target=$4
+  if is_windows_host; then
+    local bash_win zig_win script_win cfg_body
+    bash_win=$(to_win_mixed "$(command -v bash)")
+    [[ "$bash_win" == *.exe ]] || bash_win="${bash_win}.exe"
+    zig_win=$(to_win_mixed "$zig_bin")
+    [[ "$zig_win" == *.exe ]] || zig_win="${zig_win}.exe"
+    script_win=$(to_win_mixed "$here/scripts/zig-cc.sh")
+    cfg_body=$(printf 'env:MSYS2_ARG_CONV_EXCL=*\nenv:ZIG_BIN=%s\narg:%s\narg:%s\narg:%s' \
+      "$zig_win" "$bash_win" "$script_win" "$zig_target")
+    write_win_wrapper "$linker_dir" "$zig_bin" "zig-cc-$platform" "$cfg_body"
+    return 0
+  fi
   local script="$linker_dir/zig-cc-$platform" body
   body=$(printf '#!/usr/bin/env bash\nexport ZIG_BIN="%s"\nexec "%s/scripts/zig-cc.sh" "%s" "$@"\n' "$zig_bin" "$here" "$zig_target")
   if [[ ! -f "$script" ]] || [[ "$(cat "$script")" != "$body" ]]; then
@@ -206,8 +274,8 @@ rust_target_info() { # platform -> "<triple>:<zig_target>"
 rust_cdylib_info() { # manifest_path -> "<pkg_name> <lib_stem>"
   local manifest=$1 tmp
   tmp=$(mktemp)
-  cargo metadata --no-deps --locked --manifest-path "$manifest" --format-version 1 > "$tmp"
-  "$PYTHON" - "$tmp" <<'PY'
+  cargo metadata --no-deps --locked --manifest-path "$(to_win_mixed "$manifest")" --format-version 1 > "$tmp"
+  "$PYTHON" - "$(to_win_mixed "$tmp")" <<'PY' | tr -d '\r'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     meta = json.load(fh)
@@ -230,7 +298,7 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
   local manifest=$1 pkg=$2 lib_stem=$3 install_name=$4 platform=$5 triple=$6 zig_target=$7 dest=$8
   local zig_bin sysroot linker_dir linker_script
   zig_bin=$(command -v zig)
-  sysroot=$(rustc --print sysroot)
+  sysroot=$(rustc --print sysroot | tr -d '\r')
   linker_dir="$CARGO_TARGET_DIR/linkers"
   mkdir -p "$linker_dir"
   linker_script=$(write_zig_linker "$linker_dir" "$zig_bin" "$platform" "$zig_target")
@@ -250,17 +318,32 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
   triple_upper=$(printf '%s' "$triple" | tr '[:lower:]-' '[:upper:]_')
   triple_lower=$(printf '%s' "$triple" | tr '-' '_')
 
-  local ar_script="$linker_dir/zig-ar" ar_body
-  ar_body=$(printf '#!/usr/bin/env bash\nexec "%s" ar "$@"\n' "$zig_bin")
-  if [[ ! -f "$ar_script" ]] || [[ "$(cat "$ar_script")" != "$ar_body" ]]; then
-    printf '%s\n' "$ar_body" > "$ar_script"
-    chmod 0755 "$ar_script"
-  fi
-  local ranlib_script="$linker_dir/zig-ranlib" ranlib_body
-  ranlib_body=$(printf '#!/usr/bin/env bash\nexec "%s" ranlib "$@"\n' "$zig_bin")
-  if [[ ! -f "$ranlib_script" ]] || [[ "$(cat "$ranlib_script")" != "$ranlib_body" ]]; then
-    printf '%s\n' "$ranlib_body" > "$ranlib_script"
-    chmod 0755 "$ranlib_script"
+  local ar_script ranlib_script rustc_wrapper zig_win bash_win
+  if is_windows_host; then
+    zig_win=$(to_win_mixed "$zig_bin")
+    [[ "$zig_win" == *.exe ]] || zig_win="${zig_win}.exe"
+    bash_win=$(to_win_mixed "$(command -v bash)")
+    [[ "$bash_win" == *.exe ]] || bash_win="${bash_win}.exe"
+    ar_script=$(write_win_wrapper "$linker_dir" "$zig_bin" zig-ar "$(printf 'arg:%s\narg:ar' "$zig_win")")
+    ranlib_script=$(write_win_wrapper "$linker_dir" "$zig_bin" zig-ranlib "$(printf 'arg:%s\narg:ranlib' "$zig_win")")
+    rustc_wrapper=$(write_win_wrapper "$linker_dir" "$zig_bin" rustc-repro \
+      "$(printf 'env:MSYS2_ARG_CONV_EXCL=*\narg:%s\narg:%s' "$bash_win" "$(to_win_mixed "$here/scripts/rustc-repro.sh")")")
+  else
+    ar_script="$linker_dir/zig-ar"
+    local ar_body
+    ar_body=$(printf '#!/usr/bin/env bash\nexec "%s" ar "$@"\n' "$zig_bin")
+    if [[ ! -f "$ar_script" ]] || [[ "$(cat "$ar_script")" != "$ar_body" ]]; then
+      printf '%s\n' "$ar_body" > "$ar_script"
+      chmod 0755 "$ar_script"
+    fi
+    ranlib_script="$linker_dir/zig-ranlib"
+    local ranlib_body
+    ranlib_body=$(printf '#!/usr/bin/env bash\nexec "%s" ranlib "$@"\n' "$zig_bin")
+    if [[ ! -f "$ranlib_script" ]] || [[ "$(cat "$ranlib_script")" != "$ranlib_body" ]]; then
+      printf '%s\n' "$ranlib_body" > "$ranlib_script"
+      chmod 0755 "$ranlib_script"
+    fi
+    rustc_wrapper="$here/scripts/rustc-repro.sh"
   fi
 
   local cargo_home_real sysroot_real
@@ -269,16 +352,47 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
 
   # Order matters: rustc evaluates --remap-path-prefix last-match-wins, so
   # put $root=/src first and nested .toolchains paths after it.
-  local rustflags_items=(
-    "--remap-path-prefix=$root=/src"
-    "--remap-path-prefix=$CARGO_HOME=/cargo"
-    "--remap-path-prefix=$cargo_home_real=/cargo"
-    "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
-    "--remap-path-prefix=$sysroot=/rustc"
-    "--remap-path-prefix=$sysroot_real=/rustc"
-    "-C" "symbol-mangling-version=v0"
-  )
-  local cflags_repro="-fno-sanitize=undefined -DNDEBUG -ffile-prefix-map=$root=/src -ffile-prefix-map=$CARGO_HOME=/cargo -ffile-prefix-map=$cargo_home_real=/cargo -ffile-prefix-map=$CARGO_TARGET_DIR=/target"
+  local rustflags_items=() cflags_repro
+  if is_windows_host; then
+    local root_w root_m ch_w ch_m chr_w chr_m ct_w ct_m sr_w sr_m srr_w srr_m
+    root_w=$(to_win_native "$root"); root_m=$(to_win_mixed "$root")
+    ch_w=$(to_win_native "$CARGO_HOME"); ch_m=$(to_win_mixed "$CARGO_HOME")
+    chr_w=$(to_win_native "$cargo_home_real"); chr_m=$(to_win_mixed "$cargo_home_real")
+    ct_w=$(to_win_native "$CARGO_TARGET_DIR"); ct_m=$(to_win_mixed "$CARGO_TARGET_DIR")
+    sr_w=$(to_win_native "$sysroot"); sr_m=$(to_win_mixed "$sysroot")
+    srr_w=$(to_win_native "$sysroot_real"); srr_m=$(to_win_mixed "$sysroot_real")
+    rustflags_items=(
+      "--remap-path-prefix=$root_w=/src"
+      "--remap-path-prefix=$root_m=/src"
+      "--remap-path-prefix=$ch_w=/cargo"
+      "--remap-path-prefix=$ch_m=/cargo"
+    )
+    if [[ "$chr_w" != "$ch_w" ]]; then
+      rustflags_items+=("--remap-path-prefix=$chr_w=/cargo" "--remap-path-prefix=$chr_m=/cargo")
+    fi
+    rustflags_items+=(
+      "--remap-path-prefix=$ct_w=/target"
+      "--remap-path-prefix=$ct_m=/target"
+      "--remap-path-prefix=$sr_w=/rustc"
+      "--remap-path-prefix=$sr_m=/rustc"
+    )
+    if [[ "$srr_w" != "$sr_w" ]]; then
+      rustflags_items+=("--remap-path-prefix=$srr_w=/rustc" "--remap-path-prefix=$srr_m=/rustc")
+    fi
+    rustflags_items+=("-C" "symbol-mangling-version=v0")
+    cflags_repro="-fno-sanitize=undefined -DNDEBUG -ffile-prefix-map=$root_m=/src -ffile-prefix-map=$ch_m=/cargo -ffile-prefix-map=$chr_m=/cargo -ffile-prefix-map=$ct_m=/target"
+  else
+    rustflags_items=(
+      "--remap-path-prefix=$root=/src"
+      "--remap-path-prefix=$CARGO_HOME=/cargo"
+      "--remap-path-prefix=$cargo_home_real=/cargo"
+      "--remap-path-prefix=$CARGO_TARGET_DIR=/target"
+      "--remap-path-prefix=$sysroot=/rustc"
+      "--remap-path-prefix=$sysroot_real=/rustc"
+      "-C" "symbol-mangling-version=v0"
+    )
+    cflags_repro="-fno-sanitize=undefined -DNDEBUG -ffile-prefix-map=$root=/src -ffile-prefix-map=$CARGO_HOME=/cargo -ffile-prefix-map=$cargo_home_real=/cargo -ffile-prefix-map=$CARGO_TARGET_DIR=/target"
+  fi
   case "$platform" in
     linux-*-musl)
       rustflags_items+=("-C" "target-feature=-crt-static" "-C" "link-self-contained=no")
@@ -290,7 +404,7 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
   local rustflags_toml="["
   local item sep=""
   for item in "${rustflags_items[@]}"; do
-    rustflags_toml+="${sep}\"${item//\"/\\\"}\""
+    rustflags_toml+="${sep}\"$(toml_escape "$item")\""
     sep=","
   done
   rustflags_toml+="]"
@@ -303,29 +417,47 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
     local stub_dir="$CARGO_TARGET_DIR/win-node-stub"
     mkdir -p "$stub_dir"
     : > "$stub_dir/libnode.dll"
-    extra_env+=("LIBNODE_PATH=$stub_dir")
-    # rustc invokes `x86_64-w64-mingw32-dlltool` for `raw-dylib` imports; route
-    # it to pinned `zig dlltool` so cross-compilation needs no host mingw tools.
-    local dlltool_script="$linker_dir/x86_64-w64-mingw32-dlltool" dlltool_body
-    dlltool_body=$(printf '#!/usr/bin/env bash\nexec "%s" dlltool "$@"\n' "$zig_bin")
-    if [[ ! -f "$dlltool_script" ]] || [[ "$(cat "$dlltool_script")" != "$dlltool_body" ]]; then
-      printf '%s\n' "$dlltool_body" > "$dlltool_script"
-      chmod 0755 "$dlltool_script"
+    extra_env+=("LIBNODE_PATH=$(to_win_mixed "$stub_dir")")
+  fi
+  if [[ "$triple" == x86_64-pc-windows-gnu || "$host_triple" == x86_64-pc-windows-gnu ]]; then
+    # rustc invokes `x86_64-w64-mingw32-dlltool` (cross) or `dlltool.exe` (native
+    # Windows host) for `raw-dylib` imports; route both to pinned `zig dlltool`.
+    if is_windows_host; then
+      local dlltool_cfg
+      dlltool_cfg=$(printf 'arg:%s\narg:dlltool' "$zig_win")
+      write_win_wrapper "$linker_dir" "$zig_bin" x86_64-w64-mingw32-dlltool "$dlltool_cfg" >/dev/null
+      write_win_wrapper "$linker_dir" "$zig_bin" dlltool "$dlltool_cfg" >/dev/null
+    else
+      local dlltool_script="$linker_dir/x86_64-w64-mingw32-dlltool" dlltool_body
+      dlltool_body=$(printf '#!/usr/bin/env bash\nexec "%s" dlltool "$@"\n' "$zig_bin")
+      if [[ ! -f "$dlltool_script" ]] || [[ "$(cat "$dlltool_script")" != "$dlltool_body" ]]; then
+        printf '%s\n' "$dlltool_body" > "$dlltool_script"
+        chmod 0755 "$dlltool_script"
+      fi
     fi
   fi
 
   local rust_host_triple rust_ld64_lld=""
-  rust_host_triple=$(rustc -vV | awk '/^host:/{print $2}')
-  if [[ -x "$sysroot/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld" ]]; then
-    rust_ld64_lld="$sysroot/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld"
-  elif [[ -x "$sysroot/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld.exe" ]]; then
-    rust_ld64_lld="$sysroot/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld.exe"
+  rust_host_triple=$(rustc -vV | tr -d '\r' | awk '/^host:/{print $2}')
+  local sysroot_m
+  sysroot_m=$(to_win_mixed "$sysroot")
+  if [[ -x "$sysroot_m/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld" ]]; then
+    rust_ld64_lld="$sysroot_m/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld"
+  elif [[ -x "$sysroot_m/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld.exe" ]]; then
+    rust_ld64_lld="$sysroot_m/lib/rustlib/$rust_host_triple/bin/gcc-ld/ld64.lld.exe"
+  fi
+
+  local zig_bin_env="$zig_bin"
+  if is_windows_host; then
+    zig_bin_env=$zig_win
   fi
 
   (
     unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
     export PATH="$linker_dir:$PATH"
-    export RUSTC_WRAPPER="$here/scripts/rustc-repro.sh"
+    export CARGO_HOME="$(to_win_mixed "$CARGO_HOME")"
+    export CARGO_TARGET_DIR="$(to_win_mixed "$CARGO_TARGET_DIR")"
+    export RUSTC_WRAPPER="$rustc_wrapper"
     export RUST_LD64_LLD="$rust_ld64_lld"
     export RUST_DYLIB_INSTALL_NAME="$install_name"
     export "CARGO_TARGET_${host_upper}_LINKER=$host_linker"
@@ -338,12 +470,12 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
     export "AR_${triple_lower}=$ar_script"
     export "RANLIB_${triple_lower}=$ranlib_script"
     export "CFLAGS_${triple_lower}=$cflags_repro"
-    export ZIG_BIN="$zig_bin"
+    export ZIG_BIN="$zig_bin_env"
     if ((${#extra_env[@]} > 0)); then
       export "${extra_env[@]}"
     fi
     cargo build \
-      --manifest-path "$manifest" \
+      --manifest-path "$(to_win_mixed "$manifest")" \
       --locked \
       --release \
       -p "$pkg" \

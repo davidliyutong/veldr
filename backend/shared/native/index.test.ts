@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import { nativeDevFile } from '#shared/lib/nativefile.ts';
@@ -29,14 +29,14 @@ describe('native addon resolution and loading', () => {
   test('follows strict priority: env -> sibling -> embedded -> dev', async () => {
     const root = tempDir('native-prio-');
     const hostDir = join(root, 'host');
-    const devDir = join(root, 'dist-native');
+    const devDir = '/opt/dist-native';
     const payload = Buffer.from('fake-embedded-native-addon-bytes');
     const gz = gzipSync(payload);
     const envPath = join(root, 'from-env.node');
     const execPath = '/opt/app/bin/' + SLUG;
     const siblingPath = `/opt/app/bin/${SLUG}-native.node`;
     const devFile = nativeDevFile('native', 'darwin', 'arm64');
-    const devPath = join(devDir, devFile);
+    const devPath = posix.join(devDir, devFile);
 
     const existing = new Set<string>([siblingPath, devPath]);
     const exists = (p: string) => existing.has(p);

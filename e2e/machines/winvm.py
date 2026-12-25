@@ -674,6 +674,11 @@ def windows_test_script(suite, dist):
     steps = [r'''#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+# Reuse SHA-256-verified pinned Zig/Rust toolchains and Cargo crate cache across
+# ephemeral snapshot runs on the same Windows host while keeping compiled build
+# targets inside the per-run snapshot so disk usage stays bounded.
+export NATIVE_TOOLCHAINS="${NATIVE_TOOLCHAINS:-$HOME/.cache/winvm-toolchains}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.toolchains/rust-target}"
 declare -A result
 summary=()
 failed=0
@@ -711,7 +716,9 @@ step() {
         # Keep the cold Rust toolchain download outside the loopback deadline.
         step('native', '', 'native_arch=$(bun -p \'process.arch === "x64" ? "amd64" : process.arch\')\n'
              'bash native/build.sh host native "$PWD/dist/native/native-windows-$native_arch.node"')
-        step('hub', 'client-deps vt native', 'EXTENDED_TESTS=1 pnpm -C backend test:hub')
+        # Bun's default 5s per-test timeout is too tight on a 4-vCPU Windows VM
+        # running 230+ extended test files in one process (GC pauses reach ~2-4s).
+        step('hub', 'client-deps vt native', 'EXTENDED_TESTS=1 pnpm -C backend test:hub --timeout 15000')
     if suite in ('all', 'web'):
         step('renderer-deps', 'client-deps', 'pnpm -C renderer install --frozen-lockfile')
         step('packages', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test:packages')

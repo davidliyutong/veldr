@@ -17,6 +17,22 @@ set -euo pipefail
 rustc=$1
 shift
 
+# Expand any @response-file arguments passed by Cargo (e.g. on Windows when the
+# rustc command line exceeds Win32 CreateProcessW's 32 KiB limit). rustc @files
+# are UTF-8 with one raw argument per line.
+in_args=()
+used_rsp=0
+for arg in "$@"; do
+  if [[ "$arg" == @* && -f "${arg#@}" ]]; then
+    used_rsp=1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      in_args+=("${line%$'\r'}")
+    done < "${arg#@}"
+  else
+    in_args+=("$arg")
+  fi
+done
+
 has_target=0
 is_probe=0
 crate_name=""
@@ -25,7 +41,7 @@ crate_types=""
 cfgs=""
 
 prev=""
-for arg in "$@"; do
+for arg in "${in_args[@]}"; do
   case "$prev" in
     --crate-name) crate_name=$arg; prev=""; continue ;;
     --target) target=$arg; has_target=1; prev=""; continue ;;
@@ -43,8 +59,27 @@ for arg in "$@"; do
   esac
 done
 
-if ((has_target == 0 || is_probe == 1)) || [[ -z "$crate_name" ]]; then
+run_rustc() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      local joined="$*"
+      if ((used_rsp == 1 || ${#joined} > 8000)); then
+        local rsp rsp_win rc=0
+        rsp=$(mktemp)
+        printf '%s\n' "$@" > "$rsp"
+        rsp_win=$(cygpath -m "$rsp")
+        "$rustc" "@$rsp_win" || rc=$?
+        rm -f "$rsp"
+        return "$rc"
+      fi
+      ;;
+  esac
   exec "$rustc" "$@"
+}
+
+if ((has_target == 0 || is_probe == 1)) || [[ -z "$crate_name" ]]; then
+  run_rustc "${in_args[@]}"
+  exit $?
 fi
 
 # Sort cfg flags so flag order cannot perturb the deterministic metadata tag.
@@ -58,7 +93,7 @@ fi
 
 out_args=()
 expect_c=0
-for arg in "$@"; do
+for arg in "${in_args[@]}"; do
   if ((expect_c)); then
     expect_c=0
     case "$arg" in
@@ -81,4 +116,4 @@ for arg in "$@"; do
   esac
 done
 
-exec "$rustc" "${out_args[@]}"
+run_rustc "${out_args[@]}"

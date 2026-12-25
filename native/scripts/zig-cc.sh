@@ -20,6 +20,129 @@ zig=${ZIG_BIN:-zig}
 export SOURCE_DATE_EPOCH=0
 args=(-target "$target")
 extra=()
+tmp_rsp=()
+
+cleanup() {
+  if ((${#tmp_rsp[@]} > 0)); then
+    rm -f "${tmp_rsp[@]}"
+  fi
+}
+trap cleanup EXIT
+
+win_path() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) cygpath -m "$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+run_final() {
+  if ((${#tmp_rsp[@]} > 0)); then
+    "$@"
+    return $?
+  fi
+  exec "$@"
+}
+
+# Filters a GNU/MSVC @response-file for macOS ld64.lld linking.
+filter_macos_lld_rsp() { # rsp_in rsp_out
+  local rsp_in=$1 rsp_out=$2 line raw unq skip=0 part
+  local -a wl_parts
+  : > "$rsp_out"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    raw=$line
+    unq=$line
+    if [[ "$unq" == \"*\" ]]; then
+      unq=${unq#\"}
+      unq=${unq%\"}
+    fi
+    if ((skip)); then
+      skip=0
+      continue
+    fi
+    case "$unq" in
+      -arch | -isysroot | -syslibroot | -target)
+        skip=1
+        ;;
+      --target=* | -dynamiclib | -nodefaultlibs | -m64 | -mmacosx-version-min=* | -liconv | -lSystem | -lc | -lm | -Wl)
+        ;;
+      -Wl,-macosx_version_min,* | -Wl,-syslibroot,*)
+        ;;
+      -Wl,*)
+        IFS=',' read -ra wl_parts <<< "${unq#-Wl,}"
+        for part in "${wl_parts[@]}"; do
+          if [[ "$raw" == \"*\" ]]; then
+            printf '"%s"\n' "$part" >> "$rsp_out"
+          else
+            printf '%s\n' "$part" >> "$rsp_out"
+          fi
+        done
+        ;;
+      *)
+        printf '%s\n' "$raw" >> "$rsp_out"
+        ;;
+    esac
+  done < "$rsp_in"
+}
+
+# Filters a GNU/MSVC @response-file for macOS zig cc linking (non-dylib).
+filter_macos_cc_rsp() { # rsp_in rsp_out
+  local rsp_in=$1 rsp_out=$2 line raw unq skip=0
+  : > "$rsp_out"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    raw=$line
+    unq=$line
+    if [[ "$unq" == \"*\" ]]; then
+      unq=${unq#\"}
+      unq=${unq%\"}
+    fi
+    if ((skip)); then
+      skip=0
+      continue
+    fi
+    case "$unq" in
+      -arch | -isysroot | -syslibroot | -target)
+        skip=1
+        ;;
+      --target=* | -mmacosx-version-min=* | -m64 | -Wl,-macosx_version_min,* | -Wl,-syslibroot,* | -liconv | -Wl)
+        ;;
+      *)
+        printf '%s\n' "$raw" >> "$rsp_out"
+        ;;
+    esac
+  done < "$rsp_in"
+}
+
+# Filters a GNU/MSVC @response-file for generic (Linux) zig cc linking.
+filter_generic_rsp() { # rsp_in rsp_out
+  local rsp_in=$1 rsp_out=$2 line raw unq skip=0
+  : > "$rsp_out"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    raw=$line
+    unq=$line
+    if [[ "$unq" == \"*\" ]]; then
+      unq=${unq#\"}
+      unq=${unq%\"}
+    fi
+    if ((skip)); then
+      skip=0
+      continue
+    fi
+    case "$unq" in
+      -target)
+        skip=1
+        ;;
+      --target=*)
+        ;;
+      *)
+        printf '%s\n' "$raw" >> "$rsp_out"
+        ;;
+    esac
+  done < "$rsp_in"
+}
 
 case "$target" in
   *-macos*)
@@ -28,6 +151,12 @@ case "$target" in
       if [[ "$arg" == "-dynamiclib" ]]; then
         is_dylib=1
         break
+      elif [[ "$arg" == @* ]]; then
+        rsp=${arg#@}
+        if [[ -f "$rsp" ]] && tr -d '\r' < "$rsp" | grep -qE '^"?-dynamiclib"?$'; then
+          is_dylib=1
+          break
+        fi
       fi
     done
 
@@ -38,7 +167,7 @@ case "$target" in
     # Linux hosts produce byte-for-byte identical binaries.
     if ((is_dylib)) && [[ -n "${RUST_LD64_LLD:-}" && -x "${RUST_LD64_LLD}" ]]; then
       zig_dir=$(cd "$(dirname "$zig")" && pwd)
-      tbd="$zig_dir/lib/libc/darwin/libSystem.tbd"
+      tbd=$(win_path "$zig_dir/lib/libc/darwin/libSystem.tbd")
       case "$target" in
         aarch64-macos*) mach_arch=arm64 ;;
         x86_64-macos*) mach_arch=x86_64 ;;
@@ -70,13 +199,25 @@ case "$target" in
             IFS=',' read -ra wl_parts <<< "${arg#-Wl,}"
             lld_args+=("${wl_parts[@]}")
             ;;
+          @*)
+            rsp=${arg#@}
+            if [[ -f "$rsp" ]]; then
+              filtered=$(mktemp)
+              tmp_rsp+=("$filtered")
+              filter_macos_lld_rsp "$rsp" "$filtered"
+              lld_args+=("@$(win_path "$filtered")")
+            else
+              lld_args+=("$arg")
+            fi
+            ;;
           *)
             lld_args+=("$arg")
             ;;
         esac
       done
       lld_args+=("$tbd")
-      exec "$RUST_LD64_LLD" "${lld_args[@]}"
+      run_final "$RUST_LD64_LLD" "${lld_args[@]}"
+      exit $?
     fi
 
     skip_next=0
@@ -91,6 +232,17 @@ case "$target" in
           ;;
         --target=* | -mmacosx-version-min=* | -m64 | -Wl,-macosx_version_min,* | -Wl,-syslibroot,* | -liconv | -Wl)
           ;;
+        @*)
+          rsp=${arg#@}
+          if [[ -f "$rsp" ]]; then
+            filtered=$(mktemp)
+            tmp_rsp+=("$filtered")
+            filter_macos_cc_rsp "$rsp" "$filtered"
+            args+=("@$(win_path "$filtered")")
+          else
+            args+=("$arg")
+          fi
+          ;;
         *)
           args+=("$arg")
           ;;
@@ -102,13 +254,6 @@ case "$target" in
     # to `node.dll`/`libnode.dll`/`node.exe`; napi-sys loads symbols dynamically
     # from the current host executable (`bun.exe`, `node.exe`, `electron.exe`).
     skip_next=0
-    tmp_rsp=()
-    cleanup() {
-      if ((${#tmp_rsp[@]} > 0)); then
-        rm -f "${tmp_rsp[@]}"
-      fi
-    }
-    trap cleanup EXIT
     for arg in "$@"; do
       if ((skip_next)); then
         skip_next=0
@@ -139,9 +284,10 @@ case "$target" in
           if [[ -f "$rsp" ]]; then
             filtered=$(mktemp)
             tmp_rsp+=("$filtered")
-            grep -vE '^"?(-lnode|-Wl,-lnode|-l:libnode\.dll(\.a)?|-Wl,-Bdynamic|-Wl,--disable-auto-image-base|-nodefaultlibs|-l:libpthread\.a|-lmsvcrt|-lgcc|-lmingwex|-lmingw32)"?$' "$rsp" \
+            tr -d '\r' < "$rsp" \
+              | grep -vE '^"?(--target=.*|-lnode|-Wl,-lnode|-l:libnode\.dll(\.a)?|-Wl,-Bdynamic|-Wl,--disable-auto-image-base|-nodefaultlibs|-l:libpthread\.a|-lmsvcrt|-lgcc|-lmingwex|-lmingw32)"?$' \
               | sed -E 's/^("-Wl,)(.*\.def")$/"\2/; s/^-Wl,(.*\.def)$/\1/; s/^("?)-lsynchronization("?)$/\1-lapi-ms-win-core-synch-l1-2-0\2/; s/^("?)-lgcc_eh("?)$/\1-lunwind\2/' > "$filtered" || true
-            args+=("@$filtered")
+            args+=("@$(win_path "$filtered")")
           else
             args+=("$arg")
           fi
@@ -151,7 +297,8 @@ case "$target" in
           ;;
       esac
     done
-    exec "$zig" cc "${args[@]}" "${extra[@]}"
+    run_final "$zig" cc "${args[@]}" "${extra[@]}"
+    exit $?
     ;;
   *)
     skip_next=0
@@ -166,6 +313,17 @@ case "$target" in
           ;;
         --target=*)
           ;;
+        @*)
+          rsp=${arg#@}
+          if [[ -f "$rsp" ]]; then
+            filtered=$(mktemp)
+            tmp_rsp+=("$filtered")
+            filter_generic_rsp "$rsp" "$filtered"
+            args+=("@$(win_path "$filtered")")
+          else
+            args+=("$arg")
+          fi
+          ;;
         *)
           args+=("$arg")
           ;;
@@ -174,4 +332,4 @@ case "$target" in
     ;;
 esac
 
-exec "$zig" cc "${args[@]}" "${extra[@]}"
+run_final "$zig" cc "${args[@]}" "${extra[@]}"

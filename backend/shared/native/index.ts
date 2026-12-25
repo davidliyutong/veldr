@@ -385,7 +385,8 @@ export async function resolveNativeAddon(opts: ResolveNativeAddonOptions = {}): 
   const gz = await readEmbeddedGzAsync(opts, standalone);
   if (gz) {
     const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
-    const extracted = extractEmbeddedAddon(gz, hostDir, { platform: opts.platform ?? process.platform });
+    // Extraction writes and verifies real files on the current host OS.
+    const extracted = extractEmbeddedAddon(gz, hostDir);
     return { path: extracted.path, source: 'embedded', digest: extracted.digest };
   }
 
@@ -410,7 +411,8 @@ export function resolveNativeAddonSync(opts: ResolveNativeAddonOptions = {}): Re
   }
   if (gz) {
     const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
-    const extracted = extractEmbeddedAddon(gz, hostDir, { platform: opts.platform ?? process.platform });
+    // Extraction writes and verifies real files on the current host OS.
+    const extracted = extractEmbeddedAddon(gz, hostDir);
     return { path: extracted.path, source: 'embedded', digest: extracted.digest };
   }
 
