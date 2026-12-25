@@ -5,10 +5,10 @@
 // release removes it.
 // Whichever answers on the socket is adopted, whatever the hub asks for:
 // starting the other over it would leave its terminals unreachable. Which
-// one runs is never stored; the socket and the pty-holders tell. The core
-// and its programs belong to the user's account, not to the node: they keep
-// running when the node exits, until the stop action, which only an
-// instance's own command gives, or an explicit offline transition.
+// one runs is never stored; the socket and the pty-holders tell. The
+// programs belong to the user's account, not to the node: they keep running
+// when the node exits, until the stop action, which only an instance's own
+// command gives, or an explicit offline transition.
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';
@@ -73,6 +73,7 @@ export class TerminalCore {
   readonly logger: Logger;
   /** Installs, starts and stops run one at a time. */
   private op: Promise<unknown> = Promise.resolve();
+  private phase: 'serving' | 'handed-over' = 'serving';
   constructor(instance: string, dirs: Dirs, o: TerminalCoreOptions = {}) {
     this.instance = instance;
     this.dirs = dirs;
@@ -263,13 +264,33 @@ export class TerminalCore {
     }
   }
 
-  /** Lets go of the node's own core without ending its terminals (the node
-   * ends or hands over). Serialized against in-flight ensure/start/stop. */
-  async close(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) return;
-    await this.serialized(async () => {
-      if (signal?.aborted) return;
-      await this.internal.detach(signal);
+  /** Whether another node serves the instance now: this one, which only
+   * drains, starts no core any more. */
+  get handedOver(): boolean {
+    return this.phase === 'handed-over';
+  }
+
+  /** Keeps a core of this build that runs already from ending for want of a
+   * node, before any client asks for one. */
+  adopt(signal?: AbortSignal): Promise<void> {
+    return this.serialized(async () => {
+      if (this.phase === 'serving') await this.internal.adopt(await this.takeoverState(signal), signal);
     });
+  }
+
+  /** The node gives way to another. detach: to one of another build, whose
+   * core adopts the terminals; one of the same build goes on with this core. */
+  async handOver(detach: boolean, signal?: AbortSignal): Promise<void> {
+    this.phase = 'handed-over';
+    if (!detach) return;
+    await this.serialized(async () => {
+      if (signal?.aborted) this.internal.release();
+      else await this.internal.detach(signal);
+    });
+  }
+
+  /** The node ends: its core runs on only for another node. */
+  release(): void {
+    this.internal.release();
   }
 }

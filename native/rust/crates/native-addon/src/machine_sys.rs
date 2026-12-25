@@ -1,8 +1,8 @@
 use crate::error::sys_error;
 use machine_sys::{
     argv_of, cwd_of, darwin_is_watchable_fs, environ_of, exec_replace, flock_fd, funlock_fd,
-    is_watchable_fs, is_watchable_fs_async, list_procs, open_dir_at, open_files_of, open_no_links,
-    parent_of, peer_cred, pgid_of, process_group, rename_no_replace, socket_pair, start_of,
+    is_watchable_fs, list_procs, open_dir_at, open_files_of, open_no_links, parent_of, peer_cred,
+    pgid_of, probe_watchable_fs, process_group, rename_no_replace, socket_pair, start_of,
     start_token, tpgid_of, unlink_at, DirPool, DirPoolConfig, DirReader, DEFAULT_DIR_POOL_IDLE_MS,
     DEFAULT_DIR_POOL_SIZE, DEFAULT_DIR_POOL_WAIT_MS, DEFAULT_MAX_ENVIRON_BYTES, DEFAULT_MAX_PROCS,
 };
@@ -130,9 +130,9 @@ pub fn sys_is_watchable_fs(path: String) -> Result<bool> {
 }
 
 #[napi]
-pub async fn sys_is_watchable_fs_async(path: String, timeout_ms: Option<u32>) -> bool {
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(3_000) as u64);
-    is_watchable_fs_async(path, timeout).await
+pub async fn sys_is_watchable_fs_async(path: String, timeout_ms: u32) -> &'static str {
+    let timeout = Duration::from_millis(timeout_ms.into());
+    probe_watchable_fs(path, timeout).await.as_str()
 }
 
 #[napi]

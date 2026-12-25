@@ -22,6 +22,15 @@ const archive = async (entries: [string, Buffer, number?][]) => {
   return output;
 };
 
+/** Why the package is refused. Read before it is asserted on: Bun's
+ * `expect().rejects` can sleep in the event loop past a rejection that has
+ * already come when an earlier file left idle handles behind. */
+const refusal = (bytes: Buffer): Promise<string> =>
+  readPackage(bytes).then(
+    () => '',
+    (e: Error) => e.message,
+  );
+
 test('the archive has one unambiguous, bounded set of ordinary files', async () => {
   const descriptor: [string, Buffer] = ['manifest.json', json];
   const entry: [string, Buffer] = ['dist/hub.mjs', source];
@@ -113,7 +122,7 @@ test('native plugin archives validate per-platform binary paths, sizes, and SHA-
     ['dist/machine.mjs', machineCode],
     ['native/example-linux-amd64.node', Buffer.alloc(nativeBin.length, 0x42), 0o100755],
   ]);
-  await expect(readPackage(tamperedZip)).rejects.toThrow('mismatched plugin native addon');
+  expect(await refusal(tamperedZip)).toContain('mismatched plugin native addon');
 
   // Undeclared native ZIP entry is rejected.
   const extraZip = await archive([
@@ -123,7 +132,7 @@ test('native plugin archives validate per-platform binary paths, sizes, and SHA-
     ['native/example-linux-amd64.node', nativeBin, 0o100755],
     ['native/example-darwin-arm64.node', nativeBin, 0o100755],
   ]);
-  await expect(readPackage(extraZip)).rejects.toThrow('undeclared plugin native ZIP entry');
+  expect(await refusal(extraZip)).toContain('undeclared plugin native ZIP entry');
 
   // Machine-only native plugin cannot declare a Windows artifact.
   expect(

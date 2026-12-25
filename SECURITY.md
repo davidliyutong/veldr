@@ -101,7 +101,7 @@ The chat host checks the agent's actual mode and outstanding request before pass
 
 ### Agent Collaboration
 
-A [collaboration session](docs/features/47-agent-collab.md) belongs to the connection that opened it, and its ID alone cannot impersonate that principal. **An agent can influence a peer running in a more powerful mode** by sending it instructions. Keep agents out of the same collaboration pool if that is unacceptable.
+A [collaboration session](docs/features/47-agent-collab.md) belongs to the connection that opened it, and its ID alone cannot impersonate that principal. **An agent can influence a peer running in a more powerful mode** by sending it instructions. Keep agents out of the same collaboration pool if that is unacceptable. The machine's JavaScript runtime starts the chat host and `collab-mcp` without loading configuration or environment files of the directory it starts in, so an untrusted project cannot run code through them.
 
 Browser interaction needs single-use approval even in Full mode. Page extraction removes form values and hidden content, but page text can still contain secrets or hostile instructions. Managed configuration can change how a tool behaves: review each version before publishing.
 

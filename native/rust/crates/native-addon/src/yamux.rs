@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{self, Cursor};
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{coded_error, yamux_error};
-use crate::splice::{register_splice_handle, unregister_splice_handle, SpliceEndpoint};
+use crate::splice::{register_splice_handle, unregister_splice_handle, RecvSide, SpliceEndpoint};
 
 const CHANNEL_HIGH_WATER: usize = 2 << 20; // 2 MiB
 const CHANNEL_LOW_WATER: usize = 512 << 10; // 512 KiB
@@ -385,7 +385,7 @@ impl NativeYamuxSession {
 
 struct YamuxStreamState {
     control: YamuxStreamControl,
-    recv: Arc<tokio::sync::Mutex<Option<YamuxRecvStream>>>,
+    recv: Arc<tokio::sync::Mutex<RecvSide<YamuxRecvStream>>>,
     send: Arc<tokio::sync::Mutex<Option<YamuxSendStream>>>,
     reset_cancel: CancellationToken,
     splice_cancel: CancellationToken,
@@ -407,7 +407,7 @@ impl NativeYamuxStream {
         let (recv, send) = stream.into_split();
         let state = Arc::new(YamuxStreamState {
             control: control.clone(),
-            recv: Arc::new(tokio::sync::Mutex::new(Some(recv))),
+            recv: Arc::new(tokio::sync::Mutex::new(RecvSide::Open(recv))),
             send: Arc::new(tokio::sync::Mutex::new(Some(send))),
             reset_cancel: CancellationToken::new(),
             splice_cancel: CancellationToken::new(),
@@ -423,13 +423,6 @@ impl NativeYamuxStream {
 
                 let mut recv_guard = st_for_splice.recv.lock().await;
                 let mut send_guard = st_for_splice.send.lock().await;
-                let recv_stream = recv_guard
-                    .take()
-                    .ok_or_else(|| coded_error("ESTREAMCLOSED", "yamux recv stream unavailable"))?;
-                let send_stream = send_guard
-                    .take()
-                    .ok_or_else(|| coded_error("ESTREAMCLOSED", "yamux send stream unavailable"))?;
-
                 let unread = {
                     let mut u = st_for_splice
                         .unread_for_splice
@@ -437,15 +430,12 @@ impl NativeYamuxStream {
                         .unwrap_or_else(|e| e.into_inner());
                     std::mem::take(&mut *u)
                 };
-
-                let reader: Box<dyn AsyncRead + Send + Unpin> = if unread.is_empty() {
-                    Box::new(recv_stream)
-                } else {
-                    Box::new(tokio::io::AsyncReadExt::chain(
-                        Cursor::new(unread),
-                        recv_stream,
-                    ))
-                };
+                let reader = recv_guard
+                    .take_reader(unread, |recv| recv)
+                    .ok_or_else(|| coded_error("ESTREAMCLOSED", "yamux recv stream unavailable"))?;
+                let send_stream = send_guard
+                    .take()
+                    .ok_or_else(|| coded_error("ESTREAMCLOSED", "yamux send stream unavailable"))?;
 
                 let ctl = st_for_splice.control.clone();
                 Ok(SpliceEndpoint {
@@ -498,7 +488,7 @@ impl NativeYamuxStream {
         if self.state.splicing.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(recv) = guard.as_mut() else {
+        let RecvSide::Open(recv) = &mut *guard else {
             return Ok(None);
         };
         let mut buf = vec![0u8; cap];
@@ -508,7 +498,7 @@ impl NativeYamuxStream {
                 return Ok(None);
             }
             _ = self.state.reset_cancel.cancelled() => {
-                guard.take();
+                guard.close();
                 return Err(coded_error("ECONNRESET", "stream reset"));
             }
             r = recv.read(&mut buf) => r,
@@ -516,7 +506,7 @@ impl NativeYamuxStream {
 
         match res {
             Ok(0) => {
-                guard.take();
+                *guard = RecvSide::Eof;
                 Ok(None)
             }
             Ok(n) => {
@@ -533,7 +523,7 @@ impl NativeYamuxStream {
                 Ok(Some(Buffer::from(buf)))
             }
             Err(e) => {
-                guard.take();
+                guard.close();
                 if e.kind() == io::ErrorKind::ConnectionReset {
                     Err(coded_error("ECONNRESET", e))
                 } else {

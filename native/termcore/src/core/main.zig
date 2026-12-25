@@ -86,6 +86,8 @@ const CliOptions = struct {
     reattach_live_wait_ms: i64 = 10_000,
     finished_retention_ms: i64 = server_mod.FINISHED_RETENTION_MS,
     max_db_pages: ?u64 = null,
+    log_path: ?[]const u8 = null,
+    owner_grace_ms: ?i64 = null,
 };
 
 fn printUsage(fd: c_int) void {
@@ -94,7 +96,8 @@ fn printUsage(fd: c_int) void {
         "                --holder-bin <path> --session <name> --home <dir>\n" ++
         "                [--version <v>] [--digest <hex>] [--holder-digest <hex>]\n" ++
         "                [--meta <path>] [--lock-fd <fd> | --lock <path>]\n" ++
-        "                [--keep-env-prefix <prefix>] [--detach]\n" ++
+        "                [--keep-env-prefix <prefix>] [--log <path>]\n" ++
+        "                [--owner-grace-ms <ms>] [--detach]\n" ++
         "       termcore --stop-all --pty-dir <dir> [--exec-dir <dir>]\n";
     _ = sys.writeAllFd(fd, usage);
 }
@@ -153,6 +156,12 @@ fn parseArgs(argv: []const [:0]const u8) ParseResult {
             o.meta_path = val;
         } else if (std.mem.eql(u8, arg, "--keep-env-prefix")) {
             o.keep_env_prefix = val;
+        } else if (std.mem.eql(u8, arg, "--log")) {
+            o.log_path = val;
+        } else if (std.mem.eql(u8, arg, "--owner-grace-ms")) {
+            const ms = std.fmt.parseInt(u31, val, 10) catch return .exit_usage;
+            if (ms == 0) return .exit_usage;
+            o.owner_grace_ms = ms;
         } else if (std.mem.eql(u8, arg, "--lock")) {
             o.lock_path = val;
         } else if (std.mem.eql(u8, arg, "--lock-fd")) {
@@ -310,6 +319,8 @@ fn runDaemon(alloc: std.mem.Allocator, opts: *const CliOptions, initial_ready_fd
         .reattach_live_wait_ms = opts.reattach_live_wait_ms,
         .finished_retention_ms = opts.finished_retention_ms,
         .max_db_pages = opts.max_db_pages,
+        .log_path = opts.log_path,
+        .owner_grace_ms = opts.owner_grace_ms,
     });
     defer srv.shutdown();
 
@@ -379,8 +390,11 @@ pub fn run(init: std.process.Init.Minimal) u8 {
             dirs_buf[n_dirs] = opts.exec_dir;
             n_dirs += 1;
         }
-        hc.stopHoldersAndOrphans(alloc, &.{}, dirs_buf[0..n_dirs]);
-        return 0;
+        const survivors = hc.stopHoldersAndOrphans(alloc, &.{}, dirs_buf[0..n_dirs]);
+        if (survivors == 0) return 0;
+        var buf: [96]u8 = undefined;
+        writeStderr(std.fmt.bufPrint(&buf, "termcore: {d} terminal holder(s) did not stop\n", .{survivors}) catch "");
+        return 1;
     }
 
     if (!opts.detach) {

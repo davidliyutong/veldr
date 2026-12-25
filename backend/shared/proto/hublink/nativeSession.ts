@@ -11,6 +11,8 @@ import type { HublinkSession, SessionMuxOptions } from './session';
 import type { LaneClass, Transport } from './transport';
 
 const EMPTY_U8 = new Uint8Array(0);
+/** Events one stream delivers before other work of the event loop has a turn. */
+const RECV_BURST = 256;
 const HANDSHAKE_ERR_RE = /^\[hublink_handshake:(\{.*?\})\]\s*(.*)$/s;
 
 /** Reconstructs a `HublinkHandshakeError` from a coded Rust N-API error when
@@ -54,6 +56,89 @@ export interface NativeMuxCallbacks {
   readonly onClose?: (reason: string) => void;
 }
 
+type TerminalPhase =
+  | { readonly kind: 'receiving' }
+  // The local direction may still be open, so a cancellation can follow.
+  | { readonly kind: 'ended' }
+  | { readonly kind: 'cancelled'; readonly code: CancelCodeValue; readonly reason: string };
+
+/** Delivers a native stream's events to its handlers with the semantics of
+ * `mux.ts`: a cancellation that follows the remote FIN is reported, and a handler
+ * that throws cancels its own stream only. The native side reports no
+ * cancellation once both directions have ended. */
+export class NativeStreamEvents {
+  private readonly stream: Pick<MuxStream, 'closed' | 'cancel'>;
+  private phase: TerminalPhase = { kind: 'receiving' };
+  private messageHandler?: (msg: Uint8Array, aux: number) => void;
+  private readonly endListeners: Array<() => void> = [];
+  private readonly cancelListeners: Array<(code: CancelCodeValue, reason: string) => void> = [];
+
+  constructor(stream: Pick<MuxStream, 'closed' | 'cancel'>) {
+    this.stream = stream;
+  }
+
+  get cancelled(): boolean {
+    return this.phase.kind === 'cancelled';
+  }
+
+  onMessage(fn: (msg: Uint8Array, aux: number) => void): void {
+    this.messageHandler = fn;
+  }
+
+  onEnd(fn: () => void): void {
+    if (this.phase.kind === 'receiving') this.endListeners.push(fn);
+    else if (this.phase.kind === 'ended') fn();
+  }
+
+  onCancel(fn: (code: CancelCodeValue, reason: string) => void): void {
+    if (this.phase.kind === 'cancelled') fn(this.phase.code, this.phase.reason);
+    else this.cancelListeners.push(fn);
+  }
+
+  deliver(ev: NativeStreamEvent): void {
+    if (this.phase.kind === 'cancelled') return;
+    if (ev.kind === 'message') {
+      this.run(() => this.messageHandler?.(ev.data ?? EMPTY_U8, ev.aux ?? 0));
+    } else if (ev.kind === 'end') {
+      if (this.phase.kind === 'ended') return;
+      this.phase = { kind: 'ended' };
+      for (const fn of this.endListeners.splice(0)) this.run(fn);
+    } else if (ev.kind === 'cancelled') {
+      const code = (ev.code ?? CancelCode.CANCELLED) as CancelCodeValue;
+      const reason = ev.reason ?? '';
+      this.phase = { kind: 'cancelled', code, reason };
+      this.endListeners.length = 0;
+      for (const fn of this.cancelListeners.splice(0)) this.run(() => fn(code, reason));
+    }
+  }
+
+  private run(fn: () => void): void {
+    try {
+      fn();
+    } catch {
+      cancelFailedStream(this.stream);
+    }
+  }
+}
+
+function cancelFailedStream(stream: Pick<MuxStream, 'closed' | 'cancel'>): void {
+  if (!stream.closed) stream.cancel(CancelCode.CANCELLED, 'stream handler error');
+}
+
+/** Hands an incoming stream to `onStream`; a handler that fails, synchronously or
+ * later, cancels that stream only. */
+export function acceptNativeStream(stream: MuxStream, onStream: ((stream: MuxStream) => unknown) | undefined): void {
+  if (!onStream) {
+    stream.cancel(CancelCode.REFUSED, 'incoming streams not accepted');
+    return;
+  }
+  try {
+    Promise.resolve(onStream(stream)).catch(() => cancelFailedStream(stream));
+  } catch {
+    cancelFailedStream(stream);
+  }
+}
+
 /** Adapts one in-process Rust `NativeHublinkStream` to `MuxStream`, preserving
  * lazy `onMessage()` attachment, unattached terminal delivery (`onEnd`/
  * `onCancel`), `pause(bypass)` control-frame bypass, and zero-copy handoff via
@@ -66,14 +151,10 @@ export class NativeHublinkStreamAdapter implements MuxStream {
   readonly openPayload: Uint8Array;
 
   private readonly native: NativeHublinkStream;
-  private msgHandler?: (msg: Uint8Array, aux: number) => void;
-  private readonly endListeners: Array<() => void> = [];
-  private readonly cancelListeners: Array<(code: CancelCodeValue, reason: string) => void> = [];
+  private readonly events = new NativeStreamEvents(this);
   private attached = false;
   private spliced = false;
-  private ended = false;
-  private cancelled?: { code: CancelCodeValue; reason: string };
-  private idleTask?: Promise<void>;
+  private readonly idleTask: Promise<void>;
 
   constructor(native: NativeHublinkStream) {
     this.native = native;
@@ -82,7 +163,9 @@ export class NativeHublinkStreamAdapter implements MuxStream {
     this.sendLane = native.sendLane as LaneClass;
     this.recvLane = native.recvLane as LaneClass;
     this.openPayload = native.openPayload;
-    this.idleTask = this.watchIdleTerminal();
+    // Waiting tells the native side that nobody reads yet, so whoever receives
+    // this stream first gets its synchronous turn to attach.
+    this.idleTask = Promise.resolve().then(() => this.watchIdleTerminal());
   }
 
   get closed(): boolean {
@@ -119,46 +202,34 @@ export class NativeHublinkStreamAdapter implements MuxStream {
 
   onMessage(fn: (msg: Uint8Array, aux: number) => void): void {
     if (this.spliced) return;
-    this.msgHandler = fn;
+    this.events.onMessage(fn);
     if (!this.attached) {
       this.attached = true;
-      this.native.cancelIdleWait();
+      this.native.attach();
       void this.recvLoop();
     }
   }
 
   onEnd(fn: () => void): void {
-    if (this.cancelled) return;
-    if (this.ended) {
-      fn();
-      return;
-    }
-    this.endListeners.push(fn);
+    this.events.onEnd(fn);
   }
 
   onCancel(fn: (code: CancelCodeValue, reason: string) => void): void {
-    if (this.cancelled) {
-      fn(this.cancelled.code, this.cancelled.reason);
-      return;
-    }
-    if (this.ended) return;
-    this.cancelListeners.push(fn);
+    this.events.onCancel(fn);
   }
 
   /** Transfers ownership of this unattached stream directly to Rust `net-splice`
    * without popping any message from the Rust receive queue. Half-open remote
-   * `FIN` (`this.ended`) is still spliceable because `MuxStreamIo::poll_read`
+   * `FIN` is still spliceable because `MuxStreamIo::poll_read`
    * yields clean EOF while the local write direction remains open. */
   async takeNativeSpliceHandle(): Promise<number | null> {
-    if (this.attached || this.spliced || this.closed || this.cancelled) return null;
+    if (this.attached || this.spliced || this.closed || this.events.cancelled) return null;
     const handle = this.native.spliceHandle;
     if (!handle) return null;
     this.spliced = true;
     this.native.prepareSplice();
-    if (this.idleTask) {
-      await this.idleTask;
-    }
-    if (this.closed || this.cancelled) {
+    await this.idleTask;
+    if (this.closed || this.events.cancelled) {
       this.native.cancel(CancelCode.CANCELLED, 'aborted');
       return null;
     }
@@ -166,57 +237,34 @@ export class NativeHublinkStreamAdapter implements MuxStream {
   }
 
   private async watchIdleTerminal(): Promise<void> {
-    let ev: NativeStreamEvent | null;
-    try {
-      ev = await this.native.waitTerminalIfIdle();
-    } catch {
-      return;
-    }
-    // Always surface an already-consumed terminal event even if onMessage()
-    // attached (or splice started) before this continuation ran, so End/Cancel
-    // is never lost after Rust sets terminal_delivered = true.
-    if (!ev) return;
-    if (ev.kind === 'end') this.fireEnd();
-    else if (ev.kind === 'cancelled') this.fireCancel((ev.code ?? CancelCode.CANCELLED) as CancelCodeValue, ev.reason ?? '');
-  }
-
-  private async recvLoop(): Promise<void> {
-    if (this.idleTask) {
-      await this.idleTask;
-    }
-    for (;;) {
-      if (this.spliced) return;
+    // An event already taken from the native side is delivered even if
+    // onMessage() attached (or a splice started) before this continuation ran.
+    while (!this.attached && !this.spliced) {
       let ev: NativeStreamEvent | null;
       try {
-        ev = await this.native.recv();
+        ev = await this.native.waitTerminalIfIdle();
       } catch {
         return;
       }
-      if (!ev || this.spliced) return;
-      if (ev.kind === 'message') {
-        this.msgHandler?.(ev.data ?? EMPTY_U8, ev.aux ?? 0);
-      } else if (ev.kind === 'end') {
-        this.fireEnd();
-        return;
-      } else if (ev.kind === 'cancelled') {
-        this.fireCancel((ev.code ?? CancelCode.CANCELLED) as CancelCodeValue, ev.reason ?? '');
-        return;
-      }
+      if (!ev) return;
+      this.events.deliver(ev);
     }
   }
 
-  private fireEnd(): void {
-    if (this.ended || this.cancelled) return;
-    this.ended = true;
-    for (const fn of this.endListeners.splice(0)) fn();
-    this.cancelListeners.length = 0;
-  }
-
-  private fireCancel(code: CancelCodeValue, reason: string): void {
-    if (this.ended || this.cancelled) return;
-    this.cancelled = { code, reason };
-    for (const fn of this.cancelListeners.splice(0)) fn(code, reason);
-    this.endListeners.length = 0;
+  private async recvLoop(): Promise<void> {
+    await this.idleTask;
+    for (;;) {
+      try {
+        if (!(await this.native.waitReadable())) return;
+      } catch {
+        return;
+      }
+      for (let i = 0; i < RECV_BURST; i++) {
+        const ev = this.native.tryRecv();
+        if (!ev) break;
+        this.events.deliver(ev);
+      }
+    }
   }
 }
 
@@ -299,11 +347,7 @@ export class NativeHublinkMuxAdapter implements MuxLike {
         return;
       }
       if (!ns) return;
-      if (this.callbacks.onStream) {
-        this.callbacks.onStream(new NativeHublinkStreamAdapter(ns));
-      } else {
-        ns.cancel(CancelCode.REFUSED, 'incoming streams not accepted');
-      }
+      acceptNativeStream(new NativeHublinkStreamAdapter(ns), this.callbacks.onStream);
     }
   }
 
@@ -316,7 +360,11 @@ export class NativeHublinkMuxAdapter implements MuxLike {
         return;
       }
       if (!msg) return;
-      this.callbacks.onSessionMessage?.(msg);
+      try {
+        this.callbacks.onSessionMessage?.(msg);
+      } catch {
+        // One rejected message must not end the delivery of later ones.
+      }
     }
   }
 

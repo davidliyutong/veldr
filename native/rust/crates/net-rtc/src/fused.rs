@@ -20,14 +20,11 @@ use net_hublink::{
     MAX_WIRE_FRAME,
 };
 use str0m::channel::ChannelConfig;
-use str0m::net::{Protocol, Receive};
-use str0m::Candidate;
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::core::{ChannelWriteResult, CoreAction, RtcCore};
 use crate::error::RtcError;
-use crate::ice_gather::{bind_local_sockets, BoundSocket, GatherPacketOutcome, IceGatherer};
-use crate::peer::{send_transmit, spawn_udp_readers};
+use crate::ice_net::{bind_local_sockets, BoundSocket, IceNet};
 use crate::protocol::{
     RtcEvent, RtcIceCandidate, RtcRole, RtcSessionConfig, RtcSessionDescription,
 };
@@ -304,7 +301,6 @@ async fn run_fused_loop(
 ) {
     let now = Instant::now();
     let mut core = RtcCore::new(&rtc_cfg, now);
-    let mut gatherer = IceGatherer::new();
     let mut session_tx = Some(session_tx);
     let mut phase = FusedPhase::WaitingForRtcOpen {
         config: Some(role_cfg),
@@ -312,22 +308,8 @@ async fn run_fused_loop(
     };
     let idle_wake = Arc::new(Notify::new());
 
-    let (mut udp_rx, reader_handles) = spawn_udp_readers(&sockets);
+    let mut net = IceNet::start(&rtc_cfg, sockets, &mut core);
     let mut cmd_closed = false;
-    let mut udp_closed = false;
-
-    for bound in &sockets {
-        if let Ok(cand) = Candidate::host(bound.local_addr, Protocol::Udp) {
-            core.add_local_candidate(cand);
-        }
-    }
-    if rtc_cfg.ice_servers.is_empty() {
-        core.mark_gathering_complete();
-    } else {
-        gatherer
-            .start_gathering(&rtc_cfg.ice_servers, &sockets, rtc_cfg.include_loopback)
-            .await;
-    }
 
     loop {
         // 1. If established, pump outbound frames directly from MuxEngine -> PerLaneCiphers -> str0m SCTP.
@@ -348,7 +330,7 @@ async fn run_fused_loop(
         let mut next_timeout = loop {
             match core.poll_action(now) {
                 CoreAction::Transmit(t) => {
-                    send_transmit(&sockets, &mut gatherer, t, now).await;
+                    net.transmit(t).await;
                     core.check_lane_drain();
                 }
                 CoreAction::LaneWritable(_) => {
@@ -380,9 +362,7 @@ async fn run_fused_loop(
                     }
                     if let Some(reason) = closed_reason {
                         fail_or_close_fused(&mut phase, &mut session_tx, &reason);
-                        for h in reader_handles {
-                            h.abort();
-                        }
+                        net.close().await;
                         return;
                     }
                 }
@@ -418,9 +398,7 @@ async fn run_fused_loop(
 
         if core.is_closed() {
             fail_or_close_fused(&mut phase, &mut session_tx, "closed");
-            for h in reader_handles {
-                h.abort();
-            }
+            net.close().await;
             return;
         }
 
@@ -451,11 +429,11 @@ async fn run_fused_loop(
             _ => {}
         }
 
-        // TURN allocation refresh if due.
-        for (sock_idx, srv, pkt) in gatherer.poll_turn_refreshes(now) {
-            if let Some(b) = sockets.get(sock_idx) {
-                let _ = b.socket.send_to(&pkt, srv).await;
-            }
+        if let Some(at) = net.poll(&mut core).await {
+            next_timeout = next_timeout.min(at);
+        }
+        if core.has_pending_actions() {
+            continue;
         }
 
         let wake_arc = match &phase {
@@ -532,43 +510,12 @@ async fn run_fused_loop(
                     Instant::now(),
                 );
             }
-            pkt = udp_rx.recv(), if !udp_closed => {
-                match pkt {
-                    Some(pkt) => {
-                        let now = Instant::now();
-                        match gatherer.handle_udp_packet(pkt.from, &pkt.data, now) {
-                            GatherPacketOutcome::PassToRtc => {
-                                if let Ok(recv) = Receive::new(Protocol::Udp, pkt.from, pkt.local_addr, &pkt.data) {
-                                    core.handle_receive(now, recv);
-                                }
-                            }
-                            GatherPacketOutcome::UnwrappedTurnData { peer_addr, relayed_addr, data } => {
-                                if let Ok(recv) = Receive::new(Protocol::Udp, peer_addr, relayed_addr, &data) {
-                                    core.handle_receive(now, recv);
-                                }
-                            }
-                            GatherPacketOutcome::Consumed { new_candidate, outbound_reply } => {
-                                if let Some((idx, dst, data)) = outbound_reply {
-                                    if let Some(b) = sockets.get(idx) {
-                                        let _ = b.socket.send_to(&data, dst).await;
-                                    }
-                                }
-                                if let Some(cand) = new_candidate {
-                                    core.add_local_candidate(cand);
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        udp_closed = true;
-                        core.close("udp_closed");
-                    }
-                }
-            }
             _ = &mut mux_notified => {}
+            // Ahead of the network, so that a flood cannot hold up the timers.
             _ = &mut timer => {
                 core.handle_timeout(Instant::now());
             }
+            event = net.next_event() => net.handle_event(event, &mut core).await,
         }
     }
 }

@@ -9,7 +9,7 @@
 //!   exits.
 //! - [`DirPool`]: bounded pool (default 4 slots) of lightweight 64 KiB-stack
 //!   worker threads for one-shot bounded directory listings. A call that times
-//!   out returns `ETIMEDOUT`, retires the hung thread (keeping its fd open and
+//!   out (its open, or one batch of names) returns `ETIMEDOUT`, retires the hung thread (keeping its fd open and
 //!   holding its pool slot until the blocked kernel syscall exits), and caps
 //!   dead-mount thread usage at `size`.
 
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, Notify};
 
 /// Default maximum threads held by a [`DirPool`] (active, idle, or retired).
 pub const DEFAULT_DIR_POOL_SIZE: usize = 4;
@@ -659,11 +659,19 @@ impl Default for DirPoolConfig {
     }
 }
 
+/// One kernel call of a listing that returned.
+enum ListStep {
+    Opened,
+    Batch(Vec<DirEntry>),
+    /// The last step: the worker holds no fd any more.
+    Done(Result<(), SysError>),
+}
+
 struct PoolJob {
     path: String,
     max: usize,
     follow: bool,
-    reply: oneshot::Sender<Result<Vec<DirEntry>, SysError>>,
+    steps: tokio_mpsc::UnboundedSender<ListStep>,
 }
 
 struct WorkerSlot {
@@ -738,9 +746,10 @@ impl DirPool {
     /// component, matching `readdir`).
     ///
     /// - Returns `EBUSY` if all `size` pool slots stay occupied for `wait_ms`.
-    /// - Returns `ETIMEDOUT` if the directory open/read does not finish within
-    ///   `wait_ms`; the blocked thread is retired (keeping its fd open and
-    ///   holding its pool slot until the kernel syscall returns).
+    /// - Returns `ETIMEDOUT` if one call (the open, or a batch of names) does
+    ///   not return within `wait_ms`; the blocked thread is retired (keeping its
+    ///   fd open and holding its pool slot until the kernel syscall returns).
+    ///   A large directory that keeps answering takes as long as it needs.
     pub async fn list(&self, path: String, max: usize) -> Result<Vec<DirEntry>, SysError> {
         if max < 1 {
             return Ok(Vec::new());
@@ -753,32 +762,31 @@ impl DirPool {
         let deadline = Instant::now() + wait;
         let slot = self.acquire_slot(&path, deadline).await?;
 
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (steps, reply) = tokio_mpsc::unbounded_channel();
         let job = PoolJob {
             path: path.clone(),
             max,
             follow: true,
-            reply: reply_tx,
+            steps,
         };
         if slot.tx.send(job).is_err() {
             // Worker exited on idle race; caller can retry or fail.
             return Err(SysError::busy("opendir", Some(&path)));
         }
 
-        match tokio::time::timeout(wait, reply_rx).await {
-            Ok(Ok(res)) => {
-                // Worker closed its fd cleanly before replying; return slot to pool.
+        match collect_steps(reply, wait).await {
+            Some(Ok(entries)) => {
                 self.return_slot(slot);
-                res
+                Ok(entries)
             }
-            Ok(Err(_)) => {
-                // Worker crashed/closed unexpectedly; Drop guard releases `held`.
-                Err(SysError::with_code("EIO", "opendir", Some(&path)))
+            Some(Err(e)) => {
+                self.return_slot(slot);
+                Err(e)
             }
-            Err(_) => {
-                // Timed out (e.g. dead NFS mount): drop `slot.tx` so the worker
-                // exits as soon as its blocked syscall returns, keeping the fd
-                // open and holding its `held` pool slot until then.
+            None => {
+                // Dropping `slot.tx` makes the worker exit as soon as its
+                // blocked syscall returns, keeping the fd open and holding its
+                // `held` pool slot until then.
                 drop(slot);
                 Err(SysError::timed_out("opendir", Some(&path)))
             }
@@ -862,10 +870,10 @@ impl DirPool {
                         }
                     };
 
-                    let res = run_list_job(&job.path, job.max, job.follow);
-                    // If the caller already timed out and dropped `reply_rx`,
-                    // exit immediately so `HeldGuard` frees the slot.
-                    if job.reply.send(res).is_err() {
+                    let res = run_list_job(&job);
+                    // A caller that timed out took the slot out of the pool:
+                    // exit so that `HeldGuard` frees it.
+                    if job.steps.send(ListStep::Done(res)).is_err() {
                         break;
                     }
                 }
@@ -891,29 +899,45 @@ impl DirPool {
     }
 }
 
+/// The entries of a listing whose every step came within `wait` of the one
+/// before; `None` when one did not.
+async fn collect_steps(
+    mut steps: tokio_mpsc::UnboundedReceiver<ListStep>,
+    wait: Duration,
+) -> Option<Result<Vec<DirEntry>, SysError>> {
+    let mut entries = Vec::new();
+    loop {
+        match tokio::time::timeout(wait, steps.recv()).await.ok()?? {
+            ListStep::Opened => {}
+            ListStep::Batch(batch) => entries.extend(batch),
+            ListStep::Done(res) => return Some(res.map(|()| entries)),
+        }
+    }
+}
+
 #[cfg(unix)]
-fn run_list_job(path: &str, max: usize, follow: bool) -> Result<Vec<DirEntry>, SysError> {
-    let mut state = OpenDirState::open(path, follow, false)?;
-    let mut out = Vec::with_capacity(max.min(256));
-    while out.len() < max {
-        let want = (max - out.len()).min(256);
-        let batch = state.read_batch(want, path)?;
+fn run_list_job(job: &PoolJob) -> Result<(), SysError> {
+    let mut state = OpenDirState::open(&job.path, job.follow, false)?;
+    let mut left = job.max;
+    // Nobody listens once the caller timed out.
+    let mut listening = job.steps.send(ListStep::Opened).is_ok();
+    while listening && left > 0 {
+        let batch = state.read_batch(left.min(256), &job.path)?;
         if batch.entries.is_empty() {
             break;
         }
-        out.extend(batch.entries);
+        left = left.saturating_sub(batch.entries.len());
+        listening = job.steps.send(ListStep::Batch(batch.entries)).is_ok();
         if batch.end {
             break;
         }
     }
-    // Explicitly close fd before returning reply.
-    drop(state);
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn run_list_job(path: &str, _max: usize, _follow: bool) -> Result<Vec<DirEntry>, SysError> {
-    Err(SysError::unsupported("getdents64", Some(path)))
+fn run_list_job(job: &PoolJob) -> Result<(), SysError> {
+    Err(SysError::unsupported("getdents64", Some(&job.path)))
 }
 
 #[cfg(all(test, unix))]
@@ -1004,6 +1028,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(pool.readers(), 0);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_is_timed_call_by_call() {
+        let wait = Duration::from_millis(100);
+        let batch = |n: usize| {
+            let name = format!("f{n}");
+            ListStep::Batch(vec![DirEntry {
+                name,
+                kind: DirKind::File,
+            }])
+        };
+
+        // Ten slow batches take ten times the wait of one call.
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        let slow = tokio::spawn(async move {
+            let _ = tx.send(ListStep::Opened);
+            for i in 0..10 {
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let _ = tx.send(batch(i));
+            }
+            let _ = tx.send(ListStep::Done(Ok(())));
+        });
+        let entries = collect_steps(rx, wait).await.unwrap().unwrap();
+        assert_eq!(entries.len(), 10);
+        slow.await.unwrap();
+
+        // One call that does not return ends it.
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        tx.send(ListStep::Opened).unwrap();
+        assert!(collect_steps(rx, wait).await.is_none());
+        drop(tx);
     }
 
     #[tokio::test]

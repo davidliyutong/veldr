@@ -15,8 +15,9 @@ pub use ledbat::{
 };
 pub use session::{
     Clock, Config, Role, YamuxRecvStream, YamuxSendStream, YamuxSession, YamuxStream,
-    YamuxStreamControl, DEFAULT_ACCEPT_BACKLOG, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_STREAM_WINDOW,
-    DEFAULT_STREAM_CLOSE_TIMEOUT, DEFAULT_STREAM_OPEN_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
+    YamuxStreamControl, CLOSE_DRAIN_TIMEOUT, DEFAULT_ACCEPT_BACKLOG, DEFAULT_KEEP_ALIVE,
+    DEFAULT_MAX_STREAM_WINDOW, DEFAULT_STREAM_CLOSE_TIMEOUT, DEFAULT_STREAM_OPEN_TIMEOUT,
+    DEFAULT_WRITE_TIMEOUT,
 };
 
 #[cfg(test)]
@@ -1117,6 +1118,47 @@ mod tests {
             client.close();
             server.close();
         }
+    }
+
+    #[tokio::test]
+    async fn close_sends_accepted_writes_and_fins_then_ends_the_transport() {
+        // The pipe holds one frame, so all the others are still queued at the close.
+        const STREAMS: usize = 40;
+        let (a, b) = tokio::io::duplex(MAX_FRAME);
+        let client = YamuxSession::client(a, Config::default()).unwrap();
+        let server = YamuxSession::server(b, Config::default()).unwrap();
+        let mut pairs = Vec::new();
+        for _ in 0..STREAMS {
+            let near = client.open_stream().await.unwrap();
+            pairs.push((near, server.accept_stream().await.unwrap()));
+        }
+        for (i, (near, _)) in pairs.iter_mut().enumerate() {
+            near.write_all(&vec![i as u8; MIN_FRAME]).await.unwrap();
+            near.close_write();
+        }
+        client.close();
+        assert!(client.is_closed());
+
+        for (i, (_, far)) in pairs.iter_mut().enumerate() {
+            let mut got = Vec::new();
+            far.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, vec![i as u8; MIN_FRAME]);
+        }
+        assert!(server.closed().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_gives_up_on_a_peer_that_takes_nothing() {
+        let (a, mut peer) = tokio::io::duplex(16);
+        let client = YamuxSession::client(a, Config::default()).unwrap();
+        let mut stream = client.open_stream().await.unwrap();
+        stream.write_all(b"never read").await.unwrap();
+        client.close();
+
+        tokio::time::sleep(CLOSE_DRAIN_TIMEOUT * 2).await;
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 16, "the transport must be gone, not draining");
     }
 
     #[test]

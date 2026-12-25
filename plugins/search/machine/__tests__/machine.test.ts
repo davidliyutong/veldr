@@ -19,7 +19,7 @@ import { SessionPackages } from '../../../../backend/kernel/machines/package-syn
 import { packPlugin, checkModule } from '../../../../backend/hosts/bun/plugin-build.ts';
 import { REPO_ROOT } from '../../../../backend/shared/lib/repo.ts';
 import { runSearch, searchMachine, type SearchMachineOptions } from '../index.ts';
-import type { SearchNativeAddon } from '../native.ts';
+import { SEARCH_NATIVE_ABI_VERSION, type SearchNativeAddon } from '../native.ts';
 import { MAX_FILE_SIZE, MAX_LINE, MAX_PREVIEW, splitGlobs } from '../query.ts';
 import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, searchProtocol, type SearchParams } from '../../protocol.ts';
 
@@ -467,30 +467,57 @@ describe('search', () => {
     expect(splitGlobs(' *.ts , ./src/, {a,b}/*.go,, /x')).toEqual(['*.ts', 'src', '{a,b}/*.go', '/x']);
   });
 
-  extended('at most so many searches at once: one more waits, then is busy', async () => {
-    const gate = Promise.withResolvers<void>();
-    const slowAddon: SearchNativeAddon = {
+  extended('a search that does not end answers what it found at its deadline and keeps its place', async () => {
+    const found = { engine: 'native', files: [{ path: 'a.txt', matches: [] }], matchCount: 1, truncated: true, reason: 'timeout' };
+    const gate = Promise.withResolvers<typeof found>();
+    const stuckAddon: SearchNativeAddon = {
       ping: () => 'pong',
-      abiVersion: () => 1,
+      abiVersion: () => SEARCH_NATIVE_ABI_VERSION,
       SearchCancelToken: class {
         isCancelled = false;
         cancel() {
           this.isCancelled = true;
-          gate.resolve();
+        }
+        expire() {
+          this.cancel();
+          return found;
         }
       },
-      async searchProject(opts) {
-        await gate.promise;
-        return { engine: 'native', dir: opts.dir, files: [], matchCount: 0, truncated: true, reason: 'timeout' };
-      },
+      searchProject: () => gate.promise,
     };
-    await start({ nativeAddon: slowAddon, maxSearches: 1, slotWaitMs: 60, timeoutMs: 5000 });
-    const first = search({ query: 'a' });
-    await new Promise((res) => setTimeout(res, 20));
+    await start({ nativeAddon: stuckAddon, maxSearches: 1, slotWaitMs: 60, timeoutMs: 100 });
+    expect(await search({ query: 'a' })).toMatchObject({ files: [{ path: 'a.txt' }], reason: 'timeout' });
     expect(await codeOf(search({ query: 'b' }))).toBe('busy');
-    gate.resolve();
-    const res = await first;
-    expect(res.reason).toBe('timeout');
+    gate.resolve(found);
+    expect(await search({ query: 'c' })).toMatchObject({ matchCount: 1 });
+  });
+
+  extended('native searches hold their places after their worker is gone', async () => {
+    const rr = await start();
+    // Each match reads the rest of the line, so a search lasts until its time limit.
+    tree(rr.home, { 'slow/a.txt': 'a'.repeat(200_000), 'b.txt': 'needle\n' });
+    const native = new URL('../../../../backend/shared/plugins/native.ts', import.meta.url).href;
+    const worker = new Worker(
+      URL.createObjectURL(
+        new Blob([
+          `import { loadPluginNativeAddon } from ${JSON.stringify(native)};
+          const addon = loadPluginNativeAddon({ pluginId: 'search' });
+          for (let i = 0; i < 4; i++)
+            void addon.searchProject(
+              { dir: ${JSON.stringify(join(rr.home, 'slow'))}, query: 'a.*b|a', regex: true, maxResults: 1e9, timeoutMs: 1500 },
+              new addon.SearchCancelToken(),
+            );
+          postMessage('started');`,
+        ]),
+      ),
+    );
+    await new Promise((resolve) => worker.addEventListener('message', resolve, { once: true }));
+    worker.terminate();
+    const q = { dir: '~', query: 'needle', include: 'b.txt' };
+    expect(await codeOf(search(q))).toBe('busy');
+    const until = Date.now() + 10_000;
+    while ((await codeOf(search(q))) === 'busy' && Date.now() < until) await Bun.sleep(50);
+    expect(summary(await search(q))).toEqual(['b.txt:1:1']);
   });
 
   extended(

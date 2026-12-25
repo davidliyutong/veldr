@@ -9,9 +9,8 @@ pub const RingBuf = struct {
     end_seq: u64 = 0,
 
     pub fn init(alloc: std.mem.Allocator, cap: usize) !RingBuf {
-        const buf = try alloc.alloc(u8, cap);
-        @memset(buf, 0);
-        return .{ .buf = buf };
+        // Left unwritten: a quiet terminal then never commits the ring's pages.
+        return .{ .buf = try alloc.alloc(u8, cap) };
     }
 
     pub fn deinit(self: *RingBuf, alloc: std.mem.Allocator) void {

@@ -236,7 +236,7 @@ pub(crate) fn fstat_proof(fd: i32, require_uid: Option<u32>) -> Result<StatProof
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(SysError::last_os_error("fstat", None));
     }
-    if ((st.st_mode as u32) & (libc::S_IFMT as u32)) != (libc::S_IFREG as u32) {
+    if (crate::mode::of(&st) & crate::mode::FMT) != crate::mode::REG {
         return Err(SysError::with_code("EINVAL", "fstat", None));
     }
     if let Some(uid) = require_uid {

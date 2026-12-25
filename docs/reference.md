@@ -844,7 +844,7 @@ The [pricing plugin](features/57-model-pricing.md) supplies rates and context li
 - `DEEPSEEK_API_KEY`: DeepSeek's key for AI usage, after the key file the usage panel writes.
 - `VELDR_AI_RUNTIME_DIR`: a directory with the hub's native AI workers, searched first (in the desktop app, by a development instance only).
 - `VELDR_PTY_HOLDER_BIN`, `VELDR_TERMCORE_BIN`, `VELDR_NATIVE_ADDON`: a `pty-holder`, `termcore` or core Rust N-API addon (`native.node`) instead of the build's.
-- `VELDR_JS_RUNTIME`: explicit absolute path to a `node` (>=22.13) or `bun` (>=1.4) executable for standalone `chat-host.mjs`, probed before `PATH` and common user locations.
+- `VELDR_JS_RUNTIME`: explicit absolute path to a `node` (>=22.13) or `bun` (>=1.4) executable for standalone `chat-host.mjs`, probed before `PATH` and common user locations. Bun runs without the `bunfig.toml` and `.env` of the directory it starts in, and `NODE_OPTIONS` applies to the agents, not to the chat host.
 - `VELDR_CHAT_HOST_BUNDLE`: explicit absolute path to a standalone `chat-host.mjs` bundle (for development and testing).
 
 The desktop app in development ([16](features/16-desktop-packaging.md)):

@@ -816,6 +816,73 @@ async fn noise_session_rejects_stdio_transport() {
 }
 
 #[test]
+fn pending_deliveries_share_the_session_byte_budget_until_received() {
+    use net_hublink::{encode_open_aux, flags, LaneClass, MuxEngine};
+
+    let mut opts = MuxOptions::new(Role::Responder, false);
+    opts.max_session_recv_bytes = 6;
+    let (mut engine, mux, mut incoming, mut messages) = MuxEngine::new(opts).unwrap();
+    let aux = encode_open_aux(StreamKind::Request, StreamKind::Request.default_lanes());
+    let open = encode_frame(FrameType::Open, 0, 1, aux, b"ab").unwrap();
+    engine.handle_incoming(LaneClass::Control, open, false);
+    let part = encode_frame(FrameType::SessionMsg, flags::MORE, 0, 0, b"cd").unwrap();
+    let last = encode_frame(FrameType::SessionMsg, 0, 0, 0, b"ef").unwrap();
+    engine.handle_incoming(LaneClass::Control, part, false);
+    engine.handle_incoming(LaneClass::Control, last.clone(), false);
+    assert_eq!(mux.stats().session_reassembly_bytes, 0);
+    assert_eq!(mux.stats().session_recv_bytes, 6);
+
+    let stream = incoming.try_recv().unwrap();
+    assert_eq!(stream.open_payload().as_ref(), b"ab");
+    engine.handle_incoming(LaneClass::Control, last.clone(), false);
+    assert_eq!(messages.try_recv().unwrap().as_ref(), b"cdef");
+    assert_eq!(mux.stats().session_recv_bytes, 2);
+    engine.handle_incoming(LaneClass::Control, last.clone(), false);
+    engine.handle_incoming(LaneClass::Control, last.clone(), false);
+    assert!(!engine.is_closed());
+    engine.handle_incoming(LaneClass::Control, last, false);
+    assert!(engine.is_closed());
+}
+
+#[test]
+fn empty_session_messages_still_take_queue_slots() {
+    use net_hublink::{LaneClass, MuxEngine, MAX_PENDING_MESSAGES};
+
+    let (mut engine, _, _incoming, mut messages) =
+        MuxEngine::new(MuxOptions::new(Role::Responder, false)).unwrap();
+    let empty = encode_frame(FrameType::SessionMsg, 0, 0, 0, b"").unwrap();
+    for _ in 0..MAX_PENDING_MESSAGES {
+        engine.handle_incoming(LaneClass::Control, empty.clone(), false);
+    }
+    assert!(messages.try_recv().unwrap().is_empty());
+    engine.handle_incoming(LaneClass::Control, empty.clone(), false);
+    assert!(!engine.is_closed());
+    engine.handle_incoming(LaneClass::Control, empty, false);
+    assert!(engine.is_closed());
+}
+
+#[test]
+fn cancelled_open_keeps_its_delivery_slot_until_received() {
+    use net_hublink::{encode_open_aux, LaneClass, MuxEngine};
+
+    let mut opts = MuxOptions::new(Role::Responder, false);
+    opts.max_concurrent_streams = 1;
+    let (mut engine, mux, mut incoming, _messages) = MuxEngine::new(opts).unwrap();
+    let aux = encode_open_aux(StreamKind::Request, StreamKind::Request.default_lanes());
+    let open = |id| encode_frame(FrameType::Open, 0, id, aux, b"x").unwrap();
+    engine.handle_incoming(LaneClass::Control, open(1), false);
+    let cancel = encode_frame(FrameType::Cancel, 0, 1, 0, b"").unwrap();
+    engine.handle_incoming(LaneClass::Control, cancel, false);
+    engine.handle_incoming(LaneClass::Control, open(3), false);
+    assert_eq!(mux.stats().open_streams, 0);
+    assert_eq!(mux.stats().session_recv_bytes, 1);
+    assert_eq!(incoming.try_recv().unwrap().id(), 1);
+    engine.handle_incoming(LaneClass::Control, open(5), false);
+    assert_eq!(incoming.try_recv().unwrap().id(), 5);
+    assert_eq!(mux.stats().session_recv_bytes, 0);
+}
+
+#[test]
 fn mux_engine_cancel_before_open_ooo_watermark_and_single_pipe_priority() {
     use net_hublink::{encode_open_aux, MuxEngine, PollOutbound};
 
@@ -1094,4 +1161,153 @@ async fn into_io_after_unattached_end_and_local_shutdown_returns_clean_eof() {
         }
     }
     assert_eq!(got, b"banner");
+}
+
+/// A sans-IO responder with stream 1 opened by the peer.
+fn responder_with_open_stream(
+    opts: MuxOptions,
+) -> (net_hublink::MuxEngine, Multiplexer, net_hublink::MuxStream) {
+    let (mut engine, mux, mut incoming, _sm) = net_hublink::MuxEngine::new(opts).unwrap();
+    let aux =
+        net_hublink::encode_open_aux(StreamKind::Channel, StreamKind::Channel.default_lanes());
+    let open = encode_frame(FrameType::Open, 0, 1, aux, b"").unwrap();
+    engine.handle_incoming(StreamKind::Channel.default_lanes().init, open, false);
+    let st = incoming.try_recv().unwrap();
+    (engine, mux, st)
+}
+
+fn push_data(engine: &mut net_hublink::MuxEngine, flags: u8, payload: &[u8]) {
+    let frame = encode_frame(FrameType::Data, flags, 1, 0, payload).unwrap();
+    engine.handle_incoming(StreamKind::Channel.default_lanes().init, frame, false);
+}
+
+fn flush(engine: &mut net_hublink::MuxEngine) {
+    while let net_hublink::PollOutbound::Frame { commit, .. } = engine.poll_outbound([true; 3]) {
+        if let Some(c) = commit {
+            engine.commit_frame(c);
+        }
+    }
+}
+
+#[test]
+fn message_count_limit_applies_only_to_streams_nobody_reads() {
+    const LIMIT: usize = net_hublink::MAX_PENDING_MESSAGES;
+    let responder = || responder_with_open_stream(MuxOptions::new(Role::Responder, false));
+
+    // Before its first turn and once attached, a reader that lags is not cut off,
+    // and what it already has queued does not count when it pauses.
+    let (mut engine, mux, mut st) = responder();
+    for i in 0..LIMIT + 1000 {
+        push_data(&mut engine, 0, &(i as u32).to_be_bytes());
+    }
+    st.pause(None);
+    for i in LIMIT + 1000..2 * LIMIT + 1000 {
+        push_data(&mut engine, 0, &(i as u32).to_be_bytes());
+    }
+    st.resume();
+    for i in 0..2 * LIMIT + 1000 {
+        match st.try_recv() {
+            Some(StreamEvent::Message(m)) => {
+                assert_eq!(m.data.as_ref(), (i as u32).to_be_bytes());
+            }
+            other => panic!("message {i}: {other:?}"),
+        }
+    }
+    assert_eq!(st.try_recv(), None);
+    assert_eq!(mux.stats().session_recv_bytes, 0);
+
+    // Paused, or known to have no reader: the limit holds.
+    let (mut engine, _mux, paused) = responder();
+    paused.pause(None);
+    for _ in 0..LIMIT {
+        push_data(&mut engine, 0, b"x");
+    }
+    assert!(!paused.is_closed());
+    push_data(&mut engine, 0, b"x");
+    assert!(paused.is_closed());
+
+    let (mut engine, _mux, mut unread) = responder();
+    assert_eq!(unread.try_recv_terminal_unattached(), None);
+    for _ in 0..LIMIT {
+        push_data(&mut engine, 0, b"x");
+    }
+    assert!(!unread.is_closed());
+    push_data(&mut engine, 0, b"x");
+    assert!(unread.is_closed());
+}
+
+#[test]
+fn empty_messages_to_a_lagging_reader_are_bounded_by_memory() {
+    const LIMIT: usize = net_hublink::MAX_PENDING_MESSAGES;
+    let flood = |opts: MuxOptions, expected: usize| {
+        let (mut engine, _mux, st) = responder_with_open_stream(opts);
+        st.control_handle().attach();
+        for _ in 0..expected {
+            push_data(&mut engine, 0, b"");
+        }
+        assert!(!st.is_closed());
+        push_data(&mut engine, 0, b"");
+        assert!(st.is_closed());
+    };
+    let per_message = net_hublink::QUEUED_MESSAGE_OVERHEAD;
+
+    let mut opts = MuxOptions::new(Role::Responder, false);
+    opts.max_stream_recv_bytes = 2 * LIMIT * per_message;
+    flood(opts.clone(), 2 * LIMIT);
+    // The session's budget ends the stream before its own limit does.
+    opts.max_session_recv_bytes = LIMIT * per_message + 100 * per_message;
+    flood(opts, LIMIT + 100);
+}
+
+#[tokio::test]
+async fn cancellation_after_remote_fin_is_delivered_until_both_directions_end() {
+    use net_hublink::flags::FIN;
+    let responder = || responder_with_open_stream(MuxOptions::new(Role::Responder, false));
+    let next = |st: net_hublink::MuxStream| async move {
+        let mut st = st;
+        tokio::time::timeout(Duration::from_secs(5), st.recv())
+            .await
+            .expect("the end of the stream wakes its reader")
+    };
+
+    // The peer cancels, or the session closes, while the local side is open.
+    let (mut engine, _mux, mut st) = responder();
+    push_data(&mut engine, FIN, b"");
+    assert_eq!(st.recv().await, Some(StreamEvent::End));
+    assert_eq!(st.try_recv(), None);
+    assert!(!st.is_finished());
+    let waiting = tokio::spawn(next(st));
+    tokio::task::yield_now().await;
+    engine.on_transport_closed("gone");
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Some(StreamEvent::Cancelled { reason, .. }) if reason == "gone"
+    ));
+
+    // The same without a reader.
+    let (mut engine, _mux, mut st) = responder();
+    push_data(&mut engine, FIN, b"");
+    assert_eq!(
+        st.wait_terminal_while_unattached().await,
+        Some(StreamEvent::End)
+    );
+    let cancel = encode_frame(FrameType::Cancel, 0, 1, 0, b"bye").unwrap();
+    engine.handle_incoming(net_hublink::LaneClass::Control, cancel, false);
+    assert!(matches!(
+        st.wait_terminal_while_unattached().await,
+        Some(StreamEvent::Cancelled { reason, .. }) if reason == "bye"
+    ));
+    assert!(st.is_finished());
+
+    // Both directions ended: nothing follows, also when the session closes.
+    let (mut engine, _mux, mut st) = responder();
+    push_data(&mut engine, FIN, b"");
+    assert_eq!(st.recv().await, Some(StreamEvent::End));
+    let control = st.control_handle();
+    let waiting = tokio::spawn(next(st));
+    tokio::task::yield_now().await;
+    control.end();
+    flush(&mut engine);
+    assert_eq!(waiting.await.unwrap(), None);
+    engine.on_transport_closed("gone");
 }

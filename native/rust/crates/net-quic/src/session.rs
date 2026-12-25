@@ -48,17 +48,18 @@ pub const MAX_CONCURRENT_BIDI_STREAMS: u32 = 1024;
 /// Unidirectional streams are disabled (bidirectional streams only).
 pub const MAX_CONCURRENT_UNI_STREAMS: u32 = 0;
 
-/// Initial per-stream receive window parity constant (1 MiB).
-pub const INITIAL_STREAM_RECV_WINDOW: u32 = 1 << 20;
+/// Receive window of each stream: 80 MB/s at a round trip of 100 ms. quinn closes
+/// the connection once a stream's window holds more than 1024 separate gaps, and
+/// a window of 16 MiB reaches that when slow start overshoots a long fast path.
+pub const STREAM_RECV_WINDOW: u32 = 8 << 20;
 
-/// Maximum per-stream receive window (16 MiB).
-pub const MAX_STREAM_RECV_WINDOW: u32 = 16 << 20;
+/// Receive window of the connection, which is also the most memory unread data
+/// can take. Streams nobody reads each hold one stream window of it, so it leaves
+/// room for new and interactive streams beside two dozen of them.
+pub const CONN_RECV_WINDOW: u32 = 256 << 20;
 
-/// Initial connection-level receive window parity constant (4 MiB).
-pub const INITIAL_CONN_RECV_WINDOW: u32 = 4 << 20;
-
-/// Maximum connection-level receive window (32 MiB).
-pub const MAX_CONN_RECV_WINDOW: u32 = 32 << 20;
+/// Unacknowledged data kept for retransmission across all streams.
+pub const SEND_WINDOW: u64 = 16 << 20;
 
 /// Maximum concurrent in-flight QUIC handshakes on a single-shot listener
 /// (bounds memory/CPU against handshake floods while keeping legitimate peer unblocked).
@@ -68,7 +69,7 @@ const MAX_INFLIGHT_HANDSHAKES: usize = 64;
 /// self-signed and verified strictly by pinned SPKI SHA-256, not hostname).
 const SYNTHETIC_SNI: &str = "agent-quic-ephemeral";
 
-/// Returns a tuned [`TransportConfig`] matching `native/quic` parameters.
+/// Returns the [`TransportConfig`] both ends use.
 pub fn default_transport_config() -> TransportConfig {
     let mut cfg = TransportConfig::default();
     cfg.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
@@ -77,11 +78,10 @@ pub fn default_transport_config() -> TransportConfig {
     ));
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS));
     cfg.max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS));
-    // Quinn uses fixed configured receive windows (no dynamic auto-tuning);
-    // configure the full 16 MiB per-stream and 32 MiB connection caps.
-    cfg.stream_receive_window(VarInt::from_u32(MAX_STREAM_RECV_WINDOW));
-    cfg.receive_window(VarInt::from_u32(MAX_CONN_RECV_WINDOW));
-    cfg.send_window(u64::from(MAX_STREAM_RECV_WINDOW));
+    // quinn has no window tuning: a stream's window is fixed when it connects.
+    cfg.stream_receive_window(VarInt::from_u32(STREAM_RECV_WINDOW));
+    cfg.receive_window(VarInt::from_u32(CONN_RECV_WINDOW));
+    cfg.send_window(SEND_WINDOW);
     cfg
 }
 

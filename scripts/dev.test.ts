@@ -13,7 +13,7 @@ test('shows integration obligations even without affected unit tests', () => {
   const checks = guidance(['native/pty-holder/protocol.h', 'e2e/cloud-mobile.test.ts']);
   expect(checks.map((c) => c.command)).toEqual([
     'cd backend && EXTENDED_TESTS=1 bun test machine/termcore',
-    'native/build.sh release rtc && bun test e2e/cloud-mobile.test.ts',
+    'native/build.sh release native && bun test e2e/cloud-mobile.test.ts',
   ]);
   expect(checks.every((c) => c.status === 'not-run')).toBe(true);
 });

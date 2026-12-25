@@ -61,8 +61,7 @@ export class WorkerAccessLog {
     this.memory?.close();
     if (!this.worker) return;
     if (this.pooled) {
-      // Pooled slot.close() invokes ops.dispose() (AccessLog.close()) only when
-      // opened and enforces closeGraceMs if the underlying disk is stalled.
+      // The slot's dispose is AccessLog.close(), run after the accepted adds.
       await this.worker.close();
       return;
     }

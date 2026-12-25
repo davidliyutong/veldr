@@ -50,6 +50,8 @@ WebRTC can outlive signaling. Recheck eligibility through leases and close revok
 
 Both the desktop main process (offerer) and the hub runtime (answerer) load the same in-process core Rust N-API addon (`native.node`), fusing WebRTC (`str0m`) directly into Noise IK and the three-lane L1 multiplexer in Rust memory with zero helper subprocesses or stdio pipe framing. The main process keeps background connections without a window. Authorized point-to-point port-forward streams (`forward`) splice directly in Rust (`net-splice`) after authentication, target dial and audit logging, while terminal orchestration stays on the hub's `/api/v1/term` layer.
 
+Gather ICE candidates from every local address because only some have a route to the Internet, and never let a name lookup or a silent server hold up a session that can connect directly. The desktop app and the hub reach TURN servers over UDP and plain TCP. They report `turns:` and `stuns:` URLs as unsupported, because the addon's TLS verifies pinned Ed25519 keys only and has no public certificate authorities. A plain TCP relay exposes the same metadata as a UDP one: DTLS and Noise still protect the content.
+
 ## Session liveness and replacement
 
 A sleeping phone can leave abandoned connections. Require an encrypted ping response before replacing that phone's sessions because the first Noise message can be replayed. Desktop keys can have multiple live sessions. Online counts cannot invalidate an operation on another connection.
@@ -60,7 +62,7 @@ Probe quiet peers because transports can take minutes to detect loss. Deliver th
 
 [Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 6. L2 sessions require Noise IK. Built-in desktop stdio uses L0 and L1 directly. Check capabilities on the connection carrying the operation. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body. A capability describes the compiled protocol. A [plugin’s availability](27-plugins.md#hub-plugin-lifetimes) can change on that same connection.
 
-The first read can contain a handshake and later frames. Preserve their order across receiver changes and replay a probed handshake only once. Bound both bytes and queued messages because even an empty frame takes memory.
+The first read can contain a handshake and later frames. Preserve their order across receiver changes and replay a probed handshake only once. Bound both bytes and queued messages because even an empty frame takes memory. Charge pending stream opens and session messages to the session until the application takes them. Cancelling a stream can free an active slot while its opening payload still awaits delivery.
 
 A peer can send data and finish before the application attaches a listener. Keep the data ahead of the end marker. Cancelling a pending upgrade must also retire the route so a late response cannot reopen the channel.
 

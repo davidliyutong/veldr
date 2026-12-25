@@ -35,7 +35,6 @@ import {
   type CachedSessions,
 } from './cache.ts';
 import type { EnsureOptions, SdkProvision } from './sdkprovision.ts';
-import type { RuntimeProvision } from './runtimeprovision.ts';
 import { HostLink, readError, type HostConn, type Opener, type Response } from './hostconn.ts';
 import { ChatPage, type PageDeps } from './page.ts';
 import { hostSettings, isHostSettingKey } from './settings.ts';
@@ -55,8 +54,6 @@ export interface SwitchboardOptions {
   version: () => string;
   /** Anthropic's Agent SDK on the machines, for Claude Code's chats. */
   sdk: SdkProvision;
-  /** Optional managed JS runtime provisioner for standalone chat-host.mjs (Tier 2). */
-  runtime?: RuntimeProvision;
   now: () => number;
   timing: Timing;
   limits: Limits;
@@ -208,10 +205,6 @@ export class ChatSwitchboard {
    * goes to a host that took the machine's settings. Reaching the host
    * counts as a use of it. */
   async connect(m: string, o: { start: boolean; agent: boolean; signal: AbortSignal }): Promise<HostConn> {
-    if (o.start && this.o.runtime && !this.watch.isUp(m)) {
-      const mc = this.o.machines.get(m);
-      if (mc?.connected) await this.o.runtime.ensure(mc, o.signal);
-    }
     if (o.agent) await this.config.prepare(m, o.start, o.signal);
     const c = await this.link.dial(m, { start: o.start, reserved: false, signal: o.signal });
     this.watch.used(m);

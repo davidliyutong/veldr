@@ -90,7 +90,8 @@ pub struct InboundMessage {
 pub enum StreamEvent {
     Message(InboundMessage),
     /// Remote peer ended its send direction cleanly (FIN) and all queued
-    /// messages have been delivered.
+    /// messages have been delivered. The local direction may still be open, so
+    /// `Cancelled` can follow.
     End,
     /// Stream was cancelled locally, remotely, by overflow, or by session close.
     Cancelled {
@@ -99,9 +100,12 @@ pub enum StreamEvent {
     },
 }
 
+/// What the handle's holder has been told about the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TerminalDelivered {
-    End,
+enum RecvPhase {
+    Receiving,
+    /// `End` was delivered while the local direction may still be open.
+    Ended,
     Cancelled,
 }
 
@@ -116,7 +120,7 @@ pub struct MuxStream {
     wake_driver: Arc<Notify>,
     recv_notify: Arc<Notify>,
     write_notify: Arc<Notify>,
-    terminal_delivered: Option<TerminalDelivered>,
+    phase: RecvPhase,
 }
 
 impl std::fmt::Debug for MuxStream {
@@ -153,7 +157,7 @@ impl MuxStream {
             wake_driver,
             recv_notify,
             write_notify,
-            terminal_delivered: None,
+            phase: RecvPhase::Receiving,
         }
     }
 
@@ -182,8 +186,17 @@ impl MuxStream {
         guard.is_stream_closed(self.id)
     }
 
-    pub fn is_terminal_delivered(&self) -> bool {
-        self.terminal_delivered.is_some()
+    /// Whether the stream is over in both directions and its last event was
+    /// delivered.
+    pub fn is_finished(&self) -> bool {
+        match self.phase {
+            RecvPhase::Receiving => false,
+            RecvPhase::Ended => {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.is_stream_finished(self.id)
+            }
+            RecvPhase::Cancelled => true,
+        }
     }
 
     pub fn recv_buffered_bytes(&self) -> usize {
@@ -306,32 +319,36 @@ impl MuxStream {
     }
 
     /// Receives the next event on this stream (`Message`, `End`, or `Cancelled`).
-    /// Returns `None` once the terminal event (`End` or `Cancelled`) has been yielded.
+    /// Returns `None` once the stream is over in both directions, or cancelled,
+    /// and its last event has been yielded.
     pub async fn recv(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered.is_some() {
-            return None;
+        while self.wait_readable().await {
+            if let Some(event) = self.try_recv() {
+                return Some(event);
+            }
         }
+        None
+    }
+
+    /// Waits until `try_recv` has an event to yield; `false` once none will come.
+    pub async fn wait_readable(&mut self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_reader(self.id);
         loop {
             let notified = self.recv_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let (ev, wake_driver) = {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.poll_stream_recv(self.id)
-            };
-            if wake_driver {
-                self.wake_driver.notify_one();
+            if self.is_finished() {
+                return false;
             }
-            if let Some(event) = ev {
-                match &event {
-                    StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
-                    StreamEvent::Cancelled { .. } => {
-                        self.terminal_delivered = Some(TerminalDelivered::Cancelled);
-                    }
-                    StreamEvent::Message(_) => {}
+            {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.stream_has_recv_event(self.id) {
+                    return true;
                 }
-                return Some(event);
             }
             notified.await;
         }
@@ -339,52 +356,35 @@ impl MuxStream {
 
     /// Non-blocking poll for the next stream event.
     pub fn try_recv(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered.is_some() {
-            return None;
-        }
-        let (ev, wake_driver) = {
+        let (event, wake_driver) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.poll_stream_recv(self.id)
         };
         if wake_driver {
             self.wake_driver.notify_one();
         }
-        if let Some(ref event) = ev {
-            match event {
-                StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
-                StreamEvent::Cancelled { .. } => {
-                    self.terminal_delivered = Some(TerminalDelivered::Cancelled);
-                }
-                StreamEvent::Message(_) => {}
-            }
-        }
-        ev
+        self.note(event)
     }
 
     /// Waits ONLY for cancellation or a pure remote FIN with zero buffered
-    /// messages, leaving all queued messages and flow credit untouched.
+    /// messages, leaving all queued messages and flow credit untouched. Like
+    /// `recv`, yields a cancellation that follows the FIN.
     pub async fn wait_terminal_while_unattached(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered.is_some() {
-            return None;
-        }
+        let recv_notify = self.recv_notify.clone();
         loop {
-            let notified = self.recv_notify.notified();
+            let notified = recv_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let ev = {
+            let event = {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.poll_stream_terminal_unattached(self.id)
             };
-            if let Some(event) = ev {
-                match &event {
-                    StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
-                    StreamEvent::Cancelled { .. } => {
-                        self.terminal_delivered = Some(TerminalDelivered::Cancelled);
-                    }
-                    StreamEvent::Message(_) => {}
-                }
-                return Some(event);
+            if event.is_some() {
+                return self.note(event);
+            }
+            if self.is_finished() {
+                return None;
             }
             notified.await;
         }
@@ -392,23 +392,20 @@ impl MuxStream {
 
     /// Non-blocking poll for cancellation or pure remote FIN with zero buffered messages.
     pub fn try_recv_terminal_unattached(&mut self) -> Option<StreamEvent> {
-        if self.terminal_delivered.is_some() {
-            return None;
-        }
-        let ev = {
+        let event = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.poll_stream_terminal_unattached(self.id)
         };
-        if let Some(ref event) = ev {
-            match event {
-                StreamEvent::End => self.terminal_delivered = Some(TerminalDelivered::End),
-                StreamEvent::Cancelled { .. } => {
-                    self.terminal_delivered = Some(TerminalDelivered::Cancelled);
-                }
-                StreamEvent::Message(_) => {}
-            }
-        }
-        ev
+        self.note(event)
+    }
+
+    fn note(&mut self, event: Option<StreamEvent>) -> Option<StreamEvent> {
+        self.phase = match &event {
+            Some(StreamEvent::End) => RecvPhase::Ended,
+            Some(StreamEvent::Cancelled { .. }) => RecvPhase::Cancelled,
+            Some(StreamEvent::Message(_)) | None => self.phase,
+        };
+        event
     }
 
     /// Converts this stream into an `AsyncRead + AsyncWrite` raw-byte adapter
@@ -458,6 +455,12 @@ pub struct MuxStreamHandle {
 }
 
 impl MuxStreamHandle {
+    /// Declares that the application reads this stream, before its first `recv`.
+    pub fn attach(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.attach_reader(self.id);
+    }
+
     pub fn id(&self) -> u32 {
         self.id
     }
@@ -600,10 +603,10 @@ impl MuxStreamIo {
             let guard = stream.inner().lock().unwrap_or_else(|e| e.into_inner());
             guard.initial_stream_window.max(64 * 1024)
         };
-        let (read_eof, read_err) = match stream.terminal_delivered {
-            Some(TerminalDelivered::End) => (true, None),
-            Some(TerminalDelivered::Cancelled) => (false, Some(io::ErrorKind::ConnectionReset)),
-            None => (false, None),
+        let (read_eof, read_err) = match stream.phase {
+            RecvPhase::Ended => (true, None),
+            RecvPhase::Cancelled => (false, Some(io::ErrorKind::ConnectionReset)),
+            RecvPhase::Receiving => (false, None),
         };
         Self {
             stream,

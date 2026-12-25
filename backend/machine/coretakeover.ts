@@ -35,6 +35,9 @@ export type CoreTakeoverState =
       readonly pid: number;
       readonly startToken: string | null;
       readonly socketId: string;
+      /** Whether it is a daemon of its own, not the core of an earlier
+       * release's node: the two are detached and stopped differently. */
+      readonly standalone: boolean;
       readonly hostedHere: boolean;
     };
 
@@ -83,6 +86,9 @@ export function observeTakeoverState(observation: TakeoverObservation): CoreTake
         return { phase: 'occupied-unknown', socketId, reason: 'inconclusive-handshake' };
       }
       if (coreKindOf(hello) === 'internal') {
+        if (hello.termcore && hello.termcore.pid !== pid) {
+          return { phase: 'occupied-unknown', socketId, reason: 'inconclusive-handshake' };
+        }
         return {
           phase: 'adopted-internal',
           coreId: hello.core.id,
@@ -90,6 +96,7 @@ export function observeTakeoverState(observation: TakeoverObservation): CoreTake
           pid,
           startToken: token,
           socketId,
+          standalone: hello.termcore !== undefined,
           hostedHere,
         };
       }

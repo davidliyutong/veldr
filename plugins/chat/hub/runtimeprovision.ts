@@ -1,21 +1,10 @@
-// Hub-side provisioning for the managed `js-runtime` dependency used by
-// standalone `chat-host.mjs` (Tier 2). Mirrors SdkProvision and reuses the
-// unified ArtifactStore / downloadArtifactResumable / seedDirs / ChunkWriter
-// lifecycle.
-//
-// Resolution flow before starting a machine's chat host:
-//   1. Ask the machine's `chat.runtime` action (with `url` when online):
-//      - If the machine already has Tier 1 (`node >= 22.13.0` or `bun >= 1.4.0`) or
-//        an installed verified Tier 2 runtime, returns immediately.
-//      - If online, the machine downloads & verifies the pinned archive itself.
-//   2. If the machine could not download (or the Hub is `--offline`), the Hub
-//      resolves the archive from `--seed-dir` -> `deps.artifactDirs('js-runtime')`
-//      -> Hub cache -> Hub download (`downloadArtifactResumable`, online only),
-//      verifies SHA-256, and uploads it via `chat.runtimeUpload`.
-//   3. Transitional Tier 3 fallback: if no qualifying runtime can be obtained
-//      (e.g. offline without seeded archive, or older node without `runtime`
-//      action), logs and returns `false` so the machine cleanly falls back to
-//      built-in `<slug> chat-host`.
+// The hub's part in getting the managed `js-runtime` to a machine whose
+// chat host started as the built-in one for want of a runtime (the open
+// action's needsRuntime). It runs in the background and no request waits for
+// it: the machine's next host is the one that uses it. The machine downloads
+// the pinned archive itself; when it cannot, or the hub is offline, the hub
+// takes it from the seed directories, the deps artifacts, its cache or its
+// own download, and uploads it.
 import { createHash } from 'node:crypto';
 import { rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -30,7 +19,7 @@ import {
   type JsRuntimeRelease,
 } from '../../../backend/plugin-api/artifacts.ts';
 import { ChunkWriter, readLine } from '../../../backend/plugin-api/agentproto.ts';
-import { SerialQueue, waitForResult } from '../../../backend/plugin-api/async.ts';
+import { waitForResult } from '../../../backend/plugin-api/async.ts';
 import { downloadArtifactResumable, pruneCache } from '../../../backend/plugin-api/downloads.ts';
 import { readRegular } from '../../../backend/plugin-api/filesystem.ts';
 import type { Logger } from '../../../backend/plugin-api/log.ts';
@@ -42,6 +31,8 @@ import { chatProtocol } from '../protocol.ts';
 
 export interface RuntimeProvisionOptions {
   readonly transport: Pick<Context, 'call' | 'open'>;
+  /** Ends with the hub's plugin, and every job with it. */
+  readonly signal: AbortSignal;
   /** Operator seed directories (`--seed-dir`), searched first. */
   readonly seedDirs?: readonly string[];
   /** Dynamic deps ArtifactStore directories (`deps.artifactDirs('js-runtime')`). */
@@ -62,19 +53,18 @@ export interface RuntimeProvisionOptions {
   readonly fetch?: FetchLike;
 }
 
-export const RUNTIME_RECHECK_MS = 60 * 60_000;
-export const RUNTIME_FAILURE_MS = 5 * 60_000;
+/** How long a machine is left alone after a failure, twice as long after
+ * each further one. */
+export const RUNTIME_RETRY_MS = 5 * 60_000;
+export const RUNTIME_RETRY_MAX_MS = 6 * 60 * 60_000;
 const DOWNLOAD_MS = 10 * 60_000;
+/** Bounds a job: the machine's download, the hub's, and its upload. */
+const JOB_MS = 45 * 60_000;
 
-interface MachineRuntimeState {
-  session: object | null;
-  pinKey: string;
-  at: number;
-  failedAt: number;
-  failedSession: object | null;
-  failedKey: string;
-  readonly lock: SerialQueue;
-}
+/** What is kept of a machine; nothing of one that got its runtime. */
+type Job =
+  | { readonly state: 'running'; readonly stop: AbortController; readonly done: Promise<boolean> }
+  | { readonly state: 'failed'; readonly key: string; readonly until: number; readonly waitMs: number };
 
 interface HubArchive {
   readonly bytes: Buffer;
@@ -88,12 +78,10 @@ function archiveKey(version: string, platform: JsRuntimePlatform, art: JsRuntime
   return JSON.stringify([version, platform, art.name, art.sha256]);
 }
 
-/** Hub-side managed JS runtime provisioner (online machine download + offline
- * verified Hub-to-machine upload, with graceful Tier 3 fallback). */
 export class RuntimeProvision {
   private readonly o: RuntimeProvisionOptions;
   private readonly staticRelease: JsRuntimeRelease;
-  private readonly states = new Map<string, MachineRuntimeState>();
+  private readonly jobs = new Map<string, Job>();
   private readonly loads = new Map<string, Promise<HubArchive>>();
 
   constructor(o: RuntimeProvisionOptions) {
@@ -109,66 +97,55 @@ export class RuntimeProvision {
     return (this.o.now ?? Date.now)();
   }
 
-  private state(id: string): MachineRuntimeState {
-    let s = this.states.get(id);
-    if (!s) {
-      s = { session: null, pinKey: '', at: 0, failedAt: 0, failedSession: null, failedKey: '', lock: new SerialQueue() };
-      this.states.set(id, s);
-    }
-    return s;
-  }
-
+  /** Drops what is kept of a removed machine and ends its job. */
   forget(id: string): void {
-    this.states.delete(id);
+    const job = this.jobs.get(id);
+    this.jobs.delete(id);
+    if (job?.state === 'running') job.stop.abort(new Error('the machine was removed'));
   }
 
-  /** Attempts to ensure a qualifying Tier 1 or Tier 2 JS runtime is available
-   * on machine `m`. Returns true when Tier 1/2 is ready, or false when falling
-   * back to Tier 3 (built-in chat-host). Never throws on unavailability. */
-  async ensure(m: Machine, signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return false;
+  /** Gets the pinned runtime to machine m unless a job for it runs or one
+   * failed lately for the same archive. Settles with the job, true when m
+   * has a runtime; never rejects. */
+  prepare(m: Machine): Promise<boolean> {
+    if (this.o.signal.aborted) return Promise.resolve(false);
     const st = m.state();
     const plat = jsRuntimePlatformFromMachine(st.info) ?? jsRuntimePlatformFromMachine(st.platform);
-    if (!plat) return false;
-    const s = this.state(m.id);
-    return s.lock.run(async () => {
-      const rel = this.release;
-      const art = rel.artifacts[plat];
-      const key = art ? archiveKey(rel.version, plat, art) : `none:${rel.version}:${plat}`;
-      const sess = m.connected ? m.live() : null;
-      if (sess && s.session === sess && s.pinKey === key && this.now - s.at < RUNTIME_RECHECK_MS) return true;
-      if (sess && s.failedSession === sess && s.failedKey === key && this.now - s.failedAt < RUNTIME_FAILURE_MS) return false;
+    if (!plat) return Promise.resolve(false);
+    const rel = this.release;
+    const key = JSON.stringify([rel.version, plat, rel.artifacts]);
+    const last = this.jobs.get(m.id);
+    if (last?.state === 'running') return last.done;
+    const again = last?.state === 'failed' && last.key === key ? last : undefined;
+    if (again && this.now < again.until) return Promise.resolve(false);
+
+    const stop = new AbortController();
+    const signal = AbortSignal.any([this.o.signal, stop.signal, AbortSignal.timeout(JOB_MS)]);
+    const run = async (): Promise<boolean> => {
+      let next: Job | undefined;
       try {
-        const ok = await this.provision(m, rel, plat, art, signal);
-        if (ok) {
-          s.session = sess;
-          s.pinKey = key;
-          s.at = this.now;
-          s.failedAt = 0;
-          s.failedSession = null;
-          return true;
-        }
+        await this.provision(m, rel, plat, signal);
+        return true;
       } catch (e) {
-        if (!signal.aborted) {
-          this.o.logger(`chat: ${m.label}: js-runtime provisioning fell back to built-in chat-host: ${redactURLs(messageOf(e))}`);
+        const waitMs = again ? Math.min(2 * again.waitMs, RUNTIME_RETRY_MAX_MS) : RUNTIME_RETRY_MS;
+        next = { state: 'failed', key, until: this.now + waitMs, waitMs };
+        if (!this.o.signal.aborted && !stop.signal.aborted)
+          this.o.logger(`chat: ${m.label}: no js-runtime, its chat host stays the built-in one: ${redactURLs(messageOf(e))}`);
+        return false;
+      } finally {
+        if (this.jobs.get(m.id) === job) {
+          if (next) this.jobs.set(m.id, next);
+          else this.jobs.delete(m.id);
         }
       }
-      if (!signal.aborted) {
-        s.failedSession = sess;
-        s.failedKey = key;
-        s.failedAt = this.now;
-      }
-      return false;
-    }, signal);
+    };
+    const job: Job = { state: 'running', stop, done: Promise.resolve().then(run) };
+    this.jobs.set(m.id, job);
+    return job.done;
   }
 
-  private async provision(
-    m: Machine,
-    rel: JsRuntimeRelease,
-    platform: JsRuntimePlatform,
-    art: JsRuntimeArtifact | undefined,
-    signal: AbortSignal,
-  ): Promise<boolean> {
+  private async provision(m: Machine, rel: JsRuntimeRelease, platform: JsRuntimePlatform, signal: AbortSignal): Promise<void> {
+    const art = rel.artifacts[platform];
     const makeWirePin = (p: JsRuntimePlatform, a: JsRuntimeArtifact) => ({
       version: rel.version,
       platform: p,
@@ -186,10 +163,10 @@ export class RuntimeProvision {
       { ...(url ? { url } : {}), ...(wirePin ? { pin: wirePin } : {}) },
       { signal, timeoutMs: this.o.machineMs },
     );
-    if (res.ready) return true;
+    if (res.ready) return;
     const targetPlat = jsRuntimePlatformFromMachine(res.platform) ?? platform;
     const targetArt = rel.artifacts[targetPlat];
-    if (!targetArt) return false;
+    if (!targetArt) throw new Error(`js-runtime ${rel.version} has no archive for ${targetPlat}`);
     const targetPin = makeWirePin(targetPlat, targetArt);
     if (targetPlat !== platform) {
       const targetUrl = !this.o.offline ? jsRuntimeUrlOf(targetArt, rel) : undefined;
@@ -200,12 +177,11 @@ export class RuntimeProvision {
         { ...(targetUrl ? { url: targetUrl } : {}), pin: targetPin },
         { signal, timeoutMs: this.o.machineMs },
       );
-      if (retry.ready) return true;
+      if (retry.ready) return;
     }
 
     const archive = await this.archive(rel, targetPlat, targetArt, signal);
     await this.upload(m, archive.bytes, targetPin, signal);
-    return true;
   }
 
   /** Resolves and verifies the archive on the Hub (seed dir -> ArtifactStore -> cache -> online download). */

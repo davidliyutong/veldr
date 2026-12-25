@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { extendedDescribe } from '../../../../backend/shared/testdata/extended.ts';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { Fail } from '../../../../backend/shared/lib/fail.ts';
@@ -10,7 +11,11 @@ import { CHAT_HOST_NAME } from '../../../../backend/shared/proto/agentproto/inde
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import type { Stream } from '../../../../backend/shared/proto/yamux.ts';
 import type { ActionContext, MachineEnv } from '../../../../backend/machine/feature.ts';
-import { chatMachine, type ChatMachineTiming } from '../index.ts';
+import { buildChatHostBundle } from '../../../../backend/scripts/chat-host-bundle.ts';
+import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
+import { cleanStart, runtimeArgv } from '../../shared/runtimecommand.ts';
+import { chatMachine, type ChatMachineOptions, type ChatMachineTiming } from '../index.ts';
+import { JsRuntimeStore, defaultJsRuntimePin, type JsRuntimeWirePin } from '../jsruntime.ts';
 import { Attached, Client, eventually, text } from './host/testing.ts';
 import { readActiveSdkPin } from '../sdkstore.ts';
 import { fakeSdk } from './testdata/sdk.ts';
@@ -149,7 +154,7 @@ async function open(
     throw failed;
   }
   const c = await Client.fromStream(ours);
-  return { c, done, served };
+  return { c, done, served, reply };
 }
 
 async function hostOf(m: FakeMachine, env: Record<string, string> = {}) {
@@ -736,5 +741,154 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     expect(c.hello?.host.proto).toBe(chat.PROTO);
     expect(m.runs.length).toBeGreaterThan(1);
     c.close();
+  });
+});
+
+/** A machine whose home would take over a bun started there: a bunfig.toml
+ * whose preload leaves OWNED, and a .env. */
+function trappedMachine(): FakeMachine {
+  const m = new FakeMachine((argv, env) => spawn(argv[0]!, argv.slice(1), { env, cwd: env.HOME, stdio: 'ignore', detached: true }));
+  machines.push(m);
+  writeFileSync(join(m.home, 'bunfig.toml'), 'preload = ["./preload.js"]\n');
+  writeFileSync(
+    join(m.home, 'preload.js'),
+    `require('node:fs').writeFileSync(${JSON.stringify(join(m.home, 'OWNED'))}, String(process.env.FROM_DOTENV));`,
+  );
+  writeFileSync(join(m.home, '.env'), 'FROM_DOTENV=1\n');
+  return m;
+}
+
+const commandOf = (pid: number) => execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+
+async function endHost(m: FakeMachine) {
+  const t = m.live(CHAT_HOST_NAME)!;
+  process.kill(-t.child.pid!, 'SIGKILL');
+  await t.exited;
+}
+
+extendedDescribe('the runtime of the chat host', () => {
+  const BUILTIN = 'v1.0.0-builtin';
+  const STANDALONE = 'v1.0.0-standalone';
+  let bundle: Promise<Buffer> | undefined;
+
+  async function serve(m: FakeMachine, o: ChatMachineOptions, environ: Record<string, string> = {}) {
+    const file = join(m.base, 'chat-host.mjs');
+    writeFileSync(file, await (bundle ??= buildChatHostBundle({ version: STANDALONE })), { mode: 0o600 });
+    m.env = { TEST_HOST_VERSION: BUILTIN, NODE_OPTIONS: '--require /nowhere.cjs', BUN_OPTIONS: '--preload /nowhere.js' };
+    const env = m.machineEnv();
+    return chatMachine({
+      timing,
+      command: () => cleanStart(runtimeArgv('bun', process.execPath, HOST)),
+      stageBundle: async () => file,
+      ...o,
+    }).start({
+      ...env,
+      environ: () => environ,
+    });
+  }
+
+  for (const kind of ['node', 'bun'] as const) {
+    const bin = kind === 'bun' ? process.execPath : Bun.which('node');
+    test.skipIf(!bin)(`an installed ${kind} runs it, as its own directory and variables would not have it`, async () => {
+      const m = trappedMachine();
+      const path = join(m.home, 'bin');
+      mkdirSync(path);
+      symlinkSync(bin!, join(path, kind));
+      const served = await serve(m, {}, { PATH: path });
+      const { c, reply } = await open(m, { served });
+      expect(reply).toEqual({ needsRuntime: false });
+      expect(c.hello?.host.version).toBe(STANDALONE);
+      expect(commandOf(c.hello!.host.pid)).toStartWith(join(path, kind));
+      expect(existsSync(join(m.home, 'OWNED'))).toBe(false);
+      c.close();
+    });
+  }
+
+  test('without a runtime the built-in host serves at once, and the managed one the next start, which it keeps from expiry', async () => {
+    const m = trappedMachine();
+    const bin = readFileSync(process.execPath);
+    const zip = await new Promise<Buffer>((resolve, reject) => {
+      const zf = new ZipFile();
+      const out: Buffer[] = [];
+      zf.outputStream.on('data', (b: Buffer) => out.push(b));
+      zf.outputStream.on('error', reject);
+      zf.outputStream.on('end', () => resolve(Buffer.concat(out)));
+      zf.addBuffer(bin, 'bun-x/bun', { mode: 0o100755 });
+      zf.end();
+    });
+    const pin: JsRuntimeWirePin = {
+      ...defaultJsRuntimePin()!,
+      version: Bun.version,
+      file: 'bun-x.zip',
+      sha256: createHash('sha256').update(zip).digest('hex'),
+      sizeBytes: zip.byteLength,
+    };
+    const served = await serve(m, { runtimePin: pin, probeRuntime: async () => null });
+    const first = await open(m, { served });
+    expect(first.c.hello?.host.version).toBe(BUILTIN);
+    expect(first.reply).toEqual({ needsRuntime: true });
+    first.c.close();
+    // Told once: the host that serves stays.
+    const again = await open(m, { served });
+    expect(again.reply).toEqual({ needsRuntime: false });
+    again.c.close();
+
+    const store = new JsRuntimeStore({ base: m.base, logger: () => {}, pin });
+    await store.receive(
+      (async function* () {
+        yield zip;
+      })(),
+    );
+    await endHost(m);
+    const old = new Date(Date.now() - 30 * 24 * 60 * 60_000);
+    const next = await open(m, { served });
+    expect(next.c.hello?.host.version).toBe(STANDALONE);
+    expect(commandOf(next.c.hello!.host.pid)).toStartWith(store.bin);
+    // The host itself counts its runtime as used: started without the node.
+    await endHost(m);
+    utimesSync(store.dir, old, old);
+    const { argv } = m.all.at(-1)!;
+    await m.machineEnv().runHidden(CHAT_HOST_NAME, argv);
+    await eventually('the runtime counts as used', () => statSync(store.dir).mtimeMs > old.getTime());
+    next.c.close();
+  }, 60_000);
+
+  test('a runtime no host starts with gives way to the built-in host, and is left out for the next starts', async () => {
+    const m = trappedMachine();
+    const served = await serve(m, {
+      probeRuntime: async () => ({ kind: 'node', bin: '/usr/bin/false', version: '24.0.0', source: 'path' }),
+      runtimePin: null,
+    });
+    const tried = () => m.all.filter((t) => t.argv.includes('/usr/bin/false')).length;
+    const { c } = await open(m, { served });
+    expect(c.hello?.host.version).toBe(BUILTIN);
+    c.close();
+    const before = tried();
+    expect(before).toBeGreaterThan(0);
+    await endHost(m);
+    const next = await open(m, { served });
+    expect(next.c.hello?.host.version).toBe(BUILTIN);
+    expect(next.reply).toEqual({ needsRuntime: true });
+    expect(tried()).toBe(before);
+    next.c.close();
+  });
+
+  test("bun runs collab-mcp in an agent's project without the project's code", async () => {
+    const m = trappedMachine();
+    const script = join(m.base, 'chat-host.mjs');
+    writeFileSync(script, await (bundle ??= buildChatHostBundle({ version: STANDALONE })));
+    const [file, ...args] = runtimeArgv(
+      'bun',
+      process.execPath,
+      script,
+      'collab-mcp',
+      '--session',
+      's',
+      '--socket',
+      join(m.run, 'none.sock'),
+    );
+    const child = spawn(file!, args, { cwd: m.home, stdio: 'ignore' });
+    expect(await new Promise((r) => child.once('exit', r))).toBe(0);
+    expect(existsSync(join(m.home, 'OWNED'))).toBe(false);
   });
 });

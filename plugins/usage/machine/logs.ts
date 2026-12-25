@@ -18,6 +18,9 @@ export const MAX_LINE = 16 << 20;
 /** What one read of a log takes. */
 const CHUNK = 1 << 20;
 
+/** Whether e says there is nothing at a path. */
+export const isGone = (e: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
+
 /** A file that is not a regular file. */
 export { NotRegular };
 
@@ -35,10 +38,16 @@ export async function openRegular(p: string, o: { noFollow?: boolean; uid?: numb
   return (await openRegularStat(p, o)).fh;
 }
 
+/** The files a walk found; not complete when it did not see everything below
+ * its root, so that a file not found may still be there. */
+export interface Walked {
+  files: string[];
+  complete: boolean;
+}
+
 /** The regular files below root whose path relative to it match, without
- * following symbolic links; [] when root cannot be read. */
-export async function walk(root: string, match: (rel: string) => boolean, signal?: AbortSignal): Promise<string[]> {
-  if (signal?.aborted) return [];
+ * following symbolic links; none when there is no root. */
+export async function walk(root: string, match: (rel: string) => boolean, signal?: AbortSignal): Promise<Walked> {
   try {
     const res = await walkDir({
       dir: root,
@@ -51,11 +60,9 @@ export async function walk(root: string, match: (rel: string) => boolean, signal
       timeoutMs: 60_000,
       signal,
     });
-    const out: string[] = [];
-    for (const e of res.entries) if (match(e.rel)) out.push(e.rel);
-    return out;
-  } catch {
-    return [];
+    return { files: res.entries.map((e) => e.rel).filter(match), complete: !res.truncated && !res.unreadable };
+  } catch (e) {
+    return { files: [], complete: isGone(e) };
   }
 }
 

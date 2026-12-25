@@ -995,6 +995,9 @@ export class NativeYamuxStreamAdapter extends Duplex implements MuxStream {
   }
 }
 
+/** How long an orderly close may keep the connection to send accepted writes. */
+const CLOSE_DRAIN_MS = 1_000;
+
 /** In-process Rust Yamux StreamMux (`net-yamux` with 50 ms LEDBAT congestion
  * control) backed by `native.node` over any Node Duplex connection. */
 export class NativeYamuxMux implements StreamMux {
@@ -1004,7 +1007,9 @@ export class NativeYamuxMux implements StreamMux {
   private readonly config: Config;
   private readonly streams = new Map<number, NativeYamuxStreamAdapter>();
   private readonly closeListeners: Array<(err?: Error) => void> = [];
-  private _closed = false;
+  private readonly outbound: Promise<void>;
+  /** `draining` is closed to every caller; only accepted writes still leave. */
+  private phase: 'open' | 'draining' | 'closed' = 'open';
   private closeErr?: Error;
 
   constructor(conn: Duplex, client: boolean, cfg: Partial<Config> = {}, addon?: NativeAddon) {
@@ -1023,29 +1028,33 @@ export class NativeYamuxMux implements StreamMux {
     this.native = new resolved.NativeYamuxSession(client, nativeCfg);
 
     conn.on('data', (chunk: Buffer) => {
-      if (this._closed) return;
+      if (this.closed) return;
       if (!this.native.pushWire(chunk)) {
         conn.pause();
         void this.native.waitWireWritable().then(() => {
-          if (!this._closed && !conn.destroyed) conn.resume();
+          if (!this.closed && !conn.destroyed) conn.resume();
         });
       }
     });
     conn.once('end', () => {
-      if (!this._closed) this.native.endWire();
+      if (!this.closed) this.native.endWire();
     });
     conn.once('close', () => this.shutdown());
     conn.on('error', (err) => this.shutdown(err));
 
-    void this.pumpOutbound();
+    this.outbound = this.pumpOutbound();
+    // While draining, `drain` ends the connection.
+    const nativeClosed = (err?: Error) => {
+      if (this.phase === 'open') this.shutdown(err);
+    };
     void this.native.waitClosed().then(
-      (reason) => this.shutdown(reason ? toYamuxError(reason) : undefined),
-      (err) => this.shutdown(toYamuxError(err)),
+      (reason) => nativeClosed(reason ? toYamuxError(reason) : undefined),
+      (err) => nativeClosed(toYamuxError(err)),
     );
   }
 
   get closed(): boolean {
-    return this._closed;
+    return this.phase !== 'open';
   }
 
   get numStreams(): number {
@@ -1060,7 +1069,7 @@ export class NativeYamuxMux implements StreamMux {
       } catch {
         break;
       }
-      if (!chunk || this._closed || this.conn.destroyed || this.conn.writableEnded) break;
+      if (!chunk || this.phase === 'closed' || this.conn.destroyed || this.conn.writableEnded) break;
       try {
         if (!this.conn.write(chunk)) {
           await new Promise<void>((resolve) => {
@@ -1079,10 +1088,10 @@ export class NativeYamuxMux implements StreamMux {
   }
 
   async open(): Promise<NativeYamuxStreamAdapter> {
-    if (this._closed) throw this.closeErr ?? errSessionShutdown();
+    if (this.closed) throw this.closeErr ?? errSessionShutdown();
     try {
       const nativeStream = await this.native.openStream();
-      if (this._closed) {
+      if (this.closed) {
         nativeStream.reset();
         throw this.closeErr ?? errSessionShutdown();
       }
@@ -1095,10 +1104,10 @@ export class NativeYamuxMux implements StreamMux {
   }
 
   async accept(): Promise<NativeYamuxStreamAdapter> {
-    if (this._closed) throw this.closeErr ?? errSessionShutdown();
+    if (this.closed) throw this.closeErr ?? errSessionShutdown();
     try {
       const nativeStream = await this.native.acceptStream();
-      if (this._closed) {
+      if (this.closed) {
         nativeStream.reset();
         throw this.closeErr ?? errSessionShutdown();
       }
@@ -1111,7 +1120,7 @@ export class NativeYamuxMux implements StreamMux {
   }
 
   async ping(timeoutMs = this.config.writeTimeoutMs): Promise<number> {
-    if (this._closed) throw this.closeErr ?? errSessionShutdown();
+    if (this.closed) throw this.closeErr ?? errSessionShutdown();
     try {
       return await this.native.ping(timeoutMs);
     } catch (err) {
@@ -1120,15 +1129,32 @@ export class NativeYamuxMux implements StreamMux {
   }
 
   goAway(): void {
-    if (!this._closed) this.native.goAway();
+    if (!this.closed) this.native.goAway();
   }
 
   onClose(fn: (err?: Error) => void): void {
-    if (this._closed) fn(this.closeErr);
+    if (this.closed) fn(this.closeErr);
     else this.closeListeners.push(fn);
   }
 
+  /** Closes to callers at once; the connection ends when the writes that streams
+   * had accepted are sent, or after `CLOSE_DRAIN_MS`. */
   close(): void {
+    if (this.closed) return;
+    this.end('draining');
+    void this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    const deadline = setTimeout(() => this.shutdown(), CLOSE_DRAIN_MS);
+    await this.outbound;
+    if (!this.conn.destroyed) {
+      await new Promise<void>((resolve) => {
+        this.conn.once('close', resolve);
+        this.conn.end(resolve);
+      });
+    }
+    clearTimeout(deadline);
     this.shutdown();
   }
 
@@ -1140,11 +1166,15 @@ export class NativeYamuxMux implements StreamMux {
   }
 
   private shutdown(err?: Error): void {
-    if (this._closed) return;
-    this._closed = true;
+    if (this.phase === 'open') this.end('closed', err);
+    this.phase = 'closed';
+    this.conn.destroy();
+  }
+
+  private end(phase: 'draining' | 'closed', err?: Error): void {
+    this.phase = phase;
     this.closeErr = err;
     this.native.close();
-    this.conn.destroy();
     const closeErr = err ?? errSessionShutdown();
     for (const s of [...this.streams.values()]) {
       this.streams.delete(s.id);

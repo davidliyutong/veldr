@@ -7,14 +7,18 @@ pub mod crypto;
 pub mod error;
 pub mod fused;
 pub mod ice_gather;
+mod ice_net;
 pub mod peer;
 pub mod protocol;
+mod stun;
 
 pub use core::{parse_sdp_max_message_size, ChannelWriteResult, CoreAction, RtcCore};
 pub use crypto::{generate_self_signed_dtls_cert, pure_rust_crypto_provider};
 pub use error::RtcError;
 pub use fused::{RtcHublinkSession, RtcSignalingHandle};
-pub use ice_gather::{parse_ice_servers, IceGatherer, IceServerEndpoint};
+pub use ice_gather::{
+    parse_ice_servers, IceGatherer, IceServerEndpoint, ParsedIceServers, TurnTransport,
+};
 pub use peer::{LanePacket, RtcPeer, RtcPeerControl};
 pub use protocol::{
     IceRestartPhase, RtcCommand, RtcEvent, RtcIceCandidate, RtcIceServer, RtcOpenInfo, RtcRole,

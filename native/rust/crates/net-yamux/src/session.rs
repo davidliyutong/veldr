@@ -35,6 +35,9 @@ pub const DEFAULT_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(75);
 /// Default timeout before forgetting a half-closed stream (5 minutes).
 pub const DEFAULT_STREAM_CLOSE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How long an orderly close keeps writing what streams had already accepted.
+pub const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Monotonic millisecond clock callback (injectable for deterministic tests).
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -241,6 +244,7 @@ struct SessionState {
     last_frame_recv_ms: f64,
     close_waiters: Vec<oneshot::Sender<Option<YamuxError>>>,
     background_tasks: Vec<AbortHandle>,
+    writer_task: Option<AbortHandle>,
 }
 
 struct SessionCore {
@@ -428,6 +432,31 @@ impl SessionCore {
         }
     }
 
+    /// Queues every write a stream has accepted, and the FINs behind them, past
+    /// the congestion budget: no acknowledgement will open it after a close. One
+    /// frame per stream may wait, which bounds what this adds.
+    fn admit_accepted_locked(self: &Arc<Self>, st: &mut SessionState) {
+        for frame in std::mem::take(&mut st.waiting_data) {
+            if st.streams.contains_key(&frame.stream_id) {
+                st.wire_queue.push_back(OutboundItem::Data {
+                    stream_id: frame.stream_id,
+                    header: frame.header,
+                    body: frame.body,
+                });
+            }
+        }
+        let finishing: Vec<u32> = st
+            .streams
+            .iter()
+            .filter_map(|(id, entry)| entry.pending_fin.then_some(*id))
+            .collect();
+        for id in finishing {
+            self.emit_fin_locked(st, id);
+        }
+    }
+
+    /// Ends the session. Without an error the writer outlives it by at most
+    /// [`CLOSE_DRAIN_TIMEOUT`] to send what streams had accepted.
     fn shutdown(self: &Arc<Self>, err: Option<YamuxError>) {
         let mut st = self.state.lock().expect("yamux state poisoned");
         if st.closed {
@@ -435,7 +464,15 @@ impl SessionCore {
         }
         st.closed = true;
         st.close_err = err.clone();
-        st.waiting_data.clear();
+        if err.is_none() {
+            self.admit_accepted_locked(&mut st);
+        } else {
+            st.waiting_data.clear();
+            st.wire_queue.clear();
+            if let Some(writer) = st.writer_task.take() {
+                writer.abort();
+            }
+        }
 
         let stream_ids: Vec<u32> = st.streams.keys().copied().collect();
         for id in stream_ids {
@@ -586,6 +623,7 @@ impl YamuxSession {
                 last_frame_recv_ms: now_ms,
                 close_waiters: Vec::new(),
                 background_tasks: Vec::new(),
+                writer_task: None,
             }),
             writer_notify: Notify::new(),
         });
@@ -593,7 +631,7 @@ impl YamuxSession {
         let reader_handle = tokio::spawn(reader_loop(reader, core.clone())).abort_handle();
         let writer_handle = tokio::spawn(writer_loop(writer, core.clone())).abort_handle();
 
-        let mut tasks = vec![reader_handle, writer_handle];
+        let mut tasks = vec![reader_handle];
         if !core.config.keep_alive.is_zero() {
             let ka_handle = tokio::spawn(keepalive_loop(core.clone())).abort_handle();
             tasks.push(ka_handle);
@@ -604,8 +642,12 @@ impl YamuxSession {
                 for h in tasks {
                     h.abort();
                 }
+                if st.close_err.is_some() {
+                    writer_handle.abort();
+                }
             } else {
                 st.background_tasks = tasks;
+                st.writer_task = Some(writer_handle);
             }
         }
 
@@ -757,7 +799,8 @@ impl YamuxSession {
         rx.await.ok().flatten()
     }
 
-    /// Closes the session and all active streams immediately.
+    /// Closes the session and all active streams. Data the streams had accepted is
+    /// still written, for at most [`CLOSE_DRAIN_TIMEOUT`].
     pub fn close(&self) {
         self.core.shutdown(None);
     }
@@ -1091,7 +1134,18 @@ async fn flush_with_timeout<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn writer_loop<W: AsyncWrite + Unpin>(mut writer: W, core: Arc<SessionCore>) {
+async fn writer_loop<W: AsyncWrite + Unpin>(writer: W, core: Arc<SessionCore>) {
+    let session = YamuxSession { core: core.clone() };
+    tokio::select! {
+        () = write_frames(writer, core) => {}
+        () = async {
+            session.closed().await;
+            tokio::time::sleep(CLOSE_DRAIN_TIMEOUT).await;
+        } => {}
+    }
+}
+
+async fn write_frames<W: AsyncWrite + Unpin>(mut writer: W, core: Arc<SessionCore>) {
     let timeout = core.config.write_timeout;
     let mut scratch = Vec::with_capacity(HEADER_LEN + crate::ledbat::MAX_FRAME);
 

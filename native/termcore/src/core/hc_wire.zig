@@ -55,6 +55,8 @@ pub const HcClient = struct {
     streams: std.AutoArrayHashMapUnmanaged(u32, *output.CreditStream) = .empty,
     subs: std.AutoArrayHashMapUnmanaged(u32, *events.EventSubscription) = .empty,
     closed: bool = false,
+    /// A node keeps the daemon alive with this connection (`core.own`).
+    owner: bool = false,
 
     pub fn create(alloc: std.mem.Allocator, id: u64, fd: c_int) !*HcClient {
         const self = try alloc.create(HcClient);
@@ -208,6 +210,13 @@ pub fn writeHelloResult(w: *json.Writer, version: []const u8, framed: bool, core
     try w.beginArray();
     for (SUPPORTED_FEATURES) |f| try w.string(f);
     try w.endArray();
+    // Tells a standalone daemon from a core served inside a node when the
+    // daemon's metadata file is gone.
+    try w.field("termcore");
+    try w.beginObject();
+    try w.field("pid");
+    try w.int(c.getpid());
+    try w.endObject();
     try w.endObject();
 }
 

@@ -39,7 +39,8 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from 'n
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { SUMS } from '#shared/artifacts/release.ts';
-import { AGENT_DIR, HUB_BIN } from '#shared/lib/brand.ts';
+import { AGENT_DIR, env as brandEnv, HUB_BIN } from '#shared/lib/brand.ts';
+import { nativeDevFile } from '#shared/lib/nativefile.ts';
 import { dirsFor } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, Op, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
@@ -74,7 +75,14 @@ const supported = process.platform === 'linux' || process.platform === 'darwin';
 const key = `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 let work = '';
 const instance = 'dev';
-const saved = { HOME: process.env.HOME, PATH: process.env.PATH, BUN_OPTIONS: process.env.BUN_OPTIONS };
+const NATIVE_ADDON = brandEnv('NATIVE_ADDON');
+const nativeAddon = process.env[NATIVE_ADDON] || join(import.meta.dir, '../../../../dist/native', nativeDevFile('native'));
+const saved = {
+  HOME: process.env.HOME,
+  PATH: process.env.PATH,
+  BUN_OPTIONS: process.env.BUN_OPTIONS,
+  NATIVE_ADDON: process.env[NATIVE_ADDON],
+};
 const PROXY_ENV = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((k) => [k, k.toLowerCase()]);
 const savedProxyEnv = new Map<string, string | undefined>();
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -318,7 +326,7 @@ extended("a machine's builds, newest first, by their directories; nothing else i
   }
 });
 
-extendedDescribe.skipIf(!supported)('the machine build over ssh', () => {
+extendedDescribe.skipIf(!supported || !existsSync(nativeAddon))('the machine build over ssh', () => {
   beforeAll(async () => {
     work = realpathSync(mkdtempSync('/tmp/hdp-'));
     FORWARD = join(work, 'forward.js');
@@ -341,6 +349,9 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       savedProxyEnv.set(k, process.env[k]);
       delete process.env[k];
     }
+    // The build below carries no native parts, so that its nodes run the
+    // terminal core the tests install; the machine side needs the addon.
+    process.env[NATIVE_ADDON] = nativeAddon;
     exePath = join(work, bareName(key));
     const p = Bun.spawnSync(
       [process.execPath, join(import.meta.dir, '..', '..', '..', 'scripts', 'build.ts'), '--out', exePath, '--version', 'test-deploy'],
@@ -414,6 +425,8 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       ),
     );
     Object.assign(process.env, { HOME: saved.HOME, PATH: saved.PATH });
+    if (saved.NATIVE_ADDON === undefined) delete process.env[NATIVE_ADDON];
+    else process.env[NATIVE_ADDON] = saved.NATIVE_ADDON;
     if (saved.BUN_OPTIONS === undefined) delete process.env.BUN_OPTIONS;
     else process.env.BUN_OPTIONS = saved.BUN_OPTIONS;
     for (const [k, v] of savedProxyEnv) v === undefined ? delete process.env[k] : (process.env[k] = v);

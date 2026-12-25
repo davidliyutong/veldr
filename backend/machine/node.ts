@@ -262,13 +262,15 @@ export async function runNode(o: NodeOptions): Promise<void> {
     // a different build (upgrade or rollback), so the successor never probes a
     // half-closing hc.sock or races an in-flight ensure. A same-build restart
     // keeps standalone termcore running so active terminal viewers never disconnect.
-    if (next.build !== me.build && agent) {
+    // Either way this node starts no core from here on: a hub that lost its
+    // terminals still asks it to before it hears of the drain.
+    if (agent) {
       const budgetMs = Math.min(Math.floor(t.takeoverWaitMs / 2), 3000);
       const ac = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          agent.hc.close(ac.signal).catch((e) => {
+          agent.hc.handOver(next.build !== me.build, ac.signal).catch((e) => {
             if (!ac.signal.aborted) log(`termcore: ${(e as Error).message}`);
           }),
           new Promise<void>((resolve) => {
@@ -309,6 +311,7 @@ export async function runNode(o: NodeOptions): Promise<void> {
       onSessionEnd: left,
     });
     o.onAgent?.(agent);
+    void agent.hc.adopt(agent.signal).catch((e) => log(`termcore: ${(e as Error).message}`));
     signalReady();
     idleFrom();
     const build = o.build;

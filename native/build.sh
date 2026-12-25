@@ -401,6 +401,11 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
       rustflags_items+=("-C" "link-self-contained=no")
       ;;
   esac
+  if [[ "$triple" == aarch64-* ]]; then
+    # The aes and polyval crates use the CPU's AES instructions on arm64 only
+    # with these cfgs; they still detect them at runtime and fall back.
+    rustflags_items+=("--cfg" "aes_armv8" "--cfg" "polyval_armv8")
+  fi
   local rustflags_toml="["
   local item sep=""
   for item in "${rustflags_items[@]}"; do

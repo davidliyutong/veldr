@@ -195,7 +195,7 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
     const deferDirs = isNameMode ? [...DEFERRED_DIRS] : [];
     const excludeGlobs = isNameMode ? [...(o.exclude ?? DEFAULT_EXCLUDE)] : o.exclude ? [...o.exclude] : [];
     const allowNames = !isNameMode ? ['.env.example'] : [];
-    const req = walkDir({
+    const walked = await walkDir({
       dir: o.dir,
       mode: 'bfs',
       respectGitignore: !isNameMode,
@@ -207,9 +207,8 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
       maxEntries: maxVisited,
       timeoutMs: remainingMs,
       signal: stop,
+      pending,
     });
-    void pending.track(req);
-    const walked = await req;
     if (walked.truncated) truncated = true;
     for (const ent of walked.entries) {
       const score = regex

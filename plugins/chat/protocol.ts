@@ -40,9 +40,11 @@ export type JsRuntimeProtocolPin = z.infer<typeof jsRuntimePinSchema>;
 export const chatProtocol = defineProtocol('chat', {
   /** A connection to the machine's chat host. Without start (false), only
    * to a host that serves already (else not_running); with it the machine
-   * starts one when none does, within 15 s (start_failed), or answers
-   * upgrading while a host of another build makes way. */
-  open: { params: z.object({ start: z.boolean().optional() }), result: z.unknown(), stream: true },
+   * starts one when none does, within 30 s (start_failed), or answers
+   * upgrading while a host of another build makes way. needsRuntime: the
+   * host it started is the built-in one because the machine has no runtime
+   * for the standalone one (runtime below); told once per start. */
+  open: { params: z.object({ start: z.boolean().optional() }), result: z.object({ needsRuntime: z.boolean().optional() }), stream: true },
   /** Only confirmed by a different, compatible host after the old one exited. */
   restart: {
     params: z.object({}),

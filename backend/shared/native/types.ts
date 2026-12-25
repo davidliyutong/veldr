@@ -178,9 +178,10 @@ export interface NativeHublinkStream {
   cancel(code?: number | null, reason?: string | null): void;
   pause(bypassBridgeControl: boolean): void;
   resume(): void;
-  cancelIdleWait(): void;
+  attach(): void;
   waitTerminalIfIdle(): Promise<NativeStreamEvent | null>;
-  recv(): Promise<NativeStreamEvent | null>;
+  waitReadable(): Promise<boolean>;
+  tryRecv(): NativeStreamEvent | null;
 }
 
 export interface NativeHublinkSession {
@@ -493,9 +494,14 @@ export interface NativeDirPoolConstructor {
 // Machine domain-agnostic I/O primitives (`machine-io`)
 // ---------------------------------------------------------------------------
 
+/** unanswered: nothing is known yet (a mount that does not answer). */
+export type NativeWatchableFs = 'watchable' | 'unsupported' | 'unanswered';
+
 export interface NativeCancelToken {
   readonly isCancelled: boolean;
   cancel(): void;
+  /** Resolves once every thread of the walks started with this token ended. */
+  idle(): Promise<void>;
 }
 
 export interface NativeCancelTokenConstructor {
@@ -528,6 +534,8 @@ export interface NativeWalkEntry {
 export interface NativeWalkResult {
   readonly entries: NativeWalkEntry[];
   readonly visited: number;
+  /** Folders not read, or not wholly, that were still there. */
+  readonly unreadable: number;
   readonly truncated: boolean;
   readonly reason?: string;
 }
@@ -736,7 +744,7 @@ export interface NativeAddon {
   sysSocketPair(): number[];
   sysExecReplace(argv: string[], envEntries: NativeEnvEntry[]): never;
   sysIsWatchableFs(path: string): boolean;
-  sysIsWatchableFsAsync(path: string, timeoutMs?: number | null): Promise<boolean>;
+  sysIsWatchableFsAsync(path: string, timeoutMs: number): Promise<NativeWatchableFs>;
   sysDarwinIsWatchableFs(path: string): boolean;
   sysParentOf(pid: number): NativeProcParent | null;
   sysStartOf(pid: number, procRoot?: string | null): number | null;

@@ -209,11 +209,15 @@ fn addBinary(
     });
     mod.addImport("ghostty-vt", vt_mod);
     if (sqlite_src) |s| addSqlite(b, mod, s);
-    return b.addExecutable(.{
+    const exe = b.addExecutable(.{
         .name = name,
         .root_module = mod,
         .linkage = if (static_link) .static else null,
     });
+    // On Linux std.start raises the soft RLIMIT_STACK to the size PT_GNU_STACK
+    // asks for, and the terminals' programs would inherit it. Zero asks for none.
+    if (target.result.os.tag == .linux) exe.stack_size = 0;
+    return exe;
 }
 
 pub fn build(b: *std.Build) void {

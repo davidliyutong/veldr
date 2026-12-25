@@ -1,5 +1,6 @@
 // Test fixture worker supporting both pooled (serveStateWorkerPool) and
 // standalone (serveStateWorker) modes for deterministic concurrency tests.
+import { closeSync, openSync } from 'node:fs';
 import { threadId, workerData } from 'node:worker_threads';
 import { Fail } from '#shared/lib/fail.ts';
 import { serveStateWorker, stateLog } from '#shared/lib/state-worker.ts';
@@ -15,9 +16,6 @@ export interface PoolFixtureSlotData {
   readonly failOpenUntil?: Int32Array;
   /** Optional gate that blocks during slot open until notified. */
   readonly openGate?: Int32Array;
-  /** When true, dispose() blocks on hangGate until the worker is terminated. */
-  readonly hangDispose?: boolean;
-  readonly hangGate?: Int32Array;
   /** When true, dispose() triggers an uncaught worker crash. */
   readonly crashOnDispose?: boolean;
 }
@@ -53,17 +51,13 @@ export function fixtureOperations(data: PoolFixtureSlotData) {
       if (!wasCancelled && data.counters) Atomics.add(data.counters, 3, 1);
       return { name: data.name, tag, threadId, seq, wasCancelled };
     },
-    /** Async op that resolves once AbortSignal fires, after emitting a ready log line. */
-    waitAbortable: (signal: AbortSignal, tag: string) =>
-      new Promise<{ tag: string; aborted: boolean }>((resolve) => {
-        stateLog(`blocked:${tag}`);
-        if (signal.aborted) return resolve({ tag, aborted: true });
-        signal.addEventListener('abort', () => resolve({ tag, aborted: true }), { once: true });
-      }),
-    /** Async op that ignores AbortSignal forever (simulates a stuck async call). */
-    hangForever: (_signal: AbortSignal, tag: string) => {
+    /** Blocks in a system call, which terminate() cannot interrupt, until the
+     * FIFO is opened for writing; then counts as a committed write. */
+    openFifo: (_signal: AbortSignal, path: string, tag: string) => {
       stateLog(`blocked:${tag}`);
-      return new Promise<never>(() => {});
+      closeSync(openSync(path, 'r'));
+      if (data.counters) Atomics.add(data.counters, 3, 1);
+      return { tag, threadId };
     },
     failOp: (_signal: AbortSignal, code: string, status: number, message: string): never => {
       throw new Fail(code, status, message);
@@ -82,39 +76,15 @@ export function fixtureOperations(data: PoolFixtureSlotData) {
         }, 0);
         return new Promise<never>(() => {});
       }
-      if (data.hangDispose && data.hangGate) {
-        stateLog(`dispose-blocked:${data.name}`);
-        Atomics.wait(data.hangGate, 0, 0);
-      }
     },
   };
 }
 
 export type PoolFixtureOps = ReturnType<typeof fixtureOperations>;
 
-const init = workerData as
-  { mode: 'pool' } | { mode: 'vault-stall'; hangGate: Int32Array; counters?: Int32Array } | { mode: 'single'; slot: PoolFixtureSlotData };
+const init = workerData as { mode: 'pool' } | { mode: 'single'; slot: PoolFixtureSlotData };
 if (init.mode === 'pool') {
   serveStateWorkerPool((slotData) => fixtureOperations(slotData as PoolFixtureSlotData));
-} else if (init.mode === 'vault-stall') {
-  serveStateWorkerPool((slotData) => {
-    const raw = slotData as { kind?: string } & PoolFixtureSlotData;
-    if (raw.kind === 'vault') {
-      return {
-        add: (_signal: AbortSignal, rec: Record<string, unknown>) => ({ kept: { id: 1, ...rec }, ok: true }),
-        list: (_signal: AbortSignal) => [],
-        close: (_signal: AbortSignal) => {
-          stateLog('vault-close-stalled');
-          Atomics.wait(init.hangGate, 0, 0);
-        },
-        dispose: () => {
-          stateLog('vault-dispose-stalled');
-          Atomics.wait(init.hangGate, 0, 0);
-        },
-      };
-    }
-    return fixtureOperations({ ...raw, counters: raw.counters ?? init.counters });
-  });
 } else {
   serveStateWorker(fixtureOperations(init.slot));
 }

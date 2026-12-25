@@ -5,7 +5,7 @@ use machine_io::{
     verify_file_prefix_fd, verify_file_prefix_path, walk_dir, DirWatch, DirWatchEvent,
     DirWatchOptions, DiskUsageOptions, FileLineReader, FileLineReaderOptions, GzLineReader,
     PrefixHasher, PrefixOptions, PrefixProof, SqlParam, SqlReadOnlyOptions, SqlReply, SqlValue,
-    SqliteReader, WalkMode, WalkOptions, DEFAULT_DU_MAX_ENTRIES, DEFAULT_DU_TIMEOUT_MS,
+    SqliteReader, WalkMode, WalkOptions, WorkToken, DEFAULT_DU_MAX_ENTRIES, DEFAULT_DU_TIMEOUT_MS,
     MAX_FULL_PREFIX_BYTES, MAX_LINE_BYTES, SAMPLE_ANCHORS, SAMPLE_WINDOW_BYTES,
 };
 use napi::bindgen_prelude::{Buffer, FromNapiValue, ToNapiValue};
@@ -19,44 +19,46 @@ use std::sync::{Arc, Mutex};
 const MAX_SAFE_INT: i64 = (1i64 << 53) - 1;
 
 // ---------------------------------------------------------------------------
-// Cancellation bridge (`AbortSignal` -> `Arc<AtomicBool>`)
+// Cancellation bridge (`AbortSignal` -> `WorkToken`)
 // ---------------------------------------------------------------------------
 
 #[napi]
+#[derive(Default)]
 pub struct NativeCancelToken {
-    flag: Arc<AtomicBool>,
+    work: WorkToken,
 }
 
 #[napi]
 impl NativeCancelToken {
     #[napi(constructor)]
     pub fn new() -> Self {
-        Self {
-            flag: Arc::new(AtomicBool::new(false)),
-        }
+        Self::default()
     }
 
     #[napi]
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
+        self.work.cancel();
+    }
+
+    /// Resolves once every thread of the walks started with this token ended,
+    /// which a call on a dead mount delays past their answers.
+    #[napi]
+    pub async fn idle(&self) {
+        self.work.idle().await;
     }
 
     #[napi(getter)]
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        self.work.is_cancelled()
     }
 }
 
-impl Default for NativeCancelToken {
-    fn default() -> Self {
-        Self::new()
-    }
+fn work_of(cancel: Option<&NativeCancelToken>) -> WorkToken {
+    cancel.map(|c| c.work.clone()).unwrap_or_default()
 }
 
 fn clone_cancel(cancel: Option<&NativeCancelToken>) -> Arc<AtomicBool> {
-    cancel
-        .map(|c| Arc::clone(&c.flag))
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+    work_of(cancel).flag()
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +94,7 @@ pub struct NativeWalkEntry {
 pub struct NativeWalkResult {
     pub entries: Vec<NativeWalkEntry>,
     pub visited: u32,
+    pub unreadable: u32,
     pub truncated: bool,
     pub reason: Option<String>,
 }
@@ -105,7 +108,6 @@ pub async fn io_walk_dir(
         Some("bfs") => WalkMode::Bfs,
         _ => WalkMode::Parallel,
     };
-    let flag = clone_cancel(cancel);
     let res = walk_dir(
         WalkOptions {
             dir: opts.dir,
@@ -123,7 +125,7 @@ pub async fn io_walk_dir(
             files_only: opts.files_only.unwrap_or(false),
             sort: opts.sort.unwrap_or(false),
         },
-        flag,
+        work_of(cancel),
     )
     .await
     .map_err(sys_error)?;
@@ -138,6 +140,7 @@ pub async fn io_walk_dir(
             })
             .collect(),
         visited: res.visited as u32,
+        unreadable: res.unreadable as u32,
         truncated: res.truncated,
         reason: res.reason,
     })
@@ -185,7 +188,6 @@ pub async fn io_measure_disk_usage(
     opts: NativeDiskUsageOptions,
     cancel: Option<&NativeCancelToken>,
 ) -> NativeDiskUsageResult {
-    let flag = clone_cancel(cancel);
     let res = measure_disk_usage(
         DiskUsageOptions {
             paths: opts.paths,
@@ -198,7 +200,7 @@ pub async fn io_measure_disk_usage(
                 .map(|t| t as u64)
                 .unwrap_or(DEFAULT_DU_TIMEOUT_MS),
         },
-        flag,
+        work_of(cancel),
     )
     .await;
     NativeDiskUsageResult {

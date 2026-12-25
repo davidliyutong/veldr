@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { closeSync, mkdirSync, openSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { threadId as mainThreadId, Worker } from 'node:worker_threads';
 import { Fail } from '#shared/lib/fail.ts';
@@ -9,6 +10,7 @@ import { StateWorker } from '#shared/lib/state-worker.ts';
 import { normalizeDomainKey, StateWorkerPool } from '#shared/lib/state-worker-pool.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
 import type { PoolFixtureOps, PoolFixtureSlotData } from '#shared/testdata/pool-worker.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import type { maintenance } from '#hosts/common/hub-state-worker.ts';
 import { WorkerModelCache } from '../../../plugins/providers/hub/modelcache.ts';
@@ -21,12 +23,15 @@ import { WorkerAiStore } from '../../../plugins/ai/hub/store-worker.ts';
 const FIXTURE_WORKER_URL = new URL('../testdata/pool-worker.ts', import.meta.url);
 const HUB_STATE_WORKER_URL = new URL('../../hosts/common/hub-state-worker.ts', import.meta.url);
 
-function fixturePool(opts: { domain?: string; onLog?: (msg: string) => void; closeGraceMs?: number; maxPendingPerSlot?: number } = {}) {
+function fixturePool(
+  opts: { domain?: string; onLog?: (msg: string) => void; closeGraceMs?: number; stopGraceMs?: number; maxPendingPerSlot?: number } = {},
+) {
   return new StateWorkerPool({
     domain: opts.domain ?? 'fixture-domain',
     openWorker: () => new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'pool' } }),
     onLog: opts.onLog,
     closeGraceMs: opts.closeGraceMs,
+    stopGraceMs: opts.stopGraceMs,
     maxPendingPerSlot: opts.maxPendingPerSlot,
   });
 }
@@ -372,77 +377,99 @@ describe('StateWorkerPool', () => {
     }
   });
 
-  test('terminates hung worker after closeGraceMs, fails in-flight calls, and lazily respawns surviving slots', async () => {
-    const { onLog, waitForLog } = logWaiter();
-    const pool = fixturePool({ onLog, closeGraceMs: 40 });
-    const stuckGate = new Int32Array(new SharedArrayBuffer(4));
-    const survivorCounters = new Int32Array(new SharedArrayBuffer(16));
+  // On a FIFO, which Windows lacks.
+  describe.skipIf(process.platform === 'win32')('stalled in a system call', () => {
+    extended('a thread stalled in a system call outlasts closed slots as the only writer and serves the others afterwards', async () => {
+      const { onLog, waitForLog } = logWaiter();
+      const spawned: Worker[] = [];
+      const pool = new StateWorkerPool({
+        domain: 'stalled',
+        onLog,
+        closeGraceMs: 20,
+        openWorker: () => {
+          const worker = new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'pool' } });
+          spawned.push(worker);
+          return worker;
+        },
+      });
+      const fifo = join(tempDir('state-pool-stalled-'), 'disk');
+      execFileSync('mkfifo', [fifo]);
+      const slow = new Int32Array(new SharedArrayBuffer(16));
+      const other = new Int32Array(new SharedArrayBuffer(16));
+      const survivor = new Int32Array(new SharedArrayBuffer(16));
+      try {
+        const slowSlot = pool.open<PoolFixtureOps>({ name: 'slow', counters: slow });
+        const otherSlot = pool.open<PoolFixtureOps>({ name: 'other', counters: other });
+        const survivorSlot = pool.open<PoolFixtureOps>({ name: 'survivor', counters: survivor });
+        const sig = AbortSignal.timeout(5_000);
+        await otherSlot.request('info', sig);
+        await survivorSlot.write('setState', sig, 42);
 
-    try {
-      const hungSlot = pool.open<PoolFixtureOps>({ name: 'hung' }, { name: 'hung' });
-      const survivor = pool.open<PoolFixtureOps>({ name: 'survivor', counters: survivorCounters }, { name: 'survivor' });
-      const sig = AbortSignal.timeout(5_000);
+        const stalled = slowSlot.write('openFifo', sig, fifo, 'stalled');
+        await waitForLog('blocked:stalled');
+        // One closes behind a sibling's operation, the other behind its own.
+        await otherSlot.close();
+        await slowSlot.close();
+        const queued = survivorSlot.request('info', sig);
+        expect(await Promise.race([queued, Bun.sleep(20)])).toBeUndefined();
+        expect(Atomics.load(slow, 3)).toBe(0);
 
-      const before = await survivor.request('info', sig);
-      expect(Atomics.load(survivorCounters, 0)).toBe(1);
+        closeSync(openSync(fifo, 'r+'));
+        const { threadId } = await stalled;
+        expect(await queued).toMatchObject({ threadId, state: 42 });
+        expect([Atomics.load(slow, 1), Atomics.load(other, 1), Atomics.load(survivor, 1)]).toEqual([1, 1, 0]);
+        expect(pool.activeSlots).toBe(1);
+        expect(spawned).toHaveLength(1);
+      } finally {
+        closeSync(openSync(fifo, 'r+'));
+        await pool.close();
+      }
+    });
 
-      // Block the worker thread synchronously on stuckGate (simulates hung NFS/SQLite syscall).
-      const hungCall = hungSlot.request('waitGate', sig, stuckGate, 'hung-1');
-      await waitForLog('blocked:hung-1');
-
-      // Graceful close exceeds closeGraceMs -> terminates stuck thread and fails in-flight call.
-      await hungSlot.close();
-      await expect(hungCall).rejects.toMatchObject({ code: 'io', status: 500 });
-
-      // Lazy respawn: no new worker thread is created while idle after termination.
-      expect(pool.threadId).toBeNull();
-      expect(pool.activeSlots).toBe(1);
-
-      // Next call on surviving slot lazily spawns a fresh worker thread and re-opens the slot.
-      const after = await survivor.request('info', sig);
-      expect(after.threadId).not.toBe(before.threadId);
-      expect(after.threadId).toBe(pool.threadId!);
-      expect(Atomics.load(survivorCounters, 0)).toBe(2);
-    } finally {
-      await pool.close();
-    }
+    extended('pool.close() abandons a thread stalled in a system call within its limit', async () => {
+      const { onLog, waitForLog } = logWaiter();
+      const pool = fixturePool({ onLog, stopGraceMs: 20 });
+      const fifo = join(tempDir('state-pool-abandon-'), 'disk');
+      execFileSync('mkfifo', [fifo]);
+      try {
+        const slot = pool.open<PoolFixtureOps>({ name: 'stalled' });
+        const other = pool.open<PoolFixtureOps>({ name: 'other' });
+        const sig = AbortSignal.timeout(5_000);
+        const calls = Promise.allSettled([slot.write('openFifo', sig, fifo, 'stalled'), other.write('setState', sig, 1)]);
+        await waitForLog('blocked:stalled');
+        await pool.close();
+        expect((await calls).map((r) => r.status)).toEqual(['rejected', 'rejected']);
+        expect(pool.activeSlots).toBe(0);
+      } finally {
+        closeSync(openSync(fifo, 'r+'));
+      }
+    });
   });
 
-  test('recovers queued calls on a surviving slot when a sibling slot hangs in dispose()', async () => {
-    const { onLog, waitForLog } = logWaiter();
-    const pool = fixturePool({ onLog, closeGraceMs: 40 });
-    const hangGate = new Int32Array(new SharedArrayBuffer(4));
-    const survivorCounters = new Int32Array(new SharedArrayBuffer(16));
-
+  test('a closing vault log keeps the records it accepted', async () => {
+    const hubDb = hubDBBeside(join(tempDir('state-pool-vault-queue-'), 'settings-dev.json'), 'settings');
+    const pool = new StateWorkerPool({ domain: hubDb, openWorker: () => hubWorker({ kind: 'pool' }), onLog: discard });
+    const vault = new WorkerAccessLog({ db: hubDb, logger: discard, pool });
+    const persisted = new AccessLog({ db: hubDb, logger: discard });
     try {
-      const hungDispose = pool.open<PoolFixtureOps>({ name: 'hung-dispose', hangDispose: true, hangGate }, { name: 'hung-dispose' });
-      const survivor = pool.open<PoolFixtureOps>({ name: 'survivor', counters: survivorCounters }, { name: 'survivor' });
-      const sig = AbortSignal.timeout(5_000);
-
-      const t1 = (await hungDispose.request('info', sig)).threadId;
-      expect((await survivor.request('info', sig)).threadId).toBe(t1);
-
-      const closing = hungDispose.close();
-      await waitForLog('dispose-blocked:hung-dispose');
-
-      // Queued while sibling dispose() is stuck: must NOT fail, recovers on the replacement worker.
-      const queuedSurvivorCall = survivor.request('info', sig);
-      await closing;
-      const recovered = await queuedSurvivorCall;
-      expect(recovered.threadId).not.toBe(t1);
-      expect(Atomics.load(survivorCounters, 0)).toBe(2);
+      const adds = ['a', 'b', 'c', 'd'].map((m) =>
+        vault.add({ time: '2026-01-01T00:00:00.000Z', m, tool: 'get', names: ['K'], result: 'allowed' }, false, true),
+      );
+      await vault.close();
+      expect((await Promise.all(adds)).map((r) => r.ok)).toEqual([true, true, true, true]);
+      expect(persisted.list().map((r) => r.m)).toEqual(['d', 'c', 'b', 'a']);
     } finally {
+      persisted.close();
       await pool.close();
     }
   });
 
   test('preserves write-lease safety and read cancellation backpressure semantics', async () => {
     const { onLog, waitForLog } = logWaiter();
-    const pool = fixturePool({ onLog, closeGraceMs: 40, maxPendingPerSlot: 2 });
+    const pool = fixturePool({ onLog, maxPendingPerSlot: 2 });
     const counters = new Int32Array(new SharedArrayBuffer(16));
     const gate1 = new Int32Array(new SharedArrayBuffer(4));
     const gate2 = new Int32Array(new SharedArrayBuffer(4));
-    const stuckGate = new Int32Array(new SharedArrayBuffer(4));
 
     try {
       const slot = pool.open<PoolFixtureOps>({ name: 'writer', counters }, { name: 'writer' });
@@ -491,28 +518,6 @@ describe('StateWorkerPool', () => {
       // Queued write that was aborted before dispatch never mutated state.
       expect((await slot.request('info', AbortSignal.timeout(5_000))).state).toBe(0);
       expect(Atomics.load(counters, 3)).toBe(beforeWrites + 1);
-
-      // 3) Cancelled hung write stays pending until worker termination proves the writer exited.
-      const hungAc = new AbortController();
-      let hungSettled = false;
-      const hungWrite = slot.write('waitGate', hungAc.signal, stuckGate, 'hung-write');
-      const hungTracked = hungWrite.then(
-        () => {
-          hungSettled = true;
-        },
-        () => {
-          hungSettled = true;
-        },
-      );
-      await waitForLog('blocked:hung-write');
-      hungAc.abort(new Error('hung write aborted'));
-      await flushTurn();
-      expect(hungSettled).toBe(false);
-
-      await slot.close();
-      await hungTracked;
-      expect(hungSettled).toBe(true);
-      await expect(hungWrite).rejects.toThrow('hung write aborted');
     } finally {
       openGate(gate1);
       openGate(gate2);
@@ -596,18 +601,15 @@ describe('StateWorkerPool', () => {
   });
 
   test('drains all queued calls promptly when openWorker() throws and recovers once spawning succeeds', async () => {
-    const { onLog, waitForLog } = logWaiter();
     let shouldThrow = true;
     const pool = new StateWorkerPool({
       domain: 'spawn-fail',
-      onLog,
-      closeGraceMs: 40,
+      onLog: discard,
       openWorker: () => {
         if (shouldThrow) throw new Error('spawn failed');
         return new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'pool' } });
       },
     });
-    const stuckGate = new Int32Array(new SharedArrayBuffer(4));
 
     try {
       const slotA = pool.open<PoolFixtureOps>({ name: 'a' }, { name: 'a' });
@@ -626,22 +628,6 @@ describe('StateWorkerPool', () => {
       shouldThrow = false;
       const t1 = (await slotA.request('info', sig)).threadId;
       expect(t1).toBe(pool.threadId!);
-
-      // Also verify respawn failure after a hung-slot termination drains >=2 queued calls across surviving slots.
-      const hung = pool.open<PoolFixtureOps>({ name: 'hung' }, { name: 'hung' });
-      const hungCall = hung.request('waitGate', sig, stuckGate, 'respawn-fail');
-      await waitForLog('blocked:respawn-fail');
-      shouldThrow = true;
-      const queuedA = slotA.request('info', sig);
-      const queuedB = slotB.request('info', sig);
-      await hung.close();
-      await expect(hungCall).rejects.toMatchObject({ code: 'io', status: 500 });
-      const secondBatch = await Promise.allSettled([queuedA, queuedB]);
-      for (const r of secondBatch) {
-        expect(r.status).toBe('rejected');
-        if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'io', status: 500 });
-      }
-      expect(pool.threadId).toBeNull();
     } finally {
       await pool.close();
     }
@@ -678,37 +664,21 @@ describe('StateWorkerPool', () => {
     }
   });
 
-  test('handles open() failure without killing siblings and open() hang via closeGraceMs recovery', async () => {
-    const { onLog, waitForLog } = logWaiter();
-    const pool = fixturePool({ onLog, closeGraceMs: 40 });
-    const survivorCounters = new Int32Array(new SharedArrayBuffer(16));
-    const stuckOpenGate = new Int32Array(new SharedArrayBuffer(4));
+  test('an open() failure leaves the worker and its siblings healthy', async () => {
+    const pool = fixturePool({ onLog: discard });
 
     try {
-      const survivor = pool.open<PoolFixtureOps>({ name: 'survivor', counters: survivorCounters }, { name: 'survivor' });
+      const survivor = pool.open<PoolFixtureOps>({ name: 'survivor' }, { name: 'survivor' });
       const failSlot = pool.open<PoolFixtureOps>({ name: 'fail-open', failOpen: true }, { name: 'fail-open' });
-      const hungOpenSlot = pool.open<PoolFixtureOps>({ name: 'hung-open', openGate: stuckOpenGate }, { name: 'hung-open' });
       const sig = AbortSignal.timeout(5_000);
 
       const t1 = (await survivor.request('info', sig)).threadId;
 
-      // 1) open() throws Fail -> propagates typed error, keeps worker and sibling healthy.
       const openErr = await failSlot.request('info', sig).catch((e) => e);
       expect(openErr).toBeInstanceOf(Fail);
       expect(openErr).toMatchObject({ code: 'bad_config', status: 400 });
       expect(pool.threadId).toBe(t1);
       expect((await survivor.request('info', sig)).threadId).toBe(t1);
-
-      // 2) open() hangs -> slot.close() terminates after closeGraceMs and surviving slot recovers lazily.
-      const hungCallErr = hungOpenSlot.request('info', sig).catch((e) => e);
-      await waitForLog('open-blocked:hung-open');
-      await hungOpenSlot.close();
-      expect(await hungCallErr).toMatchObject({ code: 'io', status: 500 });
-      expect(pool.threadId).toBeNull();
-
-      const recovered = await survivor.request('info', sig);
-      expect(recovered.threadId).not.toBe(t1);
-      expect(Atomics.load(survivorCounters, 0)).toBe(2);
     } finally {
       await pool.close();
     }
@@ -759,11 +729,10 @@ describe('StateWorkerPool', () => {
     }
   });
 
-  test('WorkerAccessLog.close() skips spawning unused pooled slot and recovers via closeGraceMs on a locked disk', async () => {
+  test('closing an unused WorkerAccessLog spawns no worker', async () => {
     const dir = tempDir('state-pool-vault-stall-');
     const hubDb = hubDBBeside(join(dir, 'settings-dev.json'), 'settings');
 
-    // 1) Closing an unused pooled WorkerAccessLog must not spawn a worker thread.
     const unusedPool = new StateWorkerPool({
       domain: hubDb,
       openWorker: () => hubWorker({ kind: 'pool' }),
@@ -776,41 +745,6 @@ describe('StateWorkerPool', () => {
       expect(unusedPool.activeSlots).toBe(0);
     } finally {
       await unusedPool.close();
-    }
-
-    // 2) Stalled disk during flush in WorkerAccessLog.close() must NOT deadlock:
-    //    closeGraceMs terminates the blocked worker and a surviving sibling slot recovers cleanly.
-    const { onLog, waitForLog } = logWaiter();
-    const hangGate = new Int32Array(new SharedArrayBuffer(4));
-    const siblingCounters = new Int32Array(new SharedArrayBuffer(16));
-    const stallPool = new StateWorkerPool({
-      domain: hubDb,
-      openWorker: () => new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'vault-stall', hangGate, counters: siblingCounters } }),
-      onLog,
-      closeGraceMs: 40,
-    });
-    const vault = new WorkerAccessLog({ db: hubDb, logger: onLog, pool: stallPool });
-    const sibling = stallPool.open<PoolFixtureOps>({ name: 'ai-sibling' }, { name: 'ai-sibling' });
-    const sig = AbortSignal.timeout(5_000);
-    try {
-      const rec = { time: '2026-01-01T00:00:00.000Z', m: 'm1', tool: 'get', names: ['K'], result: 'allowed' };
-      expect((await vault.add(rec, false, true)).ok).toBe(true);
-      const t1 = (await sibling.request('info', sig)).threadId;
-      expect(stallPool.threadId).toBe(t1);
-
-      // Pooled vault.close() invokes ops.dispose() (which stalls on hangGate) -> closeGraceMs terminates without hanging.
-      const closing = vault.close();
-      await waitForLog('vault-dispose-stalled');
-      await closing;
-      expect(stallPool.threadId).toBeNull();
-
-      // Surviving sibling lazily respawns on a fresh worker thread and re-opens cleanly.
-      const after = await sibling.request('info', sig);
-      expect(after.threadId).not.toBe(t1);
-      expect(Atomics.load(siblingCounters, 0)).toBe(2);
-    } finally {
-      await sibling.close();
-      await stallPool.close();
     }
   });
 
@@ -868,53 +802,6 @@ describe('StateWorkerPool', () => {
       expect(pool.threadId).toBe(t1);
     } finally {
       await Promise.all([providers.close(), usage.close(), vault.close(), ai.close()]);
-      await pool.close();
-    }
-  });
-
-  test('holds sibling dispatch after open when another slot is closing, recovers on respawn, and updates activeSlots before respawn', async () => {
-    const { onLog, waitForLog } = logWaiter();
-    const stuckDisposeGate = new Int32Array(new SharedArrayBuffer(4));
-    const gateForOpenB = new Int32Array(new SharedArrayBuffer(4));
-    const countersB = new Int32Array(new SharedArrayBuffer(16));
-    const activeSlotsAtSpawn: number[] = [];
-    let pool!: StateWorkerPool;
-    pool = new StateWorkerPool({
-      domain: 'open-during-close',
-      onLog,
-      closeGraceMs: 40,
-      openWorker: () => {
-        activeSlotsAtSpawn.push(pool.activeSlots);
-        return new Worker(FIXTURE_WORKER_URL, { workerData: { mode: 'pool' } });
-      },
-    });
-
-    try {
-      const slotA = pool.open<PoolFixtureOps>({ name: 'slotA', hangDispose: true, hangGate: stuckDisposeGate }, { name: 'slotA' });
-      const slotB = pool.open<PoolFixtureOps>({ name: 'slotB', openGate: gateForOpenB, counters: countersB }, { name: 'slotB' });
-      const sig = AbortSignal.timeout(5_000);
-
-      const t1 = (await slotA.request('info', sig)).threadId;
-      expect(activeSlotsAtSpawn).toEqual([2]);
-
-      // Start opening slotB (blocks on gateForOpenB), then begin closing slotA while slotB is opening.
-      const callB = slotB.request('info', sig);
-      await waitForLog('open-blocked:slotB');
-      const closingA = slotA.close();
-
-      // Release slotB's open: worker posts 'opened' for slotB then enters slotA's hung dispose().
-      // Because closingSlots.size > 0, callB is re-queued instead of being sent behind hung dispose().
-      openGate(gateForOpenB);
-      await waitForLog('dispose-blocked:slotA');
-
-      await closingA;
-      const resB = await callB;
-      expect(resB.threadId).not.toBe(t1);
-      expect(Atomics.load(countersB, 0)).toBe(2); // opened once on T1, re-opened on T2
-      // On respawn, slotA was already removed so openWorker() observed activeSlots === 1.
-      expect(activeSlotsAtSpawn).toEqual([2, 1]);
-    } finally {
-      openGate(gateForOpenB);
       await pool.close();
     }
   });

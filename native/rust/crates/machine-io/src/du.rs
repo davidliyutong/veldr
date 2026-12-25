@@ -5,24 +5,15 @@
 //! timeout or cancellation while the thread cleans up once the blocked kernel
 //! call returns.
 
+#[cfg(unix)]
+use crate::clear_errno;
+use crate::work::WorkToken;
 use machine_sys::safe_stack_size;
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-#[cfg(unix)]
-fn clear_errno() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        *libc::__error() = 0;
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        *libc::__errno_location() = 0;
-    }
-}
 
 /// Default entry cap for a single disk-usage walk.
 pub const DEFAULT_DU_MAX_ENTRIES: usize = 200_000;
@@ -78,11 +69,9 @@ pub struct DiskUsageResult {
 /// Measures disk usage across `opts.paths` without following symlinks, staying
 /// on each root path's filesystem (`du -x`), deduplicating `(dev, ino)` for
 /// directories and multi-link files, and respecting `max_entries`, `timeout_ms`
-/// and `cancel`.
-pub async fn measure_disk_usage(
-    opts: DiskUsageOptions,
-    cancel: Arc<AtomicBool>,
-) -> DiskUsageResult {
+/// and `work`.
+pub async fn measure_disk_usage(opts: DiskUsageOptions, work: WorkToken) -> DiskUsageResult {
+    let cancel = work.flag();
     let timeout_ms = opts.timeout_ms.max(1);
     let max_entries = opts.max_entries.max(1);
     let paths = opts.paths;
@@ -121,10 +110,12 @@ pub async fn measure_disk_usage(
     let timeout_w = Arc::clone(&timed_out);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
+    let running = work.running();
     let spawned = std::thread::Builder::new()
         .name("machine-du".to_string())
         .stack_size(safe_stack_size(256 * 1024))
         .spawn(move || {
+            let _running = running;
             let res = run_du(paths, max_entries, deadline, &cancel_w, &timeout_w, &snap_w);
             let _ = done_tx.send(res);
         });
@@ -197,10 +188,10 @@ fn run_du(
     }
 
     fn from_libc_stat(st: &libc::stat) -> StatInfo {
-        let ftype = (st.st_mode as u32) & (libc::S_IFMT as u32);
-        let is_dir = ftype == (libc::S_IFDIR as u32);
-        let is_file = ftype == (libc::S_IFREG as u32);
-        let is_link = ftype == (libc::S_IFLNK as u32);
+        let ftype = crate::mode::of(st) & crate::mode::FMT;
+        let is_dir = ftype == crate::mode::DIR;
+        let is_file = ftype == crate::mode::REG;
+        let is_link = ftype == crate::mode::LNK;
         #[allow(clippy::unnecessary_cast)]
         let mtime_ms = (st.st_mtime as i64)
             .saturating_mul(1000)
@@ -217,7 +208,7 @@ fn run_du(
         StatInfo {
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
-            mode: (st.st_mode as u32) & 0o7777,
+            mode: crate::mode::of(st) & 0o7777,
             nlink: st.st_nlink as u64,
             size,
             disk: blocks.saturating_mul(512),
@@ -583,7 +574,7 @@ mod tests {
                 max_entries: DEFAULT_DU_MAX_ENTRIES,
                 timeout_ms: DEFAULT_DU_TIMEOUT_MS,
             },
-            Arc::new(AtomicBool::new(false)),
+            WorkToken::default(),
         )
         .await;
         assert_eq!(res.files, 3);
@@ -604,7 +595,7 @@ mod tests {
                 max_entries: 20,
                 timeout_ms: 5_000,
             },
-            Arc::new(AtomicBool::new(false)),
+            WorkToken::default(),
         )
         .await;
         assert_eq!(exact.files, 20);
@@ -616,7 +607,7 @@ mod tests {
                 max_entries: 19,
                 timeout_ms: 5_000,
             },
-            Arc::new(AtomicBool::new(false)),
+            WorkToken::default(),
         )
         .await;
         assert_eq!(capped.files, 19);

@@ -29,9 +29,21 @@ Deliberate differences across find surfaces:
 - **Regex dialect**: Project Search enforces linear-time Rust `regex` without lookaround or backreferences (`bad_regex`) and treats user-written `\w`/`\b` as Unicode-aware. In-document find (`textFind` and Monaco) uses JavaScript `/gmu` RegExp, which allows lookaround/backreferences and keeps `\w`/`\b` ASCII-only.
 - **Monaco interactive editor find**: Retains zero-length regex matches (such as `^` or `$`) and supports multiline regexes (`\n`, `\r`, `\W`) so Replace and Replace All can prefix/suffix lines or span line breaks.
 
+- **Expressions that also match nothing**: empty matches are dropped, but they must not hide text the expression matches as well: `^(|foo)$` finds `foo`, as ripgrep does.
+
+### Which ignore files apply
+
+- `.gitignore` applies as in Git and ripgrep up to the boundary of a repository (a directory with `.git`, which is a file in worktrees and submodules): a search below a repository's root also reads the files between the two, and a nested repository starts without the outer rules. Unlike ripgrep, a `.gitignore` in the searched folder applies outside a repository too.
+- `.ignore` and `.rgignore` are not Git's, so they carry on into nested repositories. As in ripgrep, a `.rgignore` at any depth outranks every `.ignore`, and that every `.gitignore`.
+- Outside a repository, no ignore file above the searched folder is read, of any kind. Rejected: ripgrep's reading of `.ignore` up to the file system's root, because a forgotten file in the home directory would silently empty every search below it.
+- Git's `info/exclude` and global excludes are not read.
+- Past the limits on ignore rules the search stops and answers `rules`. Rejected: going on without the remaining rules, which presents ignored files as results.
+
 ### Bounded, not streamed
 
 A search stops at a number of matches, a time limit, or a file count and answers what it found marked incomplete; overlong matching lines (minified bundles) are skipped and reported in `skippedLongLines`. A bounded JSON result arrives within the search's time, so streaming was rejected. Searches per machine are limited, and closing the hub's stream cancels the native search task via its cancellation token.
+
+A search runs on a thread of its own, not on the runtime's shared pool, which also serves the node's file I/O. A filesystem call on a stalled mount cannot be interrupted, so the caller gets what was found once the time is up, while the thread keeps its place until it ends. The places are counted in the addon for the whole process: neither repeated searches nor a restarted plugin worker can accumulate threads, and once all are held the machine answers `busy`.
 
 ### The panel
 

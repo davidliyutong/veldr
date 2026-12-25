@@ -276,7 +276,8 @@ export class Agent {
     // The node's log (dial.ts startNode) and the logs of what features
     // start in sessions of their own grow while those run.
     const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
-    this.logPaths = logs;
+    // termcore bounds its own.
+    this.logPaths = [...logs, this.hc.internal.logPath];
     this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
     this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
@@ -322,8 +323,7 @@ export class Agent {
     });
     if (!(await raceTimeout(Promise.all(ends), this.closeMs)))
       this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
-    // Standalone termcore outlives normal idle node exits (like herdr-core);
-    // cross-version takeover detaches it explicitly in node.ts takenOver().
+    this.hc.release();
   }
 
   /** How many sessions it serves, those that came another way than its

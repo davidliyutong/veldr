@@ -4,19 +4,46 @@ mod excerpt;
 mod pattern;
 mod search;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use napi::bindgen_prelude::AsyncTask;
-use napi::{Env, Error, Result, Status, Task};
+use napi::bindgen_prelude::Object;
+use napi::{Env, Error, Result, Status};
 use napi_derive::napi;
 
 use crate::search::{
-    run_search, SearchError, SearchOptions, SearchOutput, MAX_FILES, MAX_FILE_SIZE, MAX_LINE_BYTES,
+    run_search, SearchError, SearchOptions, SearchOutput, SearchState, MAX_FILES, MAX_FILE_SIZE,
+    MAX_LINE_BYTES,
 };
 
 /// ABI version verified by the search plugin machine loader.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
+
+/// Searches at once in this process, whichever worker started them.
+const MAX_RUNNING: usize = 4;
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// A search's place, held by its thread: a search stuck in a filesystem call
+/// keeps it after its caller, or the caller's whole worker, has gone, so that
+/// retries on a stalled mount cannot accumulate threads.
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Self> {
+        RUNNING
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_RUNNING).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 fn coded_error(code: &str, message: impl std::fmt::Display) -> Error {
     Error::new(Status::GenericFailure, format!("[{code}] {message}"))
@@ -45,10 +72,10 @@ pub fn abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// Lock-free cancellation handle passed to `searchProject`.
+/// The caller's hold on one search.
 #[napi]
 pub struct SearchCancelToken {
-    cancelled: Arc<AtomicBool>,
+    state: Arc<SearchState>,
 }
 
 #[napi]
@@ -56,18 +83,25 @@ impl SearchCancelToken {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(SearchState::default()),
         }
     }
 
     #[napi]
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.state.cancel();
+    }
+
+    /// Gives up on a search that did not stop at its deadline and returns what
+    /// it found. Its promise then rejects, if its thread ever ends.
+    #[napi]
+    pub fn expire(&self) -> NativeSearchResult {
+        self.state.expire().into()
     }
 
     #[napi(getter)]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.state.is_cancelled()
     }
 }
 
@@ -111,7 +145,6 @@ pub struct NativeSearchFile {
 #[napi(object)]
 pub struct NativeSearchResult {
     pub engine: String,
-    pub dir: String,
     pub files: Vec<NativeSearchFile>,
     pub match_count: u32,
     pub truncated: Option<bool>,
@@ -123,7 +156,6 @@ impl From<SearchOutput> for NativeSearchResult {
     fn from(out: SearchOutput) -> Self {
         Self {
             engine: out.engine,
-            dir: out.dir,
             files: out
                 .files
                 .into_iter()
@@ -149,32 +181,19 @@ impl From<SearchOutput> for NativeSearchResult {
     }
 }
 
-pub struct SearchTask {
-    opts: SearchOptions,
-    cancelled: Arc<AtomicBool>,
-}
+type Resolver = Box<dyn FnOnce(Env) -> Result<NativeSearchResult> + Send>;
 
-#[napi]
-impl Task for SearchTask {
-    type Output = SearchOutput;
-    type JsValue = NativeSearchResult;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        run_search(&self.opts, &self.cancelled).map_err(map_error)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output.into())
-    }
-}
-
-/// Runs a bounded project text search asynchronously on a background worker
-/// thread without blocking the host event loop.
-#[napi]
-pub fn search_project(
+/// Runs a bounded project text search on a thread of its own: the runtime's
+/// shared pool also serves the host's file I/O, which searches would hold up,
+/// for ever on a stalled mount.
+#[napi(ts_return_type = "Promise<NativeSearchResult>")]
+pub fn search_project<'env>(
+    env: &'env Env,
     options: NativeSearchOptions,
-    cancel: Option<&SearchCancelToken>,
-) -> AsyncTask<SearchTask> {
+    token: &SearchCancelToken,
+) -> Result<Object<'env>> {
+    let busy = || coded_error("busy", "too many searches are running");
+    let slot = Slot::take().ok_or_else(busy)?;
     let opts = SearchOptions {
         dir: options.dir,
         query: options.query,
@@ -196,10 +215,21 @@ pub fn search_project(
             .map(|v| v as usize)
             .unwrap_or(MAX_LINE_BYTES),
     };
-    let cancelled = cancel
-        .map(|t| Arc::clone(&t.cancelled))
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    AsyncTask::new(SearchTask { opts, cancelled })
+    let state = Arc::clone(&token.state);
+    let (deferred, promise) = env.create_deferred::<NativeSearchResult, Resolver>()?;
+    std::thread::Builder::new()
+        .name("search".to_string())
+        .spawn(move || {
+            let result = run_search(&opts, &state);
+            // Before the promise settles, or the next search could be refused.
+            drop(slot);
+            match result {
+                Ok(out) => deferred.resolve(Box::new(move |_| Ok(out.into()))),
+                Err(err) => deferred.reject(map_error(err)),
+            }
+        })
+        .map_err(|_| busy())?;
+    Ok(promise)
 }
 
 #[cfg(test)]

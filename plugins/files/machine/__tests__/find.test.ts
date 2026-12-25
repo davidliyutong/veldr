@@ -327,5 +327,9 @@ describe('bounds', () => {
     answer(madeUp([]));
     await pending.idle();
     expect(pending.count).toBe(0);
+    // A native walk is counted past its answer, until its threads ended.
+    await findFiles({ dir: root, query: 'zzz', match: 'name', pending });
+    expect(pending.count).toBe(1);
+    await pending.idle();
   });
 });

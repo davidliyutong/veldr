@@ -23,6 +23,43 @@ pub(crate) struct SpliceEndpoint {
     pub reset: Box<dyn FnOnce(&SpliceCancelReason) + Send>,
 }
 
+/// Receive side of a stream that JS still owns. `Eof` stays apart from `Closed`
+/// because the native read sees the peer's FIN before JS does: a handoff in
+/// between must still relay what was read, the FIN and the other direction.
+pub(crate) enum RecvSide<R> {
+    Open(R),
+    Eof,
+    Closed,
+}
+
+impl<R> RecvSide<R> {
+    /// Ends the receive side, returning the stream when it was still open.
+    pub(crate) fn close(&mut self) -> Option<R> {
+        match std::mem::replace(self, Self::Closed) {
+            Self::Open(recv) => Some(recv),
+            Self::Eof | Self::Closed => None,
+        }
+    }
+
+    /// Moves the receive side into a splice as `unread` followed by the rest of
+    /// the stream; `None` when it was reset or already taken.
+    pub(crate) fn take_reader<W>(
+        &mut self,
+        unread: Vec<u8>,
+        wrap: impl FnOnce(R) -> W,
+    ) -> Option<Box<dyn AsyncRead + Send + Unpin>>
+    where
+        W: AsyncRead + Send + Unpin + 'static,
+    {
+        let unread = Cursor::new(unread);
+        match std::mem::replace(self, Self::Closed) {
+            Self::Open(recv) => Some(Box::new(unread.chain(wrap(recv)))),
+            Self::Eof => Some(Box::new(unread)),
+            Self::Closed => None,
+        }
+    }
+}
+
 pub(crate) type SpliceTaker =
     Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<SpliceEndpoint>> + Send>> + Send>;
 

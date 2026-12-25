@@ -27,10 +27,9 @@ pub use error::{
 };
 pub use session::{
     default_transport_config, DialConfig, ListenConfig, ListenInfo, QuicListener, QuicRecvStream,
-    QuicSendStream, QuicSession, QuicStream, DEFAULT_ACCEPT_TIMEOUT, DEFAULT_DIAL_TIMEOUT,
-    HANDSHAKE_IDLE_TIMEOUT, INITIAL_CONN_RECV_WINDOW, INITIAL_STREAM_RECV_WINDOW,
-    KEEP_ALIVE_INTERVAL, MAX_CONCURRENT_BIDI_STREAMS, MAX_CONCURRENT_UNI_STREAMS,
-    MAX_CONN_RECV_WINDOW, MAX_IDLE_TIMEOUT, MAX_STREAM_RECV_WINDOW,
+    QuicSendStream, QuicSession, QuicStream, CONN_RECV_WINDOW, DEFAULT_ACCEPT_TIMEOUT,
+    DEFAULT_DIAL_TIMEOUT, HANDSHAKE_IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL, MAX_CONCURRENT_BIDI_STREAMS,
+    MAX_CONCURRENT_UNI_STREAMS, MAX_IDLE_TIMEOUT, SEND_WINDOW, STREAM_RECV_WINDOW,
 };
 pub use tls::{
     client_tls_config, extract_spki_sha256, parse_spki_sha256, server_tls_config, QuicIdentity,
@@ -541,7 +540,7 @@ mod tests {
     async fn paused_large_stream_backpressures_without_stalling_sibling() {
         let (srv, cli, _, _) = connect_loopback_pair().await;
 
-        // Open Stream A and push 20 MiB (> 16 MiB stream_receive_window) while server does NOT read A.
+        // Open Stream A and push more than its receive window while server does NOT read A.
         let mut cli_a = cli.open_stream().await.unwrap();
         cli_a.write_all(b"seed").await.unwrap();
         let mut srv_a = srv.accept_stream().await.unwrap();
@@ -549,7 +548,7 @@ mod tests {
         srv_a.read_exact(&mut seed).await.unwrap();
         assert_eq!(&seed, b"seed");
 
-        const FLOOD_BYTES: usize = 20 << 20;
+        const FLOOD_BYTES: usize = STREAM_RECV_WINDOW as usize + (4 << 20);
         let sender_a = tokio::spawn(async move {
             let chunk = vec![0xab; 64 * 1024];
             let mut remaining = FLOOD_BYTES;
@@ -561,11 +560,11 @@ mod tests {
             cli_a.finish().unwrap();
         });
 
-        // Give Stream A time to saturate the 16 MiB per-stream window and block on backpressure.
+        // Give Stream A time to saturate the per-stream window and block on backpressure.
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(
             !sender_a.is_finished(),
-            "sender A should be backpressured by 16 MiB stream receive window"
+            "sender A should be backpressured by the stream receive window"
         );
 
         // Sibling Stream B opens and exchanges data cleanly while Stream A is stalled!
@@ -587,7 +586,7 @@ mod tests {
         cli_b.read_to_end(&mut b_out).await.unwrap();
         assert_eq!(b_out, b"pong-b");
 
-        // Now drain Stream A and verify all 20 MiB arrive intact.
+        // Now drain Stream A and verify every byte arrives intact.
         let mut total_a = 0usize;
         let mut buf = vec![0u8; 64 * 1024];
         loop {

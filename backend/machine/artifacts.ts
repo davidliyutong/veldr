@@ -211,6 +211,11 @@ export async function download(
             String(MAX_REDIRECTS),
             '--connect-timeout',
             '10',
+            // As wget's -T 10: a transfer that stalls ends.
+            '--speed-limit',
+            '1',
+            '--speed-time',
+            '10',
             '--proto',
             proto,
             '--proto-redir',

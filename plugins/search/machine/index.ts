@@ -6,9 +6,9 @@
 // the match), and a search that stopped early says why (truncated, reason).
 // At most four run at once on a machine; one that finds no free place within
 // 3 s fails with busy.
-import { statSync } from 'node:fs';
 import { walkQueue } from '../../../backend/machine/sys/project.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
+import { Pending } from '../../../backend/shared/lib/wait.ts';
 import { defineMachine } from '../../../backend/machine/feature.ts';
 import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, searchProtocol, type SearchParams } from '../protocol.ts';
 import { assertSearchNativeAddon, type SearchNativeAddon, type SearchResult } from './native.ts';
@@ -28,7 +28,11 @@ export interface SearchMachineOptions {
   maxLineBytes?: number;
 }
 
-/** p checked, its directory resolved. */
+/** How long past its time limit a search may take to stop by itself. */
+const STOP_GRACE_MS = 1000;
+
+/** p checked, its directory expanded. The search itself looks at the
+ * directory: on a stalled mount that call may never return. */
 export function check(p: SearchParams, expand: (p: string) => string): Query {
   const bytes = (s = '') => Buffer.byteLength(s);
   if (!p.query || bytes(p.query) > MAX_QUERY || p.query.includes('\0'))
@@ -38,17 +42,6 @@ export function check(p: SearchParams, expand: (p: string) => string): Query {
     throw new Fail('bad_params', 400, `patterns of at most ${MAX_GLOBS} bytes`);
   if (!p.dir || p.dir.includes('\0')) throw new Fail('bad_params', 400, 'no directory');
   const dir = expand(p.dir);
-  let isDir: boolean;
-  try {
-    isDir = statSync(dir).isDirectory();
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    const msg = `${dir}: ${(e as Error).message}`;
-    if (code === 'ENOENT' || code === 'ENOTDIR') throw new Fail('not_found', 404, msg);
-    if (code === 'EACCES' || code === 'EPERM') throw new Fail('denied', 403, msg);
-    throw new Fail('failed', 400, msg);
-  }
-  if (!isDir) throw new Fail('not_dir', 400, `${dir} is not a directory`);
   const limit = Math.min(p.maxResults && p.maxResults > 0 ? p.maxResults : DEFAULT_RESULTS, MAX_RESULTS);
   return { ...p, dir, includes: splitGlobs(p.include), excludes: splitGlobs(p.exclude), limit };
 }
@@ -66,18 +59,22 @@ function mapNativeError(err: unknown): never {
     if (code === 'not_found') throw new Fail('not_found', 404, detail);
     if (code === 'not_dir') throw new Fail('not_dir', 400, detail);
     if (code === 'denied') throw new Fail('denied', 403, detail);
+    if (code === 'busy') throw new Fail('busy', 503, detail);
     throw new Fail(code || 'failed', 400, detail, { detail });
   }
   throw new Fail('failed', 400, msg, { detail: msg });
 }
 
-/** Runs a search through the verified native search addon. */
+/** Runs a search through the verified native search addon. It answers once
+ * the signal aborts or the time is up, though the search may still be in a
+ * filesystem call; pending counts it until it has ended. */
 export async function runSearch(
   q: Query,
   o: {
     addon: SearchNativeAddon;
     timeoutMs: number;
     signal: AbortSignal;
+    pending?: Pending;
     maxFileSize?: number;
     maxFiles?: number;
     maxLineBytes?: number;
@@ -85,34 +82,41 @@ export async function runSearch(
 ): Promise<SearchResult> {
   const addon = assertSearchNativeAddon(o.addon);
   const token = new addon.SearchCancelToken();
-  const onAbort = () => token.cancel();
-  if (o.signal.aborted) token.cancel();
-  else o.signal.addEventListener('abort', onAbort, { once: true });
+  const overdue = new AbortController();
+  const timer = setTimeout(() => overdue.abort(), o.timeoutMs + STOP_GRACE_MS);
   try {
-    const res = await addon.searchProject(
-      {
-        dir: q.dir,
-        query: q.query,
-        regex: !!q.regex,
-        caseSensitive: !!q.caseSensitive,
-        wholeWord: !!q.wholeWord,
-        noIgnore: !!q.noIgnore,
-        includes: q.includes,
-        excludes: q.excludes,
-        maxResults: q.limit,
-        timeoutMs: Math.max(0, Math.floor(o.timeoutMs)),
-        ...(o.maxFileSize !== undefined && { maxFileSize: o.maxFileSize }),
-        ...(o.maxFiles !== undefined && { maxFiles: o.maxFiles }),
-        ...(o.maxLineBytes !== undefined && { maxLineBytes: o.maxLineBytes }),
-      },
-      token,
+    const res = await (o.pending ?? new Pending()).run(
+      () =>
+        addon.searchProject(
+          {
+            dir: q.dir,
+            query: q.query,
+            regex: !!q.regex,
+            caseSensitive: !!q.caseSensitive,
+            wholeWord: !!q.wholeWord,
+            noIgnore: !!q.noIgnore,
+            includes: q.includes,
+            excludes: q.excludes,
+            maxResults: q.limit,
+            timeoutMs: Math.max(0, Math.floor(o.timeoutMs)),
+            ...(o.maxFileSize !== undefined && { maxFileSize: o.maxFileSize }),
+            ...(o.maxFiles !== undefined && { maxFiles: o.maxFiles }),
+            ...(o.maxLineBytes !== undefined && { maxLineBytes: o.maxLineBytes }),
+          },
+          token,
+        ),
+      AbortSignal.any([o.signal, overdue.signal]),
     );
-    res.dir = q.dir;
-    return res;
+    return { ...res, dir: q.dir };
   } catch (err) {
+    if (o.signal.aborted) {
+      token.cancel();
+      throw new Fail('cancelled', 400, 'the search was given up');
+    }
+    if (overdue.signal.aborted) return { ...token.expire(), dir: q.dir };
     mapNativeError(err);
   } finally {
-    o.signal.removeEventListener('abort', onAbort);
+    clearTimeout(timer);
   }
 }
 
@@ -128,12 +132,13 @@ export function searchMachine(o: SearchMachineOptions = {}) {
       actions: {
         // The search ends when the hub gives up on it (ctx.signal).
         search: (p, ctx) =>
-          search(ctx.signal, () => {
+          search(ctx.signal, (pending) => {
             const q = check(p, ctx.expand);
             return runSearch(q, {
               addon: getAddon(),
               timeoutMs: o.timeoutMs ?? 30_000,
               signal: ctx.signal,
+              pending,
               maxFileSize: o.maxFileSize,
               maxFiles: o.maxFiles,
               maxLineBytes: o.maxLineBytes,

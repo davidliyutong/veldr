@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, connect, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duplex } from 'node:stream';
+import { Duplex, duplexPair } from 'node:stream';
 import { INITIAL_WINDOW, NativeYamuxMux, Session, Stream, closeStream, createYamux } from './yamux.ts';
 import { end, Reader } from '#shared/lib/streamio.ts';
 import { resolveNativeAddonSync } from '#shared/native/index.ts';
@@ -669,6 +669,36 @@ describe('TypeScript to TypeScript', () => {
 const hasNativeYamux = Boolean(resolveNativeAddonSync());
 
 describe.skipIf(!hasNativeYamux)('in-process Rust NativeYamuxMux', () => {
+  test('close() still delivers a write whose callback has run', async () => {
+    const [a, b] = duplexPair();
+    const client = new NativeYamuxMux(a, true, { keepAliveMs: 0 });
+    const server = new NativeYamuxMux(b, false, { keepAliveMs: 0 });
+    const accepted = server.accept();
+    const far = await client.open();
+    far.write('go');
+    const near = await accepted;
+    const received = new Promise<string>((resolve) => far.once('data', (d) => resolve(String(d))));
+
+    await new Promise<void>((resolve, reject) => near.write('final reply', (err) => (err ? reject(err) : resolve())));
+    server.close();
+    expect(server.closed).toBe(true);
+    await expect(server.open()).rejects.toThrow();
+    const gone = new Promise<void>((resolve) => client.onClose(() => resolve()));
+    expect(await received).toBe('final reply');
+    await gone;
+    expect(b.destroyed).toBe(true);
+  });
+
+  extended('close() ends the connection of a peer that takes nothing', async () => {
+    const conn = new Duplex({ read() {}, write() {} });
+    const mux = new NativeYamuxMux(conn, true, { keepAliveMs: 0 });
+    await mux.open();
+    mux.close();
+    expect(conn.destroyed).toBe(false);
+    await new Promise((resolve) => conn.once('close', resolve));
+    expect(conn.destroyed).toBe(true);
+  });
+
   test('bidirectional streams, 512 KiB transfers, growWindow, half-close, reset, ping, and TS interop', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'yamux-rust-'));
     const sock = join(dir, 's.sock');

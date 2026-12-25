@@ -2,7 +2,7 @@
 // staging, hidden-terminal cross-tier upgrade matching, and extended real
 // Node (>=22.13.0) + Bun (>=1.4.0) smoke tests of the standalone chat-host.mjs bundle.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
@@ -21,6 +21,7 @@ import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
 import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
 import { chatProtocol } from '../../protocol.ts';
+import { cleanStart, restoreNodeOptions, runtimeArgv } from '../../shared/runtimecommand.ts';
 import { releaseStartLockFile, tryAcquireStartLockFile } from '../host/host/runtime.ts';
 import { chatMachine } from '../index.ts';
 import {
@@ -310,14 +311,14 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       probeRuntime: async () => ({ kind: 'node', bin: '/usr/local/bin/node', version: '22.14.0', source: 'common' }),
     });
     expect(t1.tier).toBe(1);
-    expect(t1.argv).toEqual(['/usr/local/bin/node', bundlePath, '--base', base, '--run', run]);
+    expect(t1.argv).toEqual(cleanStart(['/usr/local/bin/node', bundlePath, '--base', base, '--run', run]));
 
     // Tier 3: Neither Tier 1 nor Tier 2 installed -> built-in fallback
     const t3 = await resolveChatHostLaunch({
       ...common,
       probeRuntime: async () => null,
     });
-    expect(t3.tier).toBe(3);
+    expect(t3).toMatchObject({ tier: 3, why: 'no_runtime' });
     expect(t3.argv).toEqual(['/opt/veldr', 'chat-host', '--base', base, '--run', run]);
 
     // Tier 2: Managed js-runtime installed -> launches <managed-bin> <bundle>
@@ -328,7 +329,7 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       probeRuntime: async () => null,
     });
     expect(t2.tier).toBe(2);
-    expect(t2.argv).toEqual([store.bin, bundlePath, '--base', base, '--run', run]);
+    expect(t2.argv).toEqual(cleanStart(runtimeArgv('bun', store.bin, bundlePath, '--base', base, '--run', run)));
 
     // Tier 3 when no standalone bundle exists (e.g. source dev run)
     const t3NoBundle = await resolveChatHostLaunch({
@@ -336,13 +337,16 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       stageBundle: async () => null,
       probeRuntime: async () => ({ kind: 'bun', bin: '/usr/local/bin/bun', version: '1.4.5', source: 'path' }),
     });
-    expect(t3NoBundle.tier).toBe(3);
+    expect(t3NoBundle).toMatchObject({ tier: 3, why: 'no_bundle' });
   });
 
   test('isHelper preserves hidden-terminal identity across built-in <-> standalone chat-host.mjs transitions', () => {
     const label = hiddenValue(CHAT_HOST_NAME);
     const builtin = ['/a/veldr', 'chat-host', '--base', '/d', '--run', '/r'];
     const standalone = ['/usr/local/bin/node', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/r'];
+    const wrapped = cleanStart(
+      runtimeArgv('bun', '/d/deps/js-runtime/1.4.5/bun', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/r'),
+    );
     const otherRun = ['/usr/local/bin/node', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/other'];
 
     const term = (argv: string[], labels: Record<string, string>) => ({
@@ -360,6 +364,10 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
 
     expect(isHelper(term(builtin, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, standalone)).toBe(true);
     expect(isHelper(term(standalone, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, builtin)).toBe(true);
+    for (const other of [builtin, standalone]) {
+      expect(isHelper(term(other, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, wrapped)).toBe(true);
+      expect(isHelper(term(wrapped, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, other)).toBe(true);
+    }
     expect(isHelper(term(otherRun, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, standalone)).toBe(false);
     expect(isHelper(term(standalone, {}), CHAT_HOST_NAME, standalone)).toBe(false);
   });
@@ -606,6 +614,32 @@ async function smokeChatHostRuntime(runtimeBin: string, bundlePath: string, vers
 }
 
 extendedDescribe.skipIf(process.platform === 'win32')('standalone ESM chat-host.mjs bundle (real Bun and Node >=22)', () => {
+  test('cleanStart keeps the variables of a runtime from it, and gives NODE_OPTIONS back to the host', () => {
+    const [file, ...args] = cleanStart(['/usr/bin/env']);
+    const out = spawnSync(file!, args, {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin',
+        NODE_OPTIONS: '--require "/a b.cjs"',
+        BUN_OPTIONS: '--preload x',
+        BUN_CONFIG_VERBOSE_FETCH: 'curl',
+        KEEP: '1',
+      },
+    }).stdout;
+    const env = Object.fromEntries(
+      out
+        .trimEnd()
+        .split('\n')
+        .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
+    );
+    expect(env.KEEP).toBe('1');
+    expect(Object.keys(env).filter((k) => k === 'NODE_OPTIONS' || k.startsWith('BUN_'))).toEqual([]);
+    const names = Object.keys(env).length;
+    restoreNodeOptions(env);
+    expect(env.NODE_OPTIONS).toBe('--require "/a b.cjs"');
+    expect(Object.keys(env)).toHaveLength(names);
+  });
+
   test('builds without SDK_MARKER or Bun APIs and serves chatproto + SQLite journal under both real Bun and real Node >=22', async () => {
     const version = 'v9.9.9-smoke';
     const bytes = await buildChatHostBundle({ version });

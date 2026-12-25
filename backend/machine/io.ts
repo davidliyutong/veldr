@@ -18,6 +18,7 @@ import type {
   NativeWalkOptions,
   NativeWalkResult,
 } from '#shared/native/index.ts';
+import type { Pending } from '#shared/lib/wait.ts';
 import { E, SysError, decodeSysError, requireNativeAddon, rethrowSysError } from './sys/libc.ts';
 
 export type {
@@ -46,7 +47,15 @@ export type {
  * duration of `fn`. */
 export async function withCancelToken<T>(signal: AbortSignal | undefined, fn: (token: NativeCancelToken | null) => Promise<T>): Promise<T> {
   if (!signal) return fn(null);
-  const token = new (requireNativeAddon().NativeCancelToken)();
+  return withToken(new (requireNativeAddon().NativeCancelToken)(), signal, fn);
+}
+
+async function withToken<T>(
+  token: NativeCancelToken,
+  signal: AbortSignal | undefined,
+  fn: (token: NativeCancelToken) => Promise<T>,
+): Promise<T> {
+  if (!signal) return fn(token);
   if (signal.aborted) token.cancel();
   const onAbort = () => token.cancel();
   signal.addEventListener('abort', onAbort, { once: true });
@@ -57,15 +66,29 @@ export async function withCancelToken<T>(signal: AbortSignal | undefined, fn: (t
   }
 }
 
-export interface WalkDirOptions extends NativeWalkOptions {
+/** A walk answers at its time or its signal, also while a call of it on a dead
+ * mount does not return. */
+interface WalkLifetime {
   readonly signal?: AbortSignal;
+  /** Counts the walk until its last thread ended. */
+  readonly pending?: Pending;
 }
+
+function walkWork<T>({ signal, pending }: WalkLifetime, walk: (token: NativeCancelToken) => Promise<T>): Promise<T> {
+  const token = new (requireNativeAddon().NativeCancelToken)();
+  const answer = withToken(token, signal, walk);
+  const ended = () => token.idle();
+  void pending?.track(answer.then(ended, ended));
+  return answer;
+}
+
+export interface WalkDirOptions extends NativeWalkOptions, WalkLifetime {}
 
 /** Bounded parallel / BFS directory walker with symlink-safe `.gitignore`,
  * linear-time exclude globs, depth/entry caps, and hung-mount isolation. */
 export async function walkDir(opts: WalkDirOptions): Promise<NativeWalkResult> {
-  const { signal, ...nativeOpts } = opts;
-  return withCancelToken(signal, async (token) => {
+  const { signal, pending, ...nativeOpts } = opts;
+  return walkWork({ signal, pending }, async (token) => {
     try {
       return await requireNativeAddon().ioWalkDir(nativeOpts, token);
     } catch (e) {
@@ -74,14 +97,12 @@ export async function walkDir(opts: WalkDirOptions): Promise<NativeWalkResult> {
   });
 }
 
-export interface MeasureDiskUsageOptions extends NativeDiskUsageOptions {
-  readonly signal?: AbortSignal;
-}
+export interface MeasureDiskUsageOptions extends NativeDiskUsageOptions, WalkLifetime {}
 
 /** Cross-mount-safe (`du -x`), hardlink-deduplicating, bounded disk usage. */
 export async function measureDiskUsage(opts: MeasureDiskUsageOptions): Promise<NativeDiskUsageResult> {
-  const { signal, ...nativeOpts } = opts;
-  return withCancelToken(signal, (token) => requireNativeAddon().ioMeasureDiskUsage(nativeOpts, token));
+  const { signal, pending, ...nativeOpts } = opts;
+  return walkWork({ signal, pending }, (token) => requireNativeAddon().ioMeasureDiskUsage(nativeOpts, token));
 }
 
 /** Dirfd-safe async directory tree removal (never follows symlinks below parent). */

@@ -19,13 +19,14 @@ shift
 zig=${ZIG_BIN:-zig}
 export SOURCE_DATE_EPOCH=0
 args=(-target "$target")
-extra=()
 tmp_rsp=()
 
 cleanup() {
+  local status=$?
   if ((${#tmp_rsp[@]} > 0)); then
     rm -f "${tmp_rsp[@]}"
   fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -297,7 +298,7 @@ case "$target" in
           ;;
       esac
     done
-    run_final "$zig" cc "${args[@]}" "${extra[@]}"
+    run_final "$zig" cc "${args[@]}"
     exit $?
     ;;
   *)
@@ -332,4 +333,4 @@ case "$target" in
     ;;
 esac
 
-run_final "$zig" cc "${args[@]}" "${extra[@]}"
+run_final "$zig" cc "${args[@]}"

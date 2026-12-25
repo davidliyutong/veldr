@@ -17,11 +17,13 @@ use net_hublink::{
     ServerSessionOptions, StreamEvent, StreamKind, StreamSendOptions, VersionRange, X25519KeyPair,
 };
 use net_rtc::{
-    parse_ice_servers, IceRestartPhase, RtcCore, RtcEvent, RtcHublinkSession, RtcIceCandidate,
-    RtcIceServer, RtcPeer, RtcRole, RtcSessionConfig, RtcSessionDescription, SdpType,
-    DEFAULT_MAX_MESSAGE_CAP, MIN_MAX_MESSAGE,
+    parse_ice_servers, CoreAction, IceRestartPhase, RtcCore, RtcEvent, RtcHublinkSession,
+    RtcIceCandidate, RtcIceServer, RtcPeer, RtcRole, RtcSessionConfig, RtcSessionDescription,
+    SdpType, DEFAULT_MAX_MESSAGE_CAP, MIN_MAX_MESSAGE,
 };
 use str0m::channel::{ChannelConfig, Reliability};
+use str0m::net::Protocol;
+use str0m::Candidate;
 use tokio::net::UdpSocket;
 
 fn test_hello(build: &str) -> Hello {
@@ -870,6 +872,37 @@ async fn sctp_max_message_negotiation_zero_clamp_and_too_small_rejection() {
 }
 
 #[test]
+fn an_answerer_sends_checks_before_it_receives_a_packet() {
+    let now = Instant::now();
+    let local: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+    let mut offerer = RtcCore::new(&RtcSessionConfig::new(RtcRole::Offerer), now);
+    let offer = offerer.create_offer(false).unwrap();
+    let mut answerer = RtcCore::new(&RtcSessionConfig::new(RtcRole::Answerer), now);
+    answerer.add_local_candidate(Candidate::host(local, Protocol::Udp).unwrap());
+    answerer.set_remote_description(offer).unwrap();
+    answerer.create_answer().unwrap();
+    answerer
+        .add_ice_candidate(RtcIceCandidate {
+            candidate: "candidate:1 1 udp 1 198.51.100.7 5000 typ relay".into(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+            username_fragment: None,
+        })
+        .unwrap();
+
+    let end = Instant::now() + Duration::from_secs(5);
+    let checked = loop {
+        match answerer.poll_action(end) {
+            CoreAction::Transmit(t) => break Some(t.destination),
+            CoreAction::Timeout(at) if at > end => break None,
+            CoreAction::Timeout(at) => answerer.handle_timeout(at),
+            _ => {}
+        }
+    };
+    assert_eq!(checked, Some("198.51.100.7:5000".parse().unwrap()));
+}
+
+#[test]
 fn remote_ice_candidate_queue_caps_at_128_before_remote_sdp() {
     let cfg = RtcSessionConfig::new(RtcRole::Answerer);
     let mut core = RtcCore::new(&cfg, Instant::now());
@@ -921,12 +954,14 @@ async fn stun_uri_parsing_and_localhost_stun_srflx_gathering() {
             urls: vec![
                 "turn:turn.example.com:3478?transport=udp".into(),
                 "turn:turn.example.com:3478?transport=tcp".into(),
+                "turns:turn.example.com:5349".into(),
             ],
             username: Some("u".into()),
             credential: Some("p".into()),
         },
     ]);
-    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed.endpoints.len(), 3);
+    assert_eq!(parsed.unusable, ["turns:turn.example.com:5349"]);
 
     // Start a tiny localhost mock STUN server responding to Binding Requests with XOR-MAPPED-ADDRESS.
     let stun_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();

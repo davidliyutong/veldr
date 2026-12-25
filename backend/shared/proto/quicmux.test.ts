@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { duplexPair, PassThrough } from 'node:stream';
 import { Reader } from '#shared/lib/streamio.ts';
 import { resolveNativeAddonSync } from '#shared/native/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from './agentproto/index.ts';
 import { isStreamMux } from './mux.ts';
 import { QuicMux, QuicMuxError, type QuicStream } from './quicmux.ts';
@@ -266,6 +267,50 @@ describe.skipIf(!hasNative)('in-process Rust QuicMux loopback', () => {
     expect(server.closed).toBe(true);
     expect(serverCloses).toBe(1);
   });
+
+  extended(
+    'streams nobody reads leave the others responsive',
+    async () => {
+      const { server, client } = await connectPair();
+      try {
+        let accepted = 0;
+        const chunk = Buffer.alloc(64 * 1024);
+        for (let i = 0; i < 16; i++) {
+          const incoming = client.accept();
+          const flood = await server.open();
+          flood.on('error', () => {});
+          const next = () =>
+            flood.write(chunk, (err) => {
+              if (err) return;
+              accepted += chunk.length;
+              next();
+            });
+          next();
+          (await incoming).on('error', () => {});
+        }
+        for (let before = -1; before !== accepted;) {
+          before = accepted;
+          await Bun.sleep(1_000);
+        }
+
+        const incoming = server.accept();
+        const terminal = await client.open();
+        terminal.on('error', () => {});
+        const started = performance.now();
+        terminal.write('k');
+        const shell = await incoming;
+        shell.on('error', () => {});
+        shell.pipe(shell);
+        const echo = await new Promise<Buffer>((resolve) => terminal.once('data', resolve));
+        expect(String(echo)).toBe('k');
+        expect(performance.now() - started).toBeLessThan(1_000);
+      } finally {
+        client.close();
+        server.close();
+      }
+    },
+    60_000,
+  );
 
   test('takeNativeSpliceHandle transfers stream cleanly without losing buffered bytes', async () => {
     const { server, client } = await connectPair();

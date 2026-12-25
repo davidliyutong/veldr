@@ -358,10 +358,10 @@ describe('usage', () => {
     answer();
     await pending.idle();
     expect(pending.count).toBe(0);
-    // A walk's own reader ends with it; its end is counted until its thread ended.
-    if (!DirNames.supported) return;
+    // A native walk is counted past its answer, until its thread ended.
     const own = new Pending();
     expect(counts(await run([d], { pending: own }))).toMatchObject({ files: 5, partial: undefined });
+    expect(own.count).toBe(1);
     await own.idle();
     expect(own.count).toBe(0);
   });

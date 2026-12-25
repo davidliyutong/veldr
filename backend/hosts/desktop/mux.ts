@@ -20,9 +20,10 @@ import {
   type NativeStdioStreamInfo,
 } from '../../shared/native/index';
 import { MAX_MESSAGE, type Port } from '../../shared/proto/hublink/bridgewire';
-import { CancelCode, MAX_WIRE_FRAME, type CancelCodeValue, type StreamKind } from '../../shared/proto/hublink/frame';
+import { MAX_WIRE_FRAME, type CancelCodeValue, type StreamKind } from '../../shared/proto/hublink/frame';
 import { classifyHttpStreamKind } from '../../shared/proto/hublink/lanes';
 import { Multiplexer, type MuxStats, type MuxStream, type OpenStreamOptions, type StreamSendOptions } from '../../shared/proto/hublink/mux';
+import { NativeStreamEvents, acceptNativeStream } from '../../shared/proto/hublink/nativeSession';
 import { stdioTransport } from '../../shared/proto/hublink/stdio';
 import { HublinkStreamPort } from '../../shared/proto/hublink/streamport';
 import type { LaneClass } from '../../shared/proto/hublink/transport';
@@ -59,12 +60,9 @@ class NativeStdioStream implements MuxStream {
 
   private readonly native: NativeStdioL1Mux;
   private readonly applyBatch: (b: NativeStdioBatch) => void;
-  private msgHandler?: (msg: Uint8Array, aux: number) => void;
-  private readonly endListeners: Array<() => void> = [];
-  private readonly cancelListeners: Array<(code: CancelCodeValue, reason: string) => void> = [];
+  /** @internal */
+  readonly events = new NativeStreamEvents(this);
   private attached = false;
-  private ended = false;
-  private cancelled?: { code: CancelCodeValue; reason: string };
 
   constructor(info: NativeStdioStreamInfo, native: NativeStdioL1Mux, applyBatch: (b: NativeStdioBatch) => void) {
     this.id = info.id;
@@ -104,7 +102,7 @@ class NativeStdioStream implements MuxStream {
   }
 
   onMessage(fn: (msg: Uint8Array, aux: number) => void): void {
-    this.msgHandler = fn;
+    this.events.onMessage(fn);
     if (!this.attached) {
       this.attached = true;
       this.applyBatch(this.native.streamAttach(this.id));
@@ -120,42 +118,11 @@ class NativeStdioStream implements MuxStream {
   }
 
   onEnd(fn: () => void): void {
-    if (this.cancelled) return;
-    if (this.ended) {
-      fn();
-      return;
-    }
-    this.endListeners.push(fn);
+    this.events.onEnd(fn);
   }
 
   onCancel(fn: (code: CancelCodeValue, reason: string) => void): void {
-    if (this.cancelled) {
-      fn(this.cancelled.code, this.cancelled.reason);
-      return;
-    }
-    if (this.ended) return;
-    this.cancelListeners.push(fn);
-  }
-
-  /** @internal */
-  deliverMessage(data: Uint8Array, aux: number): void {
-    this.msgHandler?.(data, aux);
-  }
-
-  /** @internal */
-  deliverEnd(): void {
-    if (this.ended || this.cancelled) return;
-    this.ended = true;
-    for (const fn of this.endListeners.splice(0)) fn();
-    this.cancelListeners.length = 0;
-  }
-
-  /** @internal */
-  deliverCancel(code: CancelCodeValue, reason: string): void {
-    if (this.ended || this.cancelled) return;
-    this.cancelled = { code, reason };
-    for (const fn of this.cancelListeners.splice(0)) fn(code, reason);
-    this.endListeners.length = 0;
+    this.events.onCancel(fn);
   }
 }
 
@@ -241,28 +208,21 @@ function makeNativeStdioMux(
         }
 
         for (const msg of batch.sessionMessages) {
-          handlers.onSessionMessage?.(msg);
+          try {
+            handlers.onSessionMessage?.(msg);
+          } catch {
+            // One rejected message must not drop the rest of the batch.
+          }
         }
 
         for (const info of batch.newStreams) {
           const st = new NativeStdioStream(info, native, applyBatch);
           streams.set(info.id, st);
-          if (handlers.onStream) handlers.onStream(st);
-          else st.cancel(CancelCode.REFUSED, 'incoming streams not accepted');
+          acceptNativeStream(st, handlers.onStream);
         }
 
         for (const { streamId, event } of batch.streamEvents) {
-          const st = streams.get(streamId);
-          if (!st) continue;
-          if (event.kind === 'message') {
-            st.deliverMessage(event.data ?? EMPTY_U8, event.aux ?? 0);
-          } else if (event.kind === 'end') {
-            st.deliverEnd();
-            if (st.closed) streams.delete(streamId);
-          } else if (event.kind === 'cancelled') {
-            st.deliverCancel((event.code ?? CancelCode.CANCELLED) as CancelCodeValue, event.reason ?? '');
-            streams.delete(streamId);
-          }
+          streams.get(streamId)?.events.deliver(event);
         }
 
         for (const retiredId of batch.retiredStreamIds) {

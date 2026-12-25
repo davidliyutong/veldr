@@ -84,6 +84,18 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
     const transfers = new Handovers(handovers);
     const supersededBy = (m: string, id: string): string | undefined =>
       collaborate()?.supersededBy?.(m, id) ?? transfers.supersededBy(m, id);
+    const runtime = new RuntimeProvision({
+      transport: ctx,
+      signal: ctx.signal,
+      cacheDir: join(userHomeDir(), DATA_DIR_NAME, 'cache', 'js-runtime'),
+      now: o.now,
+      offline: ctx.host.offline,
+      seedDirs: ctx.host.seedDirs,
+      resolveRelease: () => deps.resolve('js-runtime').pin,
+      extraSeedDirs: () => deps.artifactDirs('js-runtime'),
+      ...o.runtime,
+      logger: ctx.logger,
+    });
     const h = new ChatSwitchboard({
       signal: ctx.signal,
       machines: ctx.machines,
@@ -112,7 +124,9 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
         (async (m, start, signal) => {
           const mc = ctx.machines.get(m);
           if (!mc) throw offline();
-          return (await ctx.open(mc, chatProtocol, 'open', start ? {} : { start: false }, { signal })).conn;
+          const { conn, result } = await ctx.open(mc, chatProtocol, 'open', start ? {} : { start: false }, { signal });
+          if (result.needsRuntime) void runtime.prepare(mc);
+          return conn;
         }),
       version: o.version ?? (() => VERSION),
       sdk: new SdkProvision({
@@ -127,21 +141,6 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
         ...o.sdk,
         logger: ctx.logger,
       }),
-      ...(!o.open || o.runtime
-        ? {
-            runtime: new RuntimeProvision({
-              transport: ctx,
-              cacheDir: join(userHomeDir(), DATA_DIR_NAME, 'cache', 'js-runtime'),
-              now: o.now,
-              offline: ctx.host.offline,
-              seedDirs: ctx.host.seedDirs,
-              resolveRelease: () => deps.resolve('js-runtime').pin,
-              extraSeedDirs: () => deps.artifactDirs('js-runtime'),
-              ...o.runtime,
-              logger: ctx.logger,
-            }),
-          }
-        : {}),
       now: o.now ?? Date.now,
       timing,
       limits: { ...DEFAULT_LIMITS, ...o.limits },
@@ -218,7 +217,7 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
       transfers.removeMachine(m);
       h.forget(m);
       h.o.sdk.forget(m);
-      h.o.runtime?.forget(m);
+      runtime.forget(m);
     });
   });
   const onStates = (fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void) => {

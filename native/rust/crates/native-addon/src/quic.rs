@@ -1,4 +1,4 @@
-use std::io::{self, Cursor};
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{coded_error, quic_error};
-use crate::splice::{register_splice_handle, unregister_splice_handle, SpliceEndpoint};
+use crate::splice::{register_splice_handle, unregister_splice_handle, RecvSide, SpliceEndpoint};
 
 #[napi(object)]
 pub struct NativeQuicListenOptions {
@@ -287,7 +287,7 @@ impl Drop for SpliceQuicSend {
 }
 
 struct QuicStreamState {
-    recv: Arc<tokio::sync::Mutex<Option<QuicRecvStream>>>,
+    recv: Arc<tokio::sync::Mutex<RecvSide<QuicRecvStream>>>,
     send: Arc<tokio::sync::Mutex<Option<QuicSendStream>>>,
     reset_cancel: CancellationToken,
     splice_cancel: CancellationToken,
@@ -308,7 +308,7 @@ impl NativeQuicStream {
         let id = stream.id() as f64;
         let (recv, send) = stream.into_split();
         let state = Arc::new(QuicStreamState {
-            recv: Arc::new(tokio::sync::Mutex::new(Some(recv))),
+            recv: Arc::new(tokio::sync::Mutex::new(RecvSide::Open(recv))),
             send: Arc::new(tokio::sync::Mutex::new(Some(send))),
             reset_cancel: CancellationToken::new(),
             splice_cancel: CancellationToken::new(),
@@ -325,13 +325,6 @@ impl NativeQuicStream {
 
                 let mut recv_guard = st_for_splice.recv.lock().await;
                 let mut send_guard = st_for_splice.send.lock().await;
-                let recv_stream = recv_guard
-                    .take()
-                    .ok_or_else(|| coded_error("stream_closed", "quic recv stream unavailable"))?;
-                let send_stream = send_guard
-                    .take()
-                    .ok_or_else(|| coded_error("stream_closed", "quic send stream unavailable"))?;
-
                 let unread = {
                     let mut u = st_for_splice
                         .unread_for_splice
@@ -339,20 +332,16 @@ impl NativeQuicStream {
                         .unwrap_or_else(|e| e.into_inner());
                     std::mem::take(&mut *u)
                 };
+                let reader = recv_guard
+                    .take_reader(unread, |inner| SpliceQuicRecv { inner, eof: false })
+                    .ok_or_else(|| coded_error("stream_closed", "quic recv stream unavailable"))?;
+                let send_stream = send_guard
+                    .take()
+                    .ok_or_else(|| coded_error("stream_closed", "quic send stream unavailable"))?;
 
-                let recv_wrapped = SpliceQuicRecv {
-                    inner: recv_stream,
-                    eof: false,
-                };
                 let send_wrapped = SpliceQuicSend {
                     inner: send_stream,
                     finished: false,
-                };
-
-                let reader: Box<dyn AsyncRead + Send + Unpin> = if unread.is_empty() {
-                    Box::new(recv_wrapped)
-                } else {
-                    Box::new(Cursor::new(unread).chain(recv_wrapped))
                 };
 
                 // Dropping SpliceQuicSend / SpliceQuicRecv before clean shutdown/EOF
@@ -395,14 +384,14 @@ impl Drop for NativeQuicStream {
                 });
             }
             if let Ok(mut guard) = self.state.recv.try_lock() {
-                if let Some(mut recv) = guard.take() {
+                if let Some(mut recv) = guard.close() {
                     recv.stop(code);
                 }
             } else {
                 let recv_arc = self.state.recv.clone();
                 spawn(async move {
                     let mut guard = recv_arc.lock().await;
-                    if let Some(mut recv) = guard.take() {
+                    if let Some(mut recv) = guard.close() {
                         recv.stop(code);
                     }
                 });
@@ -438,7 +427,7 @@ impl NativeQuicStream {
         if self.state.splicing.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(recv) = guard.as_mut() else {
+        let RecvSide::Open(recv) = &mut *guard else {
             return Ok(None);
         };
         let mut buf = vec![0u8; cap];
@@ -450,7 +439,7 @@ impl NativeQuicStream {
             _ = self.state.reset_cancel.cancelled() => {
                 let code = self.state.reset_code.load(Ordering::Acquire);
                 recv.stop(code);
-                guard.take();
+                guard.close();
                 return Err(coded_error("ECONNRESET", "quic stream reset"));
             }
             r = recv.read(&mut buf) => r,
@@ -458,7 +447,7 @@ impl NativeQuicStream {
 
         match res {
             Ok(0) => {
-                guard.take();
+                *guard = RecvSide::Eof;
                 Ok(None)
             }
             Ok(n) => {
@@ -475,7 +464,7 @@ impl NativeQuicStream {
                 Ok(Some(Buffer::from(buf)))
             }
             Err(e) => {
-                guard.take();
+                guard.close();
                 if e.kind() == io::ErrorKind::ConnectionReset {
                     Err(coded_error("ECONNRESET", e))
                 } else {
@@ -555,14 +544,14 @@ impl NativeQuicStream {
             });
         }
         if let Ok(mut guard) = self.state.recv.try_lock() {
-            if let Some(mut recv) = guard.take() {
+            if let Some(mut recv) = guard.close() {
                 recv.stop(c);
             }
         } else {
             let recv_arc = self.state.recv.clone();
             spawn(async move {
                 let mut guard = recv_arc.lock().await;
-                if let Some(mut recv) = guard.take() {
+                if let Some(mut recv) = guard.close() {
                     recv.stop(c);
                 }
             });

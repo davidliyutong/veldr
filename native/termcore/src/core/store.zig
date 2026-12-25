@@ -423,7 +423,7 @@ pub const Store = struct {
 
         // If stored text is valid JSON keep verbatim; otherwise encode as JSON string (matching store.ts).
         var value_json: []u8 = undefined;
-        if (std.json.parseFromSlice(std.json.Value, self.alloc, raw, .{})) |parsed| {
+        if (json.parse(self.alloc, raw)) |parsed| {
             parsed.deinit();
             value_json = raw;
         } else |_| {
@@ -781,7 +781,7 @@ fn colOptInt64(stmt: *sqlite3_stmt, col: c_int) ?i64 {
 }
 
 fn parseStringArray(alloc: std.mem.Allocator, raw: []const u8) !?[][]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return null;
+    var parsed = json.parse(alloc, raw) catch return null;
     defer parsed.deinit();
     const arr = switch (parsed.value) {
         .array => |a| a,
@@ -804,7 +804,7 @@ fn parseStringArray(alloc: std.mem.Allocator, raw: []const u8) !?[][]u8 {
 }
 
 fn parseLabelsMap(alloc: std.mem.Allocator, raw: []const u8, out: *std.StringArrayHashMapUnmanaged([]u8)) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return;
+    var parsed = json.parse(alloc, raw) catch return;
     defer parsed.deinit();
     const obj = switch (parsed.value) {
         .object => |o| o,

@@ -5,7 +5,6 @@ use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
 
 use crate::crypto::{X25519KeyPair, DH_LEN, HASH_LEN};
 use crate::error::{HandshakeError, HublinkError, PeerMetadata};
@@ -15,7 +14,7 @@ use crate::hello::{
     HandshakeErrorCode, Hello, HelloAccept, HelloReject, HelloReply, NegotiationOutcome,
     PeerRanges, SessionMode, HUBLINK_PROLOGUE,
 };
-use crate::mux::{spawn_l0_mux_driver, Multiplexer, MuxEngine, MuxOptions};
+use crate::mux::{spawn_l0_mux_driver, Multiplexer, MuxEngine, MuxOptions, MuxReceiver};
 use crate::noise::{NoiseIKInitiator, NoiseIKResponder, Role};
 use crate::stream::{MuxStream, OpenStreamOptions};
 use crate::transport::{
@@ -113,8 +112,8 @@ pub struct HublinkSession {
     pub handshake_hash: Option<[u8; HASH_LEN]>,
     pub verify_key: Option<String>,
     pub mux: Multiplexer,
-    pub incoming_streams: mpsc::UnboundedReceiver<MuxStream>,
-    pub session_messages: mpsc::UnboundedReceiver<Bytes>,
+    pub incoming_streams: MuxReceiver<MuxStream>,
+    pub session_messages: MuxReceiver<Bytes>,
 }
 
 impl HublinkSession {

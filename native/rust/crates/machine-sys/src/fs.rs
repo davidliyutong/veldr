@@ -2,8 +2,10 @@
 //! locks (`flock`), and watchable-filesystem detection (`statfs`).
 
 use crate::error::SysError;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use tokio::sync::{watch, Semaphore};
 
 /// Returns a demand-paged OS thread stack size at least `min_bytes` and at
 /// least `PTHREAD_STACK_MIN` (rounded up to a multiple of the OS page size),
@@ -524,45 +526,110 @@ pub fn darwin_is_watchable_fs(path: &str) -> bool {
     }
 }
 
-const MAX_INFLIGHT_STATFS_PROBES: usize = 16;
-static INFLIGHT_STATFS_PROBES: AtomicUsize = AtomicUsize::new(0);
+/// What [`probe_watchable_fs`] learned about a path's filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchableFs {
+    Watchable,
+    /// Its filesystem raises no local events, or refused the `statfs`.
+    Unsupported,
+    /// Nothing is known yet: the mount did not answer in time, or hung mounts
+    /// hold every probe thread.
+    Unanswered,
+}
 
-/// Runs [`is_watchable_fs`] on an isolated bounded thread with `timeout`
-/// so a hung network mount returns `false` instead of stalling the caller or
-/// spawning unbounded threads.
-pub async fn is_watchable_fs_async(path: String, timeout: Duration) -> bool {
-    if INFLIGHT_STATFS_PROBES
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_INFLIGHT_STATFS_PROBES).then_some(n + 1)
-        })
-        .is_err()
-    {
-        return false;
-    }
-    struct ProbeGuard;
-    impl Drop for ProbeGuard {
-        fn drop(&mut self) {
-            INFLIGHT_STATFS_PROBES.fetch_sub(1, Ordering::AcqRel);
+impl WatchableFs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Watchable => "watchable",
+            Self::Unsupported => "unsupported",
+            Self::Unanswered => "unanswered",
         }
     }
-    let guard = ProbeGuard;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name("statfs-probe".to_string())
-        .stack_size(safe_stack_size(256 * 1024))
-        .spawn(move || {
-            let _guard = guard;
-            let res = is_watchable_fs(&path).unwrap_or(false);
-            let _ = tx.send(res);
-        });
-    if spawned.is_err() {
-        return false;
+}
+
+type ProbeAnswer = watch::Receiver<Option<WatchableFs>>;
+
+/// Threads that ask a filesystem a question a dead mount may never answer. A
+/// thread keeps its slot until its call returns, and a path asked about again
+/// meanwhile waits for the call already made, so a path that hangs costs one
+/// thread however often it is retried.
+struct FsProbes {
+    slots: Arc<Semaphore>,
+    asked: Mutex<HashMap<String, ProbeAnswer>>,
+}
+
+impl FsProbes {
+    fn new(slots: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots)),
+            asked: Mutex::new(HashMap::new()),
+        }
     }
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(watchable)) => watchable,
-        _ => false,
+
+    async fn ask(
+        self: &Arc<Self>,
+        path: String,
+        timeout: Duration,
+        check: fn(&str) -> WatchableFs,
+    ) -> WatchableFs {
+        let answered = async {
+            let mut answer = self.answer_of(path, check).await?;
+            let known = answer.wait_for(Option::is_some).await.ok()?;
+            *known
+        };
+        tokio::time::timeout(timeout, answered)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(WatchableFs::Unanswered)
+    }
+
+    async fn answer_of(
+        self: &Arc<Self>,
+        path: String,
+        check: fn(&str) -> WatchableFs,
+    ) -> Option<ProbeAnswer> {
+        if let Some(answer) = self.asked.lock().unwrap().get(&path) {
+            return Some(answer.clone());
+        }
+        let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+        let mut asked = self.asked.lock().unwrap();
+        if let Some(answer) = asked.get(&path) {
+            return Some(answer.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        let probes = Arc::clone(self);
+        let probed = path.clone();
+        std::thread::Builder::new()
+            .name("statfs-probe".to_string())
+            .stack_size(safe_stack_size(256 * 1024))
+            .spawn(move || {
+                let _slot = slot;
+                let answer = check(&probed);
+                probes.asked.lock().unwrap().remove(&probed);
+                let _ = tx.send(Some(answer));
+            })
+            .ok()?;
+        asked.insert(path, rx.clone());
+        Some(rx)
     }
 }
+
+/// Runs [`is_watchable_fs`] on one of a bounded number of threads. A caller
+/// that finds them all taken waits for one within its own `timeout`.
+pub async fn probe_watchable_fs(path: String, timeout: Duration) -> WatchableFs {
+    static PROBES: LazyLock<Arc<FsProbes>> =
+        LazyLock::new(|| Arc::new(FsProbes::new(MAX_FS_PROBES)));
+    PROBES
+        .ask(path, timeout, |p| match is_watchable_fs(p) {
+            Ok(true) => WatchableFs::Watchable,
+            Ok(false) | Err(_) => WatchableFs::Unsupported,
+        })
+        .await
+}
+
+/// Bounds the threads hung mounts can hold.
+const MAX_FS_PROBES: usize = 16;
 
 fn join_posix(dir: &str, name: &str) -> String {
     if dir.is_empty() {
@@ -592,6 +659,68 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(&dir).unwrap()
+    }
+
+    /// Blocks while the FIFO at `path` has no writer, as a `statfs` of a dead
+    /// mount does; answers at once for any other file.
+    fn blocking_check(path: &str) -> WatchableFs {
+        File::open(path).unwrap();
+        WatchableFs::Watchable
+    }
+
+    fn fifo(path: &std::path::Path) -> String {
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        path.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn probes_queue_for_a_slot_and_a_hung_path_holds_only_one() {
+        let root = temp_dir("probes");
+        let healthy = root.to_str().unwrap().to_string();
+        let long = Duration::from_secs(10);
+        let short = Duration::from_millis(50);
+
+        // More probes than slots all get their answer.
+        let probes = Arc::new(FsProbes::new(2));
+        let burst: Vec<_> = (0..24)
+            .map(|i| {
+                let file = root.join(format!("f{i}"));
+                fs::write(&file, b"").unwrap();
+                let (probes, path) = (Arc::clone(&probes), file.to_str().unwrap().to_string());
+                tokio::spawn(async move { probes.ask(path, long, blocking_check).await })
+            })
+            .collect();
+        for probe in burst {
+            assert_eq!(probe.await.unwrap(), WatchableFs::Watchable);
+        }
+
+        // A hung path asked about again waits for its first call.
+        let hung = fifo(&root.join("hung"));
+        for _ in 0..3 {
+            let answer = probes.ask(hung.clone(), short, blocking_check).await;
+            assert_eq!(answer, WatchableFs::Unanswered);
+        }
+        assert_eq!(probes.slots.available_permits(), 1);
+        let answer = probes.ask(healthy.clone(), long, blocking_check).await;
+        assert_eq!(answer, WatchableFs::Watchable);
+
+        // With every slot hung a healthy path is unanswered, not unsupported,
+        // and is answered once a call returns.
+        let hung2 = fifo(&root.join("hung2"));
+        let answer = probes.ask(hung2.clone(), short, blocking_check).await;
+        assert_eq!(answer, WatchableFs::Unanswered);
+        let answer = probes.ask(healthy.clone(), short, blocking_check).await;
+        assert_eq!(answer, WatchableFs::Unanswered);
+        let queued = {
+            let (probes, path) = (Arc::clone(&probes), healthy.clone());
+            tokio::spawn(async move { probes.ask(path, long, blocking_check).await })
+        };
+        for path in [hung, hung2] {
+            drop(fs::OpenOptions::new().write(true).open(path).unwrap());
+        }
+        assert_eq!(queued.await.unwrap(), WatchableFs::Watchable);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

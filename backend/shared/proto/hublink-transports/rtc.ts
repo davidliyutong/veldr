@@ -44,6 +44,7 @@ const RTC_ERROR_CODES = [
   'session_closed',
   'timeout',
   'protocol_error',
+  'ice_server_unsupported',
   'invalid_config',
   'message_too_large',
   'send_failed',

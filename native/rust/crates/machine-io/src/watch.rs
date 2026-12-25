@@ -1,7 +1,9 @@
 //! OS directory watcher with network-FS refusal (`machine-sys::is_watchable_fs`),
 //! bounded event buffering, and macOS FSEvents (loaded dynamically from
 //! `CoreServices` so cross-compilation needs zero Apple SDK frameworks) with an
-//! 80 ms post-attach settle window.
+//! 80 ms post-attach settle window. On Linux every non-recursive watch of the
+//! process shares one inotify instance: a user may hold only a few
+//! (`fs.inotify.max_user_instances`, often 128).
 
 use machine_sys::{is_watchable_fs, safe_stack_size, SysError};
 use std::path::PathBuf;
@@ -224,6 +226,12 @@ fn start_platform_backend(
             return Ok((Box::new(fs_backend), true));
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if !recursive {
+            return Ok((Box::new(shared_inotify::start(dir, sink)?), false));
+        }
+    }
     let notify_backend = notify_backend::start(dir, recursive, sink)?;
     Ok((Box::new(notify_backend), false))
 }
@@ -256,8 +264,8 @@ fn rel_event_name(
 }
 
 // ---------------------------------------------------------------------------
-// Generic `notify` backend (Linux inotify, Windows ReadDirectoryChangesW,
-// macOS kqueue fallback)
+// Generic `notify` backend (recursive Linux inotify, Windows
+// ReadDirectoryChangesW, macOS kqueue fallback)
 // ---------------------------------------------------------------------------
 
 mod notify_backend {
@@ -335,6 +343,213 @@ mod notify_backend {
             notify::ErrorKind::PathNotFound => SysError::with_code("ENOENT", "watch", Some(dir)),
             notify::ErrorKind::MaxFilesWatch => SysError::with_code("ENOSPC", "watch", Some(dir)),
             _ => SysError::with_code("EIO", "watch", Some(dir)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Linux inotify instance
+//
+// Not `notify`: it keys its watches by path, while the kernel gives two paths
+// of one directory (a symlink, a bind mount) the same watch, so closing one
+// subscription there would silence the other.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod shared_inotify {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::Weak;
+
+    const MASK: u32 = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MODIFY
+        | libc::IN_ATTRIB
+        | libc::IN_MOVED_FROM
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF
+        | libc::IN_ONLYDIR;
+    const READ_BYTES: usize = 64 * 1024;
+    const HEADER_BYTES: usize = std::mem::size_of::<libc::inotify_event>();
+
+    struct Subscriber {
+        id: u64,
+        sink: Arc<EventSink>,
+    }
+
+    #[derive(Default)]
+    struct Watches {
+        next_id: u64,
+        by_wd: HashMap<i32, Vec<Subscriber>>,
+    }
+
+    struct Instance {
+        inotify: OwnedFd,
+        /// An eventfd that ends the reader thread.
+        wake: OwnedFd,
+        watches: Mutex<Watches>,
+    }
+
+    /// Held by every subscription; the last one ends the reader thread, which
+    /// closes the instance.
+    struct Lease {
+        instance: Arc<Instance>,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            let one = 1u64;
+            unsafe {
+                libc::write(
+                    self.instance.wake.as_raw_fd(),
+                    (&one as *const u64).cast(),
+                    8,
+                )
+            };
+        }
+    }
+
+    static CURRENT: Mutex<Weak<Lease>> = Mutex::new(Weak::new());
+
+    pub(super) struct Subscription {
+        lease: Option<Arc<Lease>>,
+        wd: i32,
+        id: u64,
+    }
+
+    impl WatchBackend for Subscription {
+        fn stop(&mut self) {
+            let Some(lease) = self.lease.take() else {
+                return;
+            };
+            let mut watches = lease.instance.watches.lock().unwrap();
+            // Absent once the kernel dropped the watch (IN_IGNORED).
+            if let Some(subs) = watches.by_wd.get_mut(&self.wd) {
+                subs.retain(|s| s.id != self.id);
+                if subs.is_empty() {
+                    watches.by_wd.remove(&self.wd);
+                    unsafe { libc::inotify_rm_watch(lease.instance.inotify.as_raw_fd(), self.wd) };
+                }
+            }
+        }
+    }
+
+    impl Drop for Subscription {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    pub(super) fn start(dir: &str, sink: Arc<EventSink>) -> Result<Subscription, SysError> {
+        let c_dir = CString::new(dir).map_err(|_| SysError::invalid("watch", Some(dir)))?;
+        let lease = lease(dir)?;
+        // Held from before the kernel can report an event of the watch until
+        // its subscriber is known.
+        let mut watches = lease.instance.watches.lock().unwrap();
+        let fd = lease.instance.inotify.as_raw_fd();
+        let wd = unsafe { libc::inotify_add_watch(fd, c_dir.as_ptr(), MASK) };
+        if wd < 0 {
+            return Err(SysError::last_os_error("watch", Some(dir)));
+        }
+        let id = watches.next_id;
+        watches.next_id += 1;
+        let sub = Subscriber { id, sink };
+        watches.by_wd.entry(wd).or_default().push(sub);
+        drop(watches);
+        Ok(Subscription {
+            lease: Some(lease),
+            wd,
+            id,
+        })
+    }
+
+    fn lease(dir: &str) -> Result<Arc<Lease>, SysError> {
+        let mut current = CURRENT.lock().unwrap();
+        if let Some(lease) = current.upgrade() {
+            return Ok(lease);
+        }
+        let owned = |fd: i32| {
+            if fd < 0 {
+                Err(SysError::last_os_error("watch", Some(dir)))
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            }
+        };
+        let instance = Arc::new(Instance {
+            inotify: owned(unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) })?,
+            wake: owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?,
+            watches: Mutex::new(Watches::default()),
+        });
+        let reader = Arc::clone(&instance);
+        std::thread::Builder::new()
+            .name("dir-watch".to_string())
+            .stack_size(safe_stack_size(256 * 1024))
+            .spawn(move || read_events(&reader))
+            .map_err(|e| SysError::from_io(e, "spawn", Some(dir)))?;
+        let lease = Arc::new(Lease { instance });
+        *current = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
+    fn read_events(instance: &Instance) {
+        let mut buf = vec![0u8; READ_BYTES];
+        let pollfd = |fd: &OwnedFd| libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut fds = [pollfd(&instance.inotify), pollfd(&instance.wake)];
+        loop {
+            // Its failures (EINTR) are the read's to tell.
+            unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if fds[1].revents != 0 {
+                return;
+            }
+            let fd = instance.inotify.as_raw_fd();
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                dispatch(instance, &buf[..n as usize]);
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if n < 0 && matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
+                continue;
+            }
+            // Every owner closes its watch on an error, which ends the instance.
+            let watches = instance.watches.lock().unwrap();
+            for sub in watches.by_wd.values().flatten() {
+                sub.sink.emit(DirWatchEvent::Error(err.to_string()));
+            }
+            return;
+        }
+    }
+
+    fn dispatch(instance: &Instance, mut buf: &[u8]) {
+        let mut watches = instance.watches.lock().unwrap();
+        while buf.len() >= HEADER_BYTES {
+            let ev: libc::inotify_event = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+            let end = (HEADER_BYTES + ev.len as usize).min(buf.len());
+            let name = CStr::from_bytes_until_nul(&buf[HEADER_BYTES..end])
+                .ok()
+                .filter(|name| !name.is_empty())
+                .map(|name| name.to_string_lossy().into_owned());
+            buf = &buf[end..];
+            if ev.mask & libc::IN_Q_OVERFLOW != 0 {
+                for sub in watches.by_wd.values().flatten() {
+                    sub.sink.emit(DirWatchEvent::Change(None));
+                }
+                continue;
+            }
+            for sub in watches.by_wd.get(&ev.wd).into_iter().flatten() {
+                sub.sink.emit(DirWatchEvent::Change(name.clone()));
+            }
+            // The directory is gone or its file system unmounted.
+            if ev.mask & libc::IN_IGNORED != 0 {
+                watches.by_wd.remove(&ev.wd);
+            }
         }
     }
 }
@@ -687,6 +902,75 @@ mod tests {
         watch.close();
         assert!(watch.next_event().await.is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// inotify instances of this process.
+    #[cfg(target_os = "linux")]
+    fn inotify_instances() -> usize {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
+            .filter(|link| link.to_string_lossy().contains("inotify"))
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watches_share_one_inotify_instance_and_release_it() {
+        async fn change(watch: &DirWatch) -> Option<String> {
+            match tokio::time::timeout(Duration::from_secs(5), watch.next_event()).await {
+                Ok(Some(DirWatchEvent::Change(name))) => name,
+                other => panic!("no change: {other:?}"),
+            }
+        }
+        let start = |dir: &std::path::Path| {
+            DirWatch::start(dir.to_str().unwrap(), DirWatchOptions::default()).unwrap()
+        };
+        let root = temp_dir("shared");
+        let dirs: Vec<PathBuf> = (0..20).map(|i| root.join(format!("d{i}"))).collect();
+        let watches: Vec<DirWatch> = dirs
+            .iter()
+            .map(|dir| {
+                fs::create_dir(dir).unwrap();
+                start(dir)
+            })
+            .collect();
+        assert_eq!(inotify_instances(), 1);
+
+        // Each change reaches the watch of its own directory only.
+        for (i, dir) in dirs.iter().enumerate() {
+            fs::create_dir(dir.join(format!("n{i}"))).unwrap();
+        }
+        for (i, watch) in watches.iter().enumerate() {
+            assert_eq!(change(watch).await, Some(format!("n{i}")));
+        }
+
+        // Two names of one directory are one kernel watch, which stays until
+        // both subscriptions are closed.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&dirs[0], &link).unwrap();
+        let through_link = start(&link);
+        watches[0].close();
+        fs::create_dir(dirs[0].join("later")).unwrap();
+        assert_eq!(change(&through_link).await, Some("later".to_string()));
+
+        // A directory made again at a removed one's path is watched anew.
+        fs::remove_dir_all(&dirs[1]).unwrap();
+        change(&watches[1]).await;
+        fs::create_dir(&dirs[1]).unwrap();
+        let again = start(&dirs[1]);
+        fs::create_dir(dirs[1].join("fresh")).unwrap();
+        assert_eq!(change(&again).await, Some("fresh".to_string()));
+
+        drop((watches, through_link, again));
+        for _ in 0..500 {
+            if inotify_instances() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(inotify_instances(), 0);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync } from 'node:fs';
 import { open, readlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { NativeWatchableFs } from '#shared/native/index.ts';
 import { E, SysError, darwin, linux, requireNativeAddon, rethrowSysError } from './libc.ts';
 
 /** unlinkat's flag for a directory. */
@@ -172,8 +173,9 @@ export function isWatchableFs(path: string): boolean {
   }
 }
 
-/** Timeout-bounded off-thread watchable-filesystem probe (safe against hung mounts). */
-export function isWatchableFsAsync(path: string, timeoutMs = 3_000): Promise<boolean> {
+/** isWatchableFs on a thread of its own, bounded for all callers, for at most
+ * timeoutMs. */
+export function probeWatchableFs(path: string, timeoutMs: number): Promise<NativeWatchableFs> {
   return requireNativeAddon().sysIsWatchableFsAsync(path, timeoutMs);
 }
 

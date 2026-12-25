@@ -3,7 +3,7 @@
 //   - Machine online self-download (loopback HTTP server, SHA-256 verified)
 //   - Offline Hub-to-machine upload from --seed-dir and deps ArtifactStore
 //   - Tampered seed rejection, musl platform matching, offline Tier 3 fallback
-//   - Dynamic pin override invalidating cached session readiness
+//   - One job per machine, the wait after failures, and its end
 import * as transport from '../../../../backend/kernel/agent.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
@@ -25,7 +25,7 @@ import { chatMachine } from '../../machine/index.ts';
 import type { JsRuntimeWirePin } from '../../machine/jsruntime.ts';
 import { fakeRegistry } from '../../machine/__tests__/testdata/sdk.ts';
 import { chatProtocol } from '../../protocol.ts';
-import { RUNTIME_RECHECK_MS, RuntimeProvision } from '../runtimeprovision.ts';
+import { RUNTIME_RETRY_MS, RuntimeProvision } from '../runtimeprovision.ts';
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -95,12 +95,12 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     });
     cleanups.push(() => r.close());
     const m = makeMachine(r.session, 'm-t1', info);
-    const prov = new RuntimeProvision({ transport, cacheDir: join(dir, 'cache'), release: rel, logger: () => {} });
-    expect(await prov.ensure(m, sig())).toBe(true);
+    const prov = new RuntimeProvision({ transport, signal: sig(), cacheDir: join(dir, 'cache'), release: rel, logger: () => {} });
+    expect(await prov.prepare(m)).toBe(true);
     expect(reg.hits).toEqual([]);
   });
 
-  test('machine downloads verified archive online and caches readiness for RUNTIME_RECHECK_MS', async () => {
+  test('the machine downloads the verified archive itself, once', async () => {
     const dir = tempDir('rtp-online-');
     const { plat, info } = hostPlatformInfo();
     const bytes = await makeRuntimeZip('1.9.2', plat);
@@ -122,19 +122,13 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     });
     cleanups.push(() => r.close());
     const m = makeMachine(r.session, 'm-online', info);
-    let now = Date.now();
-    const prov = new RuntimeProvision({ transport, cacheDir: join(dir, 'cache'), release: rel, logger: () => {}, now: () => now });
-    expect(await prov.ensure(m, sig())).toBe(true);
+    const prov = new RuntimeProvision({ transport, signal: sig(), cacheDir: join(dir, 'cache'), release: rel, logger: () => {} });
+    expect(await prov.prepare(m)).toBe(true);
     expect(existsSync(jsRuntimeBin(r.dirs.base, '1.9.2'))).toBe(true);
     expect(reg.hits.length).toBe(1);
 
-    // Within recheck window: cached, zero additional requests
-    expect(await prov.ensure(m, sig())).toBe(true);
-    expect(reg.hits.length).toBe(1);
-
-    // Past recheck window: machine verifies installed copy, still zero re-downloads
-    now += RUNTIME_RECHECK_MS + 1000;
-    expect(await prov.ensure(m, sig())).toBe(true);
+    // Asked again, the machine says it has it.
+    expect(await prov.prepare(m)).toBe(true);
     expect(reg.hits.length).toBe(1);
   });
 
@@ -180,14 +174,15 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     const logs: string[] = [];
     const provMissing = new RuntimeProvision({
       transport,
+      signal: sig(),
       seedDirs: [seedDir],
       cacheDir: join(dir, 'cache1'),
       offline: true,
       release: rel,
       logger: (l) => logs.push(l),
     });
-    expect(await provMissing.ensure(m, sig())).toBe(false);
-    expect(logs.some((l) => l.includes('fell back to built-in chat-host'))).toBe(true);
+    expect(await provMissing.prepare(m)).toBe(false);
+    expect(logs.some((l) => l.includes('stays the built-in one'))).toBe(true);
 
     // 2. Tampered seed in --seed-dir is refused, then valid copy in extraSeedDirs (deps ArtifactStore) succeeds!
     const bad = Buffer.from(bytes);
@@ -197,6 +192,7 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
 
     const provUpload = new RuntimeProvision({
       transport,
+      signal: sig(),
       seedDirs: [seedDir],
       extraSeedDirs: () => [extraDir],
       cacheDir: join(dir, 'cache2'),
@@ -204,7 +200,7 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
       release: rel,
       logger: (l) => logs.push(l),
     });
-    expect(await provUpload.ensure(m, sig())).toBe(true);
+    expect(await provUpload.prepare(m)).toBe(true);
     expect(existsSync(jsRuntimeBin(r.dirs.base, '1.9.3'))).toBe(true);
     expect(logs.some((l) => l.includes('refused'))).toBe(true);
   });
@@ -254,6 +250,7 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
 
     const prov = new RuntimeProvision({
       transport,
+      signal: sig(),
       seedDirs: [seedDir],
       cacheDir: join(dir, 'cache'),
       offline: true,
@@ -261,10 +258,9 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
       logger: () => {},
     });
 
-    expect(await prov.ensure(m, sig())).toBe(true);
+    expect(await prov.prepare(m)).toBe(true);
     expect(uploadedPins.map((p) => `${p.version}:${p.platform}`)).toEqual(['1.9.4:linux-arm64-musl']);
 
-    // Pin update invalidates cached readiness immediately
     current = {
       version: '1.9.5',
       urlTemplate: 'https://invalid.example/{file}',
@@ -273,7 +269,7 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
         'linux-arm64-musl': { name: 'bun-v2.zip', sha256: sha256(b2), sizeBytes: b2.byteLength },
       },
     };
-    expect(await prov.ensure(m, sig())).toBe(true);
+    expect(await prov.prepare(m)).toBe(true);
     expect(uploadedPins.map((p) => `${p.version}:${p.platform}`)).toEqual(['1.9.4:linux-arm64-musl', '1.9.5:linux-arm64-musl']);
   });
 
@@ -312,9 +308,78 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     const r = await rig({ features: [customMachine] });
     cleanups.push(() => r.close());
     const m = makeMachine(r.session, 'm-musl-installed', { os: 'linux', arch: 'arm64' });
-    const prov = new RuntimeProvision({ transport, cacheDir: join(dir, 'cache'), offline: true, release: rel, logger: () => {} });
-    expect(await prov.ensure(m, sig())).toBe(true);
+    const prov = new RuntimeProvision({
+      transport,
+      signal: sig(),
+      cacheDir: join(dir, 'cache'),
+      offline: true,
+      release: rel,
+      logger: () => {},
+    });
+    expect(await prov.prepare(m)).toBe(true);
     expect(runtimePins).toEqual(['linux-arm64', 'linux-arm64-musl']);
     expect(uploads).toBe(0);
+  });
+
+  test('runs one job per machine, waits longer after each failure, and ends with the hub or the machine', async () => {
+    const dir = tempDir('rtp-jobs-');
+    const { plat, info } = hostPlatformInfo();
+    const session = {} as Session;
+    const m = makeMachine(session, 'm-jobs', info);
+    const calls: Array<{ signal: AbortSignal; fail: (e: Error) => void }> = [];
+    const hub = new AbortController();
+    let now = 1_000_000;
+    const logs: string[] = [];
+    const prov = new RuntimeProvision({
+      transport: {
+        call: (_m: unknown, _p: unknown, _a: unknown, _x: unknown, o: { signal: AbortSignal }) =>
+          new Promise((_, fail) => {
+            calls.push({ signal: o.signal, fail });
+            o.signal.addEventListener('abort', () => fail(o.signal.reason as Error));
+          }),
+      } as never,
+      signal: hub.signal,
+      cacheDir: join(dir, 'cache'),
+      release: {
+        version: '1.9.7',
+        urlTemplate: 'https://invalid.example/{file}',
+        artifacts: { [plat]: { name: 'a.zip', sha256: '0'.repeat(64) } },
+      },
+      logger: (l) => logs.push(l),
+      now: () => now,
+    });
+    const failOne = async (job: Promise<boolean>, n: number) => {
+      await Promise.resolve();
+      calls[n]!.fail(new Error('no route'));
+      expect(await job).toBe(false);
+    };
+
+    const first = prov.prepare(m);
+    expect(prov.prepare(m)).toBe(first);
+    await failOne(first, 0);
+    expect(calls).toHaveLength(1);
+    expect(logs).toHaveLength(1);
+    now += RUNTIME_RETRY_MS - 1;
+    expect(await prov.prepare(m)).toBe(false);
+    expect(calls).toHaveLength(1);
+    now += 1;
+    await failOne(prov.prepare(m), 1);
+    now += RUNTIME_RETRY_MS;
+    expect(await prov.prepare(m)).toBe(false);
+    expect(calls).toHaveLength(2);
+
+    now += RUNTIME_RETRY_MS;
+    const removed = prov.prepare(m);
+    await Promise.resolve();
+    prov.forget(m.id);
+    expect(await removed).toBe(false);
+    expect(calls[2]!.signal.aborted).toBe(true);
+
+    const last = prov.prepare(m);
+    await Promise.resolve();
+    hub.abort();
+    expect(await last).toBe(false);
+    expect(await prov.prepare(m)).toBe(false);
+    expect(calls).toHaveLength(4);
   });
 });

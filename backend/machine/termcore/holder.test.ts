@@ -3,7 +3,7 @@
 // adopt, interact with, and stop Zig `pty-holder`).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
@@ -405,5 +405,28 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
     const parsed = await readExitRecord(sockPath);
     expect(parsed?.exit_code).toBe(0);
     expect(parsed?.signal).toBe(0);
+  });
+
+  test('the program inherits the soft stack limit the holder was started with', async () => {
+    // A launcher with a lowered soft limit: neither it nor the system's default may come out raised.
+    const launcher = posix.join(tmpDir, 'low-stack.sh');
+    writeFileSync(launcher, `#!/bin/sh\nulimit -S -s 4096 && exec '${binPath}' "$@"\n`, { mode: 0o755 });
+    const out = posix.join(tmpDir, 'stack-limit');
+    const sockPath = nextSock('stack');
+    const client = await spawnHolderV1(launcher, { sockPath, argv: ['/bin/sh', '-c', `ulimit -S -s > '${out}'; sleep 30`] });
+    activeHolders.push({ sockPath, client, holderPid: client.holderPid });
+    await waitFor(() => existsSync(out) && readFileSync(out, 'utf8').endsWith('\n'), 5000, 'the stack limit');
+    expect(readFileSync(out, 'utf8').trim()).toBe('4096');
+  });
+
+  test('a quiet terminal does not hold its ring in memory', async () => {
+    const rssKiB = (pid: number): number =>
+      process.platform === 'linux'
+        ? Number(/^VmRSS:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))![1])
+        : Number(execFileSync('ps', ['-o', 'rss=', '-p', String(pid)], { encoding: 'utf8' }));
+    const small = await trackSpawn('ring-small', { argv: ['/bin/sleep', '30'], ringBytes: 64 << 10 });
+    const large = await trackSpawn('ring-large', { argv: ['/bin/sleep', '30'], ringBytes: 4 << 20 });
+    // Below the 4 MiB ring, above the one 2 MiB huge page Linux may back its header with.
+    expect(rssKiB(large.client.holderPid!) - rssKiB(small.client.holderPid!)).toBeLessThan(3 << 10);
   });
 });

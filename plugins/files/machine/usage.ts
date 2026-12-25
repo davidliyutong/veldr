@@ -85,9 +85,7 @@ export async function measure(o: UsageOptions): Promise<Usage> {
   const max = Math.max(1, o.maxEntries ?? USAGE_MAX_ENTRIES);
   const timeoutMs = o.timeoutMs ?? USAGE_TIMEOUT_MS;
   if (!o.lstat && !o.opendir) {
-    const req = measureDiskUsage({ paths: [...o.paths], maxEntries: max, timeoutMs, signal: o.signal });
-    void pending.track(req);
-    const res = await req;
+    const res = await measureDiskUsage({ paths: [...o.paths], maxEntries: max, timeoutMs, signal: o.signal, pending });
     const items: UsageItem[] = res.items.map((it) => ({
       path: it.path,
       exists: it.exists,

@@ -149,6 +149,11 @@ impl RtcCore {
         self.open_emitted && !self.closed
     }
 
+    /// Whether [`Self::poll_action`] has something to do before it waits.
+    pub fn has_pending_actions(&self) -> bool {
+        !self.pending_actions.is_empty()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -205,7 +210,7 @@ impl RtcCore {
         }
     }
 
-    /// Marks initial host gathering complete (emits empty end-of-candidates event).
+    /// Marks gathering complete (emits empty end-of-candidates event).
     pub fn mark_gathering_complete(&mut self) {
         if self.closed {
             return;
@@ -405,6 +410,9 @@ impl RtcCore {
         for cand in queued {
             self.rtc.add_remote_candidate(cand);
         }
+        // `str0m` schedules no connectivity check before its first input. Waiting
+        // for a packet of the peer would leave both sides silent behind NATs.
+        self.handle_timeout(Instant::now());
         Ok(())
     }
 
@@ -898,6 +906,11 @@ impl RtcCore {
                 ice_connection_state: ice_str.to_string(),
                 ice_gathering_state: self.gathering_state.to_string(),
             }));
+    }
+
+    /// Tells observers of a problem that does not end the session.
+    pub fn report_error(&mut self, code: &str, message: String) {
+        self.emit_error(code, message, None);
     }
 
     fn emit_error(&mut self, code: &str, message: String, op_ref: Option<&str>) {

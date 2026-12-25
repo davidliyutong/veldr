@@ -6,6 +6,9 @@
 //! threads) and deterministic breadth-first (`bfs`) traversal with optional
 //! deferred directory names and exact name ordering.
 
+#[cfg(unix)]
+use crate::clear_errno;
+use crate::work::WorkToken;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 #[cfg(unix)]
@@ -14,7 +17,7 @@ use machine_sys::{safe_stack_size, SysError};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_GITIGNORE_BYTES: u64 = 128 << 10;
@@ -89,6 +92,9 @@ pub struct WalkEntry {
 pub struct WalkResult {
     pub entries: Vec<WalkEntry>,
     pub visited: usize,
+    /// Folders whose names could not be read, or not all of them (not those
+    /// that were gone).
+    pub unreadable: usize,
     pub truncated: bool,
     pub reason: Option<String>,
 }
@@ -431,104 +437,166 @@ enum EntryKind {
     Other,
 }
 
-#[cfg(unix)]
-fn read_dir_no_links(dir: &Path) -> Option<Vec<(String, EntryKind)>> {
-    use std::ffi::CStr;
+/// How many names of a folder are read before they are published, so that a
+/// walk stopped within a large folder keeps what it read of it.
+const NAMES_CHUNK: usize = 1024;
 
-    let dir_str = dir.to_str()?;
-    let opened = open_no_links(
-        dir_str,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        0,
-    )
-    .ok()?;
-    let dir_ptr = unsafe { libc::fdopendir(opened.fd) };
-    if dir_ptr.is_null() {
-        unsafe { libc::close(opened.fd) };
-        return None;
-    }
-    struct DirGuard(*mut libc::DIR);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            unsafe { libc::closedir(self.0) };
-        }
-    }
-    let _guard = DirGuard(dir_ptr);
-    let dirfd = unsafe { libc::dirfd(dir_ptr) };
-    let mut out = Vec::new();
-    loop {
-        let ent = unsafe { libc::readdir(dir_ptr) };
-        if ent.is_null() {
-            break;
-        }
-        let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-        let bytes = c_name.to_bytes();
-        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
-            continue;
-        }
-        let Ok(name) = std::str::from_utf8(bytes) else {
-            continue;
-        };
-        let kind = match unsafe { (*ent).d_type } {
-            libc::DT_DIR => EntryKind::Dir,
-            libc::DT_REG => EntryKind::File,
-            libc::DT_LNK => EntryKind::Other,
-            libc::DT_UNKNOWN => {
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe {
-                    libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
-                } != 0
-                {
-                    continue;
-                }
-                let ft = (st.st_mode as u32) & (libc::S_IFMT as u32);
-                if ft == (libc::S_IFDIR as u32) {
-                    EntryKind::Dir
-                } else if ft == (libc::S_IFREG as u32) {
-                    EntryKind::File
-                } else {
-                    EntryKind::Other
-                }
-            }
-            _ => EntryKind::Other,
-        };
-        out.push((name.to_string(), kind));
-    }
-    Some(out)
+struct NamesChunk {
+    names: Vec<(String, EntryKind)>,
+    next: AfterChunk,
 }
 
-#[cfg(not(unix))]
-fn read_dir_no_links(dir: &Path) -> Option<Vec<(String, EntryKind)>> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    let mut out = Vec::new();
-    for ent in rd {
-        let Ok(ent) = ent else { continue };
-        let name_os = ent.file_name();
-        let Some(name) = name_os.to_str() else {
-            continue;
-        };
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            continue;
-        }
-        let ft = match ent.file_type() {
-            Ok(ft) => ft,
-            Err(_) => match std::fs::symlink_metadata(ent.path()) {
-                Ok(m) => m.file_type(),
-                Err(_) => continue,
-            },
-        };
-        let kind = if ft.is_symlink() {
-            EntryKind::Other
-        } else if ft.is_dir() {
-            EntryKind::Dir
-        } else if ft.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Other
-        };
-        out.push((name.to_string(), kind));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterChunk {
+    /// Names may be left, or the reading was stopped.
+    More,
+    End,
+    Failed,
+}
+
+/// Why a folder's names are not read.
+enum NoNames {
+    /// Removed or replaced since its parent named it.
+    Gone,
+    Unreadable,
+}
+
+/// An open folder whose names are read a chunk at a time.
+#[cfg(unix)]
+struct FolderNames(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for FolderNames {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
     }
-    Some(out)
+}
+
+#[cfg(unix)]
+impl FolderNames {
+    fn open(dir: &Path) -> Result<Self, NoNames> {
+        let dir_str = dir.to_str().ok_or(NoNames::Unreadable)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        let opened = open_no_links(dir_str, flags, 0).map_err(|e| match e.code {
+            "ENOENT" | "ENOTDIR" | "ELOOP" => NoNames::Gone,
+            _ => NoNames::Unreadable,
+        })?;
+        let dir_ptr = unsafe { libc::fdopendir(opened.fd) };
+        if dir_ptr.is_null() {
+            unsafe { libc::close(opened.fd) };
+            return Err(NoNames::Unreadable);
+        }
+        Ok(Self(dir_ptr))
+    }
+
+    fn next_chunk(&mut self, max: usize, stopped: impl Fn() -> bool) -> NamesChunk {
+        use std::ffi::CStr;
+
+        let dirfd = unsafe { libc::dirfd(self.0) };
+        let mut names = Vec::new();
+        let next = loop {
+            if names.len() >= max || stopped() {
+                break AfterChunk::More;
+            }
+            clear_errno();
+            let ent = unsafe { libc::readdir(self.0) };
+            if ent.is_null() {
+                break match std::io::Error::last_os_error().raw_os_error() {
+                    None | Some(0) => AfterChunk::End,
+                    Some(_) => AfterChunk::Failed,
+                };
+            }
+            let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = c_name.to_bytes();
+            if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            let kind = match unsafe { (*ent).d_type } {
+                libc::DT_DIR => EntryKind::Dir,
+                libc::DT_REG => EntryKind::File,
+                libc::DT_LNK => EntryKind::Other,
+                libc::DT_UNKNOWN => {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe {
+                        libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                    } != 0
+                    {
+                        continue;
+                    }
+                    let ft = crate::mode::of(&st) & crate::mode::FMT;
+                    if ft == crate::mode::DIR {
+                        EntryKind::Dir
+                    } else if ft == crate::mode::REG {
+                        EntryKind::File
+                    } else {
+                        EntryKind::Other
+                    }
+                }
+                _ => EntryKind::Other,
+            };
+            names.push((name.to_string(), kind));
+        };
+        NamesChunk { names, next }
+    }
+}
+
+/// An open folder whose names are read a chunk at a time.
+#[cfg(not(unix))]
+struct FolderNames(std::fs::ReadDir);
+
+#[cfg(not(unix))]
+impl FolderNames {
+    fn open(dir: &Path) -> Result<Self, NoNames> {
+        std::fs::read_dir(dir).map(Self).map_err(|e| {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            match e.kind() {
+                NotFound | NotADirectory => NoNames::Gone,
+                _ => NoNames::Unreadable,
+            }
+        })
+    }
+
+    fn next_chunk(&mut self, max: usize, stopped: impl Fn() -> bool) -> NamesChunk {
+        let mut names = Vec::new();
+        let next = loop {
+            if names.len() >= max || stopped() {
+                break AfterChunk::More;
+            }
+            let ent = match self.0.next() {
+                None => break AfterChunk::End,
+                Some(Err(_)) => break AfterChunk::Failed,
+                Some(Ok(ent)) => ent,
+            };
+            let name_os = ent.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                continue;
+            }
+            let ft = match ent.file_type() {
+                Ok(ft) => ft,
+                Err(_) => match std::fs::symlink_metadata(ent.path()) {
+                    Ok(m) => m.file_type(),
+                    Err(_) => continue,
+                },
+            };
+            let kind = if ft.is_symlink() {
+                EntryKind::Other
+            } else if ft.is_dir() {
+                EntryKind::Dir
+            } else if ft.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Other
+            };
+            names.push((name.to_string(), kind));
+        };
+        NamesChunk { names, next }
+    }
 }
 
 fn is_gitignored(abs: &Path, is_dir: bool, chain: &[Arc<Gitignore>]) -> bool {
@@ -542,592 +610,339 @@ fn is_gitignored(abs: &Path, is_dir: bool, chain: &[Arc<Gitignore>]) -> bool {
     false
 }
 
+#[derive(Default)]
 struct WalkSnapshot {
     entries: Vec<WalkEntry>,
     completed: bool,
 }
 
+/// What the walk's threads and the caller waiting for them share.
+struct WalkShared {
+    opts: WalkOptions,
+    exclude: ExcludeMatcher,
+    allow_names: HashSet<String>,
+    skip_dirs: HashSet<String>,
+    defer_dirs: HashSet<String>,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    snapshot: Mutex<WalkSnapshot>,
+    visited: AtomicUsize,
+    unreadable: AtomicUsize,
+    rules_left: AtomicUsize,
+    bytes_left: AtomicUsize,
+    /// Why the walk ended early, the first reason of any thread.
+    reason: OnceLock<&'static str>,
+}
+
+/// A folder to walk, with the ignore rules of those above it.
+struct Folder {
+    abs: std::path::PathBuf,
+    rel: String,
+    name: String,
+    depth: usize,
+    rules: Vec<Arc<Gitignore>>,
+}
+
+impl WalkShared {
+    fn new(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Self {
+        let set = |names: &[String]| names.iter().cloned().collect();
+        Self {
+            exclude: ExcludeMatcher::compile(&opts.exclude_globs),
+            allow_names: set(&opts.allow_names),
+            skip_dirs: set(&opts.skip_dirs),
+            defer_dirs: set(&opts.defer_dirs),
+            deadline: Instant::now() + Duration::from_millis(opts.timeout_ms.max(1)),
+            cancel,
+            snapshot: Mutex::default(),
+            visited: AtomicUsize::new(0),
+            unreadable: AtomicUsize::new(0),
+            rules_left: AtomicUsize::new(MAX_RULES_TOTAL),
+            bytes_left: AtomicUsize::new(MAX_RULE_BYTES_TOTAL),
+            reason: OnceLock::new(),
+            opts,
+        }
+    }
+
+    fn max_entries(&self) -> usize {
+        self.opts.max_entries.max(1)
+    }
+
+    /// Whether the walk ended early, by now also for its caller or its time.
+    fn stopped(&self) -> bool {
+        if self.reason.get().is_some() {
+            return true;
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            self.stop("cancelled");
+        } else if Instant::now() >= self.deadline {
+            self.stop("time");
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn stop(&self, why: &'static str) {
+        let _ = self.reason.set(why);
+    }
+
+    fn result(&self, mut entries: Vec<WalkEntry>) -> WalkResult {
+        if self.opts.sort {
+            entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        }
+        let reason = self.reason.get();
+        WalkResult {
+            entries,
+            visited: self.visited.load(Ordering::Acquire).min(self.max_entries()),
+            unreadable: self.unreadable.load(Ordering::Acquire),
+            truncated: reason.is_some(),
+            reason: reason.map(|why| why.to_string()),
+        }
+    }
+
+    /// Publishes what `folder` holds and returns the folders in it to walk,
+    /// both in name order when `ordered` (only one thread may walk then).
+    fn walk_folder(&self, folder: Folder, ordered: bool) -> Vec<Folder> {
+        let mut rules = folder.rules;
+        if self.opts.respect_gitignore {
+            match read_gitignore_safe(&folder.abs, &self.rules_left, &self.bytes_left) {
+                Ok(Some(gi)) => rules.push(Arc::new(gi)),
+                Ok(None) => {}
+                Err(why) => {
+                    self.stop(why);
+                    return Vec::new();
+                }
+            }
+        }
+        let mut names = match FolderNames::open(&folder.abs) {
+            Ok(names) => names,
+            Err(NoNames::Gone) => return Vec::new(),
+            Err(NoNames::Unreadable) => {
+                self.unreadable.fetch_add(1, Ordering::AcqRel);
+                return Vec::new();
+            }
+        };
+        let first = self.snapshot.lock().unwrap().entries.len();
+        let mut below = Vec::new();
+        loop {
+            // One name more than may be looked at tells that there is more.
+            let left = self
+                .max_entries()
+                .saturating_sub(self.visited.load(Ordering::Acquire));
+            let chunk = names.next_chunk(NAMES_CHUNK.min(left + 1), || self.stopped());
+            let mut entries = Vec::new();
+            for (name, kind) in chunk.names {
+                if self.visited.fetch_add(1, Ordering::AcqRel) >= self.max_entries() {
+                    self.stop("limit");
+                    break;
+                }
+                let is_dir = match kind {
+                    EntryKind::Dir => true,
+                    EntryKind::File => false,
+                    EntryKind::Other => continue,
+                };
+                if is_dir && self.skip_dirs.contains(&name) {
+                    continue;
+                }
+                if name.starts_with('.')
+                    && !self.opts.include_hidden
+                    && !self.allow_names.contains(&name)
+                {
+                    continue;
+                }
+                let rel = if folder.rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}/{name}", folder.rel)
+                };
+                if self.exclude.is_excluded(&rel, &name) {
+                    continue;
+                }
+                let abs = folder.abs.join(&name);
+                if self.opts.respect_gitignore && is_gitignored(&abs, is_dir, &rules) {
+                    continue;
+                }
+                if !self.opts.files_only || !is_dir {
+                    entries.push(WalkEntry {
+                        rel: rel.clone(),
+                        name: name.clone(),
+                        is_dir,
+                    });
+                }
+                let depth = folder.depth + 1;
+                if is_dir && self.opts.max_depth.is_none_or(|max| depth < max) {
+                    below.push(Folder {
+                        abs,
+                        rel,
+                        name,
+                        depth,
+                        rules: rules.clone(),
+                    });
+                }
+            }
+            self.snapshot.lock().unwrap().entries.extend(entries);
+            if chunk.next == AfterChunk::Failed {
+                self.unreadable.fetch_add(1, Ordering::AcqRel);
+            }
+            if chunk.next != AfterChunk::More || self.stopped() {
+                break;
+            }
+        }
+        if ordered {
+            self.snapshot.lock().unwrap().entries[first..].sort_by(|a, b| a.name.cmp(&b.name));
+            below.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        below
+    }
+}
+
 /// Walks `opts.dir` bounded by `max_entries`, `max_depth`, `timeout_ms`, and
-/// `cancel`, returning discovered entries without following symbolic links.
-pub async fn walk_dir(opts: WalkOptions, cancel: Arc<AtomicBool>) -> Result<WalkResult, SysError> {
+/// `work`, returning discovered entries without following symbolic links.
+pub async fn walk_dir(opts: WalkOptions, work: WorkToken) -> Result<WalkResult, SysError> {
     if opts.dir.is_empty() || opts.dir.contains('\0') {
         return Err(SysError::invalid("walkDir", Some(&opts.dir)));
     }
-    if cancel.load(Ordering::Acquire) {
-        return Ok(WalkResult {
-            entries: Vec::new(),
-            visited: 0,
-            truncated: true,
-            reason: Some("cancelled".to_string()),
-        });
+    let dir = opts.dir.clone();
+    let shared = Arc::new(WalkShared::new(opts, work.flag()));
+    if work.is_cancelled() {
+        shared.stop("cancelled");
+        return Ok(shared.result(Vec::new()));
     }
 
-    let timeout_ms = opts.timeout_ms.max(1);
-    let sort_result = opts.sort;
-    let max_entries = opts.max_entries.max(1);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let snapshot: Arc<Mutex<WalkSnapshot>> = Arc::new(Mutex::new(WalkSnapshot {
-        entries: Vec::new(),
-        completed: false,
-    }));
-    let snapshot_visited = Arc::new(AtomicUsize::new(0));
-    let cancel_w = Arc::clone(&cancel);
-    let timed_w = Arc::clone(&timed_out);
-    let snap_w = Arc::clone(&snapshot);
-    let snap_visited_w = Arc::clone(&snapshot_visited);
-
     let (tx, mut rx) = tokio::sync::oneshot::channel::<Result<WalkResult, SysError>>();
-    let dir_err = opts.dir.clone();
-
+    let walker = Arc::clone(&shared);
+    let running = work.running();
     std::thread::Builder::new()
         .name("machine-walk".to_string())
         .stack_size(safe_stack_size(512 * 1024))
         .spawn(move || {
-            let res = run_walk(
-                opts,
-                deadline,
-                &cancel_w,
-                &timed_w,
-                &snap_w,
-                &snap_visited_w,
-                tx,
-            );
-            // If `run_walk` returned early (e.g. root stat error) without
-            // sending on `tx`, publish completion + error atomically under `snap_w`.
-            if let Some((tx, err)) = res {
-                let mut g = snap_w.lock().unwrap();
-                g.completed = true;
-                let _ = tx.send(Err(err));
-            }
+            let _running = running;
+            let res = run_walk(&walker);
+            // Drained, marked and sent under one lock, so that the caller never
+            // sees a drained snapshot without the result.
+            let mut snapshot = walker.snapshot.lock().unwrap();
+            let entries = std::mem::take(&mut snapshot.entries);
+            snapshot.completed = true;
+            let _ = tx.send(res.map(|()| walker.result(entries)));
         })
-        .map_err(|e| SysError::from_io(e, "spawn", Some(&dir_err)))?;
+        .map_err(|e| SysError::from_io(e, "spawn", Some(&dir)))?;
 
-    let finish_partial = |why: &str,
-                          rx: &mut tokio::sync::oneshot::Receiver<Result<WalkResult, SysError>>|
-     -> Result<WalkResult, SysError> {
-        if let Ok(res) = rx.try_recv() {
-            return res;
-        }
-        let mut entries = {
-            let g = snapshot.lock().unwrap();
-            if g.completed {
-                drop(g);
-                if let Ok(res) = rx.try_recv() {
-                    return res;
-                }
-                return Err(SysError::with_code("EIO", "walkDir", Some(&dir_err)));
-            }
-            g.entries.clone()
-        };
-        if sort_result {
-            entries.sort_by(|a, b| a.rel.cmp(&b.rel));
-        }
-        let visited = snapshot_visited.load(Ordering::Acquire).min(max_entries);
-        Ok(WalkResult {
-            entries,
-            visited,
-            truncated: true,
-            reason: Some(why.to_string()),
-        })
-    };
-
+    let ended = || SysError::with_code("EIO", "walkDir", Some(&dir));
     let poll = Duration::from_millis(25);
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return finish_partial("cancelled", &mut rx);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            timed_out.store(true, Ordering::Release);
-            // Give cooperative workers a brief window to finish cleanly; if
-            // blocked on a hung mount, return the partial snapshot collected so far.
-            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_millis(40), &mut rx).await {
-                return res;
-            }
-            return finish_partial("time", &mut rx);
-        }
-        let step = (deadline - now).min(poll);
-        match tokio::time::timeout(step, &mut rx).await {
-            Ok(Ok(res)) => return res,
-            Ok(Err(_)) => return Err(SysError::with_code("EIO", "walkDir", Some(&dir_err))),
-            Err(_) => continue,
+    while !shared.stopped() {
+        let left = shared.deadline.saturating_duration_since(Instant::now());
+        if let Ok(res) = tokio::time::timeout(left.min(poll), &mut rx).await {
+            return res.map_err(|_| ended())?;
         }
     }
+    // Its threads stop at their next check; one in a call on a dead mount does
+    // not, and what was found so far is the answer.
+    if let Ok(res) = tokio::time::timeout(Duration::from_millis(40), &mut rx).await {
+        return res.map_err(|_| ended())?;
+    }
+    let entries = {
+        let snapshot = shared.snapshot.lock().unwrap();
+        if snapshot.completed {
+            return rx.try_recv().map_err(|_| ended())?;
+        }
+        snapshot.entries.clone()
+    };
+    Ok(shared.result(entries))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_walk(
-    opts: WalkOptions,
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-    timed_out: &Arc<AtomicBool>,
-    snapshot: &Arc<Mutex<WalkSnapshot>>,
-    snapshot_visited: &Arc<AtomicUsize>,
-    tx: tokio::sync::oneshot::Sender<Result<WalkResult, SysError>>,
-) -> Option<(
-    tokio::sync::oneshot::Sender<Result<WalkResult, SysError>>,
-    SysError,
-)> {
-    let meta = match std::fs::metadata(&opts.dir) {
-        Ok(m) => m,
-        Err(e) => return Some((tx, SysError::from_io(e, "stat", Some(&opts.dir)))),
-    };
+fn run_walk(shared: &Arc<WalkShared>) -> Result<(), SysError> {
+    let dir = &shared.opts.dir;
+    let meta = std::fs::metadata(dir).map_err(|e| SysError::from_io(e, "stat", Some(dir)))?;
     if !meta.is_dir() {
-        return Some((tx, SysError::with_code("ENOTDIR", "stat", Some(&opts.dir))));
+        return Err(SysError::with_code("ENOTDIR", "stat", Some(dir)));
     }
-    let root = match std::fs::canonicalize(&opts.dir) {
-        Ok(r) => r,
-        Err(e) => return Some((tx, SysError::from_io(e, "realpath", Some(&opts.dir)))),
-    };
-
-    let exclude = Arc::new(ExcludeMatcher::compile(&opts.exclude_globs));
-    let allow_names: Arc<HashSet<String>> = Arc::new(opts.allow_names.iter().cloned().collect());
-    let skip_dirs: Arc<HashSet<String>> = Arc::new(opts.skip_dirs.iter().cloned().collect());
-    let defer_dirs: Arc<HashSet<String>> = Arc::new(opts.defer_dirs.iter().cloned().collect());
-
-    let use_parallel = opts.mode == WalkMode::Parallel && defer_dirs.is_empty() && opts.threads > 1;
-
-    if use_parallel {
-        let (visited, reason) = run_parallel_walk(
-            &root,
-            &opts,
-            deadline,
-            cancel,
-            timed_out,
-            exclude,
-            allow_names,
-            skip_dirs,
-            Arc::clone(snapshot),
-            Arc::clone(snapshot_visited),
-        );
-        // Atomically drain `snapshot.entries`, sort, mark `completed = true`, and
-        // send on `tx` under one mutex so `finish_partial` can never observe a
-        // drained empty snapshot alongside `visited > 0`.
-        let mut g = snapshot.lock().unwrap();
-        let mut entries = std::mem::take(&mut g.entries);
-        if opts.sort {
-            entries.sort_by(|a, b| a.rel.cmp(&b.rel));
-        }
-        g.completed = true;
-        let _ = tx.send(Ok(WalkResult {
-            entries,
-            visited,
-            truncated: reason.is_some(),
-            reason,
-        }));
-    } else {
-        let mut result = run_bfs_walk(
-            &root,
-            &opts,
-            deadline,
-            cancel,
-            timed_out,
-            &exclude,
-            &allow_names,
-            &skip_dirs,
-            &defer_dirs,
-            snapshot,
-            snapshot_visited,
-        );
-        if opts.sort {
-            result.entries.sort_by(|a, b| a.rel.cmp(&b.rel));
-        }
-        let mut g = snapshot.lock().unwrap();
-        g.completed = true;
-        let _ = tx.send(Ok(result));
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_bfs_walk(
-    root: &Path,
-    opts: &WalkOptions,
-    deadline: Instant,
-    cancel: &AtomicBool,
-    timed_out: &AtomicBool,
-    exclude: &ExcludeMatcher,
-    allow_names: &HashSet<String>,
-    skip_dirs: &HashSet<String>,
-    defer_dirs: &HashSet<String>,
-    snapshot: &Mutex<WalkSnapshot>,
-    snapshot_visited: &AtomicUsize,
-) -> WalkResult {
-    struct Item {
-        abs: std::path::PathBuf,
-        rel: String,
-        depth: usize,
-        rules: Vec<Arc<Gitignore>>,
-    }
-
-    let rules_left = AtomicUsize::new(MAX_RULES_TOTAL);
-    let bytes_left = AtomicUsize::new(MAX_RULE_BYTES_TOTAL);
-    let max_entries = opts.max_entries.max(1);
-
-    let mut queue: VecDeque<Item> = VecDeque::new();
-    let mut deferred: VecDeque<Item> = VecDeque::new();
-    queue.push_back(Item {
-        abs: root.to_path_buf(),
+    let abs =
+        std::fs::canonicalize(dir).map_err(|e| SysError::from_io(e, "realpath", Some(dir)))?;
+    let root = Folder {
+        abs,
         rel: String::new(),
+        name: String::new(),
         depth: 0,
         rules: Vec::new(),
-    });
-
-    let mut out = Vec::new();
-    let mut visited = 0usize;
-    let mut reason: Option<String> = None;
-
-    let check_stop = || -> Option<&'static str> {
-        if cancel.load(Ordering::Acquire) {
-            Some("cancelled")
-        } else if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
-            Some("time")
-        } else {
-            None
-        }
     };
+    let opts = &shared.opts;
+    if opts.mode == WalkMode::Parallel && shared.defer_dirs.is_empty() && opts.threads > 1 {
+        run_parallel_walk(shared, root);
+    } else {
+        run_bfs_walk(shared, root);
+    }
+    Ok(())
+}
 
-    'outer: while let Some(cur) = queue.pop_front().or_else(|| deferred.pop_front()) {
-        if let Some(why) = check_stop() {
-            reason = Some(why.to_string());
-            break;
+fn run_bfs_walk(shared: &WalkShared, root: Folder) {
+    let mut queue = VecDeque::from([root]);
+    let mut deferred = VecDeque::new();
+    while let Some(folder) = queue.pop_front().or_else(|| deferred.pop_front()) {
+        if shared.stopped() {
+            return;
         }
-        let mut rules = cur.rules;
-        if opts.respect_gitignore {
-            match read_gitignore_safe(&cur.abs, &rules_left, &bytes_left) {
-                Ok(Some(gi)) => rules.push(Arc::new(gi)),
-                Ok(None) => {}
-                Err(why) => {
-                    reason = Some(why.to_string());
+        for below in shared.walk_folder(folder, true) {
+            if shared.defer_dirs.contains(&below.name) {
+                deferred.push_back(below);
+            } else {
+                queue.push_back(below);
+            }
+        }
+    }
+}
+
+fn run_parallel_walk(shared: &Arc<WalkShared>, root: Folder) {
+    #[derive(Default)]
+    struct Queue {
+        folders: VecDeque<Folder>,
+        active: usize,
+    }
+
+    let queue = Arc::new((
+        Mutex::new(Queue {
+            folders: VecDeque::from([root]),
+            active: 0,
+        }),
+        Condvar::new(),
+    ));
+    let work = |shared: &WalkShared, queue: &(Mutex<Queue>, Condvar)| {
+        let (state, changed) = queue;
+        let mut guard = state.lock().unwrap();
+        while !shared.stopped() {
+            let Some(folder) = guard.folders.pop_front() else {
+                if guard.active == 0 {
                     break;
                 }
-            }
-        }
-
-        let Some(mut children) = read_dir_no_links(&cur.abs) else {
-            continue;
-        };
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut batch_added: Vec<WalkEntry> = Vec::new();
-        for (name, kind) in children {
-            if let Some(why) = check_stop() {
-                reason = Some(why.to_string());
-                break 'outer;
-            }
-            visited += 1;
-            if visited > max_entries {
-                reason = Some("limit".to_string());
-                break 'outer;
-            }
-            let is_dir = match kind {
-                EntryKind::Dir => true,
-                EntryKind::File => false,
-                EntryKind::Other => continue,
+                let step = Duration::from_millis(20);
+                guard = changed.wait_timeout(guard, step).unwrap().0;
+                continue;
             };
-            if is_dir && skip_dirs.contains(&name) {
-                continue;
-            }
-            if name.starts_with('.') && !opts.include_hidden && !allow_names.contains(&name) {
-                continue;
-            }
-            let rel = if cur.rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{}/{name}", cur.rel)
-            };
-            if exclude.is_excluded(&rel, &name) {
-                continue;
-            }
-            let abs = cur.abs.join(&name);
-            if opts.respect_gitignore && is_gitignored(&abs, is_dir, &rules) {
-                continue;
-            }
-
-            if !opts.files_only || !is_dir {
-                let entry = WalkEntry {
-                    rel: rel.clone(),
-                    name: name.clone(),
-                    is_dir,
-                };
-                out.push(entry.clone());
-                batch_added.push(entry);
-            }
-
-            if is_dir {
-                let next_depth = cur.depth + 1;
-                let within_depth = opts.max_depth.is_none_or(|d| next_depth < d);
-                if within_depth {
-                    let next = Item {
-                        abs,
-                        rel,
-                        depth: next_depth,
-                        rules: rules.clone(),
-                    };
-                    if defer_dirs.contains(&name) {
-                        deferred.push_back(next);
-                    } else {
-                        queue.push_back(next);
-                    }
-                }
-            }
+            guard.active += 1;
+            drop(guard);
+            let below = shared.walk_folder(folder, false);
+            guard = state.lock().unwrap();
+            guard.folders.extend(below);
+            guard.active -= 1;
+            changed.notify_all();
         }
-        if !batch_added.is_empty() {
-            snapshot.lock().unwrap().entries.extend(batch_added);
-        }
-        snapshot_visited.store(visited, Ordering::Release);
-    }
-
-    WalkResult {
-        entries: out,
-        visited: visited.min(max_entries),
-        truncated: reason.is_some(),
-        reason,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_parallel_walk(
-    root: &Path,
-    opts: &WalkOptions,
-    deadline: Instant,
-    cancel: &Arc<AtomicBool>,
-    timed_out: &Arc<AtomicBool>,
-    exclude: Arc<ExcludeMatcher>,
-    allow_names: Arc<HashSet<String>>,
-    skip_dirs: Arc<HashSet<String>>,
-    snapshot: Arc<Mutex<WalkSnapshot>>,
-    snapshot_visited: Arc<AtomicUsize>,
-) -> (usize, Option<String>) {
-    struct WorkItem {
-        abs: std::path::PathBuf,
-        rel: String,
-        depth: usize,
-        rules: Vec<Arc<Gitignore>>,
-    }
-
-    struct Shared {
-        queue: Mutex<(VecDeque<WorkItem>, usize /* active workers */)>,
-        cv: std::sync::Condvar,
-        snapshot: Arc<Mutex<WalkSnapshot>>,
-        visited: Arc<AtomicUsize>,
-        stop: AtomicBool,
-        reason: Mutex<Option<String>>,
-        rules_left: AtomicUsize,
-        bytes_left: AtomicUsize,
-    }
-
-    let max_entries = opts.max_entries.max(1);
-    let threads = opts.threads.clamp(1, 4);
-    let mut initial = VecDeque::new();
-    initial.push_back(WorkItem {
-        abs: root.to_path_buf(),
-        rel: String::new(),
-        depth: 0,
-        rules: Vec::new(),
-    });
-
-    let shared = Arc::new(Shared {
-        queue: Mutex::new((initial, 0)),
-        cv: std::sync::Condvar::new(),
-        snapshot,
-        visited: snapshot_visited,
-        stop: AtomicBool::new(false),
-        reason: Mutex::new(None),
-        rules_left: AtomicUsize::new(MAX_RULES_TOTAL),
-        bytes_left: AtomicUsize::new(MAX_RULE_BYTES_TOTAL),
-    });
-
-    let set_reason = |shared: &Shared, why: &str| {
-        shared.stop.store(true, Ordering::Release);
-        let mut r = shared.reason.lock().unwrap();
-        if r.is_none() {
-            *r = Some(why.to_string());
-        }
-        shared.cv.notify_all();
+        changed.notify_all();
     };
 
-    let mut handles = Vec::with_capacity(threads);
-    for idx in 0..threads {
-        let shared = Arc::clone(&shared);
-        let cancel = Arc::clone(cancel);
-        let timed_out = Arc::clone(timed_out);
-        let exclude = Arc::clone(&exclude);
-        let allow_names = Arc::clone(&allow_names);
-        let skip_dirs = Arc::clone(&skip_dirs);
-        let respect_gitignore = opts.respect_gitignore;
-        let include_hidden = opts.include_hidden;
-        let max_depth = opts.max_depth;
-        let files_only = opts.files_only;
-
+    let mut handles = Vec::new();
+    for idx in 1..shared.opts.threads.min(4) {
+        let (shared, queue) = (Arc::clone(shared), Arc::clone(&queue));
         let handle = std::thread::Builder::new()
             .name(format!("machine-walk-{idx}"))
             .stack_size(safe_stack_size(512 * 1024))
-            .spawn(move || loop {
-                if shared.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if cancel.load(Ordering::Acquire) {
-                    set_reason(&shared, "cancelled");
-                    break;
-                }
-                if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    set_reason(&shared, "time");
-                    break;
-                }
-
-                let item = {
-                    let mut guard = shared.queue.lock().unwrap();
-                    loop {
-                        if shared.stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if let Some(it) = guard.0.pop_front() {
-                            guard.1 += 1;
-                            break Some(it);
-                        }
-                        if guard.1 == 0 {
-                            break None;
-                        }
-                        let (g, _) = shared
-                            .cv
-                            .wait_timeout(guard, Duration::from_millis(20))
-                            .unwrap();
-                        guard = g;
-                        if cancel.load(Ordering::Acquire) {
-                            drop(guard);
-                            set_reason(&shared, "cancelled");
-                            return;
-                        }
-                        if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
-                            drop(guard);
-                            set_reason(&shared, "time");
-                            return;
-                        }
-                    }
-                };
-                let Some(cur) = item else {
-                    shared.cv.notify_all();
-                    break;
-                };
-
-                let mut rules = cur.rules;
-                let mut local_entries = Vec::new();
-                let mut local_dirs = Vec::new();
-
-                let gitignore_ok = if respect_gitignore {
-                    match read_gitignore_safe(&cur.abs, &shared.rules_left, &shared.bytes_left) {
-                        Ok(Some(gi)) => {
-                            rules.push(Arc::new(gi));
-                            true
-                        }
-                        Ok(None) => true,
-                        Err(why) => {
-                            set_reason(&shared, why);
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
-
-                if gitignore_ok {
-                    if let Some(children) = read_dir_no_links(&cur.abs) {
-                        for (name, kind) in children {
-                            if shared.stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if cancel.load(Ordering::Acquire) {
-                                set_reason(&shared, "cancelled");
-                                break;
-                            }
-                            if timed_out.load(Ordering::Acquire) || Instant::now() >= deadline {
-                                set_reason(&shared, "time");
-                                break;
-                            }
-                            let count = shared.visited.fetch_add(1, Ordering::AcqRel) + 1;
-                            if count > max_entries {
-                                set_reason(&shared, "limit");
-                                break;
-                            }
-                            let is_dir = match kind {
-                                EntryKind::Dir => true,
-                                EntryKind::File => false,
-                                EntryKind::Other => continue,
-                            };
-                            if is_dir && skip_dirs.contains(&name) {
-                                continue;
-                            }
-                            if name.starts_with('.')
-                                && !include_hidden
-                                && !allow_names.contains(&name)
-                            {
-                                continue;
-                            }
-                            let rel = if cur.rel.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{}/{name}", cur.rel)
-                            };
-                            if exclude.is_excluded(&rel, &name) {
-                                continue;
-                            }
-                            let abs = cur.abs.join(&name);
-                            if respect_gitignore && is_gitignored(&abs, is_dir, &rules) {
-                                continue;
-                            }
-                            if !files_only || !is_dir {
-                                local_entries.push(WalkEntry {
-                                    rel: rel.clone(),
-                                    name: name.clone(),
-                                    is_dir,
-                                });
-                            }
-                            if is_dir {
-                                let next_depth = cur.depth + 1;
-                                if max_depth.is_none_or(|d| next_depth < d) {
-                                    local_dirs.push(WorkItem {
-                                        abs,
-                                        rel,
-                                        depth: next_depth,
-                                        rules: rules.clone(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !local_entries.is_empty() {
-                    shared
-                        .snapshot
-                        .lock()
-                        .unwrap()
-                        .entries
-                        .extend(local_entries);
-                }
-                {
-                    let mut guard = shared.queue.lock().unwrap();
-                    if !shared.stop.load(Ordering::Acquire) {
-                        guard.0.extend(local_dirs);
-                    }
-                    guard.1 -= 1;
-                    shared.cv.notify_all();
-                }
-            });
-        if let Ok(h) = handle {
-            handles.push(h);
-        }
+            .spawn(move || work(&shared, &queue));
+        handles.extend(handle);
     }
-
-    for h in handles {
-        let _ = h.join();
+    // This thread walks too, so a walk ends also when no other can be started,
+    // and joins the others: it runs as long as any of them does.
+    work(shared, &queue);
+    for handle in handles {
+        let _ = handle.join();
     }
-
-    let reason = shared.reason.lock().unwrap().clone();
-    let visited = shared.visited.load(Ordering::Acquire).min(max_entries);
-    (visited, reason)
 }
 
 #[cfg(test)]
@@ -1167,7 +982,7 @@ mod tests {
                 sort: true,
                 ..Default::default()
             },
-            Arc::new(AtomicBool::new(false)),
+            WorkToken::default(),
         )
         .await
         .unwrap();
@@ -1190,7 +1005,7 @@ mod tests {
                 exclude_globs: vec![r"x[\]]y".into(), r"x[a\-z]y".into(), r"x[\\]y".into()],
                 ..Default::default()
             },
-            Arc::new(AtomicBool::new(false)),
+            WorkToken::default(),
         )
         .await
         .unwrap();
@@ -1199,6 +1014,76 @@ mod tests {
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&bdir).unwrap();
+    }
+
+    fn walk(dir: &Path, mode: WalkMode) -> WalkOptions {
+        WalkOptions {
+            dir: dir.to_str().unwrap().to_string(),
+            mode,
+            respect_gitignore: false,
+            ..Default::default()
+        }
+    }
+
+    /// A stop within one folder takes effect there, and keeps what was read.
+    #[test]
+    fn stops_within_a_large_folder_with_what_it_read() {
+        let root = fs::canonicalize(temp_dir("large")).unwrap();
+        for i in 0..3 * NAMES_CHUNK {
+            fs::write(root.join(format!("f{i:05}")), "").unwrap();
+        }
+        let read = |max: usize, stop_after: usize| {
+            let asked = std::cell::Cell::new(0);
+            let mut names = FolderNames::open(&root).ok().unwrap();
+            let chunk = names.next_chunk(max, || {
+                asked.set(asked.get() + 1);
+                asked.get() > stop_after
+            });
+            chunk.names.len()
+        };
+        assert_eq!(read(10, usize::MAX), 10);
+        assert!((1..=20).contains(&read(usize::MAX, 20)));
+
+        for mode in [WalkMode::Bfs, WalkMode::Parallel] {
+            let opts = WalkOptions {
+                max_entries: 2 * NAMES_CHUNK,
+                ..walk(&root, mode)
+            };
+            let shared = Arc::new(WalkShared::new(opts, Arc::default()));
+            run_walk(&shared).unwrap();
+            let entries = std::mem::take(&mut shared.snapshot.lock().unwrap().entries);
+            let res = shared.result(entries);
+            assert_eq!(res.entries.len(), 2 * NAMES_CHUNK);
+            assert_eq!(res.visited, 2 * NAMES_CHUNK);
+            assert_eq!(res.reason.as_deref(), Some("limit"));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn counts_unreadable_folders_and_tells_when_its_threads_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("unreadable");
+        fs::create_dir(root.join("closed")).unwrap();
+        fs::write(root.join("a"), "").unwrap();
+        fs::set_permissions(root.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+        let as_root = unsafe { libc::geteuid() } == 0;
+        let work = WorkToken::default();
+        let res = walk_dir(walk(&root, WalkMode::Parallel), work.clone())
+            .await
+            .unwrap();
+        assert_eq!(res.unreadable, usize::from(!as_root));
+        assert!(!res.truncated);
+        work.idle().await;
+
+        let hung = work.running();
+        let idle = tokio::time::timeout(Duration::from_millis(20), work.idle()).await;
+        assert!(idle.is_err());
+        drop(hung);
+        work.idle().await;
+        fs::set_permissions(root.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
@@ -1217,7 +1102,7 @@ mod tests {
                 respect_gitignore: true,
                 ..Default::default()
             },
-            Arc::new(AtomicBool::new(false)),
+            WorkToken::default(),
         )
         .await
         .unwrap();

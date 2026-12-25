@@ -6,6 +6,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 }
 
 test {
+    _ = @import("core/diag.zig");
     _ = @import("core/osc.zig");
     _ = @import("core/vt.zig");
     _ = @import("core/store.zig");

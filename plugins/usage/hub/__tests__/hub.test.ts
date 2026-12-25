@@ -74,7 +74,11 @@ async function withHub(
   const calls: Array<[string, Record<string, unknown>]> = [];
   const serve = async (h: Header, conn: AgentStream) => {
     try {
-      if (h.op !== Op.Plugin || h.plugin !== 'usage') return void (await writeLine(conn.stream, { ok: false, error: 'unsupported' }));
+      if (h.op !== Op.Plugin || h.plugin !== 'usage')
+        return void (await writeLine(conn.stream, {
+          ok: false,
+          error: 'unsupported',
+        }));
       const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
       const { pricingScope, pricingBinding: _binding, pricingRevision, ...recorded } = params;
       calls.push([h.action ?? '', recorded]);
@@ -90,7 +94,9 @@ async function withHub(
   const machines = testMachines([sshSpec('box'), sshSpec('gpu'), sshSpec('far', 'far', 'far', false)], { dial: agentDialer({ serve }) });
   const pricing = opts.pricing ?? fakePricing();
   const prices = priceProvider(pricing);
-  const st = new Settings('', { catalog: catalogModules([usagePlugin(), prices]) });
+  const st = new Settings('', {
+    catalog: catalogModules([usagePlugin(), prices]),
+  });
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard(),
@@ -113,7 +119,11 @@ async function withHub(
   await waitFor('machines ready', () => machines.get('box')!.ready && machines.get('gpu')!.ready);
   const request = (method: string, path: string, o: { body?: string; headers?: Record<string, string> } = {}) =>
     hub.fetch(
-      new Request(`http://127.0.0.1:7780${path}`, { method, body: o.body, headers: { Host: '127.0.0.1:7780', ...o.headers } }),
+      new Request(`http://127.0.0.1:7780${path}`, {
+        method,
+        body: o.body,
+        headers: { Host: '127.0.0.1:7780', ...o.headers },
+      }),
       testPeer(),
     );
   return {
@@ -133,7 +143,17 @@ async function withHub(
 const usageOf = (model = 'claude-opus-5-5') =>
   ({
     ok: true,
-    plugin: { model, input: 10, cached: 2000, cacheWrite: 300, output: 40, requests: 2, cost: 0.5, priced: true, contextUsed: 2310 },
+    plugin: {
+      model,
+      input: 10,
+      cached: 2000,
+      cacheWrite: 300,
+      output: 40,
+      requests: 2,
+      cost: 0.5,
+      priced: true,
+      contextUsed: 2310,
+    },
   }) satisfies Reply;
 
 /** The agents' default answers. */
@@ -144,12 +164,33 @@ const answers: Answer = (action) => {
     case 'limits':
       return {
         ok: true,
-        plugin: { accounts: [{ provider: 'claude', id: 'acc-1', status: 'ok', windows: [{ kind: 'weekly', usedPct: 40 }] }] },
+        plugin: {
+          accounts: [
+            {
+              provider: 'claude',
+              id: 'acc-1',
+              status: 'ok',
+              windows: [{ kind: 'weekly', usedPct: 40 }],
+            },
+          ],
+        },
       };
     case 'cost':
       return {
         ok: true,
-        plugin: { files: 1, etag: 'e1', rows: [{ day: '2026-11-16', provider: 'claude', model: 'm', cost: 1, priced: true }] },
+        plugin: {
+          files: 1,
+          etag: 'e1',
+          rows: [
+            {
+              day: '2026-11-16',
+              provider: 'claude',
+              model: 'm',
+              cost: 1,
+              priced: true,
+            },
+          ],
+        },
       };
     case 'setDeepseekKey':
       return { ok: true, plugin: { set: true } };
@@ -169,18 +210,35 @@ test('snapshot and spend', async () => {
   // The second machine is told to skip the account the first read.
   expect(of('limits')[1]).toMatchObject({ skip: ['claude:acc-1'] });
   expect(of('limits')[1]?.claudeKeychain).toBeUndefined();
-  let res = await request('GET', '/api/p/usage?watch=1');
+  let res!: Response;
+  // Both machines were asked; their answers join the snapshot as they come.
+  await waitFor('both answers', async () => {
+    res = await request('GET', '/api/p/usage?watch=1');
+    const s = (await res.json()) as {
+      accounts: { key: string; machines: string[] }[];
+    };
+    return Bun.deepEquals(
+      s.accounts.map((a) => [a.key, a.machines.toSorted()]),
+      [['claude:acc-1', ['box', 'gpu']]],
+    );
+  });
   const etag = res.headers.get('ETag')!;
-  const s = (await res.json()) as { accounts: { key: string; machines: string[] }[] };
-  expect(s.accounts.map((a) => [a.key, a.machines.toSorted()])).toEqual([['claude:acc-1', ['box', 'gpu']]]);
-  res = await request('GET', '/api/p/usage', { headers: { 'If-None-Match': etag } });
+  res = await request('GET', '/api/p/usage', {
+    headers: { 'If-None-Match': etag },
+  });
   expect([res.status, await res.text(), res.headers.get('ETag')]).toEqual([304, '', etag]);
 
   res = await request('GET', '/api/p/usage/cost?days=7&tz=480');
-  const cost = (await res.json()) as { days: number; tzOffset: number; rows: { machine: string }[] };
+  const cost = (await res.json()) as {
+    days: number;
+    tzOffset: number;
+    rows: { machine: string }[];
+  };
   expect([cost.days, cost.tzOffset, cost.rows.map((r) => r.machine)]).toEqual([7, 480, ['box', 'gpu']]);
   const costTag = res.headers.get('ETag')!;
-  res = await request('GET', '/api/p/usage/cost?days=7&tz=480', { headers: { 'If-None-Match': costTag } });
+  res = await request('GET', '/api/p/usage/cost?days=7&tz=480', {
+    headers: { 'If-None-Match': costTag },
+  });
   expect(res.status).toBe(304);
   // Days and the time zone are bounded.
   res = await request('GET', '/api/p/usage/cost?days=900&tz=9999');
@@ -203,15 +261,21 @@ test('refresh and the DeepSeek key', async () => {
   res = await request('POST', '/api/p/usage/refresh');
   const r = (await res.json()) as { queued: boolean; at: number };
   expect([res.status, r.queued, typeof r.at]).toEqual([202, true, 'number']);
-  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: JSON.stringify({ key: 'sk-secret' }) });
+  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', {
+    body: JSON.stringify({ key: 'sk-secret' }),
+  });
   expect([res.status, await res.json()]).toEqual([200, { ok: true }]);
   expect(of('setDeepseekKey')).toEqual([{ key: 'sk-secret' }]);
   res = await request('GET', '/api/m/box/p/usage/deepseek-key');
   expect([res.status, await res.json()]).toEqual([200, { saved: true }]);
-  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: 'x'.repeat(5000) });
+  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', {
+    body: 'x'.repeat(5000),
+  });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
   // A body without its key is not one that removes it.
-  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: 'null' });
+  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', {
+    body: 'null',
+  });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
   expect(of('setDeepseekKey')).toHaveLength(1);
   // The key is not audited.
@@ -220,7 +284,13 @@ test('refresh and the DeepSeek key', async () => {
 
   // Older node without deepseekKeyStatus degrades gracefully to { saved: false }.
   const old = await withHub((action, p) =>
-    action === 'deepseekKeyStatus' ? { ok: false, code: 'bad_params', error: 'unknown action "deepseekKeyStatus"' } : answers(action, p),
+    action === 'deepseekKeyStatus'
+      ? {
+          ok: false,
+          code: 'bad_params',
+          error: 'unknown action "deepseekKeyStatus"',
+        }
+      : answers(action, p),
   );
   const oldRes = await old.request('GET', '/api/m/box/p/usage/deepseek-key');
   expect([oldRes.status, await oldRes.json()]).toEqual([200, { saved: false }]);
@@ -259,7 +329,12 @@ test('withdrawal retries a live session unpriced, then the same table is renegot
     const inFlight = fetch();
     await entered.promise;
     await enablePricing(false);
-    expect(await inFlight).toMatchObject({ priced: false, cost: 0, input: 10, output: 40 });
+    expect(await inFlight).toMatchObject({
+      priced: false,
+      cost: 0,
+      input: 10,
+      output: 40,
+    });
     expect(reads[1]).toMatchObject({ pricingDisabled: true });
     expect(reads[1]!.pricingRevision).toBeUndefined();
     expect(withdrawn).toContain(reads[0]!.pricingBinding);
@@ -316,7 +391,13 @@ test('a session’s numbers', async () => {
     priced: true,
   });
   expect(of('session')).toEqual([
-    { kind: 'codex', session: SESSION, prices: { 'gpt-6.1-sol': { inputMax: null, input: 3, cached: 0.3, output: 20 } } },
+    {
+      kind: 'codex',
+      session: SESSION,
+      prices: {
+        'gpt-6.1-sol': { inputMax: null, input: 3, cached: 0.3, output: 20 },
+      },
+    },
   ]);
 });
 
@@ -360,7 +441,12 @@ test('a session’s params', async () => {
     { kind: 'agy', session: SESSION },
     { kind: 'opencode', session: 'ses_test1234' },
     { kind: 'grok', session: '', cwd: '/work/repo', pid: 42 },
-    { kind: 'codex', session: '', cwd: '/work/repo', codexHomes: ['/srv/codex-alt'] },
+    {
+      kind: 'codex',
+      session: '',
+      cwd: '/work/repo',
+      codexHomes: ['/srv/codex-alt'],
+    },
   ]);
 });
 
@@ -457,7 +543,10 @@ test('session cache key is injective across codexHomes and prices', async () => 
 // (usage.antigravityCli off): that machine, in the next forced poll, once.
 test('a read with agy is asked of one machine, once', async () => {
   let now = 1_800_000_000_000;
-  const { request, of } = await withHub(answers, { now: () => now, useEventDriven: true });
+  const { request, of } = await withHub(answers, {
+    now: () => now,
+    useEventDriven: true,
+  });
   await waitFor('startup poll', () => of('limits').length >= 2);
   now += 60_000;
   const res = await request('POST', '/api/m/box/p/usage/agy-read');
@@ -478,7 +567,10 @@ test('a read with agy is asked of one machine, once', async () => {
 
 test('event-driven hub scheduler omits claudeKeychain at startup and enables it on manual refresh', async () => {
   let now = 1_800_000_000_000;
-  const { request, of } = await withHub(answers, { now: () => now, useEventDriven: true });
+  const { request, of } = await withHub(answers, {
+    now: () => now,
+    useEventDriven: true,
+  });
   await waitFor('startup poll without tickMs', () => of('limits').length >= 2);
   expect(
     of('limits')
@@ -516,24 +608,40 @@ test('a price version crosses the agent protocol only on a miss and separates se
       if (action === 'session') {
         if (misses++ === 0) {
           held = '';
-          return { ok: false, code: 'pricing_missing', error: 'session replaced' };
+          return {
+            ok: false,
+            code: 'pricing_missing',
+            error: 'session replaced',
+          };
         }
         if (p.pricingRevision !== held) return { ok: false, code: 'bad_params', error: 'wrong revision' };
-        return { ok: true, plugin: { ...usageOf().plugin, priceVersion: selected.version } };
+        return {
+          ok: true,
+          plugin: { ...usageOf().plugin, priceVersion: selected.version },
+        };
       }
       return answers(action, p);
     },
     { pricing },
   );
   const read = async (id: string) => (await session(request, 'codex', id)).json();
-  expect(await read(SESSION)).toMatchObject({ priceVersion: selected.version, cost: 0.5, priced: true });
+  expect(await read(SESSION)).toMatchObject({
+    priceVersion: selected.version,
+    cost: 0.5,
+    priced: true,
+  });
   expect(of('pricing').filter((p) => p.providers)).toHaveLength(2);
-  expect(await read(SESSION.slice(0, -1) + 'a')).toMatchObject({ priceVersion: selected.version });
+  expect(await read(SESSION.slice(0, -1) + 'a')).toMatchObject({
+    priceVersion: selected.version,
+  });
   expect(of('pricing').filter((p) => p.providers)).toHaveLength(2);
   selected = price(14);
   pricing.state.selected = selected;
   pricing.notify();
-  expect(await read(SESSION)).toMatchObject({ priceVersion: selected.version, priced: true });
+  expect(await read(SESSION)).toMatchObject({
+    priceVersion: selected.version,
+    priced: true,
+  });
   expect(of('pricing').filter((p) => p.providers)).toHaveLength(3);
 });
 
@@ -541,7 +649,13 @@ test('disabled pricing passes pricingDisabled, keeps all token counts, omits pri
   const { price } = await import('../../../../backend/shared/testdata/pricing.ts');
 
   const selected = price();
-  const pricing = fakePricing({ enabled: false, selected, own: { 'gpt-6.1-sol': { inputMax: null, input: 3, cached: 0.3, output: 20 } } });
+  const pricing = fakePricing({
+    enabled: false,
+    selected,
+    own: {
+      'gpt-6.1-sol': { inputMax: null, input: 3, cached: 0.3, output: 20 },
+    },
+  });
   const { request, of } = await withHub(
     (action, p) => {
       if (action === 'cost') {
@@ -565,7 +679,16 @@ test('disabled pricing passes pricingDisabled, keeps all token counts, omits pri
                 priced: false,
               },
             ],
-            recent: [{ at: 1_800_000_000, provider: 'claude', tokens: 1370, requests: 2, cost: 0, priced: false }],
+            recent: [
+              {
+                at: 1_800_000_000,
+                provider: 'claude',
+                tokens: 1370,
+                requests: 2,
+                cost: 0,
+                priced: false,
+              },
+            ],
           },
         };
       }
@@ -591,7 +714,10 @@ test('disabled pricing passes pricingDisabled, keeps all token counts, omits pri
     { pricing },
   );
 
-  const snap = (await (await request('GET', '/api/p/usage')).json()) as { priceVersion?: string; priceRevision?: string };
+  const snap = (await (await request('GET', '/api/p/usage')).json()) as {
+    priceVersion?: string;
+    priceRevision?: string;
+  };
   expect(snap.priceVersion).toBeUndefined();
   expect(snap.priceRevision).toBeUndefined();
 
@@ -640,7 +766,10 @@ test('disabled pricing passes pricingDisabled, keeps all token counts, omits pri
   pricing.state.selected = undefined;
   pricing.state.own = undefined;
   pricing.notify();
-  const snapOn = (await (await request('GET', '/api/p/usage')).json()) as { priceVersion?: string; priceRevision?: string };
+  const snapOn = (await (await request('GET', '/api/p/usage')).json()) as {
+    priceVersion?: string;
+    priceRevision?: string;
+  };
   expect(snapOn.priceVersion).toMatch(/^[0-9a-f]{64}$/);
   expect(snapOn.priceRevision).toMatch(/^[0-9a-f]{64}$/);
   const costOn = (await (await request('GET', '/api/p/usage/cost?days=7')).json()) as { priceVersion?: string; priceRevision?: string };
@@ -668,11 +797,16 @@ test('a prefix collision counts once per node and model, even with multiple days
         },
   );
   const response = await request('GET', '/api/p/usage/cost?days=7');
-  expect(await response.json()).toMatchObject({ machines: { gpu: { prefixConflicts: 1 }, box: { prefixConflicts: 1 } } });
+  expect(await response.json()).toMatchObject({
+    machines: { gpu: { prefixConflicts: 1 }, box: { prefixConflicts: 1 } },
+  });
 });
 
 test('offline usage rejects both refresh routes and keeps reading spend from local logs', async () => {
-  const { request, of } = await withHub(answers, { offline: true, useEventDriven: true });
+  const { request, of } = await withHub(answers, {
+    offline: true,
+    useEventDriven: true,
+  });
   for (const path of ['/api/p/usage/refresh', '/api/m/box/p/usage/agy-read']) {
     const res = await request('POST', path);
     expect(res.status).toBe(400);

@@ -644,14 +644,14 @@ export function composeHub(o: ComposeOptions): Composed {
           const unpublished = publisher.close();
           let timer: ReturnType<typeof setTimeout> | undefined;
           const late = await Promise.race([
-            running.then(() => false),
+            // Maintenance ends its own thread, which a stalled disk can hold.
+            Promise.all([running, tidying]).then(() => false),
             new Promise<boolean>((r) => {
               timer = setTimeout(() => r(true), 15_000);
             }),
           ]);
           clearTimeout(timer);
-          if (late) logger('machines did not disconnect within 15s');
-          await tidying;
+          if (late) logger('machines or database maintenance did not stop within 15s');
           await watching;
           await unpublished;
           await hublink.close();

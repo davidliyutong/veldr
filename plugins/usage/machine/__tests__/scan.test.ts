@@ -7,6 +7,7 @@ import { lookupModelPriceEntry as modelPricing, pricingWith } from '../../../../
 // per host, the entries' JSON) and the ETag.
 import { afterAll, describe, expect, test } from 'bun:test';
 import {
+  chmodSync,
   readFileSync,
   renameSync,
   appendFileSync,
@@ -327,6 +328,27 @@ describe('the cache', () => {
     expect((await loadCache(e.base)).files.has(f)).toBe(false);
   });
 
+  test.skipIf(process.getuid?.() === 0)('the logs of a provider not looked through completely stay and count', async () => {
+    const { home, e, cost } = setup();
+    const whole = await cost();
+    const closed = join(home, '.claude/projects/-home-u-alpha');
+    const f = join(closed, 's1.jsonl');
+    chmodSync(closed, 0o000);
+    aged(e.base);
+    const rep = await cost();
+    chmodSync(closed, 0o700);
+    expect(rep.failed).toEqual(['claude:unreadable']);
+    expect(rowsBy(rep)).toEqual(rowsBy(whole));
+    expect((await loadCache(e.base)).files.has(f)).toBe(true);
+    // Looked through again, what is gone goes; a missing directory is no failure.
+    rmSync(join(home, '.claude'), { recursive: true });
+    aged(e.base);
+    const gone = await cost();
+    expect(gone.failed).toBeUndefined();
+    expect(gone.rows?.some((r) => r.provider === 'claude')).toBe(false);
+    expect((await loadCache(e.base)).files.has(f)).toBe(false);
+  });
+
   test('logs and records past the retention leave it', async () => {
     const home = tempHome();
     const e = { ...testEnv(home), now: () => Date.now() };
@@ -353,12 +375,13 @@ describe('the cache', () => {
     const { e, s } = setup();
     const ac = new AbortController();
     let checks = 0;
-    // The scan stops at its third look at its signal.
+    // The scan stops at its fourth look at its signal: one after its walks,
+    // then one before each log.
     const signal = new Proxy(ac.signal, {
       get(t, k) {
         if (k === 'throwIfAborted')
           return () => {
-            if (++checks > 2) throw new Error('cut short');
+            if (++checks > 3) throw new Error('cut short');
           };
         const v = Reflect.get(t, k, t);
         return typeof v === 'function' ? v.bind(t) : v;

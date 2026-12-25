@@ -1,7 +1,7 @@
 // Type contract for the search plugin's native Rust N-API addon
 // (`plugins/search/native/`).
 
-export const SEARCH_NATIVE_ABI_VERSION = 1;
+export const SEARCH_NATIVE_ABI_VERSION = 2;
 
 export type Span = [number, number];
 
@@ -19,10 +19,9 @@ export interface SearchFileMatches {
   matches: SearchMatch[];
 }
 
-export interface SearchResult {
+export interface NativeSearchResult {
   [member: string]: unknown;
   engine: string;
-  dir: string;
   files: SearchFileMatches[];
   matchCount: number;
   truncated?: boolean;
@@ -30,8 +29,15 @@ export interface SearchResult {
   skippedLongLines?: number;
 }
 
+export interface SearchResult extends NativeSearchResult {
+  /** The directory searched, absolute. */
+  dir: string;
+}
+
 export interface NativeSearchCancelToken {
   cancel(): void;
+  /** Gives up on a search that did not stop in time; what it found. */
+  expire(): NativeSearchResult;
   readonly isCancelled: boolean;
 }
 
@@ -55,7 +61,7 @@ export interface SearchNativeAddon {
   ping(): string;
   abiVersion(): number;
   SearchCancelToken: new () => NativeSearchCancelToken;
-  searchProject(options: NativeSearchOptions, cancel?: NativeSearchCancelToken): Promise<SearchResult>;
+  searchProject(options: NativeSearchOptions, token: NativeSearchCancelToken): Promise<NativeSearchResult>;
 }
 
 export function assertSearchNativeAddon(mod: unknown): SearchNativeAddon {

@@ -843,9 +843,9 @@ fn parseStructuredStartupError(alloc: std.mem.Allocator, stdout: []const u8, std
 /// Maps POSIX errno symbols to `classifySystemError` kinds matching `backend/shared/lib/syserr.ts`.
 pub fn classifyErrnoSymbol(sym: []const u8) []const u8 {
     if (std.mem.eql(u8, sym, "ENOSPC") or std.mem.eql(u8, sym, "EDQUOT")) return "no_space";
-    if (std.mem.eql(u8, sym, "EROFS")) return "read_only";
-    if (std.mem.eql(u8, sym, "EACCES") or std.mem.eql(u8, sym, "EPERM")) return "permission";
-    if (std.mem.eql(u8, sym, "EMFILE") or std.mem.eql(u8, sym, "ENFILE")) return "too_many_files";
+    if (std.mem.eql(u8, sym, "EROFS")) return "read_only_fs";
+    if (std.mem.eql(u8, sym, "EACCES") or std.mem.eql(u8, sym, "EPERM")) return "denied";
+    if (std.mem.eql(u8, sym, "EMFILE") or std.mem.eql(u8, sym, "ENFILE")) return "limit_exhausted";
     if (std.mem.eql(u8, sym, "ENOMEM")) return "no_memory";
     return "spawn_failed";
 }
@@ -1122,142 +1122,157 @@ pub fn discoverAndAttachHolders(alloc: std.mem.Allocator, pty_dir: []const u8, t
     return try out.toOwnedSlice(alloc);
 }
 
-/// Sends a cross-version empty `0x06 STOP` frame to `sock_path` without reading `HELLO`,
-/// waiting up to `timeout_ms` for the holder to close the socket (pruning ECONNREFUSED).
-pub fn stopHolderAt(sock_path: []const u8, timeout_ms: i64, expected_pid: ?i32, observed: ?sys.Stat) void {
-    var path_buf: [sys.PATH_MAX]u8 = undefined;
-    const path_z = sys.bufPrintZ(&path_buf, "{s}", .{sock_path}) catch return;
+/// A holder being told to end: sends the cross-version empty `0x06 STOP` as soon
+/// as the connection stands, without waiting for its `HELLO`, and is over once
+/// the holder closes it. Never blocks: driven by the caller's `poll()`.
+pub const Stopping = struct {
+    conn: *HolderConn,
+    state: enum { connecting, asked, over, failed } = .connecting,
 
-    var st: sys.Stat = undefined;
-    if (observed) |obs| {
-        st = obs;
-        if (!sys.sameOwnedSocket(path_z.ptr, &st)) return;
-    } else {
-        if (!sys.lstatPath(path_z.ptr, &st) or !sys.isSocketMode(st.mode)) return;
+    /// Takes over driving `conn`, which stays the caller's to destroy.
+    pub fn begin(conn: *HolderConn) Stopping {
+        var self: Stopping = .{ .conn = conn };
+        self.advance();
+        return self;
     }
 
-    var in_prog = false;
-    const fd = sys.connectUnixNonblock(sock_path, &in_prog) orelse {
-        const e = sys.getErrno();
-        if (expected_pid == null and e == sys.errInt(.CONNREFUSED)) {
-            _ = sys.removeRefusedSocket(path_z.ptr, &st);
-        }
-        return;
-    };
-    defer _ = c.close(fd);
+    pub fn active(self: *const Stopping) bool {
+        return self.state == .connecting or self.state == .asked;
+    }
 
-    const deadline = sys.nowMs() + timeout_ms;
-    if (in_prog) {
-        while (true) {
-            const now = sys.nowMs();
-            if (now >= deadline) return;
-            var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
-            const rc = c.poll(&pfd, 1, @intCast(@min(deadline - now, 250)));
-            if (rc < 0) {
-                if (sys.getErrno() == sys.errInt(.INTR)) continue;
-                return;
-            }
-            if (rc > 0) break;
-        }
-        var so_err: c_int = 0;
-        var len: c.socklen_t = @sizeOf(c_int);
-        if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &so_err, &len) != 0 or so_err != 0) {
-            if (expected_pid == null and so_err == sys.errInt(.CONNREFUSED)) {
-                _ = sys.removeRefusedSocket(path_z.ptr, &st);
-            }
+    pub fn events(self: *const Stopping) i16 {
+        if (self.state == .connecting) return c.POLL.OUT;
+        return if (self.conn.out.pending() > 0) c.POLL.IN | c.POLL.OUT else c.POLL.IN;
+    }
+
+    pub fn onReady(self: *Stopping, revents: i16) void {
+        const cn = self.conn;
+        if (self.state == .connecting) {
+            cn.finishConnect();
+            self.advance();
             return;
         }
-    }
-
-    if (!sys.sameOwnedSocket(path_z.ptr, &st)) return;
-    if (expected_pid) |want_pid| {
-        const cred = sys.peerCred(fd) orelse return;
-        if (cred.pid != want_pid or cred.uid != c.geteuid()) return;
-    }
-
-    const stop_frame = proto.encodeHeader(proto.MSG_STOP, 0);
-    var sent: usize = 0;
-    while (sent < stop_frame.len) {
-        const w = c.write(fd, stop_frame[sent..].ptr, stop_frame.len - sent);
-        if (w > 0) {
-            sent += @intCast(w);
-            continue;
+        if ((revents & c.POLL.OUT) != 0) cn.flushWrite();
+        if (cn.fd >= 0 and (revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0) {
+            // What the program still prints is of no use.
+            var discard_buf: [16384]u8 = undefined;
+            const n = c.read(cn.fd, &discard_buf, discard_buf.len);
+            const again = n < 0 and (sys.getErrno() == sys.errInt(.INTR) or sys.getErrno() == sys.errInt(.AGAIN));
+            if (n <= 0 and !again) cn.closeFd();
         }
-        if (w < 0 and sys.getErrno() == sys.errInt(.INTR)) continue;
-        break;
+        if (cn.phase == .closed) self.state = .over;
     }
 
-    // Drain until close or deadline.
-    var discard_buf: [2048]u8 = undefined;
-    while (true) {
-        const now = sys.nowMs();
-        if (now >= deadline) break;
-        var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
-        const rc = c.poll(&pfd, 1, @intCast(@min(deadline - now, 250)));
-        if (rc < 0) {
-            if (sys.getErrno() == sys.errInt(.INTR)) continue;
-            break;
-        }
-        if (rc == 0) continue;
-        const n = c.read(fd, &discard_buf, discard_buf.len);
-        if (n <= 0) {
-            if (n < 0 and (sys.getErrno() == sys.errInt(.INTR) or sys.getErrno() == sys.errInt(.AGAIN))) continue;
-            break;
+    fn advance(self: *Stopping) void {
+        const cn = self.conn;
+        switch (cn.phase) {
+            .connecting => {},
+            .await_hello => {
+                // Only a holder that said hello is known for one without looking.
+                const same = if (cn.observed_stat) |*obs| sys.sameOwnedSocket(cn.sock_path.ptr, obs) else true;
+                self.state = if (same and cn.sendStop()) .asked else .failed;
+            },
+            .ready => self.state = if (cn.sendStop()) .asked else .failed,
+            .closed => {
+                const gone = cn.connect_errno == sys.errInt(.CONNREFUSED) or cn.connect_errno == sys.errInt(.NOENT);
+                self.state = if (gone) .over else .failed;
+            },
         }
     }
-}
+};
 
-/// Stops an already-connected `HolderConn` synchronously (bounded by `STOP_CLOSE_TIMEOUT_MS`).
-pub fn stopConnSync(conn: *HolderConn, timeout_ms: i64) void {
-    if (conn.fd < 0 or conn.phase == .closed) return;
-    _ = conn.sendStop();
+/// Drives all of `stops` side by side for up to `timeout_ms`; returns how many
+/// holders were not seen to end.
+fn waitStops(alloc: std.mem.Allocator, stops: []Stopping, timeout_ms: i64) usize {
     const deadline = sys.nowMs() + timeout_ms;
-    var discard_buf: [2048]u8 = undefined;
-    while (conn.fd >= 0) {
-        const now = sys.nowMs();
-        if (now >= deadline) break;
-        var ev: i16 = c.POLL.IN;
-        if (conn.out.pending() > 0) ev |= c.POLL.OUT;
-        var pfd = [1]c.pollfd{.{ .fd = conn.fd, .events = ev, .revents = 0 }};
-        const rc = c.poll(&pfd, 1, @intCast(@min(deadline - now, 200)));
-        if (rc < 0) {
-            if (sys.getErrno() == sys.errInt(.INTR)) continue;
-            break;
-        }
-        if (rc == 0) continue;
-        if ((pfd[0].revents & c.POLL.OUT) != 0) conn.flushWrite();
-        if (conn.fd < 0) break;
-        if ((pfd[0].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0) {
-            const n = c.read(conn.fd, &discard_buf, discard_buf.len);
-            if (n <= 0) {
-                if (n < 0 and (sys.getErrno() == sys.errInt(.INTR) or sys.getErrno() == sys.errInt(.AGAIN))) continue;
-                break;
+    if (alloc.alloc(c.pollfd, stops.len)) |pfds| {
+        defer alloc.free(pfds);
+        while (true) {
+            var waiting = false;
+            for (stops, pfds) |*s, *pfd| {
+                waiting = waiting or s.active();
+                // poll() ignores a negative descriptor.
+                pfd.* = .{ .fd = if (s.active()) s.conn.fd else -1, .events = s.events(), .revents = 0 };
+            }
+            const now = sys.nowMs();
+            if (!waiting or now >= deadline) break;
+            const rc = c.poll(pfds.ptr, @intCast(pfds.len), @intCast(deadline - now));
+            if (rc < 0 and sys.getErrno() != sys.errInt(.INTR)) break;
+            if (rc <= 0) continue;
+            for (stops, pfds) |*s, pfd| {
+                if (pfd.revents != 0) s.onReady(pfd.revents);
             }
         }
+    } else |_| {}
+    var survivors: usize = 0;
+    for (stops) |*s| {
+        if (s.state != .over) survivors += 1;
+        s.conn.closeFd();
     }
-    conn.closeFd();
+    return survivors;
 }
 
-/// Stops all live connections and any orphan holders in `dirs`, cleaning `.exitres`.
-pub fn stopHoldersAndOrphans(alloc: std.mem.Allocator, conns: []*HolderConn, dirs: []const []const u8) void {
+/// Stops the holder listening on `sock_path`, waiting for it; `expected_pid`
+/// refuses any other process that took the path over.
+pub fn stopHolderAt(alloc: std.mem.Allocator, sock_path: []const u8, timeout_ms: i64, expected_pid: i32) void {
+    const conn = HolderConn.connect(alloc, sock_path, expected_pid, false, timeout_ms) catch return;
+    defer conn.destroy();
+    _ = stopConnsSync(alloc, &.{conn}, timeout_ms);
+}
+
+/// Stops connected holders together; closes the connections and returns how
+/// many holders were not seen to end in time.
+pub fn stopConnsSync(alloc: std.mem.Allocator, conns: []const *HolderConn, timeout_ms: i64) usize {
+    const stops = alloc.alloc(Stopping, conns.len) catch return conns.len;
+    defer alloc.free(stops);
+    for (stops, conns) |*s, conn| s.* = .begin(conn);
+    return waitStops(alloc, stops, timeout_ms);
+}
+
+/// Stops the holders of `conns` and every other one listening in `dirs`, all at
+/// once, and cleans up `.exitres`. Returns how many were not seen to end.
+pub fn stopHoldersAndOrphans(alloc: std.mem.Allocator, conns: []const *HolderConn, dirs: []const []const u8) usize {
+    var all: std.ArrayList(*HolderConn) = .empty;
+    defer all.deinit(alloc);
+    var held: std.StringHashMapUnmanaged(void) = .empty;
+    defer held.deinit(alloc);
+    var missed: usize = 0;
     for (conns) |conn| {
-        _ = conn.sendStop();
+        // One without a connection is found by its socket below.
+        if (conn.phase == .closed) continue;
+        all.append(alloc, conn) catch {
+            missed += 1;
+            continue;
+        };
+        held.put(alloc, conn.sock_path, {}) catch {};
     }
-    for (conns) |conn| {
-        stopConnSync(conn, STOP_CLOSE_TIMEOUT_MS);
-    }
-    var empty: std.StringHashMapUnmanaged(void) = .empty;
+    const orphans_from = all.items.len;
+    defer for (all.items[orphans_from..]) |conn| conn.destroy();
     for (dirs) |dir| {
-        const socks = listHolderSockets(alloc, dir) catch continue;
+        const socks = listHolderSockets(alloc, dir) catch {
+            missed += 1;
+            continue;
+        };
         defer {
             for (socks) |*s| s.deinit(alloc);
             alloc.free(socks);
         }
         for (socks) |s| {
-            stopHolderAt(s.sock_path, STOP_CLOSE_TIMEOUT_MS, null, null);
+            if (held.contains(s.sock_path)) continue;
+            const conn = HolderConn.connect(alloc, s.sock_path, null, true, STOP_CLOSE_TIMEOUT_MS) catch {
+                missed += 1;
+                continue;
+            };
+            all.append(alloc, conn) catch {
+                conn.destroy();
+                missed += 1;
+            };
         }
-        removeOrphanExitReservations(dir, &empty);
     }
+    missed += stopConnsSync(alloc, all.items, STOP_CLOSE_TIMEOUT_MS);
+    var empty: std.StringHashMapUnmanaged(void) = .empty;
+    for (dirs) |dir| removeOrphanExitReservations(dir, &empty);
+    return missed;
 }
 
 /// Ends `machine.exec` holders older than `stale_ms` and removes stale exit records.
@@ -1267,6 +1282,11 @@ pub fn pruneExecDir(alloc: std.mem.Allocator, exec_dir: []const u8, stale_ms: i6
         for (socks) |*s| s.deinit(alloc);
         alloc.free(socks);
     }
+    var stale: std.ArrayList(*HolderConn) = .empty;
+    defer {
+        for (stale.items) |conn| conn.destroy();
+        stale.deinit(alloc);
+    }
     const now_wall = sys.wallMs();
     for (socks) |s| {
         var path_buf: [sys.PATH_MAX]u8 = undefined;
@@ -1274,8 +1294,10 @@ pub fn pruneExecDir(alloc: std.mem.Allocator, exec_dir: []const u8, stale_ms: i6
         var st: sys.Stat = undefined;
         if (!sys.lstatPath(z.ptr, &st) or !sys.isSocketMode(st.mode)) continue;
         if (now_wall - sys.statMtimeMs(&st) <= stale_ms) continue;
-        stopHolderAt(s.sock_path, STOP_CLOSE_TIMEOUT_MS, null, st);
+        const conn = HolderConn.connect(alloc, s.sock_path, null, true, STOP_CLOSE_TIMEOUT_MS) catch continue;
+        stale.append(alloc, conn) catch conn.destroy();
     }
+    _ = stopConnsSync(alloc, stale.items, STOP_CLOSE_TIMEOUT_MS);
     removeExitRecords(exec_dir, stale_ms, null, null, null);
 }
 

@@ -109,14 +109,18 @@ describe('termcore units', () => {
       pid: 4242,
       startToken: 'tok',
       socketId: '1/999/3',
+      standalone: true,
       hostedHere: false,
     };
-    // No termcore.meta -> Generation-2 in-node TS InternalCoreServer.
-    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
+    // A hello without the daemon's mark -> Generation-2 in-node TS InternalCoreServer.
+    expect(await ic.inspectRunning({ ...adopted, standalone: false })).toBe('legacy-ts');
 
-    // Wrong socket inode or wrong PID -> legacy-ts.
+    // No termcore.meta: still a daemon of its own.
+    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
+
+    // Wrong socket inode or wrong PID -> mismatch-standalone.
     writeFileSync(ic.metaPath, JSON.stringify({ pid: 4242, version: 'internal-2.0.0', digest: '', holder_digest: '', socket_ino: '111' }));
-    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
+    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
 
     // Matching PID & inode, different version -> mismatch-standalone.
     writeFileSync(ic.metaPath, JSON.stringify({ pid: 4242, version: 'internal-1.0.0', digest: '', holder_digest: '', socket_ino: '999' }));
@@ -138,7 +142,7 @@ describe('termcore units', () => {
     );
     expect(await ic.inspectRunning(adopted)).toBe('match');
 
-    // Mismatched socket_dev or core_id -> legacy-ts.
+    // Mismatched socket_dev or core_id -> mismatch-standalone.
     writeFileSync(
       ic.metaPath,
       JSON.stringify({
@@ -151,7 +155,7 @@ describe('termcore units', () => {
         socket_ino: '999',
       }),
     );
-    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
+    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
     writeFileSync(
       ic.metaPath,
       JSON.stringify({
@@ -164,7 +168,7 @@ describe('termcore units', () => {
         socket_ino: '999',
       }),
     );
-    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
+    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
 
     // Live hello version mismatch -> mismatch-standalone.
     writeFileSync(
@@ -213,7 +217,7 @@ describe('termcore units', () => {
     rmSync(ic.metaPath, { force: true });
     symlinkSync(realMeta, ic.metaPath);
     expect(ic.readMeta()).toBeNull();
-    expect(await ic.inspectRunning(adopted)).toBe('legacy-ts');
+    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
   });
 });
 
@@ -872,7 +876,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     liveViewer.conn.close();
 
     // Detach closes termcore without ending shell; pty-holders force internal core on next start.
-    await tc.close();
+    await tc.handOver(true);
     expect(tc.internal.running).toBe(false);
     expect(() => process.kill(shellPid, 0)).not.toThrow();
     expect(await tc.choose('herdr-core')).toEqual({ kind: 'internal', running: false });
@@ -936,6 +940,63 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
       5000,
       'the shell to end',
     );
+  }, 40_000);
+
+  test('a daemon runs for the nodes that own it, whoever else is connected, and ends without them', async () => {
+    const dirs = nextDirs('ow');
+    const node = () => {
+      const tc = new TerminalCore('test', dirs, { ptyHolderBin: holderBin, termcoreBin: coreBin });
+      cleanupTcs.push(tc);
+      (tc.internal as unknown as { o: { daemonArgs: string[] } }).o.daemonArgs = ['--owner-grace-ms', '600'];
+      return tc;
+    };
+    const past = 1500;
+    const first = node();
+    await callServeHC(first, { op: Op.HC, action: 'ensure' });
+    const pid = first.internal.pid!;
+    const viewer = await dialCore(first.socket);
+    const shellPid = (await viewer.conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home })).pid!;
+
+    // A node whose event loop stands still keeps its hold.
+    Bun.sleepSync(past);
+    // Two nodes own it while one follows the other.
+    const second = node();
+    await second.adopt();
+    expect(second.internal.pid).toBe(pid);
+    first.release();
+    await Bun.sleep(past);
+    expect(viewer.conn.err).toBeNull();
+
+    // A connection lost under a daemon that runs on is made again.
+    (second.internal as unknown as { ownership: { conn: Conn } }).ownership.conn.close();
+    await waitFor(() => second.internal.pid === pid, 5000, 'the node to own its daemon again');
+    await Bun.sleep(past);
+    expect(viewer.conn.err).toBeNull();
+
+    // As when the node is killed: the viewer does not keep it running.
+    second.release();
+    await waitFor(() => !existsSync(second.socket), 5000, 'the daemon to end');
+    expect(() => process.kill(shellPid, 0)).not.toThrow();
+    viewer.conn.close();
+
+    // A node that comes back only then (after a sleep) starts it again.
+    const revived = await callServeHC(second, { op: Op.HC, action: 'ensure' });
+    expect([revived.ok, revived.hc_action]).toEqual([true, 'start']);
+    const again = await dialCore(second.socket);
+    try {
+      const list = await again.conn.call<{ terminals: Terminal[] }>('terminal.list');
+      expect(list.terminals.some((t) => t.pid === shellPid && t.state === 'live')).toBe(true);
+    } finally {
+      again.conn.close();
+    }
+
+    // Without termcore.meta it is still known for a daemon: replaced, then stopped.
+    rmSync(second.internal.metaPath);
+    const replaced = await callServeHC(second, { op: Op.HC, action: 'ensure' });
+    expect([replaced.ok, replaced.hc_action]).toEqual([true, 'restart']);
+    rmSync(second.internal.metaPath);
+    expect(await second.stop()).toBe(true);
+    expect(() => process.kill(shellPid, 0)).toThrow();
   }, 40_000);
 
   test('7. a run directory that is a link or not the user’s: no core starts or stops in it', async () => {

@@ -159,6 +159,7 @@ export class DesktopRtc {
       active.add(peer);
       onHandle?.(peer);
       peer.onClose(end);
+      peer.onError((err) => console.warn(`cloud rtc (${hubId}, ${err.code}): ${err.message}`));
       signal.addEventListener('abort', cancel, { once: true });
       signal.throwIfAborted();
 

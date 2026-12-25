@@ -52,6 +52,7 @@ import {
   type Staged,
 } from '../../../backend/machine/artifacts.ts';
 import { carriedFile, type Carried } from '../../../backend/machine/exefile.ts';
+import { cleanStart, runtimeArgv, type ExternalRuntimeKind } from '../shared/runtimecommand.ts';
 
 /** Environment variable naming an explicit external Node/Bun executable override. */
 export const JS_RUNTIME_ENV = brandEnv('JS_RUNTIME');
@@ -83,8 +84,6 @@ const MAX_CHAT_HOST_BUNDLE_BYTES = 32 << 20;
 /** Default bounded timeout for `node --version` / `bun --version` probe. */
 export const DEFAULT_PROBE_TIMEOUT_MS = 3000;
 
-export type ExternalRuntimeKind = 'node' | 'bun';
-
 export interface ProbedRuntime {
   readonly kind: ExternalRuntimeKind;
   readonly bin: string;
@@ -110,6 +109,8 @@ export interface ProbeJsRuntimeOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly logger?: Logger;
+  /** Executables to leave out: a host did not start with them lately. */
+  readonly avoid?: (bin: string) => boolean;
   /** Injectable executable check (tests). */
   readonly isExec?: (path: string) => Promise<boolean>;
   /** Injectable directory listing (tests). */
@@ -346,19 +347,21 @@ export function execRuntimeVersion(
 }
 
 /** Verifies `bin` can load `node:sqlite` (`DatabaseSync`) and
- * `node:worker_threads` (`Worker`) without flags (rejecting `--without-sqlite`
- * builds and older runtimes). */
+ * `node:worker_threads` (`Worker`) when started as the host is (rejecting
+ * `--without-sqlite` builds and a bun that lacks runtimeArgv's options). */
 export function execRuntimeCapabilities(
+  kind: ExternalRuntimeKind,
   bin: string,
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
   signal?: AbortSignal,
   envOpts?: { readonly home?: string; readonly env?: Readonly<Record<string, string | undefined>> },
 ): Promise<boolean> {
   if (!bin || !posix.isAbsolute(bin) || bin.includes('\0')) return Promise.resolve(false);
+  const [file, ...args] = runtimeArgv(kind, bin, '-e', CAPABILITY_CHECK_CODE);
   return new Promise((resolve) => {
     const child = execFile(
-      bin,
-      ['-e', CAPABILITY_CHECK_CODE],
+      file!,
+      args,
       {
         encoding: 'utf8',
         timeout: timeoutMs,
@@ -403,8 +406,6 @@ export async function probeJsRuntime(opts: ProbeJsRuntimeOptions = {}): Promise<
   const timeoutMs = opts.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const envOpts = { home: opts.home, env: opts.env };
   const execVersion: ExecVersionProbe = opts.execVersion ?? ((bin, sig) => execRuntimeVersion(bin, timeoutMs, sig, envOpts));
-  const execCapabilities: ExecCapabilityProbe =
-    opts.execCapabilities ?? (opts.execVersion ? async () => true : (bin, sig) => execRuntimeCapabilities(bin, timeoutMs, sig, envOpts));
   const candidates = await candidateRuntimePaths({
     env: opts.env,
     home: opts.home,
@@ -413,7 +414,7 @@ export async function probeJsRuntime(opts: ProbeJsRuntimeOptions = {}): Promise<
 
   for (const cand of candidates) {
     opts.signal?.throwIfAborted();
-    if (!(await isExec(cand.bin))) continue;
+    if (opts.avoid?.(cand.bin) || !(await isExec(cand.bin))) continue;
     const stdout = await execVersion(cand.bin, opts.signal).catch(() => null);
     if (!stdout) {
       if (cand.source === 'env') opts.logger?.(`chat: ${JS_RUNTIME_ENV}=${cand.bin} failed version probe`);
@@ -428,7 +429,13 @@ export async function probeJsRuntime(opts: ProbeJsRuntimeOptions = {}): Promise<
       }
       continue;
     }
-    const capable = await execCapabilities(cand.bin, opts.signal).catch(() => false);
+    const capable = await (
+      opts.execCapabilities
+        ? opts.execCapabilities(cand.bin, opts.signal)
+        : opts.execVersion
+          ? Promise.resolve(true)
+          : execRuntimeCapabilities(matched.kind, cand.bin, timeoutMs, opts.signal, envOpts)
+    ).catch(() => false);
     if (!capable) {
       if (cand.source === 'env') {
         opts.logger?.(`chat: ${JS_RUNTIME_ENV}=${cand.bin} lacks required node:sqlite or node:worker_threads support`);
@@ -530,7 +537,7 @@ export class JsRuntimeStore {
         if (!out) throw new Error(`managed js-runtime ${this.pin.version} failed to execute --version`);
         const parsed = classifyVersionOutput('auto', out);
         if (!parsed) throw new Error(`managed js-runtime ${this.pin.version} reported unsupported version: ${out.trim()}`);
-        const capable = await execRuntimeCapabilities(bin, 10_000, signal);
+        const capable = await execRuntimeCapabilities(parsed.kind, bin, 10_000, signal);
         if (!capable) throw new Error(`managed js-runtime ${this.pin.version} lacks required node:sqlite or node:worker_threads support`);
       });
   }
@@ -783,6 +790,8 @@ export type ResolvedChatHostLaunch =
   | {
       readonly tier: 3;
       readonly runtime: { readonly kind: 'builtin' };
+      /** no_runtime: a managed runtime would have been used. */
+      readonly why: 'no_bundle' | 'no_runtime' | 'runtime_failed';
       readonly argv: string[];
     };
 
@@ -804,6 +813,8 @@ export interface ResolveLaunchOptions {
   readonly managedPin?: JsRuntimeWirePin | null;
   /** Injectable verifyExecutable for Tier 2 store (tests). */
   readonly verifyExecutable?: (bin: string, signal?: AbortSignal) => Promise<void>;
+  /** Runtimes a host did not start with lately. */
+  readonly avoid?: (bin: string) => boolean;
 }
 
 /** Resolves the chat-host command across the 3 tiers:
@@ -811,9 +822,10 @@ export interface ResolveLaunchOptions {
  *   - Tier 2: Verified managed `js-runtime` in `<base>/deps/js-runtime/<version>/` + `<hostDir>/chat-host.mjs`
  *   - Tier 3: Transitional fallback to built-in `<slug> chat-host`. */
 export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<ResolvedChatHostLaunch> {
-  const builtin = (): ResolvedChatHostLaunch => ({
+  const builtin = (why: 'no_bundle' | 'no_runtime' | 'runtime_failed'): ResolvedChatHostLaunch => ({
     tier: 3,
     runtime: { kind: 'builtin' },
+    why,
     argv: [...o.builtinCommand(), 'chat-host', '--base', o.base, '--run', o.run],
   });
 
@@ -822,20 +834,22 @@ export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<Re
     bundle = await (o.stageBundle ? o.stageBundle() : stageChatHostBundle(o.host, { env: o.env }));
   } catch (e) {
     o.logger(`chat: staging chat-host.mjs failed (${(e as Error).message}); falling back to built-in chat-host`);
-    return builtin();
+    return builtin('no_bundle');
   }
-  if (!bundle) return builtin();
+  if (!bundle) return builtin('no_bundle');
+  const script = bundle;
+  const external = (kind: ExternalRuntimeKind, bin: string) => cleanStart(runtimeArgv(kind, bin, script, '--base', o.base, '--run', o.run));
 
   // Tier 1: Probe existing remote node (>=22.13.0) / bun (>=1.4.0).
   const probed = await (o.probeRuntime
     ? o.probeRuntime(o.signal)
-    : probeJsRuntime({ env: o.env, home: o.home, signal: o.signal, logger: o.logger }));
-  if (probed) {
+    : probeJsRuntime({ env: o.env, home: o.home, signal: o.signal, logger: o.logger, avoid: o.avoid }));
+  if (probed && !o.avoid?.(probed.bin)) {
     return {
       tier: 1,
       runtime: probed,
       bundle,
-      argv: [probed.bin, bundle, '--base', o.base, '--run', o.run],
+      argv: external(probed.kind, probed.bin),
     };
   }
 
@@ -843,16 +857,17 @@ export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<Re
   const pin = o.managedPin !== undefined ? o.managedPin : ((await readActiveJsRuntimePin(o.base)) ?? defaultJsRuntimePin());
   if (pin) {
     const store = new JsRuntimeStore({ base: o.base, logger: o.logger, pin, verifyExecutable: o.verifyExecutable });
+    if (o.avoid?.(store.bin)) return builtin('runtime_failed');
     if (await store.installed()) {
       return {
         tier: 2,
         runtime: { kind: 'managed', bin: store.bin, version: pin.version },
         bundle,
-        argv: [store.bin, bundle, '--base', o.base, '--run', o.run],
+        argv: external(inferKindFromPath(pin.entry) === 'node' ? 'node' : 'bun', store.bin),
       };
     }
   }
 
   // Tier 3: Transitional fallback to built-in `<slug> chat-host`.
-  return builtin();
+  return builtin('no_runtime');
 }

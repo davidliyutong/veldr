@@ -160,12 +160,15 @@ updates:
       # @vscode/vsce fails VSIX packaging if @types/vscode exceeds engines.vscode (^1.90.0).
       - dependency-name: "@types/vscode"
 
-  # Rust core native N-API addon workspace (native/rust/Cargo.toml + Cargo.lock).
+  # Rust core native N-API addon workspace and the plugins' own native crates
+  # (each with its Cargo.toml + Cargo.lock).
   # Crate updates require refreshing licenses/native-rust/ and THIRD_PARTY_NOTICES.md
   # (`native/scripts/rust-notices.sh && scripts/notices.sh`); keep `rust-version`
   # aligned with RUST_VERSION in native/scripts/toolchains.env.
   - package-ecosystem: "cargo"
-    directory: "/native/rust"
+    directories:
+      - "/native/rust"
+      - "/plugins/*/native"
     target-branch: "dev"
     schedule:
       interval: "monthly"

@@ -38,6 +38,10 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
     return writeLine(st, { ok: true, hc: await core.status(signal, pref, h.hc_inventory === true) } satisfies Reply);
   return core.serialized(async () => {
     signal.throwIfAborted();
+    if (core.handedOver && (h.action === 'ensure' || h.action === 'start' || h.action === 'restart'))
+      return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, 'another node serves this instance now'), {
+        hc_installed: false,
+      });
     switch (h.action) {
       case 'ensure':
         return ensure(conn, h, core, signal, failed);

@@ -158,6 +158,114 @@ pub fn escapeIntoBuf(dst: []u8, src: []const u8) []const u8 {
     return dst[0..out];
 }
 
+/// Parses JSON as leniently as the JavaScript clients that wrote it do: a
+/// string cut inside a surrogate pair stringifies to a lone `\\udXXX`, which
+/// std.json refuses (as it does invalid UTF-8) but `JSON.parse` takes. Those
+/// become U+FFFD here; of a duplicate key the last value counts. Nesting past
+/// `MAX_DEPTH` is refused, as what walks the values uses the thread's stack.
+pub fn parse(alloc: std.mem.Allocator, raw: []const u8) !std.json.Parsed(std.json.Value) {
+    if (tooDeep(raw)) return error.TooDeep;
+    const opts: std.json.ParseOptions = .{ .duplicate_field_behavior = .use_last };
+    return std.json.parseFromSlice(std.json.Value, alloc, raw, opts) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        const text = (try replaceIllFormed(alloc, raw)) orelse return err;
+        defer alloc.free(text);
+        return std.json.parseFromSlice(std.json.Value, alloc, text, opts);
+    };
+}
+
+pub const MAX_DEPTH = 512;
+
+fn tooDeep(raw: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        switch (raw[i]) {
+            '"' => in_string = !in_string,
+            '\\' => if (in_string) {
+                i += 1;
+            },
+            '[', '{' => if (!in_string) {
+                depth += 1;
+                if (depth > MAX_DEPTH) return true;
+            },
+            ']', '}' => if (!in_string) {
+                depth -|= 1;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// The text of `key`'s value in the object `raw`, whatever its other values
+/// hold: how a request that `parse` refuses is still answered.
+pub fn rawMember(alloc: std.mem.Allocator, raw: []const u8, key: []const u8) ?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, raw);
+    defer scanner.deinit();
+    if ((scanner.next() catch return null) != .object_begin) return null;
+    while (true) {
+        const found = switch (scanner.next() catch return null) {
+            .string => |s| std.mem.eql(u8, s, key),
+            // A key with escapes comes in parts; none asked for has any.
+            .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => blk: {
+                while ((scanner.next() catch return null) != .string) {}
+                break :blk false;
+            },
+            else => return null,
+        };
+        // Consumes the colon and the space before the value.
+        _ = scanner.peekNextTokenType() catch return null;
+        const from = scanner.cursor;
+        scanner.skipValue() catch return null;
+        if (found) return raw[from..scanner.cursor];
+    }
+}
+
+fn escapedUnit(raw: []const u8, at: usize) ?u16 {
+    if (at + 6 > raw.len or raw[at] != '\\' or raw[at + 1] != 'u') return null;
+    return std.fmt.parseInt(u16, raw[at + 2 .. at + 6], 16) catch null;
+}
+
+/// `raw` with lone surrogate escapes and invalid UTF-8 replaced; null when it has none.
+fn replaceIllFormed(alloc: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var replaced = false;
+    var i: usize = 0;
+    while (i < raw.len) {
+        var take: usize = 1;
+        var ok = true;
+        if (raw[i] == '\\') {
+            if (escapedUnit(raw, i)) |unit| {
+                take = 6;
+                if (std.unicode.utf16IsHighSurrogate(unit)) {
+                    const low = escapedUnit(raw, i + 6);
+                    ok = low != null and std.unicode.utf16IsLowSurrogate(low.?);
+                    if (ok) take = 12;
+                } else ok = !std.unicode.utf16IsLowSurrogate(unit);
+            } else if (i + 1 < raw.len and raw[i + 1] < 0x80) take = 2;
+        } else if (raw[i] >= 0x80) {
+            const len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
+            ok = len > 0 and i + len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + len]);
+            if (ok) take = len;
+        }
+        if (ok) {
+            try out.appendSlice(alloc, raw[i .. i + take]);
+        } else {
+            replaced = true;
+            try out.appendSlice(alloc, "\u{fffd}");
+        }
+        i += take;
+    }
+    if (!replaced) {
+        out.deinit(alloc);
+        return null;
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
 pub fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
@@ -295,6 +403,49 @@ test "Writer produces valid JSON with escaping" {
         "{\"msg\":\"hi \\\"there\\\"\\n\\u0001\\\\\",\"nums\":[-5,18446744073709551615,true,null]}",
         w.items(),
     );
+}
+
+test "parse takes what JSON.parse takes: lone surrogates, invalid UTF-8, duplicate keys" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { raw: []const u8, want: []const u8 }{
+        .{ .raw = "{\"v\":\"a\\ud83d\"}", .want = "a\u{fffd}" },
+        .{ .raw = "{\"v\":\"\\ude00\\ud83d\\n\"}", .want = "\u{fffd}\u{fffd}\n" },
+        .{ .raw = "{\"v\":\"\\ud83d\\ud83d\\ude00\"}", .want = "\u{fffd}\u{1f600}" },
+        .{ .raw = "{\"v\":\"\\\\ud83d \\ud83d\"}", .want = "\\ud83d \u{fffd}" },
+        .{ .raw = "{\"v\":\"\xff\u{e9}\xf0\x9f\"}", .want = "\u{fffd}\u{e9}\u{fffd}\u{fffd}" },
+        .{ .raw = "{\"v\":\"first\",\"v\":\"last\"}", .want = "last" },
+    };
+    for (cases) |tc| {
+        var p = try parse(a, tc.raw);
+        defer p.deinit();
+        try std.testing.expectEqualStrings(tc.want, getString(p.value.object, "v").?);
+    }
+    for ([_][]const u8{ "{\"v\":\"\\ud83d\"", "{\"v\":\"\\u12\"}", "\\", "" }) |bad| {
+        if (parse(a, bad)) |p| {
+            p.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}
+
+test "parse refuses deep nesting before anything recurses, and the request's id is still found" {
+    const a = std.testing.allocator;
+    const open: [MAX_DEPTH]u8 = comptime @splat('[');
+    const close: [MAX_DEPTH]u8 = comptime @splat(']');
+    var p = try parse(a, &(open ++ close));
+    p.deinit();
+    var q = try parse(a, "\"\\\"" ++ open ++ open ++ "\"");
+    q.deinit();
+    const huge = try a.alloc(u8, 4 << 20);
+    defer a.free(huge);
+    @memset(huge, '[');
+    try std.testing.expectError(error.TooDeep, parse(a, huge));
+
+    const deep = "{\"jsonrpc\":\"2.0\",\"p\\u0061rams\":[" ++ open ++ close ++ "], \"id\" : 7 }";
+    try std.testing.expectError(error.TooDeep, parse(a, deep));
+    try std.testing.expectEqualStrings("7", rawMember(a, deep, "id").?);
+    try std.testing.expect(rawMember(a, deep, "none") == null);
+    try std.testing.expect(rawMember(a, huge, "id") == null);
 }
 
 test "extractU64Field recovers full u64" {

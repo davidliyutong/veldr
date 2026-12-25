@@ -9,11 +9,17 @@
 // holders keep their inode and macOS Full Disk Access path. `<run>/termcore.lock`
 // (flock, handed off atomically to `termcore` via `--lock-fd`) keeps one daemon
 // per instance and host across 3-generation takeovers and rollbacks.
+//
+// A daemon runs for the nodes that own it, each through a connection it keeps
+// open (`core.own`), and lets go of its terminals OWNER_GRACE_MS after the last
+// one ended, whether that node exited or was killed. A node of an earlier
+// release refuses to start over a socket that answers and never owns the
+// daemon, so a daemon that outlived its nodes would shut it out.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { lstat, readdir, readFile, stat } from 'node:fs/promises';
-import { connect } from 'node:net';
+import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { env as brandEnv, ENV_PREFIX } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
@@ -22,13 +28,13 @@ import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
 import { waitMs } from '#shared/lib/wait.ts';
 import { HCCode, VERSION } from '#shared/proto/agentproto/index.ts';
-import { Conn, HCError } from '#shared/proto/hc/index.ts';
+import { Conn } from '#shared/proto/hc/index.ts';
 import { prepareCoreSocket } from '../coresocket.ts';
 import { probeCoreTakeover, type CoreTakeoverState } from '../coretakeover.ts';
 import { carriedFile, ExecutableFile, type Carried } from '../exefile.ts';
 import { dialUnix } from '../sockets.ts';
 import { tryLock } from '../sys/fs.ts';
-import { startToken } from '../sys/proc.ts';
+import { peerCred, socketFd, startToken } from '../sys/proc.ts';
 import { termcoreDbPath } from './store.ts';
 
 export const PTY_HOLDER_BIN = 'pty-holder';
@@ -41,6 +47,12 @@ const LOCK_WAIT_MS = 15_000;
 const START_TIMEOUT_MS = 15_000;
 /** How long detach/stop waits for the standalone termcore daemon to exit. */
 const STOP_WAIT_MS = 10_000;
+/** How long termcore runs on without a node that owns it: long enough for a
+ * node to be started again, and below the 15 s a node of an earlier release
+ * waits for termcore.lock. */
+const OWNER_GRACE_MS = 10_000;
+/** How often a node tries to own a daemon again whose connection it lost. */
+const REOWN_MS = 500;
 
 export interface TermcoreMeta {
   pid: number;
@@ -71,12 +83,16 @@ export interface InternalCoreOptions {
   dbPath?: string;
   /** Optional version string advertised by termcore (defaults to `internal-${VERSION}`). */
   version?: string;
-  /** Optional extra CLI flags passed to termcore (tests). */
+  /** Extra CLI flags passed to termcore, which override its own (tests). */
   daemonArgs?: readonly string[];
   /** Optional override for lock acquisition wait timeout in ms (tests). */
   lockWaitMs?: number;
   env?: NodeJS.ProcessEnv;
 }
+
+/** This node's hold on a daemon: the connection that owns it. */
+type Ownership =
+  { readonly kind: 'none' } | { readonly kind: 'owner'; readonly pid: number; readonly startToken: string | null; readonly conn: Conn };
 
 function pidAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false;
@@ -171,8 +187,9 @@ async function waitDaemonExit(
       // while the Bun node process stays alive draining hub sessions.
       if ((await socketGoneOrRefused(socketPath, beforeDevIno)) && lockReleased(legacyLockPath)) return;
     }
-    sig.throwIfAborted();
-    await waitMs(25, sig);
+    signal?.throwIfAborted();
+    if (timeout.aborted) throw new Fail(HCCode.StopFailed, 500, `termcore (pid ${pid}) did not exit within ${STOP_WAIT_MS / 1000} s`);
+    await waitMs(25, sig).catch(() => {});
   }
 }
 
@@ -184,8 +201,7 @@ export class InternalCore {
   private readonly explicitCoreBin?: string;
   private carried: Promise<Carried | null> | undefined;
   private carriedCore: Promise<Carried | null> | undefined;
-  private daemonPid: number | null = null;
-  private daemonStartToken: string | null = null;
+  private ownership: Ownership = { kind: 'none' };
 
   constructor(o: InternalCoreOptions) {
     this.o = o;
@@ -196,32 +212,12 @@ export class InternalCore {
     this.explicitCoreBin = o.coreBin || env[brandEnv('TERMCORE_BIN')] || undefined;
   }
 
-  /** Whether the standalone termcore tracked by this handle is still running. */
+  /** Whether this node owns a daemon that runs. */
   get running(): boolean {
-    if (this.daemonPid === null) return false;
-    if (!pidAlive(this.daemonPid)) {
-      this.daemonPid = null;
-      this.daemonStartToken = null;
-      return false;
-    }
-    if (this.daemonStartToken !== null) {
-      const cur = startToken(this.daemonPid);
-      if (cur !== null && cur !== this.daemonStartToken) {
-        this.daemonPid = null;
-        this.daemonStartToken = null;
-        return false;
-      }
-    }
-    if (!existsSync(this.o.socket)) {
-      this.daemonPid = null;
-      this.daemonStartToken = null;
-      return false;
-    }
-    return true;
+    return this.pid !== null;
   }
-
   get pid(): number | null {
-    return this.running ? this.daemonPid : null;
+    return this.ownership.kind === 'owner' && this.ownership.conn.err === null ? this.ownership.pid : null;
   }
   get ptyDir(): string {
     return join(this.o.dirs.run, 'pty');
@@ -234,6 +230,9 @@ export class InternalCore {
   }
   get metaPath(): string {
     return join(this.o.dirs.run, 'termcore.meta');
+  }
+  get logPath(): string {
+    return join(this.o.dirs.host, 'termcore.log');
   }
   get dbPath(): string {
     return this.o.dbPath ?? termcoreDbPath(this.o.dirs.base);
@@ -375,17 +374,19 @@ export class InternalCore {
   }
 
   /** Classifies a running `adopted-internal` core on `hc.sock` across generations:
-   * - `'match'`: standalone Zig `termcore` matching this build's version & digests (reuse with zero disconnect!)
-   * - `'mismatch-standalone'`: standalone Zig `termcore` of a different build/digest (safe to SIGTERM-detach & upgrade)
-   * - `'legacy-ts'`: Generation-2 in-node TS `InternalCoreServer` (no matching `termcore.meta`; wait for `termcore.lock`) */
+   * - `'match'`: a standalone daemon of this build's version and digests, reused as it is
+   * - `'mismatch-standalone'`: a standalone daemon of another build, or one whose
+   *   digests `termcore.meta` does not tell (safe to detach and replace)
+   * - `'legacy-ts'`: an earlier release's core inside its node, which lets go by itself */
   async inspectRunning(
     state: Extract<CoreTakeoverState, { phase: 'adopted-internal' }>,
   ): Promise<'match' | 'mismatch-standalone' | 'legacy-ts'> {
+    if (!state.standalone) return 'legacy-ts';
     const [sockDev = '', sockIno = ''] = state.socketId.split('/');
     const meta = this.readMeta();
-    if (!meta || meta.pid !== state.pid || meta.socket_ino !== sockIno) return 'legacy-ts';
-    if (meta.socket_dev !== undefined && meta.socket_dev !== sockDev) return 'legacy-ts';
-    if (meta.core_id !== undefined && meta.core_id !== state.coreId) return 'legacy-ts';
+    if (!meta || meta.pid !== state.pid || meta.socket_ino !== sockIno) return 'mismatch-standalone';
+    if (meta.socket_dev !== undefined && meta.socket_dev !== sockDev) return 'mismatch-standalone';
+    if (meta.core_id !== undefined && meta.core_id !== state.coreId) return 'mismatch-standalone';
     if (state.version !== this.expectedVersion || meta.version !== this.expectedVersion) return 'mismatch-standalone';
     const wantCore = await this.expectedDigest(this.explicitCoreBin, await this.embeddedCore(), this.core);
     if (wantCore && meta.digest !== wantCore) return 'mismatch-standalone';
@@ -394,34 +395,90 @@ export class InternalCore {
     return 'match';
   }
 
-  /** Ensures the standalone Zig `termcore` is running and up to date:
-   * - Same-version running standalone `termcore` -> reuses directly with ZERO client disconnect (`undefined`).
-   * - Different-version standalone `termcore` (or `forceRestart`) -> detaches cleanly via `SIGTERM`, then starts new daemon (`'restart'`).
-   * - Old in-node TS `InternalCoreServer` (`legacy-ts`) -> waits for `termcore.lock` release, then starts Zig `termcore` adopting C11 holders (`'start'`).
-   * - Absent -> starts Zig `termcore` (`'start'`). */
+  /** Ensures that a daemon of this build runs and that this node owns it;
+   * what it did, undefined when one ran already. */
   async ensureRunning(state: CoreTakeoverState, forceRestart = false, signal?: AbortSignal): Promise<'start' | 'restart' | undefined> {
-    if (state.phase === 'adopted-internal') {
-      const rel = await this.inspectRunning(state);
-      if (rel === 'match' && !forceRestart) {
-        this.daemonPid = state.pid;
-        this.daemonStartToken = state.startToken;
-        return undefined;
-      }
-      if (rel === 'mismatch-standalone' || (rel === 'match' && forceRestart)) {
+    switch (state.phase) {
+      case 'adopted-internal': {
+        if (!forceRestart && (await this.adopt(state, signal))) return undefined;
+        signal?.throwIfAborted();
+        if (!state.standalone) {
+          // The earlier release's node lets go of its lock when it hands over.
+          await this.start(signal);
+          return 'start';
+        }
         await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
         signal?.throwIfAborted();
         await this.start(signal);
         return 'restart';
       }
-      // Generation 2 (old in-node TS InternalCoreServer): wait for its lock release during takeover.
-      await this.start(signal);
-      return 'start';
+      case 'absent':
+        this.release();
+        await this.start(signal);
+        return 'start';
+      default:
+        throw new Fail(HCCode.StartFailed, 409, 'terminal core socket is occupied');
     }
-    if (state.phase === 'absent') {
-      await this.start(signal);
-      return 'start';
+  }
+
+  /** Owns the daemon that runs when it is of this build; whether it does. */
+  async adopt(state: CoreTakeoverState, signal?: AbortSignal): Promise<boolean> {
+    if (state.phase !== 'adopted-internal' || (await this.inspectRunning(state)) !== 'match') return false;
+    if (this.pid === state.pid) return true;
+    this.release();
+    try {
+      await this.own(state.pid, state.startToken, signal);
+      return true;
+    } catch (e) {
+      // It may be ending, for want of an owner.
+      this.o.logger(`termcore: own pid ${state.pid}: ${(e as Error).message}`);
+      return false;
     }
-    throw new Fail(HCCode.StartFailed, 409, 'terminal core socket is occupied');
+  }
+
+  private async own(pid: number, token: string | null, signal?: AbortSignal): Promise<void> {
+    const before = this.ownership;
+    const timeout = AbortSignal.timeout(START_TIMEOUT_MS);
+    const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const stream = await dialUnix(this.o.socket, sig);
+    let conn: Conn | undefined;
+    try {
+      const peer = peerCred(socketFd(stream));
+      if (peer.pid !== pid || peer.uid !== process.getuid!()) throw new Error('another process serves the socket');
+      ({ conn } = await Conn.dial(stream, sig));
+      await conn.call('core.own', {}, { signal: sig });
+      if (this.ownership !== before) throw new Error('given up meanwhile');
+    } catch (e) {
+      conn?.close();
+      stream.destroy();
+      throw e;
+    }
+    // Owning keeps the daemon running, not this process.
+    stream.unref();
+    const mine: Ownership = { kind: 'owner', pid, startToken: token, conn };
+    this.ownership = mine;
+    void conn.done().then(() => this.reown(mine));
+  }
+
+  /** Owns a daemon again that outlived the connection; one that is gone is
+   * started by the next ensure. */
+  private async reown(lost: Extract<Ownership, { kind: 'owner' }>): Promise<void> {
+    while (this.ownership === lost && pidAlive(lost.pid) && startToken(lost.pid) === lost.startToken) {
+      try {
+        return await this.own(lost.pid, lost.startToken);
+      } catch (e) {
+        this.o.logger(`termcore: own pid ${lost.pid} again: ${(e as Error).message}`);
+      }
+      await new Promise<void>((r) => setTimeout(r, REOWN_MS).unref());
+    }
+  }
+
+  /** Gives the daemon up to its other owners; without any it lets go of its
+   * terminals after OWNER_GRACE_MS. */
+  release(): void {
+    const own = this.ownership;
+    this.ownership = { kind: 'none' };
+    if (own.kind === 'owner') own.conn.close();
   }
 
   /** Starts the standalone Zig `termcore` daemon on `hc.sock`, adopting live
@@ -476,6 +533,10 @@ export class InternalCore {
         holderDigest,
         '--meta',
         this.metaPath,
+        '--log',
+        this.logPath,
+        '--owner-grace-ms',
+        String(OWNER_GRACE_MS),
         '--keep-env-prefix',
         ENV_PREFIX,
         '--lock-fd',
@@ -487,8 +548,7 @@ export class InternalCore {
       // Hand off the flock atomically: close parent's fd WITHOUT calling flock(LOCK_UN),
       // so the detached termcore daemon keeps the open file description locked.
       closeLockFd();
-      this.daemonPid = ready.pid;
-      this.daemonStartToken = startToken(ready.pid);
+      await this.own(ready.pid, startToken(ready.pid), signal);
     } catch (e) {
       // Never call flock(LOCK_UN): closing lockFd releases the flock automatically
       // if no detached grandchild kept it open, while preserving the lock if a
@@ -597,68 +657,63 @@ export class InternalCore {
     await this.start(signal);
   }
 
-  /** Stops the standalone termcore daemon and ends every terminal (including
-   * any orphan pty-holders when termcore is not running). */
+  /** Stops the standalone termcore daemon and ends every terminal; throws
+   * when a terminal outlives it. */
   async stop(signal?: AbortSignal, initialState?: CoreTakeoverState): Promise<void> {
-    this.daemonPid = null;
-    this.daemonStartToken = null;
+    this.release();
     const state = initialState ?? (await probeCoreTakeover(this.o.socket, { signal }));
-    if (state.phase === 'adopted-internal') {
-      const rel = await this.inspectRunning(state);
-      let fellBackToStopAll = false;
-      if (rel === 'legacy-ts') {
-        // Generation-2 in-node TS server has no core.stop RPC and may keep its
-        // Bun node alive draining hub sessions after detaching hc.sock + termcore.lock.
-        await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal, this.lockPath);
-        fellBackToStopAll = true;
-      } else {
-        try {
-          const stream = await dialUnix(this.o.socket, signal);
-          try {
-            const { conn } = await Conn.dial(stream, signal);
-            try {
-              await conn.call('core.stop', {}, { signal });
-            } finally {
-              conn.close();
-            }
-          } finally {
-            stream.destroy();
-          }
-          await waitDaemonExit(state.pid, state.startToken, this.o.socket, state.socketId, signal);
-          return;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code;
-          const isUnsupported = err instanceof HCError && (err.kind === 'unsupported' || err.code === -32601);
-          const isGone = code === 'ENOENT' || code === 'ECONNREFUSED';
-          if (isUnsupported || isGone) {
-            await waitDaemonExit(
-              state.pid,
-              state.startToken,
-              this.o.socket,
-              state.socketId,
-              signal,
-              isUnsupported ? this.lockPath : undefined,
-            );
-            fellBackToStopAll = true;
-          } else {
-            throw err;
-          }
-        }
-      }
-      if (!fellBackToStopAll) return;
-      if (!(await this.hasHolders())) return;
-      const coreBin = await this.coreBinary();
-      if (!coreBin) throw new Fail(HCCode.NotInstalled, 400, 'termcore is not installed');
-      await this.runStopAll(coreBin, signal);
-      return;
-    }
-    if (state.phase !== 'absent') {
-      throw new Fail(HCCode.StopFailed, 409, 'terminal core socket is occupied');
+    switch (state.phase) {
+      case 'absent':
+        break;
+      case 'adopted-internal':
+        if (state.standalone) await this.stopDaemon(state.pid, signal);
+        // The earlier release's node has no core.stop, and may go on draining
+        // its hub sessions once it let go of the socket and the lock.
+        await waitDaemonExit(
+          state.pid,
+          state.startToken,
+          this.o.socket,
+          state.socketId,
+          signal,
+          state.standalone ? undefined : this.lockPath,
+        );
+        break;
+      default:
+        throw new Fail(HCCode.StopFailed, 409, 'terminal core socket is occupied');
     }
     if (!(await this.hasHolders())) return;
     const coreBin = await this.coreBinary();
     if (!coreBin) throw new Fail(HCCode.NotInstalled, 400, 'termcore is not installed');
-    await this.runStopAll(coreBin, signal);
+    // Under the lock: no core may start and adopt the terminals meanwhile.
+    const lockFd = await this.acquireLock(signal);
+    try {
+      await prepareCoreSocket(this.o.socket);
+      await this.runStopAll(coreBin, signal);
+    } finally {
+      closeSync(lockFd);
+    }
+  }
+
+  private async stopDaemon(pid: number, signal?: AbortSignal): Promise<void> {
+    let stream: Socket;
+    try {
+      stream = await dialUnix(this.o.socket, signal);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ECONNREFUSED') return;
+      throw e;
+    }
+    try {
+      if (peerCred(socketFd(stream)).pid !== pid) throw new Fail(HCCode.StopFailed, 409, 'another process serves the terminal core socket');
+      const { conn } = await Conn.dial(stream, signal);
+      try {
+        await conn.call('core.stop', {}, { signal });
+      } finally {
+        conn.close();
+      }
+    } finally {
+      stream.destroy();
+    }
   }
 
   private runStopAll(coreBin: string, signal?: AbortSignal): Promise<void> {
@@ -710,38 +765,23 @@ export class InternalCore {
    * every `pty-holder` alive for the successor core to adopt). */
   async detach(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
-    const trackedPid = this.daemonPid;
-    const trackedToken = this.daemonStartToken;
-
-    const meta = this.readMeta();
+    const own = this.ownership;
     const state = await probeCoreTakeover(this.o.socket, { signal }).catch(() => null);
+    this.release();
     if (signal?.aborted) return;
-    this.daemonPid = null;
-    this.daemonStartToken = null;
-    if (state?.phase === 'adopted-internal' && meta) {
-      const [sockDev = '', sockIno = ''] = state.socketId.split('/');
-      const matchesMeta =
-        meta.pid === state.pid &&
-        meta.socket_ino === sockIno &&
-        (meta.socket_dev === undefined || meta.socket_dev === sockDev) &&
-        (meta.core_id === undefined || meta.core_id === state.coreId);
-      if (matchesMeta) {
-        await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
-        return;
-      }
+    if (state?.phase === 'adopted-internal' && state.standalone) {
+      await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
+      return;
     }
-    // Without hc.sock proof, signal the tracked PID only when its startToken still matches.
-    if (trackedPid !== null && trackedToken !== null && startToken(trackedPid) === trackedToken) {
-      await this.detachVerified(trackedPid, trackedToken, null, signal);
+    // Without hc.sock proof, signal the owned PID only when its startToken still matches.
+    if (own.kind === 'owner' && own.startToken !== null && startToken(own.pid) === own.startToken) {
+      await this.detachVerified(own.pid, own.startToken, null, signal);
     }
   }
 
   private async detachVerified(pid: number, token: string | null, socketId: string | null, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
-    if (this.daemonPid === pid) {
-      this.daemonPid = null;
-      this.daemonStartToken = null;
-    }
+    if (this.ownership.kind === 'owner' && this.ownership.pid === pid) this.release();
     if (token !== null) {
       const cur = startToken(pid);
       if (cur !== token) {

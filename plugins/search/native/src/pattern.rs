@@ -110,10 +110,24 @@ fn empty_only_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
     }
 }
 
+/// Whether the expression matches the empty string at any position.
+fn always_accepts_empty(hir: &Hir) -> bool {
+    hir.properties().minimum_len() == Some(0) && hir.properties().look_set().is_empty()
+}
+
 /// Rewrites a nullable regex HIR into its exact non-empty language `L(H) \ {ε}`
 /// with `minimum_len() >= 1`, eliminating quadratic zero-length rescanning on
 /// patterns like `a+c|`, `a+c|\B`, `a+c|a{0}`, `(?:a+c)?b?`, and `a*`.
-fn non_empty_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
+///
+/// A branch that can always match empty makes the later ones unreachable only
+/// if what follows the alternation can always match empty too
+/// (`rest_accepts_empty`): in `^(|foo)$` the assertion fails after the empty
+/// branch, and the engine goes on to `foo`.
+fn non_empty_hir(
+    hir: &Hir,
+    rest_accepts_empty: bool,
+    budget: &mut usize,
+) -> Result<Option<Hir>, ()> {
     spend_budget(budget)?;
     match hir.properties().minimum_len() {
         None => return Ok(None),
@@ -129,13 +143,15 @@ fn non_empty_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
             Some(hir.clone())
         }),
         HirKind::Class(_) => Ok(Some(hir.clone())),
-        HirKind::Capture(cap) => Ok(non_empty_hir(&cap.sub, budget)?.map(|sub| {
-            Hir::capture(Capture {
-                index: cap.index,
-                name: cap.name.clone(),
-                sub: Box::new(sub),
-            })
-        })),
+        HirKind::Capture(cap) => Ok(non_empty_hir(&cap.sub, rest_accepts_empty, budget)?.map(
+            |sub| {
+                Hir::capture(Capture {
+                    index: cap.index,
+                    name: cap.name.clone(),
+                    sub: Box::new(sub),
+                })
+            },
+        )),
         HirKind::Repetition(rep) => {
             if rep.max == Some(0) {
                 return Ok(None);
@@ -163,9 +179,9 @@ fn non_empty_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
                         sub: rep.sub.clone(),
                     }));
                 }
-                return non_empty_hir(&Hir::concat(parts), budget);
+                return non_empty_hir(&Hir::concat(parts), rest_accepts_empty, budget);
             }
-            let Some(ne_sub) = non_empty_hir(&rep.sub, budget)? else {
+            let Some(ne_sub) = non_empty_hir(&rep.sub, rest_accepts_empty, budget)? else {
                 return Ok(None);
             };
             if rep.min == 0 && rep.max == Some(1) {
@@ -182,13 +198,10 @@ fn non_empty_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
         HirKind::Alternation(subs) => {
             let mut branches = Vec::new();
             for sub in subs {
-                let unconditional_empty = sub.properties().maximum_len() == Some(0)
-                    && sub.properties().look_set().is_empty();
-                if let Some(ne) = non_empty_hir(sub, budget)? {
+                if let Some(ne) = non_empty_hir(sub, rest_accepts_empty, budget)? {
                     branches.push(ne);
                 }
-                if unconditional_empty {
-                    // Leftmost-first: an unconditional empty branch shadows later branches.
+                if rest_accepts_empty && always_accepts_empty(sub) {
                     break;
                 }
             }
@@ -202,7 +215,8 @@ fn non_empty_hir(hir: &Hir, budget: &mut usize) -> Result<Option<Hir>, ()> {
             let mut branches = Vec::new();
             let mut prefix_empty: Vec<Hir> = Vec::new();
             for (i, sub) in subs.iter().enumerate() {
-                if let Some(ne) = non_empty_hir(sub, budget)? {
+                let rest = rest_accepts_empty && subs[i + 1..].iter().all(always_accepts_empty);
+                if let Some(ne) = non_empty_hir(sub, rest, budget)? {
                     let mut parts =
                         Vec::with_capacity(prefix_empty.len() + 1 + (subs.len() - i - 1));
                     parts.extend(prefix_empty.iter().cloned());
@@ -316,7 +330,7 @@ impl QueryMatcher {
                 }
                 Some(_) => {
                     let mut budget = NON_EMPTY_HIR_BUDGET;
-                    match non_empty_hir(&hir, &mut budget) {
+                    match non_empty_hir(&hir, true, &mut budget) {
                         Ok(None) => {
                             return Ok(Self {
                                 inner: None,
@@ -769,6 +783,25 @@ mod tests {
             match_texts("𐐀", false, false, true, "K k \u{212A} 𐐀 𐐨"),
             vec!["𐐀", "𐐨"]
         );
+    }
+
+    #[test]
+    fn an_empty_branch_hides_later_ones_only_when_the_rest_can_be_empty() {
+        for (query, whole_word, line, want) in [
+            ("^(|foo)$", false, "foo", vec!["foo"]),
+            ("^(?:#.*|)(|bar)$", false, "bar", vec!["bar"]),
+            ("(?:|a)+$", false, "baa", vec!["aa"]),
+            (r"(|foo)\b", false, "foo", vec!["foo"]),
+            (r"|\w+", true, "foo bar", vec!["foo", "bar"]),
+            ("|foo", false, "foo", vec![]),
+            ("(|a)b*", false, "ab", vec!["b"]),
+        ] {
+            assert_eq!(
+                match_texts(query, true, false, whole_word, line),
+                want,
+                "{query}"
+            );
+        }
     }
 
     #[test]

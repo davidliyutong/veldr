@@ -46,6 +46,46 @@ impl Drop for FdGuard {
 }
 
 #[cfg(unix)]
+impl FdGuard {
+    /// Closes the fd, telling its error: a network file system or a quota may
+    /// refuse the data only now. Never tried again, as the fd is gone either
+    /// way.
+    fn close(mut self) -> std::io::Result<()> {
+        let fd = std::mem::replace(&mut self.0, -1);
+        if unsafe { libc::close(fd) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+/// When a copied file counts as written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    /// Once its close succeeded.
+    Closed,
+    /// Once it is on its device too: its source is removed next.
+    Synced,
+}
+
+#[cfg(unix)]
+fn commit_file(out: FdGuard, commit: Commit, display: &str) -> Result<(), SysError> {
+    if commit == Commit::Synced {
+        while unsafe { libc::fsync(out.0) } != 0 {
+            match get_errno() {
+                libc::EINTR => continue,
+                // A file system with no fsync.
+                libc::EINVAL | libc::ENOTSUP => break,
+                e => return Err(SysError::from_errno(e, "fsync", Some(display))),
+            }
+        }
+    }
+    out.close()
+        .map_err(|e| SysError::from_io(e, "close", Some(display)))
+}
+
+#[cfg(unix)]
 struct DirGuard(*mut libc::DIR);
 
 #[cfg(unix)]
@@ -71,18 +111,6 @@ fn join_posix(parent: &str, name: &str) -> String {
 fn join_display(parent: &str, name: &std::ffi::CStr) -> String {
     let lossy = String::from_utf8_lossy(name.to_bytes());
     join_posix(parent, &lossy)
-}
-
-#[cfg(unix)]
-fn set_errno_zero() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        *libc::__error() = 0;
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        *libc::__errno_location() = 0;
-    }
 }
 
 #[cfg(unix)]
@@ -256,7 +284,7 @@ fn list_dir_entries(fd: i32, full_path: &str) -> Result<Vec<std::ffi::CString>, 
     let _dir_guard = DirGuard(dir_ptr);
     let mut names = Vec::new();
     loop {
-        set_errno_zero();
+        crate::clear_errno();
         let ent = unsafe { libc::readdir(dir_ptr) };
         if ent.is_null() {
             let err = get_errno();
@@ -429,9 +457,11 @@ pub async fn copy_file(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), SysError> {
     check_cancel(&cancel, "copyFile", &src)?;
-    tokio::task::spawn_blocking(move || copy_file_sync(&src, &dst, mode, None, &cancel))
-        .await
-        .map_err(|_| SysError::with_code("EIO", "copyFile", None))?
+    tokio::task::spawn_blocking(move || {
+        copy_file_sync(&src, &dst, mode, Commit::Closed, None, &cancel)
+    })
+    .await
+    .map_err(|_| SysError::with_code("EIO", "copyFile", None))?
 }
 
 #[cfg(unix)]
@@ -439,19 +469,20 @@ fn copy_from_in_fd(
     in_fd: i32,
     src_display: &str,
     dst: &std::path::Path,
-    dst_display: &str,
     mode: u32,
+    commit: Commit,
     made: Option<&mut bool>,
     cancel: &AtomicBool,
 ) -> Result<(), SysError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
+    let dst_display: &str = &dst.to_string_lossy();
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(in_fd, &mut st) } != 0 {
         return Err(SysError::last_os_error("fstat", Some(src_display)));
     }
-    if ((st.st_mode as u32) & (libc::S_IFMT as u32)) != (libc::S_IFREG as u32) {
+    if (crate::mode::of(&st) & crate::mode::FMT) != crate::mode::REG {
         return Err(SysError::invalid("copyFile", Some(src_display)));
     }
 
@@ -508,7 +539,7 @@ fn copy_from_in_fd(
         Ok(())
     })();
 
-    drop(out_guard);
+    let copy_res = copy_res.and_then(|()| commit_file(out_guard, commit, dst_display));
     if copy_res.is_err() {
         let _ = unsafe { libc::unlink(c_dst.as_ptr()) };
     }
@@ -520,6 +551,7 @@ fn copy_file_sync(
     src: &str,
     dst: &str,
     mode: u32,
+    commit: Commit,
     made: Option<&mut bool>,
     cancel: &AtomicBool,
 ) -> Result<(), SysError> {
@@ -542,8 +574,8 @@ fn copy_file_sync(
         in_fd,
         src,
         std::path::Path::new(dst),
-        dst,
         mode,
+        commit,
         made,
         cancel,
     )
@@ -554,6 +586,7 @@ fn copy_file_sync(
     src: &str,
     _dst: &str,
     _mode: u32,
+    _commit: Commit,
     _made: Option<&mut bool>,
     _cancel: &AtomicBool,
 ) -> Result<(), SysError> {
@@ -565,13 +598,22 @@ fn copy_file_sync(
 /// symlinks; skips special files inside directories and rejects special files
 /// at root.
 pub async fn copy_tree(src: String, dst: String, cancel: Arc<AtomicBool>) -> CopyTreeOutcome {
+    copy_tree_committed(src, dst, Commit::Closed, cancel).await
+}
+
+async fn copy_tree_committed(
+    src: String,
+    dst: String,
+    commit: Commit,
+    cancel: Arc<AtomicBool>,
+) -> CopyTreeOutcome {
     if cancel.load(Ordering::Acquire) {
         return CopyTreeOutcome {
             made: false,
             error: Some(SysError::canceled("copyTree", Some(&src))),
         };
     }
-    match tokio::task::spawn_blocking(move || copy_tree_sync(&src, &dst, &cancel)).await {
+    match tokio::task::spawn_blocking(move || copy_tree_sync(&src, &dst, commit, &cancel)).await {
         Ok(outcome) => outcome,
         Err(_) => CopyTreeOutcome {
             made: false,
@@ -662,7 +704,7 @@ fn acquire_copy_fd(
 }
 
 #[cfg(unix)]
-fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome {
+fn copy_tree_sync(src: &str, dst: &str, commit: Commit, cancel: &AtomicBool) -> CopyTreeOutcome {
     use std::ffi::{CString, OsStr};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
@@ -675,6 +717,7 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
         root_fd: i32,
         root_src: &str,
         root_dst: &str,
+        commit: Commit,
         cancel: &AtomicBool,
     ) -> Result<(), SysError> {
         let mut stack = vec![CopyFrame {
@@ -717,15 +760,15 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
             {
                 return Err(SysError::last_os_error("lstat", Some(&child_src)));
             }
-            let ftype = (st.st_mode as u32) & (libc::S_IFMT as u32);
-            if ftype == (libc::S_IFLNK as u32) {
+            let ftype = crate::mode::of(&st) & crate::mode::FMT;
+            if ftype == crate::mode::LNK {
                 let target = readlink_at(src_fd, &c_name, &child_src)?;
                 symlink(&target, &child_dst_path)
                     .map_err(|e| SysError::from_io(e, "symlink", Some(&child_dst_display)))?;
-            } else if ftype == (libc::S_IFDIR as u32) {
+            } else if ftype == crate::mode::DIR {
                 let sub_fd = open_dir_at_cstr(src_fd, &c_name, &child_src)?;
                 drop(_fd_guard);
-                let mode = ((st.st_mode as u32) & 0o777) | 0o700;
+                let mode = (crate::mode::of(&st) & 0o777) | 0o700;
                 if let Err(e) = fs::DirBuilder::new().mode(mode).create(&child_dst_path) {
                     unsafe { libc::close(sub_fd) };
                     return Err(SysError::from_io(e, "mkdir", Some(&child_dst_display)));
@@ -745,7 +788,7 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
                     children: Vec::new(),
                     listed: false,
                 });
-            } else if ftype == (libc::S_IFREG as u32) {
+            } else if ftype == crate::mode::REG {
                 let in_fd = unsafe {
                     libc::openat(
                         src_fd,
@@ -766,8 +809,8 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
                     in_fd,
                     &child_src,
                     &child_dst_path,
-                    &child_dst_display,
-                    (st.st_mode as u32) & 0o777,
+                    crate::mode::of(&st) & 0o777,
+                    commit,
                     None,
                     cancel,
                 )?;
@@ -807,10 +850,17 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
                 .create(dst)
                 .map_err(|e| SysError::from_io(e, "mkdir", Some(dst)))?;
             made = true;
-            return copy_dir_iterative(root_fd, src, dst, cancel);
+            return copy_dir_iterative(root_fd, src, dst, commit, cancel);
         }
         if ft.is_file() {
-            return copy_file_sync(src, dst, meta.mode() & 0o777, Some(&mut made), cancel);
+            return copy_file_sync(
+                src,
+                dst,
+                meta.mode() & 0o777,
+                commit,
+                Some(&mut made),
+                cancel,
+            );
         }
         // Reject special files (FIFOs, sockets, devices) at root so move_no_replace
         // never deletes a source that was not copied.
@@ -827,7 +877,7 @@ fn copy_tree_sync(src: &str, dst: &str, cancel: &AtomicBool) -> CopyTreeOutcome 
 }
 
 #[cfg(not(unix))]
-fn copy_tree_sync(src: &str, _dst: &str, _cancel: &AtomicBool) -> CopyTreeOutcome {
+fn copy_tree_sync(src: &str, _dst: &str, _commit: Commit, _cancel: &AtomicBool) -> CopyTreeOutcome {
     CopyTreeOutcome {
         made: false,
         error: Some(SysError::unsupported("copyTree", Some(src))),
@@ -835,8 +885,8 @@ fn copy_tree_sync(src: &str, _dst: &str, _cancel: &AtomicBool) -> CopyTreeOutcom
 }
 
 /// Moves `src` to `dst` without replacing an existing `dst`. Falls back to
-/// `copy_tree` + `remove_tree` on `EXDEV`, cleaning up any partial copy if the
-/// copy fails.
+/// a copy + `remove_tree` on `EXDEV`: `src` is removed only once every file of
+/// the copy is synced and closed without an error, else the copy is.
 pub async fn move_no_replace(
     src: String,
     dst: String,
@@ -854,7 +904,7 @@ pub async fn move_no_replace(
         Err(e) => return Err(e),
     }
 
-    let outcome = copy_tree(src.clone(), dst.clone(), cancel).await;
+    let outcome = copy_tree_committed(src.clone(), dst.clone(), Commit::Synced, cancel).await;
     if let Some(err) = outcome.error {
         if outcome.made {
             let _ = remove_tree(dst, Arc::new(AtomicBool::new(false))).await;
@@ -885,6 +935,17 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A copy whose data the system refuses late is no copy. (No fd has so high
+    /// a number, so nothing of another test is closed.)
+    #[test]
+    fn a_file_whose_sync_or_close_fails_is_not_copied() {
+        let bad = || FdGuard(i32::MAX);
+        let synced = commit_file(bad(), Commit::Synced, "dst").unwrap_err();
+        assert_eq!((synced.syscall, synced.code), ("fsync", "EBADF"));
+        let closed = commit_file(bad(), Commit::Closed, "dst").unwrap_err();
+        assert_eq!((closed.syscall, closed.code), ("close", "EBADF"));
     }
 
     #[tokio::test]

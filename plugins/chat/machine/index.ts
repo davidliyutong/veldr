@@ -107,6 +107,12 @@ export const CHAT_MACHINE_TIMING: ChatMachineTiming = {
   idleGraceMs: 1000,
 };
 
+/** How long a runtime a host did not serve with is left out. */
+const RUNTIME_AVOID_MS = 60 * 60_000;
+
+/** An external runtime with which no host came to serve. */
+class RuntimeFailed extends Error {}
+
 /** The longest first line taken from a host. */
 const MAX_HELLO = 64 << 10;
 
@@ -123,8 +129,8 @@ const DEFAULT_IDLE_SCHEDULER: IdleScheduler = {
 
 export interface ChatMachineOptions {
   timing?: Partial<ChatMachineTiming>;
-  /** The command that runs this build (selfCommand): the host is its
-   * chat-host command. */
+  /** The command that runs this build (selfCommand): the built-in host is
+   * its chat-host command. */
   command?: () => string[];
   /** This build's version (VERSION). */
   version?: string;
@@ -389,6 +395,13 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       }
       return s;
     };
+    const builtinCommand = o.command ?? selfCommand;
+    /** Runtimes no host served with, by executable, until when. */
+    const failedRuntimes = new Map<string, number>();
+    const failedLately = (bin: string) => (failedRuntimes.get(bin) ?? 0) > Date.now();
+    /** The host started last is the built-in one for want of a runtime,
+     * which the next open that may start a host tells the hub once. */
+    let needsRuntime = false;
     const defaultRuntimePin = o.runtimePin !== undefined ? o.runtimePin : defaultJsRuntimePin();
     const hostRuntimePlatform = defaultRuntimePin?.platform ?? detectHostJsRuntimePlatform();
     const defaultRuntimeStore = defaultRuntimePin
@@ -462,7 +475,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       signal.throwIfAborted();
       const fd = openSync(posix.join(env.run, 'chat.transition.lock'), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
       try {
-        const until = Date.now() + t.stopGraceMs + t.startMs + t.helloMs;
+        const until = Date.now() + t.stopGraceMs + 2 * t.startMs + t.helloMs;
         while (!tryLock(fd)) {
           if (!wait || Date.now() >= until) throw new Fail(OpenCode.Upgrading, 503, 'chat host transition in progress');
           await sleep(t.pollMs, signal);
@@ -505,7 +518,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
     // Once the host accepts shutdown, recovery belongs to the node.
     async function replace(old: HostConn) {
       cancelDeferred();
-      const recovery = AbortSignal.any([env.signal, AbortSignal.timeout(t.stopGraceMs + t.startMs + t.helloMs)]);
+      const recovery = AbortSignal.any([env.signal, AbortSignal.timeout(t.stopGraceMs + 2 * t.startMs + t.helloMs)]);
       if (!(await gone(old, t.stopGraceMs, t, recovery))) throw upgrading(old.info);
       const next = await start(recovery, old);
       if (!next.token || (next.info.version !== version() && !olderVersion(version(), next.info.version))) {
@@ -603,41 +616,56 @@ export function chatMachine(o: ChatMachineOptions = {}) {
      * then the terminal that holds it is killed (killHidden), and the
      * terminal core asked again. */
     async function start(signal: AbortSignal, old?: HostConn): Promise<HostConn> {
-      let argv: string[];
-      if (o.command) {
-        argv = [...o.command(), 'chat-host', '--base', env.base, '--run', env.run];
-      } else {
-        const launch = await resolveChatHostLaunch({
-          base: env.base,
-          host: env.host,
-          run: env.run,
-          home: env.home,
-          env: env.environ(),
-          logger: env.logger,
-          signal,
-          builtinCommand: selfCommand,
-          stageBundle: o.stageBundle,
-          probeRuntime: o.probeRuntime,
-          managedPin: o.runtimePin,
-          verifyExecutable: o.verifyRuntimeExecutable,
-        });
-        argv = launch.argv;
-        if (launch.tier === 1) {
-          env.logger(
-            `chat: starting chat-host.mjs via external ${launch.runtime.kind} ${launch.runtime.version} (${launch.runtime.source})`,
-          );
-        } else if (launch.tier === 2) {
-          env.logger(`chat: starting chat-host.mjs via managed js-runtime ${launch.runtime.version}`);
-        }
+      const launch = await resolveChatHostLaunch({
+        base: env.base,
+        host: env.host,
+        run: env.run,
+        home: env.home,
+        env: env.environ(),
+        logger: env.logger,
+        signal,
+        builtinCommand,
+        stageBundle: o.stageBundle,
+        probeRuntime: o.probeRuntime,
+        managedPin: o.runtimePin,
+        verifyExecutable: o.verifyRuntimeExecutable,
+        avoid: failedLately,
+      });
+      if (launch.tier === 3) {
+        needsRuntime = launch.why === 'no_runtime';
+        return serveWith(launch.argv, signal, old);
       }
+      needsRuntime = false;
+      const { kind, version, bin } = launch.runtime;
+      env.logger(`chat: starting chat-host.mjs via ${kind} ${version} (${bin})`);
+      try {
+        return await serveWith(launch.argv, signal, old, true);
+      } catch (e) {
+        if (!(e instanceof RuntimeFailed)) throw e;
+        failedRuntimes.set(bin, Date.now() + RUNTIME_AVOID_MS);
+        env.logger(`chat: no host served with ${kind} ${version} (${bin}): ${e.message}; starting the built-in one`);
+      }
+      return serveWith([...builtinCommand(), 'chat-host', '--base', env.base, '--run', env.run], signal, old);
+    }
+
+    /** Runs argv as the hidden terminal until a host serves (start). With
+     * trial, RuntimeFailed once argv twice ended without serving, or startMs
+     * passed: what still holds the name then is for the next call. */
+    async function serveWith(argv: string[], signal: AbortSignal, old?: HostConn, trial = false): Promise<HostConn> {
       const began = Date.now();
       let deadline = began + t.startMs;
       let ask = Date.now();
       let wait = t.askAgainMs;
       let phase: 'starting' | 'held' | 'killed' = 'starting';
+      let ends = 0;
+      let asked = false;
       for (;;) {
         signal.throwIfAborted();
         if (Date.now() >= ask) {
+          // Once may be a host that took the name's turn and ended.
+          if (trial && asked && !(await env.killHidden(CHAT_HOST_NAME, argv, false, signal).catch(() => true)) && ++ends >= 2)
+            throw new RuntimeFailed('it ended without serving');
+          asked = true;
           try {
             await env.runHidden(CHAT_HOST_NAME, argv, signal);
           } catch (e) {
@@ -665,6 +693,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           last = e as Error;
         }
         if (Date.now() >= deadline) {
+          if (trial) throw new RuntimeFailed(`nothing served within ${Math.round(t.startMs / 1000)} s`);
           let next = 0;
           if (!old && phase === 'starting') {
             try {
@@ -751,7 +780,9 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         open: async (p, ctx, s) => {
           const h = p.start === false ? await serving() : await connectHost(ctx.signal);
           try {
-            await s.reply();
+            const tell = p.start !== false && needsRuntime;
+            if (tell) needsRuntime = false;
+            await s.reply({ needsRuntime: tell });
             await write(s.stream, h.hello);
           } catch {
             h.sock.destroy();
@@ -802,8 +833,8 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         runtime: async (p, ctx) => {
           const probed = await (o.probeRuntime
             ? o.probeRuntime(ctx.signal)
-            : probeJsRuntime({ env: ctx.environ(), home: env.home, signal: ctx.signal, logger: env.logger }));
-          if (probed) {
+            : probeJsRuntime({ env: ctx.environ(), home: env.home, signal: ctx.signal, logger: env.logger, avoid: failedLately }));
+          if (probed && !failedLately(probed.bin)) {
             return { ready: true, tier: 1, kind: probed.kind, version: probed.version };
           }
           const resolved = storeForRuntimePin(p.pin);

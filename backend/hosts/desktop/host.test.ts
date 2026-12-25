@@ -678,6 +678,65 @@ describe('channels of the app over stdio mux', () => {
     child.close();
   });
 
+  test('a stream half-closed by the peer reports the later end of the session, a finished one does not', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    const events: string[] = [];
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          const name = Buffer.from(s.openPayload).toString();
+          s.onEnd(() => events.push(`${name} end`));
+          s.onCancel((_code, reason) => events.push(`${name} cancel ${reason}`));
+          s.onMessage(() => {});
+          if (name === 'finished') s.end();
+        },
+      },
+    );
+    const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+    parent.openStream({ kind: 'request', payload: Buffer.from('finished'), fin: true });
+    parent.openStream({ kind: 'request', payload: Buffer.from('half'), fin: true });
+    await waitFor('both streams ended by the peer', () => events.length === 2 && child.stats().openStreams === 1);
+    child.close('gone');
+    expect(events).toEqual(['finished end', 'half end', 'half cancel gone']);
+    parent.close();
+  });
+
+  test('a stream handler that throws does not drop the streams that arrived with it', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    const opened: string[] = [];
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          opened.push(Buffer.from(s.openPayload).toString());
+          if (opened.length === 1) throw new Error('boom');
+        },
+      },
+    );
+    toChild.cork();
+    const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+    const failed = Promise.withResolvers<string>();
+    parent.openStream({ kind: 'request', payload: Buffer.from('a') }).onCancel((_code, reason) => failed.resolve(reason));
+    parent.openStream({ kind: 'request', payload: Buffer.from('b') });
+    toChild.uncork();
+    expect(await failed.promise).toBe('stream handler error');
+    await waitFor('the other stream', () => opened.length === 2);
+    expect(child.stats().openStreams).toBe(1);
+    parent.close();
+    child.close();
+  });
+
   test('re-entrant mux.close() and throwing writable.write() cancel open sibling streams', async () => {
     if (resolveNativeAddonSync()) loadNativeAddonSync();
 

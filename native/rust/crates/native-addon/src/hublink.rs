@@ -6,13 +6,13 @@ use bytes::Bytes;
 use napi::bindgen_prelude::{within_runtime_if_available, Buffer, Uint8Array};
 use napi::Result;
 use napi_derive::napi;
+use net_hublink::mux::MuxReceiver;
 use net_hublink::{
     bridge_control_bypass, encode_length_prefixed, ByteStreamFramer, CancelCode, Hello,
     HublinkSession, LaneClass, Multiplexer, MuxEngine, MuxOptions, MuxStream, MuxStreamHandle,
     OpenStreamOptions, PollOutbound, Role, SessionMode, StreamEvent, StreamKind, StreamLanes,
     StreamSendOptions, TransportKind, VersionRange, MAX_WIRE_FRAME,
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{coded_error, hublink_error};
@@ -271,8 +271,8 @@ pub struct NativeHublinkSession {
     handshake_hash: Option<Vec<u8>>,
     verify_key: Option<String>,
     mux: Multiplexer,
-    incoming_streams: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<MuxStream>>>,
-    session_messages: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>>,
+    incoming_streams: Arc<tokio::sync::Mutex<MuxReceiver<MuxStream>>>,
+    session_messages: Arc<tokio::sync::Mutex<MuxReceiver<Bytes>>>,
 }
 
 impl Drop for NativeHublinkSession {
@@ -667,14 +667,16 @@ impl NativeHublinkStream {
         self.state.control.resume();
     }
 
+    /// Declares that `wait_readable()` / `try_recv()` will read this stream and
+    /// ends `wait_terminal_if_idle()`.
     #[napi]
-    pub fn cancel_idle_wait(&self) {
+    pub fn attach(&self) {
+        self.state.control.attach();
         self.state.idle_cancel.cancel();
     }
 
     /// Waits ONLY for cancellation or a pure remote FIN with zero buffered
-    /// messages until `cancel_idle_wait()` (called when `onMessage()` attaches
-    /// or `spliceStreams()` takes ownership).
+    /// messages until `attach()` is called or `spliceStreams()` takes ownership.
     #[napi]
     pub async fn wait_terminal_if_idle(&self) -> Option<NativeStreamEvent> {
         let mut guard = self.state.stream.lock().await;
@@ -687,15 +689,25 @@ impl NativeHublinkStream {
         }
     }
 
+    /// Waits until `try_recv()` has an event; `false` once none will come. Events
+    /// are taken synchronously so that `pause()` in a handler holds the next one.
     #[napi]
-    pub async fn recv(&self) -> Option<NativeStreamEvent> {
+    pub async fn wait_readable(&self) -> bool {
         let mut guard = self.state.stream.lock().await;
-        let stream = guard.as_mut()?;
+        let Some(stream) = guard.as_mut() else {
+            return false;
+        };
         tokio::select! {
             biased;
-            _ = self.state.splice_cancel.cancelled() => None,
-            ev = stream.recv() => ev.map(convert_stream_event),
+            _ = self.state.splice_cancel.cancelled() => false,
+            readable = stream.wait_readable() => readable,
         }
+    }
+
+    #[napi]
+    pub fn try_recv(&self) -> Option<NativeStreamEvent> {
+        let mut guard = self.state.stream.try_lock().ok()?;
+        guard.as_mut()?.try_recv().map(convert_stream_event)
     }
 }
 
@@ -765,8 +777,8 @@ struct StdioL1Inner {
     mux: Multiplexer,
     framer: ByteStreamFramer,
     max_wire: usize,
-    incoming_streams: mpsc::UnboundedReceiver<MuxStream>,
-    session_messages: mpsc::UnboundedReceiver<Bytes>,
+    incoming_streams: MuxReceiver<MuxStream>,
+    session_messages: MuxReceiver<Bytes>,
     streams: HashMap<u32, StdioStreamEntry>,
     writable: bool,
     close_delivered: bool,
@@ -807,25 +819,17 @@ impl StdioL1Inner {
         ids.sort_unstable();
         for id in ids {
             if let Some(entry) = self.streams.get_mut(&id) {
-                loop {
-                    let ev = if entry.attached {
-                        entry.stream.try_recv()
-                    } else {
-                        entry.stream.try_recv_terminal_unattached()
-                    };
-                    let Some(event) = ev else {
-                        break;
-                    };
-                    let is_term = matches!(event, StreamEvent::Cancelled { .. } | StreamEvent::End);
+                while let Some(event) = if entry.attached {
+                    entry.stream.try_recv()
+                } else {
+                    entry.stream.try_recv_terminal_unattached()
+                } {
                     stream_events.push(NativeStdioStreamEvent {
                         stream_id: id,
                         event: convert_stream_event(event),
                     });
-                    if is_term {
-                        break;
-                    }
                 }
-                if entry.stream.is_closed() && entry.stream.is_terminal_delivered() {
+                if entry.stream.is_finished() {
                     retired_stream_ids.push(id);
                 }
             }
@@ -869,9 +873,7 @@ impl StdioL1Inner {
         let post_retired: Vec<u32> = self
             .streams
             .iter()
-            .filter_map(|(&id, entry)| {
-                (entry.stream.is_closed() && entry.stream.is_terminal_delivered()).then_some(id)
-            })
+            .filter_map(|(&id, entry)| entry.stream.is_finished().then_some(id))
             .collect();
         for id in post_retired {
             self.streams.remove(&id);

@@ -74,7 +74,18 @@ test('observeTakeoverState classifies absent, occupied, internal and legacy obse
     pid: 4242,
     startToken: 'tok-1',
     socketId: '1/2/3',
+    standalone: false,
     hostedHere: true,
+  });
+  // The standalone daemon names its process, which must be the socket's peer.
+  const daemon = { kind: 'hello', socketId: '1/2/3', pid: 4242, startToken: 'tok-1', hostedHere: false } as const;
+  expect(observeTakeoverState({ ...daemon, hello: { ...internalHello, termcore: { pid: 4242 } } })).toMatchObject({
+    phase: 'adopted-internal',
+    standalone: true,
+  });
+  expect(observeTakeoverState({ ...daemon, hello: { ...internalHello, termcore: { pid: 4243 } } })).toMatchObject({
+    phase: 'occupied-unknown',
+    reason: 'inconclusive-handshake',
   });
   expect(
     observeTakeoverState({
@@ -140,6 +151,7 @@ test('decideCoreStart adopts running cores, refuses occupied-unknown, and only s
     pid: 4242,
     startToken: 'tok-1',
     socketId: '1/2/3',
+    standalone: true,
     hostedHere: false,
   };
   for (const pref of ['auto', 'internal', 'herdr-core'] as const) {
@@ -228,8 +240,8 @@ test('probeCoreTakeover is read-only and distinguishes absent, stale, occupied-u
   const refused = await callServeHC(coreFile, { op: Op.HC, action: 'ensure', core: 'internal' });
   expect([refused.ok, refused.code]).toEqual([false, HCCode.StartFailed]);
   expect(readFileSync(coreFile.socket, 'utf8')).toBe('foreign-file');
-  await core.close();
-  await coreFile.close();
+  core.release();
+  coreFile.release();
 });
 
 test('InternalCore.start and serveHC forbid parallel internal core start alongside a live FakeCore', async () => {
@@ -281,7 +293,7 @@ test('InternalCore.start and serveHC forbid parallel internal core start alongsi
     (await dialUnix(core.socket)).destroy();
   } finally {
     legacy.close();
-    await core.close();
+    core.release();
   }
 });
 
@@ -335,6 +347,6 @@ test('reconnect over adopted FakeCore preserves core identity, pid, startToken, 
     });
   } finally {
     legacy.close();
-    await core.close();
+    core.release();
   }
 });

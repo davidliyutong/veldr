@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{FrameCodecError, HublinkError};
 use crate::frame::{
@@ -30,6 +30,11 @@ pub const DEFAULT_MAX_SESSION_RECV_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 1024;
 pub const DEFAULT_MAX_OUT_OF_ORDER_IDS: usize = 65_536;
 pub const DEFAULT_SINGLE_PIPE_BULK_BURST: usize = 2;
+
+/// Memory a queued message costs besides its payload (queue slot, `Bytes`
+/// bookkeeping, frame header and allocator rounding). Flow credit counts payload
+/// bytes only, so without this charge empty messages would be free to queue.
+pub const QUEUED_MESSAGE_OVERHEAD: usize = 128;
 
 /// Configuration for the L1 Multiplexer.
 #[derive(Debug, Clone)]
@@ -184,6 +189,20 @@ impl FragmentBuffer {
 
 struct PauseState {
     bypass: Option<BypassPredicate>,
+    message_limit: usize,
+}
+
+/// Whether the application reads a stream. Its messages always pass through
+/// `recv_queue`, so the queue's length alone does not tell a reader that is about
+/// to take them from an application that is not reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// The application has not had its turn to attach a reader yet.
+    Undecided,
+    Absent {
+        message_limit: usize,
+    },
+    Attached,
 }
 
 struct StreamEntry {
@@ -205,6 +224,7 @@ struct StreamEntry {
     bytes_sent: u64,
     lifecycle: StreamLifecycle,
     remote_end_delivered: bool,
+    reader: Reader,
     paused: Option<PauseState>,
     in_ready_queue: bool,
     recv_notify: Arc<Notify>,
@@ -222,6 +242,49 @@ impl StreamEntry {
         head.kind == OutboundKind::Open
             || head.data.is_empty()
             || self.bytes_sent < self.peer_credit
+    }
+
+    /// How many messages `recv_queue` may hold. A reader that runs is bounded by
+    /// memory; one that does not run gets `MAX_PENDING_MESSAGES` more than were
+    /// queued when it stopped.
+    fn recv_message_limit(&self, attached_limit: usize) -> usize {
+        match (&self.paused, self.reader) {
+            (Some(paused), _) => paused.message_limit,
+            (None, Reader::Absent { message_limit }) => message_limit,
+            (None, Reader::Undecided | Reader::Attached) => attached_limit,
+        }
+    }
+
+    fn stopped_message_limit(&self, attached_limit: usize) -> usize {
+        (self.recv_queue.len() + MAX_PENDING_MESSAGES).min(attached_limit)
+    }
+
+    /// Whether `poll_stream_recv` would yield an event.
+    fn has_recv_event(&self) -> bool {
+        if !self.bypass_queue.is_empty() {
+            return true;
+        }
+        self.paused.is_none()
+            && (!self.recv_queue.is_empty()
+                || matches!(
+                    self.lifecycle,
+                    StreamLifecycle::Active {
+                        remote: RemoteStreamState::Draining,
+                        ..
+                    }
+                )
+                || self.has_undelivered_end())
+    }
+
+    fn has_undelivered_end(&self) -> bool {
+        !self.remote_end_delivered
+            && matches!(
+                self.lifecycle,
+                StreamLifecycle::Active {
+                    remote: RemoteStreamState::Ended,
+                    ..
+                }
+            )
     }
 
     fn recv_buffered_bytes(&self) -> usize {
@@ -257,6 +320,22 @@ pub enum PollOutbound {
     None,
 }
 
+type Delivery<T> = (T, OwnedSemaphorePermit);
+
+/// OPEN and SESSION_MSG payloads stay charged until the consumer takes them,
+/// even when the peer has already cancelled the stream.
+pub struct MuxReceiver<T>(mpsc::Receiver<Delivery<T>>);
+
+impl<T> MuxReceiver<T> {
+    pub async fn recv(&mut self) -> Option<T> {
+        self.0.recv().await.map(|(item, _)| item)
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, mpsc::error::TryRecvError> {
+        self.0.try_recv().map(|(item, _)| item)
+    }
+}
+
 pub(crate) struct MuxInner {
     pub(crate) role: Role,
     pub(crate) single_pipe: bool,
@@ -290,6 +369,7 @@ pub(crate) struct MuxInner {
 
     session_reassembly_bytes: usize,
     session_recv_bytes: usize,
+    session_recv_messages: usize,
 
     control_frames: VecDeque<Bytes>,
     ready_streams: [VecDeque<u32>; 3],
@@ -300,16 +380,17 @@ pub(crate) struct MuxInner {
     frames_sent: [u64; 3],
     frames_recv: [u64; 3],
 
-    incoming_streams_tx: Option<mpsc::UnboundedSender<MuxStream>>,
-    session_msg_tx: Option<mpsc::UnboundedSender<Bytes>>,
+    delivery_budget: Arc<Semaphore>,
+    incoming_streams_tx: Option<mpsc::Sender<Delivery<MuxStream>>>,
+    session_msg_tx: Option<mpsc::Sender<Delivery<Bytes>>>,
     closed_tx: watch::Sender<Option<String>>,
 }
 
 impl MuxInner {
     fn new(
         opts: MuxOptions,
-        incoming_streams_tx: mpsc::UnboundedSender<MuxStream>,
-        session_msg_tx: mpsc::UnboundedSender<Bytes>,
+        incoming_streams_tx: mpsc::Sender<Delivery<MuxStream>>,
+        session_msg_tx: mpsc::Sender<Delivery<Bytes>>,
         closed_tx: watch::Sender<Option<String>>,
     ) -> Result<Self, HublinkError> {
         let max_frame_bytes = opts.max_frame_bytes;
@@ -355,12 +436,14 @@ impl MuxInner {
             session_message: None,
             session_reassembly_bytes: 0,
             session_recv_bytes: 0,
+            session_recv_messages: 0,
             control_frames: VecDeque::new(),
             ready_streams: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             next_ping_id: 1,
             pending_pings: HashMap::new(),
             frames_sent: [0; 3],
             frames_recv: [0; 3],
+            delivery_budget: Arc::new(Semaphore::new(opts.max_session_recv_bytes)),
             incoming_streams_tx: Some(incoming_streams_tx),
             session_msg_tx: Some(session_msg_tx),
             closed_tx,
@@ -386,7 +469,24 @@ impl MuxInner {
         self.session_recv_bytes
             .saturating_add(self.session_reassembly_bytes)
             .saturating_add(add_bytes)
-            > self.max_session_recv_bytes
+            > self.delivery_budget.available_permits()
+    }
+
+    fn reserve_delivery(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        self.delivery_budget
+            .clone()
+            .try_acquire_many_owned(bytes.try_into().ok()?)
+            .ok()
+    }
+
+    fn attached_message_limit(&self) -> usize {
+        MAX_PENDING_MESSAGES.max(self.max_stream_recv_bytes / QUEUED_MESSAGE_OVERHEAD)
+    }
+
+    /// Whether the streams together hold so many messages that none may queue
+    /// more than `MAX_PENDING_MESSAGES`.
+    fn session_messages_exhausted(&self) -> bool {
+        self.session_recv_messages >= self.max_session_recv_bytes / QUEUED_MESSAGE_OVERHEAD
     }
 
     fn push_control_frame(&mut self, frame: Bytes) {
@@ -442,7 +542,8 @@ impl MuxInner {
             open_streams: self.streams.len(),
             opening_streams: self.opening_streams.len(),
             session_reassembly_bytes: self.session_reassembly_bytes,
-            session_recv_bytes: self.session_recv_bytes,
+            session_recv_bytes: self.session_recv_bytes
+                + (self.max_session_recv_bytes - self.delivery_budget.available_permits()),
             frames_sent: self.frames_sent,
             frames_recv: self.frames_recv,
         }
@@ -544,6 +645,7 @@ impl MuxInner {
                 remote: RemoteStreamState::Open,
             },
             remote_end_delivered: false,
+            reader: Reader::Undecided,
             paused: None,
             in_ready_queue: false,
             recv_notify: recv_notify.clone(),
@@ -616,10 +718,26 @@ impl MuxInner {
     }
 
     pub(crate) fn pause_stream(&mut self, id: u32, bypass: Option<BypassPredicate>) {
+        let attached_limit = self.attached_message_limit();
         if let Some(st) = self.streams.get_mut(&id) {
             if matches!(st.lifecycle, StreamLifecycle::Active { .. }) {
-                st.paused = Some(PauseState { bypass });
+                let message_limit = match &st.paused {
+                    Some(paused) => paused.message_limit,
+                    None => st.stopped_message_limit(attached_limit),
+                };
+                st.paused = Some(PauseState {
+                    bypass,
+                    message_limit,
+                });
             }
+        }
+    }
+
+    /// Marks the stream as read by the application. Polling it does so too; a
+    /// reader that starts asynchronously calls this at once.
+    pub(crate) fn attach_reader(&mut self, id: u32) {
+        if let Some(st) = self.streams.get_mut(&id) {
+            st.reader = Reader::Attached;
         }
     }
 
@@ -641,12 +759,14 @@ impl MuxInner {
         let mut result: Option<StreamEvent> = None;
 
         if let Some(st) = self.streams.get_mut(&id) {
+            st.reader = Reader::Attached;
             // 1. Bypass frames always deliver first, even while paused, and
             // advance consumed_bytes/credit only when popped by the consumer.
             if let Some(msg) = st.bypass_queue.pop_front() {
                 let len = msg.data.len();
                 st.bypass_buffered = st.bypass_buffered.saturating_sub(len);
                 self.session_recv_bytes = self.session_recv_bytes.saturating_sub(len);
+                self.session_recv_messages -= 1;
                 st.consumed_bytes += len as u64;
                 if matches!(
                     st.lifecycle,
@@ -665,6 +785,7 @@ impl MuxInner {
                     let len = msg.data.len();
                     st.recv_buffered = st.recv_buffered.saturating_sub(len);
                     self.session_recv_bytes = self.session_recv_bytes.saturating_sub(len);
+                    self.session_recv_messages -= 1;
                     st.consumed_bytes += len as u64;
 
                     let desired = st.consumed_bytes + st.recv_window as u64;
@@ -683,7 +804,7 @@ impl MuxInner {
                             };
                         }
                         result = Some(StreamEvent::End);
-                    } else if remote == RemoteStreamState::Ended {
+                    } else if st.has_undelivered_end() {
                         st.remote_end_delivered = true;
                         result = Some(StreamEvent::End);
                     }
@@ -712,22 +833,35 @@ impl MuxInner {
         (result, wake)
     }
 
+    pub(crate) fn stream_has_recv_event(&self, id: u32) -> bool {
+        match self.streams.get(&id) {
+            Some(st) => st.has_recv_event(),
+            None => self.terminal_streams.contains_key(&id),
+        }
+    }
+
+    /// Whether the stream is over in both directions and `poll_stream_recv` has
+    /// nothing left to yield for it.
+    pub(crate) fn is_stream_finished(&self, id: u32) -> bool {
+        !self.streams.contains_key(&id) && !self.terminal_streams.contains_key(&id)
+    }
+
     /// Polls ONLY for a terminal event (`Cancelled`, or pure `End` with zero
     /// buffered messages while unpaused) without popping queued inbound messages
     /// or replenishing flow credit. Used by N-API stream wrappers before a JS
     /// `onMessage` listener is attached or before zero-copy splicing takes over.
     pub(crate) fn poll_stream_terminal_unattached(&mut self, id: u32) -> Option<StreamEvent> {
+        let attached_limit = self.attached_message_limit();
         if let Some(st) = self.streams.get_mut(&id) {
+            if st.reader == Reader::Undecided {
+                st.reader = Reader::Absent {
+                    message_limit: st.stopped_message_limit(attached_limit),
+                };
+            }
             if st.paused.is_none()
                 && st.recv_queue.is_empty()
                 && st.bypass_queue.is_empty()
-                && matches!(
-                    st.lifecycle,
-                    StreamLifecycle::Active {
-                        remote: RemoteStreamState::Ended,
-                        ..
-                    }
-                )
+                && st.has_undelivered_end()
             {
                 st.remote_end_delivered = true;
                 return Some(StreamEvent::End);
@@ -771,6 +905,7 @@ impl MuxInner {
             st.recv_buffered = 0;
             st.bypass_buffered = 0;
         }
+        self.session_recv_messages -= st.recv_queue.len() + st.bypass_queue.len();
         st.recv_queue.clear();
         st.bypass_queue.clear();
 
@@ -1048,8 +1183,8 @@ impl MuxInner {
                 if needs_terminal {
                     self.terminal_streams
                         .insert(commit.stream_id, StreamLifecycle::Closed);
-                    notify.notify_waiters();
                 }
+                notify.notify_waiters();
             }
         }
         if let Some(tx) = commit.done {
@@ -1188,7 +1323,7 @@ impl MuxInner {
             || self
                 .incoming_streams_tx
                 .as_ref()
-                .is_none_or(mpsc::UnboundedSender::is_closed)
+                .is_none_or(mpsc::Sender::is_closed)
         {
             self.reject_open(id, CancelCode::Refused, "no stream handler");
             return;
@@ -1234,10 +1369,9 @@ impl MuxInner {
             self.reject_open(id, CancelCode::MessageTooLarge, "open payload too large");
             return;
         }
-        if (more || has_pending)
-            && (self.would_overflow_reassembly(len)
-                || total > self.max_stream_recv_bytes
-                || self.would_overflow_session_recv(len))
+        if self.would_overflow_session_recv(len)
+            || ((more || has_pending)
+                && (self.would_overflow_reassembly(len) || total > self.max_stream_recv_bytes))
         {
             self.reject_open(id, CancelCode::Overflow, "open reassembly overflow");
             return;
@@ -1270,6 +1404,20 @@ impl MuxInner {
         inner_arc: &Arc<Mutex<MuxInner>>,
         wake_driver: &Arc<Notify>,
     ) {
+        // Reserve before constructing the handle: dropping a rejected MuxStream
+        // would take this same mux lock again.
+        let Some(slot) = self
+            .incoming_streams_tx
+            .clone()
+            .and_then(|tx| tx.try_reserve_owned().ok())
+        else {
+            self.reject_open(id, CancelCode::Refused, "incoming stream queue full");
+            return;
+        };
+        let Some(budget) = self.reserve_delivery(open_payload.len()) else {
+            self.reject_open(id, CancelCode::Overflow, "open payload overflow");
+            return;
+        };
         if !self.record_peer_id_seen(id) {
             return;
         }
@@ -1322,6 +1470,7 @@ impl MuxInner {
                 },
             },
             remote_end_delivered: false,
+            reader: Reader::Undecided,
             paused: None,
             in_ready_queue: false,
             recv_notify: recv_notify.clone(),
@@ -1344,13 +1493,7 @@ impl MuxInner {
             recv_notify,
             write_notify,
         );
-        if self
-            .incoming_streams_tx
-            .as_ref()
-            .is_none_or(|tx| tx.send(handle).is_err())
-        {
-            self.cancel_stream_by_id(id, CancelCode::Refused, "no stream handler", true);
-        }
+        slot.send((handle, budget));
     }
 
     fn handle_data(
@@ -1395,6 +1538,11 @@ impl MuxInner {
         let max_session_recv = self.max_session_recv_bytes;
         let would_overflow_reasm = self.would_overflow_reassembly(len);
         let would_overflow_sess = self.would_overflow_session_recv(len);
+        let attached_limit = self.attached_message_limit();
+        let session_messages_exhausted = self.session_messages_exhausted();
+        let queue_full = |queued: usize, limit: usize| {
+            queued >= limit || (queued >= MAX_PENDING_MESSAGES && session_messages_exhausted)
+        };
 
         let mut cancel_req: Option<(CancelCode, &'static str)> = None;
         let mut credit_frame: Option<Bytes> = None;
@@ -1473,7 +1621,7 @@ impl MuxInner {
                             || next_msg_bytes > max_session_reassembly
                             || would_overflow_sess);
                     let overflow_bypass = is_bypass
-                        && (st.bypass_queue.len() >= MAX_PENDING_MESSAGES
+                        && (queue_full(st.bypass_queue.len(), attached_limit)
                             || st
                                 .recv_buffered
                                 .saturating_add(st.bypass_buffered)
@@ -1481,7 +1629,7 @@ impl MuxInner {
                                 > max_stream_recv
                             || would_overflow_sess);
                     let overflow_queue = !is_bypass
-                        && (st.recv_queue.len() >= MAX_PENDING_MESSAGES
+                        && (queue_full(st.recv_queue.len(), st.recv_message_limit(attached_limit))
                             || st
                                 .recv_buffered
                                 .saturating_add(st.bypass_buffered)
@@ -1501,6 +1649,7 @@ impl MuxInner {
                         };
                         st.received_bytes += len as u64;
                         let msg_len = msg.len();
+                        self.session_recv_messages += 1;
                         if is_bypass {
                             st.bypass_queue.push_back(InboundMessage { data: msg, aux });
                             st.bypass_buffered += msg_len;
@@ -1613,6 +1762,10 @@ impl MuxInner {
             self.close("session message exceeds maxMessageBytes");
             return;
         }
+        if self.would_overflow_session_recv(len) {
+            self.close("session message receive buffer overflow");
+            return;
+        }
         if more {
             if self.would_overflow_reassembly(len) {
                 self.close("session message reassembly overflow");
@@ -1629,7 +1782,13 @@ impl MuxInner {
             None => frame.payload,
         };
         if let Some(tx) = self.session_msg_tx.as_ref() {
-            let _ = tx.send(msg);
+            let Some(budget) = self.reserve_delivery(msg.len()) else {
+                self.close("session message receive buffer overflow");
+                return;
+            };
+            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send((msg, budget)) {
+                self.close("session message queue full");
+            }
         }
     }
 }
@@ -1706,13 +1865,13 @@ impl MuxEngine {
         (
             Self,
             Multiplexer,
-            mpsc::UnboundedReceiver<MuxStream>,
-            mpsc::UnboundedReceiver<Bytes>,
+            MuxReceiver<MuxStream>,
+            MuxReceiver<Bytes>,
         ),
         HublinkError,
     > {
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
-        let (session_msg_tx, session_msg_rx) = mpsc::unbounded_channel();
+        let (incoming_tx, incoming_rx) = mpsc::channel(opts.max_concurrent_streams.max(1));
+        let (session_msg_tx, session_msg_rx) = mpsc::channel(MAX_PENDING_MESSAGES);
         let (closed_tx, closed_rx) = watch::channel(None);
         let inner = Arc::new(Mutex::new(MuxInner::new(
             opts,
@@ -1731,7 +1890,12 @@ impl MuxEngine {
             wake_driver,
             closed_rx,
         };
-        Ok((engine, mux, incoming_rx, session_msg_rx))
+        Ok((
+            engine,
+            mux,
+            MuxReceiver(incoming_rx),
+            MuxReceiver(session_msg_rx),
+        ))
     }
 
     pub fn wake_handle(&self) -> Arc<Notify> {
@@ -1998,14 +2162,7 @@ impl Multiplexer {
     pub fn spawn_l1_only(
         l0: L0Transport,
         mut opts: MuxOptions,
-    ) -> Result<
-        (
-            Self,
-            mpsc::UnboundedReceiver<MuxStream>,
-            mpsc::UnboundedReceiver<Bytes>,
-        ),
-        HublinkError,
-    > {
+    ) -> Result<(Self, MuxReceiver<MuxStream>, MuxReceiver<Bytes>), HublinkError> {
         opts.single_pipe = opts.single_pipe || l0.sender.is_single_pipe();
         opts.max_frame_bytes = opts.max_frame_bytes.min(l0.sender.max_message());
         let (engine, mux, incoming_rx, session_msg_rx) = MuxEngine::new(opts)?;

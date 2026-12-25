@@ -190,7 +190,3 @@ export function darwinIsWatchableFs(): boolean {
 export function isWatchableFs(_path: string): boolean {
   return true;
 }
-
-export async function isWatchableFsAsync(_path: string): Promise<boolean> {
-  return true;
-}

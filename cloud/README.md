@@ -47,7 +47,7 @@ STUN alone connects across cone NATs; symmetric NATs, cellular carriers and clie
   pnpm exec wrangler secret put CF_TURN_API_TOKEN --config wrangler.local.toml
   ```
 
-- **coturn:** set `TURN_URLS` (`turns:`/`turn:` URIs) in `cloud/wrangler.local.toml` and the secret `TURN_SHARED_SECRET` to coturn's `static-auth-secret`; `TURN_HMAC_ALG` is `SHA-1` (coturn's) or `SHA-256`.
+- **coturn:** set `TURN_URLS` (`turns:`/`turn:` URIs) in `cloud/wrangler.local.toml` and the secret `TURN_SHARED_SECRET` to coturn's `static-auth-secret`; `TURN_HMAC_ALG` is `SHA-1` (coturn's) or `SHA-256`. Hubs and desktop apps relay over `turn:` URIs only, UDP or `?transport=tcp`; `turns:` serves the phone's browser, so list a `turn:` URI beside it.
 
 ## Development
 
