@@ -1,7 +1,7 @@
 // Comprehensive tests for all 6 Agent SessionDrivers (Claude Code, Codex,
 // Antigravity, Kimi Code, Grok, OpenCode), strict ambiguity detection, and
 // OpenCode's read-only SQLite worker isolation.
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { extended } from '#shared/testdata/extended.ts';
 import {
@@ -24,6 +24,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionFrom, TranscriptCode } from '#shared/proto/agentproto/index.ts';
+import { requireNativeAddon } from '../sys/libc.ts';
 import { openCodeDbPaths } from './opencode.ts';
 import type { ProcEntry, ProcSource } from './procs.ts';
 import { Resolver } from './sessions.ts';
@@ -1053,6 +1054,353 @@ describe('in-place edit & cache invalidation across rolloutMeta, Resolver.stamp,
       expect(JSON.stringify(updated?.events)).toContain('Final completed answer');
     } finally {
       db.close();
+    }
+  });
+
+  test('JSONL unchanged fast-path does 0 content reads, utimesSync verifies without reset & updates stamp, and mid-file tamper resets on same-size edit or append', async () => {
+    const e = makeTempEnv();
+    const s1 = sid(95);
+    const sessDir = join(e.home, '.grok', 'sessions', encodeURIComponent('/work/demo'), s1);
+    mkdirSync(sessDir, { recursive: true });
+    const updates = join(sessDir, 'updates.jsonl');
+    const line1 =
+      JSON.stringify({
+        method: 'session/update',
+        params: {
+          _meta: { agentTimestampMs: 1_700_000_001_000 },
+          update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'PROMPT-ALPHA' } },
+        },
+      }) + '\n';
+    const padLine =
+      JSON.stringify({
+        method: 'session/update',
+        params: {
+          _meta: { agentTimestampMs: 1_700_000_002_000 },
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P'.repeat(5000) } },
+        },
+      }) + '\n';
+    writeFileSync(updates, line1 + padLine);
+
+    let fhReads = 0;
+    const origOpen = e.r.openTranscript.bind(e.r);
+    e.r.openTranscript = async (kind, id) => {
+      const opened = await origOpen(kind, id);
+      const origRead = opened.fh.read.bind(opened.fh);
+      opened.fh.read = (async (...args: Parameters<typeof origRead>) => {
+        fhReads++;
+        return origRead(...args);
+      }) as typeof opened.fh.read;
+      return opened;
+    };
+
+    const addon = requireNativeAddon();
+    const verifySpy = spyOn(addon, 'ioVerifyFilePrefixFd');
+    const advanceSpy = spyOn(addon, 'ioAdvanceFilePrefixFd');
+    try {
+      const init = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: 0, back: true });
+      expect(init.file).toBeTruthy();
+
+      // 1. Unchanged JSONL forward poll: 0 content reads, 0 prefix verifications, 0 advances.
+      fhReads = 0;
+      verifySpy.mockClear();
+      advanceSpy.mockClear();
+      const idle1 = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false });
+      const idle2 = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false });
+      expect(idle1).toMatchObject({ file: init.file, first: init.next, next: init.next, events: [] });
+      expect(idle2).toMatchObject({ file: init.file, first: init.next, next: init.next, events: [] });
+      expect(fhReads).toBe(0);
+      expect(verifySpy).toHaveBeenCalledTimes(0);
+      expect(advanceSpy).toHaveBeenCalledTimes(0);
+
+      // 2. utimesSync (metadata change, identical size & content): verifies once without reset,
+      // skips tailJsonlTranscript, and refreshes cursor stamp so subsequent polls are 0-read again.
+      const t1 = new Date(Date.now() + 60_000);
+      utimesSync(updates, t1, t1);
+      fhReads = 0;
+      verifySpy.mockClear();
+      advanceSpy.mockClear();
+      const touched = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false });
+      expect(touched).toMatchObject({ file: init.file, first: init.next, next: init.next, events: [] });
+      expect(verifySpy).toHaveBeenCalledTimes(1);
+      expect(fhReads).toBe(0);
+      expect(advanceSpy).toHaveBeenCalledTimes(0);
+
+      fhReads = 0;
+      verifySpy.mockClear();
+      const afterTouchIdle = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false });
+      expect(afterTouchIdle).toMatchObject({ file: init.file, first: init.next, next: init.next, events: [] });
+      expect(fhReads).toBe(0);
+      expect(verifySpy).toHaveBeenCalledTimes(0);
+
+      // 3. Mid-file tamper + same-size + utimesSync: MUST verify and reset cursor & file ID.
+      const fd1 = openSync(updates, 'r+');
+      try {
+        writeSync(fd1, Buffer.from('BRAVO', 'utf8'), 0, 5, line1.indexOf('ALPHA'));
+      } finally {
+        closeSync(fd1);
+      }
+      const t2 = new Date(Date.now() + 120_000);
+      utimesSync(updates, t2, t2);
+      verifySpy.mockClear();
+      const sameSizeReset = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false });
+      expect(verifySpy).toHaveBeenCalledTimes(1);
+      expect(sameSizeReset.file).not.toBe(init.file);
+      expect(sameSizeReset.first).toBe(0);
+      expect(sameSizeReset.next).toBe(init.next);
+      expect(JSON.stringify(sameSizeReset.events)).toContain('PROMPT-BRAVO');
+
+      // 4. Mid-file tamper + append (growth): MUST ALWAYS run full verifyPrefix and reset cursor & file ID.
+      const fd2 = openSync(updates, 'r+');
+      try {
+        writeSync(fd2, Buffer.from('CHARL', 'utf8'), 0, 5, line1.indexOf('ALPHA'));
+      } finally {
+        closeSync(fd2);
+      }
+      const line3 =
+        JSON.stringify({
+          method: 'session/update',
+          params: {
+            _meta: { agentTimestampMs: 1_700_000_005_000 },
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'APPENDED-AFTER-TAMPER' } },
+          },
+        }) + '\n';
+      appendFileSync(updates, line3);
+      verifySpy.mockClear();
+      const growReset = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: sameSizeReset.next, back: false });
+      expect(verifySpy).toHaveBeenCalledTimes(1);
+      expect(growReset.file).not.toBe(sameSizeReset.file);
+      expect(growReset.first).toBe(0);
+      expect(JSON.stringify(growReset.events)).toContain('PROMPT-CHARL');
+      expect(JSON.stringify(growReset.events)).toContain('APPENDED-AFTER-TAMPER');
+    } finally {
+      verifySpy.mockRestore();
+      advanceSpy.mockRestore();
+    }
+  });
+
+  test('concurrent tailOneTranscript coalesces to 1 verification, aborting caller A does not abort caller B, and aborting all cancels underlying verify', async () => {
+    const e = makeTempEnv();
+    const s1 = sid(96);
+    const sessDir = join(e.home, '.grok', 'sessions', encodeURIComponent('/work/demo'), s1);
+    mkdirSync(sessDir, { recursive: true });
+    const updates = join(sessDir, 'updates.jsonl');
+    const mkLine = (text: string, ts: number) =>
+      JSON.stringify({
+        method: 'session/update',
+        params: {
+          _meta: { agentTimestampMs: ts },
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+        },
+      }) + '\n';
+    writeFileSync(updates, mkLine('BASE-LINE', 1_700_000_001_000));
+
+    const init = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: 0, back: true });
+    let statDoneCount = 0;
+    let statTarget = 0;
+    let statReached = Promise.withResolvers<void>();
+    const waitStats = async (n: number) => {
+      statDoneCount = 0;
+      statTarget = n;
+      statReached = Promise.withResolvers<void>();
+      return statReached.promise;
+    };
+    const origOpen = e.r.openTranscript.bind(e.r);
+    e.r.openTranscript = async (kind, id) => {
+      const opened = await origOpen(kind, id);
+      const origStat = opened.fh.stat.bind(opened.fh);
+      opened.fh.stat = (async (...args: Parameters<typeof origStat>) => {
+        const res = await origStat(...args);
+        statDoneCount++;
+        if (statTarget > 0 && statDoneCount >= statTarget) statReached.resolve();
+        return res;
+      }) as typeof opened.fh.stat;
+      return opened;
+    };
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    };
+
+    const addon = requireNativeAddon();
+    const origVerify = addon.ioVerifyFilePrefixFd.bind(addon);
+    let verifyCalls = 0;
+    let gate = Promise.withResolvers<void>();
+    let started = Promise.withResolvers<void>();
+    const cancelRef: { token: { readonly isCancelled: boolean } | null } = { token: null };
+    const verifySpy = spyOn(addon, 'ioVerifyFilePrefixFd').mockImplementation(async (fd, off, proof, requireNewline, checkStat, cancel) => {
+      verifyCalls++;
+      cancelRef.token = cancel ?? null;
+      started.resolve();
+      await gate.promise;
+      return origVerify(fd, off, proof, requireNewline, checkStat, cancel);
+    });
+    try {
+      // 1. Append a line, launch caller A (leader) and caller B (follower) concurrently.
+      // Aborting caller A must NOT abort caller B or close leader's fd before verify completes.
+      appendFileSync(updates, mkLine('CONC-APPEND-1', 1_700_000_002_000));
+      const acA = new AbortController();
+      const acB = new AbortController();
+      const pA = tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false }, { signal: acA.signal });
+      await started.promise;
+      const bJoined = waitStats(1);
+      const pB = tailOneTranscript(e.r, { kind: 'grok', session: s1, from: init.next, back: false }, { signal: acB.signal });
+      await bJoined;
+      await flushMicrotasks();
+      acA.abort(new DOMException('caller A aborted', 'AbortError'));
+      await expect(pA).rejects.toThrow();
+      expect(cancelRef.token?.isCancelled).toBe(false);
+
+      gate.resolve();
+      const resB = await pB;
+      expect(verifyCalls).toBe(1);
+      expect(resB.file).toBe(init.file);
+      expect(resB.first).toBe(init.next);
+      expect(JSON.stringify(resB.events)).toContain('CONC-APPEND-1');
+
+      // 2. Three concurrent callers on growth coalesce to 1 verification and all succeed cleanly
+      // without corrupting or sharing any NativePrefixHasher.
+      verifyCalls = 0;
+      gate = Promise.withResolvers<void>();
+      started = Promise.withResolvers<void>();
+      appendFileSync(updates, mkLine('CONC-APPEND-2', 1_700_000_003_000));
+      const p1 = tailOneTranscript(e.r, { kind: 'grok', session: s1, from: resB.next, back: false });
+      await started.promise;
+      const followersJoined = waitStats(2);
+      const p2 = tailOneTranscript(e.r, { kind: 'grok', session: s1, from: resB.next, back: false });
+      const p3 = tailOneTranscript(e.r, { kind: 'grok', session: s1, from: resB.next, back: false });
+      await followersJoined;
+      await flushMicrotasks();
+      gate.resolve();
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+      expect(verifyCalls).toBe(1);
+      for (const res of [r1, r2, r3]) {
+        expect(res.file).toBe(resB.file);
+        expect(res.first).toBe(resB.next);
+        expect(JSON.stringify(res.events)).toContain('CONC-APPEND-2');
+      }
+
+      // 3. Aborting ALL concurrent waiters cancels the underlying verification and evicts the in-flight slot.
+      verifyCalls = 0;
+      gate = Promise.withResolvers<void>();
+      started = Promise.withResolvers<void>();
+      const bump = new Date(Date.now() + 90_000);
+      utimesSync(updates, bump, bump);
+      const acC = new AbortController();
+      const acD = new AbortController();
+      const pC = tailOneTranscript(e.r, { kind: 'grok', session: s1, from: r1.next, back: false }, { signal: acC.signal });
+      await started.promise;
+      const dJoined = waitStats(1);
+      const pD = tailOneTranscript(e.r, { kind: 'grok', session: s1, from: r1.next, back: false }, { signal: acD.signal });
+      await dJoined;
+      await flushMicrotasks();
+      acC.abort(new DOMException('caller C aborted', 'AbortError'));
+      await expect(pC).rejects.toThrow();
+      expect(cancelRef.token?.isCancelled).toBe(false);
+      acD.abort(new DOMException('caller D aborted', 'AbortError'));
+      await expect(pD).rejects.toThrow();
+      expect(cancelRef.token?.isCancelled).toBe(true);
+      gate.resolve();
+      await flushMicrotasks();
+
+      // A fresh caller after full abort runs cleanly without seeing the aborted promise.
+      gate = Promise.withResolvers<void>();
+      gate.resolve();
+      started = Promise.withResolvers<void>();
+      const fresh = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: r1.next, back: false });
+      expect(verifyCalls).toBe(2);
+      expect(fresh).toMatchObject({ file: r1.file, first: r1.next, next: r1.next, events: [] });
+    } finally {
+      gate.resolve();
+      verifySpy.mockRestore();
+    }
+  });
+
+  test('OpenCode unchanged fast-path skips SQLite queries (including on 0444/0555) while UPDATE part invalidates sqliteStamp and resets', async () => {
+    const e = makeTempEnv();
+    const s1 = 'ses_fast0001';
+    const dbDir = join(e.home, '.local', 'share', 'opencode');
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, 'opencode.db');
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+        INSERT INTO session VALUES ('${s1}', '/work/demo', 'Fast-path OC', 1700000000000, 1700000001000);
+        INSERT INTO message VALUES ('m1', '${s1}', 1700000000100, '{"role":"user"}');
+        INSERT INTO part VALUES ('p1', 'm1', '${s1}', 1700000000101, '{"type":"text","text":"Hello OC"}');
+        INSERT INTO message VALUES ('m2', '${s1}', 1700000000200, '{"role":"assistant"}');
+        INSERT INTO part VALUES ('p2', 'm2', '${s1}', 1700000000201, '{"type":"text","text":"Draft reply"}');
+      `);
+
+      const init = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: 0, back: true });
+      expect(init.next).toBe(2);
+      expect(init.title).toBe('Fast-path OC');
+
+      const withDbSpy = spyOn(e.r.sqlWorker(), 'withDb');
+      try {
+        // 1. Unchanged forward poll on WAL DB performs 0 SQLite queries.
+        const idle = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: init.next, back: false });
+        expect(idle).toMatchObject({ file: init.file, first: 2, next: 2, title: 'Fast-path OC', events: [] });
+        expect(withDbSpy).toHaveBeenCalledTimes(0);
+
+        // 2. In-place UPDATE part invalidates sqliteStamp -> queries SQLite and resets cursor + file ID.
+        db.run('UPDATE part SET data = ? WHERE id = ?', ['{"type":"text","text":"Final reply"}', 'p2']);
+        const updated = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: init.next, back: false });
+        expect(withDbSpy).toHaveBeenCalledTimes(1);
+        expect(updated.file).not.toBe(init.file);
+        expect(updated.first).toBe(0);
+        expect(updated.next).toBe(2);
+        expect(JSON.stringify(updated.events)).toContain('Final reply');
+
+        // 3. Subsequent unchanged poll hits the fast-path again with 0 SQLite queries.
+        withDbSpy.mockClear();
+        const idleAfter = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: updated.next, back: false });
+        expect(idleAfter).toMatchObject({ file: updated.file, first: 2, next: 2, title: 'Fast-path OC', events: [] });
+        expect(withDbSpy).toHaveBeenCalledTimes(0);
+      } finally {
+        withDbSpy.mockRestore();
+      }
+    } finally {
+      db.close();
+    }
+
+    // 4. Strictly read-only 0444 DB inside 0555 directory: sqliteStamp succeeds read-only and
+    // unchanged forward polls skip SQLite completely without mutating files.
+    const eRo = makeTempEnv();
+    const roDir = join(eRo.home, '.local', 'share', 'opencode');
+    mkdirSync(roDir, { recursive: true });
+    const roPath = join(roDir, 'opencode.db');
+    const roDb = new Database(roPath);
+    try {
+      roDb.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+        INSERT INTO session VALUES ('${s1}', '/work/demo', 'ReadOnly OC', 1700000000000, 1700000001000);
+        INSERT INTO message VALUES ('m1', '${s1}', 1700000000100, '{"role":"user"}');
+        INSERT INTO part VALUES ('p1', 'm1', '${s1}', 1700000000101, '{"type":"text","text":"RO prompt"}');
+      `);
+    } finally {
+      roDb.close();
+    }
+    chmodSync(roPath, 0o444);
+    chmodSync(roDir, 0o555);
+    try {
+      const roInit = await tailOneTranscript(eRo.r, { kind: 'opencode', session: s1, from: 0, back: true });
+      expect(roInit.next).toBe(1);
+      const roSpy = spyOn(eRo.r.sqlWorker(), 'withDb');
+      try {
+        const roIdle = await tailOneTranscript(eRo.r, { kind: 'opencode', session: s1, from: roInit.next, back: false });
+        expect(roIdle).toMatchObject({ file: roInit.file, first: 1, next: 1, title: 'ReadOnly OC', events: [] });
+        expect(roSpy).toHaveBeenCalledTimes(0);
+      } finally {
+        roSpy.mockRestore();
+      }
+    } finally {
+      chmodSync(roDir, 0o755);
+      chmodSync(roPath, 0o644);
     }
   });
 });

@@ -14,19 +14,41 @@ import { linuxMetrics, linuxProcesses } from './linux.ts';
 import { Rates } from './rates.ts';
 import { MONITOR_DEFAULTS, baseMetrics, osCpuTicks, type MonitorOptions, type Sampling } from './sample.ts';
 import { sendSignal } from './signal.ts';
+import type { DiskIO, Metrics, Network } from './types.ts';
 import { actOnRemovableVolume, listRemovableVolumes, type VolumeContext } from './volumes.ts';
 
 export type { MonitorOptions } from './sample.ts';
 
+const ZERO_NET: Network = { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 };
+const ZERO_DISK_IO: DiskIO = { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 };
+
+function projectSummary(full: Metrics): Metrics {
+  return {
+    ...full,
+    disks: [],
+    sensors: undefined,
+    network: { ...ZERO_NET },
+    diskIO: { ...ZERO_DISK_IO },
+  };
+}
+
+interface Sampler<T> {
+  (signal: AbortSignal): Promise<T>;
+  /** Returns the current in-flight or TTL-fresh sample promise, if any. */
+  peek(): Promise<T> | undefined;
+}
+
 /** Keeps one in-flight sample per session and reuses it briefly on success. */
-function sampler<T>(ttlMs: number, read: () => T | Promise<T>) {
+function sampler<T>(ttlMs: number, read: () => T | Promise<T>): Sampler<T> {
   let current: Promise<T> | undefined;
   let validUntil = 0;
-  return (signal: AbortSignal) => {
+  const active = (): Promise<T> | undefined => (current && performance.now() < validUntil ? current : undefined);
+  const run = ((signal: AbortSignal) => {
     signal.throwIfAborted();
-    if (!current || performance.now() >= validUntil) {
+    let p = active();
+    if (!p) {
       validUntil = Infinity;
-      current = Promise.resolve()
+      p = Promise.resolve()
         .then(read)
         .then(
           (value) => {
@@ -34,13 +56,19 @@ function sampler<T>(ttlMs: number, read: () => T | Promise<T>) {
             return value;
           },
           (error) => {
-            current = undefined;
+            if (current === p) {
+              current = undefined;
+              validUntil = 0;
+            }
             throw error;
           },
         );
+      current = p;
     }
-    return waitForResult(current, signal);
-  };
+    return waitForResult(p, signal);
+  }) as Sampler<T>;
+  run.peek = active;
+  return run;
 }
 
 export const monitorMachine = (opts: Partial<MonitorOptions> = {}) =>
@@ -85,7 +113,13 @@ export const monitorMachine = (opts: Partial<MonitorOptions> = {}) =>
     });
     return {
       actions: {
-        metrics: (p, ctx) => (p.summary ? summaryMetrics(ctx.signal) : fullMetrics(ctx.signal)),
+        metrics: (p, ctx) => {
+          if (!p.summary) return fullMetrics(ctx.signal);
+          ctx.signal.throwIfAborted();
+          const full = fullMetrics.peek();
+          if (full) return waitForResult(full, ctx.signal).then(projectSummary);
+          return summaryMetrics(ctx.signal);
+        },
         processes: (_, ctx) => processes(ctx.signal),
         signal: (p) => sendSignal(p.pid, p.signal),
         volumesList: (_, ctx) => listRemovableVolumes(volumeCtx(ctx.signal)),

@@ -3,6 +3,7 @@
 // temperature, the one macOS gives without root or the SMC and IOHID
 // interfaces.
 import { join } from 'node:path';
+import { mapLimit } from '../../../backend/shared/lib/wait.ts';
 import type { Bounded } from './io.ts';
 import { parseNum, round1, truncateBytes } from './num.ts';
 import type { Fan, Sensors, Temp } from './types.ts';
@@ -11,10 +12,47 @@ import type { Fan, Sensors, Temp } from './types.ts';
 export const MAX_SENSORS = 128;
 /** Bounds the hwmon and thermal zone directories scanned. */
 const MAX_CHIPS = 64;
+/** Concurrency cap for sysfs sensor reads. */
+const SENSOR_CONCURRENCY = 16;
+/** TTL for static hwmon/thermal topology, labels, and threshold limits. */
+const SENSOR_CACHE_TTL_MS = 60_000;
 /** Outside this range (°C) a reading is an unconnected input or an error
  * value (-128, 255…), not a temperature. */
 const MIN_C = -50;
 const MAX_C = 200;
+
+interface CachedTempChannel {
+  readonly chip: string;
+  readonly label: string;
+  readonly inputPath: string;
+  readonly highC?: number;
+  readonly critC?: number;
+}
+
+interface CachedFanChannel {
+  readonly chip: string;
+  readonly label: string;
+  readonly inputPath: string;
+  readonly minRpm?: number;
+  readonly maxRpm?: number;
+}
+
+interface CachedThermalChannel {
+  readonly label: string;
+  readonly tempPath: string;
+  readonly highC?: number;
+  readonly critC?: number;
+}
+
+interface SensorCache {
+  readonly sysRoot: string;
+  readonly until: number;
+  readonly temps: readonly CachedTempChannel[];
+  readonly fans: readonly CachedFanChannel[];
+  thermals?: readonly CachedThermalChannel[];
+}
+
+const sensorCache = new WeakMap<Bounded, SensorCache>();
 
 /** a before b, with runs of digits compared by value ("Core 2" before
  * "Core 10"). */
@@ -102,76 +140,180 @@ export async function sysfsSensors(io: Bounded, sysRoot: string, ms: number, sig
     const v = await num(p);
     return v === null ? null : round1(v / 1000);
   };
-  const temps: Temp[] = [];
-  const fans: Fan[] = [];
-  const hwmon = join(sysRoot, 'class', 'hwmon');
-  const seen = new Map<string, number>();
-  for (const d of await numbered(io, hwmon, 'hwmon', ms)) {
+  const now = performance.now();
+  const existing = sensorCache.get(io);
+  let cached = existing && existing.sysRoot === sysRoot && now < existing.until ? existing : undefined;
+
+  if (!cached) {
+    const hwmon = join(sysRoot, 'class', 'hwmon');
+    const hwmonDirs = await numbered(io, hwmon, 'hwmon', ms);
+    const rawChips = await mapLimit(hwmonDirs, SENSOR_CONCURRENCY, async (d) => {
+      signal?.throwIfAborted();
+      const dir = join(hwmon, d);
+      const names = await io.names(dir, ms);
+      if (!names) return null;
+      const fileSet = new Set(names);
+      const rawName = fileSet.has('name') ? await text(join(dir, 'name')) : '';
+      return { d, dir, names, fileSet, rawName };
+    });
+
+    const seen = new Map<string, number>();
+    const tempSpecs: Array<{ chip: string; dir: string; n: number; fileSet: Set<string> }> = [];
+    const fanSpecs: Array<{ chip: string; dir: string; n: number; fileSet: Set<string> }> = [];
+    for (const rc of rawChips) {
+      if (!rc) continue;
+      let chip = rc.rawName || rc.d;
+      seen.set(chip, (seen.get(chip) ?? 0) + 1);
+      if (seen.get(chip)! > 1) chip += ` (${rc.d})`;
+      const ts = rc.names
+        .map((n) => sensorIndex(n, TEMP_INPUT))
+        .filter((n): n is number => n !== null)
+        .sort((a, b) => a - b);
+      const fs = rc.names
+        .map((n) => sensorIndex(n, FAN_INPUT))
+        .filter((n): n is number => n !== null)
+        .sort((a, b) => a - b);
+      for (const n of ts) tempSpecs.push({ chip, dir: rc.dir, n, fileSet: rc.fileSet });
+      for (const n of fs) fanSpecs.push({ chip, dir: rc.dir, n, fileSet: rc.fileSet });
+    }
+
+    const [cachedTemps, cachedFans] = await Promise.all([
+      mapLimit(tempSpecs, SENSOR_CONCURRENCY, async ({ chip, dir, n, fileSet }): Promise<CachedTempChannel> => {
+        signal?.throwIfAborted();
+        const base = `temp${n}`;
+        const p = join(dir, base);
+        const [rawLabel, high, crit] = await Promise.all([
+          fileSet.has(base + '_label') ? text(p + '_label') : Promise.resolve(''),
+          fileSet.has(base + '_max') ? milliC(p + '_max') : Promise.resolve(null),
+          fileSet.has(base + '_crit') ? milliC(p + '_crit') : Promise.resolve(null),
+        ]);
+        return {
+          chip,
+          label: rawLabel || base,
+          inputPath: p + '_input',
+          ...(high !== null && high > 0 && high <= MAX_C ? { highC: high } : {}),
+          ...(crit !== null && crit > 0 && crit <= MAX_C ? { critC: crit } : {}),
+        };
+      }),
+      mapLimit(fanSpecs, SENSOR_CONCURRENCY, async ({ chip, dir, n, fileSet }): Promise<CachedFanChannel> => {
+        signal?.throwIfAborted();
+        const base = `fan${n}`;
+        const p = join(dir, base);
+        const [rawLabel, min, max] = await Promise.all([
+          fileSet.has(base + '_label') ? text(p + '_label') : Promise.resolve(''),
+          fileSet.has(base + '_min') ? num(p + '_min') : Promise.resolve(null),
+          fileSet.has(base + '_max') ? num(p + '_max') : Promise.resolve(null),
+        ]);
+        return {
+          chip,
+          label: rawLabel || base,
+          inputPath: p + '_input',
+          ...(min !== null && min > 0 ? { minRpm: round1(min) } : {}),
+          ...(max !== null && max > 0 ? { maxRpm: round1(max) } : {}),
+        };
+      }),
+    ]);
+
     signal?.throwIfAborted();
-    const dir = join(hwmon, d);
-    let chip = (await text(join(dir, 'name'))) || d;
-    seen.set(chip, (seen.get(chip) ?? 0) + 1);
-    if (seen.get(chip)! > 1) chip += ` (${d})`;
-    const names = await io.names(dir, ms);
-    if (!names) continue;
-    const ts = names
-      .map((n) => sensorIndex(n, TEMP_INPUT))
-      .filter((n): n is number => n !== null)
-      .sort((a, b) => a - b);
-    const fs = names
-      .map((n) => sensorIndex(n, FAN_INPUT))
-      .filter((n): n is number => n !== null)
-      .sort((a, b) => a - b);
-    for (const n of ts) {
-      if (temps.length >= MAX_SENSORS) break;
-      const p = join(dir, `temp${n}`);
-      const c = await milliC(p + '_input');
-      if (c === null) continue;
-      const t: Temp = { chip, label: (await text(p + '_label')) || `temp${n}`, tempC: c };
-      const high = await milliC(p + '_max');
-      if (high !== null && high > 0 && high <= MAX_C) t.highC = high;
-      const crit = await milliC(p + '_crit');
-      if (crit !== null && crit > 0 && crit <= MAX_C) t.critC = crit;
-      temps.push(t);
-    }
-    for (const n of fs) {
-      if (fans.length >= MAX_SENSORS) break;
-      const p = join(dir, `fan${n}`);
-      const rpm = await num(p + '_input');
-      if (rpm === null || rpm < 0) continue;
-      const f: Fan = { chip, label: (await text(p + '_label')) || `fan${n}`, rpm };
-      const min = await num(p + '_min');
-      if (min !== null && min > 0) f.minRpm = round1(min);
-      const max = await num(p + '_max');
-      if (max !== null && max > 0) f.maxRpm = round1(max);
-      fans.push(f);
-    }
+    cached = {
+      sysRoot,
+      until: performance.now() + SENSOR_CACHE_TTL_MS,
+      temps: cachedTemps,
+      fans: cachedFans,
+    };
+    sensorCache.set(io, cached);
   }
+
+  const [tempVals, fanVals] = await Promise.all([
+    mapLimit(cached.temps, SENSOR_CONCURRENCY, (ch) => milliC(ch.inputPath)),
+    mapLimit(cached.fans, SENSOR_CONCURRENCY, (ch) => num(ch.inputPath)),
+  ]);
+
+  const temps: Temp[] = [];
+  for (let i = 0; i < cached.temps.length && temps.length < MAX_SENSORS; i++) {
+    const c = tempVals[i];
+    if (c === null) continue;
+    const ch = cached.temps[i];
+    temps.push({
+      chip: ch.chip,
+      label: ch.label,
+      tempC: c,
+      ...(ch.highC !== undefined ? { highC: ch.highC } : {}),
+      ...(ch.critC !== undefined ? { critC: ch.critC } : {}),
+    });
+  }
+
+  const fans: Fan[] = [];
+  for (let i = 0; i < cached.fans.length && fans.length < MAX_SENSORS; i++) {
+    const rpm = fanVals[i];
+    if (rpm === null || rpm < 0) continue;
+    const ch = cached.fans[i];
+    fans.push({
+      chip: ch.chip,
+      label: ch.label,
+      rpm,
+      ...(ch.minRpm !== undefined ? { minRpm: ch.minRpm } : {}),
+      ...(ch.maxRpm !== undefined ? { maxRpm: ch.maxRpm } : {}),
+    });
+  }
+
   if (!temps.length) {
     signal?.throwIfAborted();
-    const thermal = join(sysRoot, 'class', 'thermal');
-    for (const d of await numbered(io, thermal, 'thermal_zone', ms)) {
-      if (temps.length >= MAX_SENSORS) break;
-      const dir = join(thermal, d);
-      const c = await milliC(join(dir, 'temp'));
+    let thermals = cached.thermals;
+    if (!thermals) {
+      const thermal = join(sysRoot, 'class', 'thermal');
+      const zoneDirs = await numbered(io, thermal, 'thermal_zone', ms);
+      const built = await mapLimit(zoneDirs, SENSOR_CONCURRENCY, async (d): Promise<CachedThermalChannel | null> => {
+        signal?.throwIfAborted();
+        const dir = join(thermal, d);
+        const names = await io.names(dir, ms);
+        if (!names) return null;
+        const fileSet = new Set(names);
+        if (!fileSet.has('temp')) return null;
+        const label = (fileSet.has('type') ? await text(join(dir, 'type')) : '') || d;
+        let highC: number | undefined;
+        let critC: number | undefined;
+        for (let i = 0; i < 16; i++) {
+          const typeFile = `trip_point_${i}_type`;
+          if (!fileSet.has(typeFile)) break;
+          const kind = await text(join(dir, typeFile));
+          if (!kind) break;
+          const tempFile = `trip_point_${i}_temp`;
+          if (!fileSet.has(tempFile)) continue;
+          const v = await milliC(join(dir, tempFile));
+          if (v === null || v <= 0 || v > MAX_C) continue;
+          if (kind === 'critical' && (critC === undefined || v < critC)) critC = v;
+          else if ((kind === 'hot' || kind === 'passive') && (highC === undefined || v < highC)) highC = v;
+        }
+        return {
+          label,
+          tempPath: join(dir, 'temp'),
+          ...(highC !== undefined ? { highC } : {}),
+          ...(critC !== undefined ? { critC } : {}),
+        };
+      });
+      signal?.throwIfAborted();
+      thermals = built.filter((x): x is CachedThermalChannel => x !== null);
+      cached.thermals = thermals;
+    }
+    const thermalVals = await mapLimit(thermals, SENSOR_CONCURRENCY, (ch) => milliC(ch.tempPath));
+    for (let i = 0; i < thermals.length && temps.length < MAX_SENSORS; i++) {
+      const c = thermalVals[i];
       if (c === null) continue;
-      const t: Temp = { chip: 'thermal', label: (await text(join(dir, 'type'))) || d, tempC: c };
-      for (let i = 0; i < 16; i++) {
-        const p = join(dir, `trip_point_${i}`);
-        const kind = await text(p + '_type');
-        if (!kind) break;
-        const v = await milliC(p + '_temp');
-        if (v === null || v <= 0 || v > MAX_C) continue;
-        if (kind === 'critical' && (t.critC === undefined || v < t.critC)) t.critC = v;
-        else if ((kind === 'hot' || kind === 'passive') && (t.highC === undefined || v < t.highC)) t.highC = v;
-      }
-      temps.push(t);
+      const ch = thermals[i];
+      temps.push({
+        chip: 'thermal',
+        label: ch.label,
+        tempC: c,
+        ...(ch.highC !== undefined ? { highC: ch.highC } : {}),
+        ...(ch.critC !== undefined ? { critC: ch.critC } : {}),
+      });
     }
   }
   return finishSensors({ temps, fans });
 }
 
-/** The battery's temperature from `ioreg -rn AppleSmartBattery -w0`, whose
+/** The battery's temperature from `ioreg -rn AppleSmartBattery -d 1 -w0`, whose
  * "Temperature" key is in hundredths of a degree Celsius. */
 export function parseBatteryTemp(raw: string): Sensors | undefined {
   for (const line of raw.split('\n')) {

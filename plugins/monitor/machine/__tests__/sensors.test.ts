@@ -1,6 +1,6 @@
 // Temperatures and fans: the hwmon class and the thermal zones over trees
 // of their files, the bound on a scan that does not answer, the battery.
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, expect, spyOn, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -149,4 +149,88 @@ test('natural order', () => {
     ['acpitz', 'coretemp', true],
   ];
   for (const [a, b, want] of cases) expect([a, b, naturalLess(a, b)]).toEqual([a, b, want]);
+});
+
+test('hwmon skips non-existent optional files via fileSet and caches static topology/labels/limits for 60s while refreshing live inputs', async () => {
+  const root = tree({
+    'class/hwmon/hwmon0/name': 'coretemp',
+    'class/hwmon/hwmon0/temp1_input': '50000',
+    'class/hwmon/hwmon0/temp1_label': 'Package',
+    'class/hwmon/hwmon0/temp1_max': '85000',
+    'class/hwmon/hwmon0/temp2_input': '45000',
+    'class/hwmon/hwmon0/fan1_input': '1200',
+  });
+  const io = new Bounded();
+  const textPaths: string[] = [];
+  const namesPaths: string[] = [];
+  const origText = io.text.bind(io);
+  io.text = ((p: string, ms: number) => {
+    textPaths.push(p);
+    return origText(p, ms);
+  }) as typeof io.text;
+  const origNames = io.names.bind(io);
+  io.names = ((p: string, ms: number) => {
+    namesPaths.push(p);
+    return origNames(p, ms);
+  }) as typeof io.names;
+
+  const first = await sysfsSensors(io, root, 1000);
+  expect(first).toEqual({
+    temps: [
+      { chip: 'coretemp', label: 'Package', tempC: 50, highC: 85 },
+      { chip: 'coretemp', label: 'temp2', tempC: 45 },
+    ],
+    fans: [{ chip: 'coretemp', label: 'fan1', rpm: 1200 }],
+  });
+  // Missing optional files (temp1_crit, temp2_label/max/crit, fan1_label/min/max) must never be read.
+  expect(textPaths.some((p) => p.endsWith('temp1_crit') || p.endsWith('temp2_label') || p.endsWith('fan1_min'))).toBe(false);
+
+  // Update dynamic *_input readings and re-scan on the same Bounded within 60s:
+  // 0 readdir calls, 0 static metadata reads, ONLY *_input reads!
+  writeFileSync(join(root, 'class/hwmon/hwmon0/temp1_input'), '61500\n');
+  writeFileSync(join(root, 'class/hwmon/hwmon0/fan1_input'), '1850\n');
+  textPaths.length = 0;
+  namesPaths.length = 0;
+
+  const second = await sysfsSensors(io, root, 1000);
+  expect(second).toEqual({
+    temps: [
+      { chip: 'coretemp', label: 'Package', tempC: 61.5, highC: 85 },
+      { chip: 'coretemp', label: 'temp2', tempC: 45 },
+    ],
+    fans: [{ chip: 'coretemp', label: 'fan1', rpm: 1850 }],
+  });
+  expect(namesPaths).toEqual([]);
+  expect(textPaths.every((p) => p.endsWith('_input'))).toBe(true);
+  expect(textPaths).toHaveLength(3);
+});
+
+test('Bounded shares one earliest-deadline timer across concurrent runs and honors mixed shorter deadlines', async () => {
+  const io = new Bounded();
+  const setTimeoutSpy = spyOn(globalThis, 'setTimeout');
+  try {
+    // 50 concurrent runs with the same timeout allocate only 1 shared timer.
+    const deferred = Array.from({ length: 50 }, () => Promise.withResolvers<number>());
+    const runs = deferred.map((d, i) => io.run(`same:${i}`, 2000, () => d.promise));
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+    deferred.forEach((d, i) => d.resolve(i));
+    expect(await Promise.all(runs)).toEqual(Array.from({ length: 50 }, (_, i) => i));
+  } finally {
+    setTimeoutSpy.mockRestore();
+  }
+
+  // Mixed deadlines: a shorter-deadline run added after a longer-deadline run still times out promptly
+  // while the longer-deadline run stays pending and resolves cleanly.
+  const longD = Promise.withResolvers<string>();
+  const longP = io.run('long', 2000, () => longD.promise);
+  const t0 = performance.now();
+  const shortD = Promise.withResolvers<string>();
+  const shortP = io.run('short', 25, () => shortD.promise);
+  expect(await shortP).toBeNull();
+  expect(performance.now() - t0).toBeLessThan(500);
+  expect(io.busy('long')).toBe(true);
+  expect(io.busy('short')).toBe(true);
+  longD.resolve('long-ok');
+  shortD.resolve('late');
+  expect(await longP).toBe('long-ok');
 });
