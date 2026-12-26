@@ -17,14 +17,17 @@ import type { ExcalidrawCanvasProps } from '../ExcalidrawCanvas';
 import type { CanvasHandle } from '../board';
 
 const canvasSpy: {
+  renders: number;
   lastProps?: ExcalidrawCanvasProps;
   apply: ReturnType<typeof vi.fn<CanvasHandle['apply']>>;
 } = {
+  renders: 0,
   apply: vi.fn<CanvasHandle['apply']>(),
 };
 
 vi.mock('../ExcalidrawCanvas', () => ({
   ExcalidrawCanvas: (props: ExcalidrawCanvasProps) => {
+    canvasSpy.renders += 1;
     canvasSpy.lastProps = props;
     props.onApiReady?.({
       apply: canvasSpy.apply,
@@ -127,6 +130,7 @@ describe('whiteboard plugin', () => {
   let root: Root;
 
   beforeEach(() => {
+    canvasSpy.renders = 0;
     canvasSpy.lastProps = undefined;
     canvasSpy.apply.mockClear();
     useWhiteboards.setState({
@@ -1119,5 +1123,58 @@ describe('whiteboard plugin', () => {
     expect([...document.querySelectorAll('.picker [role=option]')].map((o) => o.textContent)).toEqual([
       expect.stringContaining('Design Board'),
     ]);
+  });
+
+  it('ignores unrelated machine/terminal updates in WhiteboardPane and computes workspace options lazily on open', async () => {
+    const rec = makeRecord();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: [toSummary(rec)] });
+        if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'GET') {
+          return jsonResponse({ ...rec, live: { session: 's1', seq: 0 } });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    await act(async () => root.render(pane(rec.id)));
+    await settle();
+    expect(host.querySelector('.mock-excalidraw')).not.toBeNull();
+
+    // Unrelated updates to other machines' layouts/terminals or machine metadata
+    // must trigger zero re-renders of WhiteboardPane / ExcalidrawCanvas.
+    const rendersBefore = canvasSpy.renders;
+    await act(async () => {
+      useStore.setState((s) => ({
+        machines: {
+          ...s.machines,
+          gpu: { ...s.machines.gpu, label: 'GPU Cluster Renamed' } as never,
+        },
+      }));
+      useTerms.setState((s) => ({
+        machines: {
+          ...s.machines,
+          gpu: {
+            layout: {
+              version: 2,
+              selected: 0,
+              workspaces: [{ id: 'ml', name: 'Inference', cwd: '/ml', selected: 0, tabs: [] }],
+            },
+          } as never,
+        },
+      }));
+    });
+    expect(canvasSpy.renders).toBe(rendersBefore);
+
+    // Opening the workspaces dropdown lazily reads the latest machine/workspace snapshot.
+    const wsButton = host.querySelector<HTMLButtonElement>('[data-action="whiteboard.workspaces"] .picker-button')!;
+    await act(async () => {
+      wsButton.click();
+    });
+    const labels = [...document.querySelectorAll<HTMLElement>('.picker [role=option] .picker-label')].map((o) => o.textContent);
+    expect(labels).toContain('Inference');
   });
 });

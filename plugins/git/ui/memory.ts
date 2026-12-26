@@ -147,6 +147,15 @@ export function useCommitDraft(m: string, root: string, head?: string) {
   return { message: draft.message, amend, edit, toggle, pending: !!pending, submit };
 }
 
+/** Narrow subscription to Amend and commit-in-flight flags so ChangesView
+ * skips re-rendering while the user types a commit message. */
+export function useCommitAmend(m: string, root: string): { amend: boolean; pending: boolean } {
+  const store = panelMemory(m, root).commit;
+  const amend = useZustandStore(store, (s) => s.draft.kind !== 'commit');
+  const pending = useZustandStore(store, (s) => !!s.pending);
+  return { amend, pending };
+}
+
 type Field = 'collapsed' | 'view' | 'selection' | 'opened';
 
 export function useKept<F extends Field>(m: string, root: string, field: F) {

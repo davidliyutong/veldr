@@ -325,9 +325,14 @@ const extOf = (name: string) => {
   return i > 0 ? name.slice(i + 1) : '';
 };
 
-/** A folder's entries in order. */
+const sortedCache = new WeakMap<readonly RemoteStat[], Partial<Record<SortOrder, RemoteStat[]>>>();
+
+/** A folder's entries in order (cached per entries array & sort order). */
 export function sortEntries(entries: readonly RemoteStat[], order: SortOrder = 'default'): RemoteStat[] {
-  return [...entries].sort((a, b) => {
+  let byOrder = sortedCache.get(entries);
+  const cached = byOrder?.[order];
+  if (cached) return cached;
+  const sorted = [...entries].sort((a, b) => {
     if (order !== 'mixed' && a.is_dir !== b.is_dir) return (a.is_dir ? -1 : 1) * (order === 'filesFirst' ? -1 : 1);
     if (order === 'type' && !a.is_dir && !b.is_dir) {
       const c = collator.compare(extOf(a.name), extOf(b.name));
@@ -336,6 +341,12 @@ export function sortEntries(entries: readonly RemoteStat[], order: SortOrder = '
     if (order === 'modified' && b.mtime !== a.mtime) return b.mtime - a.mtime;
     return collator.compare(a.name, b.name);
   });
+  if (!byOrder) {
+    byOrder = {};
+    sortedCache.set(entries, byOrder);
+  }
+  byOrder[order] = sorted;
+  return sorted;
 }
 
 const excluders = new WeakMap<readonly string[], (name: string) => boolean>();
@@ -356,7 +367,11 @@ export interface CompiledFilter {
   active: boolean;
   query: string;
   needle: string;
+  /** Basename segment used to highlight plain substring matches. */
+  highlightNeedle?: string;
   re?: RegExp;
+  /** Pre-compiled global case-insensitive RegExp reused across row highlights. */
+  highlightRe?: RegExp;
   matchPath: boolean;
   error?: string;
 }
@@ -367,10 +382,13 @@ export function compileFilter(filter: string, regex = false): CompiledFilter {
   const matchPath = query.includes('/');
   if (!regex) {
     const needle = query.replace(/^\.\//, '').toLowerCase();
-    return { active: needle !== '', query, needle, matchPath: needle.includes('/') };
+    const active = needle !== '';
+    const hasSlash = needle.includes('/');
+    const highlightNeedle = active ? (hasSlash ? (needle.split('/').filter(Boolean).pop() ?? '') : needle) : undefined;
+    return { active, query, needle, highlightNeedle, matchPath: hasSlash };
   }
   try {
-    return { active: true, query, needle: '', re: new RegExp(query, 'i'), matchPath };
+    return { active: true, query, needle: '', re: new RegExp(query, 'i'), highlightRe: new RegExp(query, 'gi'), matchPath };
   } catch (e) {
     return { active: true, query, needle: '', matchPath, error: e instanceof Error ? e.message : String(e) };
   }
@@ -385,24 +403,21 @@ function filterMatches(c: CompiledFilter, name: string, rel: string): boolean {
   return name.toLowerCase().includes(c.needle);
 }
 
-/** Character ranges in name matched by the active filter (for highlighting). */
-export function filterHighlight(name: string, filter: string, regex = false): Array<[number, number]> | undefined {
-  const c = compileFilter(filter, regex);
+/** Character ranges in name matched by the active filter (for highlighting).
+ * Accepts either a pre-compiled CompiledFilter (hot path: zero per-row RegExp
+ * allocations) or raw `(filter, regex)` strings. */
+export function filterHighlight(name: string, filter: string | CompiledFilter, regex = false): Array<[number, number]> | undefined {
+  const c = typeof filter === 'string' ? compileFilter(filter, regex) : filter;
   if (!c.active || c.error) return undefined;
-  if (!regex) {
-    const lower = name.toLowerCase();
-    const target = c.matchPath ? (c.needle.split('/').filter(Boolean).pop() ?? '') : c.needle;
+  if (!c.highlightRe) {
+    const target = c.highlightNeedle ?? (c.matchPath ? (c.needle.split('/').filter(Boolean).pop() ?? '') : c.needle);
     if (!target) return undefined;
-    const at = lower.indexOf(target);
+    const at = name.toLowerCase().indexOf(target);
     return at < 0 ? undefined : [[at, at + target.length]];
   }
   const ranges: Array<[number, number]> = [];
-  let g: RegExp;
-  try {
-    g = new RegExp(c.query, 'gi');
-  } catch {
-    return undefined;
-  }
+  const g = c.highlightRe;
+  g.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = g.exec(name)) !== null && ranges.length < 64) {
     if (m[0].length === 0) {
@@ -412,6 +427,7 @@ export function filterHighlight(name: string, filter: string, regex = false): Ar
     }
     ranges.push([m.index, m.index + m[0].length]);
   }
+  g.lastIndex = 0;
   return ranges.length ? ranges : undefined;
 }
 
@@ -680,16 +696,38 @@ export function getScrollMemory(m: string, root: string): number {
 }
 
 export function setScrollMemory(m: string, root: string, scrollTop: number) {
+  const k = memKey(m, root);
+  const existing = treeMemory.peek(k);
+  if (existing) {
+    // Update scrollTop in place without cloning/filtering up to MAX_EXPANDED entries.
+    existing.scrollTop = scrollTop;
+    const prevKept = kept.peek(k);
+    kept.set(k, {
+      expanded: prevKept ? prevKept.expanded : Object.keys(existing.expanded).slice(-MAX_KEPT_EXPANDED),
+      scrollTop,
+    });
+    return;
+  }
+  const prevKept = kept.peek(k);
+  if (prevKept) {
+    treeMemory.set(k, {
+      expanded: Object.fromEntries(prevKept.expanded.map((p) => [p, true as const])),
+      selection: [],
+      filter: '',
+      scrollTop,
+    });
+    kept.set(k, { expanded: prevKept.expanded, scrollTop });
+    return;
+  }
   const s = treeState();
   const same = s.m === m && s.root === root;
-  const prev = memoryOf(memKey(m, root));
   putMemory(m, root, {
-    expanded: same ? Object.fromEntries(Object.entries(s.expanded).filter(([p]) => within(p, root))) : (prev?.expanded ?? {}),
-    selection: same ? [...s.selection] : (prev?.selection ?? []),
-    cursor: same ? s.cursor : prev?.cursor,
-    anchor: same ? s.anchor : prev?.anchor,
-    filter: same ? s.filter : (prev?.filter ?? ''),
-    filterRegex: same ? s.filterRegex : prev?.filterRegex,
+    expanded: same ? Object.fromEntries(Object.entries(s.expanded).filter(([p]) => within(p, root))) : {},
+    selection: same ? [...s.selection] : [],
+    cursor: same ? s.cursor : undefined,
+    anchor: same ? s.anchor : undefined,
+    filter: same ? s.filter : '',
+    filterRegex: same ? s.filterRegex : undefined,
     scrollTop,
   });
 }

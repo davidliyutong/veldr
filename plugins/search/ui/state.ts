@@ -4,6 +4,7 @@
 // search (else the panel follows the focused pane's), the last result, and
 // which files are collapsed. One search runs
 // at a time: a new one cancels the one in flight (the machine stops it).
+import { mainWindow } from '@workspace/ui/window';
 import { create } from 'zustand';
 import { actions } from '@host/workspace';
 import { localOverridesChanged, registerLocalOverride } from '@host/localOverrides';
@@ -16,6 +17,8 @@ import { paramsKey } from './model';
 
 export const RESPECT_IGNORE_SETTING = 'search.respectIgnoreFiles';
 export const MAX_HISTORY = 30;
+/** Debounce delay before persisting search panel state to localStorage. */
+export const PERSIST_DEBOUNCE_MS = 400;
 
 const defaultNoIgnore = () => settingValue(RESPECT_IGNORE_SETTING) === false;
 
@@ -136,6 +139,12 @@ const searches = readOwner(
 );
 
 let ignoreDefault = defaultNoIgnore();
+let activePersistFlush: (() => void) | undefined;
+
+/** Flushes any pending debounced search panel persistence write immediately. */
+export function flushSearchPersistence(): void {
+  activePersistFlush?.();
+}
 
 export function bindSearch(ctx: PluginContext) {
   const { signal } = ctx;
@@ -143,11 +152,34 @@ export function bindSearch(ctx: PluginContext) {
     ignoreDefault = defaultNoIgnore();
     setSearch({ noIgnore: ignoreDefault });
   }
+  let persistTimer: ReturnType<typeof setTimeout> | undefined;
+  let persistDirty = false;
+  const flushPersist = () => {
+    if (persistTimer !== undefined) {
+      clearTimeout(persistTimer);
+      persistTimer = undefined;
+    }
+    if (!persistDirty) return;
+    persistDirty = false;
+    const s = useSearch.getState();
+    writePersistent(KEPT, Object.fromEntries(KEPT_FIELDS.map((k) => [k, s[k]])));
+  };
+  activePersistFlush = flushPersist;
   ctx.onDeactivate(
     useSearch.subscribe((s, prev) => {
-      if (KEPT_FIELDS.some((k) => s[k] !== prev[k])) writePersistent(KEPT, Object.fromEntries(KEPT_FIELDS.map((k) => [k, s[k]])));
+      if (!KEPT_FIELDS.some((k) => s[k] !== prev[k])) return;
+      persistDirty = true;
+      if (persistTimer !== undefined) clearTimeout(persistTimer);
+      persistTimer = setTimeout(flushPersist, PERSIST_DEBOUNCE_MS);
     }),
   );
+  const win = mainWindow();
+  win?.addEventListener('pagehide', flushPersist);
+  ctx.onDeactivate(() => {
+    win?.removeEventListener('pagehide', flushPersist);
+    flushPersist();
+    if (activePersistFlush === flushPersist) activePersistFlush = undefined;
+  });
 
   ctx.onDeactivate(
     useSettings.subscribe((st, prev) => {

@@ -224,6 +224,7 @@ const editor = {
   originalSide: side(),
   diffListener: undefined as (() => void) | undefined,
   opts: {} as Record<string, unknown>,
+  layoutCalls: 0,
   setModel(m: { original: FakeModel; modified: FakeModel }) {
     this.model = m;
   },
@@ -243,6 +244,9 @@ const editor = {
     return this.lineChanges;
   },
   goToDiff() {},
+  layout() {
+    this.layoutCalls++;
+  },
   updateOptions(o: Record<string, unknown>) {
     Object.assign(this.opts, o);
   },
@@ -310,6 +314,8 @@ import { settle } from '@test/hub';
 import { withService } from '@test/plugins';
 import { useDialog } from '@workspace/ui/dialogState';
 import { isItem, type MenuEntry } from '@workspace/ui/contextMenu';
+import { activeFindTarget } from '@host/findTarget';
+import { monacoFindKey } from '@host/editorFind';
 import { gitPlugin } from '../index';
 
 const ROOT = '/r';
@@ -350,14 +356,15 @@ describe('DiffPane', () => {
   const flush = async () => {
     for (let i = 0; i < 4; i++) await act(async () => settle());
   };
-  const render = async (view: Record<string, unknown>) => {
+  const render = async (view: Record<string, unknown>, opts: { shown?: boolean; focused?: boolean } = {}) => {
     await act(async () =>
       root.render(
         createElement(DiffPane, {
           m: 'm',
           pane: 'view:d1',
           view: { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', ...view },
-          focused: true,
+          focused: opts.focused ?? true,
+          ...(opts.shown !== undefined ? { shown: opts.shown } : {}),
         }),
       ),
     );
@@ -391,6 +398,7 @@ describe('DiffPane', () => {
     diffScrollStore.clear();
     editor.model = undefined;
     editor.lineChanges = [];
+    editor.layoutCalls = 0;
     editor.modifiedSide = side();
     editor.originalSide = side();
     useGit.setState({ repos: {} });
@@ -1525,6 +1533,75 @@ describe('DiffPane', () => {
       await flush();
       expect(shared.dirty).toBe(false);
       expect(writes().at(-1)?.body).toBe('a\nB\nc\nD\nshared\n');
+    });
+
+    it('pauses background fetches and find target when shown={false}, then refreshes once and calls layout() on shown={true}', async () => {
+      const k = repoKey('m', ROOT);
+      useGit.setState({
+        repos: {
+          [k]: {
+            version: 1,
+            refs: 1,
+            readAt: 0,
+            status: {
+              branch: 'main',
+              head: 'h1',
+              ahead: 0,
+              behind: 0,
+              files: [{ path: 'f.txt', x: 'M', y: 'M', kind: 'changed', mtime: 5000, size: 8 }],
+            },
+          },
+        },
+      });
+      await render({ mode: 'worktree' }, { shown: true });
+      const diffHost = () => host.querySelector<HTMLElement>('.git-diff-host')!;
+      diffHost().tabIndex = -1;
+      diffHost().focus();
+      expect(activeFindTarget()?.id).toBe(monacoFindKey('m', 'view:d1'));
+      expect(editor.layoutCalls).toBe(0);
+
+      // Hide the kept diff pane: find target deactivates and background st.version bumps fetch nothing.
+      await render({ mode: 'worktree' }, { shown: false });
+      expect(activeFindTarget()).toBeUndefined();
+      const blobReadsWhileVisible = gets.filter((u) => u.includes('/git/blob')).length;
+
+      blobs.worktree = { text: 'a\nB\nc\nD\nv4\n', mtime: 8000 };
+      for (let v = 2; v <= 4; v++) {
+        await act(async () =>
+          useGit.setState((s) => ({
+            repos: {
+              ...s.repos,
+              [k]: {
+                ...s.repos[k],
+                version: v,
+                status: {
+                  ...s.repos[k].status!,
+                  files: [{ path: 'f.txt', x: 'M', y: 'M', kind: 'changed', mtime: 5000 + v * 1000, size: 10 + v }],
+                },
+              },
+            },
+          })),
+        );
+        await flush();
+      }
+      expect(gets.filter((u) => u.includes('/git/blob')).length).toBe(blobReadsWhileVisible);
+      expect(editor.layoutCalls).toBe(0);
+
+      // Returning to the tab triggers a single stale refresh + editor.layout() and re-activates find.
+      await render({ mode: 'worktree' }, { shown: true });
+      diffHost().focus();
+      expect(editor.layoutCalls).toBe(1);
+      expect(activeFindTarget()?.id).toBe(monacoFindKey('m', 'view:d1'));
+      const readsAfterReturn = gets.filter((u) => u.includes('/git/blob')).length;
+      // One pair (index + worktree), not 3x pairs for versions 2, 3, 4.
+      expect(readsAfterReturn - blobReadsWhileVisible).toBeLessThanOrEqual(2);
+      expect(editor.model!.modified.getValue()).toBe('a\nB\nc\nD\nv4\n');
+
+      // Hiding and showing again with no repo version change performs zero blob fetches, still lays out.
+      await render({ mode: 'worktree' }, { shown: false });
+      await render({ mode: 'worktree' }, { shown: true });
+      expect(editor.layoutCalls).toBe(2);
+      expect(gets.filter((u) => u.includes('/git/blob')).length).toBe(readsAfterReturn);
     });
   });
 });
