@@ -20,7 +20,7 @@ import * as fs from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { sameFile } from '#shared/host/regular.ts';
 import { MODE_BITS, owned } from './owner.ts';
-import { closeConn, DB, NewerError, notLink, open, userVersion, type Conn } from './store.ts';
+import { closeConn, DB, isPoisoningSqliteError, NewerError, notLink, open, userVersion, type Conn } from './store.ts';
 
 /** The name of a machine's shared database in its agent's data directory,
  * which is kept per host (hostFile: ~/.<slug>[-<instance>]/machine-<host>.db).
@@ -302,13 +302,24 @@ function newerLayout(version: number) {
 /** A connection can outlive another writer's layout upgrade. Once observed
  * outside a transaction, protect all its handles, including existing ones.
  * An uncommitted change inside a transaction could still be rolled back. */
-function writableLayout(conn: Conn): boolean {
+function writableLayout(conn: Conn, pool?: Pool): boolean {
   if (conn.newer) return false;
-  const version = userVersion(conn.sqlite);
+  let version: number;
+  try {
+    version = userVersion(conn.sqlite);
+  } catch (e) {
+    if (pool && isPoisoningSqliteError(e)) pool.poisoned = true;
+    throw e;
+  }
   if (version === LAYOUT.length) return true;
   if (version < LAYOUT.length) throw new Error('store: shared layout regressed while open');
   if (!conn.depth) {
-    conn.sqlite.exec('PRAGMA query_only = 1');
+    try {
+      conn.sqlite.exec('PRAGMA query_only = 1');
+    } catch (e) {
+      if (pool && isPoisoningSqliteError(e)) pool.poisoned = true;
+      throw e;
+    }
     conn.version = version;
     conn.newer = newerLayout(version);
   }
@@ -316,7 +327,7 @@ function writableLayout(conn: Conn): boolean {
 }
 
 function handle(p: Pool, reused: boolean): DB {
-  if (reused) writableLayout(p.conn);
+  if (reused) writableLayout(p.conn, p);
   else if (p.conn.newer) p.conn.newer = newerLayout(p.conn.version);
   p.refs++;
   return new DB(p.conn, p);
@@ -391,7 +402,7 @@ export function migrateFeature(db: DB, feature: string, steps: readonly string[]
   const current = () => {
     const version = featureVersion(db, feature);
     if (version > n) throw new NewerError(`${feature} ${version}, the code knows ${n}`, version);
-    if (!writableLayout(db.conn)) throw new NewerError('the database is read-only', version);
+    if (!writableLayout(db.conn, db.pool)) throw new NewerError('the database is read-only', version);
     return version;
   };
   let version = current();

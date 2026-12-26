@@ -148,6 +148,13 @@ export const boardFileSchema = z
   })
   .passthrough();
 
+/** Authoritative predicate deciding whether a `data.files` entry is split into
+ * `whiteboard_files` (and eligible for `LiveScene`'s `unchangedFiles` elision).
+ * Entries failing this check remain inline in `whiteboards.data`. */
+export function isSplitBoardFile(fileId: string, raw: unknown): raw is BoardFile {
+  return isValidFileId(fileId) && boardFileSchema.safeParse(raw).success;
+}
+
 export const renameBoardBodySchema = z.object({
   title: z.string().max(WHITEBOARD_MAX_TITLE_CHARS * 2),
 });

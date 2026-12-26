@@ -493,4 +493,149 @@ describe('configureSharedPoolRetention', () => {
     expect(retention.stats().retained).toBe(0);
     expect(() => conn2.prepare('SELECT 1')).toThrow();
   });
+
+  test('poisoning SQLite errors in DB.prepare (run/get/all/iterate), ROLLBACK, and writableLayout evict the pool', () => {
+    const retention = configureSharedPoolRetention({ idleMs: 30_000 });
+
+    // 1. DB.prepare() run / get / all / iterate hitting real SQLITE_FULL poisons the pool.
+    const modes = ['run', 'get', 'all', 'iterate'] as const;
+    for (const mode of modes) {
+      const p = join(temp(), `poison-prep-${mode}.db`);
+      const db = openShared(p);
+      const conn = db.sqlite;
+      db.migrate('x', ['CREATE TABLE x_t (b TEXT)']);
+      db.exec('PRAGMA max_page_count = 3');
+      const payload = 'x'.repeat(65_536);
+      const st = db.prepare(mode === 'run' ? 'INSERT INTO x_t VALUES (?)' : 'INSERT INTO x_t VALUES (?) RETURNING b');
+      expect(() => {
+        if (mode === 'run') st.run(payload);
+        else if (mode === 'get') st.get(payload);
+        else if (mode === 'all') st.all(payload);
+        else st.iterate(payload).next();
+      }).toThrow();
+      db.close();
+      expect(pools.has(p)).toBe(false);
+      expect(retention.stats().retained).toBe(0);
+      expect(() => conn.prepare('SELECT 1')).toThrow();
+    }
+
+    // 2. Mid-iteration SQLITE_CORRUPT inside DB.prepare().iterate().next() poisons the pool.
+    {
+      const p = join(temp(), 'poison-iter-mid.db');
+      const db = openShared(p);
+      const conn = db.sqlite;
+      db.migrate('x', ['CREATE TABLE x_t (n INTEGER)']);
+      db.run('INSERT INTO x_t VALUES (1)');
+      const origPrepare = conn.prepare.bind(conn);
+      conn.prepare = ((sql: string) => {
+        const real = origPrepare(sql);
+        const origIter = real.iterate.bind(real);
+        real.iterate = ((...args: unknown[]) => {
+          const it = origIter(...(args as []));
+          let step = 0;
+          return {
+            [Symbol.iterator]() {
+              return this;
+            },
+            next() {
+              if (step++ === 0) return it.next();
+              throw Object.assign(new Error('database disk image is malformed'), { errcode: 11 });
+            },
+            return(v?: unknown) {
+              return it.return ? it.return(v as never) : { done: true as const, value: undefined };
+            },
+          };
+        }) as typeof real.iterate;
+        return real;
+      }) as typeof conn.prepare;
+      try {
+        const iter = db.prepare('SELECT n FROM x_t').iterate();
+        expect(iter.next()).toEqual({ done: false, value: { n: 1 } });
+        expect(() => iter.next()).toThrow('malformed');
+      } finally {
+        conn.prepare = origPrepare;
+      }
+      db.close();
+      expect(pools.has(p)).toBe(false);
+      expect(retention.stats().retained).toBe(0);
+      expect(() => conn.prepare('SELECT 1')).toThrow();
+    }
+
+    // 3. ROLLBACK throwing a poisoning SQLite error after a normal JS error in fn poisons even when isTransaction is false.
+    {
+      const p = join(temp(), 'poison-rollback.db');
+      const db = openShared(p);
+      const conn = db.sqlite;
+      const origExec = conn.exec.bind(conn);
+      conn.exec = ((sql: string) => {
+        if (sql === 'ROLLBACK') {
+          origExec(sql); // leaves isTransaction === false before throwing I/O error
+          throw Object.assign(new Error('disk I/O error'), { errcode: 10 });
+        }
+        return origExec(sql);
+      }) as typeof conn.exec;
+      try {
+        expect(() =>
+          db.update(() => {
+            throw new Error('normal failure');
+          }),
+        ).toThrow('normal failure');
+      } finally {
+        conn.exec = origExec;
+      }
+      expect(db.pool?.poisoned).toBe(true);
+      db.close();
+      expect(pools.has(p)).toBe(false);
+      expect(retention.stats().retained).toBe(0);
+      expect(() => conn.prepare('SELECT 1')).toThrow();
+    }
+
+    // 4. writableLayout() poisoning error during openShared reuse (refs > 0) poisons the pool.
+    {
+      const p = join(temp(), 'poison-reuse-layout.db');
+      const db = openShared(p);
+      const conn = db.sqlite;
+      const origPrepare = conn.prepare.bind(conn);
+      conn.prepare = ((sql: string) => {
+        if (sql.includes('user_version')) {
+          throw Object.assign(new Error('disk I/O error'), { errcode: 10 });
+        }
+        return origPrepare(sql);
+      }) as typeof conn.prepare;
+      try {
+        expect(() => openShared(p)).toThrow('disk I/O error');
+      } finally {
+        conn.prepare = origPrepare;
+      }
+      expect(db.pool?.poisoned).toBe(true);
+      db.close();
+      expect(pools.has(p)).toBe(false);
+      expect(retention.stats().retained).toBe(0);
+      expect(() => conn.prepare('SELECT 1')).toThrow();
+    }
+
+    // 5. writableLayout() poisoning error during migrateFeature poisons the pool.
+    {
+      const p = join(temp(), 'poison-migrate-layout.db');
+      const db = openShared(p);
+      const conn = db.sqlite;
+      const origPrepare = conn.prepare.bind(conn);
+      conn.prepare = ((sql: string) => {
+        if (sql.includes('user_version')) {
+          throw Object.assign(new Error('database disk image is malformed'), { errcode: 11 });
+        }
+        return origPrepare(sql);
+      }) as typeof conn.prepare;
+      try {
+        expect(() => db.migrate('a', ['CREATE TABLE a_t (n INTEGER)'])).toThrow('malformed');
+      } finally {
+        conn.prepare = origPrepare;
+      }
+      expect(db.pool?.poisoned).toBe(true);
+      db.close();
+      expect(pools.has(p)).toBe(false);
+      expect(retention.stats().retained).toBe(0);
+      expect(() => conn.prepare('SELECT 1')).toThrow();
+    }
+  });
 });

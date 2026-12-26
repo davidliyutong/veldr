@@ -11,7 +11,7 @@ import { exists, hubDBBeside, withShared, sharedFeature, type DB } from '../../.
 import {
   boardFileSchema,
   DEFAULT_WHITEBOARD_DATA,
-  isValidFileId,
+  isSplitBoardFile,
   normalizeWorkspaces,
   sanitizeTitle,
   whiteboardDataSchema,
@@ -146,7 +146,7 @@ function splitBoardData(data: WhiteboardData): SplitBoardData {
     const inlineFiles: Record<string, unknown> = {};
     let movedAny = false;
     for (const [fileId, raw] of Object.entries(data.files)) {
-      if (isValidFileId(fileId) && boardFileSchema.safeParse(raw).success) {
+      if (isSplitBoardFile(fileId, raw)) {
         const json = JSON.stringify(raw);
         const bytes = Buffer.byteLength(json, 'utf8');
         files.set(fileId, { json, bytes, sha256: sha256Utf8(json) });
@@ -583,11 +583,10 @@ export class WhiteboardStore {
           // Pre-v3 inline fallback: migrate inline file into whiteboard_files.
           existingScene ??= parseData(row.data, row.bytes);
           const legacy = existingScene.files && Object.hasOwn(existingScene.files, fid) ? existingScene.files[fid] : undefined;
-          const parsed = legacy !== undefined && isValidFileId(fid) ? boardFileSchema.safeParse(legacy) : undefined;
-          if (!parsed?.success) {
+          if (!isSplitBoardFile(fid, legacy)) {
             throw new Fail('io', 500, 'missing stored whiteboard file');
           }
-          const json = JSON.stringify(parsed.data);
+          const json = JSON.stringify(legacy);
           const bytes = Buffer.byteLength(json, 'utf8');
           toInsert.set(fid, { json, bytes, sha256: sha256Utf8(json) });
           keepFileIds.add(fid);

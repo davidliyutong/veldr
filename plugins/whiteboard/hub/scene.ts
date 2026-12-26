@@ -3,7 +3,7 @@
 // a stroke that would take the board past the limit is refused before it is
 // applied rather than when it is written (by then it may be acknowledged).
 import { SCENE_APP_STATE_KEYS, type BoardFile } from '../shared/contract.ts';
-import type { WhiteboardData } from './types.ts';
+import { isSplitBoardFile, type WhiteboardData } from './types.ts';
 
 type Element = Record<string, unknown> & { id: string };
 
@@ -63,7 +63,7 @@ export class LiveScene {
   /** What else the stored scene held at its top level, kept as it was. */
   readonly #extra: Record<string, unknown>;
   /** Every image the session knows, referenced or not: its JSON's size. */
-  readonly #files = new Map<string, { data: BoardFile; bytes: number }>();
+  readonly #files = new Map<string, { data: BoardFile; bytes: number; split: boolean }>();
   /** File IDs known to be persisted in storage (omitted from repeat autosaves). */
   readonly #persistedFileIds = new Set<string>();
   /** How many elements reference each image. */
@@ -77,8 +77,9 @@ export class LiveScene {
     this.#max = maxBytes;
     for (const [id, file] of Object.entries(files ?? {})) {
       if (file && typeof file === 'object') {
-        this.#files.set(id, { data: file as BoardFile, bytes: utf8Length(JSON.stringify(file)) });
-        this.#persistedFileIds.add(id);
+        const split = isSplitBoardFile(id, file);
+        this.#files.set(id, { data: file as BoardFile, bytes: utf8Length(JSON.stringify(file)), split });
+        if (split) this.#persistedFileIds.add(id);
       }
     }
     for (const el of elements) if (isElement(el)) this.#set(el);
@@ -193,8 +194,9 @@ export class LiveScene {
     // An image's id names its content (Excalidraw hashes it): the first stays.
     if (this.#files.has(file.id)) return true;
     const bytes = utf8Length(JSON.stringify(file));
+    const entry = { data: file, bytes, split: isSplitBoardFile(file.id, file) };
     const files = new Map(this.#files);
-    files.set(file.id, { data: file, bytes });
+    files.set(file.id, entry);
     if (this.#refs.has(file.id)) {
       const referenced = [...this.#refs.keys()].flatMap((id): Array<[string, number]> => {
         const f = files.get(id);
@@ -207,7 +209,7 @@ export class LiveScene {
       for (const [id, f] of this.#files) if (!this.#refs.has(id)) loose += f.bytes;
       if (loose > this.#max) return false;
     }
-    this.#files.set(file.id, { data: file, bytes });
+    this.#files.set(file.id, entry);
     return true;
   }
 
@@ -236,12 +238,14 @@ export class LiveScene {
     for (const id of this.#refs.keys()) {
       const file = this.#files.get(id);
       if (!file) continue;
-      persistedFiles.push(id);
-      if (this.#persistedFileIds.has(id)) {
-        unchangedFiles.push(id);
-      } else {
-        files[id] = file.data;
+      if (file.split) {
+        persistedFiles.push(id);
+        if (this.#persistedFileIds.has(id)) {
+          unchangedFiles.push(id);
+          continue;
+        }
       }
+      files[id] = file.data;
     }
     return {
       data: { ...this.#extra, appState: { ...this.#appState }, elements: [...this.#elements.values()].sort(byIndex), files },

@@ -114,7 +114,7 @@ const POISONING_SQLITE_PRIMARY = new Set([
 const POISONING_SQLITE_MSG =
   /\b(?:SQLITE_IOERR|SQLITE_CORRUPT|SQLITE_NOTADB|SQLITE_FULL|SQLITE_PROTOCOL|SQLITE_CANTOPEN|SQLITE_NOMEM)\b|disk I\/O error|database disk image is malformed|file is not a database|database or disk is full/i;
 
-function isPoisoningSqliteError(e: unknown): boolean {
+export function isPoisoningSqliteError(e: unknown): boolean {
   if (!e || typeof e !== 'object') return false;
   const err = e as { errcode?: unknown; errno?: unknown; name?: unknown; message?: unknown; cause?: unknown };
   if (typeof err.errcode === 'number' && POISONING_SQLITE_PRIMARY.has(err.errcode & 0xff)) return true;
@@ -179,13 +179,71 @@ export class DB {
   }
 
   /** A new prepared statement of sql, the caller's (to iterate, or to set
-   * its options). */
+   * its options). When backed by a shared pool, wraps execution and iteration
+   * so poisoning SQLite errors never park a broken connection in the idle pool. */
   prepare(sql: string): StatementSync {
+    let st: StatementSync;
     try {
-      return this.sqlite.prepare(sql);
+      st = this.sqlite.prepare(sql);
     } catch (e) {
       this.#noteError(e);
     }
+    if (!this.pool) return st;
+    const note: (e: unknown) => never = (e) => this.#noteError(e);
+    const wrapIter = (iter: NodeJS.Iterator<Record<string, unknown>>): IterableIterator<Record<string, unknown>> => {
+      const wrapped: IterableIterator<Record<string, unknown>> = {
+        [Symbol.iterator]() {
+          return wrapped;
+        },
+        next() {
+          try {
+            return iter.next();
+          } catch (e) {
+            return note(e);
+          }
+        },
+        return(value?: unknown) {
+          try {
+            return iter.return ? iter.return(value as never) : { done: true as const, value: undefined };
+          } catch (e) {
+            return note(e);
+          }
+        },
+        throw(err?: unknown) {
+          try {
+            if (iter.throw) return iter.throw(err);
+            throw err;
+          } catch (e) {
+            return note(e);
+          }
+        },
+      };
+      return wrapped;
+    };
+    return new Proxy(st, {
+      get(target, prop) {
+        if (prop === 'run' || prop === 'get' || prop === 'all') {
+          return (...args: SQLInputValue[]) => {
+            try {
+              return (target[prop] as (...a: SQLInputValue[]) => unknown).apply(target, args);
+            } catch (e) {
+              return note(e);
+            }
+          };
+        }
+        if (prop === 'iterate') {
+          return (...args: SQLInputValue[]) => {
+            try {
+              return wrapIter(target.iterate(...args) as NodeJS.Iterator<Record<string, unknown>>);
+            } catch (e) {
+              return note(e);
+            }
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
   }
 
   /** The prepared statement of sql that run, get and all share, kept for
@@ -269,9 +327,12 @@ export class DB {
       if (this.pool && isPoisoningSqliteError(e)) this.pool.poisoned = true;
       try {
         db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
-      } catch {
-        // SQLite rolled the transaction back itself; poison if a transaction still lingers.
-        if (this.pool && (db as { isTransaction?: boolean }).isTransaction === true) this.pool.poisoned = true;
+      } catch (rbErr) {
+        // SQLite may have auto-rolled back; poison if ROLLBACK itself hit a
+        // poisoning I/O/corruption error or if a transaction still lingers.
+        if (this.pool && (isPoisoningSqliteError(rbErr) || (db as { isTransaction?: boolean }).isTransaction === true)) {
+          this.pool.poisoned = true;
+        }
       }
       throw e;
     } finally {

@@ -290,10 +290,14 @@ export class GitWatchSession {
       return true;
     }
     if (dir === gitDir || dir === common) {
-      if (
-        (dir === gitDir && (top === 'index' || top.endsWith('_HEAD') || top.startsWith('rebase-'))) ||
-        (dir === common && top === 'FETCH_HEAD')
-      ) {
+      if (top === 'FETCH_HEAD') {
+        // `git fetch` updates FETCH_HEAD even when remote refs live in unwatched
+        // subdirectories (e.g. slashed branches or newly added remotes).
+        w.dirtyRefs = true;
+        w.dirtyIndex = true;
+        return true;
+      }
+      if (dir === gitDir && (top === 'index' || top.endsWith('_HEAD') || top.startsWith('rebase-'))) {
         w.dirtyIndex = true;
         return true;
       }
@@ -324,6 +328,10 @@ export class GitWatchSession {
           w.abs,
           w.scope.guard((rel) => {
             if (rel && hasIgnoredRelPath(rel)) return;
+            if (rel === '.gitmodules' || rel === null) {
+              w.dirtyConfig = true;
+              w.metaTask.trigger();
+            }
             w.worktreeTask.trigger();
           }),
           w.scope.guard(() => {
@@ -369,6 +377,10 @@ export class GitWatchSession {
           cur,
           w.scope.guard((name) => {
             if (name === '.git' || (name && isIgnoredSegment(name))) return;
+            if (cur === w.abs && (name === '.gitmodules' || name === null)) {
+              w.dirtyConfig = true;
+              w.metaTask.trigger();
+            }
             w.worktreeTask.trigger();
           }),
         );

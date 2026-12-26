@@ -455,4 +455,103 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
       s.close();
     }
   });
+
+  test('FETCH_HEAD updates in gitDir and linked worktree common dir refresh refs for unwatched remote branches', async () => {
+    // 1. Standard repo: slashed remote branch lives 2 levels under refs/remotes (unwatched).
+    const root = makeRepoDir();
+    const gitDir = join(root, '.git');
+    mkdirSync(join(gitDir, 'refs', 'remotes', 'origin', 'feat'), { recursive: true });
+    writeFileSync(join(gitDir, 'refs', 'remotes', 'origin', 'feat', 'foo'), '1111111111111111111111111111111111111111\n');
+    writeFileSync(join(gitDir, 'FETCH_HEAD'), '1111111111111111111111111111111111111111\t\tbranch feat/foo\n');
+
+    const { s, sent, fake, clock, nextEvent } = session();
+    await s.add(root);
+    expect(sent).toHaveLength(1);
+    expect({ token: sent[0]!.token, refs: sent[0]!.refs, config: sent[0]!.config }).toEqual(await readWatchTokens(root));
+
+    writeFileSync(join(gitDir, 'refs', 'remotes', 'origin', 'feat', 'foo'), '2222222222222222222222222222222222222222\n');
+    writeFileSync(join(gitDir, 'FETCH_HEAD'), '2222222222222222222222222222222222222222\t\tbranch feat/foo\n');
+    const fetched = nextEvent();
+    fake.fire(gitDir, 'FETCH_HEAD');
+    clock.advance(0);
+    await fetched;
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.refs).not.toBe(sent[0]!.refs);
+    expect(sent[1]!.token).not.toBe(sent[0]!.token);
+    expect({ token: sent[1]!.token, refs: sent[1]!.refs, config: sent[1]!.config }).toEqual(await readWatchTokens(root));
+    s.close();
+
+    // 2. Linked worktree with separate gitDir and common dir: FETCH_HEAD on common dir refreshes new remote refs.
+    const wtRoot = join(tempHome().home, 'wt1');
+    const wtGitDir = join(gitDir, 'worktrees', 'wt1');
+    mkdirSync(wtRoot, { recursive: true });
+    mkdirSync(wtGitDir, { recursive: true });
+    writeFileSync(join(wtRoot, '.git'), `gitdir: ${wtGitDir}\n`);
+    writeFileSync(join(wtGitDir, 'commondir'), '../..\n');
+    writeFileSync(join(wtGitDir, 'HEAD'), 'ref: refs/heads/main\n');
+
+    const wt = session();
+    await wt.s.add(wtRoot);
+    expect(wt.sent).toHaveLength(1);
+    expect({ token: wt.sent[0]!.token, refs: wt.sent[0]!.refs, config: wt.sent[0]!.config }).toEqual(await readWatchTokens(wtRoot));
+
+    mkdirSync(join(gitDir, 'refs', 'remotes', 'upstream'), { recursive: true });
+    writeFileSync(join(gitDir, 'refs', 'remotes', 'upstream', 'main'), '3333333333333333333333333333333333333333\n');
+    writeFileSync(join(gitDir, 'FETCH_HEAD'), '3333333333333333333333333333333333333333\t\tbranch main of upstream\n');
+    const wtFetched = wt.nextEvent();
+    wt.fake.fire(gitDir, 'FETCH_HEAD');
+    wt.clock.advance(0);
+    await wtFetched;
+    expect(wt.sent).toHaveLength(2);
+    expect(wt.sent[1]!.refs).not.toBe(wt.sent[0]!.refs);
+    expect(wt.sent[1]!.token).not.toBe(wt.sent[0]!.token);
+    expect({ token: wt.sent[1]!.token, refs: wt.sent[1]!.refs, config: wt.sent[1]!.config }).toEqual(await readWatchTokens(wtRoot));
+    wt.s.close();
+  });
+
+  test('.gitmodules edits and root watch overflow refresh config token on both macOS and Linux', async () => {
+    for (const platform of ['darwin', 'linux'] as const) {
+      const root = makeRepoDir();
+      mkdirSync(join(root, 'sub'), { recursive: true });
+      const { s, sent, fake, clock, nextEvent } = session(platform);
+      await s.add(root);
+      expect(sent).toHaveLength(1);
+      const initialConfig = sent[0]!.config;
+
+      // Direct .gitmodules edit triggers both worktree and meta config refresh.
+      writeFileSync(join(root, '.gitmodules'), '[submodule "a"]\n\tpath = a\n\turl = https://example.com/a.git\n');
+      const ev1 = nextEvent();
+      const ev2 = nextEvent();
+      fake.fire(root, '.gitmodules');
+      clock.advance(0);
+      await Promise.all([ev1, ev2]);
+      const afterEdit = sent.at(-1)!;
+      expect(afterEdit.config).not.toBe(initialConfig);
+      expect({ token: afterEdit.token, refs: afterEdit.refs, config: afterEdit.config }).toEqual(await readWatchTokens(root));
+
+      // Root watch overflow (null) also refreshes config fail-safe.
+      writeFileSync(join(root, '.gitmodules'), '[submodule "a"]\n\tpath = a\n\turl = https://example.com/b.git\n');
+      const ev3 = nextEvent();
+      const ev4 = nextEvent();
+      fake.fire(root, null);
+      clock.advance(0);
+      await Promise.all([ev3, ev4]);
+      const afterOverflow = sent.at(-1)!;
+      expect(afterOverflow.config).not.toBe(afterEdit.config);
+      expect({ token: afterOverflow.token, refs: afterOverflow.refs, config: afterOverflow.config }).toEqual(await readWatchTokens(root));
+
+      // Subdirectory .gitmodules edit (Linux) or non-root file only triggers worktreeTask, not meta config refresh.
+      const beforeSub = sent.length;
+      if (platform === 'linux') {
+        fake.fire(join(root, 'sub'), '.gitmodules');
+      } else {
+        fake.fire(root, 'sub/.gitmodules');
+      }
+      clock.advance(0);
+      expect(sent).toHaveLength(beforeSub + 1);
+      expect(sent.at(-1)!.config).toBe(afterOverflow.config);
+
+      s.close();
+    }
+  });
 });

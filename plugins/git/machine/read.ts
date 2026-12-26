@@ -143,7 +143,12 @@ export async function repoInfo(ctx: GitContext, dir: string | undefined): Promis
     }
     return parents;
   };
-  const [info, parents, nested, worktrees] = await Promise.all([infoOf(repo), walkParents(root), nestedRepos(root), listWorktrees(repo)]);
+  // Run nestedRepos (pure fs) beside infoOf's first 4 git spawns, then run
+  // walkParents and listWorktrees beside infoOf's second batch so combined
+  // concurrent git spawns stay <= 4 (well below MAX_RUNS = 8).
+  const nestedP = nestedRepos(root);
+  const { info, parents, worktrees } = await infoOf(repo, () => Promise.all([walkParents(root), listWorktrees(repo)]));
+  const nested = await nestedP;
   info.parents = parents;
   info.nested = nested.repos;
   info.nestedKinds = nested.kinds;
@@ -229,8 +234,12 @@ async function listWorktrees(r: Repo): Promise<WorktreeInfo[]> {
 }
 
 /** The repository's branch, HEAD, upstream, operation in progress and
- * remotes. */
-async function infoOf(r: Repo): Promise<Obj> {
+ * remotes. Runs `secondBatch` alongside its 2-spawn second batch so callers
+ * can bound combined concurrent git spawns to <= 4. */
+async function infoOf(
+  r: Repo,
+  secondBatch: () => Promise<[string[], WorktreeInfo[]]>,
+): Promise<{ info: Obj; parents: string[]; worktrees: WorktreeInfo[] }> {
   const [dirsRes, sym, headLine, remoteRes] = await Promise.all([
     r.git({ args: ['rev-parse', '--absolute-git-dir', '--git-common-dir'] }),
     r.line(['symbolic-ref', '-q', 'HEAD'], [1]),
@@ -250,7 +259,7 @@ async function infoOf(r: Repo): Promise<Obj> {
   if (remoteRes) {
     for (const l of text(remoteRes.out).split('\n')) if (l.trim()) remotes.push(l.trim());
   }
-  const [state, upstreamLine, remoteUrls] = await Promise.all([
+  const [state, upstreamLine, remoteUrls, [parents, worktrees]] = await Promise.all([
     progress(gitDir),
     branch && head ? r.line(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], [128]) : Promise.resolve(null),
     remotes.length > 0
@@ -259,6 +268,7 @@ async function infoOf(r: Repo): Promise<Obj> {
           .then((res) => remoteURLs(text(res.out)))
           .catch(() => undefined)
       : Promise.resolve(undefined),
+    secondBatch(),
   ]);
   const upstream = upstreamLine ?? '';
   let ahead = 0;
@@ -267,23 +277,27 @@ async function infoOf(r: Repo): Promise<Obj> {
     const counts = await r.line(['rev-list', '--left-right', '--count', 'HEAD...@{upstream}'], [128]);
     if (counts !== null) [ahead, behind] = fields(counts).map(int);
   }
-  return omitEmpty(
-    {
-      root: r.root,
-      gitDir,
-      commonDir,
-      branch,
-      head,
-      detached: sym === null,
-      upstream,
-      ahead: ahead || 0,
-      behind: behind || 0,
-      state,
-      remotes,
-      remoteUrls,
-    },
-    ['branch', 'head', 'detached', 'upstream', 'state', 'remoteUrls'],
-  );
+  return {
+    info: omitEmpty(
+      {
+        root: r.root,
+        gitDir,
+        commonDir,
+        branch,
+        head,
+        detached: sym === null,
+        upstream,
+        ahead: ahead || 0,
+        behind: behind || 0,
+        state,
+        remotes,
+        remoteUrls,
+      },
+      ['branch', 'head', 'detached', 'upstream', 'state', 'remoteUrls'],
+    ),
+    parents,
+    worktrees,
+  };
 }
 
 /** The repositories inside root (submodules and nested .git directories or
