@@ -34,7 +34,8 @@ pub use frame::{
     MAX_FRAME_PAYLOAD, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_FRAME, MAX_WIRE_FRAME,
 };
 pub use framing::{
-    detect_relay_prefix, encode_length_prefixed, spawn_byte_stream_transport, ByteStreamFramer,
+    detect_relay_prefix, encode_length_prefixed, spawn_byte_stream_transport,
+    spawn_byte_stream_transport_watched, ByteStreamCloseHandle, ByteStreamFramer,
     ByteStreamOptions, RelayDetectOutcome, RelayDetector, DIAL_RELAY_MAGIC, LENGTH_PREFIX_BYTES,
 };
 pub use hello::{

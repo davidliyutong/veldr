@@ -3,7 +3,7 @@
 //! `tokio::io::{AsyncRead, AsyncWrite}` (WSS, SSH, Unix sockets, stdio).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -221,6 +221,37 @@ enum WriterCmd {
     Close,
 }
 
+/// Observable close state shared by a `ByteStreamTransport`'s sender, reader
+/// task, and writer task so external adapters can wait for close regardless of
+/// which side (peer EOF, framing error, write error, or session close) fired it.
+#[derive(Clone)]
+pub struct ByteStreamCloseHandle {
+    closed: Arc<AtomicBool>,
+    close_reason: Arc<Mutex<Option<String>>>,
+    close_notify: Arc<Notify>,
+}
+
+impl ByteStreamCloseHandle {
+    pub fn close_reason(&self) -> Option<String> {
+        self.close_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub async fn wait_closed(&self) -> String {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::Acquire) {
+                return self.close_reason().unwrap_or_else(|| "closed".to_string());
+            }
+            notified.await;
+        }
+    }
+}
+
 struct ByteStreamSender {
     kind: TransportKind,
     max_message: usize,
@@ -229,6 +260,7 @@ struct ByteStreamSender {
     writer_tx: mpsc::UnboundedSender<WriterCmd>,
     event_tx: mpsc::UnboundedSender<L0Event>,
     closed: Arc<AtomicBool>,
+    close_reason: Arc<Mutex<Option<String>>>,
     close_notify: Arc<Notify>,
     queued_bytes: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
@@ -258,7 +290,7 @@ impl L0Sender for ByteStreamSender {
         let len = framed.len();
         let after = self.queued_bytes.fetch_add(len, Ordering::AcqRel) + len;
         if self.writer_tx.send(WriterCmd::Frame(framed)).is_err() {
-            self.closed.store(true, Ordering::Release);
+            self.close("closed");
             return SendOutcome::Closed;
         }
         if after >= self.high_water_mark {
@@ -274,16 +306,22 @@ impl L0Sender for ByteStreamSender {
     }
 
     fn close(&self, reason: &str) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.close_notify.notify_waiters();
-        let _ = self.writer_tx.send(WriterCmd::Close);
         let r = if reason.is_empty() {
             "closed".to_string()
         } else {
             reason.to_string()
         };
+        {
+            let mut guard = self.close_reason.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(r.clone());
+            }
+        }
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.close_notify.notify_waiters();
+        let _ = self.writer_tx.send(WriterCmd::Close);
         let _ = self.event_tx.send(L0Event::Closed { reason: r });
     }
 }
@@ -291,10 +329,25 @@ impl L0Sender for ByteStreamSender {
 /// Wraps an async `(AsyncRead, AsyncWrite)` pair as a single-pipe L0 `L0Transport`
 /// with `[u32be len][body]` framing and bounded write backpressure.
 pub fn spawn_byte_stream_transport<R, W>(
+    reader: R,
+    writer: W,
+    opts: ByteStreamOptions,
+) -> Result<L0Transport, FramingError>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_byte_stream_transport_watched(reader, writer, opts).map(|(l0, _)| l0)
+}
+
+/// Like [`spawn_byte_stream_transport`], also returning a [`ByteStreamCloseHandle`]
+/// that resolves whenever any path (reader EOF/error, writer error, or `L0Sender::close`)
+/// closes the underlying transport.
+pub fn spawn_byte_stream_transport_watched<R, W>(
     mut reader: R,
     mut writer: W,
     opts: ByteStreamOptions,
-) -> Result<L0Transport, FramingError>
+) -> Result<(L0Transport, ByteStreamCloseHandle), FramingError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -303,9 +356,16 @@ where
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (writer_tx, mut writer_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(AtomicBool::new(false));
+    let close_reason = Arc::new(Mutex::new(None));
     let close_notify = Arc::new(Notify::new());
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     let paused = Arc::new(AtomicBool::new(false));
+
+    let close_handle = ByteStreamCloseHandle {
+        closed: closed.clone(),
+        close_reason: close_reason.clone(),
+        close_notify: close_notify.clone(),
+    };
 
     let sender = Arc::new(ByteStreamSender {
         kind: opts.kind,
@@ -315,6 +375,7 @@ where
         writer_tx: writer_tx.clone(),
         event_tx: event_tx.clone(),
         closed: closed.clone(),
+        close_reason,
         close_notify: close_notify.clone(),
         queued_bytes: queued_bytes.clone(),
         paused: paused.clone(),
@@ -462,8 +523,11 @@ where
         }
     });
 
-    Ok(L0Transport {
-        sender,
-        events: event_rx,
-    })
+    Ok((
+        L0Transport {
+            sender,
+            events: event_rx,
+        },
+        close_handle,
+    ))
 }

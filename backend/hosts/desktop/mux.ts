@@ -140,8 +140,7 @@ class NativeStdioStream implements MuxStream {
 type StdioWork =
   | { readonly kind: 'outbound'; readonly out: NativeStdioOutbound }
   | { readonly kind: 'inbound'; readonly inp: NativeStdioInbound }
-  | { readonly kind: 'drainStream'; readonly streamId: number }
-  | { readonly kind: 'flushOutbound' };
+  | { readonly kind: 'drainStream'; readonly streamId: number };
 
 function makeNativeStdioMux(
   addon: NativeAddon,
@@ -193,6 +192,7 @@ function makeNativeStdioMux(
   };
 
   const pendingWork: StdioWork[] = [];
+  let needOutboundFlush = false;
   let applying = false;
 
   const drainStream = (streamId: number): void => {
@@ -274,9 +274,10 @@ function makeNativeStdioMux(
     }
 
     if (!closed && !native.isClosed) {
-      // Queue flushOutbound behind any re-entrant outbound frames enqueued during
-      // onSessionMessage / onStream / onMessage so wire frames stay strictly ordered.
-      pendingWork.push({ kind: 'flushOutbound' });
+      // Defer flushOutbound until ALL pre-extracted outbound items in pendingWork
+      // (including any added by re-entrant callbacks or queued drainStreams) have
+      // written to `writable`, so later Rust frames can never overtake earlier ones.
+      needOutboundFlush = true;
     }
   };
 
@@ -285,18 +286,21 @@ function makeNativeStdioMux(
     if (applying) return;
     applying = true;
     try {
-      while (pendingWork.length > 0) {
-        const next = pendingWork.shift()!;
-        if (next.kind === 'outbound') {
-          processOutbound(next.out);
-        } else if (next.kind === 'inbound') {
-          processInbound(next.inp);
-        } else if (next.kind === 'drainStream') {
-          drainStream(next.streamId);
-          if (!closed && !native.isClosed) {
-            pendingWork.push({ kind: 'flushOutbound' });
+      while (pendingWork.length > 0 || needOutboundFlush) {
+        if (pendingWork.length > 0) {
+          const next = pendingWork.shift()!;
+          if (next.kind === 'outbound') {
+            processOutbound(next.out);
+          } else if (next.kind === 'inbound') {
+            processInbound(next.inp);
+          } else {
+            drainStream(next.streamId);
+            if (!closed && !native.isClosed) {
+              needOutboundFlush = true;
+            }
           }
         } else {
+          needOutboundFlush = false;
           if (!closed && !native.isClosed) {
             processOutbound(native.flushOutbound());
             syncInboundPause(native.shouldPauseInbound);

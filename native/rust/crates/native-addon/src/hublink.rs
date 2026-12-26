@@ -9,14 +9,15 @@ use napi::{Env, Result};
 use napi_derive::napi;
 use net_hublink::mux::MuxReceiver;
 use net_hublink::{
-    accept_server_session, bridge_control_bypass, open_client_session, spawn_byte_stream_transport,
-    x25519_public_from_private, ByteStreamFramer, ByteStreamOptions, CancelCode,
-    ClientSessionOptions, DeviceLookupResult, Hello, HublinkError, HublinkSession, L0Event,
-    L0Sender, L0Transport, LaneClass, Multiplexer, MuxEngine, MuxOptions, MuxStream,
-    MuxStreamHandle, OpenStreamOptions, PollOutbound, Role, SendOutcome, ServerSessionOptions,
-    SessionMode, StreamEvent, StreamKind, StreamLanes, StreamSendOptions, TransportKind,
-    VersionRange, X25519KeyPair, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REJECT_CLOSE_DELAY, DH_LEN,
-    FRAME_HEADER_LEN, LENGTH_PREFIX_BYTES, MAX_PENDING_MESSAGES, MAX_WIRE_FRAME, MIN_MAX_MESSAGE,
+    accept_server_session, bridge_control_bypass, open_client_session,
+    spawn_byte_stream_transport_watched, x25519_public_from_private, ByteStreamCloseHandle,
+    ByteStreamFramer, ByteStreamOptions, CancelCode, ClientSessionOptions, DeviceLookupResult,
+    Hello, HublinkError, HublinkSession, L0Event, L0Sender, L0Transport, LaneClass, Multiplexer,
+    MuxEngine, MuxOptions, MuxStream, MuxStreamHandle, OpenStreamOptions, PollOutbound, Role,
+    SendOutcome, ServerSessionOptions, SessionMode, StreamEvent, StreamKind, StreamLanes,
+    StreamSendOptions, TransportKind, VersionRange, X25519KeyPair, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_REJECT_CLOSE_DELAY, DH_LEN, FRAME_HEADER_LEN, LENGTH_PREFIX_BYTES,
+    MAX_PENDING_MESSAGES, MAX_WIRE_FRAME, MIN_MAX_MESSAGE,
 };
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
@@ -2110,54 +2111,11 @@ pub struct NativeHublinkByteStreamBridgeOptions {
     pub low_water_mark: Option<u32>,
 }
 
-struct TrackingL0Sender {
-    inner: Arc<dyn L0Sender>,
-    close_reason: Arc<Mutex<Option<String>>>,
-    closed: Arc<AtomicBool>,
-    closed_notify: Arc<Notify>,
-}
-
-impl L0Sender for TrackingL0Sender {
-    fn kind(&self) -> &TransportKind {
-        self.inner.kind()
-    }
-
-    fn max_message(&self) -> usize {
-        self.inner.max_message()
-    }
-
-    fn is_single_pipe(&self) -> bool {
-        self.inner.is_single_pipe()
-    }
-
-    fn try_send(&self, lane: LaneClass, msg: Bytes) -> SendOutcome {
-        self.inner.try_send(lane, msg)
-    }
-
-    fn close(&self, reason: &str) {
-        {
-            let mut guard = self.close_reason.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(if reason.is_empty() {
-                    "closed".to_string()
-                } else {
-                    reason.to_string()
-                });
-            }
-        }
-        self.closed.store(true, Ordering::Release);
-        self.inner.close(reason);
-        self.closed_notify.notify_waiters();
-    }
-}
-
 #[napi]
 pub struct NativeHublinkByteStreamBridge {
     bridge: Arc<ChannelBridge>,
     sender: Arc<dyn L0Sender>,
-    close_reason: Arc<Mutex<Option<String>>>,
-    closed: Arc<AtomicBool>,
-    closed_notify: Arc<Notify>,
+    close_handle: ByteStreamCloseHandle,
     transport: Mutex<Option<L0Transport>>,
 }
 
@@ -2220,30 +2178,16 @@ pub fn hublink_create_byte_stream_bridge(
         low_water_mark,
     };
 
-    let raw_l0 =
-        within_runtime_if_available(|| spawn_byte_stream_transport(reader, writer, bs_opts))
-            .map_err(|e| hublink_error(e.into()))?;
-
-    let close_reason = Arc::new(Mutex::new(None));
-    let closed = Arc::new(AtomicBool::new(false));
-    let closed_notify = Arc::new(Notify::new());
-    let sender: Arc<dyn L0Sender> = Arc::new(TrackingL0Sender {
-        inner: raw_l0.sender,
-        close_reason: close_reason.clone(),
-        closed: closed.clone(),
-        closed_notify: closed_notify.clone(),
-    });
-    let l0 = L0Transport {
-        sender: sender.clone(),
-        events: raw_l0.events,
-    };
+    let (l0, close_handle) = within_runtime_if_available(|| {
+        spawn_byte_stream_transport_watched(reader, writer, bs_opts)
+    })
+    .map_err(|e| hublink_error(e.into()))?;
+    let sender = l0.sender.clone();
 
     Ok(NativeHublinkByteStreamBridge {
         bridge: Arc::new(bridge),
         sender,
-        close_reason,
-        closed,
-        closed_notify,
+        close_handle,
         transport: Mutex::new(Some(l0)),
     })
 }
@@ -2252,10 +2196,7 @@ pub fn hublink_create_byte_stream_bridge(
 impl NativeHublinkByteStreamBridge {
     #[napi(getter)]
     pub fn close_reason(&self) -> Option<String> {
-        self.close_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.close_handle.close_reason()
     }
 
     #[napi]
@@ -2280,20 +2221,7 @@ impl NativeHublinkByteStreamBridge {
 
     #[napi]
     pub async fn wait_closed(&self) -> String {
-        loop {
-            let notified = self.closed_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.closed.load(Ordering::Acquire) {
-                return self
-                    .close_reason
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .unwrap_or_else(|| "closed".to_string());
-            }
-            notified.await;
-        }
+        self.close_handle.wait_closed().await
     }
 
     #[napi]
@@ -2812,20 +2740,8 @@ mod tests {
         tokio::task::yield_now().await;
 
         let wait_closed = tokio::spawn({
-            let closed = bs.closed.clone();
-            let notify = bs.closed_notify.clone();
-            let reason = bs.close_reason.clone();
-            async move {
-                loop {
-                    let n = notify.notified();
-                    tokio::pin!(n);
-                    n.as_mut().enable();
-                    if closed.load(Ordering::Acquire) {
-                        return reason.lock().unwrap().clone().unwrap_or_default();
-                    }
-                    n.await;
-                }
-            }
+            let handle = bs.close_handle.clone();
+            async move { handle.wait_closed().await }
         });
 
         l0.sender.close("device_revoked");
@@ -2838,6 +2754,33 @@ mod tests {
         // Draining pull_outbound must reach None promptly (writer task called shutdown).
         tokio::time::timeout(Duration::from_secs(2), async {
             while bs.bridge.pull_outbound().await.is_some() {}
+        })
+        .await
+        .unwrap();
+
+        // Also verify peer inbound EOF (reader task calling ByteStreamSender::close directly)
+        // resolves wait_closed() and unblocks stalled writer even before any mux driver runs.
+        let bs2 = hublink_create_byte_stream_bridge(NativeHublinkByteStreamBridgeOptions {
+            kind: "socket".to_string(),
+            max_message: Some(MIN_MAX_MESSAGE as u32),
+            initial_bytes: None,
+            high_water_mark: Some(128 * 1024),
+            low_water_mark: Some(32 * 1024),
+        })
+        .unwrap();
+        let l0_2 = bs2.take_transport().unwrap();
+        for _ in 0..64 {
+            let _ = l0_2.sender.try_send(LaneClass::Control, block.clone());
+        }
+        tokio::task::yield_now().await;
+        bs2.bridge.end_inbound();
+        let eof_reason =
+            tokio::time::timeout(Duration::from_secs(2), bs2.close_handle.wait_closed())
+                .await
+                .unwrap();
+        assert_eq!(eof_reason, "eof");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bs2.bridge.pull_outbound().await.is_some() {}
         })
         .await
         .unwrap();

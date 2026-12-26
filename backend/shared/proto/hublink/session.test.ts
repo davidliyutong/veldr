@@ -928,6 +928,49 @@ describe.skipIf(!resolveNativeAddonSync())('Wave 4D: Native Rust HublinkSession 
       const reasonB = await bsClosedP.promise;
       expect(reasonB).toBe('device_revoked');
       cB.close('done');
+
+      // 5c. Mode B (byte-stream): stalled `writable.write()` + peer half-close `c2s.end()`
+      //     (closes raw ByteStreamSender from reader task directly) must also wake drainWaiter and close transport.
+      const c2sEof = new PassThrough();
+      const s2cEof = new PassThrough();
+      let stallBsEof = false;
+      const stalledBEof = Promise.withResolvers<void>();
+      const origS2cEofWrite = s2cEof.write.bind(s2cEof);
+      s2cEof.write = ((chunk: unknown, ...rest: unknown[]) => {
+        if (stallBsEof) {
+          stalledBEof.resolve();
+          return false;
+        }
+        return (origS2cEofWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof s2cEof.write;
+      const bsClientEof = byteStreamTransport(s2cEof, c2sEof, { kind: 'socket' });
+      const bsServerEof = byteStreamTransport(c2sEof, s2cEof, { kind: 'socket' });
+      const bsEofClosedP = Promise.withResolvers<string>();
+      bsServerEof.onClose((r) => bsEofClosedP.resolve(r));
+
+      const [cBEof, sBEof] = await Promise.all([
+        openClientSession(bsClientEof, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(bsServerEof, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'eof-bs' }),
+        }),
+      ]);
+      stallBsEof = true;
+      const floodBEof = sBEof.openStream({ kind: 'download' });
+      for (let i = 0; i < 48; i++) {
+        if (!floodBEof.trySend(Buffer.alloc(64 * 1024, 0x33))) break;
+      }
+      await stalledBEof.promise;
+      await Promise.resolve();
+      c2sEof.end();
+      const reasonBEof = await bsEofClosedP.promise;
+      expect(reasonBEof).toBe('eof');
+      cBEof.close('done');
     }
 
     // 6. Mode A (WSS) inbound backpressure invokes pauseInbound while server awaits slow lookupDevice.

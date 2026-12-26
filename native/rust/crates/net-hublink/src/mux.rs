@@ -2280,10 +2280,12 @@ pub(crate) fn spawn_l0_mux_driver(
                             }
                         }
                         Some(L0Event::Closed { reason }) => {
+                            l0.sender.close(&reason);
                             engine.on_transport_closed(&reason);
                             break;
                         }
                         None => {
+                            l0.sender.close("transport closed");
                             engine.on_transport_closed("transport closed");
                             break;
                         }

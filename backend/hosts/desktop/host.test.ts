@@ -1047,6 +1047,68 @@ describe('channels of the app over stdio mux', () => {
       parent.close();
       child.close();
     }
+
+    // 3. Cross-stream re-entrancy (#237): s1.onMessage resumes paused s2 (queuing drainStream)
+    //    AND sends 300 KiB m1; s2.onMessage sends 300 KiB m2 on s1. Every pre-extracted outbound
+    //    batch must write to `writable` strictly before native.flushOutbound() drains m2's tail.
+    {
+      const toChild = new PassThrough();
+      const fromChild = new PassThrough();
+      const m1 = Buffer.alloc(300 * 1024, 0x11);
+      const m2 = Buffer.alloc(300 * 1024, 0x22);
+
+      let childS1!: ReturnType<ReturnType<typeof createStdioMux>['openStream']>;
+      let childS2!: ReturnType<ReturnType<typeof createStdioMux>['openStream']>;
+      const s2Buffered = Promise.withResolvers<void>();
+      const child = createStdioMux(
+        'responder',
+        toChild,
+        fromChild,
+        {},
+        {
+          onStream(s) {
+            const label = Buffer.from(s.openPayload).toString();
+            if (label === 's1') {
+              childS1 = s;
+              s.onMessage(() => {
+                childS2.resume();
+                expect(childS1.trySend(m1)).toBe(true);
+              });
+            } else {
+              childS2 = s;
+              s.pause();
+              s.onMessage(() => {
+                expect(childS1.trySend(m2)).toBe(true);
+                childS1.end();
+              });
+            }
+          },
+        },
+      );
+      const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+      const pS1 = parent.openStream({ kind: 'request', payload: Buffer.from('s1') });
+      const pS2 = parent.openStream({ kind: 'request', payload: Buffer.from('s2') });
+      const gotS1: Buffer[] = [];
+      const done = Promise.withResolvers<void>();
+      pS1.onMessage((chunk) => gotS1.push(Buffer.from(chunk)));
+      pS1.onEnd(() => done.resolve());
+
+      // First buffer a trigger message on paused s2, then send trigger on s1.
+      pS2.trySend(Buffer.from('wake-s2'));
+      await waitFor('s2 buffered while paused', () => Boolean(childS2) && childS2.recvBufferedBytes > 0);
+      s2Buffered.resolve();
+      await s2Buffered.promise;
+      pS1.trySend(Buffer.from('go-s1'));
+
+      await done.promise;
+      expect(gotS1).toHaveLength(2);
+      expect(gotS1[0]!.length).toBe(m1.length);
+      expect(gotS1[0]!.equals(m1)).toBe(true);
+      expect(gotS1[1]!.length).toBe(m2.length);
+      expect(gotS1[1]!.equals(m2)).toBe(true);
+      parent.close();
+      child.close();
+    }
   });
 });
 
