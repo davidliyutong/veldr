@@ -115,6 +115,7 @@ export class Vt {
   private buffer?: ArrayBuffer;
   private bytes!: Uint8Array;
   private view!: DataView;
+  private words!: Uint32Array;
   readonly readers = new Map<number, (dst: number, capacity: number, read: number) => number>();
   private readonly terminals = new Map<number, VtCallbacks>();
   /** Function-table indices of the callbacks, by terminal option. */
@@ -151,6 +152,7 @@ export class Vt {
       this.buffer = buf;
       this.bytes = new Uint8Array(buf);
       this.view = new DataView(buf);
+      this.words = new Uint32Array(buf);
     }
     return this.bytes;
   }
@@ -158,6 +160,11 @@ export class Vt {
   dv(): DataView {
     this.u8();
     return this.view;
+  }
+
+  u32(): Uint32Array {
+    this.u8();
+    return this.words;
   }
 
   alloc(size: number): number {

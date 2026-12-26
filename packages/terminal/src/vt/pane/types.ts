@@ -12,6 +12,8 @@ export interface ShownMath {
   tex: string;
   display: boolean;
   html: string;
+  /** Sub-row vertical scroll offset in CSS pixels at the time of capture. */
+  scrollOffset?: number;
 }
 
 /** How long the pointer rests on a formula before it is rendered (the hover
@@ -200,15 +202,26 @@ export function rowCols(r: Row | undefined): RowText {
   return { text, colOf, wrap: r.wrap, writtenEnd };
 }
 
-/** The cell under a client position and the position in device pixels. */
-export function cellAtClient(host: HTMLElement, metrics: Metrics | undefined, dpr: number, clientX: number, clientY: number) {
+/** The cell under a client position and the position in device pixels.
+ * `py` includes `scrollOffsetPx` for selection/links/math hit-testing;
+ * `rawPy` is the unshifted viewport pixel Y for TUI mouse reporting. */
+export function cellAtClient(
+  host: HTMLElement,
+  metrics: Metrics | undefined,
+  dpr: number,
+  clientX: number,
+  clientY: number,
+  scrollOffsetPx = 0,
+) {
   const r = host.getBoundingClientRect();
   const m = metrics ?? { cw: 8, ch: 16 };
   const px = (clientX - r.left) * dpr;
-  const py = (clientY - r.top) * dpr;
-  return { col: Math.floor(px / m.cw), row: Math.floor(py / m.ch), px, py };
+  const rawPy = (clientY - r.top) * dpr;
+  const py = rawPy + scrollOffsetPx;
+  return { col: Math.floor(px / m.cw), row: Math.floor(py / m.ch), px, py, rawPy };
 }
 
-export function clampCellCoord(c: { col: number; row: number }, term: Terminal | undefined) {
-  return { col: Math.max(0, Math.min(c.col, (term?.cols ?? 1) - 1)), row: Math.max(0, Math.min(c.row, (term?.rows ?? 1) - 1)) };
+export function clampCellCoord(c: { col: number; row: number }, term: Terminal | undefined, maxRows?: number) {
+  const rows = Math.max(1, maxRows ?? term?.rows ?? 1);
+  return { col: Math.max(0, Math.min(c.col, (term?.cols ?? 1) - 1)), row: Math.max(0, Math.min(c.row, rows - 1)) };
 }

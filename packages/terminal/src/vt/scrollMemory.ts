@@ -37,6 +37,10 @@ export interface View {
   bar(): Bar;
   /** Shows the rows from offset on and returns their text, the first one first. */
   rowsAt(offset: number): string[];
+  /** Optional lightweight row-range reader in SCREEN coords (avoids scrolling + full renderState update). */
+  sliceRows?(startY: number, count: number): string[];
+  /** Optional native scrollback search returning SCREEN row indices containing `needle`. */
+  searchRows?(needle: string): number[];
 }
 
 /** Terminals remembered at once; the ones noted longest ago go first. */
@@ -80,9 +84,42 @@ export function findPlace(was: Place, view: View): number {
   const fromEnd = was.total - was.len - was.offset;
   const near = Math.min(last, Math.max(0, last - fromEnd));
   const anchor = was.rows;
-  if (!anchor.some((r) => r.trim() !== '')) return near;
+  const anchorIdx = anchor.findIndex((r) => r.trim() !== '');
+  if (anchorIdx < 0) return near;
   const here = (rows: string[], i: number) => anchor.every((text, k) => rows[i + k] === text);
   const step = Math.max(1, now.len - anchor.length + 1);
+
+  // Fast path: use native Ghostty search + lightweight row slicing instead of
+  // scrolling and running up to MAX_SCREENS (200) full render-state extractions.
+  if (view.sliceRows && view.searchRows) {
+    const atNear = view.sliceRows(near, anchor.length);
+    if (atNear.length >= anchor.length && here(atNear, 0)) return near;
+    const maxFirstScreen = Math.min(last, near + Math.max(0, now.len - anchor.length));
+    const minOffset = Math.max(0, near - (MAX_SCREENS - 1) * step);
+    const hits = view.searchRows(anchor[anchorIdx].trim());
+    const down: number[] = [];
+    const up: number[] = [];
+    const seen = new Set<number>([near]);
+    for (let i = 0; i < hits.length; i++) {
+      const cand = hits[i] - anchorIdx;
+      if (cand < minOffset || cand > maxFirstScreen || seen.has(cand)) continue;
+      seen.add(cand);
+      if (cand > near) down.push(cand);
+      else up.push(cand);
+    }
+    down.sort((a, b) => a - b);
+    up.sort((a, b) => b - a);
+    for (let i = 0; i < down.length; i++) {
+      const rows = view.sliceRows(down[i], anchor.length);
+      if (rows.length >= anchor.length && here(rows, 0)) return Math.min(last, down[i]);
+    }
+    for (let i = 0; i < up.length; i++) {
+      const rows = view.sliceRows(up[i], anchor.length);
+      if (rows.length >= anchor.length && here(rows, 0)) return Math.min(last, up[i]);
+    }
+    return near;
+  }
+
   for (let offset = near, screen = 0; screen < MAX_SCREENS; screen++) {
     const rows = view.rowsAt(offset);
     const count = rows.length - anchor.length;

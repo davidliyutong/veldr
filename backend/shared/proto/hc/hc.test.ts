@@ -17,6 +17,7 @@ import {
   withPath,
   type Hello,
 } from './index.ts';
+import { Queue } from './conn.ts';
 import { HEADER_LEN, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, type Frame } from './wire.ts';
 
 const helloOK =
@@ -391,4 +392,44 @@ extended('the PATH shell puts the directory first once and execs the program', (
   expect(run('', ['sh', '-c', 'echo "$PATH"'])).toBe('/opt/x bin:/usr/bin:/bin\n');
   // The program gets its arguments as given.
   expect(run(undefined, ['/bin/sh', '-c', 'echo "$0" "$1"', 'a b', 'c'])).toBe('a b c\n');
+});
+
+test('Queue.pop dequeues FIFO with O(1) head pointer and compacts past >64 consumed items', async () => {
+  const q = new Queue();
+  // Push 200 small frames and pop 100 while interleaved with pushes to exercise compaction.
+  for (let i = 0; i < 150; i++) {
+    expect(q.push({ kind: Kind.Data, payload: Buffer.from(String(i)) })).toBe(true);
+  }
+  const got: number[] = [];
+  for (let i = 0; i < 100; i++) {
+    const it = await q.pop();
+    expect(it).not.toBeNull();
+    got.push(Number(it!.payload.toString('utf8')));
+  }
+  expect(got).toEqual(Array.from({ length: 100 }, (_, i) => i));
+  // Compaction should have reclaimed the >64 consumed prefix slots without losing remaining items.
+  const internal = q as unknown as { items: unknown[]; head: number };
+  expect(internal.head).toBeLessThanOrEqual(64);
+  expect(internal.items.length - internal.head).toBe(50);
+
+  for (let i = 150; i < 200; i++) {
+    expect(q.push({ kind: Kind.Data, payload: Buffer.from(String(i)) })).toBe(true);
+  }
+  q.end({ reason: 'exited', exit_code: 0, signal: null }, null);
+  for (let i = 100; i < 200; i++) {
+    const it = await q.pop();
+    expect(Number(it!.payload.toString('utf8'))).toBe(i);
+  }
+  expect(await q.pop()).toBeNull();
+  expect(internal.items.length).toBe(0);
+  expect(internal.head).toBe(0);
+
+  // discard() and end(err) reset head and drop buffered items cleanly.
+  const q2 = new Queue();
+  for (let i = 0; i < 10; i++) q2.push({ kind: Kind.Data, payload: Buffer.from('x') });
+  await q2.pop();
+  q2.discard();
+  expect((q2 as unknown as { head: number; items: unknown[] }).head).toBe(0);
+  q2.end(null, ERR_CLOSED);
+  await expect(q2.pop()).rejects.toBe(ERR_CLOSED);
 });

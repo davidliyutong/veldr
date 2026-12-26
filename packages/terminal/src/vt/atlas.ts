@@ -420,7 +420,7 @@ export class Atlas {
       ctx.textBaseline = 'alphabetic';
       ctx.fillText(g.text, x, y + m.baseline);
       // Emoji keep their own colors: any pixel that is not gray.
-      if (color === '#fff' && !/^[\x20-\x7e]$/.test(g.text)) colored = hasColor(ctx, x, y, w, h);
+      if (color === '#fff' && mayBeColorEmojiText(g.text)) colored = hasColor(ctx, x, y, w, h);
     }
     ctx.restore();
     s = { x, y, w, h, colored };
@@ -429,6 +429,45 @@ export class Atlas {
     this.dirty = d ? [Math.min(d[0], x), Math.min(d[1], y), Math.max(d[2], x + w), Math.max(d[3], y + h)] : [x, y, x + w, y + h];
     return s;
   }
+}
+
+/** Whether a single Unicode codepoint may rasterize as a color emoji glyph.
+ * Skips expensive 2D canvas `getImageData()` readbacks for Latin, Cyrillic,
+ * Greek, Box Drawing, CJK Unified Ideographs, Kana, Hangul, etc. */
+export function mayBeColorEmojiCode(code: number): boolean {
+  if (code < 0x203c) return code === 0x00a9 || code === 0x00ae;
+  if (code >= 0x1f000) return code <= 0x1ffff;
+  if (code >= 0x3400) return false;
+  if (code >= 0x3040 && code <= 0x3296) return false;
+  if (code >= 0x2500 && code <= 0x259f) return false;
+  return (
+    code === 0x203c ||
+    code === 0x2049 ||
+    code === 0x2122 ||
+    code === 0x2139 ||
+    (code >= 0x2194 && code <= 0x21aa) ||
+    (code >= 0x231a && code <= 0x23fa) ||
+    code === 0x24c2 ||
+    (code >= 0x25aa && code <= 0x27bf) ||
+    code === 0x2934 ||
+    code === 0x2935 ||
+    (code >= 0x2b05 && code <= 0x2b55) ||
+    code === 0x3030 ||
+    code === 0x303d ||
+    code === 0x3297 ||
+    code === 0x3299
+  );
+}
+
+/** Whether a grapheme cluster string may rasterize as a color emoji glyph. */
+export function mayBeColorEmojiText(text: string): boolean {
+  if (text.length === 1) return mayBeColorEmojiCode(text.charCodeAt(0));
+  for (let i = 0; i < text.length;) {
+    const cp = text.codePointAt(i)!;
+    if (cp === 0xfe0f || cp === 0x200d || cp === 0x20e3 || mayBeColorEmojiCode(cp)) return true;
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return false;
 }
 
 function hasColor(ctx: Ctx2D, x: number, y: number, w: number, h: number): boolean {
@@ -468,6 +507,8 @@ export class MetricPartition {
   readonly graphemeIds = new Map<string, number>();
   shelfX = 0;
   shelfY = -1;
+  /** Active slot renderers retaining this metric partition (pruned on release to 0). */
+  refCount = 0;
 
   constructor(key: string, m: Metrics) {
     this.key = key;
@@ -535,6 +576,28 @@ export class SharedAtlas {
       this.partitions.set(key, p);
     }
     return p;
+  }
+
+  /** Retains a partition for a live slot renderer; pair with `releasePartition()`. */
+  acquirePartition(m: Metrics): MetricPartition {
+    const p = this.partition(m);
+    p.refCount++;
+    return p;
+  }
+
+  /** Releases a previously acquired partition and prunes it once no slot uses it. */
+  releasePartition(p: MetricPartition): void {
+    if (p.refCount > 0) p.refCount--;
+    if (p.refCount === 0 && this.partitions.get(p.key) === p) {
+      this.partitions.delete(p.key);
+      p.clear();
+      if (this.partitions.size === 0) {
+        this.nextShelfY = 0;
+        this.slotCount = 0;
+        this.dirtyCount = 0;
+        this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      }
+    }
   }
 
   /** Clears all cached glyphs across every partition and bumps generation. */
@@ -636,7 +699,7 @@ export class SharedAtlas {
     return id;
   }
 
-  private rasterizeText(p: MetricPartition, text: string, span: number, bold: boolean, italic: boolean, ascii: boolean): number {
+  private rasterizeText(p: MetricPartition, text: string, span: number, bold: boolean, italic: boolean, checkColor: boolean): number {
     const m = p.m;
     const w = span * m.cw + textPad(m);
     const h = m.ch;
@@ -656,7 +719,7 @@ export class SharedAtlas {
       ctx.font = `${italic ? 'italic ' : ''}${bold ? 700 : m.weight} ${m.fontPx}px ${fontFamily}`;
       ctx.textBaseline = 'alphabetic';
       ctx.fillText(text, x, y + m.baseline);
-      if (!ascii && hasColor(ctx, x, y, rw, rh)) this.slotColored[id] = 1;
+      if (checkColor && hasColor(ctx, x, y, rw, rh)) this.slotColored[id] = 1;
       ctx.restore();
     }
     return id;
@@ -669,7 +732,7 @@ export class SharedAtlas {
       const idx = ((bold ? 2 : 0) | (italic ? 1 : 0)) * 128 + code;
       let id = p.asciiIds[idx];
       if (id) return id;
-      id = this.rasterizeText(p, String.fromCharCode(code), 1, bold, italic, true);
+      id = this.rasterizeText(p, String.fromCharCode(code), 1, bold, italic, false);
       p.asciiIds[idx] = id;
       return id;
     }
@@ -696,7 +759,7 @@ export class SharedAtlas {
         ctx.restore();
       }
     } else {
-      id = this.rasterizeText(p, text, span, bold, italic, isAscii);
+      id = this.rasterizeText(p, text, span, bold, italic, !isAscii && mayBeColorEmojiCode(code));
     }
     p.packedIds.set(key, id);
     return id;
@@ -707,7 +770,7 @@ export class SharedAtlas {
     const key = `${bold ? 1 : 0}${italic ? 1 : 0}${span}${text}`;
     let id = p.graphemeIds.get(key);
     if (id !== undefined) return id;
-    id = this.rasterizeText(p, text, span, bold, italic, false);
+    id = this.rasterizeText(p, text, span, bold, italic, mayBeColorEmojiText(text));
     p.graphemeIds.set(key, id);
     return id;
   }

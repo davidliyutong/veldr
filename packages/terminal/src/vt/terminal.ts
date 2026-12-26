@@ -5,9 +5,9 @@
 // and hyperlinks are the library's too.
 
 import type { SnapshotDecoder } from './snapshot';
-import { NO_VALUE, SUCCESS, type Vt } from './runtime';
+import { NO_VALUE, OUT_OF_SPACE, SUCCESS, type Vt } from './runtime';
 import { TerminalEncoders } from './terminal/encoders';
-import { hyperlinkAt } from './terminal/gridRef';
+import { hyperlinkAt, refAt, screenOf } from './terminal/gridRef';
 import { TerminalRenderState } from './terminal/renderState';
 import { TerminalSearch } from './terminal/search';
 import { TerminalSelection } from './terminal/selection';
@@ -100,12 +100,22 @@ export class Terminal {
   private disposed = false;
   /** True when cells, colors, cursor, or viewport may have changed since last update(). */
   private contentDirty = true;
+  /** True when cell contents, colors, or grid changed (false for pure viewport scrolls). */
+  private cellsDirty = true;
   /** True when selection changed since last update(). */
   private selectionDirty = false;
   private lastFrame?: Frame;
   private titleText = '';
   private inBuf = 0;
   private inCap = 0;
+  // Hoisted scrollbar schema offsets & reusable objects (zero BigInt / low alloc).
+  private readonly fnTermGet: (...args: number[]) => number;
+  private readonly tdScrollbar: number;
+  private readonly offSbTotal: number;
+  private readonly offSbOffset: number;
+  private readonly offSbLen: number;
+  private readonly sbScratch = { total: 0, offset: 0, len: 0 };
+  private lastBar?: { total: number; offset: number; len: number };
 
   constructor(
     private readonly vt: Vt,
@@ -128,6 +138,12 @@ export class Terminal {
       this.titleText = this.readString('TITLE');
     }
     this.renderState = new TerminalRenderState(vt, this.t, this.scratch);
+    this.fnTermGet = vt.fn('ghostty_terminal_get');
+    this.tdScrollbar = vt.enumValue('GhosttyTerminalData', 'SCROLLBAR');
+    const SB = 'GhosttyTerminalScrollbar';
+    this.offSbTotal = vt.off(SB, 'total');
+    this.offSbOffset = vt.off(SB, 'offset');
+    this.offSbLen = vt.off(SB, 'len');
     this.encoders = new TerminalEncoders(vt, this.t, this.scratch);
     this.selection = new TerminalSelection(
       vt,
@@ -176,6 +192,7 @@ export class Terminal {
     if (saved.vt !== this.vt) throw new Error('terminal modules differ');
     this.x('vt_prepend_history')(this.t, saved.t);
     this.contentDirty = true;
+    this.cellsDirty = true;
   }
 
   private x(name: string) {
@@ -240,6 +257,7 @@ export class Terminal {
     this.vt.u8().set(data, this.inBuf);
     this.x('ghostty_terminal_vt_write')(this.t, this.inBuf, data.length);
     this.contentDirty = true;
+    this.cellsDirty = true;
   }
 
   /** Feeds text (tests). */
@@ -264,7 +282,10 @@ export class Terminal {
     this.cellW = nextCellW;
     this.cellH = nextCellH;
     this.encoders.updateMouseSize(this.cols, this.rows, this.cellW, this.cellH);
-    if (gridChanged) this.contentDirty = true;
+    if (gridChanged) {
+      this.contentDirty = true;
+      this.cellsDirty = true;
+    }
   }
 
   /** The colors programs see and use by default (OSC 10/11/4 answer them). */
@@ -280,6 +301,7 @@ export class Terminal {
     const pal = palette256(c.palette);
     this.setWith('COLOR_PALETTE', 256 * 3, (dv, p) => pal.forEach((v, i) => rgb(dv, p + i * 3, v)));
     this.contentDirty = true;
+    this.cellsDirty = true;
   }
 
   setBoldIsBright(on: boolean) {
@@ -287,6 +309,7 @@ export class Terminal {
     this.boldIsBright = on;
     this.lastFrame = undefined;
     this.contentDirty = true;
+    this.cellsDirty = true;
   }
 
   /** Lines kept above the screen; the library bounds history by bytes too. */
@@ -296,6 +319,7 @@ export class Terminal {
     // About 2 KiB a line.
     this.setWith('SCROLLBACK_MAX_BYTES', 4, (dv, p) => dv.setUint32(p, Math.min(0xffffffff, Math.max(1, n) * 2048), true));
     this.contentDirty = true;
+    this.cellsDirty = true;
   }
 
   /** The cursor a program's reset (CSI 0 q) returns to. */
@@ -304,6 +328,7 @@ export class Terminal {
     this.setWith('DEFAULT_CURSOR_STYLE', 4, (dv, p) => dv.setInt32(p, v, true));
     this.setWith('DEFAULT_CURSOR_BLINK', 1, (dv, p) => dv.setUint8(p, blink ? 1 : 0));
     this.contentDirty = true;
+    this.cellsDirty = true;
   }
 
   get title(): string {
@@ -373,15 +398,31 @@ export class Terminal {
     );
   }
 
+  /** Reads scrollback position into `out` with zero BigInt and zero allocations. */
+  readScrollbarInto(out: { total: number; offset: number; len: number }): { total: number; offset: number; len: number } {
+    const p = this.scratch;
+    if (this.fnTermGet(this.t, this.tdScrollbar, p) !== SUCCESS) {
+      out.total = this.rows;
+      out.offset = 0;
+      out.len = this.rows;
+      return out;
+    }
+    const dv = this.vt.dv();
+    const oTot = p + this.offSbTotal;
+    const oOff = p + this.offSbOffset;
+    const oLen = p + this.offSbLen;
+    out.total = dv.getUint32(oTot, true) + dv.getUint32(oTot + 4, true) * 0x100000000;
+    out.offset = dv.getUint32(oOff, true) + dv.getUint32(oOff + 4, true) * 0x100000000;
+    out.len = dv.getUint32(oLen, true) + dv.getUint32(oLen + 4, true) * 0x100000000;
+    return out;
+  }
+
   /** Scrollback position: total rows, the first row shown, rows shown. */
   scrollbar(): { total: number; offset: number; len: number } {
-    const vt = this.vt;
-    const p = this.scratch;
-    if (this.get('SCROLLBAR', p) !== SUCCESS) return { total: this.rows, offset: 0, len: this.rows };
-    const dv = vt.dv();
-    const T = 'GhosttyTerminalScrollbar';
-    const n = (f: string) => Number(dv.getBigUint64(p + vt.off(T, f), true));
-    return { total: n('total'), offset: n('offset'), len: n('len') };
+    const s = this.readScrollbarInto(this.sbScratch);
+    const prev = this.lastBar;
+    if (prev && prev.total === s.total && prev.offset === s.offset && prev.len === s.len) return prev;
+    return (this.lastBar = { total: s.total, offset: s.offset, len: s.len });
   }
 
   /** Scrolls the view by rows (negative is up), or to the top or bottom. */
@@ -400,7 +441,7 @@ export class Terminal {
 
   /** The view shows the newest rows. */
   get atBottom(): boolean {
-    const s = this.scrollbar();
+    const s = this.readScrollbarInto(this.sbScratch);
     return s.offset + s.len >= s.total;
   }
 
@@ -428,6 +469,7 @@ export class Terminal {
     if (onlyScrollback) {
       this.x('vt_trim_history')(this.t, 0);
       this.contentDirty = true;
+      this.cellsDirty = true;
       return true;
     }
     const y = this.cursorRow;
@@ -479,11 +521,107 @@ export class Terminal {
       this.selectionDirty = false;
       return this.renderState.updateSelectionOnly(frame);
     }
-    const changed = this.renderState.update(frame, this.cols, this.rows, this.boldIsBright, this.lastFrame !== frame);
+    const changed = this.renderState.update(frame, this.cols, this.rows, this.boldIsBright, this.lastFrame !== frame, this.cellsDirty);
     this.contentDirty = false;
+    this.cellsDirty = false;
     this.selectionDirty = false;
     this.lastFrame = frame;
     return changed;
+  }
+
+  /** Lightweight plain-text extraction of `[startY, startY + count)` in SCREEN
+   * coordinates via Ghostty's formatter without scrolling or updating render state. */
+  screenRowsText(startY: number, count: number): string[] {
+    if (this.disposed || count <= 0) return [];
+    const sb = this.readScrollbarInto(this.sbScratch);
+    const from = Math.max(0, Math.trunc(startY));
+    const end = Math.min(sb.total - 1, from + count - 1);
+    if (from > end) return [];
+    const want = end - from + 1;
+    const vt = this.vt;
+    const S = 'GhosttySelection';
+    const sel = this.scratch + 576;
+    vt.u8().fill(0, sel, sel + vt.size(S));
+    if (
+      !refAt(vt, this.t, this.scratch, this.cols, this.rows, 0, from, sel + vt.off(S, 'start'), 'SCREEN') ||
+      !refAt(vt, this.t, this.scratch, this.cols, this.rows, this.cols - 1, end, sel + vt.off(S, 'end'), 'SCREEN')
+    ) {
+      return [];
+    }
+    const fmt = vt.handle((s) => this.x('ghostty_formatter_terminal_new')(0, s, this.t));
+    try {
+      const opt = (name: string) => vt.enumValue('GhosttyFormatterOption', name);
+      const v = this.scratch + 640;
+      vt.dv().setInt32(v, vt.enumValue('GhosttyFormatterFormat', 'PLAIN'), true);
+      this.x('ghostty_formatter_set')(fmt, opt('EMIT'), v);
+      vt.dv().setUint8(v, 0);
+      this.x('ghostty_formatter_set')(fmt, opt('UNWRAP'), v);
+      this.x('ghostty_formatter_set')(fmt, opt('TRIM'), v);
+      this.x('ghostty_formatter_set')(fmt, opt('SELECTION'), sel);
+      const outPtr = this.scratch + 656;
+      const outLen = this.scratch + 660;
+      if (this.x('ghostty_formatter_format_alloc')(fmt, 0, outPtr, outLen) !== SUCCESS) return [];
+      const p = vt.dv().getUint32(outPtr, true);
+      const n = vt.dv().getUint32(outLen, true);
+      const text = vt.decode(p, n);
+      this.x('ghostty_free')(0, p, n);
+      const lines = n > 0 ? text.split('\n').map((l) => l.trimEnd()) : [];
+      while (lines.length < want) lines.push('');
+      if (lines.length > want) lines.length = want;
+      return lines;
+    } finally {
+      this.x('ghostty_formatter_free')(fmt);
+    }
+  }
+
+  /** Searches scrollback natively via an isolated `GhosttySearch` instance and
+   * returns SCREEN row indices containing `needle` without disturbing active find. */
+  searchScreenRows(needle: string): number[] {
+    if (this.disposed || !needle) return [];
+    const vt = this.vt;
+    const search = vt.handle((s) => this.x('ghostty_search_new')(0, s, this.t));
+    try {
+      const bytes = vt.encode(needle);
+      const np = vt.copyIn(bytes);
+      try {
+        const strPtr = this.scratch + 16;
+        vt.dv().setUint32(strPtr + vt.off('GhosttyString', 'ptr'), np, true);
+        vt.dv().setUint32(strPtr + vt.off('GhosttyString', 'len'), bytes.length, true);
+        this.x('ghostty_search_set')(search, vt.enumValue('GhosttySearchOption', 'NEEDLE'), strPtr);
+      } finally {
+        vt.free(np, Math.max(1, bytes.length));
+      }
+      this.x('ghostty_search_run')(search);
+      const B = 'GhosttySelectionBuffer';
+      const S = 'GhosttySelection';
+      const buf = this.scratch + 704;
+      vt.u8().fill(0, buf, buf + vt.size(B));
+      const rc = this.x('ghostty_search_get')(search, vt.enumValue('GhosttySearchData', 'MATCHES'), buf);
+      if (rc !== OUT_OF_SPACE) return [];
+      const n = vt.dv().getUint32(buf + vt.off(B, 'len'), true);
+      if (!n) return [];
+      const size = n * vt.size(S);
+      const arr = vt.alloc(size);
+      const out: number[] = [];
+      try {
+        const d = vt.dv();
+        d.setUint32(buf + vt.off(B, 'ptr'), arr, true);
+        d.setUint32(buf + vt.off(B, 'cap'), n, true);
+        if (this.x('ghostty_search_get')(search, vt.enumValue('GhosttySearchData', 'MATCHES'), buf) !== SUCCESS) return [];
+        const count = vt.dv().getUint32(buf + vt.off(B, 'len'), true);
+        const startOff = vt.off(S, 'start');
+        const sSize = vt.size(S);
+        for (let i = 0; i < count; i++) {
+          const pt = screenOf(vt, this.t, this.scratch, arr + i * sSize + startOff);
+          if (pt) out.push(pt.y);
+        }
+      } finally {
+        vt.free(arr, size);
+      }
+      return out;
+    } finally {
+      this.x('ghostty_search_free')(search);
+    }
   }
 
   // ---- input ----
@@ -545,9 +683,9 @@ export class Terminal {
 
   /** One autoscroll step of a drag past an edge, continuing at the cell. */
   selectAutoscroll(col: number, row: number, px: number, py: number) {
-    const beforeOffset = this.scrollbar().offset;
+    const beforeOffset = this.readScrollbarInto(this.sbScratch).offset;
     this.selection.autoscrollTick(col, row, px, py, this.cols, this.rows, this.cellW, this.cellH);
-    if (this.scrollbar().offset !== beforeOffset) this.contentDirty = true;
+    if (this.readScrollbarInto(this.sbScratch).offset !== beforeOffset) this.contentDirty = true;
     else this.selectionDirty = true;
   }
 

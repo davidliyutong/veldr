@@ -331,6 +331,7 @@ interface Item {
 /** The frames of one channel until they are received. */
 export class Queue {
   private items: Item[] = [];
+  private head = 0;
   private bytes = 0;
   private discarding = false;
   exit: Exit | null = null;
@@ -360,6 +361,7 @@ export class Queue {
   discard(): void {
     this.discarding = true;
     this.items = [];
+    this.head = 0;
   }
 
   /** Marks the channel over. What is queued is still received first when
@@ -370,6 +372,7 @@ export class Queue {
     this.ended = { err };
     if (err) {
       this.items = [];
+      this.head = 0;
       this.bytes = 0;
     }
     this.wake();
@@ -379,8 +382,17 @@ export class Queue {
    * error it ended with otherwise. */
   async pop(signal?: AbortSignal): Promise<Item | null> {
     for (;;) {
-      const it = this.items.shift();
-      if (it) {
+      if (this.head < this.items.length) {
+        const it = this.items[this.head]!;
+        this.items[this.head] = undefined as unknown as Item;
+        this.head++;
+        if (this.head === this.items.length) {
+          this.items.length = 0;
+          this.head = 0;
+        } else if (this.head > 64 && this.head * 2 >= this.items.length) {
+          this.items = this.items.slice(this.head);
+          this.head = 0;
+        }
         this.bytes -= it.payload.length;
         return it;
       }

@@ -127,8 +127,37 @@ export class SnapshotDecoder {
     }
   }
 
-  finish(bytes: Uint8Array) {
+  /** Attaches the complete snapshot buffer for incremental history decoding. */
+  beginHistory(bytes: Uint8Array) {
     this.source = bytes;
+  }
+
+  /** Decodes history pages for up to `budgetMs` (always advancing at least one
+   * page, capped at `maxSteps`). Returns true once all history pages have been
+   * decoded and the checkpoint boundary matches the full buffer length. */
+  stepHistory(budgetMs = 4, maxSteps = Infinity): boolean {
+    const next = this.vt.fn('ghostty_snapshot_decoder_next');
+    const deadline = performance.now() + budgetMs;
+    let steps = 0;
+    while (steps < maxSteps) {
+      const rc = next(this.decoder);
+      if (rc === NO_VALUE) {
+        this.expectOffset(this.source.length);
+        return true;
+      }
+      check(rc);
+      steps++;
+      if (steps < maxSteps && performance.now() >= deadline) return false;
+    }
+    return false;
+  }
+
+  expectComplete() {
+    this.expectOffset(this.source.length);
+  }
+
+  finish(bytes: Uint8Array) {
+    this.beginHistory(bytes);
     this.readHistory(Infinity);
     this.expectOffset(bytes.length);
   }

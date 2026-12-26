@@ -28,8 +28,9 @@ interface Props {
 /** The formula's rows and columns in the window. */
 function boxOf(math: ShownMath, cw: number, ch: number, host: HTMLElement) {
   const r = host.getBoundingClientRect();
-  const top = Math.min(...math.cells.map((c) => c.y)) * ch;
-  const bottom = (Math.max(...math.cells.map((c) => c.y)) + 1) * ch;
+  const offset = math.scrollOffset ?? 0;
+  const top = Math.min(...math.cells.map((c) => c.y)) * ch - offset;
+  const bottom = (Math.max(...math.cells.map((c) => c.y)) + 1) * ch - offset;
   const left = Math.min(...math.cells.map((c) => c.from)) * cw;
   const right = Math.max(...math.cells.map((c) => c.to)) * cw;
   const x = r.left + host.clientLeft + left;
