@@ -205,9 +205,17 @@ export class PaneHoverMathController {
       }, MATH_SHOW_MS);
       return;
     }
-    // No formula shown yet: avoid getBoundingClientRect() and mathAt() while the
-    // pointer is moving; run a single probe once it rests for MATH_SHOW_MS.
-    if (cachedCell) {
+    // While an async renderMath() is in flight for mathWant, keep it alive on
+    // pointer jitter within the same formula's cells instead of aborting and
+    // restarting MATH_SHOW_MS.
+    if (this.mathWant) {
+      const c = cachedCell ?? this.h.cellAt(ev.clientX, ev.clientY);
+      if (this.lastMathCell && this.lastMathCell.col === c.col && this.lastMathCell.row === c.row) return;
+      this.lastMathCell = { col: c.col, row: c.row };
+      if (cellsContains(this.mathWant.cells, c.col, c.row)) return;
+    } else if (cachedCell) {
+      // No formula shown yet: avoid getBoundingClientRect() and mathAt() while the
+      // pointer is moving; run a single probe once it rests for MATH_SHOW_MS.
       if (this.lastMathCell && this.lastMathCell.col === cachedCell.col && this.lastMathCell.row === cachedCell.row) return;
       this.lastMathCell = { col: cachedCell.col, row: cachedCell.row };
     } else {

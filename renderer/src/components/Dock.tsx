@@ -249,11 +249,15 @@ function DockTabs({ panels, shown }: { panels: readonly PanelDef[]; shown: strin
 const DockResizer = memo(function DockResizer() {
   const window = useWindow();
   const document = window?.document;
+  const cancelActiveRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => cancelActiveRef.current?.(), []);
 
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
+    cancelActiveRef.current?.();
     const s = useStore.getState();
+    const pointerId = ev.pointerId;
     const start = ev.clientY;
     const startH = s.dockHeight;
     const dock = s.dock;
@@ -264,6 +268,7 @@ const DockResizer = memo(function DockResizer() {
     const room = appEl && appEl.clientHeight > 0 ? appEl.clientHeight - status - PANES_MIN : DOCK_HEIGHT.max;
     const most = Math.max(DOCK_HEIGHT.min, Math.min(DOCK_HEIGHT.max, room));
     let moved = false;
+    let ended = false;
     let lastApplied = startH;
     let pendingH: number | undefined;
     let raf: number | undefined;
@@ -285,13 +290,17 @@ const DockResizer = memo(function DockResizer() {
       }
     };
     const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
       moved = true;
       const h = clamp(rawHeight(e));
       if (h === lastApplied && pendingH === undefined) return;
       pendingH = h;
       if (raf === undefined) raf = window.requestAnimationFrame(flush);
     };
-    const finish = (e: PointerEvent, commit: boolean) => {
+    const finish = (e: PointerEvent | undefined, commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (cancelActiveRef.current === abortDrag) cancelActiveRef.current = undefined;
       if (raf !== undefined) {
         window.cancelAnimationFrame(raf);
         raf = undefined;
@@ -302,8 +311,10 @@ const DockResizer = memo(function DockResizer() {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', abortDrag);
+      window.removeEventListener('pagehide', abortDrag);
       if (!moved) return;
-      if (!commit) {
+      if (!commit || !e) {
         applyVar(startH);
         return;
       }
@@ -316,11 +327,21 @@ const DockResizer = memo(function DockResizer() {
       applyVar(nextH);
       if (nextH !== startH) useStore.getState().setDockHeight(nextH);
     };
-    const up = (e: PointerEvent) => finish(e, true);
-    const cancel = (e: PointerEvent) => finish(e, false);
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, true);
+    };
+    const cancel = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, false);
+    };
+    const abortDrag = () => finish(undefined, false);
+    cancelActiveRef.current = abortDrag;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', abortDrag);
+    window.addEventListener('pagehide', abortDrag);
   };
   return (
     <Tooltip content={t('plugins.dockResize')}>

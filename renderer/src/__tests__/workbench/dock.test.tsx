@@ -309,6 +309,23 @@ describe('the dock', () => {
         at('pointermove', 900);
         at('pointerup', 900);
         expect(useStore.getState()).toMatchObject({ dock: undefined, dockHeight: DOCK_HEIGHT.def });
+
+        // Blur mid-drag cancels cleanly, clears body.resizing-row, and ignores foreign pointerIds.
+        act(() => useStore.getState().setDock('git'));
+        at('pointerdown', 500, sash());
+        expect(document.body.classList.contains('resizing-row')).toBe(true);
+        // Foreign pointerId is ignored.
+        act(() => void window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 99, clientY: 400 })));
+        expect(document.body.classList.contains('resizing-row')).toBe(true);
+        act(() => void window.dispatchEvent(new Event('blur')));
+        expect(document.body.classList.contains('resizing-row')).toBe(false);
+        expect(sash().hasAttribute('data-dragging')).toBe(false);
+
+        // Unmounting mid-drag (e.g. dock hides) removes body.resizing-row so the cursor shield never sticks.
+        at('pointerdown', 500, sash());
+        expect(document.body.classList.contains('resizing-row')).toBe(true);
+        act(() => useStore.getState().setDock(undefined));
+        expect(document.body.classList.contains('resizing-row')).toBe(false);
       } finally {
         vi.useRealTimers();
       }

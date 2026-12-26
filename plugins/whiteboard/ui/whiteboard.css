@@ -288,3 +288,7 @@
   font: inherit;
   outline: none;
 }
+html.select-scoped .excalidraw .Dialog:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}

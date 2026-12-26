@@ -19,6 +19,7 @@ import { MATH_LEAVE_MS, MATH_SHOW_MS, TermPane } from '@workspace/terminal/vt/pa
 import { PaneHoverMathController } from '@workspace/terminal/vt/pane/hoverMath';
 import { HIDDEN_DRAIN_INTERVAL_MS, HIDDEN_DRAIN_MAX_BYTES, RESIZE_DEBOUNCE_MS } from '../src/vt/pane/types';
 import * as mathMod from '@workspace/terminal/math';
+import { renderMath } from '@workspace/terminal/mathRender';
 import { DEFAULT_APPEARANCE, PaneLink, capture, vt } from './paneLink';
 
 vi.mock('@workspace/terminal/vt/module', async (actual) => {
@@ -832,6 +833,76 @@ describe('Wave 1A terminal smoothness', () => {
 
     ctrl.dispose();
     term.dispose();
+  });
+
+  it('hoverMath preserves in-flight async renderMath across 1px jitter inside the formula and cancels outside', async () => {
+    const host = makeSlotEl(document.body, { left: 100, top: 50, width: 400, height: 200 }).el;
+    const term = makeTerm(40, 10);
+    term.writeText('visit https://example.com and $x^2+y^2$');
+    const frame = newFrame(40, 10);
+    term.update(frame);
+
+    const onMath = vi.fn();
+    const renderMock = vi.mocked(renderMath);
+    renderMock.mockClear();
+    let resolveRender!: (html: string | null) => void;
+    renderMock.mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveRender = resolve;
+        }),
+    );
+
+    const ctrl = new PaneHoverMathController({
+      host,
+      o: { ...new PaneLink().options('t-math-inflight'), mathHover: () => true, onMath, setTitle: vi.fn() },
+      getFrame: () => frame,
+      getTerm: () => term,
+      isDisposed: () => false,
+      cellAt: (clientX, clientY) => ({
+        col: Math.floor((clientX - 100) / 8),
+        row: Math.floor((clientY - 50) / 16),
+        px: clientX - 100,
+        py: clientY - 50,
+      }),
+      setHoverOverlay: vi.fn(),
+      setMathOverlay: vi.fn(),
+    });
+
+    try {
+      // Rest over $x^2+y^2$ (cols 30..38) until probeMathAt kicks off async renderMath().
+      ctrl.updateMath({ clientX: 100 + 32 * 8, clientY: 54 });
+      await vi.advanceTimersByTimeAsync(MATH_SHOW_MS);
+      expect(renderMock).toHaveBeenCalledTimes(1);
+      expect(onMath).not.toHaveBeenCalled();
+
+      // 1px jitter inside the same cell and moving to another cell inside $x^2+y^2$ while renderMath is in flight
+      // must NOT abort mathWant or restart renderMath().
+      ctrl.updateMath({ clientX: 100 + 32 * 8 + 1, clientY: 54 });
+      ctrl.updateMath({ clientX: 100 + 34 * 8 + 1, clientY: 54 });
+      resolveRender('<span class="katex">ok</span>');
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(renderMock).toHaveBeenCalledTimes(1);
+      expect(onMath).toHaveBeenCalledWith(expect.objectContaining({ tex: 'x^2+y^2' }));
+
+      // Hide and verify moving OUTSIDE the formula while in-flight cancels the stale render.
+      ctrl.hideMath();
+      onMath.mockClear();
+      renderMock.mockClear();
+      ctrl.updateMath({ clientX: 100 + 32 * 8, clientY: 54 });
+      await vi.advanceTimersByTimeAsync(MATH_SHOW_MS);
+      expect(renderMock).toHaveBeenCalledTimes(1);
+      ctrl.updateMath({ clientX: 100 + 2 * 8, clientY: 54 });
+      resolveRender('<span class="katex">stale</span>');
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onMath).not.toHaveBeenCalled();
+    } finally {
+      renderMock.mockImplementation(async (tex: string) => `<span class="katex">${tex}</span>`);
+      ctrl.dispose();
+      term.dispose();
+    }
   });
 
   it('pointerController skips getBoundingClientRect on plain mousemove and deduplicates (col,row) in mode 1003', async () => {

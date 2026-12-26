@@ -432,9 +432,9 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
   /** Ends the drag: a press without a drag selects its click mode, a drag
    * (or a cancelled press) snaps to the nearest mode. */
   const endDrag = useCallback(
-    (e: PointerEvent, cancelled: boolean) => {
+    (e: PointerEvent | undefined, cancelled: boolean) => {
       const drag = dragRef.current;
-      if (!drag || drag.pointerId !== e.pointerId) return;
+      if (!drag || (e && drag.pointerId !== e.pointerId)) return;
       drag.off();
       dragRef.current = null;
       setDragging(false);
@@ -480,9 +480,12 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
       const onMove = (ev: PointerEvent) => moveDragRef.current(ev);
       const onUp = (ev: PointerEvent) => endDragRef.current(ev, false);
       const onCancel = (ev: PointerEvent) => endDragRef.current(ev, true);
+      const onAbort = () => endDragRef.current(undefined, true);
       win.addEventListener('pointermove', onMove);
       win.addEventListener('pointerup', onUp);
       win.addEventListener('pointercancel', onCancel);
+      win.addEventListener('blur', onAbort);
+      win.addEventListener('pagehide', onAbort);
       const now = performance.now();
       dragRef.current = {
         pointerId: e.pointerId,
@@ -497,6 +500,8 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
           win.removeEventListener('pointermove', onMove);
           win.removeEventListener('pointerup', onUp);
           win.removeEventListener('pointercancel', onCancel);
+          win.removeEventListener('blur', onAbort);
+          win.removeEventListener('pagehide', onAbort);
           win.document.body.classList.remove(DragClass.ResizingRow);
         },
       };

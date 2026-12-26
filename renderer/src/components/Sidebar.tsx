@@ -423,16 +423,21 @@ function keepScroll(top: number) {
 const SidebarResizer = memo(function SidebarResizer() {
   const window = useWindow();
   const document = window?.document;
+  const cancelActiveRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => cancelActiveRef.current?.(), []);
 
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
+    cancelActiveRef.current?.();
     const s = useStore.getState();
+    const pointerId = ev.pointerId;
     const start = ev.clientX;
     const startW = s.sidebarWidth;
     const handle = ev.currentTarget;
     const appEl = handle.closest<HTMLElement>('.app');
     let moved = false;
+    let ended = false;
     let lastApplied = startW;
     let pendingW: number | undefined;
     let raf: number | undefined;
@@ -454,13 +459,17 @@ const SidebarResizer = memo(function SidebarResizer() {
       }
     };
     const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
       moved = true;
       const w = clamp(rawWidth(e));
       if (w === lastApplied && pendingW === undefined) return;
       pendingW = w;
       if (raf === undefined) raf = window.requestAnimationFrame(flush);
     };
-    const finish = (e: PointerEvent, commit: boolean) => {
+    const finish = (e: PointerEvent | undefined, commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (cancelActiveRef.current === abortDrag) cancelActiveRef.current = undefined;
       if (raf !== undefined) {
         window.cancelAnimationFrame(raf);
         raf = undefined;
@@ -471,8 +480,10 @@ const SidebarResizer = memo(function SidebarResizer() {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', abortDrag);
+      window.removeEventListener('pagehide', abortDrag);
       if (!moved) return;
-      if (!commit) {
+      if (!commit || !e) {
         applyVar(startW);
         return;
       }
@@ -487,11 +498,21 @@ const SidebarResizer = memo(function SidebarResizer() {
       applyVar(nextW);
       if (nextW !== startW) useStore.getState().setSidebarWidth(nextW);
     };
-    const up = (e: PointerEvent) => finish(e, true);
-    const cancel = (e: PointerEvent) => finish(e, false);
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, true);
+    };
+    const cancel = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, false);
+    };
+    const abortDrag = () => finish(undefined, false);
+    cancelActiveRef.current = abortDrag;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', abortDrag);
+    window.addEventListener('pagehide', abortDrag);
   };
   return (
     <Tooltip content={t('sidebar.resize')} placement="right">

@@ -1022,8 +1022,13 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
     if (zoomed && !panes.includes(zoomed)) useWindowUI.forWindow(window).getState().setZoomed();
   }, [zoomed, panes.join()]);
 
+  const cancelSplitDragRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => cancelSplitDragRef.current?.(), []);
+
   const dragBar = (e: React.PointerEvent<HTMLDivElement>, target: HandleTarget) => {
     e.preventDefault();
+    cancelSplitDragRef.current?.();
+    const pointerId = e.pointerId;
     const handleEl = e.currentTarget;
     const box = body.current!.getBoundingClientRect();
     const axis = target.kind === 'px' ? target.divider.axis : target.bar.axis;
@@ -1048,8 +1053,10 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       return pct(bar.axis === 'horizontal' ? bar.area.x + bar.area.w * ratio : bar.area.y + bar.area.h * ratio);
     };
     let moved = false;
+    let ended = false;
     const cls = axis === 'horizontal' ? DragClass.Resizing : DragClass.ResizingRow;
     const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       if (!moved) {
         document.body.classList.add(cls);
         handleEl.classList.add('dragging');
@@ -1057,15 +1064,20 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       moved = true;
       handleEl.style.setProperty('--split-pos', posOf(ratioAt(ev)));
     };
-    const finish = (ev: PointerEvent, commit: boolean) => {
+    const finish = (ev: PointerEvent | undefined, commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (cancelSplitDragRef.current === abortDrag) cancelSplitDragRef.current = undefined;
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', abortDrag);
+      window.removeEventListener('pagehide', abortDrag);
       document.body.classList.remove(cls);
       handleEl.classList.remove('dragging');
       // A press without a move (the first click of a double click) leaves the ratio.
       if (!moved) return;
-      if (!commit) {
+      if (!commit || !ev) {
         handleEl.style.setProperty('--split-pos', posOf(initialRatio));
         return;
       }
@@ -1073,11 +1085,21 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       handleEl.style.setProperty('--split-pos', posOf(ratio));
       terms.navigate(m, { split, ratio });
     };
-    const up = (ev: PointerEvent) => finish(ev, true);
-    const cancel = (ev: PointerEvent) => finish(ev, false);
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      finish(ev, true);
+    };
+    const cancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      finish(ev, false);
+    };
+    const abortDrag = () => finish(undefined, false);
+    cancelSplitDragRef.current = abortDrag;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', abortDrag);
+    window.addEventListener('pagehide', abortDrag);
   };
 
   return (

@@ -13,7 +13,7 @@ import { isHtmlElement, isDomNode, useWindow } from '@workspace/ui/window';
 // says its own part of a header (Select, New, its actions); the panel's
 // part is the same for all.
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -1698,6 +1698,8 @@ function ChangesView({
             <ChangeSection
               key={g}
               group={g}
+              open={open[g]}
+              container={list}
               count={lists[g].length}
               rows={rows[g]}
               actions={groupActions(g)}
@@ -1728,6 +1730,8 @@ function navRows(rows: readonly ChangeRow[]): NavRow[] {
  * while in view of the list (view: its scroll position and height). */
 function ChangeSection(p: {
   group: Group;
+  open: boolean;
+  container: RefObject<HTMLDivElement | null>;
   count: number;
   rows: ChangeRow[];
   actions?: ReactNode;
@@ -1745,15 +1749,16 @@ function ChangeSection(p: {
     setOffset((prev) => (prev === o ? prev : o));
   }, [p.layoutKey]);
   useEffect(() => {
-    const container = body.current?.closest('.git-groups');
+    const container = p.container.current ?? body.current?.closest('.git-groups');
     if (!container || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
-      const o = body.current?.offsetTop ?? 0;
+      if (!body.current) return;
+      const o = body.current.offsetTop;
       setOffset((prev) => (prev === o ? prev : o));
     });
     ro.observe(container);
     return () => ro.disconnect();
-  }, []);
+  }, [p.container, p.open]);
   const n = p.rows.length;
   const [first, end] = visibleRange(n, p.rowH, p.view.top - offset, p.view.height || n * p.rowH);
   const last = Math.max(first, end);

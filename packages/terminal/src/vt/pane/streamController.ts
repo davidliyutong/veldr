@@ -258,6 +258,7 @@ export class PaneStreamController {
   reattach(): boolean {
     if (this.phase.kind !== 'attached' || this.inactive) return false;
     const { stream } = this.phase;
+    this.clearHiddenQueue();
     this.transition({ kind: 'idle' });
     this.h.o.connection.detach(stream);
     return this.begin(0, true);

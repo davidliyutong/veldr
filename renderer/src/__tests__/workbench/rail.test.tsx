@@ -391,6 +391,18 @@ describe('the rail', () => {
       act(() => button('files').click());
       expect(useStore.getState()).toMatchObject({ panel: 'files', panelWidth: PANEL_WIDTH.def + 40 });
       expect(storage.get('panelWidths')).toBeNull();
+
+      // Blur or mid-drag panel close clears body.resizing so the cursor shield cannot stick.
+      at('pointerdown', 1000, sash());
+      expect(document.body.classList.contains('resizing')).toBe(true);
+      act(() => void window.dispatchEvent(new Event('blur')));
+      expect(document.body.classList.contains('resizing')).toBe(false);
+      expect(sash().hasAttribute('data-dragging')).toBe(false);
+
+      at('pointerdown', 1000, sash());
+      expect(document.body.classList.contains('resizing')).toBe(true);
+      act(() => useStore.getState().setPanel(undefined));
+      expect(document.body.classList.contains('resizing')).toBe(false);
     });
 
     it('stays within its range, hides when dragged far right, and gets the default back on a double click', () => {

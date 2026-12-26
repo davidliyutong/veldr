@@ -358,7 +358,9 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     { signal },
   );
   owner.addEventListener('pointerup', (e) => e.pointerId === ev.pointerId && end(true), { signal });
-  owner.addEventListener('pointercancel', () => end(false), { signal });
+  owner.addEventListener('pointercancel', (e) => e.pointerId === ev.pointerId && end(false), { signal });
+  owner.addEventListener('blur', () => end(false), { signal });
+  owner.addEventListener('pagehide', () => end(false), { signal });
   owner.addEventListener(
     'keydown',
     (e) => {

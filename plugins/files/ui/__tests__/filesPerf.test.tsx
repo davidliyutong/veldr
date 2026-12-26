@@ -214,4 +214,45 @@ describe('FilesPanel scroll throttling and narrow useTerms selector', () => {
     await ui.unmount();
     expect(getScrollMemory('m', '/proj')).toBe(240);
   });
+
+  it('flushes throttled scrollTop before pagehide persistence and fast navigation', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await act(async () => {
+      ui.draw(inPanel(FilesPanel));
+    });
+    await act(async () => {
+      showRoot('m', '/proj');
+      await Promise.resolve();
+    });
+    for (let i = 0; i < 4; i++) await act(async () => Promise.resolve());
+
+    const el = ui.host.querySelector<HTMLElement>('.files-tree')!;
+    Object.defineProperty(el, 'scrollHeight', { value: 2000, configurable: true });
+
+    // Scroll within SCROLL_SAVE_MS, then trigger pagehide: must persist immediately to localStorage.
+    el.scrollTop = 180;
+    await act(async () => {
+      el.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    expect(getScrollMemory('m', '/proj')).toBe(0);
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(getScrollMemory('m', '/proj')).toBe(180);
+    // Reloading memory from localStorage (forgetting in-memory page cache) must see 180.
+    forgetPageTreeMemory();
+    expect(getScrollMemory('m', '/proj')).toBe(180);
+
+    // Scroll again and immediately navigate to another root within SCROLL_SAVE_MS:
+    // the previous root's scrollTop must flush before switching roots.
+    el.scrollTop = 310;
+    await act(async () => {
+      el.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    await act(async () => {
+      showRoot('m', '/proj/sub');
+      await Promise.resolve();
+    });
+    expect(getScrollMemory('m', '/proj')).toBe(310);
+  });
 });

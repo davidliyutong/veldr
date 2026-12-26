@@ -59,6 +59,7 @@ import {
   compileFilter,
   filterHighlight,
   filterSearchKey,
+  flushKeptTrees,
   getLastAutoRevealed,
   getScrollMemory,
   navRows,
@@ -234,10 +235,14 @@ export function FilesPanel() {
     if (pending.timer !== undefined) clearTimeout(pending.timer);
     T(() => setScrollMemory(pending.m, pending.root, pending.top));
   }, [T]);
-  useLayoutEffect(() => flushScrollSave, [flushScrollSave]);
+  useLayoutEffect(() => flushScrollSave, [m, s.m, s.root, flushScrollSave]);
   useEffect(() => {
-    ownerWindow?.addEventListener('pagehide', flushScrollSave);
-    return () => ownerWindow?.removeEventListener('pagehide', flushScrollSave);
+    const onPageHide = () => {
+      flushScrollSave();
+      flushKeptTrees();
+    };
+    ownerWindow?.addEventListener('pagehide', onPageHide);
+    return () => ownerWindow?.removeEventListener('pagehide', onPageHide);
   }, [ownerWindow, flushScrollSave]);
 
   // The directories shown, for decoration providers: the explorer used last's.
@@ -427,7 +432,10 @@ export function FilesPanel() {
   };
 
   const editPath = useRef<(() => void) | null>(null);
-  const goTo = (path: string) => T(() => navigate({ kind: 'visit', root: path }));
+  const goTo = (path: string) => {
+    flushScrollSave();
+    T(() => navigate({ kind: 'visit', root: path }));
+  };
   const submit = async (value: string, signal: AbortSignal) => {
     const typed = value.trim();
     if (!m || !typed) return folderProblemText('missing');
@@ -435,8 +443,10 @@ export function FilesPanel() {
     const path = typed.startsWith('/') || typed === '~' || typed.startsWith('~/') ? typed : join(root, typed);
     try {
       const listing = await fileRead('directory', signal, () => listTypedFolder(m, path, signal));
-      if (tree.generation === generation && tree.store.getState().ws === s.ws && !signal.aborted)
+      if (tree.generation === generation && tree.store.getState().ws === s.ws && !signal.aborted) {
+        flushScrollSave();
         T(() => navigate({ kind: 'listed', listing }));
+      }
     } catch (error) {
       const problem = folderProblem(error);
       if (problem) return folderProblemText(problem);
@@ -497,8 +507,18 @@ export function FilesPanel() {
             navigation={{
               editPath,
               submit,
-              back: s.history?.back.length ? () => T(() => navigate({ kind: 'back' })) : undefined,
-              forward: s.history?.forward.length ? () => T(() => navigate({ kind: 'forward' })) : undefined,
+              back: s.history?.back.length
+                ? () => {
+                    flushScrollSave();
+                    T(() => navigate({ kind: 'back' }));
+                  }
+                : undefined,
+              forward: s.history?.forward.length
+                ? () => {
+                    flushScrollSave();
+                    T(() => navigate({ kind: 'forward' }));
+                  }
+                : undefined,
             }}
             path={root}
             home={home}

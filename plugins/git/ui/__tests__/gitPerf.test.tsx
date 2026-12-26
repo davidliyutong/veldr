@@ -107,6 +107,107 @@ describe('GitPanel CommitBox isolation', () => {
       await p.cleanup();
     }
   });
+
+  it('ChangeSection mounted collapsed still attaches ResizeObserver and updates offset after expanding', async () => {
+    resetPanel();
+    const observed = new Map<Element, Set<() => void>>();
+    const OrigRO = globalThis.ResizeObserver;
+    class TrackingRO {
+      private els = new Set<Element>();
+      private fn: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.fn = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe(el: Element) {
+        this.els.add(el);
+        let set = observed.get(el);
+        if (!set) observed.set(el, (set = new Set()));
+        set.add(this.fn);
+      }
+      unobserve(el: Element) {
+        this.els.delete(el);
+        observed.get(el)?.delete(this.fn);
+      }
+      disconnect() {
+        for (const el of this.els) observed.get(el)?.delete(this.fn);
+        this.els.clear();
+      }
+    }
+    vi.stubGlobal('ResizeObserver', TrackingRO);
+
+    const files = Array.from({ length: 40 }, (_, i) => ({
+      path: `src/f${String(i).padStart(2, '0')}.ts`,
+      x: '.',
+      y: 'M',
+      kind: 'changed',
+    }));
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input, 'http://x');
+      const action = url.pathname.split('/').pop()!;
+      if (action === 'repo')
+        return new Response(
+          JSON.stringify({ root: ROOT, gitDir: ROOT + '/.git', commonDir: ROOT + '/.git', branch: 'main', head: 'h1', remotes: [] }),
+        );
+      if (action === 'status') return new Response(JSON.stringify({ branch: 'main', head: 'h1', ahead: 0, behind: 0, files }));
+      if (action === 'stashes') return new Response(JSON.stringify([]));
+      if (action === 'watch') return new Response(JSON.stringify({ token: 't' }));
+      return new Response('{}');
+    });
+    const s = useStore.getState();
+    s.setMachines([readyMachine('m', { home: ROOT })]);
+    s.selectMachine('m');
+
+    // Start with the Changes section collapsed before mounting a fresh panel.
+    const first = gitPanel();
+    try {
+      await first.mount();
+      const toggle = first.host.querySelector<HTMLButtonElement>('.git-section-changes button')!;
+      expect(toggle).not.toBeNull();
+      await act(async () => toggle.click());
+      expect(first.host.querySelector('.git-section-changes .git-rows')).toBeNull();
+    } finally {
+      await first.unmount();
+    }
+    observed.clear();
+
+    const p = gitPanel();
+    try {
+      await p.mount();
+      // Mounted collapsed: .git-rows is absent, yet .git-groups must already be observed.
+      expect(p.host.querySelector('.git-section-changes .git-rows')).toBeNull();
+      const groupsEl = p.host.querySelector<HTMLElement>('.git-groups')!;
+      expect(observed.get(groupsEl)?.size).toBeGreaterThanOrEqual(1);
+
+      // Expand the section and simulate a viewport/scroll + container resize changing offsetTop.
+      const toggle = p.host.querySelector<HTMLButtonElement>('.git-section-changes button')!;
+      await act(async () => toggle.click());
+      const rowsEl = p.host.querySelector<HTMLElement>('.git-section-changes .git-rows')!;
+      expect(rowsEl).not.toBeNull();
+      Object.defineProperty(groupsEl, 'clientHeight', { value: 120, configurable: true });
+      groupsEl.scrollTop = 600;
+      await act(async () => {
+        groupsEl.dispatchEvent(new Event('scroll', { bubbles: true }));
+      });
+      // With offset=0 and scrollTop=600, top rows (f00.ts) are scrolled out of view.
+      expect(p.host.querySelector('[data-path="src/f00.ts"]')).toBeNull();
+
+      // Now offsetTop shifts to 600 (e.g. section above grew on resize) and ResizeObserver fires:
+      // ChangeSection must re-measure offsetTop=600 so row 0 (f00.ts) becomes visible again!
+      Object.defineProperty(rowsEl, 'offsetTop', { value: 600, configurable: true });
+      await act(async () => {
+        for (const fn of observed.get(groupsEl) ?? []) fn();
+      });
+      expect(p.host.querySelector('[data-path="src/f00.ts"]')).not.toBeNull();
+    } finally {
+      // Restore section open state for subsequent tests.
+      const toggle = p.host.querySelector<HTMLButtonElement>('.git-section-changes button');
+      if (toggle && !p.host.querySelector('.git-section-changes .git-rows')) {
+        await act(async () => toggle.click());
+      }
+      await p.cleanup();
+      vi.stubGlobal('ResizeObserver', OrigRO);
+    }
+  });
 });
 
 describe('History scroll quantization', () => {

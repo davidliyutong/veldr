@@ -127,6 +127,25 @@ describe('a pointer drag', () => {
     pointer('pointercancel', 220, 40);
   });
 
+  it('cancels trackDrag and removes body.dragging on window blur or pagehide', () => {
+    for (const evName of ['blur', 'pagehide'] as const) {
+      const drop = vi.fn(async () => {});
+      const end = vi.fn();
+      trackDrag(
+        { clientX: 0, clientY: 0, screenX: 0, screenY: 0, pointerId: 1 },
+        { label: 'tab', find: () => 't1', marker: () => undefined, drop, end },
+      );
+      pointer('pointermove', 30, 30);
+      expect(document.body.classList.contains('dragging')).toBe(true);
+      expect(document.querySelector('.drag-ghost')).not.toBeNull();
+      window.dispatchEvent(new Event(evName));
+      expect(document.body.classList.contains('dragging')).toBe(false);
+      expect(document.querySelector('.drag-ghost')).toBeNull();
+      expect(drop).not.toHaveBeenCalled();
+      expect(end).toHaveBeenCalledWith(undefined);
+    }
+  });
+
   it('looks past the fixed body cursor shield via elementsFromPoint', () => {
     const target = document.createElement('div');
     document.body.append(target);

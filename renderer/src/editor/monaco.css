@@ -81,3 +81,12 @@
 .monaco-menu .monaco-action-bar.vertical .action-item.disabled > .action-menu-item {
   color: var(--vscode-disabledForeground);
 }
+html.select-scoped
+  .monaco-editor
+  :is(.view-lines, .view-line, .line-delete-selectable, .monaco-hover, .tokens-inspect-widget):not(
+    [data-select-active],
+    [data-select-active] *
+  ) {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}

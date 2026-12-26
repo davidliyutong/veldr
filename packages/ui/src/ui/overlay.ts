@@ -430,8 +430,8 @@ export function useFloatSurface<T extends HTMLElement = HTMLDivElement>(active =
     regRef.current = undefined;
     if (target) regRef.current = { el: target, off: registerFloat(target) };
   }).current;
-  activeRef.current = active;
   useLayoutEffect(() => {
+    activeRef.current = active;
     sync();
   }, [active, sync]);
   useLayoutEffect(
