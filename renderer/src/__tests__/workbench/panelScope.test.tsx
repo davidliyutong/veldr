@@ -141,6 +141,62 @@ describe('usePanelScope', () => {
       cwd: '/srv/train/exp1',
     });
   });
+
+  it('freezes store subscriptions and suppresses hidden re-renders when enabled is false, reconciling on show', async () => {
+    hub.machine(
+      'bg',
+      [FakeHub.term('bg1', { cwd: '/srv/bg' })],
+      layoutOf(workspaceOf([termTab('bg1')], { id: 'bgw1bgw1', name: 'bg', cwd: '/srv/bg' })),
+    );
+    seedMachines([machine('m', '/home/m'), machine('bg', '/home/bg')], 'm');
+    hub.model.subscribe('bg');
+    await settle();
+
+    let scopeRenders = 0;
+    let targetRenders = 0;
+    let latestScope: PanelScope | undefined;
+    let latestTarget: WorkbenchTargetScope | undefined;
+    const targetSnapshots: Array<string | undefined> = [];
+
+    function ScopeProbe({ enabled }: { enabled: boolean }) {
+      scopeRenders++;
+      latestScope = usePanelScope('monitor', enabled);
+      return null;
+    }
+    function TargetProbe({ enabled }: { enabled: boolean }) {
+      targetRenders++;
+      latestTarget = useWorkbenchTarget('files', { instance: SIDEBAR, enabled });
+      targetSnapshots.push(latestTarget.cwd);
+      return null;
+    }
+    const draw = (enabled: boolean) =>
+      createElement('div', null, createElement(ScopeProbe, { enabled }), createElement(TargetProbe, { enabled }));
+
+    await ui.renderAsync(draw(true));
+    expect(latestScope?.m).toBe('m');
+    expect(latestTarget?.m).toBe('m');
+
+    // Hide both hooks.
+    await ui.renderAsync(draw(false));
+    scopeRenders = 0;
+    targetRenders = 0;
+    targetSnapshots.length = 0;
+
+    // Switching machines and changing workspaces while disabled causes 0 re-renders.
+    await act(async () => {
+      useStore.getState().selectMachine('bg');
+      hub.model.navigate('m', { workspace: 'mw1mw1mw' });
+    });
+    expect(scopeRenders).toBe(0);
+    expect(targetRenders).toBe(0);
+
+    // Re-enabling reconciles synchronously on the first render.
+    await ui.renderAsync(draw(true));
+    expect(scopeRenders).toBe(1);
+    expect(targetSnapshots[0]).toBe('/srv/bg');
+    expect(latestScope?.m).toBe('bg');
+    expect(latestTarget).toMatchObject({ m: 'bg', wsId: 'bgw1bgw1', focusedDir: '/srv/bg', cwd: '/srv/bg' });
+  });
 });
 
 describe('the scope selector', () => {

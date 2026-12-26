@@ -9,6 +9,7 @@ import { dirtyGitIndexCopies } from './indexCopy';
 import { MAX_PUSHED_REPOS } from '../shared/contract.ts';
 import { useEffect } from 'react';
 import { create } from 'zustand';
+import { useWhenShown } from '@workspace/ui/PanelHeader';
 import { conn } from '@host/connection';
 import { onAgentActivity } from '@host/machine';
 import { isPageVisible, onVisibilityChange } from '@workspace/ui/scheduler';
@@ -786,13 +787,15 @@ export function followGitActivity(ctx: PluginContext) {
   );
 }
 
+const gitStore = useGit;
+
 /** The state of a repository, followed while mounted and enabled. */
 export function useRepo(m: string | undefined, root: string | undefined, enabled = true): RepoState | undefined {
   useEffect(() => {
     if (!m || !root || !enabled) return;
     return watchRepo(m, root);
   }, [m, root, enabled]);
-  return useGit((s) => (m && root ? s.repos[repoKey(m, root)] : undefined));
+  return useWhenShown(gitStore, (s) => (m && root ? s.repos[repoKey(m, root)] : undefined), enabled);
 }
 
 /**

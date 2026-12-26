@@ -80,6 +80,7 @@ import {
   usePanelShown,
   usePersistentChoice,
   useSelectionMode,
+  useWhenShown,
   type CollectionTargets,
   type SelectionStore,
   type SortDescriptor,
@@ -178,10 +179,11 @@ function objectCommands(refs: readonly ObjectRef[]): MenuEntry[] {
   return ids.length ? ['sep', ...ids.map((id) => commandItem(id, refs))] : [];
 }
 
-/** Whether an element is at least px wide, as it is resized. */
-function useWide(ref: RefObject<HTMLElement | null>, px: number): boolean {
+/** Whether an element is at least px wide, as it is resized (paused while hidden). */
+function useWide(ref: RefObject<HTMLElement | null>, px: number, shown = true): boolean {
   const [wide, setWide] = useState(false);
   useLayoutEffect(() => {
+    if (!shown) return;
     const el = ref.current;
     if (!el) return;
     const measure = () => setWide(el.getBoundingClientRect().width >= px);
@@ -190,7 +192,7 @@ function useWide(ref: RefObject<HTMLElement | null>, px: number): boolean {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [ref, px]);
+  }, [ref, px, shown]);
   return wide;
 }
 
@@ -206,17 +208,22 @@ const keyOf = (n: ProcessTreeNode) => String(n.proc.pid);
 /** The column a sort key is, and the way a new column sorts first. */
 const firstDir = (key: SortKey): SortDir => (key === 'name' || key === 'pid' ? 'asc' : 'desc');
 
+const settingsStore = useSettings;
+const appStore = useStore;
+const monitorStore = useMonitor;
+const termsStore = useTerms;
+
 export function TaskManagerPanel() {
   const shown = usePanelShown();
-  const intervalMs = useSettings((s) => refreshMs(s.values['monitor.refreshSeconds']?.value));
-  const confirmKill = useSettings((s) => s.values['monitor.confirmKill']?.value !== false);
+  const intervalMs = useWhenShown(settingsStore, (s) => refreshMs(s.values['monitor.refreshSeconds']?.value), shown);
+  const confirmKill = useWhenShown(settingsStore, (s) => s.values['monitor.confirmKill']?.value !== false, shown);
 
   // The machine: this instance's scope (the pane's, or the one pinned).
-  const scope = usePanelScope(PANEL);
-  const machine = useStore((s) => (scope.m ? s.machines[scope.m] : undefined));
+  const scope = usePanelScope(PANEL, shown);
+  const machine = useWhenShown(appStore, (s) => (scope.m ? s.machines[scope.m] : undefined), shown);
   const m = machine ? scope.m : undefined;
 
-  const st = useMonitor((s) => (m ? s.machines[m] : undefined));
+  const st = useWhenShown(monitorStore, (s) => (m ? s.machines[m] : undefined), shown);
   const metrics = st?.metrics;
   const history = st?.history ?? [];
   const procReply = st?.processes;
@@ -244,7 +251,7 @@ export function TaskManagerPanel() {
   const searchRef = useRef<HTMLInputElement>(null);
   const targetKey = `monitor:${useId()}`;
   const rowH = useSize('row');
-  const wide = useWide(rootRef, WIDE_PX);
+  const wide = useWide(rootRef, WIDE_PX, shown);
 
   useFindTarget(
     targetKey,
@@ -290,7 +297,7 @@ export function TaskManagerPanel() {
 
   const processes = useMemo(() => procReply?.processes ?? [], [procReply]);
   // The machine's terminals: which a process runs in (terminals.ts).
-  const records = useTerms((s) => (m ? s.machines[m]?.terminals : undefined));
+  const records = useWhenShown(termsStore, (s) => (m ? s.machines[m]?.terminals : undefined), shown);
   const terminalOf = useMemo(() => terminalFinder(processes, records), [processes, records]);
 
   const treeRoots = useMemo(() => buildProcessTree(processes, sortKey, sortDir), [processes, sortKey, sortDir]);

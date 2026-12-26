@@ -72,6 +72,7 @@ import {
   usePanelHeader,
   usePanelShown,
   useSelectionMode,
+  useWhenShown,
   type ActionBarItem,
 } from '@workspace/ui';
 import { decorationsOf, useDecorationVersion, useShownDirs } from './decorations';
@@ -193,29 +194,38 @@ function decorationsForDir(m: string, dir: string, _version: number) {
   return decorationsOf(m, dir);
 }
 
+const termsStore = useTerms;
+const clipboardStore = useFileClipboard;
+const usedExplorerStore = useUsedExplorer;
+const decorationVersionStore = useDecorationVersion;
+
 export function FilesPanel() {
   const shown = usePanelShown();
   // Target machine, workspace and active directory from the unified platform
   // scope: tracks the focused/recent pane directory on the target machine
   // even when locked to a background machine.
-  const scope = useWorkbenchTarget('files');
+  const scope = useWorkbenchTarget('files', { enabled: shown });
   const m = scope.m ?? null;
   const home = scope.home;
 
   const ownerWindow = useWindow();
   // Narrow subscription to just the active editor pane & path string so
   // unrelated terminal title/status/layout updates never re-render FilesPanel.
-  const activeEditorKey = useTerms((s) => {
-    const layout = m ? s.machines[m]?.layout : undefined;
-    if (!layout) return undefined;
-    const selectedWs = L.selectedWorkspace(layout);
-    const tab = selectedWs?.tabs[selectedWs.selected];
-    if (!tab?.focused) return undefined;
-    const leaf = L.leafOf(tab.root, tab.focused);
-    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
-    const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
-    return path ? `${tab.focused}\u0000${path}` : undefined;
-  });
+  const activeEditorKey = useWhenShown(
+    termsStore,
+    (s) => {
+      const layout = m ? s.machines[m]?.layout : undefined;
+      if (!layout) return undefined;
+      const selectedWs = L.selectedWorkspace(layout);
+      const tab = selectedWs?.tabs[selectedWs.selected];
+      if (!tab?.focused) return undefined;
+      const leaf = L.leafOf(tab.root, tab.focused);
+      if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
+      const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
+      return path ? `${tab.focused}\u0000${path}` : undefined;
+    },
+    shown,
+  );
   const activeEditorPath = activeEditorKey ? activeEditorKey.slice(activeEditorKey.indexOf('\u0000') + 1) : undefined;
   const followed = scope.focusedDir;
   const recent = scope.recentDir;
@@ -224,13 +234,13 @@ export function FilesPanel() {
   const instance = useContext(PanelInstance);
   const tree = useMemo(() => treeOf(instance), [instance]);
   const T = useCallback(<R,>(fn: () => R): R => inTree(tree, fn), [tree]);
-  const s = tree.store();
-  const clipboard = useFileClipboard();
-  const revealTick = tree.reveal((r) => r.seq);
-  const revealTarget = tree.reveal((r) => r.path);
+  const s = useWhenShown(tree.store, (st) => st, shown);
+  const clipboard = useWhenShown(clipboardStore, (c) => c, shown);
+  const revealTick = useWhenShown(tree.reveal, (r) => r.seq, shown);
+  const revealTarget = useWhenShown(tree.reveal, (r) => r.path, shown);
   // The explorer used last is the one the decorations' providers follow
   // (useShownDirs): one machine's folders at a time. Paused while hidden.
-  const used = useUsedExplorer((u) => u.id === instance);
+  const used = useWhenShown(usedExplorerStore, (u) => u.id === instance, shown);
   useEffect(() => {
     if (!shown) return;
     const u = useUsedExplorer.getState();
@@ -248,7 +258,7 @@ export function FilesPanel() {
   const use = () => {
     if (useUsedExplorer.getState().id !== instance) useUsedExplorer.setState({ id: instance });
   };
-  const decorationVersion = useDecorationVersion((d) => d.v);
+  const decorationVersion = useWhenShown(decorationVersionStore, (d) => d.v, shown);
   const [folderClicks] = useState(() => new FoldClicks());
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
@@ -305,25 +315,24 @@ export function FilesPanel() {
 
   // Auto-reveal and highlight the active editor file when it changes (while
   // staying within the current root, without changing the user's root).
-  useEffect(
-    () =>
-      T(() => {
-        if (!activeEditorKey || !activeEditorPath) {
-          setLastAutoRevealed(undefined);
-          return;
-        }
-        if (!m || s.m !== m || !s.root) return;
-        if (!within(activeEditorPath, s.root) || activeEditorPath === s.root) {
-          setLastAutoRevealed(undefined);
-          return;
-        }
-        const key = `${m}\u0000${s.root}\u0000${activeEditorKey}`;
-        if (key === getLastAutoRevealed()) return;
-        setLastAutoRevealed(key);
-        revealVisiblePath(activeEditorPath);
-      }),
-    [m, s.m, s.root, activeEditorKey, activeEditorPath, T],
-  );
+  useEffect(() => {
+    if (!shown) return;
+    return T(() => {
+      if (!activeEditorKey || !activeEditorPath) {
+        setLastAutoRevealed(undefined);
+        return;
+      }
+      if (!m || s.m !== m || !s.root) return;
+      if (!within(activeEditorPath, s.root) || activeEditorPath === s.root) {
+        setLastAutoRevealed(undefined);
+        return;
+      }
+      const key = `${m}\u0000${s.root}\u0000${activeEditorKey}`;
+      if (key === getLastAutoRevealed()) return;
+      setLastAutoRevealed(key);
+      revealVisiblePath(activeEditorPath);
+    });
+  }, [m, s.m, s.root, activeEditorKey, activeEditorPath, T, shown]);
 
   // The hub's watches of the shown directories tell their changes sooner,
   // and gone.ts's unified batched fallback poller covers any unpushed
@@ -332,7 +341,9 @@ export function FilesPanel() {
   const available = !!m && shown;
   useEffect(() => (available ? T(followDirs) : undefined), [T, available]);
   // Whether its menus offer Reveal in Finder.
-  useEffect(() => loadRevealable(m ?? undefined), [m]);
+  useEffect(() => {
+    if (shown) loadRevealable(m ?? undefined);
+  }, [m, shown]);
   // Leaving the selection mode leaves nothing checked.
   const wasMode = useRef(mode.on);
   useEffect(() => {

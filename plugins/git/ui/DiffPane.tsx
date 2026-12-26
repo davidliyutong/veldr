@@ -405,7 +405,8 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
   const d = diffOf(view);
 
   const eolMode = useMixedLineEndings();
-  const st = useRepo(m, d.repo);
+  const liveDiff = d.mode === 'worktree' || d.mode === 'staged';
+  const st = useRepo(m, d.repo, paneShown && liveDiff);
   const host = useRef<HTMLDivElement>(null);
   const ed = useRef<{ editor: DiffEditor; monaco: Monaco; viewport: ReturnType<typeof diffViewport> }>(undefined);
   const copyRef = useRef<WorkingCopy | undefined>(undefined);
@@ -921,7 +922,10 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
     const stNow = useGit.getState().repos[repoKey(m, d.repo)];
     if (stNow?.status) seen.current = { key, follows: followed(stNow.version, d, stNow.status.files) };
   };
+  const prevShownRef = useRef(paneShown);
   useEffect(() => {
+    const becameShown = paneShown && !prevShownRef.current;
+    prevShownRef.current = paneShown;
     const prev = seen.current;
     if (!paneShown) {
       if (!prev || prev.key !== key || prev.follows === undefined) seen.current = { key, follows };
@@ -930,17 +934,14 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
     seen.current = { key, follows };
     // A new file is shown by the editor's own effect; an in-flight diff action
     // (applyPatch / wholeFile) refreshes the diff itself with side reuse once
-    // runGit settles.
-    if (
-      selfActions.current > 0 ||
-      !prev ||
-      prev.key !== key ||
-      prev.follows === undefined ||
-      follows === undefined ||
-      prev.follows === follows
-    )
-      return;
-    if (status.kind !== 'loading' && status.kind !== 'error') void show(dirty);
+    // runGit settles. On returning from hidden for worktree/staged diffs, run
+    // one lightweight revalidation so index-only changes (e.g. `git add`) made
+    // while watches were paused are caught immediately.
+    if (selfActions.current > 0 || status.kind === 'loading' || status.kind === 'error') return;
+    const followsChanged = !!prev && prev.key === key && prev.follows !== undefined && follows !== undefined && prev.follows !== follows;
+    const revalidateOnShow = becameShown && liveDiff && !!loaded.current;
+    if (!followsChanged && !revalidateOnShow) return;
+    void show(dirty);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, follows, paneShown]);
 
@@ -1231,7 +1232,8 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
           diffIdentity(diffOf(leaf.view)) !== key
         )
           return l;
-        return L.setViewFields(l, pane, modeFields(mode, fileStatus, d));
+        const latestFileStatus = useGit.getState().repos[repoKey(m, d.repo)]?.status?.files?.find((x) => x.path === d.path) ?? fileStatus;
+        return L.setViewFields(l, pane, modeFields(mode, latestFileStatus, d));
       });
     });
   };
