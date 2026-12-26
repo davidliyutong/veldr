@@ -129,6 +129,10 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+html.select-scoped .files-props-row dd:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 .files-props-note {
   margin: 0 0 6px;
 }

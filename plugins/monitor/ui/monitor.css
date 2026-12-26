@@ -759,3 +759,7 @@
   word-break: break-all;
   user-select: text;
 }
+html.select-scoped .monitor-tm-detail-cmd:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}

@@ -447,6 +447,10 @@
   user-select: text;
   -webkit-user-select: text;
 }
+html.select-scoped .ai-viewzone-card:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 
 .ai-diff-review-tray {
   display: flex;

@@ -131,6 +131,10 @@
   border: 1px solid var(--line);
   user-select: text;
 }
+html.select-scoped .output-preview .output-remote-pre:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 .output-preview-toggle {
   display: flex;
   align-items: center;

@@ -102,6 +102,10 @@ button.gui-note:hover {
   word-break: break-word;
   user-select: text;
 }
+html.select-scoped .gui-error-text:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 .gui-error-actions {
   display: flex;
   justify-content: flex-end;

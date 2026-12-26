@@ -250,6 +250,10 @@
   letter-spacing: 0.08em;
   user-select: all;
 }
+html.select-scoped :is(.remote-value code, .remote-pair-secret code):not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 .remote-pair-claim {
   display: flex;
   flex-direction: column;
