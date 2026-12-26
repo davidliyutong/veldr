@@ -311,6 +311,14 @@ pub const HolderConn = struct {
         return false;
     }
 
+    fn hasCompleteFrame(self: *const HolderConn) bool {
+        if (self.in.pending() < proto.HEADER_SIZE) return false;
+        const avail = self.in.readable();
+        const dec = proto.decodeHeader(avail[0..proto.HEADER_SIZE]);
+        if (dec.length > proto.MAX_PAYLOAD) return true;
+        return avail.len >= proto.HEADER_SIZE + @as(usize, dec.length);
+    }
+
     /// Drains complete frames from `self.in` up to `RX_TURN_BYTES` (or all if `final == true`).
     /// Returns `true` if `self` was destroyed re-entrantly by `onFrame` (caller must not touch `self`).
     pub fn drainFrames(
@@ -339,7 +347,9 @@ pub const HolderConn = struct {
 
             self.rx_bytes_turn += frame_len;
             if (!final and self.rx_bytes_turn >= RX_TURN_BYTES) {
-                self.yielded = true;
+                if (self.hasCompleteFrame()) {
+                    self.yielded = true;
+                }
                 break;
             }
         }
@@ -1308,4 +1318,64 @@ test "parseHelloJson and readExitRecord" {
     try std.testing.expect(info.snapshot);
     try std.testing.expectEqual(@as(i32, 123), info.pid);
     try std.testing.expectEqual(@as(u64, 9007199254740995), info.ring_end_seq);
+}
+
+test "HolderConn.drainFrames sets yielded only when another complete frame remains after RX_TURN_BYTES" {
+    const a = std.testing.allocator;
+    const sock_z = try a.dupeSentinel(u8, "/tmp/unused.sock", 0);
+    const conn = try a.create(HolderConn);
+    conn.* = .{
+        .alloc = a,
+        .sock_path = sock_z,
+        .phase = .ready,
+        .info = .{ .v = 1, .snapshot = false },
+    };
+    defer conn.destroy();
+
+    const Counter = struct {
+        frames: usize = 0,
+        fn onFrame(self: *@This(), _: *HolderConn, _: HolderFrame) void {
+            self.frames += 1;
+        }
+    };
+    const appendDataFrame = struct {
+        fn add(alloc: std.mem.Allocator, cn: *HolderConn, seq: u64, payload_len: usize) !void {
+            const total = proto.HEADER_SIZE + 8 + payload_len;
+            const buf = try alloc.alloc(u8, total);
+            defer alloc.free(buf);
+            const hdr = proto.encodeHeader(proto.MSG_DATA, @intCast(8 + payload_len));
+            @memcpy(buf[0..proto.HEADER_SIZE], &hdr);
+            proto.putU64Be(buf[proto.HEADER_SIZE .. proto.HEADER_SIZE + 8], seq);
+            @memset(buf[proto.HEADER_SIZE + 8 ..], 'x');
+            try std.testing.expect(cn.in.append(alloc, buf, proto.HEADER_SIZE + proto.MAX_PAYLOAD + 65536));
+        }
+    }.add;
+
+    // 1. Exact >= RX_TURN_BYTES with NO trailing frame -> yielded MUST be false.
+    try appendDataFrame(a, conn, 65536, 65536);
+    var counter: Counter = .{};
+    _ = conn.drainFrames(false, &counter, Counter.onFrame);
+    try std.testing.expectEqual(@as(usize, 1), counter.frames);
+    try std.testing.expect(!conn.yielded);
+
+    // 2. >= RX_TURN_BYTES with only a partial header remaining -> yielded MUST be false.
+    try appendDataFrame(a, conn, 131072, 65536);
+    const partial_hdr = proto.encodeHeader(proto.MSG_DATA, 16);
+    try std.testing.expect(conn.in.append(a, partial_hdr[0..3], proto.HEADER_SIZE + proto.MAX_PAYLOAD + 65536));
+    _ = conn.drainFrames(false, &counter, Counter.onFrame);
+    try std.testing.expectEqual(@as(usize, 2), counter.frames);
+    try std.testing.expect(!conn.yielded);
+    conn.in.consume(a, conn.in.pending());
+
+    // 3. >= RX_TURN_BYTES with another complete frame remaining -> yielded MUST be true.
+    try appendDataFrame(a, conn, 196608, 65536);
+    try appendDataFrame(a, conn, 196612, 4);
+    _ = conn.drainFrames(false, &counter, Counter.onFrame);
+    try std.testing.expectEqual(@as(usize, 3), counter.frames);
+    try std.testing.expect(conn.yielded);
+
+    // Next turn drains the remaining frame and clears yielded.
+    _ = conn.drainFrames(false, &counter, Counter.onFrame);
+    try std.testing.expectEqual(@as(usize, 4), counter.frames);
+    try std.testing.expect(!conn.yielded);
 }

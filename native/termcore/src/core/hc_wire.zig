@@ -15,6 +15,8 @@ pub const MAX_PAYLOAD: usize = 16 << 20;
 pub const MAX_HELLO: usize = 1 << 20;
 pub const HANDSHAKE_TIMEOUT_MS: i64 = 10_000;
 pub const CLIENT_OUT_MAX: usize = 20 << 20;
+pub const CLIENT_OUT_HIGH_WATER: usize = 2 * 1024 * 1024;
+pub const CLIENT_OUT_LOW_WATER: usize = 512 * 1024;
 
 pub const SUPPORTED_METHODS = [_][]const u8{
     "hello",
@@ -55,6 +57,10 @@ pub const HcClient = struct {
     streams: std.AutoArrayHashMapUnmanaged(u32, *output.CreditStream) = .empty,
     subs: std.AutoArrayHashMapUnmanaged(u32, *events.EventSubscription) = .empty,
     closed: bool = false,
+    write_dirty: bool = false,
+    stream_throttled: bool = false,
+    streams_resume_pending: bool = false,
+    stream_rr_idx: usize = 0,
     /// A node keeps the daemon alive with this connection (`core.own`).
     owner: bool = false,
 
@@ -83,12 +89,33 @@ pub const HcClient = struct {
     }
 
     pub fn frameSink(self: *HcClient) output.FrameSink {
-        return .{ .ctx = self, .writeFn = &sinkWriteFrame };
+        return .{ .ctx = self, .writeFn = &sinkWriteFrame, .canWrite = &sinkCanWrite };
     }
 
     fn sinkWriteFrame(ctx: *anyopaque, channel: u32, kind: u8, payload: []const u8) void {
         const self: *HcClient = @ptrCast(@alignCast(ctx));
         self.queueFrame(channel, kind, payload);
+    }
+
+    fn sinkCanWrite(ctx: *anyopaque) bool {
+        const self: *HcClient = @ptrCast(@alignCast(ctx));
+        return self.canWriteStream();
+    }
+
+    /// Slow-client isolation gate for terminal stream data/snapshots.
+    /// Leaves 18 MiB headroom below CLIENT_OUT_MAX for channel-0 RPCs, Close, and EventBus.
+    pub fn canWriteStream(self: *HcClient) bool {
+        if (self.closed or self.fd < 0) return false;
+        if (self.stream_throttled) return false;
+        if (self.out.pending() >= CLIENT_OUT_HIGH_WATER) {
+            self.flushWrite();
+            if (self.closed or self.fd < 0) return false;
+            if (self.out.pending() >= CLIENT_OUT_HIGH_WATER) {
+                self.stream_throttled = true;
+                return false;
+            }
+        }
+        return true;
     }
 
     pub fn queueRaw(self: *HcClient, data: []const u8) void {
@@ -124,7 +151,7 @@ pub const HcClient = struct {
         }
         self.out.appendReserved(&hdr);
         self.out.appendReserved(payload);
-        self.flushWrite();
+        self.write_dirty = true;
     }
 
     pub fn replyRaw(self: *HcClient, id_json: []const u8, result_json: []const u8) void {
@@ -139,6 +166,7 @@ pub const HcClient = struct {
         w.raw(result_json) catch return;
         w.endObject() catch return;
         self.queueFrame(0, output.HcKind.data, w.items());
+        self.flushWrite();
     }
 
     pub fn fail(self: *HcClient, id_json: []const u8, kind: []const u8, message: []const u8, code: i64) void {
@@ -163,9 +191,11 @@ pub const HcClient = struct {
         w.endObject() catch return;
         w.endObject() catch return;
         self.queueFrame(0, output.HcKind.data, w.items());
+        self.flushWrite();
     }
 
     pub fn flushWrite(self: *HcClient) void {
+        self.write_dirty = false;
         while (!self.closed and self.fd >= 0 and self.out.pending() > 0) {
             const slice = self.out.readable();
             const n = c.write(self.fd, slice.ptr, slice.len);
@@ -180,6 +210,10 @@ pub const HcClient = struct {
             }
             self.closed = true;
             return;
+        }
+        if (self.stream_throttled and !self.closed and self.out.pending() <= CLIENT_OUT_LOW_WATER) {
+            self.stream_throttled = false;
+            self.streams_resume_pending = true;
         }
         if (self.phase == .closing and self.out.pending() == 0) {
             self.closed = true;
@@ -348,4 +382,58 @@ test "encodeDisplayFacts and parseSyncParam" {
     try std.testing.expectEqual(@as(?[]u8, null), try formatJsonId(a, .{ .float = 1e30 }));
     try std.testing.expectEqual(@as(?u16, null), jsonValToU16Pos(.{ .float = 1e30 }));
     try std.testing.expectEqual(@as(?u16, 18), jsonValToU16Pos(.{ .float = 18.0 }));
+}
+
+test "HcClient defers flushWrite via write_dirty, enforces HIGH_WATER/LOW_WATER isolation, and preserves RPC headroom" {
+    const a = std.testing.allocator;
+    var fds: [2]c.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer if (fds[0] >= 0) {
+        _ = c.close(fds[0]);
+    };
+    try std.testing.expect(sys.setNonblock(fds[0]));
+    try std.testing.expect(sys.setNonblock(fds[1]));
+
+    const cli = try HcClient.create(a, 1, fds[1]);
+    defer cli.destroy(); // closes fds[1]
+
+    // 1. queueFrame defers flushWrite and sets write_dirty = true.
+    cli.queueFrame(1, output.HcKind.output, "hello");
+    try std.testing.expect(cli.write_dirty);
+    try std.testing.expectEqual(HEADER_LEN + 5, cli.out.pending());
+    cli.flushWrite();
+    try std.testing.expect(!cli.write_dirty);
+    try std.testing.expectEqual(@as(usize, 0), cli.out.pending());
+
+    // Drain initial bytes from read end.
+    var drain_buf: [65536]u8 = undefined;
+    while (c.read(fds[0], &drain_buf, drain_buf.len) > 0) {}
+
+    // 2. Backpressure: stop reading fds[0] and queue until >= CLIENT_OUT_HIGH_WATER.
+    const chunk = try a.alloc(u8, 64 * 1024);
+    defer a.free(chunk);
+    @memset(chunk, 'A');
+    while (cli.canWriteStream()) {
+        cli.queueFrame(1, output.HcKind.output, chunk);
+    }
+    try std.testing.expect(!cli.closed);
+    try std.testing.expect(cli.stream_throttled);
+    try std.testing.expect(cli.out.pending() >= CLIENT_OUT_HIGH_WATER);
+
+    // Channel-0 RPC and HcKind.close still succeed into the 18 MiB headroom!
+    const before_rpc = cli.out.pending();
+    cli.replyRaw("42", "{\"ok\":true}");
+    cli.queueFrame(1, output.HcKind.close, "{}");
+    try std.testing.expect(!cli.closed);
+    try std.testing.expect(cli.out.pending() > before_rpc);
+
+    // 3. Draining peer below CLIENT_OUT_LOW_WATER unthrottles and marks streams_resume_pending.
+    while (cli.stream_throttled) {
+        while (c.read(fds[0], &drain_buf, drain_buf.len) > 0) {}
+        cli.flushWrite();
+    }
+    try std.testing.expect(!cli.closed);
+    try std.testing.expect(!cli.stream_throttled);
+    try std.testing.expect(cli.streams_resume_pending);
+    try std.testing.expect(cli.out.pending() <= CLIENT_OUT_LOW_WATER);
 }

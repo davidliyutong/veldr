@@ -25,6 +25,7 @@ const REATTACH_TIMEOUT_MS: i64 = 3000;
 const SOCKET_CHECK_MS: i64 = 5000;
 const EXEC_REPLAY_TIMEOUT_MS: i64 = 1000;
 const EXEC_MAX_STDOUT_BYTES: usize = proto.DEFAULT_RING_BYTES;
+const META_FLUSH_MS: i64 = 250;
 
 pub const Config = struct {
     sock_path: []const u8,
@@ -69,6 +70,7 @@ const ManagedTerminal = struct {
     alloc: std.mem.Allocator,
     meta: store_mod.PersistedTerminal,
     auto_rm: bool = false,
+    meta_dirty: bool = false,
     foreground: ?proc.Foreground = null,
     stop_requested: bool = false,
     holder: ?*hc.HolderConn = null,
@@ -396,6 +398,8 @@ pub const Server = struct {
     next_socket_check_ms: i64 = 0,
     next_fg_poll_ms: i64 = 0,
     next_prune_ms: i64 = 0,
+    meta_flush_at_ms: ?i64 = null,
+    yield_rr_idx: usize = 0,
     done: bool = false,
     stop_kill_terminals: bool = false,
 
@@ -552,6 +556,9 @@ pub const Server = struct {
                     h.closeFd();
                 }
             }
+            // Flush any batched display metadata (title/cwd/cols/rows) before
+            // closing SQLite so a successor termcore adopts the exact latest values.
+            self.flushDirtyMetadata();
         }
 
         for (self.terminals.keys(), self.terminals.values()) |k, term| {
@@ -761,7 +768,47 @@ pub const Server = struct {
         self.meta_written = false;
     }
 
-    fn tryPersistTerm(self: *Server, st: *store_mod.Store, term: *const ManagedTerminal) !void {
+    fn markDisplayDirty(self: *Server, term: *ManagedTerminal) void {
+        if (!std.mem.eql(u8, term.meta.state, "live")) return;
+        term.meta_dirty = true;
+        if (self.meta_flush_at_ms == null) {
+            self.meta_flush_at_ms = sys.nowMs() + META_FLUSH_MS;
+        }
+    }
+
+    fn flushDirtyMetadata(self: *Server) void {
+        self.meta_flush_at_ms = null;
+        const st = &(self.store orelse {
+            for (self.terminals.values()) |term| term.meta_dirty = false;
+            return;
+        });
+        var entries: std.ArrayList(store_mod.DisplayUpdate) = .empty;
+        defer entries.deinit(self.alloc);
+
+        for (self.terminals.values()) |term| {
+            if (!term.meta_dirty) continue;
+            term.meta_dirty = false;
+            if (!std.mem.eql(u8, term.meta.state, "live")) continue;
+            const title = if (term.vt.title.len > 0) term.vt.title else term.meta.title;
+            const cwd = if (term.vt.cwd.len > 0) term.vt.cwd else term.meta.cwd;
+            entries.append(self.alloc, .{
+                .address = term.meta.address,
+                .title = title,
+                .cwd = cwd,
+                .cols = term.meta.cols,
+                .rows = term.meta.rows,
+            }) catch continue;
+        }
+        if (entries.items.len == 0) return;
+        st.flushDisplayBatch(entries.items) catch |err| {
+            self.diag.report(.persist, "display metadata batch not written: {s}", .{mapStoreErrKind(err)});
+        };
+    }
+
+    fn tryPersistTerm(self: *Server, st: *store_mod.Store, term: *ManagedTerminal) !void {
+        const prev_dirty = term.meta_dirty;
+        term.meta_dirty = false;
+        errdefer term.meta_dirty = prev_dirty;
         var copy = try term.meta.clone(self.alloc);
         defer copy.deinit(self.alloc);
         if (term.vt.cwd.len > 0) {
@@ -777,7 +824,7 @@ pub const Server = struct {
         try st.upsertTerminal(&copy);
     }
 
-    fn persistTerm(self: *Server, st: *store_mod.Store, term: *const ManagedTerminal) bool {
+    fn persistTerm(self: *Server, st: *store_mod.Store, term: *ManagedTerminal) bool {
         self.tryPersistTerm(st, term) catch |err| {
             self.diag.report(.persist, "record of {s} not written: {s}", .{ term.meta.address, mapStoreErrKind(err) });
             return false;
@@ -792,6 +839,7 @@ pub const Server = struct {
     }
 
     fn deleteRow(self: *Server, address: []const u8) !void {
+        if (self.terminals.get(address)) |term| term.meta_dirty = false;
         const st = &(self.store orelse return);
         _ = st.deleteTerminal(address) catch |err| {
             self.diag.report(.persist, "record of {s} not deleted: {s}", .{ address, mapStoreErrKind(err) });
@@ -1353,7 +1401,7 @@ pub const Server = struct {
     fn recordEffects(self: *Server, term: *ManagedTerminal, delta: vt_mod.VtFeedDelta) void {
         if (delta.title_changed) {
             term.setTitle(term.vt.title) catch {};
-            if (self.store) |*st| _ = self.persistTerm(st, term);
+            self.markDisplayDirty(term);
             var w = json.Writer.init(self.alloc);
             defer w.deinit();
             w.beginObject() catch return;
@@ -1369,7 +1417,7 @@ pub const Server = struct {
         }
         if (delta.cwd_changed) {
             term.setCwd(term.vt.cwd) catch {};
-            if (self.store) |*st| _ = self.persistTerm(st, term);
+            self.markDisplayDirty(term);
         }
         if (delta.status_changed) {
             var w = json.Writer.init(self.alloc);
@@ -1393,7 +1441,7 @@ pub const Server = struct {
         if (std.mem.eql(u8, cwd, cur)) return;
         term.setCwd(cwd) catch {};
         term.vt.setCwd(cwd) catch {};
-        if (self.store) |*st| _ = self.persistTerm(st, term);
+        self.markDisplayDirty(term);
     }
 
     fn applyGrid(self: *Server, term: *ManagedTerminal, cols: u16, rows: u16) void {
@@ -1406,7 +1454,7 @@ pub const Server = struct {
         if (term.meta.cols == cols and term.meta.rows == rows) return;
         term.meta.cols = cols;
         term.meta.rows = rows;
-        if (self.store) |*st| _ = self.persistTerm(st, term);
+        self.markDisplayDirty(term);
         var w = json.Writer.init(self.alloc);
         defer w.deinit();
         w.beginObject() catch return;
@@ -1421,6 +1469,66 @@ pub const Server = struct {
             .data_json = w.items(),
             .match_info = term.matchInfo(),
         });
+    }
+
+    fn flushClientStreams(self: *Server, cli: *wire.HcClient) void {
+        while (!cli.closed and cli.streams_resume_pending) {
+            cli.streams_resume_pending = false;
+            const count = cli.streams.count();
+            if (count == 0) break;
+
+            var stack_chans: [64]u32 = undefined;
+            var heap_chans: ?[]u32 = null;
+            defer if (heap_chans) |hc_slice| self.alloc.free(hc_slice);
+            const chans: []u32 = if (count <= stack_chans.len)
+                stack_chans[0..count]
+            else blk: {
+                const buf = self.alloc.alloc(u32, count) catch break;
+                heap_chans = buf;
+                break :blk buf;
+            };
+
+            const keys = cli.streams.keys();
+            const rr_start = cli.stream_rr_idx % count;
+            for (0..count) |offset| {
+                chans[offset] = keys[(rr_start + offset) % count];
+            }
+
+            var advanced: usize = 0;
+            for (chans) |ch| {
+                if (cli.closed or cli.stream_throttled) break;
+                const st = cli.streams.get(ch) orelse continue;
+                const t = self.findTerminalOrDraining(st.terminal_addr) orelse continue;
+                if (st.flush(&t.output, &t.vt)) {
+                    self.detachStream(t, st);
+                }
+                advanced += 1;
+            }
+            cli.stream_rr_idx = if (cli.streams.count() > 0)
+                (rr_start + @max(advanced, 1)) % cli.streams.count()
+            else
+                0;
+
+            if (!cli.closed and cli.write_dirty) cli.flushWrite();
+        }
+    }
+
+    fn flushDirtyClients(self: *Server) void {
+        var i: usize = 0;
+        while (i < self.clients.items.len) {
+            const cli = self.clients.items[i];
+            if (cli.write_dirty) cli.flushWrite();
+            if (!cli.closed and cli.streams_resume_pending) {
+                self.flushClientStreams(cli);
+            }
+            if (cli.closed) {
+                _ = self.clients.swapRemove(i);
+                self.closeClient(cli);
+                cli.destroy();
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn flushTermStreams(self: *Server, term: *ManagedTerminal) void {
@@ -1494,6 +1602,7 @@ pub const Server = struct {
 
     fn finishTerminal(self: *Server, term: *ManagedTerminal, exit: output_mod.ExitInfo) void {
         if (!std.mem.eql(u8, term.meta.state, "live")) return;
+        term.meta_dirty = false;
         term.meta.restored_shell = false;
         term.reattach_active = false;
         if (term.reattach_conn) |rc| {
@@ -1568,6 +1677,7 @@ pub const Server = struct {
     /// Takes a finished terminal, whose record is deleted, out of the core.
     /// Viewers behind on its output still get the rest and how it ended.
     fn dropTerminal(self: *Server, term: *ManagedTerminal) void {
+        term.meta_dirty = false;
         _ = self.bus.emit(.{
             .type_name = "removed",
             .terminal = term.meta.address,
@@ -3073,6 +3183,9 @@ pub const Server = struct {
         if (term.meta.reason) |r| {
             if (std.mem.eql(u8, r, "stop_requested")) return;
         }
+        const prev_dirty = term.meta_dirty;
+        term.meta_dirty = false;
+        errdefer term.meta_dirty = prev_dirty;
         const st = &(self.store orelse return error.CoreStopped);
         if (term.meta.keep) {
             try st.recordTermination(term.meta.address, term.meta.pid orelse 0, term.meta.created_ms, sig);
@@ -3846,6 +3959,9 @@ pub const Server = struct {
         defer tags.deinit(self.alloc);
 
         while (!self.done) {
+            // Flush queued client frames once per dirty client before poll().
+            self.flushDirtyClients();
+
             pfds.clearRetainingCapacity();
             tags.clearRetainingCapacity();
 
@@ -3944,23 +4060,30 @@ pub const Server = struct {
                 break;
             }
 
-            // Process yielded holders first (anti-starvation fair slice).
+            // Process yielded holders first (round-robin anti-starvation fair slice).
             if (any_yielded) {
-                var yi: usize = 0;
-                while (yi < self.terminals.count()) {
-                    const term = self.terminals.values()[yi];
-                    if (term.holder) |h| {
-                        if (h.yielded and h.phase == .ready) {
-                            var ctx: HolderFrameCtx = .{ .srv = self, .term = term };
-                            const destroyed = h.drainFrames(false, &ctx, onHolderFrame);
-                            if (yi >= self.terminals.count() or self.terminals.values()[yi] != term) continue;
-                            if (!destroyed and term.holder == h and h.phase == .closed) {
-                                self.handleHolderClosedUnexpected(term, h);
+                const count = self.terminals.count();
+                if (count > 0) {
+                    const rr_start = self.yield_rr_idx % count;
+                    self.yield_rr_idx = (rr_start + 1) % count;
+                    var processed: usize = 0;
+                    var yi: usize = rr_start;
+                    while (processed < count and self.terminals.count() > 0) : (processed += 1) {
+                        if (yi >= self.terminals.count()) yi = 0;
+                        const term = self.terminals.values()[yi];
+                        if (term.holder) |h| {
+                            if (h.yielded and h.phase == .ready) {
+                                var ctx: HolderFrameCtx = .{ .srv = self, .term = term };
+                                const destroyed = h.drainFrames(false, &ctx, onHolderFrame);
                                 if (yi >= self.terminals.count() or self.terminals.values()[yi] != term) continue;
+                                if (!destroyed and term.holder == h and h.phase == .closed) {
+                                    self.handleHolderClosedUnexpected(term, h);
+                                    if (yi >= self.terminals.count() or self.terminals.values()[yi] != term) continue;
+                                }
                             }
                         }
+                        yi += 1;
                     }
-                    yi += 1;
                 }
             }
 
@@ -3986,7 +4109,12 @@ pub const Server = struct {
                     .listen => self.acceptClients(),
                     .client => |cid| {
                         if (self.findClientById(cid)) |cli| {
-                            if ((pfd.revents & c.POLL.OUT) != 0) cli.flushWrite();
+                            if ((pfd.revents & c.POLL.OUT) != 0) {
+                                cli.flushWrite();
+                                if (!cli.closed and cli.streams_resume_pending) {
+                                    self.flushClientStreams(cli);
+                                }
+                            }
                             if (!cli.closed and (pfd.revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0) {
                                 self.handleClientRead(cli);
                             }
@@ -4194,6 +4322,11 @@ pub const Server = struct {
                 }
             }
 
+            // Batched display metadata flush (title/cwd/cols/rows).
+            if (self.meta_flush_at_ms) |at| {
+                if (tnow >= at) self.flushDirtyMetadata();
+            }
+
             // Hourly finished-terminal prune.
             if (tnow >= self.next_prune_ms) {
                 self.next_prune_ms = tnow + PRUNE_FINISHED_MS;
@@ -4227,6 +4360,7 @@ pub const Server = struct {
 
         consider(&soonest, self.next_prune_ms);
         consider(&soonest, self.next_socket_check_ms);
+        if (self.meta_flush_at_ms) |at| consider(&soonest, at);
         switch (self.ownership) {
             .unmanaged, .owned => {},
             .orphaned_until_ms => |at| consider(&soonest, at),
@@ -4290,4 +4424,188 @@ fn mapStoreErrKind(err: anyerror) []const u8 {
         error.OutOfMemory => "no_memory",
         else => "internal",
     };
+}
+
+test "Server batches display metadata, flushes on clean detach barrier, and keeps lifecycle writes immediate" {
+    const a = std.testing.allocator;
+    var dir_buf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/termcore-srv-meta-{d}-{d}", .{ c.getpid(), sys.nowMs() });
+    try std.testing.expect(sys.mkdirP0700(dir));
+    defer {
+        var rm_buf: [320]u8 = undefined;
+        if (sys.bufPrintZ(&rm_buf, "{s}/t.db", .{dir})) |p| _ = c.unlink(p.ptr) else |_| {}
+        if (sys.bufPrintZ(&rm_buf, "{s}/t.db-wal", .{dir})) |p| _ = c.unlink(p.ptr) else |_| {}
+        if (sys.bufPrintZ(&rm_buf, "{s}/t.db-shm", .{dir})) |p| _ = c.unlink(p.ptr) else |_| {}
+        if (sys.bufPrintZ(&rm_buf, "{s}", .{dir})) |p| _ = c.rmdir(p.ptr) else |_| {}
+    }
+
+    var db_buf: [300]u8 = undefined;
+    const db_path = try std.fmt.bufPrint(&db_buf, "{s}/t.db", .{dir});
+
+    var srv = Server.init(a, .{
+        .sock_path = "/tmp/unused-hc.sock",
+        .pty_dir = dir,
+        .exec_dir = dir,
+        .db_path = db_path,
+        .holder_bin = "/bin/true",
+        .session = "test",
+        .home = "/tmp",
+        .version = "test",
+        .heartbeat_ms = 0,
+    });
+    srv.bus.snapshot.ctx = &srv;
+    srv.store = try store_mod.Store.open(a, db_path);
+
+    const meta: store_mod.PersistedTerminal = .{
+        .address = try a.dupe(u8, "t1"),
+        .state = try a.dupe(u8, "live"),
+        .cwd = try a.dupe(u8, "/initial"),
+        .title = try a.dupe(u8, "initial"),
+        .cols = 80,
+        .rows = 24,
+        .created_ms = 555,
+        .pid = 999,
+        .keep = true,
+    };
+    try srv.store.?.upsertTerminal(&meta);
+    const term = try ManagedTerminal.create(a, meta, false);
+    try srv.terminals.put(a, try a.dupe(u8, "t1"), term);
+
+    // High-frequency display metadata updates in memory immediately, marks dirty, and does NOT write DB yet.
+    const delta = try term.vt.feed("\x1b]2;batched-title\x07\x1b]7;file://host/batched-cwd\x07");
+    srv.recordEffects(term, delta);
+    srv.recordGrid(term, 111, 33);
+
+    try std.testing.expect(term.meta_dirty);
+    try std.testing.expect(srv.meta_flush_at_ms != null);
+    try std.testing.expectEqualStrings("batched-title", term.meta.title);
+    try std.testing.expectEqualStrings("/batched-cwd", term.meta.cwd);
+    try std.testing.expectEqual(@as(u16, 111), term.meta.cols);
+    try std.testing.expectEqual(@as(u16, 33), term.meta.rows);
+
+    // computeTimeoutMs() accounts for meta_flush_at_ms.
+    srv.next_prune_ms = sys.nowMs() + 60_000;
+    srv.next_socket_check_ms = sys.nowMs() + 60_000;
+    const timeout = srv.computeTimeoutMs(sys.nowMs());
+    try std.testing.expect(timeout >= 0 and timeout <= META_FLUSH_MS);
+
+    // DB still has old title prior to batch flush.
+    {
+        var before = (try srv.store.?.getTerminal("t1")).?;
+        defer before.deinit(a);
+        try std.testing.expectEqualStrings("initial", before.title);
+    }
+
+    // Lifecycle write (`recordTermination`) clears meta_dirty and persists immediately with synchronous=FULL.
+    try srv.recordTermination(term, null);
+    try std.testing.expect(!term.meta_dirty);
+    {
+        var after_term = (try srv.store.?.getTerminal("t1")).?;
+        defer after_term.deinit(a);
+        try std.testing.expectEqualStrings("stop_requested", after_term.reason.?);
+    }
+
+    // Make another dirty display update, then cleanly detach (shutdown with stop_kill_terminals=false):
+    // clean detach barrier MUST flush dirty metadata before closing SQLite!
+    const delta2 = try term.vt.feed("\x1b]2;detach-title\x07\x1b]7;file://host/detach-cwd\x07");
+    srv.recordEffects(term, delta2);
+    srv.recordGrid(term, 132, 44);
+    try std.testing.expect(term.meta_dirty);
+
+    srv.stop_kill_terminals = false;
+    srv.shutdown();
+
+    var reopened = try store_mod.Store.open(a, db_path);
+    defer reopened.close();
+    var final = (try reopened.getTerminal("t1")).?;
+    defer final.deinit(a);
+    try std.testing.expectEqualStrings("detach-title", final.title);
+    try std.testing.expectEqualStrings("/detach-cwd", final.cwd);
+    try std.testing.expectEqual(@as(u16, 132), final.cols);
+    try std.testing.expectEqual(@as(u16, 44), final.rows);
+    try std.testing.expectEqualStrings("stop_requested", final.reason.?);
+}
+
+test "Server.flushClientStreams resumes throttled sibling streams round-robin without starvation" {
+    const a = std.testing.allocator;
+    var fds: [2]c.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer if (fds[0] >= 0) {
+        _ = c.close(fds[0]);
+    };
+    try std.testing.expect(sys.setNonblock(fds[0]));
+    try std.testing.expect(sys.setNonblock(fds[1]));
+
+    var srv = Server.init(a, .{
+        .sock_path = "/tmp/unused-rr.sock",
+        .pty_dir = "/tmp",
+        .exec_dir = "/tmp",
+        .db_path = "/tmp/unused-rr.db",
+        .holder_bin = "/bin/true",
+        .session = "test",
+        .home = "/tmp",
+        .version = "test",
+        .heartbeat_ms = 0,
+    });
+    defer srv.shutdown();
+    srv.bus.snapshot.ctx = &srv;
+
+    const cli = try wire.HcClient.create(a, 1, fds[1]);
+    try srv.clients.append(a, cli);
+
+    const makeTerm = struct {
+        fn add(s: *Server, alloc: std.mem.Allocator, addr: []const u8) !*ManagedTerminal {
+            const m: store_mod.PersistedTerminal = .{
+                .address = try alloc.dupe(u8, addr),
+                .state = try alloc.dupe(u8, "live"),
+                .cwd = try alloc.dupe(u8, "/tmp"),
+                .title = try alloc.dupe(u8, ""),
+            };
+            const t = try ManagedTerminal.create(alloc, m, false);
+            try s.terminals.put(alloc, try alloc.dupe(u8, addr), t);
+            return t;
+        }
+    }.add;
+
+    const t1 = try makeTerm(&srv, a, "t1");
+    const t2 = try makeTerm(&srv, a, "t2");
+
+    const s1 = try output_mod.CreditStream.create(a, 1, "t1", false, false, 0, .none, true, &t1.output, cli.frameSink());
+    try cli.streams.put(a, 1, s1);
+    try t1.streams.append(a, s1);
+
+    const s2 = try output_mod.CreditStream.create(a, 2, "t2", false, false, 0, .none, true, &t2.output, cli.frameSink());
+    try cli.streams.put(a, 2, s2);
+    try t2.streams.append(a, s2);
+
+    // Queue pending data on both terminals while client is throttled.
+    const filler = try a.alloc(u8, 64 * 1024);
+    defer a.free(filler);
+    @memset(filler, 'F');
+    while (cli.canWriteStream()) {
+        cli.queueFrame(99, output_mod.HcKind.output, filler);
+    }
+    try std.testing.expect(cli.stream_throttled);
+
+    try t1.output.append("ALPHA");
+    try t2.output.append("BETA");
+    srv.flushTermStreams(t1);
+    srv.flushTermStreams(t2);
+    try std.testing.expectEqual(@as(u64, 0), s1.state.live.seq);
+    try std.testing.expectEqual(@as(u64, 0), s2.state.live.seq);
+
+    // Drain pipe so client unthrottles; flushClientStreams delivers both siblings and advances stream_rr_idx.
+    var rbuf: [65536]u8 = undefined;
+    while (cli.stream_throttled) {
+        while (c.read(fds[0], &rbuf, rbuf.len) > 0) {}
+        cli.flushWrite();
+    }
+    try std.testing.expect(cli.streams_resume_pending);
+    cli.stream_rr_idx = 1; // start at channel 2 (t2), then wrap to channel 1 (t1)
+    srv.flushClientStreams(cli);
+
+    try std.testing.expectEqual(@as(u64, 5), s1.state.live.seq);
+    try std.testing.expectEqual(@as(u64, 4), s2.state.live.seq);
+    try std.testing.expect(!cli.streams_resume_pending);
+    try std.testing.expect(!cli.write_dirty);
 }

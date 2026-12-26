@@ -242,9 +242,27 @@ pub const ReplicaVt = struct {
     /// is finite and smaller than the primary scrollback, trims a private preview
     /// without modifying this replica (ports `packages/terminal/src/vt/snapshot.ts`).
     pub fn snapshot(self: *const ReplicaVt, alloc: std.mem.Allocator, history: ?usize) !Snapshot {
-        const bytes = try common_vt.encodeSnapshot(alloc, self.terminal, &self.stream);
         const max_hist: ?usize = if (history) |h| (if (h >= MAX_LINES) null else h) else null;
-        return splitAndTrimSnapshot(alloc, bytes, max_hist);
+        const primary_hist: usize = if (self.terminal.screens.get(.primary)) |ps|
+            ps.pages.total_rows - ps.pages.rows
+        else
+            0;
+
+        // Full-snapshot fast path: 1 encode, 0 decodes, 0 copies.
+        if (max_hist == null or max_hist.? >= primary_hist) {
+            const bytes = try common_vt.encodeSnapshot(alloc, self.terminal, &self.stream);
+            errdefer alloc.free(bytes);
+            const ready = try findReadyOffset(bytes);
+            return .{ .bytes = bytes, .ready = ready };
+        }
+
+        // Bounded-history trim path: encode only the newest K history pages needed
+        // to cover `want` rows, decode + trim the private preview, re-encode with
+        // exact `screen.header.history_rows == want`, and locate READY zero-alloc.
+        const want = max_hist.?;
+        const bounded = try encodeBoundedHistorySnapshot(alloc, self.terminal, &self.stream, want);
+        defer alloc.free(bounded);
+        return trimBoundedSnapshot(alloc, bounded, want);
     }
 
     pub fn format(self: *const ReplicaVt, alloc: std.mem.Allocator, history: usize, styled: bool) ![]u8 {
@@ -331,58 +349,134 @@ fn trimHistory(t: *vt.Terminal, keep: usize) void {
     }
 }
 
-fn splitAndTrimSnapshot(alloc: std.mem.Allocator, full_bytes: []u8, history: ?usize) !Snapshot {
-    var owned = full_bytes;
-    errdefer alloc.free(owned);
+/// Zero-allocation scanner walking Ghostty snapshot envelope and record headers
+/// to return the exact byte offset immediately after the `READY` marker record.
+pub fn findReadyOffset(bytes: []const u8) !usize {
+    var reader = std.Io.Reader.fixed(bytes);
+    try vt.snapshot.envelope.decode(&reader);
+    while (reader.seek < bytes.len) {
+        const header = try vt.snapshot.record.Header.decode(&reader);
+        if (header.tag == .ready) {
+            try vt.snapshot.checkpoint.decode(.ready, &reader, header);
+            return reader.seek;
+        }
+        if (header.tag == .finish) return error.UnexpectedRecordTag;
+        try reader.discardAll(header.payload_len);
+    }
+    return error.EndOfStream;
+}
 
-    var reader = std.Io.Reader.fixed(owned);
+/// Encodes a valid Ghostty snapshot containing the full active screens and
+/// continuation, plus ONLY the newest `K` primary history pages required so
+/// `overlap_rows + collected_rows >= want` (typically 0..2 pages instead of
+/// the entire 2000-row scrollback). Never mutates `terminal`.
+fn encodeBoundedHistorySnapshot(
+    alloc: std.mem.Allocator,
+    terminal: *const vt.Terminal,
+    stream: *const vt.TerminalStream,
+    want: usize,
+) ![]u8 {
+    var cont_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cont_aw.deinit();
+
+    if (stream.continuation == null and stream.ground()) {
+        // Untracked ground stream needs no continuation bytes.
+    } else {
+        try stream.writeContinuation(&cont_aw.writer);
+    }
+    const cont_bytes = cont_aw.written();
+    const cont: vt.snapshot.Continuation = if (cont_bytes.len == 0) .ground else .{ .bytes = cont_bytes };
+    try vt.snapshot.continuation.validate(cont);
+
+    var snap_aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer snap_aw.deinit();
+
+    var stack_alloc_buf: [512]u8 = undefined;
+    var stack_alloc: std.heap.BufferFirstAllocator = .init(&stack_alloc_buf, alloc);
+    var rec_writer: vt.snapshot.record.Writer = .init(stack_alloc.allocator(), &snap_aw.writer);
+    defer rec_writer.deinit();
+
+    try vt.snapshot.envelope.encode(rec_writer.writer());
+    try vt.snapshot.terminal.encode(terminal, &rec_writer);
+    for (std.enums.values(vt.ScreenSet.Key)) |key| {
+        const s = terminal.screens.get(key) orelse continue;
+        try vt.snapshot.screen.encode(s, key, &rec_writer);
+    }
+    try vt.snapshot.continuation.encode(cont, &rec_writer);
+    try vt.snapshot.checkpoint.encode(.ready, &rec_writer);
+
+    for (std.enums.values(vt.ScreenSet.Key)) |key| {
+        const s = terminal.screens.get(key) orelse continue;
+        if (key != .primary) {
+            try vt.snapshot.history.encode(s, key, &rec_writer, null);
+            continue;
+        }
+        const active_top = s.pages.getTopLeft(.active);
+        var collected_rows: usize = active_top.y;
+        var page_count: u32 = 0;
+        var node = active_top.node.prev;
+        while (collected_rows < want) {
+            const cur = node orelse break;
+            collected_rows += cur.rows();
+            page_count = std.math.add(u32, page_count, 1) catch return error.PageCountOverflow;
+            node = cur.prev;
+        }
+        {
+            const payload = rec_writer.begin(.history);
+            errdefer rec_writer.cancel();
+            const hdr: vt.snapshot.history.Header = .{
+                .key = key,
+                .page_count = page_count,
+            };
+            try hdr.encode(payload);
+            try rec_writer.finish();
+        }
+        var enc_node = active_top.node.prev;
+        var emitted: u32 = 0;
+        while (emitted < page_count) : (emitted += 1) {
+            const cur = enc_node.?;
+            var preserved = try cur.pagePreservingState(alloc);
+            defer preserved.deinit();
+            try vt.snapshot.page.encode(preserved.page(), &rec_writer);
+            enc_node = cur.prev;
+        }
+    }
+
+    try vt.snapshot.checkpoint.encode(.finish, &rec_writer);
+    const bytes = try snap_aw.toOwnedSlice();
+    if (bytes.len == 0 or bytes.len > proto.SNAPSHOT_LIMIT) {
+        alloc.free(bytes);
+        return error.SnapshotTooLarge;
+    }
+    return bytes;
+}
+
+fn trimBoundedSnapshot(alloc: std.mem.Allocator, bounded_bytes: []const u8, want: usize) !Snapshot {
+    var reader = std.Io.Reader.fixed(bounded_bytes);
     var decoder: vt.snapshot.Decoder = .init(&reader);
     var decoded = try decoder.ready(alloc, vt.TinyIo.init.io(), .{
         .max_continuation_bytes = common_vt.CONTINUATION_LIMIT,
     });
     defer decoded.deinit(alloc);
 
-    const ready_off: usize = reader.seek;
-    const total_hist: u64 = decoded.history_rows.get(.primary) orelse 0;
+    var preview = decoded.toOwned();
+    defer preview.deinit(alloc);
 
-    if (history) |want| {
-        if (@as(u64, want) < total_hist) {
-            var preview = decoded.toOwned();
-            defer preview.deinit(alloc);
+    while (try decoder.next(alloc, &preview)) |_| {}
+    trimHistory(&preview, want);
 
-            var remaining: isize = @intCast(want);
-            while (remaining > 0) {
-                const progress = try decoder.next(alloc, &preview) orelse break;
-                switch (progress) {
-                    .page => |p| remaining -= @intCast(p.rows),
-                    .image => {},
-                }
-            }
-            trimHistory(&preview, want);
-
-            var aw: std.Io.Writer.Allocating = .init(alloc);
-            errdefer aw.deinit();
-            try vt.snapshot.encode(alloc, &aw.writer, &preview, .{
-                .continuation = decoded.continuation,
-            });
-            const trimmed = try aw.toOwnedSlice();
-            alloc.free(owned);
-            owned = trimmed;
-            if (owned.len == 0 or owned.len > proto.SNAPSHOT_LIMIT) {
-                return error.SnapshotTooLarge;
-            }
-            // Compute exact READY offset on the trimmed snapshot (without recursive double-free).
-            var reader2 = std.Io.Reader.fixed(owned);
-            var decoder2: vt.snapshot.Decoder = .init(&reader2);
-            var decoded2 = try decoder2.ready(alloc, vt.TinyIo.init.io(), .{
-                .max_continuation_bytes = common_vt.CONTINUATION_LIMIT,
-            });
-            decoded2.deinit(alloc);
-            return .{ .bytes = owned, .ready = reader2.seek };
-        }
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    try vt.snapshot.encode(alloc, &aw.writer, &preview, .{
+        .continuation = decoded.continuation,
+    });
+    const trimmed = try aw.toOwnedSlice();
+    errdefer alloc.free(trimmed);
+    if (trimmed.len == 0 or trimmed.len > proto.SNAPSHOT_LIMIT) {
+        return error.SnapshotTooLarge;
     }
-
-    return .{ .bytes = owned, .ready = ready_off };
+    const ready_off = try findReadyOffset(trimmed);
+    return .{ .bytes = trimmed, .ready = ready_off };
 }
 
 pub const VtFeedDelta = struct {
@@ -951,5 +1045,122 @@ test "VtTracker reattachment: RIS reset, both-screens TUI, resized wrap, and byt
         const got = try viewer.readText(a, 0);
         defer a.free(got);
         try std.testing.expectEqualStrings("A\n  好", got);
+    }
+}
+
+test "findReadyOffset matches Decoder.ready and rejects malformed snapshots" {
+    const a = std.testing.allocator;
+    var tr = try VtTracker.init(a, 80, 10, "", "/tmp");
+    defer tr.deinit();
+    _ = try tr.feed("hello\r\nworld\x1b[2;");
+
+    var full = try tr.snapshot(a, null);
+    defer full.deinit(a);
+
+    var r = std.Io.Reader.fixed(full.bytes);
+    var dec: vt.snapshot.Decoder = .init(&r);
+    var d = try dec.ready(a, vt.TinyIo.init.io(), .{ .max_continuation_bytes = common_vt.CONTINUATION_LIMIT });
+    defer d.deinit(a);
+
+    try std.testing.expectEqual(r.seek, full.ready);
+    try std.testing.expectEqual(r.seek, try findReadyOffset(full.bytes));
+
+    // Malformed snapshots fail cleanly without allocating.
+    try std.testing.expectError(error.InvalidMagic, findReadyOffset("BADMAGIC\x01\x00"));
+    try std.testing.expectError(error.EndOfStream, findReadyOffset(full.bytes[0..5]));
+    try std.testing.expectError(error.EndOfStream, findReadyOffset(full.bytes[0 .. full.ready - 1]));
+
+    // FINISH before READY returns UnexpectedRecordTag.
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    var rw: vt.snapshot.record.Writer = .init(a, &aw.writer);
+    defer rw.deinit();
+    try vt.snapshot.envelope.encode(rw.writer());
+    try vt.snapshot.checkpoint.encode(.finish, &rw);
+    try std.testing.expectError(error.UnexpectedRecordTag, findReadyOffset(aw.written()));
+}
+
+test "encodeBoundedHistorySnapshot parity across history=0, 40, boundary, full, split CSI, and alt screen" {
+    const a = std.testing.allocator;
+    var tr = try VtTracker.init(a, 80, 20, "", "/tmp");
+    defer tr.deinit();
+
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(a);
+    for (0..900) |i| {
+        try big.print(a, "LINE_{d:0>4}_abcdefghijklmnopqrstuvwxyz0123456789\r\n", .{i});
+    }
+    try big.appendSlice(a, "CUR_TAIL\x1b[2;");
+    _ = try tr.feed(big.items);
+
+    const primary_before = tr.grid.live.terminal.screens.get(.primary).?;
+    const total_hist = primary_before.pages.total_rows - primary_before.pages.rows;
+    try std.testing.expect(total_hist >= 880);
+
+    // Check parity for history=0, 1, 40, total_hist-1, total_hist, and null (full).
+    const caps = [_]?usize{ 0, 1, 40, total_hist - 1, total_hist, null };
+    for (caps) |cap| {
+        var snap = try tr.snapshot(a, cap);
+        defer snap.deinit(a);
+
+        // Verify exact READY offset matches full Ghostty decoder.
+        var r = std.Io.Reader.fixed(snap.bytes);
+        var dec: vt.snapshot.Decoder = .init(&r);
+        var d = try dec.ready(a, vt.TinyIo.init.io(), .{ .max_continuation_bytes = common_vt.CONTINUATION_LIMIT });
+        defer d.deinit(a);
+        try std.testing.expectEqual(r.seek, snap.ready);
+
+        // Verify Kaitai screen.header.history_rows matches expected exact row count.
+        const expected_hist: u64 = if (cap) |w| @min(w, total_hist) else total_hist;
+        try std.testing.expectEqual(expected_hist, d.history_rows.get(.primary).?);
+
+        // Restore and verify history text + split CSI continuation parity.
+        var restored = try VtTracker.init(a, 80, 20, "", "/tmp");
+        defer restored.deinit();
+        _ = try restored.restore(snap.bytes);
+
+        const want_read: usize = @intCast(expected_hist);
+        const live_txt = try tr.readText(a, want_read);
+        defer a.free(live_txt);
+        const got_txt = try restored.readText(a, 5000);
+        defer a.free(got_txt);
+        try std.testing.expectEqualStrings(live_txt, got_txt);
+
+        // Feed remaining CSI bytes to verify split continuation survived intact:
+        // row 2 (1-indexed) holds "LINE_0882_...", so ESC[2;5HX overwrites col 5 ('_') -> "LINEX0882_".
+        _ = try restored.feed("5HX");
+        const r_after = try restored.readText(a, 0);
+        defer a.free(r_after);
+        try std.testing.expect(std.mem.indexOf(u8, r_after, "LINEX0882_") != null);
+    }
+
+    // Original ReplicaVt must NOT be mutated by bounded trimming.
+    try std.testing.expectEqual(total_hist, primary_before.pages.total_rows - primary_before.pages.rows);
+
+    // Alternate screen active while primary holds ~900 scrollback rows.
+    _ = try tr.feed("5H\x1b[?1049h\x1b[HALT_SCREEN_TOP\x1b[3;");
+    for ([_]usize{ 0, 40 }) |want| {
+        var alt_snap = try tr.snapshot(a, want);
+        defer alt_snap.deinit(a);
+
+        var r = std.Io.Reader.fixed(alt_snap.bytes);
+        var dec: vt.snapshot.Decoder = .init(&r);
+        var d = try dec.ready(a, vt.TinyIo.init.io(), .{ .max_continuation_bytes = common_vt.CONTINUATION_LIMIT });
+        defer d.deinit(a);
+        try std.testing.expectEqual(r.seek, alt_snap.ready);
+        try std.testing.expectEqual(@as(u64, want), d.history_rows.get(.primary).?);
+
+        var restored = try VtTracker.init(a, 80, 20, "", "/tmp");
+        defer restored.deinit();
+        _ = try restored.restore(alt_snap.bytes);
+        _ = try restored.feed("2HY");
+        const alt_txt = try restored.readText(a, 0);
+        defer a.free(alt_txt);
+        try std.testing.expectEqualStrings("ALT_SCREEN_TOP\n\n Y", alt_txt);
+
+        // Leaving alt screen exposes primary with exact `want` history rows.
+        _ = try restored.feed("\x1b[?1049l");
+        const prim_after = restored.grid.live.terminal.screens.get(.primary).?;
+        try std.testing.expectEqual(want, prim_after.pages.total_rows - prim_after.pages.rows);
     }
 }

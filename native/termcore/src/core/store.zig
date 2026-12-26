@@ -24,6 +24,8 @@ extern "c" fn sqlite3_exec(db: *sqlite3, sql: [*:0]const u8, cb: ?*const anyopaq
 extern "c" fn sqlite3_free(ptr: ?*anyopaque) void;
 extern "c" fn sqlite3_prepare_v2(db: *sqlite3, zSql: [*]const u8, nByte: c_int, ppStmt: *?*sqlite3_stmt, pzTail: ?*?[*]const u8) c_int;
 extern "c" fn sqlite3_finalize(stmt: ?*sqlite3_stmt) c_int;
+extern "c" fn sqlite3_reset(stmt: *sqlite3_stmt) c_int;
+extern "c" fn sqlite3_clear_bindings(stmt: *sqlite3_stmt) c_int;
 extern "c" fn sqlite3_step(stmt: *sqlite3_stmt) c_int;
 extern "c" fn sqlite3_bind_text(stmt: *sqlite3_stmt, idx: c_int, val: [*]const u8, n: c_int, destructor: isize) c_int;
 extern "c" fn sqlite3_bind_int64(stmt: *sqlite3_stmt, idx: c_int, val: i64) c_int;
@@ -202,10 +204,22 @@ pub const StoreError = error{
     OutOfMemory,
 };
 
+pub const DisplayUpdate = struct {
+    address: []const u8,
+    title: []const u8,
+    cwd: []const u8,
+    cols: u16,
+    rows: u16,
+};
+
 pub const Store = struct {
     alloc: std.mem.Allocator,
     db: *sqlite3,
     path: [:0]u8,
+    stmt_update_display: ?*sqlite3_stmt = null,
+    stmt_upsert: ?*sqlite3_stmt = null,
+    stmt_delete: ?*sqlite3_stmt = null,
+    stmt_delete_marker: ?*sqlite3_stmt = null,
 
     pub fn open(alloc: std.mem.Allocator, db_path: []const u8) StoreError!Store {
         if (std.mem.lastIndexOfScalar(u8, db_path, '/')) |slash| {
@@ -275,9 +289,92 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) void {
+        if (self.stmt_update_display) |s| _ = sqlite3_finalize(s);
+        if (self.stmt_upsert) |s| _ = sqlite3_finalize(s);
+        if (self.stmt_delete) |s| _ = sqlite3_finalize(s);
+        if (self.stmt_delete_marker) |s| _ = sqlite3_finalize(s);
         _ = sqlite3_close(self.db);
         self.alloc.free(self.path);
         self.* = undefined;
+    }
+
+    fn getStmtUpdateDisplay(self: *Store) StoreError!*sqlite3_stmt {
+        if (self.stmt_update_display) |s| return s;
+        const s = try self.prepare(
+            "UPDATE terminals SET title = ?1, cwd = ?2, cols = ?3, rows = ?4 WHERE address = ?5 AND state = 'live'",
+        );
+        self.stmt_update_display = s;
+        return s;
+    }
+
+    fn getStmtUpsert(self: *Store) StoreError!*sqlite3_stmt {
+        if (self.stmt_upsert) |s| return s;
+        const s = try self.prepare(
+            \\INSERT INTO terminals (
+            \\  address, name, sock_path, state, argv_json, cwd, cols, rows,
+            \\  created_ms, finished_ms, pid, parent, labels_json, title, keep,
+            \\  reason, exit_code, signal
+            \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            \\ON CONFLICT(address) DO UPDATE SET
+            \\  name = excluded.name,
+            \\  sock_path = excluded.sock_path,
+            \\  state = excluded.state,
+            \\  argv_json = excluded.argv_json,
+            \\  cwd = excluded.cwd,
+            \\  cols = excluded.cols,
+            \\  rows = excluded.rows,
+            \\  created_ms = excluded.created_ms,
+            \\  finished_ms = excluded.finished_ms,
+            \\  pid = excluded.pid,
+            \\  parent = excluded.parent,
+            \\  labels_json = excluded.labels_json,
+            \\  title = excluded.title,
+            \\  keep = excluded.keep,
+            \\  reason = excluded.reason,
+            \\  exit_code = excluded.exit_code,
+            \\  signal = excluded.signal
+        );
+        self.stmt_upsert = s;
+        return s;
+    }
+
+    fn getStmtDelete(self: *Store) StoreError!*sqlite3_stmt {
+        if (self.stmt_delete) |s| return s;
+        const s = try self.prepare("DELETE FROM terminals WHERE address = ?");
+        self.stmt_delete = s;
+        return s;
+    }
+
+    fn getStmtDeleteMarker(self: *Store) StoreError!*sqlite3_stmt {
+        if (self.stmt_delete_marker) |s| return s;
+        const s = try self.prepare("DELETE FROM meta WHERE key = ?");
+        self.stmt_delete_marker = s;
+        return s;
+    }
+
+    /// Batches high-frequency live display metadata (`title`, `cwd`, `cols`, `rows`)
+    /// into a single transaction using a cached prepared statement. Only updates rows
+    /// with `state = 'live'`, never touching lifecycle columns.
+    pub fn flushDisplayBatch(self: *Store, entries: []const DisplayUpdate) StoreError!void {
+        if (entries.len == 0) return;
+        const stmt = try self.getStmtUpdateDisplay();
+        try self.execSql("BEGIN IMMEDIATE;");
+        errdefer self.execSql("ROLLBACK;") catch {};
+
+        for (entries) |e| {
+            defer {
+                _ = sqlite3_reset(stmt);
+                _ = sqlite3_clear_bindings(stmt);
+            }
+            try bindText(stmt, 1, e.title);
+            try bindText(stmt, 2, e.cwd);
+            try bindInt64(stmt, 3, e.cols);
+            try bindInt64(stmt, 4, e.rows);
+            try bindText(stmt, 5, e.address);
+            const rc = sqlite3_step(stmt);
+            if (rc != SQLITE_DONE) return mapSqliteRc(rc);
+        }
+        try self.execSql("COMMIT;");
     }
 
     pub fn setMaxPages(self: *Store, max_pages: u64) StoreError!void {
@@ -583,32 +680,11 @@ pub const Store = struct {
         }
         try labels_w.endObject();
 
-        const stmt = try self.prepare(
-            \\INSERT INTO terminals (
-            \\  address, name, sock_path, state, argv_json, cwd, cols, rows,
-            \\  created_ms, finished_ms, pid, parent, labels_json, title, keep,
-            \\  reason, exit_code, signal
-            \\) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            \\ON CONFLICT(address) DO UPDATE SET
-            \\  name = excluded.name,
-            \\  sock_path = excluded.sock_path,
-            \\  state = excluded.state,
-            \\  argv_json = excluded.argv_json,
-            \\  cwd = excluded.cwd,
-            \\  cols = excluded.cols,
-            \\  rows = excluded.rows,
-            \\  created_ms = excluded.created_ms,
-            \\  finished_ms = excluded.finished_ms,
-            \\  pid = excluded.pid,
-            \\  parent = excluded.parent,
-            \\  labels_json = excluded.labels_json,
-            \\  title = excluded.title,
-            \\  keep = excluded.keep,
-            \\  reason = excluded.reason,
-            \\  exit_code = excluded.exit_code,
-            \\  signal = excluded.signal
-        );
-        defer _ = sqlite3_finalize(stmt);
+        const stmt = try self.getStmtUpsert();
+        defer {
+            _ = sqlite3_reset(stmt);
+            _ = sqlite3_clear_bindings(stmt);
+        }
 
         try bindText(stmt, 1, rec.address);
         try bindOptText(stmt, 2, rec.name);
@@ -634,13 +710,17 @@ pub const Store = struct {
     }
 
     pub fn deleteTerminal(self: *Store, address: []const u8) StoreError!bool {
+        const del = try self.getStmtDelete();
+        const dm = try self.getStmtDeleteMarker();
         try self.execSql("BEGIN IMMEDIATE;");
         errdefer self.execSql("ROLLBACK;") catch {};
 
         var deleted = false;
         {
-            const del = try self.prepare("DELETE FROM terminals WHERE address = ?");
-            defer _ = sqlite3_finalize(del);
+            defer {
+                _ = sqlite3_reset(del);
+                _ = sqlite3_clear_bindings(del);
+            }
             try bindText(del, 1, address);
             const rc = sqlite3_step(del);
             if (rc != SQLITE_DONE) return mapSqliteRc(rc);
@@ -649,8 +729,10 @@ pub const Store = struct {
         {
             var key_buf: [128]u8 = undefined;
             if (std.fmt.bufPrint(&key_buf, "restored_shell:{s}", .{address})) |key| {
-                const dm = try self.prepare("DELETE FROM meta WHERE key = ?");
-                defer _ = sqlite3_finalize(dm);
+                defer {
+                    _ = sqlite3_reset(dm);
+                    _ = sqlite3_clear_bindings(dm);
+                }
                 try bindText(dm, 1, key);
                 _ = sqlite3_step(dm);
             } else |_| {}
@@ -924,4 +1006,114 @@ test "Store schema v1, watermark, docs CAS, terminals, recordTermination, saveRe
         .title = big_title,
     };
     try std.testing.expectError(error.SqliteFull, s.upsertTerminal(&big_rec));
+}
+
+test "Store flushDisplayBatch updates only live rows, caches statements across trigger schema changes, and preserves lifecycle fields" {
+    const a = std.testing.allocator;
+    var tmp_buf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&tmp_buf, "/tmp/termcore-batch-test-{d}-{d}", .{ c.getpid(), sys.nowMs() });
+    try std.testing.expect(sys.mkdirP0700(dir));
+    defer {
+        var rm_buf: [320]u8 = undefined;
+        if (sys.bufPrintZ(&rm_buf, "{s}/test.db", .{dir})) |p| _ = c.unlink(p.ptr) else |_| {}
+        if (sys.bufPrintZ(&rm_buf, "{s}/test.db-wal", .{dir})) |p| _ = c.unlink(p.ptr) else |_| {}
+        if (sys.bufPrintZ(&rm_buf, "{s}/test.db-shm", .{dir})) |p| _ = c.unlink(p.ptr) else |_| {}
+        if (sys.bufPrintZ(&rm_buf, "{s}", .{dir})) |p| _ = c.rmdir(p.ptr) else |_| {}
+    }
+
+    var path_buf: [300]u8 = undefined;
+    const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test.db", .{dir});
+
+    var s = try Store.open(a, db_path);
+    defer s.close();
+
+    var t1: PersistedTerminal = .{
+        .address = try a.dupe(u8, "t1"),
+        .state = try a.dupe(u8, "live"),
+        .cwd = try a.dupe(u8, "/a"),
+        .title = try a.dupe(u8, "old1"),
+        .cols = 80,
+        .rows = 24,
+        .created_ms = 100,
+        .pid = 11,
+        .keep = true,
+    };
+    defer t1.deinit(a);
+    var t2: PersistedTerminal = .{
+        .address = try a.dupe(u8, "t2"),
+        .state = try a.dupe(u8, "live"),
+        .cwd = try a.dupe(u8, "/b"),
+        .title = try a.dupe(u8, "old2"),
+        .cols = 80,
+        .rows = 24,
+        .created_ms = 200,
+        .pid = 22,
+        .keep = false,
+    };
+    defer t2.deinit(a);
+    var t3: PersistedTerminal = .{
+        .address = try a.dupe(u8, "t3"),
+        .state = try a.dupe(u8, "finished"),
+        .cwd = try a.dupe(u8, "/done"),
+        .title = try a.dupe(u8, "final"),
+        .cols = 80,
+        .rows = 24,
+        .created_ms = 300,
+        .finished_ms = 350,
+        .reason = try a.dupe(u8, "exited"),
+        .exit_code = 0,
+    };
+    defer t3.deinit(a);
+
+    try s.upsertTerminal(&t1);
+    try s.upsertTerminal(&t2);
+    try s.upsertTerminal(&t3);
+    try std.testing.expect(s.stmt_upsert != null);
+
+    try s.flushDisplayBatch(&.{
+        .{ .address = "t1", .title = "vim", .cwd = "/src", .cols = 120, .rows = 40 },
+        .{ .address = "t2", .title = "cargo", .cwd = "/work", .cols = 100, .rows = 30 },
+        .{ .address = "t3", .title = "SHOULD_NOT_WRITE", .cwd = "/bad", .cols = 10, .rows = 10 },
+    });
+    try std.testing.expect(s.stmt_update_display != null);
+
+    var r1 = (try s.getTerminal("t1")).?;
+    defer r1.deinit(a);
+    try std.testing.expectEqualStrings("vim", r1.title);
+    try std.testing.expectEqualStrings("/src", r1.cwd);
+    try std.testing.expectEqual(@as(u16, 120), r1.cols);
+    try std.testing.expectEqual(@as(u16, 40), r1.rows);
+    try std.testing.expect(r1.keep);
+    try std.testing.expectEqual(@as(?i32, 11), r1.pid);
+
+    var r2 = (try s.getTerminal("t2")).?;
+    defer r2.deinit(a);
+    try std.testing.expectEqualStrings("cargo", r2.title);
+    try std.testing.expectEqualStrings("/work", r2.cwd);
+
+    // Finished terminal MUST NOT be touched by flushDisplayBatch.
+    var r3 = (try s.getTerminal("t3")).?;
+    defer r3.deinit(a);
+    try std.testing.expectEqualStrings("final", r3.title);
+    try std.testing.expectEqualStrings("/done", r3.cwd);
+    try std.testing.expectEqual(@as(u16, 80), r3.cols);
+
+    // Cached prepared statements recompile cleanly across external trigger creation/removal.
+    try s.execSql("CREATE TRIGGER block_upd BEFORE UPDATE ON terminals BEGIN SELECT RAISE(ABORT, 'blocked'); END;");
+    try std.testing.expectError(error.SqliteError, s.flushDisplayBatch(&.{
+        .{ .address = "t1", .title = "blocked", .cwd = "/x", .cols = 90, .rows = 25 },
+    }));
+    try s.execSql("DROP TRIGGER block_upd;");
+    try s.flushDisplayBatch(&.{
+        .{ .address = "t1", .title = "recovered", .cwd = "/ok", .cols = 95, .rows = 28 },
+    });
+    var r1b = (try s.getTerminal("t1")).?;
+    defer r1b.deinit(a);
+    try std.testing.expectEqualStrings("recovered", r1b.title);
+    try std.testing.expectEqualStrings("/ok", r1b.cwd);
+    try std.testing.expectEqual(@as(u16, 95), r1b.cols);
+
+    try std.testing.expect(try s.deleteTerminal("t2"));
+    try std.testing.expect(s.stmt_delete != null);
+    try std.testing.expect((try s.getTerminal("t2")) == null);
 }

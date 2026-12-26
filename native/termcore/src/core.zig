@@ -15,5 +15,6 @@ test {
     _ = @import("core/events.zig");
     _ = @import("core/hc_wire.zig");
     _ = @import("core/holder_client.zig");
+    _ = @import("core/server.zig");
     _ = core;
 }

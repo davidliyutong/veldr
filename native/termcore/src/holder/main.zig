@@ -194,7 +194,6 @@ const HolderState = struct {
     }
 
     fn deinit(self: *HolderState, unlink_res_if_owned: bool) void {
-        self.client.close(self.alloc);
         if (self.listen_fd >= 0) {
             _ = c.close(self.listen_fd);
             self.listen_fd = -1;
@@ -205,6 +204,9 @@ const HolderState = struct {
         }
         self.cleanupExitReservation(unlink_res_if_owned);
         self.unlinkOwnedSocket();
+        // Close the client socket only after unlinking our listen socket so
+        // callers awaiting EOF from MSG_STOP observe the socket already gone.
+        self.client.close(self.alloc);
         g_sig_write_fd.store(-1, .monotonic);
         if (self.sig_read_fd >= 0) {
             _ = c.close(self.sig_read_fd);
@@ -454,6 +456,13 @@ const HolderState = struct {
             const rstart = self.ring.startSeq();
             if (cl.replay_cursor < rstart) {
                 if (self.vt) |hv| {
+                    // Wait for the client socket buffer to drain before taking a fresh
+                    // checkpoint so output floods coalesce into one fresher snapshot
+                    // without ever aborting an already-started MSG_CHECKPOINT.
+                    if (cl.out.pending() > 0) {
+                        self.clientFlush();
+                        if (cl.fd < 0 or cl.out.pending() > 0) return;
+                    }
                     const snap = hv.snapshot(self.alloc) catch {
                         cl.close(self.alloc);
                         return;
@@ -532,31 +541,34 @@ const HolderState = struct {
         self.writePtyInput(data);
     }
 
-    fn emitPtyBytes(self: *HolderState, data: []const u8) void {
-        if (data.len == 0) return;
+    fn emitPtyBytes(self: *HolderState, data: []const u8) bool {
+        if (data.len == 0) return false;
         if (self.vt) |hv| hv.write(data);
         self.ring.append(data);
 
         const cl = &self.client;
         if (cl.fd >= 0 and cl.flow == .live) {
             if (!self.clientQueueData(self.ring.end_seq, data)) {
-                if (cl.fd < 0) return;
+                if (cl.fd < 0) return false;
                 cl.flow = .replay;
                 cl.replay_cursor = self.ring.end_seq - @as(u64, data.len);
-                return;
+                return false;
             }
-            self.clientFlush();
+            return true;
         }
+        return false;
     }
 
     /// Drains readable PTY bytes; returns true if master hit EOF/EIO and was closed.
     fn drainPtyMaster(self: *HolderState, max_reads: usize) bool {
         var buf: [16384]u8 = undefined;
+        var queued = false;
+        defer if (queued) self.clientFlush();
         var i: usize = 0;
         while (i < max_reads and self.master_fd >= 0) : (i += 1) {
             const n = c.read(self.master_fd, &buf, buf.len);
             if (n > 0) {
-                self.emitPtyBytes(buf[0..@intCast(n)]);
+                if (self.emitPtyBytes(buf[0..@intCast(n)])) queued = true;
                 continue;
             }
             if (n < 0) {
@@ -1665,4 +1677,62 @@ test "parseArgs validates flags and clamps limits" {
     try std.testing.expectEqual(proto.MIN_RING_BYTES, o.ring_bytes);
     try std.testing.expectEqual(proto.MAX_EXIT_GRACE, o.exit_grace_ms);
     try std.testing.expectEqual(@as(usize, 3), o.child_argv.len);
+}
+
+test "clientPumpReplay waits for cl.out drain before snapshotting and never aborts in-flight checkpoint" {
+    const a = std.testing.allocator;
+    var fds: [2]c.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer if (fds[0] >= 0) {
+        _ = c.close(fds[0]);
+    };
+    try std.testing.expect(sys.setNonblock(fds[0]));
+    try std.testing.expect(sys.setNonblock(fds[1]));
+
+    var st: HolderState = .{
+        .alloc = a,
+        .sock_path = "",
+        .ring = try queue.RingBuf.init(a, proto.MIN_RING_BYTES),
+    };
+    defer st.deinit(false);
+    st.vt = try vt_mod.HolderVt.create(a, 80, 24, &st, &HolderState.onVtWritePty);
+    st.client = .{
+        .fd = fds[1],
+        .flow = .replay,
+        .replay_cursor = 0,
+        .last_write_ms = sys.nowMs(),
+    };
+
+    // Overflow ring so replay_cursor (0) < ring.startSeq() and a checkpoint is needed.
+    const big = try a.alloc(u8, proto.MIN_RING_BYTES + 1024);
+    defer a.free(big);
+    @memset(big, 'Z');
+    _ = st.emitPtyBytes(big);
+    try std.testing.expect(st.ring.startSeq() > 0);
+
+    // Fill pipe buffer so cl.out.pending() > 0 persists across clientFlush() (EAGAIN).
+    const fill = try a.alloc(u8, 32 * 1024);
+    defer a.free(fill);
+    @memset(fill, 'P');
+    while (st.client.out.pending() == 0) {
+        try std.testing.expect(st.clientQueueFrame2(proto.MSG_DATA, &.{ 0, 0, 0, 0, 0, 0, 0, 1 }, fill));
+        st.clientFlush();
+    }
+    try std.testing.expect(st.client.out.pending() > 0);
+
+    // With cl.out.pending() > 0, clientPumpReplay MUST coalesce (not mint snapshot yet).
+    st.clientPumpReplay();
+    try std.testing.expect(st.client.snapshot == null);
+    try std.testing.expectEqual(@as(u64, 0), st.client.replay_cursor);
+
+    // Drain read end so cl.out drains to 0, then clientPumpReplay takes ONE fresh snapshot.
+    var rbuf: [65536]u8 = undefined;
+    while (st.client.out.pending() > 0) {
+        while (c.read(fds[0], &rbuf, rbuf.len) > 0) {}
+        st.clientFlush();
+    }
+    try std.testing.expectEqual(@as(usize, 0), st.client.out.pending());
+    st.clientPumpReplay();
+    // Snapshot was either streamed completely into .live or is currently in-flight with replay_cursor >= ring.end_seq.
+    try std.testing.expect(st.client.replay_cursor >= st.ring.end_seq or st.client.flow == .live);
 }
