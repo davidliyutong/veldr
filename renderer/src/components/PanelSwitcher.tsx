@@ -2,17 +2,24 @@
 // rail while the swipe is under way: the tools in the rail's order, the one
 // picked marked, and how the pick is taken. It shows from the swipe's first
 // event, before any step, so that the swipe is seen to be taken.
+import { memo } from 'react';
 import { t } from '../i18n';
 import { isMac } from '@workspace/input/keys';
 import { useFloatSurface } from '@workspace/ui/overlay';
 import { usePanels } from '../plugin-host/registry';
 import { useSwipe } from '../commands/swipe';
 
-export function PanelSwitcher() {
-  const { target, ids, index, open } = useSwipe();
+export const PanelSwitcher = memo(function PanelSwitcher() {
+  const active = useSwipe((s) => s.target === 'panel');
+  return active ? <PanelSwitcherBody /> : null;
+});
+
+function PanelSwitcherBody() {
+  const ids = useSwipe((s) => s.ids);
+  const index = useSwipe((s) => s.index);
+  const open = useSwipe((s) => s.open);
   const panels = usePanels();
-  const floatRef = useFloatSurface<HTMLDivElement>(target === 'panel');
-  if (target !== 'panel') return null;
+  const floatRef = useFloatSurface<HTMLDivElement>(true);
   return (
     <div ref={floatRef} className="panel-switcher" data-float="" role="listbox" aria-label={t('plugins.switcher')}>
       {ids.map((id, i) => {

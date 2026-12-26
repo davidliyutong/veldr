@@ -41,7 +41,7 @@ export function Presets({ unlocked }: { unlocked: boolean }) {
   const workspaceLinks = useVault((s) => s.workspaceLinks);
   const machines = useStore((s) => s.machines);
 
-  const termMachines = useTerms((s) => s.machines);
+  const termLayouts = useTerms((s) => s.layouts);
   const [query, setQuery] = useState('');
   const [editing, setEditing] = useState<VaultPreset | 'new' | undefined>();
   const [renamingPreset, setRenamingPreset] = useState<string>();
@@ -68,7 +68,7 @@ export function Presets({ unlocked }: { unlocked: boolean }) {
   const workspaceLabel = (machine: string, wsId: string): string => {
     const m = machines[machine];
     const mLabel = m?.label ?? machine;
-    const w = termMachines[machine]?.layout?.workspaces.find((x) => x.id === wsId);
+    const w = termLayouts[machine]?.workspaces.find((x) => x.id === wsId);
     const wLabel = w ? L.workspaceTitle(w, m?.info?.home) : wsId;
     return `${mLabel} · ${wLabel}`;
   };
@@ -480,7 +480,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
   const workspaceLinks = useVault((s) => s.workspaceLinks);
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
-  const termMachines = useTerms((s) => s.machines);
+  const termLayouts = useTerms((s) => s.layouts);
 
   const initialByWs = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -493,7 +493,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
     const seen = new Set<string>();
     for (const mId of order) {
       const m = machines[mId];
-      const layout = termMachines[mId]?.layout;
+      const layout = termLayouts[mId];
       if (!layout) continue;
       for (const w of layout.workspaces) {
         const key = workspaceKey(mId, w.id);
@@ -520,7 +520,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
       });
     }
     return list;
-  }, [order, machines, termMachines, workspaceLinks, preset.id]);
+  }, [order, machines, termLayouts, workspaceLinks, preset.id]);
 
   const initialSelected = useMemo(
     () =>

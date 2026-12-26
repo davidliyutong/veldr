@@ -10,7 +10,7 @@ export const monitorManifest = {
   icon: Activity,
   activationEvents: ['onStartupFinished'],
   settings: { section: 'monitor' },
-  panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, command: 'view.panel.monitor' }],
+  panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, command: 'view.panel.monitor', keepMounted: true }],
   overlays: [{ id: 'monitor.hover' }],
   statusWidgets: [{ id: 'monitor', title: 'monitor.title', setting: 'monitor.statusBar', priority: 30 }],
   newTabItems: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, kind: true }],

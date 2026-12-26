@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { terms, useTerms } from '@host/terminals';
 import * as L from '@host/layout';
 import { t } from '@host/i18n';
@@ -11,33 +11,66 @@ import { NoticeBar, type NoticeAction } from '@workspace/ui/NoticeBar';
 import { openMenuAt } from '@workspace/ui/contextMenu';
 import { showToast } from '@workspace/ui/toast';
 
-export function RecoveryNotice({ m, terminal }: { m: string; terminal: string }) {
+export const RecoveryNotice = memo(function RecoveryNotice({ m, terminal }: { m: string; terminal: string }) {
   const [dismissed, dismiss] = useState<string>();
-  const r = useTerms((s) => s.machines[m]?.terminals[terminal]);
-  const leaf = useTerms((s) => {
-    const layout = s.machines[m]?.layout;
+  const recoveryKey = useTerms((s) => {
+    const r = s.machines[m]?.terminals[terminal];
+    const program = runningProgram(r);
+    if (!program || r?.agent) return '';
+    const layout = s.layouts[m];
     const found = layout && L.findLeaf(layout, terminal);
-    return found && L.isTerminalLeaf(found) ? found : undefined;
+    const leaf = found && L.isTerminalLeaf(found) ? found : undefined;
+    if (leaf?.resume) return '';
+    const kind = typeof leaf?.recover === 'string' ? leaf.recover : '';
+    const session = typeof leaf?.session === 'string' ? leaf.session : '';
+    const before = typeof leaf?.before === 'string' ? leaf.before : '';
+    const restored = r?.restored_shell ? '1' : '';
+    const fgBusy = program.foreground !== undefined && program.foreground !== program.pid ? '1' : '';
+    if (!kind && !restored && (!before || before === terminal)) return '';
+    const dir = kind ? (terms.directory(m, terminal) ?? '') : '';
+    return JSON.stringify([program.pid, program.started ?? null, fgBusy, kind, session, before, restored, dir]);
   });
-  const program = runningProgram(r);
+  const parsed = useMemo(() => {
+    if (!recoveryKey) return undefined;
+    const [pid, started, fgBusy, kind, session, before, restored, dir] = JSON.parse(recoveryKey) as [
+      number,
+      number | null,
+      string,
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    return {
+      pid,
+      started: started ?? undefined,
+      fgBusy: fgBusy === '1',
+      kind: kind || undefined,
+      session: session || undefined,
+      before: before || undefined,
+      restored: restored === '1',
+      dir: dir || undefined,
+    };
+  }, [recoveryKey]);
   const owner = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
-  const kind = typeof leaf?.recover === 'string' ? leaf.recover : undefined;
-  const key = JSON.stringify([m, terminal, program?.pid, program?.started, kind, leaf?.session]);
+  const kind = parsed?.kind;
+  const key = parsed ? JSON.stringify([m, terminal, parsed.pid, parsed.started, kind, parsed.session]) : '';
   const loading = useRef<AbortController>(undefined);
   useEffect(() => {
     setBusy(false);
     return () => loading.current?.abort();
   }, [key]);
-  if (!program || dismissed === key || leaf?.resume || r?.agent) return null;
+  if (!parsed || dismissed === key) return null;
   const close = () => dismiss(key);
   const agent = agentKind(kind);
   if (!kind || !agent?.resumeById) {
-    if (!r?.restored_shell && (!leaf?.before || leaf.before === terminal)) return null;
+    if (!parsed.restored && (!parsed.before || parsed.before === terminal)) return null;
     return <NoticeBar data-terminal-recovery="" text={t('terminals.recoveredShell')} onDismiss={close} />;
   }
-  if (program.foreground !== undefined && program.foreground !== program.pid) return null;
-  const cwd = terms.directory(m, terminal);
+  if (parsed.fgBusy) return null;
+  const cwd = parsed.dir;
   const choose = async () => {
     const anchor = owner.current;
     if (!anchor || !cwd || busy) return;
@@ -91,7 +124,7 @@ export function RecoveryNotice({ m, terminal }: { m: string; terminal: string })
       pane()?.type(argv.join(' ') + '\r');
   };
   const actions: NoticeAction[] = [];
-  const id = leaf?.session;
+  const id = parsed.session;
   if (isSessionIdFor(kind, id))
     actions.push({
       label: t('terminals.resumeLast', { id: shortSessionId(id) }),
@@ -113,4 +146,4 @@ export function RecoveryNotice({ m, terminal }: { m: string; terminal: string })
       <NoticeBar data-terminal-recovery="" text={t('terminals.recoverAgent', { agent: agent.title })} actions={actions} onDismiss={close} />
     </div>
   );
-}
+});

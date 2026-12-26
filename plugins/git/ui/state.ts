@@ -786,12 +786,12 @@ export function followGitActivity(ctx: PluginContext) {
   );
 }
 
-/** The state of a repository, followed while the component is mounted. */
-export function useRepo(m: string | undefined, root: string | undefined): RepoState | undefined {
+/** The state of a repository, followed while mounted and enabled. */
+export function useRepo(m: string | undefined, root: string | undefined, enabled = true): RepoState | undefined {
   useEffect(() => {
-    if (!m || !root) return;
+    if (!m || !root || !enabled) return;
     return watchRepo(m, root);
-  }, [m, root]);
+  }, [m, root, enabled]);
   return useGit((s) => (m && root ? s.repos[repoKey(m, root)] : undefined));
 }
 

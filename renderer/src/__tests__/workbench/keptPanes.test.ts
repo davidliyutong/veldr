@@ -72,7 +72,9 @@ describe('kept panes', () => {
     }
     expect(staticMediaExt.test('/doc.pdf') && mediaExt.test('/doc.pdf') && staticMediaExt.test('/photo.webp')).toBe(true);
     expect(poolOf({ view: { id: 'd', plugin: 'git', kind: 'diff', repo: '/repo', path: 'a.ts', mode: 'worktree' } })).toBe('document');
-    expect(poolOf({ view: { id: 'g', plugin: 'git', kind: 'graph', repo: '/repo' } })).toBeUndefined();
+    expect(poolOf({ view: { id: 'g', plugin: 'git', kind: 'graph', repo: '/repo' } })).toBe('document');
+    expect(poolOf({ view: { id: 'c', plugin: 'files', kind: 'compare', left: '/a', right: '/b' } })).toBe('document');
+    expect(poolOf({ view: { id: 'db', plugin: 'databases', kind: 'explorer', connId: 'pg' } })).toBe('document');
     expect(poolOf(chat('c1'))).toBe('conversation');
     expect(poolOf(chat(''))).toBeUndefined();
   });

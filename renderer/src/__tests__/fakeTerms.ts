@@ -173,7 +173,7 @@ export class FakeHub {
     const conn = new TermConnection(() => (this.socket = new FakeSocket(this)));
     this.model = new TermModel(conn);
     setTermModel(this.model);
-    useTerms.setState({ connected: false, machines: {} });
+    useTerms.setState({ connected: false, machines: {}, layouts: {} });
     this.model.start();
     return this.model;
   }
@@ -307,4 +307,10 @@ class FakeSocket implements Socket {
 }
 
 /** Resolves after pending promises and messages ran. */
-export const settle = () => new Promise((r) => setTimeout(r, 0));
+export const settle = () =>
+  new Promise((r) =>
+    setTimeout(() => {
+      terms.flushPublish();
+      r(undefined);
+    }, 0),
+  );

@@ -54,7 +54,7 @@ export function rememberFollowed(model: () => TermModel): () => void {
   restore(useStore.getState());
   note();
   const offStore = useStore.subscribe((s, prev) => {
-    if (s.machines === prev.machines) return;
+    if (s.machines === prev.machines && s.machinesLoaded === prev.machinesLoaded) return;
     restore(s);
   });
   const offTerms = useTerms.subscribe(note);

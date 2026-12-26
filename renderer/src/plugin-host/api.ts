@@ -55,6 +55,11 @@ export interface PanelDef {
    * holds (a selection, a query, the tab shown) the body draws with
    * PanelActions (packages/ui/src/ui) into the same place, after these. */
   actions?: ComponentType;
+  /** Whether the panel stays mounted (hidden/inert) when closed or while
+   * another panel is shown in the same place, so returning to it is instant.
+   * Panels that opt in should gate polling, watches, timers and find targets
+   * on `usePanelShown()` from `@workspace/ui`. */
+  keepMounted?: boolean;
 }
 
 export interface PaneViewProps {

@@ -48,6 +48,7 @@ import {
   PlaceholderRows,
   SelectionBar,
   usePanelHeader,
+  usePanelShown,
   useSelectionMode,
   type ActionBarItem,
 } from '@workspace/ui';
@@ -165,7 +166,12 @@ export function rootFor(
   return here ?? recent ?? recentDirectory(m, ws) ?? home ?? '/';
 }
 
+function decorationsForDir(m: string, dir: string, _version: number) {
+  return decorationsOf(m, dir);
+}
+
 export function FilesPanel() {
+  const shown = usePanelShown();
   // Target machine, workspace and active directory from the unified platform
   // scope: tracks the focused/recent pane directory on the target machine
   // even when locked to a background machine.
@@ -200,23 +206,26 @@ export function FilesPanel() {
   const revealTick = tree.reveal((r) => r.seq);
   const revealTarget = tree.reveal((r) => r.path);
   // The explorer used last is the one the decorations' providers follow
-  // (useShownDirs): one machine's folders at a time.
+  // (useShownDirs): one machine's folders at a time. Paused while hidden.
   const used = useUsedExplorer((u) => u.id === instance);
   useEffect(() => {
+    if (!shown) return;
     const u = useUsedExplorer.getState();
     if (!u.id || !u.mounted.includes(u.id)) useUsedExplorer.setState({ id: instance });
     useUsedExplorer.setState((x) => ({ mounted: [...x.mounted, instance] }));
-    return () =>
+    return () => {
       useUsedExplorer.setState((x) => {
         const i = x.mounted.indexOf(instance);
         const mounted = i < 0 ? x.mounted : [...x.mounted.slice(0, i), ...x.mounted.slice(i + 1)];
         return { mounted, id: x.id === instance && !mounted.includes(instance) ? mounted[mounted.length - 1] : x.id };
       });
-  }, [instance]);
+      if (!useUsedExplorer.getState().id) useShownDirs.setState({ m: undefined, dirs: [] });
+    };
+  }, [instance, shown]);
   const use = () => {
     if (useUsedExplorer.getState().id !== instance) useUsedExplorer.setState({ id: instance });
   };
-  useDecorationVersion((d) => d.v);
+  const decorationVersion = useDecorationVersion((d) => d.v);
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
   // Rows are --h-row high, which scales with the UI font size.
@@ -245,11 +254,15 @@ export function FilesPanel() {
     return () => ownerWindow?.removeEventListener('pagehide', onPageHide);
   }, [ownerWindow, flushScrollSave]);
 
+  useLayoutEffect(() => {
+    if (!shown) flushScrollSave();
+  }, [shown, flushScrollSave]);
+
   // The directories shown, for decoration providers: the explorer used last's.
   const shownKey = s.m === m && s.root ? shownDirs(s).sort().join('\n') : '';
   useEffect(() => {
-    if (used) useShownDirs.setState({ m: shownKey && m ? m : undefined, dirs: shownKey ? shownKey.split('\n') : [] });
-  }, [m, shownKey, used]);
+    if (shown && used) useShownDirs.setState({ m: shownKey && m ? m : undefined, dirs: shownKey ? shownKey.split('\n') : [] });
+  }, [m, shownKey, used, shown]);
   useEffect(
     () => () => {
       if (!useUsedExplorer.getState().id) useShownDirs.setState({ m: undefined, dirs: [] });
@@ -260,11 +273,11 @@ export function FilesPanel() {
   // The root (rootFor), taken before the panel is painted: another
   // machine's tree is never drawn, nor asked about, under this one's.
   useLayoutEffect(() => {
-    if (!m) return;
+    if (!m || !shown) return;
     flushScrollSave();
     const st = tree.store.getState();
     T(() => showRoot(m, rootFor(st, m, ws, followed, home, recent), ws));
-  }, [m, ws, followed, recent, s.follow, home, tree, flushScrollSave, T]);
+  }, [m, ws, followed, recent, s.follow, home, tree, flushScrollSave, T, shown]);
 
   // Auto-reveal and highlight the active editor file when it changes (while
   // staying within the current root, without changing the user's root).
@@ -292,7 +305,7 @@ export function FilesPanel() {
   // and gone.ts's unified batched fallback poller covers any unpushed
   // directories (older nodes, network file systems, or past MAX_PUSHED)
   // without running a second overlapping stat timer here.
-  const available = !!m;
+  const available = !!m && shown;
   useEffect(() => (available ? T(followDirs) : undefined), [T, available]);
   // Whether its menus offer Reveal in Finder.
   useEffect(() => loadRevealable(m ?? undefined), [m]);
@@ -751,7 +764,7 @@ export function FilesPanel() {
   const decorations = new Map<string, ReturnType<typeof decorationsOf>>();
   const decorationOf = (row: Row) => {
     const dir = parentOf(row.path);
-    if (!decorations.has(dir)) decorations.set(dir, decorationsOf(m, dir));
+    if (!decorations.has(dir)) decorations.set(dir, decorationsForDir(m, dir, decorationVersion));
     return decorations.get(dir)![row.name];
   };
   const selected = new Set(s.selection);

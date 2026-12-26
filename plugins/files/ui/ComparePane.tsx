@@ -8,7 +8,7 @@
 // reads both files again, both in the pane's header.
 
 import { ArrowLeftRight, RotateCw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { t } from '@host/i18n';
 import { baseName } from '@host/paths';
 import { useSettings } from '@host/settings';
@@ -40,7 +40,7 @@ function useDiffOptions() {
   return { renderSideBySide: !inline, hideUnchangedRegions: { enabled: fold }, diffWordWrap: (wrap ? 'on' : 'off') as 'on' | 'off' };
 }
 
-export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
+export function ComparePane({ m, pane, view, focused, shown: paneShown = true }: PaneViewProps) {
   const left = String(view.left ?? '');
   const right = String(view.right ?? '');
   const host = useRef<HTMLDivElement>(null);
@@ -50,7 +50,16 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
   const [reloads, setReloads] = useState(0);
   const options = useDiffOptions();
   const optionsRef = useRef(options);
-  optionsRef.current = options;
+  useLayoutEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
+
+  const wasShownRef = useRef(paneShown);
+  useLayoutEffect(() => {
+    const becameShown = paneShown && !wasShownRef.current;
+    wasShownRef.current = paneShown;
+    if (becameShown) editor.current?.layout();
+  }, [paneShown]);
 
   useEffect(
     () => editor.current?.updateOptions(options),
@@ -114,7 +123,7 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
       const ed = editor.current;
       return ed && monacoRef.current ? { monaco: monacoRef.current, editors: [ed.getModifiedEditor(), ed.getOriginalEditor()] } : undefined;
     },
-    active: shown.kind === 'shown',
+    active: shown.kind === 'shown' && paneShown,
   });
 
   const swap = () => terms.mutate(m, (l) => L.setViewFields(l, pane, { left: right, right: left }));

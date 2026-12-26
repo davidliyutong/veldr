@@ -37,6 +37,7 @@ import {
   Switch,
   Table,
   Tooltip,
+  usePanelShown,
   type CollectionTargets,
   type SelectionModeControl,
   type TableColumn,
@@ -109,6 +110,7 @@ export function History({
   mode?: SelectionModeControl;
 }) {
   const rowH = useSize('row');
+  const shown = usePanelShown();
 
   const remoteNames = useGit((s) => s.repos[repoKey(m, root)]?.info?.remotes);
   const [scope, setScope] = useState<HistoryScope>(loadScope);
@@ -131,7 +133,7 @@ export function History({
     m,
     repo: root,
     version,
-    enabled: true,
+    enabled: shown,
     pageSize: PAGE,
     scopeKey: logScopeKey,
     branches: scope === 'current' ? ['HEAD'] : undefined,

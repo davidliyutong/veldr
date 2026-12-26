@@ -71,7 +71,8 @@ export function activeChatTarget(record: TerminalRecord | undefined): { kind: st
   return { kind: confirmed.kind, session: confirmed.session };
 }
 
-const recordOf = (m: string, terminal: string) => useTerms.getState().machines[m]?.terminals[terminal];
+const recordOf = (m: string, terminal: string) =>
+  terms.isSubscribed(m) ? terms.terminal(m, terminal) : useTerms.getState().machines[m]?.terminals[terminal];
 
 const foregroundPid = (r: TerminalRecord | undefined): number | undefined => {
   const pid = (r?.foreground as { pid?: unknown } | null | undefined)?.pid;

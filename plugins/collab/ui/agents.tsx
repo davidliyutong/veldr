@@ -68,7 +68,7 @@ export async function showAgent(s: Pick<CollabSession, 'nodeId' | 'sessionId' | 
 }
 
 export function WorkspaceName({ node, id }: { node: string; id: string }) {
-  const layout = useTerms((s) => s.machines[node]?.layout);
+  const layout = useTerms((s) => s.layouts[node]);
   const w = layout?.workspaces.find((x) => x.id === id);
   return <>{w ? workspaceTitle(node, w) : id}</>;
 }
@@ -84,17 +84,19 @@ export function Where({ node, workspace }: { node: string; workspace: string }) 
 }
 
 /** The layout of node as this page shows it (the store the sidebar draws). */
-const layoutOf = (node: string): L.Layout | undefined => useTerms.getState().machines[node]?.layout;
+const layoutOf = (node: string, layouts?: Readonly<Record<string, L.Layout | undefined>>): L.Layout | undefined =>
+  (layouts ?? useTerms.getState().layouts)[node];
 
 /** Whether this page's layout of node has workspace id. */
-export const hasWorkspace = (node: string, id: string): boolean => !!layoutOf(node)?.workspaces.some((w) => w.id === id);
+export const hasWorkspace = (node: string, id: string, layouts?: Readonly<Record<string, L.Layout | undefined>>): boolean =>
+  !!layoutOf(node, layouts)?.workspaces.some((w) => w.id === id);
 
 /** Shows a workspace (selects it and its machine). */
 export const showWorkspace = (node: string, id: string) => actions.selectWorkspace(node, id);
 
 /** Whether a terminal of node is in a tab of this page's layout. */
-export const hasPane = (node: string, pane: string): boolean => {
-  const layout = layoutOf(node);
+export const hasPane = (node: string, pane: string, layouts?: Readonly<Record<string, L.Layout | undefined>>): boolean => {
+  const layout = layoutOf(node, layouts);
   return !!layout && !!L.findLeaf(layout, pane);
 };
 

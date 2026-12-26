@@ -27,6 +27,7 @@ import {
   Tooltip,
   useContextMenuTrigger,
   usePanelHeader,
+  usePanelShown,
   useWheelStep,
   openMenu,
   type MenuEntry,
@@ -55,8 +56,8 @@ export { groupWindows } from './views/AccountCard';
 export { Bar, tokensOf } from './views/shared';
 
 /** Seconds since the epoch, every 30 s (shared visibility-aware clock). */
-function useNow(): number {
-  return useMinuteClock(true, 30_000) / 1000;
+function useNow(active: boolean): number {
+  return useMinuteClock(active, 30_000) / 1000;
 }
 
 /** A refresh asked for here: whether it runs, says when it is done (the time
@@ -106,22 +107,22 @@ function tileHint(p: string, entry: UsageAccount | MergedUsageAccount | undefine
 }
 
 export function UsagePanel() {
+  const panelShown = usePanelShown();
   const tab = useUsage((s) => s.tab);
   const snapshot = useUsage((s) => s.snapshot);
   const cost = useUsage((s) => s.cost);
   const access = useAccess();
   // While the panel is open and the page shown the hub asks at
-  // usage.refreshOpen (adaptive); a hidden page says nothing, so a
-  // forgotten tab does not keep it asking. The cost is read again once it
-  // is older than usage.costRefresh, else on demand.
+  // usage.refreshOpen (adaptive); a hidden page or hidden kept panel says
+  // nothing, so a forgotten tab or closed panel does not keep it asking.
   useEffect(() => {
-    if (!usageActive()) return;
+    if (!panelShown || !usageActive()) return;
     const look = () => {
       void fetchSnapshot(true);
       if (costStale()) void fetchCost();
     };
     return startVisiblePolling(60_000, look, { maxBackoffMs: 60_000, immediate: true, runOnShow: true });
-  }, [access]);
+  }, [access, panelShown]);
   // Refresh on rate changes to pick up newly priced records.
   const pricingActivation = usePluginActivation('pricing');
   const own = useSettings((s) => JSON.stringify(s.values['pricing.prices']?.value));
@@ -143,7 +144,7 @@ export function UsagePanel() {
     )
       void fetchCost();
   }, [pricing, own, pricingActivation, snapshot?.priceRevision]);
-  const now = useNow();
+  const now = useNow(panelShown);
   const accounts = useMemo(() => sortAccounts(snapshot?.accounts ?? [], now, cost), [snapshot, now, cost]);
   const providers = useMemo(() => shownProviders(accounts, cost, snapshot), [accounts, cost, snapshot]);
   const byProvider = useMemo(() => {

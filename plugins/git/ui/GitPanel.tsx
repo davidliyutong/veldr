@@ -108,6 +108,7 @@ import {
   Tooltip,
   useMarquee,
   usePanelHeader,
+  usePanelShown,
   useSelectionMode,
   type ActionBarItem,
   type DisabledReason,
@@ -244,20 +245,39 @@ export function rowFiles(rows: readonly ChangeRow[]): GroupedFile[] {
   return out;
 }
 
+function resolveShownRepos(
+  place: string,
+  found: { roots?: string[]; error?: string },
+  enabled: boolean,
+): { roots?: string[]; error?: string } {
+  const known = enabled && found.roots !== undefined && !found.error;
+  if (known) return found;
+  const last = place ? lastShown.get(place) : undefined;
+  return last ? { roots: last } : found;
+}
+
 /** The repositories of the directory the panel follows: the answer for
  * it, else (while it is asked, or after a failure that says nothing about
  * it) what the panel last showed in this workspace of this machine
  * (memory.ts lastShown), so a terminal's cd inside the repository changes
  * nothing and another workspace or machine never shows this one's. */
-function useShownRepos(m: string | undefined, place: string, dir: string | undefined): { roots?: string[]; error?: string } {
-  const found = useReposOf(m, dir);
-  const known = found.roots !== undefined && !found.error;
-  useEffect(() => {
+function useShownRepos(
+  m: string | undefined,
+  place: string,
+  dir: string | undefined,
+  enabled = true,
+): { roots?: string[]; error?: string } {
+  const found = useReposOf(enabled ? m : undefined, enabled ? dir : undefined);
+  const known = enabled && found.roots !== undefined && !found.error;
+  useLayoutEffect(() => {
     if (place && known) lastShown.set(place, found.roots!);
   }, [place, known, found.roots]);
-  if (known) return found;
-  const last = place ? lastShown.get(place) : undefined;
-  return last ? { roots: last } : found;
+  const active = resolveShownRepos(place, found, enabled);
+  const [frozen, setFrozen] = useState<{ roots?: string[]; error?: string }>(active);
+  if (enabled && (frozen.roots !== active.roots || frozen.error !== active.error)) {
+    setFrozen(active);
+  }
+  return enabled ? active : frozen;
 }
 
 /** The panel's view of a repository: its tab, kept in this browser. */
@@ -276,6 +296,7 @@ const CHANGE_LABELS: Record<string, [MessageKey, MessageKey]> = {
   'basket.add': ['git.change.addToBasket', 'git.change.addToBasketMany'],
 };
 export function GitPanel() {
+  const shown = usePanelShown();
   // What it shows (docs/features/31-git.md): the repository of the pane it
   // follows (via unified WorkbenchTargetScope), or the one pinned in its
   // header's scope row (including repositories on other machines).
@@ -290,7 +311,7 @@ export function GitPanel() {
     if (!serviceRegistry.peek(FileExplorerService)) void resolveService(FileExplorerService);
   }, []);
   const shownDir = scope.cwd;
-  const { roots, error } = useShownRepos(fm, scope.place, shownDir);
+  const { roots, error } = useShownRepos(fm, scope.place, shownDir, shown);
   const reposMap = useGit((s) => s.repos);
   const { allRoots, worktreesMap } = useMemo(() => {
     if (!fm || !roots?.length) return { allRoots: roots, worktreesMap: {} as Record<string, WorktreeInfo> };
@@ -328,7 +349,7 @@ export function GitPanel() {
   const m = pinnedRepo ? pinned!.m : fm;
   const followedRoot = allRoots?.[0];
   const root = pinnedRepo ?? followedRoot;
-  const st = useRepo(m, root);
+  const st = useRepo(m, root, shown);
   const pinnedValue = pinnedRepo && pinned ? (pinned.m === fm ? pinnedRepo : `${pinned.m}\0${pinnedRepo}`) : undefined;
   // The repositories it may be pinned to: the one followed with those
   // nested in it and its worktrees, known repositories on other connected
@@ -483,22 +504,27 @@ function RepoView({
   cutShort?: number;
 }) {
   const document = useWindow()?.document;
+  const shown = usePanelShown();
 
   const panelEl = useRef<HTMLDivElement>(null);
   // The repository the Git commands act on from the palette while this
-  // panel is the one used last (shownRepo.ts).
+  // panel is shown and used last (shownRepo.ts).
   const shownRepo = useRef<ReturnType<typeof showRepo>>(undefined);
   useEffect(() => {
+    if (!shown) {
+      shownRepo.current = undefined;
+      return;
+    }
     const s = showRepo({ kind: 'repo', m, repo: root });
     shownRepo.current = s;
     return () => s.end();
-  }, [m, root]);
+  }, [m, root, shown]);
   // The tab shown, the same for every repository, in this browser.
   const [tab, setTab] = usePersistentChoice(GIT_TAB_KEY, 'changes', TABS);
   const separate = useSettings((s) => s.values[UNTRACKED_CHANGES]?.value) === 'separate';
   const status = st?.status;
   const info = st?.info;
-  const stashes = useStashes(m, root, st?.refs ?? 0);
+  const stashes = useStashes(m, root, st?.refs ?? 0, shown);
   const groups = useMemo(() => groupFiles(status?.files ?? [], separate), [status, separate]);
   const changeCount = groups.merge.length + groups.staged.length + groups.changes.length + groups.untracked.length;
   // The status has the branch (none when detached/unborn); the info only
@@ -531,7 +557,7 @@ function RepoView({
   const autoFetch = Number(useSettings((s) => s.values[AUTO_FETCH]?.value) ?? 0);
   const hasRemotes = !!info?.remotes.length;
   useEffect(() => {
-    if (!(autoFetch > 0) || !hasRemotes) return;
+    if (!shown || !(autoFetch > 0) || !hasRemotes) return;
     const intervalMs = autoFetch * 60_000;
     return startVisiblePolling(
       intervalMs,
@@ -544,7 +570,7 @@ function RepoView({
       },
       { maxBackoffMs: intervalMs, immediate: false, runOnShow: false },
     );
-  }, [m, root, autoFetch, hasRemotes]);
+  }, [m, root, autoFetch, hasRemotes, shown]);
 
   const refreshRepo = () => (forgetRepos(), void changed(m, root, { all: true }));
 
@@ -763,6 +789,7 @@ function RepoView({
         views={views}
         value={tab}
         onChange={setTab}
+        keepMounted
         header={{ ...newOf('git.branch.create', 'git.branch.create'), actions: headerActions, menu: panelMenu, scope }}
       />
     </div>

@@ -9,7 +9,7 @@
 // this browser, views it no longer has dropped.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement, useState, type ReactNode } from 'react';
+import { act, createElement, useEffect, useState, type ReactNode } from 'react';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
 import { RefreshCw, Star } from 'lucide-react';
 
@@ -23,13 +23,17 @@ import {
   moveView,
   PANEL_VIEW_STATE_KEY,
   PANEL_VIEWS_KEY,
+  PanelActions,
+  PanelActionsSlot,
   PanelHeader,
   PanelHeaderSlot,
+  PanelShownContext,
   PanelViews,
   placeView,
   TAB_AREA,
   usePanelHeader,
   usePanelHeaderConfig,
+  usePanelShown,
   type PanelHeaderStore,
   type PanelView,
 } from '@workspace/ui';
@@ -432,6 +436,117 @@ describe('PanelViews', () => {
       await act(async () => void sash.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
       expect(parts().map((el) => el.style.flexGrow)).toEqual(['1', '1']);
       expect(storage.get(PANEL_VIEW_STATE_KEY)).toBeNull();
+    });
+  });
+
+  describe('keepMounted', () => {
+    it('lazily retains visited tab views hidden/inert, toggles usePanelShown, isolates PanelActions, and still unmounts folded sections', async () => {
+      const counts = new Map<string, { mounts: number; unmounts: number; shown: boolean }>();
+      function TrackedBody({ name }: { name: string }) {
+        const shown = usePanelShown();
+        useEffect(() => {
+          const entry = counts.get(name) ?? { mounts: 0, unmounts: 0, shown };
+          entry.mounts++;
+          counts.set(name, entry);
+          return () => {
+            entry.unmounts++;
+          };
+        }, [name]);
+        useEffect(() => {
+          const entry = counts.get(name);
+          if (entry) entry.shown = shown;
+        }, [name, shown]);
+        usePanelHeader({
+          actions: [{ id: `${name}.act`, label: `${name} action`, icon: Star, onPress: () => {} }],
+        });
+        return createElement(
+          'div',
+          { 'data-body': name, 'data-shown': String(shown) },
+          createElement(PanelActions, null, createElement('button', { type: 'button', 'data-portal-action': name }, `${name} portal`)),
+          `${name} content`,
+        );
+      }
+      const views: PanelView[] = [
+        { id: 'changes', label: 'Changes', render: () => createElement(TrackedBody, { name: 'changes' }) },
+        { id: 'history', label: 'History', render: () => createElement(TrackedBody, { name: 'history' }) },
+        { id: 'stashes', label: 'Stashes', render: () => createElement(TrackedBody, { name: 'stashes' }) },
+      ];
+      function KeptPanel({ parentShown = true }: { parentShown?: boolean }) {
+        const [store] = useState(createPanelHeaderStore);
+        const [slot, setSlot] = useState<HTMLElement | null>(null);
+        const [tabVal, setTabVal] = useState('changes');
+        return createElement(
+          'div',
+          null,
+          createElement('div', { 'data-actions-slot': '', ref: setSlot }),
+          createElement(Header, { store }),
+          createElement(
+            PanelShownContext.Provider,
+            { value: parentShown },
+            createElement(
+              PanelHeaderSlot.Provider,
+              { value: store },
+              createElement(
+                PanelActionsSlot.Provider,
+                { value: slot },
+                createElement(PanelViews, {
+                  id: 'git',
+                  idBase: 'git',
+                  label: 'Git views',
+                  views,
+                  value: tabVal,
+                  onChange: setTabVal,
+                  keepMounted: true,
+                }),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await ui.renderAsync(createElement(KeptPanel));
+      // Lazily mounts only the active tab initially.
+      expect(counts.get('changes')).toEqual({ mounts: 1, unmounts: 0, shown: true });
+      expect(counts.get('history')).toBeUndefined();
+      expect(counts.get('stashes')).toBeUndefined();
+      const changesBody = ui.host.querySelector('[data-body="changes"]')!;
+      expect(ui.host.querySelector('[data-actions-slot] [data-portal-action="changes"]')).not.toBeNull();
+
+      // Switching to history keeps changes mounted (hidden/inert, shown=false) and isolates PanelActions.
+      await act(async () => tab('history').click());
+      const changesPanel = ui.host.querySelector<HTMLElement>('#git-panel-changes')!;
+      const historyPanel = ui.host.querySelector<HTMLElement>('#git-panel-history')!;
+      expect(changesPanel.hidden).toBe(true);
+      expect(changesPanel.hasAttribute('inert')).toBe(true);
+      expect(changesPanel.getAttribute('aria-hidden')).toBe('true');
+      expect(changesPanel.querySelector('[data-body="changes"]')).toBe(changesBody);
+      expect(counts.get('changes')).toEqual({ mounts: 1, unmounts: 0, shown: false });
+      expect(counts.get('history')).toEqual({ mounts: 1, unmounts: 0, shown: true });
+      expect(historyPanel.hidden).toBe(false);
+      expect(ui.host.querySelector('[data-actions-slot] [data-portal-action="changes"]')).toBeNull();
+      expect(ui.host.querySelector('[data-actions-slot] [data-portal-action="history"]')).not.toBeNull();
+
+      // Returning to changes preserves the exact DOM node and flips usePanelShown back to true.
+      await act(async () => tab('changes').click());
+      expect(ui.host.querySelector('[data-body="changes"]')).toBe(changesBody);
+      expect(changesPanel.hidden).toBe(false);
+      expect(historyPanel.hidden).toBe(true);
+      expect(counts.get('changes')).toEqual({ mounts: 1, unmounts: 0, shown: true });
+      expect(counts.get('history')).toEqual({ mounts: 1, unmounts: 0, shown: false });
+
+      // When the parent panel itself is hidden, even the active tab sees usePanelShown() === false.
+      await ui.renderAsync(createElement(KeptPanel, { parentShown: false }));
+      expect(counts.get('changes')!.shown).toBe(false);
+      await ui.renderAsync(createElement(KeptPanel, { parentShown: true }));
+      expect(counts.get('changes')!.shown).toBe(true);
+
+      // Separating and folding a section still unmounts the folded section body.
+      await contextMenu(tab('history'));
+      await run(t('ui.views.separate'));
+      await flush();
+      const toggle = section('history').querySelector<HTMLButtonElement>('.ui-panel-views-toggle')!;
+      await act(async () => toggle.click());
+      expect(section('history').querySelector('[data-body="history"]')).toBeNull();
     });
   });
 });

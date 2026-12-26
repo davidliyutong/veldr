@@ -40,11 +40,13 @@ import { commandWindow, isHtmlElement, useWindow, mainWindow } from '../window';
 // the kit's index loads may (renderer-layers.ts); it keeps drag.ts's
 // threshold, ghost, Escape and swallowed click.
 import {
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
   type ReactElement,
@@ -65,9 +67,11 @@ import {
   createPanelHeaderStore,
   PanelHeaderRows,
   PanelHeaderSlot,
+  PanelShownContext,
   panelHeaderItems,
   usePanelHeader,
   usePanelHeaderConfig,
+  usePanelShown,
   type PanelHeaderConfig,
   type PanelHeaderStore,
   type PanelTabsProps,
@@ -110,6 +114,10 @@ export interface PanelViewsProps<Id extends string = string> {
   className?: string;
   /** Each view's content box (the tab area's and every section's). */
   bodyClassName?: string;
+  /** Lazily keep visited tab views mounted (hidden/inert) across tab switches
+   * so returning to a tab preserves its DOM and scroll state. Folded stacked
+   * sections still unmount. */
+  keepMounted?: boolean;
 }
 
 /** Where the tab area stands in a panel's arrangement. */
@@ -505,6 +513,53 @@ function Sash({ onPointerDown, onReset }: { onPointerDown(e: ReactPointerEvent<H
 }
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ') || undefined;
+const EMPTY_IDS: readonly string[] = [];
+
+function PanelViewTabSlot({
+  id,
+  labelledBy,
+  className,
+  active,
+  shown,
+  store,
+  actionsSlot,
+  children,
+}: {
+  id: string;
+  labelledBy: string;
+  className?: string;
+  active: boolean;
+  shown: boolean;
+  store: PanelHeaderStore;
+  actionsSlot: HTMLElement | null;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (active || !el) return;
+    const focused = el.ownerDocument.activeElement;
+    if (focused && el.contains(focused) && isHtmlElement(focused)) focused.blur();
+  }, [active]);
+  return (
+    <div
+      ref={ref}
+      className={className}
+      role="tabpanel"
+      id={id}
+      aria-labelledby={labelledBy}
+      hidden={!active || undefined}
+      inert={!active || undefined}
+      aria-hidden={!active || undefined}
+    >
+      <PanelShownContext.Provider value={shown}>
+        <PanelHeaderSlot.Provider value={store}>
+          <PanelActionsSlot.Provider value={actionsSlot}>{children}</PanelActionsSlot.Provider>
+        </PanelHeaderSlot.Provider>
+      </PanelShownContext.Provider>
+    </div>
+  );
+}
 
 export function PanelViews<Id extends string>({
   id,
@@ -516,8 +571,11 @@ export function PanelViews<Id extends string>({
   header,
   className,
   bodyClassName,
+  keepMounted = false,
 }: PanelViewsProps<Id>): ReactElement {
   const document = useWindow()?.document;
+  const parentShown = usePanelShown();
+  const currentActionsSlot = useContext(PanelActionsSlot);
 
   // The views' ids, the same while they are (the array is made anew).
   const idsKey = views.map((v) => v.id).join('\u0000');
@@ -560,6 +618,18 @@ export function PanelViews<Id extends string>({
   const tabViews = views.filter((v) => !sections.includes(v.id));
   const shown = tabViews.find((v) => v.id === value) ?? tabViews[0];
   const folded = new Set(state.folded);
+
+  // Lazily retain visited tab views while keepMounted is enabled; views moved
+  // to a stacked section or removed from `views` drop out immediately.
+  const [visitedTabs, setVisitedTabs] = useState<readonly string[]>(() => (keepMounted && shown ? [shown.id] : EMPTY_IDS));
+  const effectiveVisited = useMemo(() => {
+    if (!keepMounted) return EMPTY_IDS;
+    const tabIds = new Set<string>(tabViews.map((v) => v.id));
+    const kept = visitedTabs.filter((vid) => tabIds.has(vid));
+    if (shown && !kept.includes(shown.id)) kept.push(shown.id);
+    return sameOrder(kept, visitedTabs) ? visitedTabs : kept;
+  }, [keepMounted, tabViews, visitedTabs, shown?.id]);
+  if (effectiveVisited !== visitedTabs) setVisitedTabs(effectiveVisited);
 
   // ---- changes ----
   const saveState = (s: ViewState) => writeOne(PANEL_VIEW_STATE_KEY, id, Object.keys(s.sizes).length || s.folded.length ? s : undefined);
@@ -754,17 +824,39 @@ export function PanelViews<Id extends string>({
       parts.push(
         <div key={TAB_AREA} className="ui-panel-views-block" data-view-block={TAB_AREA} style={grow}>
           {stacked && <TabAreaRows store={shownStore} tabs={tabs} />}
-          {shown && (
-            <div
-              key={shown.id}
-              className={cx('ui-panel-views-body', bodyClassName)}
-              role="tabpanel"
-              id={`${idBase}-panel-${shown.id}`}
-              aria-labelledby={`${idBase}-tab-${shown.id}`}
-            >
-              <PanelHeaderSlot.Provider value={shownStore!}>{shown.render()}</PanelHeaderSlot.Provider>
-            </div>
-          )}
+          {keepMounted
+            ? tabViews
+                .filter((v) => effectiveVisited.includes(v.id))
+                .map((v) => {
+                  const isActive = v.id === shown?.id;
+                  return (
+                    <PanelViewTabSlot
+                      key={v.id}
+                      id={`${idBase}-panel-${v.id}`}
+                      labelledBy={`${idBase}-tab-${v.id}`}
+                      className={cx('ui-panel-views-body', bodyClassName)}
+                      active={isActive}
+                      shown={isActive && parentShown}
+                      store={storeOf(v.id)}
+                      actionsSlot={isActive ? currentActionsSlot : null}
+                    >
+                      {v.render()}
+                    </PanelViewTabSlot>
+                  );
+                })
+            : shown && (
+                <div
+                  key={shown.id}
+                  className={cx('ui-panel-views-body', bodyClassName)}
+                  role="tabpanel"
+                  id={`${idBase}-panel-${shown.id}`}
+                  aria-labelledby={`${idBase}-tab-${shown.id}`}
+                >
+                  <PanelShownContext.Provider value={parentShown}>
+                    <PanelHeaderSlot.Provider value={shownStore!}>{shown.render()}</PanelHeaderSlot.Provider>
+                  </PanelShownContext.Provider>
+                </div>
+              )}
         </div>,
       );
       return;
@@ -795,9 +887,11 @@ export function PanelViews<Id extends string>({
           <>
             <SectionRows store={store} />
             <div className={cx('ui-panel-views-body', bodyClassName)} id={bodyId}>
-              <PanelHeaderSlot.Provider value={store}>
-                <PanelActionsSlot.Provider value={null}>{view.render()}</PanelActionsSlot.Provider>
-              </PanelHeaderSlot.Provider>
+              <PanelShownContext.Provider value={parentShown}>
+                <PanelHeaderSlot.Provider value={store}>
+                  <PanelActionsSlot.Provider value={null}>{view.render()}</PanelActionsSlot.Provider>
+                </PanelHeaderSlot.Provider>
+              </PanelShownContext.Provider>
             </div>
           </>
         )}

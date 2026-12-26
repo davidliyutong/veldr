@@ -56,6 +56,14 @@ export function disabledCommands(): string[] {
     .map((c) => c.id);
 }
 
+function setStyleProp(style: CSSStyleDeclaration, name: string, value: string | undefined) {
+  if (value === undefined) {
+    if (style.getPropertyValue(name) !== '') style.removeProperty(name);
+  } else if (style.getPropertyValue(name) !== value) {
+    style.setProperty(name, value);
+  }
+}
+
 /** Applies the desktop shell's integrated title bar attributes and CSS
  * geometry variables to :root (no-op on platforms with a native window
  * frame). Called before the first paint and whenever zoom
@@ -64,19 +72,19 @@ export function applyTitlebar(tb: DesktopTitlebar | undefined = host().window.ti
   if (typeof mainWindow()?.document === 'undefined') return;
   const root = mainWindow().document.documentElement;
   if (!tb) {
-    delete root.dataset.titlebar;
-    delete root.dataset.fullscreen;
-    root.style.removeProperty('--titlebar-inset-px');
-    root.style.removeProperty('--titlebar-min-h-px');
-    root.style.removeProperty('--titlebar-top-px');
-    root.style.removeProperty('--desktop-zoom');
+    if ('titlebar' in root.dataset) delete root.dataset.titlebar;
+    if ('fullscreen' in root.dataset) delete root.dataset.fullscreen;
+    setStyleProp(root.style, '--titlebar-inset-px', undefined);
+    setStyleProp(root.style, '--titlebar-min-h-px', undefined);
+    setStyleProp(root.style, '--titlebar-top-px', undefined);
+    setStyleProp(root.style, '--desktop-zoom', undefined);
     return;
   }
-  root.dataset.titlebar = tb.kind;
-  root.style.setProperty('--titlebar-inset-px', `${tb.inset}px`);
-  root.style.setProperty('--titlebar-min-h-px', `${tb.minHeight}px`);
-  root.style.setProperty('--titlebar-top-px', `${tb.topSpace}px`);
-  root.style.setProperty('--desktop-zoom', String(currentZoom() / 100));
+  if (root.dataset.titlebar !== tb.kind) root.dataset.titlebar = tb.kind;
+  setStyleProp(root.style, '--titlebar-inset-px', `${tb.inset}px`);
+  setStyleProp(root.style, '--titlebar-min-h-px', `${tb.minHeight}px`);
+  setStyleProp(root.style, '--titlebar-top-px', `${tb.topSpace}px`);
+  setStyleProp(root.style, '--desktop-zoom', String(currentZoom() / 100));
 }
 
 /** Runs the menu's commands and keeps its items' enabled states current;

@@ -2,7 +2,7 @@
 // graph (a click, or Enter), applied, popped or dropped from its row, or
 // all dropped at once; the empty space's menu stashes the changes.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Archive, ArrowUp, Check } from 'lucide-react';
 
 import type { MenuEntry } from '@workspace/ui/contextMenu';
@@ -13,15 +13,20 @@ import { copy, openGraph, stashDrop, stashDropAll, stashParams, stashPush } from
 import { runGit } from './state';
 import { panelMemory } from './memory';
 
-/** The stashes, read again when the refs moved (version); none when they
+/** The stashes, read again when the refs moved (version) while enabled; none when they
  * could not be read (an entry shown must be one the machine has). Those
  * last read are shown while the panel comes back (memory.ts). */
-export function useStashes(m: string, root: string, version: number): Stash[] {
+export function useStashes(m: string, root: string, version: number, enabled = true): Stash[] {
   const [stashes, setStashes] = useState<Stash[]>(() => panelMemory(m, root).stashes ?? []);
+  const loadedRef = useRef<string | undefined>(undefined);
   useEffect(() => {
+    if (!enabled) return;
+    const key = `${m}\0${root}\0${version}`;
+    if (loadedRef.current === key) return;
     const ac = new AbortController();
     const set = (s: Stash[]) => {
       if (ac.signal.aborted) return;
+      loadedRef.current = key;
       panelMemory(m, root).stashes = s;
       setStashes(s);
     };
@@ -32,7 +37,7 @@ export function useStashes(m: string, root: string, version: number): Stash[] {
     return () => {
       ac.abort();
     };
-  }, [m, root, version]);
+  }, [m, root, version, enabled]);
   return stashes;
 }
 

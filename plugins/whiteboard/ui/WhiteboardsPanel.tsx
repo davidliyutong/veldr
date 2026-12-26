@@ -85,7 +85,7 @@ export function WhiteboardsPanel() {
   const follows = usePanelScope(WHITEBOARD_PANEL);
   const m = follows.m;
   const machines = useStore((s) => s.machines);
-  const termMachines = useTerms((s) => s.machines);
+  const termLayouts = useTerms((s) => s.layouts);
   const boardsMap = useWhiteboards((s) => s.boards);
   const order = useWhiteboards((s) => s.order);
   const loaded = useWhiteboards((s) => s.loaded);
@@ -141,7 +141,7 @@ export function WhiteboardsPanel() {
 
   /** A binding as the user reads it: the workspace's name, after its machine's when not the panel's. */
   const wsLabel = (ref: WorkspaceRef): string => {
-    const ws = termMachines[ref.machine]?.layout?.workspaces.find((w) => w.id === ref.workspace);
+    const ws = termLayouts[ref.machine]?.workspaces.find((w) => w.id === ref.workspace);
     const name = ws?.name || ws?.cwd || ref.workspace;
     return ref.machine === m ? name : `${machines[ref.machine]?.label || ref.machine} / ${name}`;
   };

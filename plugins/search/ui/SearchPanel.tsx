@@ -47,6 +47,7 @@ import {
   IconButton,
   LoadingState,
   usePanelHeader,
+  usePanelShown,
   type ActionBarItem,
   type DisabledReason,
 } from '@workspace/ui';
@@ -60,6 +61,7 @@ export const DEBOUNCE_MS = 300;
 export const FILE_ACTIVITY_DEBOUNCE_MS = 500;
 
 export function SearchPanel() {
+  const shown = usePanelShown();
   // Warm lazy explorer/decorations services when Search mounts so file context
   // menus and file-activity staleness tracking work before FilesPanel opens.
   useEffect(() => {
@@ -98,14 +100,15 @@ export function SearchPanel() {
         if (useSearch.getState().query) setSearch({ query: '' });
       },
     },
-    !!m,
+    !!m && shown,
   );
 
-  // The query field has the keyboard when the panel shows.
+  // The query field has the keyboard when the panel shows (and when shown again).
   useEffect(() => {
+    if (!shown) return;
     input.current?.focus();
     input.current?.select();
-  }, []);
+  }, [shown]);
 
   const prevText = useRef({
     query: s.query,
@@ -120,17 +123,17 @@ export function SearchPanel() {
       include: s.include,
       exclude: s.exclude,
     };
-    if (!m || !dir) return;
+    if (!shown || !m || !dir) return;
     const timer = setTimeout(() => void runSearch(m, dir), s.query && typing ? DEBOUNCE_MS : 0);
     return () => clearTimeout(timer);
-  }, [m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.noIgnore, s.include, s.exclude]);
+  }, [shown, m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.noIgnore, s.include, s.exclude]);
 
   // Refresh shown results silently when files inside the searched folder change on disk.
   useEffect(() => {
-    if (!s.stale || s.busy || !s.query || !m || !dir) return;
+    if (!shown || !s.stale || s.busy || !s.query || !m || !dir) return;
     const timer = setTimeout(() => void runSearch(m, dir, true), FILE_ACTIVITY_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [s.stale, s.busy, s.query, m, dir]);
+  }, [shown, s.stale, s.busy, s.query, m, dir]);
 
   const result = s.result && s.result.m === m && (s.result.dir ?? s.result.data.dir) === dir ? s.result.data : undefined;
   const resultNoIgnore = s.result && s.result.m === m ? !!s.result.noIgnore : s.noIgnore;
