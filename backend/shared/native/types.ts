@@ -409,6 +409,22 @@ export interface NativeFusedRtcServer {
 // Authorized Point-to-Point Byte Splice (`net-splice`)
 // ---------------------------------------------------------------------------
 
+export interface NativeStreamReadStats {
+  readonly readCount: number;
+  readonly totalBytes: number;
+  readonly le256B: number;
+  readonly le4KB: number;
+  readonly le16KB: number;
+  readonly le64KB: number;
+  readonly gt64KB: number;
+  readonly wastedCapBytes: number;
+}
+
+export interface NativeUnixSpliceHandle {
+  readonly handle: number;
+  close(): void;
+}
+
 export interface NativeSpliceReport {
   readonly outcome: 'closed' | 'cancelled' | string;
   readonly reason?: string;
@@ -731,7 +747,16 @@ export interface NativeAddon {
   rtcCreatePeer(cfg: NativeRtcSessionConfig): Promise<NativeRtcPeer>;
   rtcStartFusedClient(rtcCfg: NativeRtcSessionConfig, clientOpts: NativeFusedClientOptions): Promise<NativeFusedRtcClient>;
   rtcStartFusedServer(rtcCfg: NativeRtcSessionConfig, serverOpts: NativeFusedServerOptions): Promise<NativeFusedRtcServer>;
-  spliceStreams(handleA: number, handleB: number, initialBToA?: Uint8Array | null, chunkSize?: number | null): NativeSpliceSession;
+  spliceStreams(
+    handleA: number,
+    handleB: number,
+    initialBToA?: Uint8Array | null,
+    chunkSize?: number | null,
+    halfCloseTimeoutMs?: number | null,
+  ): NativeSpliceSession;
+  unixConnectSpliceHandle?(path: string, timeoutMs?: number | null): Promise<NativeUnixSpliceHandle>;
+  streamReadStats?(): NativeStreamReadStats;
+  resetStreamReadStats?(): void;
 
   // machine-sys
   sysOpenNoLinks(path: string, flags: number, mode?: number | null): NativeOpenNoLinksResult;

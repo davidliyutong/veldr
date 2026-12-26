@@ -3,14 +3,15 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, posix } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { duplexPair, PassThrough } from 'node:stream';
 import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, MAX_INLINE, Op, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Conn as HCConn } from '#shared/proto/hc/index.ts';
 import { defineProtocol } from '#shared/proto/protocol.ts';
-import { closeStream } from '#shared/proto/yamux.ts';
+import { closeStream, pairDuplex } from '#shared/proto/yamux.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
@@ -20,6 +21,8 @@ import { Agent, AgentSession } from './agent.ts';
 import { defineMachine } from './feature.ts';
 import { housekeepOnce } from './housekeeping.ts';
 import { PENDING_DIR } from './pending.ts';
+import { pipeUnix } from './pipe.ts';
+import { FakeCore } from './testdata/fakehc.ts';
 import { rig, tempHome, until, type Rig } from './testing.ts';
 
 let r: Rig | undefined;
@@ -172,6 +175,59 @@ describe('file operations', () => {
       expect((await conn.reader.line(100)).toString()).toBe('inside');
     } finally {
       srv2.close();
+    }
+
+    // Missing socket inside run dir returns an error without leaking or hanging the agent.
+    await expect(r.session.request({ op: Op.DialUnix, path: 'missing.sock' })).rejects.toThrow(/missing\.sock/);
+    expect((await r.session.request({ op: Op.Hello })).ok).toBe(true);
+
+    // Bidirectional streaming + independent half-close + pre-read bytes past header.
+    const echoSock = join(r.dirs.run, 'echo.sock');
+    const srv3 = createServer({ allowHalfOpen: true }, (c) => {
+      const chunks: Buffer[] = [];
+      c.on('data', (d) => chunks.push(typeof d === 'string' ? Buffer.from(d) : d));
+      c.once('end', () => {
+        c.end(Buffer.concat([Buffer.from('got:'), Buffer.concat(chunks)]));
+      });
+    });
+    await new Promise<void>((res) => srv3.listen(echoSock, res));
+    try {
+      const { conn } = await r.session.open({ op: Op.DialUnix, path: 'echo.sock' }, { body: Buffer.from('preread-') });
+      conn.stream.end('tail');
+      const parts: Buffer[] = [];
+      for (let b = await conn.reader.chunk(); b; b = await conn.reader.chunk()) parts.push(b);
+      expect(Buffer.concat(parts).toString()).toBe('got:preread-tail');
+
+      // Fallback path when stream has no native splice handle (plain Duplex).
+      const [hubEnd, nodeEnd] = duplexPair();
+      const nodeReader = new Reader(nodeEnd);
+      const piped = pipeUnix({ stream: nodeEnd, reader: nodeReader }, echoSock);
+      const hubReader = new Reader(hubEnd);
+      expect(await readLine<Reply>(hubReader)).toEqual({ ok: true });
+      hubEnd.end('fallback-body');
+      const fbParts: Buffer[] = [];
+      for (let b = await hubReader.chunk(); b; b = await hubReader.chunk()) fbParts.push(b);
+      expect(Buffer.concat(fbParts).toString()).toBe('got:fallback-body');
+      await piped;
+    } finally {
+      srv3.close();
+    }
+
+    // End-to-end Op.HCAPI tunnel (pipeUnix native splice <-> FakeCore <-> hc/Conn HcFramer).
+    const core = new FakeCore();
+    await core.listen(join(r.dirs.run, 'hc.sock'));
+    try {
+      const { conn } = await r.session.open({ op: Op.HCAPI });
+      const { conn: hc, hello } = await HCConn.dial(pairDuplex(conn.reader.release(), conn.stream), AbortSignal.timeout(5000));
+      expect(hello.framed).toBe(true);
+      const ran = await hc.call<{ address: string }>('terminal.run', { argv: ['/bin/sh'], name: 'splice-test' });
+      expect(ran.address).toBe('t1');
+      const listed = await hc.call<{ terminals: Array<{ name?: string }> }>('terminal.list', {});
+      expect(listed.terminals.map((t) => t.name)).toEqual(['splice-test']);
+      hc.close();
+      await hc.done();
+    } finally {
+      core.close();
     }
   });
 });
