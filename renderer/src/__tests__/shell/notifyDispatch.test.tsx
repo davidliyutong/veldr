@@ -232,6 +232,7 @@ describe('unified notification dispatcher', () => {
     expect(allow()).toBeUndefined();
 
     WebNotice.permission = 'denied';
+    await ui.unmount();
     await ui.renderAsync(createElement(SettingsPage));
     expect(ui.host.textContent).toContain(t('settings.notifications.permission.denied'));
   });

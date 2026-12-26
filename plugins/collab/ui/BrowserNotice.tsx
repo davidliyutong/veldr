@@ -36,11 +36,11 @@ export function BrowserAgentNotice({ viewId }: { viewId: string }) {
   const session = useCollab((s) => (drive ? s.sessions.find((x) => x.sessionId === drive.sessionId) : undefined));
   const [busy, setBusy] = useState(false);
   // Drawn again when the drive is over.
-  const [, setTick] = useState(0);
-  const left = drive ? drive.at + DRIVE_MS - Date.now() : 0;
+  const [clock, setClock] = useState(0);
+  const left = drive ? drive.at + DRIVE_MS - Math.max(clock, Date.now()) : 0;
   useEffect(() => {
     if (left <= 0) return;
-    const timer = setTimeout(() => setTick((n) => n + 1), left + 50);
+    const timer = setTimeout(() => setClock(Date.now()), left + 50);
     return () => clearTimeout(timer);
   }, [drive?.at, left > 0]);
 

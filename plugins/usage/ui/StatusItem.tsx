@@ -177,9 +177,8 @@ export function UsageStatusItem() {
   useEffect(() => {
     if (open && usageActive() && costStale()) void fetchCost();
   }, [open, access]);
-  useMinuteClock(shown && !!snapshot);
+  const nowSec = useMinuteClock(shown && !!snapshot) / 1000;
   const agent = useFocusedAgent();
-  const nowSec = Date.now() / 1000;
   const top = statusBarSelection(snapshot, { agent, defaultProvider, windowMode, machineId, now: nowSec, cost });
   if (!top || !shown) return null;
   const label = formatStatusBarLabel(top.primary, top.secondary, windowMode, remaining);

@@ -16,21 +16,24 @@ import * as L from '../core/layout';
 import { isDetachedCommandAllowed, PluginOverlays, useViewsOf } from '../plugin-host/registry';
 import { terms, useTerms } from '../state/terms';
 import { useWindowUI, useStore } from '../state/store';
-import { portalTabs, syncPortal, useDetachedTabs, type PortalTab } from '../workbench/detachedWindow';
+import { portalById, syncPortal, useDetachedTabs, type PortalTab } from '../workbench/detachedWindow';
 
 const Palette = lazy(() => import('../components/Palette').then((m) => ({ default: m.Palette })));
 const Dialogs = lazy(() => import('../components/Dialogs').then((m) => ({ default: m.Dialogs })));
 
 export function DetachedTabs() {
-  useDetachedTabs((s) => s.records);
-  return portalTabs().map((p) => {
-    const content = (
-      <WindowContext.Provider value={p.target}>
-        <DetachedTab portal={p} />
-      </WindowContext.Provider>
-    );
-    return createPortal(content, p.root, p.winId);
-  });
+  const records = useDetachedTabs((s) => s.records);
+  return Object.keys(records)
+    .map((winId) => portalById(winId))
+    .filter((p): p is PortalTab => p !== undefined)
+    .map((p) => {
+      const content = (
+        <WindowContext.Provider value={p.target}>
+          <DetachedTab portal={p} />
+        </WindowContext.Provider>
+      );
+      return createPortal(content, p.root, p.winId);
+    });
 }
 
 function locate(layout: L.Layout | undefined, panes: string[]) {

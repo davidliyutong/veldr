@@ -130,7 +130,7 @@ export function NotificationHistoryList({ onDone }: { onDone?(): void }) {
   const list = useNotificationHistory();
   const undos = useUndoHistory();
   // The times say "2 min ago" and move on while it shows.
-  useSecondTick(true);
+  const now = useSecondTick(true);
   const take = (a: EntryAction) => {
     a.run?.();
     onDone?.();
@@ -158,7 +158,7 @@ export function NotificationHistoryList({ onDone }: { onDone?(): void }) {
           // An Undo's entry is drawn as one, whatever kind its toast was.
           const Icon = e.undo ? Undo2 : ICONS[e.kind];
           const a = actionOf(e, undos);
-          const meta = [since(e.left), howText(e), a?.reason].filter(Boolean).join(' · ');
+          const meta = [since(e.left, now), howText(e), a?.reason].filter(Boolean).join(' · ');
           return (
             <span className="ui-history-entry" data-kind={e.kind} data-how={e.how} data-history-entry={e.id}>
               <RowContent icon={<Icon aria-hidden />} title={e.text} meta={meta} />

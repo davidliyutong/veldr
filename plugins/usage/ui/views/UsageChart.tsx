@@ -8,6 +8,7 @@ import { KINDS, kindColor, shownProviders } from './shared';
 
 import { BarChart, tipPosition } from '@workspace/ui/Chart';
 import { useFloatSurface } from '@workspace/ui/overlay';
+import { useMinuteClock } from '@workspace/ui/scheduler';
 
 /** The cost or the tokens per day as bars (plain SVG): the cost in the
  * service's color, or, with `stacked`, in the services' colors; the tokens
@@ -25,11 +26,13 @@ export function DailyBars({
   metric?: Metric;
 }) {
   const isTokens = metric === 'tokens';
-  const todayKey = dayOf(new Date());
+  const now = useMinuteClock(true, 30_000);
+  const todayKey = dayOf(new Date(now));
   const [hoverIdx, setHoverIdx] = useState<number>();
 
   const chart = useMemo(() => {
-    const today = new Date();
+    const [year, month, day] = todayKey.split('-').map(Number);
+    const today = new Date(year, month - 1, day);
     const details = dailyDetails(rows, days, today);
     const providers = stacked ? shownProviders([], { rows } as CostReport) : [];
     type Layer = { key: string; color: string; values: number[] };

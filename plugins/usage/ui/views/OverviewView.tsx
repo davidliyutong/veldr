@@ -100,6 +100,7 @@ function AccountRow({
   showEmail?: boolean;
 }) {
   const remaining = useUsage((s) => s.remaining);
+  const thresholds = useSettings((s) => s.values['usage.thresholds']?.value);
   const merged = isMergedAccount(a);
   const w = tightestWindow(a, now);
   const usedPct = accountUsedPct(a, now, cost);
@@ -125,7 +126,7 @@ function AccountRow({
   return (
     <Tooltip content={merged ? mergedTooltip(a) : undefined}>
       <button
-        className={`usage-row level-${usedPct !== undefined ? levelPct(usedPct) : 'none'}`}
+        className={`usage-row level-${usedPct !== undefined ? levelPct(usedPct, thresholds) : 'none'}`}
         data-account={a.key}
         style={{ '--brand': providerColor(a.provider) } as React.CSSProperties}
         onClick={() => setView({ tab: a.provider })}

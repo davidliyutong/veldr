@@ -1484,6 +1484,7 @@ function HunkBar({
   moved,
   targetOf,
   actions,
+  version,
 }: {
   ed: { current: { editor: DiffEditor } | undefined };
   root: { current: HTMLDivElement | null };
@@ -1494,34 +1495,47 @@ function HunkBar({
   /** The diff's version: what changed under the cursor. */
   version: number;
 }) {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const f = () => setTick((n) => n + 1);
-    moved.add(f);
-    return () => void moved.delete(f);
-  }, [moved]);
-  const target = targetOf(side.current);
-  const c = ed.current;
-  const at = root.current;
-  if (!target || !c || !at) return null;
-  const e = target.side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
-  const vis = e.getScrolledVisiblePosition?.({ lineNumber: target.line, column: 1 });
-  const dom = e.getDomNode?.();
-  if (!vis || !dom) return null;
-  const box = dom.getBoundingClientRect();
-  const pane = at.getBoundingClientRect();
-  if (vis.top < 0 || vis.top + vis.height > box.height) return null;
+  const [bar, setBar] = useState<{ target: HunkTarget; top: number; right: number } | null>(null);
+  useLayoutEffect(() => {
+    const update = () => {
+      const target = targetOf(side.current);
+      const c = ed.current;
+      const at = root.current;
+      if (!target || !c || !at) {
+        setBar(null);
+        return;
+      }
+      const e = target.side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
+      const vis = e.getScrolledVisiblePosition?.({ lineNumber: target.line, column: 1 });
+      const dom = e.getDomNode?.();
+      if (!vis || !dom) {
+        setBar(null);
+        return;
+      }
+      const box = dom.getBoundingClientRect();
+      const pane = at.getBoundingClientRect();
+      if (vis.top < 0 || vis.top + vis.height > box.height) {
+        setBar(null);
+        return;
+      }
+      setBar({ target, top: box.top - pane.top + vis.top, right: Math.max(0, pane.right - box.right) + 16 });
+    };
+    update();
+    moved.add(update);
+    return () => void moved.delete(update);
+  }, [ed, root, side, moved, targetOf, version]);
+  if (!bar) return null;
   return (
     <div
       className="git-hunk-bar"
       role="toolbar"
       aria-label={t('git.diff.hunk')}
       data-hunk-bar=""
-      style={{ top: box.top - pane.top + vis.top, right: Math.max(0, pane.right - box.right) + 16 }}
+      style={{ top: bar.top, right: bar.right }}
       // The editor keeps the keyboard and its selection.
       onMouseDown={(ev) => ev.preventDefault()}
     >
-      {actions(target).map((a) => (
+      {actions(bar.target).map((a) => (
         <button key={a.id} type="button" className={a.id === 'discard' ? 'sm danger' : 'sm'} data-hunk={a.id} onClick={a.run}>
           {a.label}
         </button>

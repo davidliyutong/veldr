@@ -40,12 +40,14 @@ export function localOverridesChanged(): void {
 export const onLocalOverridesChanged = (fn: () => void): (() => void) => useOverrides.subscribe(fn);
 
 /** The status bar items hidden in this browser whose setting shows them. */
-function statusOverrides(): LocalOverride[] {
-  const hidden = useStore.getState().hiddenStatusWidgets;
+function statusOverrides(
+  hidden: readonly string[] = useStore.getState().hiddenStatusWidgets,
+  plugins: readonly { readonly statusItems?: readonly { readonly id: string; readonly setting?: string }[] }[] = usePluginList.getState()
+    .list,
+): LocalOverride[] {
   if (!hidden.length) return [];
-  return usePluginList
-    .getState()
-    .list.flatMap((p) => p.statusItems ?? [])
+  return plugins
+    .flatMap((p) => p.statusItems ?? [])
     .flatMap((w) =>
       w.setting && hidden.includes(w.id)
         ? [{ key: w.setting, value: () => false, reset: () => useStore.getState().setStatusWidgetVisible(w.id, true) }]
@@ -57,8 +59,16 @@ const same = (a: SettingValue, b: SettingValue | undefined) => JSON.stringify(a)
 
 /** This browser's value of setting key and how to drop it, while it
  * differs from current (the setting's value where it applies). */
-export function localOverride(key: string, current: SettingValue | undefined): { value: SettingValue; reset(): void } | undefined {
-  for (const o of [...useOverrides.getState().list, ...statusOverrides()]) {
+export function localOverride(
+  key: string,
+  current: SettingValue | undefined,
+  overrides: readonly LocalOverride[] = useOverrides.getState().list,
+  hidden: readonly string[] = useStore.getState().hiddenStatusWidgets,
+  plugins: readonly { readonly statusItems?: readonly { readonly id: string; readonly setting?: string }[] }[] = usePluginList.getState()
+    .list,
+  _rev?: number,
+): { value: SettingValue; reset(): void } | undefined {
+  for (const o of [...overrides, ...statusOverrides(hidden, plugins)]) {
     if (o.key !== key) continue;
     const v = o.value();
     if (v !== undefined && !same(v, current)) return { value: v, reset: o.reset };
@@ -68,8 +78,9 @@ export function localOverride(key: string, current: SettingValue | undefined): {
 
 /** localOverride, kept current. */
 export function useLocalOverride(key: string, current: SettingValue | undefined) {
-  useOverrides((s) => s.rev);
-  useStore((s) => s.hiddenStatusWidgets);
-  usePluginList((s) => s.list);
-  return localOverride(key, current);
+  const rev = useOverrides((s) => s.rev);
+  const list = useOverrides((s) => s.list);
+  const hidden = useStore((s) => s.hiddenStatusWidgets);
+  const plugins = usePluginList((s) => s.list);
+  return localOverride(key, current, list, hidden, plugins, rev);
 }

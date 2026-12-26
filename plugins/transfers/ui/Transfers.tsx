@@ -134,9 +134,9 @@ function Row({ x }: { x: Transfer }) {
 function Actions({ x }: { x: Transfer }) {
   const known = useStore((s) => !!s.machines[x.m]);
   // Re-evaluate resumability if the target machine was removed or replaced.
-  useFileGeneration(x.m);
+  const fileGen = useFileGeneration(x.m);
   const path = x.status === 'done' ? x.path : undefined;
-  const resumable = x.status === 'failed' && canResumeUpload(x.id);
+  const resumable = x.status === 'failed' && canResumeUpload(x.id, fileGen);
   const explorer = !!serviceRegistry.peek(FileOpenerService);
   return (
     <>

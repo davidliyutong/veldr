@@ -103,11 +103,12 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   const machine = useStore((s) => s.machines[m]?.label ?? m);
   // The terminal's record, for its title, agent and folder.
   const record = useTerms((s) => (L.isTerminalLeaf(leaf) ? s.machines[m]?.terminals[pane] : undefined));
-  useActivePlugins();
+  const activePlugins = useActivePlugins(m);
   const adapted = leafView(leaf);
+  const activePlugin = adapted ? activePlugins.find((p) => p.id === adapted.plugin) : undefined;
   // A plugin's pane's title follows its plugin's state too (a chat renamed).
-  useViewsOf(() => (adapted ? paneTitle(m, leaf, pane) : ''));
-  const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : paneTitle(m, leaf, pane);
+  const adaptedTitle = useViewsOf(() => (adapted ? paneTitle(m, leaf, pane) : ''));
+  const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : adapted ? adaptedTitle : paneTitle(m, leaf, pane);
   // What a plugin pane's body says here: its state beside the title, its
   // actions before the pane's own (ui/PaneHeaderSlot.tsx).
   const content = usePaneHeaderContent(usePaneHeaderStore(adapted || L.isPreviewLeaf(leaf) ? paneHeaderKey(m, pane) : undefined));
@@ -122,7 +123,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
       : [...content.status, <PaneZoomLevel key="zoom" percent={zoomPercent} onReset={() => void resetPaneZoom(paneEl())} />];
   const onRename = L.isTerminalLeaf(leaf)
     ? () => startPaneRename(m, pane)
-    : adapted
+    : adapted && activePlugin
       ? (() => {
           const { def, on } = paneView(adapted.plugin, adapted.kind, m);
           return on && def?.startRename ? () => def.startRename!(m, adapted) : undefined;
@@ -140,7 +141,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   }, []);
   // A panel shown as this pane draws the panel's header (panelHeader.tsx),
   // with the pane's menu, Move to Sidebar and Close in it.
-  const panel = adapted && paneView(adapted.plugin, adapted.kind, m).on ? panelOfView(adapted) : undefined;
+  const panel = adapted && activePlugin && paneView(adapted.plugin, adapted.kind, m).on ? panelOfView(adapted) : undefined;
   const place = useMemo<PanelPanePlace | undefined>(
     () =>
       panel && adapted

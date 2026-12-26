@@ -33,6 +33,9 @@ const portals = new Map<string, PortalTab>();
 export function portalTabs() {
   return [...portals.values()];
 }
+export function portalById(winId: string): PortalTab | undefined {
+  return portals.get(winId);
+}
 export function portalFor(target: Window = commandWindow()) {
   return portalTabs().find((p) => p.target === target);
 }

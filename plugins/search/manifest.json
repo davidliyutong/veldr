@@ -12,7 +12,6 @@
     "ui": "ui/package.ts"
   },
   "order": 28,
-  "build": true,
   "ui": "lazy",
   "hub": {
     "host": "extension",

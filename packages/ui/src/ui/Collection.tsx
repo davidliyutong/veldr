@@ -92,7 +92,7 @@ import {
 } from './collectionRows';
 import { IconButton, IconButtonSize } from './IconButton';
 import { List as ListContainer, type ListContainerProps } from './ListRow';
-import { clearCut, cutObjects, cutRefs, isCut, startObjectDrag, useCut } from './objectTransfer';
+import { clearCut, cutObjects, isCut, startObjectDrag, useCut } from './objectTransfer';
 import { showToast } from './toast';
 import { SelectionBar } from './SelectionBar';
 import {
@@ -501,7 +501,7 @@ function View<T>(p: ViewProps<T>): ReactElement {
   // Rows that stand for objects are dragged and cut as them: the row, or
   // the selection it is part of (checked rows, in the selection mode).
   const objects = !!p.refOf && p.dragRows !== false;
-  useCut();
+  const cut = useCut();
   const objectKeys = (key: string): string[] => (multiple && canPick(key) ? targetsOf(sel.state, key, keys) : [key]);
   const dragRefs = objects && pointerDrags() ? (key: string) => targetsFor(objectKeys(key)).refs : undefined;
 
@@ -592,7 +592,7 @@ function View<T>(p: ViewProps<T>): ReactElement {
     }
     if (ev.key === 'Escape' && plain && !ev.shiftKey) {
       // What was cut from here first.
-      if (objects && cutRefs() && rows.some((row) => !row.loading && isCut(p.refOf!(row.item)))) {
+      if (objects && cut?.length && rows.some((row) => !row.loading && isCut(p.refOf!(row.item), cut))) {
         clearCut();
         return consume();
       }
@@ -851,7 +851,7 @@ function View<T>(p: ViewProps<T>): ReactElement {
         menu={hasRowMenu ? (at) => openRowMenu(row.key, at) : undefined}
         onClick={(ev) => rowClick(ev, row.key)}
         drag={dragRefs && (() => dragRefs(row.key))}
-        cut={objects && isCut(p.refOf!(row.item))}
+        cut={objects && !!cut?.length && isCut(p.refOf!(row.item), cut)}
       >
         {/* A row's own icon buttons are the inline size (IconButton.tsx). */}
         <IconButtonSize.Provider value="sm">{p.cells(row, state, { check, trailing: trailingFor(row, state) })}</IconButtonSize.Provider>

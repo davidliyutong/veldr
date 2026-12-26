@@ -570,7 +570,7 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
 
 /** Whether a failed upload still has an in-memory source handle for the same
  * machine target(s) and can be resumed. */
-export function canResumeUpload(id: string): boolean {
+export function canResumeUpload(id: string, _generation?: number): boolean {
   const owner = resumable.get(id);
   if (!owner) return false;
   if (!targetMatches(owner.resume.target)) {

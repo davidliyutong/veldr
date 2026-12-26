@@ -93,7 +93,7 @@ function WindowRow({ account, w, grouped, now }: { account: UsageAccount; w: Usa
   const remaining = useUsage((s) => s.remaining);
   const cost = useUsage((s) => s.cost);
   const spend = windowSpend(cost, account, w, now);
-  useSettings((s) => s.values['usage.thresholds']);
+  const thresholds = useSettings((s) => s.values['usage.thresholds']?.value);
   const shown = clampShown(w.usedPct, remaining);
   const ahead = w.pace ? Math.round(w.usedPct - w.pace.expectedPct) : 0;
   // Past its reset the numbers are of the period before: said so, not
@@ -108,7 +108,7 @@ function WindowRow({ account, w, grouped, now }: { account: UsageAccount; w: Usa
           : '',
       ].filter(Boolean);
   return (
-    <div className={`usage-window level-${past ? 'past' : level(w)}`} data-window={w.kind}>
+    <div className={`usage-window level-${past ? 'past' : level(w, thresholds)}`} data-window={w.kind}>
       <div className="usage-window-head">
         <span className="usage-window-name ellipsis">
           {cycleWindowLabel(w, grouped)}{' '}
@@ -165,7 +165,7 @@ export function AccountCard({
   const snapMachines = useUsage((s) => s.snapshot?.machines);
   const remaining = useUsage((s) => s.remaining);
   const incident = useUsage((s) => s.snapshot?.status[a.provider]);
-  useSettings((s) => s.values['usage.thresholds']);
+  const thresholds = useSettings((s) => s.values['usage.thresholds']?.value);
   const labelOf = (m: string) => machines[m]?.label ?? m;
   const isDisabled = (m: string) => {
     const st = machines[m];
@@ -182,7 +182,7 @@ export function AccountCard({
   const disabledIssueMachines = [...new Set((a.issues ?? []).filter((i) => isDisabled(i.machine)).map((i) => i.machine))];
   const headlineUsed = accountUsedPct(a, now, cost);
   const headlineShown = headlineUsed !== undefined ? clampShown(headlineUsed, remaining) : undefined;
-  const headlineLevel = headlineUsed !== undefined ? levelPct(headlineUsed) : 'none';
+  const headlineLevel = headlineUsed !== undefined ? levelPct(headlineUsed, thresholds) : 'none';
   const balanceAvail = headlineUsed === undefined ? estimateAccountValue(a, now, { cost }).availableUsd : undefined;
   const accountLabel = a.email || (a.home ? `${providerName(a.provider)} (${a.home})` : providerName(a.provider));
   const staleReason = accountStaleReason(a, now);
