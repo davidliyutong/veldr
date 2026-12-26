@@ -403,7 +403,7 @@ describe('byte-capped parseCache & highlightCache', () => {
 });
 
 describe('async cold large Code rendering & abort-on-unmount', () => {
-  it('renders plain <code class="md-code-plain"> synchronously with 0 CLS, highlights asynchronously, and aborts on unmount', async () => {
+  it('renders plain <code data-plain> synchronously with 0 CLS, highlights asynchronously, and aborts on unmount', async () => {
     // Ensure the TypeScript line tokenizer is already loaded so sync path WOULD run if not gated.
     await act(async () => {
       ui.draw(createElement(Code, { text: 'const warm = 1;', lang: 'typescript' }));
@@ -433,27 +433,41 @@ describe('async cold large Code rendering & abort-on-unmount', () => {
     act(() => {
       ui.draw(createElement(Code, { text: largeCode, lang: 'typescript' }));
     });
-    expect(ui.host.querySelector('pre code.md-code-plain')?.textContent).toBe(largeCode);
+    expect(ui.host.querySelector('pre code[data-plain]')?.textContent).toBe(largeCode);
     expect(ui.host.querySelector('pre code span.syn-keyword')).toBeNull();
     expect(highlightCached(largeCode, 'typescript')).toBeUndefined();
 
+    const nextMacrotask = () =>
+      new Promise<void>((resolve) => {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          ch.port1.close();
+          ch.port2.close();
+          resolve();
+        };
+        ch.port2.postMessage(null);
+      });
+
     // Slice queue drains asynchronously and commits highlighted spans via startTransition.
-    for (let i = 0; i < 20 && !highlightCached(largeCode, 'typescript'); i++) {
+    for (let i = 0; i < 60 && !highlightCached(largeCode, 'typescript'); i++) {
       await act(async () => {
-        await new Promise((r) => setTimeout(r, 5));
+        await nextMacrotask();
       });
     }
+    await act(async () => {
+      await nextMacrotask();
+    });
     expect(ui.host.querySelector('pre code span.syn-keyword')).not.toBeNull();
-    expect(ui.host.querySelector('code.md-code-plain')).toBeNull();
+    expect(ui.host.querySelector('code[data-plain]')).toBeNull();
     expect(ui.host.querySelector('pre code')?.textContent).toBe(largeCode);
     expect(highlightCached(largeCode, 'typescript')).toBeDefined();
 
-    // 2. Remounting the now-cached large block hits highlightCache synchronously on frame 1 (no .md-code-plain).
+    // 2. Remounting the now-cached large block hits highlightCache synchronously on frame 1 (no data-plain).
     await ui.unmount();
     act(() => {
       ui.draw(createElement(Code, { text: largeCode, lang: 'typescript' }));
     });
-    expect(ui.host.querySelector('code.md-code-plain')).toBeNull();
+    expect(ui.host.querySelector('code[data-plain]')).toBeNull();
     expect(ui.host.querySelector('pre code span.syn-keyword')).not.toBeNull();
 
     // 3. Unmounting a fresh cold large block immediately aborts its queued slice job (never populates highlightCache).
@@ -465,9 +479,9 @@ describe('async cold large Code rendering & abort-on-unmount', () => {
     act(() => {
       ui.draw(createElement(Code, { text: abortedCode, lang: 'typescript' }));
     });
-    expect(ui.host.querySelector('pre code.md-code-plain')?.textContent).toBe(abortedCode);
+    expect(ui.host.querySelector('pre code[data-plain]')?.textContent).toBe(abortedCode);
     await ui.unmount();
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 5; i++) await nextMacrotask();
     expect(highlightCached(abortedCode, 'typescript')).toBeUndefined();
   });
 });

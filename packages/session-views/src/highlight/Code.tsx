@@ -167,7 +167,7 @@ export const Code = memo(function Code({
           <Pieces lines={lines} />
         </code>
       ) : (
-        <code className={plainLarge ? 'md-code-plain' : undefined}>{text}</code>
+        <code data-plain={plainLarge ? '' : undefined}>{text}</code>
       )}
     </pre>
   );
