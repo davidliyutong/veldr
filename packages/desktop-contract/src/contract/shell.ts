@@ -32,6 +32,7 @@ export interface DesktopWindows {
   openTab?: CallMethod<'windows.openTab'>;
   dock: CallMethod<'windows.dock'>;
   isOverMain(screenX: number, screenY: number): Promise<EndpointResult<'windows.isOverMain'>>;
+  ready?: SendMethod<'windows.ready'>;
   onPresence?: EventMethod<'presence.state'>;
 }
 

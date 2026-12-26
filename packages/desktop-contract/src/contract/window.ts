@@ -291,6 +291,14 @@ export const WINDOW_ENDPOINTS = {
     result: booleanSchema,
     fallback: false,
   },
+  'windows.ready': {
+    name: 'windows.ready',
+    channel: 'desktop:window-ready',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: voidSchema,
+  },
 
   // Desktop human presence (window focus, sub-view input, OS lock/idle)
   'presence.state': {

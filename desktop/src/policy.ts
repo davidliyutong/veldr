@@ -153,8 +153,18 @@ export function appWindowPreferences(preload: string, partition: string = APP_PA
 // The main window may play notification sounds before the first click
 // (after a restart, for example); other windows keep the default policy.
 // Native WebContentsView replaces <webview>, so webviewTag stays disabled.
+// Keep backgroundThrottling off so detached portal windows sharing this
+// renderer process stay smooth when the main window is occluded or minimized.
+// Production UI forbids iframes (windowRules.mjs), so the main window keeps
+// nodeIntegrationInSubFrames off while program and VS Code views keep frames.cjs
+// in subframes via appWindowPreferences / vscodeViewPreferences.
 export function mainWindowPreferences(preload: string, partition: string = APP_PARTITION) {
-  return { ...appWindowPreferences(preload, partition), autoplayPolicy: 'no-user-gesture-required' as const };
+  return {
+    ...appWindowPreferences(preload, partition),
+    nodeIntegrationInSubFrames: false,
+    backgroundThrottling: false,
+    autoplayPolicy: 'no-user-gesture-required' as const,
+  };
 }
 
 /** The default session partition of browser views; its cookies, storage and

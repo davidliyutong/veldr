@@ -12,7 +12,8 @@ import {
 import { LOCAL_ONLY, MAC_ONLY, MAIN_ONLY, booleanSchema, voidSchema } from '@workspace/desktop-contract/contract/schema';
 import { channels } from './bridge';
 import { answers, exposed, invoked, onDisk, receive, sent } from './fakeElectron';
-import { desktopShellFor } from './preload';
+import { desktopShellFor, initPreload } from './preload';
+import { APP_ORIGIN } from './origin';
 
 const shell = exposed.desktopShell as DesktopShell;
 const common = [
@@ -812,7 +813,28 @@ test('the opener routes commands and close replies to one child and forgets an a
     assert.deepEqual(sent, [{ channel: channels.closeAnswer, value: 'stay', extra: [{ id: 'detached:abc', request: 'once' }] }]);
     await child.windows!.dock();
     assert.deepEqual(invoked, [{ channel: channels.windowDock, args: [undefined, { id: 'detached:abc', request: undefined }] }]);
+    sent.length = 0;
+    shell.windows!.ready!();
+    child.windows!.ready!();
+    assert.deepEqual(sent, [
+      { channel: channels.windowReady, value: undefined },
+      { channel: channels.windowReady, value: undefined, extra: [{ id: 'detached:abc', request: undefined }] },
+    ]);
   } finally {
     for (const off of offs) off();
+  }
+});
+
+test('initPreload skips inherited about:blank auxiliary popups without exposing bridges', () => {
+  const prevChannels = exposed.desktopChannels;
+  const prevShell = exposed.desktopShell;
+  delete exposed.desktopChannels;
+  delete exposed.desktopShell;
+  try {
+    assert.equal(initPreload({ origin: APP_ORIGIN, pathname: 'blank' }, true), false);
+    assert.deepEqual(Object.keys(exposed), []);
+  } finally {
+    exposed.desktopChannels = prevChannels;
+    exposed.desktopShell = prevShell;
   }
 });

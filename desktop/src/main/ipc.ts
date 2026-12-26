@@ -133,6 +133,15 @@ export function registerMainIpc(
     return pointInBounds(x, y, state.mainWindow.getBounds());
   });
 
+  ipc.on('windows.ready', (ctx) => {
+    if (ctx.detached) {
+      ctx.detached.revealPage?.();
+      return;
+    }
+    const entry = owner(ctx);
+    if (entry?.kind === 'main') entry.revealPage?.();
+  });
+
   ipc.on('presence.query', (ctx) => {
     const snap = state.presence?.snapshot() ?? { idleMs: 0, focused: false, screenLocked: false };
     (ctx.sender as WebContents).send(channels.presenceState, snap);

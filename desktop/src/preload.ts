@@ -212,6 +212,10 @@ function bridgeFor(id?: string) {
       async isOverMain(screenX: number, screenY: number) {
         return await invokeValidated('windows.isOverMain', { x: screenX, y: screenY });
       },
+      ready() {
+        if (id) ipcRenderer.send(HOST_ENDPOINTS['windows.ready'].channel, undefined, ...target());
+        else ipcRenderer.send(HOST_ENDPOINTS['windows.ready'].channel);
+      },
       onPresence(fn: (state: EndpointParams<'presence.state'>) => void) {
         const off = listenEndpoint('presence.state', fn);
         ipcRenderer.send(HOST_ENDPOINTS['presence.query'].channel);
@@ -381,7 +385,7 @@ export function desktopShellFor(
       pathForFile: mode === 'local' ? shared.pathForFile : () => '',
       onCloseRequest: shared.onCloseRequest,
       answerClose: shared.answerClose,
-      windows: { dock: shared.windows.dock, isOverMain: shared.windows.isOverMain },
+      windows: { dock: shared.windows.dock, isOverMain: shared.windows.isOverMain, ready: shared.windows.ready },
       browser: shared.browser,
       profiles: shared.profilesDetached,
       vscode: shared.vscode,
@@ -450,17 +454,31 @@ export function desktopShellFor(
   };
 }
 
-// The shell's bridge is the app window's top frame's (exact APP_ORIGIN or a
-// remote hub origin `https://<hubId>.hub.<slug>.localhost`), never its
-// subframes' or isolated VS Code views'.
-const isLocalApp = self.origin === APP_ORIGIN;
-const isRemoteApp = !isLocalApp && isRemoteHubOrigin(self.origin);
-if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && (isLocalApp || isRemoteApp) && window.top === window) {
+/** Wires the frame channels and top-level desktopShell bridge.
+ * Inherited `about:blank` auxiliary popups (detached tab portals) return early
+ * so preload does not needlessly initialize channels or desktopShell; the opener
+ * routes their IPC through `desktopShell.windows.auxiliary(token)`. */
+export function initPreload(
+  where: { origin: string; pathname: string } = { origin: self.origin, pathname: location.pathname },
+  isTop: boolean = window.top === window,
+): boolean {
+  if (where.pathname === 'blank') return false;
+  const isLocalApp = where.origin === APP_ORIGIN;
+  const isRemoteApp = !isLocalApp && isRemoteHubOrigin(where.origin);
+  if (!setUpFrame(where) || !(isLocalApp || isRemoteApp) || !isTop) return false;
   ipcRenderer.on(HOST_ENDPOINTS['extensions.port'].channel, (event: IpcRendererEvent, ticket: unknown) => {
     const result = decodeEndpointParams('extensions.port', ticket);
     if (!result.ok) return;
     const port = event.ports[0];
-    window.postMessage({ extensionPort: result.value }, self.origin, port ? [port] : []);
+    window.postMessage({ extensionPort: result.value }, where.origin, port ? [port] : []);
   });
   contextBridge.exposeInMainWorld('desktopShell', desktopShellFor(process.platform, false, undefined, isRemoteApp ? 'remote' : 'local'));
+  return true;
+}
+
+// The shell's bridge is the app window's top frame's (exact APP_ORIGIN or a
+// remote hub origin `https://<hubId>.hub.<slug>.localhost`), never its
+// subframes', isolated VS Code views', or inherited `about:blank` auxiliary popups.
+if (location.pathname !== 'blank') {
+  initPreload();
 }

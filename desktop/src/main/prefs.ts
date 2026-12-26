@@ -129,6 +129,7 @@ export function applyWindowButtons(state: MainState): void {
 /** Applies hub-driven shell settings (theme, zoom, UI font size, material, language). */
 export function applySettings(state: MainState, s: ShellSettings, rebuildMenu: () => void): void {
   nativeTheme.themeSource = s.theme;
+  state.theme = s.theme;
   state.zoomFactor = s.zoom;
   state.uiFontSize = s.uiFontSize;
   state.presence?.setMobilePolicy(s.mobileWhenDesktop);
@@ -140,9 +141,16 @@ export function applySettings(state: MainState, s: ShellSettings, rebuildMenu: (
     if (state.platform === 'darwin') state.adapters.browserVibrancy.setEnabled(!!drawnMaterial(state)?.vibrancy);
     for (const { win } of liveWindows(state)) applyMaterial(state, win);
   }
-  if (s.language === state.language) return;
-  state.language = s.language;
-  rebuildMenu();
+  const languageChanged = s.language !== state.language;
+  if (languageChanged) state.language = s.language;
+  state.startupState?.updateSettings({
+    theme: state.theme,
+    material: state.material,
+    zoom: state.zoomFactor,
+    uiFontSize: state.uiFontSize,
+    language: state.language,
+  });
+  if (languageChanged) rebuildMenu();
 }
 
 export function applyBindings(state: MainState, b: Binding[], rebuildMenu: () => void): void {

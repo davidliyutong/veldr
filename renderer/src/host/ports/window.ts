@@ -20,6 +20,8 @@ export interface WindowPort {
   dock(): Promise<boolean>;
   /** Reports whether screen coordinate (screenX, screenY) lies inside the main window. */
   isOverMain(screenX: number, screenY: number): Promise<boolean>;
+  /** Signals to the desktop shell that this window committed its first frame and is ready to reveal. */
+  signalReady(): void;
   /** Samples the desktop app's process usage, or undefined when unavailable. */
   metrics(): Promise<ProcessUsage[] | undefined>;
   /** Subscribes to OS/shell desktop presence updates (idle time, window/subview focus, screen lock). */

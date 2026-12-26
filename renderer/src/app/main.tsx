@@ -12,7 +12,7 @@ import { loadedVt } from '@workspace/terminal/vt/module';
 import { useStore } from '../state/store';
 import { initAppearance } from '../core/appearance';
 import { applyTitlebar } from '../shell/desktop';
-import { hostCaps } from '../host';
+import { host, hostCaps } from '../host';
 import { initUpdateCheck } from '../shell/update';
 import { initDebugHandle } from '../platform/debugHandle';
 import { followStandalonePage, matchStandaloneRoute } from '../platform/windowMode';
@@ -59,6 +59,21 @@ guardImeKeys();
 containSelections();
 const standalone = matchStandaloneRoute(location.pathname, location.search);
 
+let windowReadySignaled = false;
+function signalWindowReadyAfterPaint() {
+  if (windowReadySignaled) return;
+  windowReadySignaled = true;
+  const win = mainWindow();
+  const fire = () => host(win).window.signalReady();
+  if (typeof win?.requestAnimationFrame === 'function') {
+    win.requestAnimationFrame(() => {
+      win.requestAnimationFrame(fire);
+    });
+  } else {
+    fire();
+  }
+}
+
 if (standalone) {
   // Fetch settings and the standalone page chunk in parallel.
   const { settings } = startBootstrap({ preloadFont: standalone.route.preloadFont ?? false });
@@ -68,6 +83,7 @@ if (standalone) {
     root.render(
       <UiProvider>{Page && page ? <Page {...page.params} /> : <ErrorState>{t('app.secondaryUnavailable')}</ErrorState>}</UiProvider>,
     );
+    signalWindowReadyAfterPaint();
   });
   if (import.meta.hot) import.meta.hot.dispose(stop);
   initDesktopPresence({ unlockSound: false });
@@ -84,6 +100,7 @@ if (standalone) {
         <App />
       </UiProvider>,
     );
+    signalWindowReadyAfterPaint();
     // The page's Notification permission needs a user gesture (windows without the shell's notification port).
     if (!hostCaps().notifications) mainWindow().addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });

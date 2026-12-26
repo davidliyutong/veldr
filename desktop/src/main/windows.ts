@@ -12,6 +12,8 @@ import { quitsWithLastWindow } from '../platform';
 import { answered, unattended } from './unattended';
 import { mainWindowPreferences } from '../policy';
 import { applyScreenshotWindow, screenshotWindowOptions } from '../screenshotMode';
+import { detachedRevealGate, startupGate } from '../startup';
+import { MAIN_DEFAULT_HEIGHT, MAIN_DEFAULT_WIDTH, MAIN_MIN_HEIGHT, MAIN_MIN_WIDTH, resolveStartupBounds } from '../startupState';
 import { windowFrameOptions } from '../titlebar';
 import { DEFAULT_LOCAL_HUB_ID } from '../vscodeHost';
 import { syncMenuEnabled } from './menu';
@@ -22,6 +24,7 @@ import {
   MAIN_WINDOW_ID,
   advanceQuit,
   canShowHub,
+  captureMainWindowGeometry,
   windowHubSwitch,
   windowOriginFor,
   windowPartitionFor,
@@ -87,7 +90,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     if (win && !win.isDestroyed()) state.auxiliary.revoke(win.webContents);
     state.plugins?.emitMainHubSwitch(targetHubId);
     for (const entry of liveWindows(state)) if (entry.kind === 'detached') entry.win.destroy();
-    const bounds = win && !win.isDestroyed() ? win.getBounds() : undefined;
+    const bounds = win && !win.isDestroyed() ? win.getNormalBounds() : undefined;
     const maximized = win && !win.isDestroyed() && win.isMaximized();
 
     // Release ownership before reusing the id in a different partition.
@@ -123,20 +126,32 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     // Reopening on macOS can outlive the selected hub's pairing.
     if (state.mainHubId !== DEFAULT_LOCAL_HUB_ID && !ensureRemoteHubRouter(state, state.mainHubId)) state.mainHubId = DEFAULT_LOCAL_HUB_ID;
     const hubId = state.mainHubId;
+    let resolved = opts;
+    if (!resolved && !state.screenshotMode.enabled) {
+      const saved = state.startupState?.current();
+      if (saved?.bounds) {
+        const workArea = screen.getDisplayMatching(saved.bounds).workArea;
+        resolved = { bounds: resolveStartupBounds(saved.bounds, workArea), maximized: saved.maximized };
+      } else if (saved?.maximized) {
+        resolved = { maximized: true };
+      }
+    }
     const win = new BrowserWindow({
       ...defaults(NAME),
-      ...(!state.screenshotMode.enabled && { x: opts?.bounds?.x, y: opts?.bounds?.y }),
-      width: state.screenshotMode.enabled ? state.screenshotMode.width : (opts?.bounds?.width ?? 1440),
-      height: state.screenshotMode.enabled ? state.screenshotMode.height : (opts?.bounds?.height ?? 900),
-      minWidth: 800,
-      minHeight: 500,
+      ...(!state.screenshotMode.enabled && { x: resolved?.bounds?.x, y: resolved?.bounds?.y }),
+      width: state.screenshotMode.enabled ? state.screenshotMode.width : (resolved?.bounds?.width ?? MAIN_DEFAULT_WIDTH),
+      height: state.screenshotMode.enabled ? state.screenshotMode.height : (resolved?.bounds?.height ?? MAIN_DEFAULT_HEIGHT),
+      minWidth: MAIN_MIN_WIDTH,
+      minHeight: MAIN_MIN_HEIGHT,
       ...windowFrameOptions(state.platform, state.uiFontSize, state.zoomFactor),
       ...screenshotWindowOptions(state.screenshotMode, state.platform),
-      webPreferences: mainWindowPreferences(state.preloadPath, windowPartitionFor(hubId)),
+      webPreferences: {
+        ...mainWindowPreferences(state.preloadPath, windowPartitionFor(hubId)),
+        ...(state.zoomFactor !== 1 ? { zoomFactor: state.zoomFactor } : {}),
+      },
     });
     if (state.screenshotMode.enabled) applyScreenshotWindow(win, state.screenshotMode, state.platform);
-    else if (opts?.maximized) win.maximize();
-    register(win, hubId, `${windowOriginFor(state, hubId)}/`);
+    register(win, hubId, `${windowOriginFor(state, hubId)}/`, undefined, !state.screenshotMode.enabled && Boolean(resolved?.maximized));
   }
 
   function openDetachedTabWindow(req: OpenTabWindowOptions, hubId = state.mainHubId): string {
@@ -187,13 +202,12 @@ export function createWindowController(state: MainState, onFail: (error: unknown
           win.destroy();
         });
         register(win, hubId, undefined, token);
-        if (!state.screenshotMode.enabled) win.show();
       },
     });
     return token;
   }
 
-  function register(win: BrowserWindow, hubId: string, url?: string, key?: string): void {
+  function register(win: BrowserWindow, hubId: string, url?: string, key?: string, pendingMaximize = false): void {
     const id = key === undefined ? MAIN_WINDOW_ID : detachedWindowId(key);
     const name = key === undefined ? 'main window' : `detached window ${key}`;
     const previous = state.windows.get(id);
@@ -230,10 +244,38 @@ export function createWindowController(state: MainState, onFail: (error: unknown
         },
       });
     const shared = { id, hubId, win, disabledCommands: new Set<string>() };
-    const entry: TrackedWindow = key === undefined ? { ...shared, kind: 'main', guard: guard() } : { ...shared, kind: 'detached' };
+    let shouldMaximize = pendingMaximize;
+    const showWindow = () => {
+      if (!current() || state.reportingError || state.quitting) return;
+      if (entry.kind === 'detached' && state.screenshotMode.enabled) return;
+      if (entry.kind === 'main' && shouldMaximize) {
+        shouldMaximize = false;
+        win.maximize();
+      }
+      win.show();
+    };
+    const entry: TrackedWindow =
+      key === undefined ? { ...shared, kind: 'main', guard: guard(), showWindow } : { ...shared, kind: 'detached' };
     state.windows.set(id, entry);
     if (drawnMaterial(state)) applyMaterial(state, win);
     if (hubId !== DEFAULT_LOCAL_HUB_ID) state.remoteHubs?.attachWindow(id, hubId);
+
+    // Coordinate first-frame reveal: main windows wait for hub + windows.ready
+    // (with 2.5s safety fallback after ready-to-show and immediate fallback on
+    // did-fail-load); detached windows wait for windows.ready after stylesheet
+    // clone + rAF (with 300ms safety fallback after did-finish-load).
+    const mainGate =
+      entry.kind === 'main'
+        ? (state.bootGate ??
+          (() => {
+            const g = startupGate(showWindow);
+            g.hubReady();
+            return g;
+          })())
+        : undefined;
+    const detachedGate = entry.kind === 'detached' ? detachedRevealGate(showWindow) : undefined;
+    entry.revealPage = mainGate ? () => mainGate.pageReady() : () => detachedGate?.ready();
+    entry.cancelReveal = mainGate ? () => mainGate.abort() : () => detachedGate?.abort();
 
     const focus = (focused: boolean) => {
       if (!current()) return;
@@ -256,6 +298,10 @@ export function createWindowController(state: MainState, onFail: (error: unknown
         }
         return;
       }
+      if (!state.screenshotMode.enabled && state.startupState) {
+        const geom = captureMainWindowGeometry(win);
+        state.startupState.flush(geom?.bounds, geom?.maximized);
+      }
       if (!entry.guard.onClose(state.systemShutdown)) event.preventDefault();
     });
     contents.on('will-prevent-unload', (event) => {
@@ -273,6 +319,8 @@ export function createWindowController(state: MainState, onFail: (error: unknown
         message: `${name} failed to load (${description || errorCode})`,
         ...(validatedURL ? { detail: validatedURL } : {}),
       });
+      if (mainGate) mainGate.pageFailed();
+      else detachedGate?.ready();
     });
     contents.on('render-process-gone', (_ev, details) => {
       if (!current()) return;
@@ -297,9 +345,21 @@ export function createWindowController(state: MainState, onFail: (error: unknown
       syncMenuEnabled(state);
     });
     contents.on('did-finish-load', () => {
-      if (current()) applyZoom(state);
+      if (!current()) return;
+      applyZoom(state);
+      detachedGate?.armFallback();
     });
+    if (detachedGate && !contents.isLoading()) detachedGate.armFallback();
     if (entry.kind === 'main') {
+      const recordGeometry = () => {
+        if (!current() || state.screenshotMode.enabled || !state.startupState) return;
+        const geom = captureMainWindowGeometry(win);
+        if (geom) state.startupState.noteWindow(geom.bounds, geom.maximized);
+      };
+      win.on('resize', recordGeometry);
+      win.on('move', recordGeometry);
+      win.on('maximize', recordGeometry);
+      win.on('unmaximize', recordGeometry);
       contents.on('did-start-navigation', (details) => {
         if (current() && details.isMainFrame && !details.isSameDocument) {
           state.auxiliary.revoke(contents);
@@ -320,8 +380,8 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     }
     win.once('ready-to-show', () => {
       if (!current() || state.reportingError || state.quitting) return;
-      if (entry.kind === 'main' && state.bootGate) state.bootGate.windowReady();
-      else win.show();
+      if (mainGate) mainGate.windowReady();
+      else detachedGate?.armFallback();
     });
     win.once('closed', () => {
       if (!retireWindow(state, entry)) return;
