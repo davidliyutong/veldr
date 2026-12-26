@@ -76,6 +76,7 @@ export function TaskProgress({ task, action }: { task: Task; action?: ReactNode 
     isIndeterminate: indeterminate,
   });
   const detail = taskDetail(task);
+  const fill = Math.max(0, Math.min(100, task.percent ?? 0)) / 100;
   return (
     <div className="ui-task" data-task={task.id} data-state={task.state} data-indeterminate={indeterminate || undefined}>
       <div className="ui-task-head">
@@ -86,7 +87,7 @@ export function TaskProgress({ task, action }: { task: Task; action?: ReactNode 
         {action}
       </div>
       <div {...progressBarProps} className="ui-task-bar">
-        <div className="ui-task-fill" style={indeterminate ? undefined : { width: `${task.percent ?? 0}%` }} />
+        <div className="ui-task-fill" style={indeterminate ? undefined : { transform: `scaleX(${fill})` }} />
       </div>
       {(task.detail || detail) && (
         <div className="ui-task-detail" role={failed ? 'alert' : undefined}>

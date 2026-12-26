@@ -585,7 +585,7 @@ button.danger-text:not(:disabled) {
   padding: 0;
   min-height: 0;
   cursor: pointer;
-  transition: background 0.12s;
+  transition: background var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 .switch::after {
   content: '';
@@ -596,7 +596,7 @@ button.danger-text:not(:disabled) {
   height: calc(1.2rem - 4px);
   border-radius: 50%;
   background: var(--fg);
-  transition: transform 0.12s;
+  transition: transform var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 .switch[aria-checked='true'] {
   background: var(--accent);
@@ -610,8 +610,7 @@ button.danger-text:not(:disabled) {
     background: color-mix(in srgb, var(--fg) 30%, var(--line-2));
   }
   .switch[aria-checked='true']:hover {
-    background: var(--accent);
-    filter: brightness(1.08);
+    background: color-mix(in srgb, var(--accent) 88%, var(--on-accent));
   }
 }
 
@@ -727,13 +726,13 @@ button.danger-text:not(:disabled) {
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
-  animation: ui-tooltip-in var(--ds-motion-enter) ease-out both;
+  animation: ui-tooltip-in var(--ds-motion-enter) var(--ds-motion-easing-enter) both;
 }
 .ui-tooltip[data-instant] {
   animation: none;
 }
 .ui-tooltip[data-exiting] {
-  animation: ui-tooltip-out var(--ds-motion-exit) ease-in both;
+  animation: ui-tooltip-out var(--ds-motion-exit) var(--ds-motion-easing-exit) both;
 }
 @keyframes ui-tooltip-in {
   from {
@@ -779,17 +778,35 @@ button.danger-text:not(:disabled) {
    menus and lists measure themselves as they open. While it leaves, it
    takes no pointer. */
 [data-overlay][data-state='open'] {
-  animation: ui-overlay-in var(--ds-motion-enter) ease-out;
+  animation: ui-overlay-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 [data-overlay][data-state='closed'] {
-  animation: ui-overlay-out var(--ds-motion-exit) ease-in forwards;
+  animation: ui-overlay-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
   pointer-events: none;
 }
 [data-overlay][data-state='open'] > [data-overlay-box] {
-  animation: ui-overlay-box-in var(--ds-motion-enter) ease-out;
+  animation: ui-overlay-box-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 [data-overlay][data-state='closed'] > [data-overlay-box] {
-  animation: ui-overlay-box-out var(--ds-motion-exit) ease-in forwards;
+  animation: ui-overlay-box-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
+}
+[data-overlay][data-state='open'] > .ui-sheet[data-overlay-box] {
+  animation: ui-sheet-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
+}
+[data-overlay][data-state='closed'] > .ui-sheet[data-overlay-box] {
+  animation: ui-sheet-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
+}
+.ui-popover[data-overlay][data-state='open'] {
+  animation: ui-popover-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
+}
+.ui-popover[data-overlay][data-state='closed'] {
+  animation: ui-popover-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
+}
+.ui-popover[data-overlay][data-placement^='top'][data-state='open'] {
+  animation: ui-popover-top-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
+}
+.ui-popover[data-overlay][data-placement^='top'][data-state='closed'] {
+  animation: ui-popover-top-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
 }
 @keyframes ui-overlay-in {
   from {
@@ -803,12 +820,48 @@ button.danger-text:not(:disabled) {
 }
 @keyframes ui-overlay-box-in {
   from {
-    transform: scale(0.98);
+    transform: translateY(-4px) scale(0.98);
   }
 }
 @keyframes ui-overlay-box-out {
   to {
-    transform: scale(0.98);
+    transform: translateY(-4px) scale(0.98);
+  }
+}
+@keyframes ui-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+}
+@keyframes ui-sheet-out {
+  to {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+}
+@keyframes ui-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+@keyframes ui-popover-out {
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+@keyframes ui-popover-top-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@keyframes ui-popover-top-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px);
   }
 }
 
@@ -1272,10 +1325,10 @@ button.danger-text:not(:disabled) {
   box-shadow: 0 6px 18px var(--shadow);
 }
 .find-bar[data-state='open'] {
-  animation: ui-overlay-in var(--ds-motion-enter) ease-out;
+  animation: ui-overlay-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 .find-bar[data-state='closed'] {
-  animation: ui-overlay-out var(--ds-motion-exit) ease-in forwards;
+  animation: ui-overlay-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
   pointer-events: none;
 }
 .find-bar.inline {
@@ -1675,7 +1728,7 @@ button.danger-text:not(:disabled) {
 }
 .ui-request,
 .ui-toast {
-  animation: ui-notify-in var(--ds-motion-enter) ease-out;
+  animation: ui-notify-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 @keyframes ui-notify-in {
   from {
@@ -1686,7 +1739,7 @@ button.danger-text:not(:disabled) {
 /* A toast that leaves fades out over the exit's time (notifications.tsx
    keeps it that long; none with reduced motion), taking no pointer. */
 .ui-toast[data-state='closed'] {
-  animation: ui-notify-out var(--ds-motion-exit) ease-in forwards;
+  animation: ui-notify-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
   pointer-events: none;
 }
 @keyframes ui-notify-out {
@@ -2046,9 +2099,11 @@ button.danger-text:not(:disabled) {
   background: var(--bg-3);
 }
 .ui-task-fill {
+  width: 100%;
   height: 100%;
   background: var(--accent);
-  transition: width var(--ds-motion-enter) linear;
+  transform-origin: left;
+  transition: transform var(--ds-motion-enter) linear;
 }
 .ui-task[data-state='failed'] .ui-task-fill {
   background: var(--error);
@@ -2153,6 +2208,7 @@ button.danger-text:not(:disabled) {
   flex: 1;
   min-height: calc(var(--h-row) * var(--ui-reserve));
   overflow: auto;
+  contain: layout style;
 }
 /* Where Tab leaves the rows from: focusable, never seen. */
 .ui-collection-edge {
@@ -2279,7 +2335,7 @@ button.danger-text:not(:disabled) {
 .ui-tree-disclosure > .lucide {
   width: 100%;
   height: 100%;
-  transition: transform var(--ds-motion-enter) ease-out;
+  transition: transform var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 .ui-tree-disclosure[data-open] > .lucide {
   transform: rotate(90deg);

@@ -92,29 +92,30 @@
   position: absolute;
   top: 50%;
   left: 0;
-  width: 7px;
+  width: 12px;
   height: 2px;
   border-radius: var(--radius-xs);
   background: var(--fg-mute);
   opacity: 0.6;
-  transform: translateY(-50%);
+  transform-origin: left;
+  transform: translateY(-50%) scaleX(0.5833);
   transition:
-    width 0.12s,
-    opacity 0.12s;
+    transform var(--ds-motion-enter) var(--ds-motion-easing-enter),
+    opacity var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 .conv-minimap-mark[data-role='user']::before {
-  width: 12px;
   height: 3px;
   background: var(--accent);
   opacity: 0.9;
+  transform: translateY(-50%) scaleX(1);
 }
 .conv-minimap-mark:focus-visible::before {
-  width: 12px;
+  transform: translateY(-50%) scaleX(1);
   opacity: 1;
 }
 @media (hover: hover) {
   .conv-minimap-mark:hover::before {
-    width: 12px;
+    transform: translateY(-50%) scaleX(1);
     opacity: 1;
   }
 }

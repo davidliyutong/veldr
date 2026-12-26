@@ -54,6 +54,7 @@
   border-bottom: 1px solid var(--line);
   background: var(--ds-color-tab-bar);
   flex: none;
+  contain: layout style;
   -webkit-user-select: none;
   user-select: none;
 }
@@ -239,7 +240,7 @@
   white-space: nowrap;
   pointer-events: none;
   transform: translateX(-50%);
-  animation: tab-switcher-in 90ms ease-out;
+  animation: tab-switcher-in 90ms var(--ds-motion-easing-enter);
 }
 @keyframes tab-switcher-in {
   from {

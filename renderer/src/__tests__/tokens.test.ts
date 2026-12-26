@@ -53,6 +53,13 @@ describe('design tokens', () => {
     expect(sizePx('row', tokens.font.root)).toBe(tokens.size.row);
     expect(sizePx('row', 2 * tokens.font.root)).toBe(2 * tokens.size.row);
   });
+
+  it('defines enter and exit motion easing curves', () => {
+    expect(tokens.motion.enter).toBeGreaterThan(0);
+    expect(tokens.motion.exit).toBeGreaterThan(0);
+    expect(tokens.motion.easing.enter).toBe('cubic-bezier(0.2, 0, 0, 1)');
+    expect(tokens.motion.easing.exit).toBe('cubic-bezier(0.4, 0, 1, 1)');
+  });
 });
 
 function luminance(hex: string): number {

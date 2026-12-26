@@ -42,6 +42,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  contain: layout style;
 }
 /* The kit's states keep off its edges, as in a panel of the sidebar. */
 .dock-body .ui-error {

@@ -102,7 +102,7 @@ type Slot = { tip: Tip; phase: 'pending' | 'exiting'; timer: Timer } | { tip: Ti
 
 const hidden = { phase: 'hidden', instant: false } as const;
 type Tip = { open(immediate?: boolean): void; close(dispose?: boolean): void; render: (view: View) => void };
-const tips = windowLocal(() => {
+const tips = windowLocal((win) => {
   // One window, one hint. Replacing a trigger also cancels any delayed show.
   let slot: Slot | undefined;
   let cooldown: Timer | undefined;
@@ -137,7 +137,7 @@ const tips = windowLocal(() => {
         cooldown = setTimeout(() => {
           cooldown = undefined;
         }, TOOLTIP_TIMING.cooldown);
-        const ms = dispose ? 0 : exitDuration();
+        const ms = dispose ? 0 : exitDuration(win?.document);
         if (ms > 0) {
           replace({ tip: this, phase: 'exiting', timer: setTimeout(() => replace(), ms) });
           this.render({ phase: 'exiting', instant: false });
@@ -433,14 +433,20 @@ function Bubble({
     isOpen: true,
     onClose: () => tip.close(),
   });
-  // React Aria owns normal placement. Recheck it after a reposition and
-  // whenever a native view moves, including while the hint fades out.
+  const posStyle = overlayProps.style;
+  const posTop = posStyle?.top;
+  const posBottom = posStyle?.bottom;
+  const posLeft = posStyle?.left;
+  const posRight = posStyle?.right;
+  const posMaxHeight = posStyle?.maxHeight;
+  // React Aria owns normal placement. Recheck it when React Aria repositions
+  // or content changes, and keep the subscription alive while the hint fades out.
   useLayoutEffect(() => {
     const el = overlayRef.current;
     const trigger = triggerRef.current;
     if (!el || !trigger) return;
     return positionNativeHint(el, trigger);
-  });
+  }, [triggerRef, side, posTop, posBottom, posLeft, posRight, posMaxHeight, content, shortcut, command, disabledReason]);
   const { tooltipProps } = useTooltip({ id });
   // In the stack, so that it is drawn above the overlay its trigger is in
   // (a button of a dialog): the tooltip layer alone lies under dialogs. It

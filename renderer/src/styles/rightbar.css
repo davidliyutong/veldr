@@ -94,7 +94,7 @@
   box-shadow: 0 8px 24px var(--shadow);
   pointer-events: none;
   transform: translateY(-50%);
-  animation: panel-switcher-in 90ms ease-out;
+  animation: panel-switcher-in 90ms var(--ds-motion-easing-enter);
 }
 @keyframes panel-switcher-in {
   from {
@@ -164,6 +164,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  contain: layout style;
 }
 /* The kit's states in a panel (in the sidebar or a pane) keep off its edges. */
 :is(.panel-body, .panel-pane) .ui-error {

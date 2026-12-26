@@ -742,7 +742,7 @@ describe('monitor UI components', () => {
       ),
     );
     const bar = host.querySelector<HTMLElement>('.monitor-meter.small > i')!;
-    expect(bar.style.width).toBe('100%');
+    expect(bar.style.transform).toBe('scaleX(1)');
     expect(bar.style.background).toBe('var(--error)');
     // Only 1 full network sample (<2) -> omitted; 2 full diskIO samples -> rendered in MB/s with scale.
     const sparks = host.querySelectorAll('[data-rate-spark]');

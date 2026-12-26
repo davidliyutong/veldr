@@ -149,7 +149,7 @@ it('moves Stop into the deployment task and replaces upload progress on each ste
   expect(progress().textContent).toContain('Uploading the node…');
   expect(progress().textContent).toContain(t('ui.task.amount', { done: '3.0 MB', total: '12.0 MB' }));
   expect(progress().querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')).toBe('25');
-  expect(progress().querySelector<HTMLElement>('.ui-task-fill')!.style.width).toBe('25%');
+  expect(progress().querySelector<HTMLElement>('.ui-task-fill')!.style.transform).toBe('scaleX(0.25)');
   await show({ deploy: { step: 'install' } });
   expect(progress().dataset.indeterminate).toBe('true');
   expect(task()?.speed).toBeUndefined();

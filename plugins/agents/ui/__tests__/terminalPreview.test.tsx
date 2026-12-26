@@ -6,7 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../../../../renderer/src/app/desktopHosts';
 import { actions } from '../../../../renderer/src/actions';
 import { APP_SLUG } from '@workspace/client-core/brand';
-import { FRACTION_VAR, TerminalPreviewCurtain } from '@workspace/session-views/terminalPreview/TerminalPreviewCurtain';
+import {
+  FRACTION_VAR,
+  HEIGHT_VAR,
+  OFFSET_VAR,
+  TerminalPreviewCurtain,
+} from '@workspace/session-views/terminalPreview/TerminalPreviewCurtain';
 import { DragClass } from '../../../../renderer/src/workbench/drag';
 import { cyclePreview, PREVIEW_CYCLE_COMMAND } from '@workspace/session-views/terminalPreview/cycle';
 import { agentsPlugin } from '..';
@@ -503,6 +508,10 @@ describe('TerminalPreviewCurtain component behavior', () => {
     const handle = () => ui.host.querySelector<HTMLElement>('.tp-curtain .tp-handle');
     /** The fraction of the pane the curtain covers (FRACTION_VAR), on the layer. */
     const fraction = () => Number(ui.host.querySelector<HTMLElement>('.tp-layer')!.style.getPropertyValue(FRACTION_VAR));
+    /** The committed layout height fraction (HEIGHT_VAR), on the layer. */
+    const layoutHeight = () => Number(ui.host.querySelector<HTMLElement>('.tp-layer')!.style.getPropertyValue(HEIGHT_VAR));
+    /** The compositor translateY offset (OFFSET_VAR), on the layer. */
+    const offsetY = () => ui.host.querySelector<HTMLElement>('.tp-layer')!.style.getPropertyValue(OFFSET_VAR);
     /** Something to take hold of: the pill shown, or the open curtain's handle. */
     const holdable = () => pillShown() || !!handle();
 
@@ -630,6 +639,99 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await act(async () => window.dispatchEvent(pointer('pointerup', 0.6 * LAYER_H)));
       expect(mode()).toBe(CurtainMode.Split);
       expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.splitRatio).toBe(0.6);
+    });
+
+    it('animates via compositor transform during drag and spring, committing final height only on settle', async () => {
+      mockReducedMotion(false);
+      const frames = new Map<number, FrameRequestCallback>();
+      let ids = 0;
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        const id = ++ids;
+        frames.set(id, cb);
+        return id;
+      });
+      vi.stubGlobal('cancelAnimationFrame', (id: number) => void frames.delete(id));
+      let now = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => (now += 16));
+
+      await render();
+      // Drag from collapsed Cli across multiple fractions: --tp-h locks to 1 once,
+      // while --tp-f and --tp-y track the pointer without changing layout height.
+      await act(async () => void pill()!.dispatchEvent(pointer('pointerdown', 10)));
+      for (const f of [0.2, 0.5, 0.8]) {
+        await act(async () => void window.dispatchEvent(pointer('pointermove', 10 + f * LAYER_H)));
+        expect(fraction()).toBeCloseTo(f, 4);
+        expect(layoutHeight()).toBe(1);
+        expect(offsetY()).toBe(`${(f - 1) * 100}%`);
+      }
+      // Release at 0.5 (held still so no flick): settles into Split(0.5) via spring,
+      // keeping --tp-h fixed at 1 on every rAF frame and committing 0.5 only on settle.
+      await act(async () => void window.dispatchEvent(pointer('pointermove', 10 + 0.5 * LAYER_H)));
+      now += 200;
+      await act(async () => void window.dispatchEvent(pointer('pointerup', 10 + 0.5 * LAYER_H)));
+      expect(mode()).toBe(CurtainMode.Split);
+      // Settled at 0.5: committed layout height matches splitRatio, translateY is 0%.
+      expect(layoutHeight()).toBeCloseTo(0.5, 3);
+      expect(offsetY()).toBe('0%');
+
+      // Spring from Fullscreen (1) -> Split (0.5): animates via --tp-y while --tp-h stays 1.
+      await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen));
+      // Flush spring to Fullscreen.
+      let t = 0;
+      for (let i = 0; i < 120 && frames.size; i++) {
+        t += 16;
+        const batch = [...frames.values()];
+        frames.clear();
+        await act(async () => {
+          for (const cb of batch) cb(t);
+        });
+      }
+      expect(layoutHeight()).toBe(1);
+      expect(offsetY()).toBe('0%');
+
+      await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split));
+      const layer = ui.host.querySelector<HTMLElement>('.tp-layer')!;
+      expect(layer.getAttribute('data-animating')).toBe('true');
+      expect(frames.size).toBeGreaterThan(0);
+
+      // Mid-spring frames keep --tp-h === 1 while translating --tp-y negatively.
+      let midFrames = 0;
+      while (frames.size && midFrames < 3) {
+        t += 16;
+        const batch = [...frames.values()];
+        frames.clear();
+        await act(async () => {
+          for (const cb of batch) cb(t);
+        });
+        if (frames.size) {
+          midFrames++;
+          expect(layoutHeight()).toBe(1);
+          expect(parseFloat(offsetY())).toBeLessThan(0);
+        }
+      }
+      expect(midFrames).toBeGreaterThan(0);
+
+      // Run spring to completion: layout height commits to 0.5 and offset resets to 0%.
+      for (let i = 0; i < 120 && frames.size; i++) {
+        t += 16;
+        const batch = [...frames.values()];
+        frames.clear();
+        await act(async () => {
+          for (const cb of batch) cb(t);
+        });
+      }
+      expect(frames.size).toBe(0);
+      expect(layer.hasAttribute('data-animating')).toBe(false);
+      expect(layoutHeight()).toBeCloseTo(0.5, 3);
+      expect(offsetY()).toBe('0%');
+
+      // With reduced motion, mode changes commit immediately with zero rAF frames.
+      mockReducedMotion(true);
+      await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen));
+      expect(frames.size).toBe(0);
+      expect(layer.hasAttribute('data-animating')).toBe(false);
+      expect(layoutHeight()).toBe(1);
+      expect(offsetY()).toBe('0%');
     });
   });
 
