@@ -16,7 +16,6 @@ import { installWebContentsGuard, registerOpenChannelIpc } from './main/protocol
 import { createMainState } from './main/state';
 import { createWindowController } from './main/windows';
 import { createNotifications } from './notifications';
-import { sweepReclaimStagingDirs } from './partition';
 import { APP_ID, type Platform } from './platform';
 import { bindRemoteSession, createDesktopPluginHost } from './pluginHost';
 import { builtinDesktopPlugins } from './plugins';
@@ -131,9 +130,6 @@ if (debugPort.kind === 'rejected') {
   if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
   void app
     .whenReady()
-    .then(() => {
-      sweepReclaimStagingDirs(app.getPath('userData'));
-      return bootApp(state, windows, debugPort, onFail);
-    })
+    .then(() => bootApp(state, windows, debugPort, onFail))
     .catch(onFail);
 }

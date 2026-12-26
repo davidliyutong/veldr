@@ -455,9 +455,12 @@ export class HubHost {
     for (;;) {
       const phase = this.phase;
       if (phase.kind === 'serving') return phase.child;
-      // A window's local settings and speech requests belong to this boot.
-      // Never replay them against a replacement hub.
-      if (uiPath(new URL(url).pathname) || !('gate' in phase)) throw new DesktopError('desktop.hubLost');
+      // A window's local settings and speech requests belong to this boot:
+      // allow them to wait during initial startup so early window loads do not
+      // hit 503, but never replay them across crash recovery or replacement.
+      if (!('gate' in phase) || (uiPath(new URL(url).pathname) && (phase.kind !== 'booting' || phase.reason !== 'initial'))) {
+        throw new DesktopError('desktop.hubLost');
+      }
       // A restart may supersede a failed boot while the caller is waiting.
       await phase.gate.promise.catch(() => {});
     }

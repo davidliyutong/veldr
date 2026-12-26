@@ -240,13 +240,105 @@ test('a hub that cannot start fails the start, and is not started again', async 
   const silent = spawner(['silent']);
   const slow = new HubHost({ spawner: silent.s, start: START, lost: () => {}, startMs: 30 });
   const starting = slow.start();
-  assert.equal((await slow.fetch('/api/ui/settings')).status, 503);
+  let uiSettled = false;
+  const uiReq = slow.fetch('/api/ui/settings').then((res) => {
+    uiSettled = true;
+    return res;
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(uiSettled, false, 'uiPath request waits on the initial boot gate');
   t.mock.timers.tick(30);
   await assert.rejects(starting, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubTimeout');
+  assert.equal((await uiReq).status, 503);
   t.mock.timers.tick(500);
   await new Promise((r) => setImmediate(r));
   assert.equal(silent.children[0].killed, true);
   assert.equal(silent.children.length, 1);
+});
+
+test('uiPath requests and channels wait during initial boot and succeed on ready, but fail immediately on recovery or replacement', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { s, children } = spawner(['silent'], undefined, 'stay');
+  const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost'), maxRestarts: 3, restartWindowMs: 60_000 });
+
+  // 1. Initial boot: both HTTP (/api/ui/settings) and WS (/api/ui/ws) wait on the
+  //    initial boot gate and succeed as soon as the first hub emits ready.
+  const starting = host.start();
+  let settingsSettled = false;
+  const initialSettings = host.fetch('/api/ui/settings').then((res) => {
+    settingsSettled = true;
+    return res;
+  });
+  const initialWsOpen = Promise.withResolvers<string>();
+  const initialWsClosed = Promise.withResolvers<void>();
+  let wsOpened = false;
+  let wsClosed = false;
+  const ws = host.channel('/api/ui/ws', {
+    open: () => {
+      wsOpened = true;
+      ws.send('hello');
+    },
+    message: (d) => initialWsOpen.resolve(String(d)),
+    close: () => {
+      wsClosed = true;
+      initialWsClosed.resolve();
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(settingsSettled, false);
+  assert.equal(wsOpened, false);
+  assert.equal(wsClosed, false);
+
+  children[0].emit('message', { t: 'ready' });
+  await starting;
+  const settingsRes = await initialSettings;
+  assert.equal(settingsRes.status, 200);
+  assert.deepEqual(await settingsRes.json(), { url: `${APP_ORIGIN}/api/ui/settings`, host: APP_HOST });
+  assert.equal(await initialWsOpen.promise, 'hello');
+  ws.close();
+  await initialWsClosed.promise;
+
+  const expectUiRejected = async (label: string) => {
+    assert.equal((await host.fetch('/api/ui/settings')).status, 503, `${label}: /api/ui/settings`);
+    const closed = Promise.withResolvers<string>();
+    host.channel('/api/ui/ws', {
+      open: () => closed.reject(new Error(`${label}: /api/ui/ws opened unexpectedly`)),
+      message: () => {},
+      close: () => closed.resolve('closed'),
+    });
+    assert.equal(await closed.promise, 'closed', `${label}: /api/ui/ws`);
+    // Let the peer MessagePort close event clear refuseChannel's close-wait timer
+    // while this test's mock timers are still active.
+    await new Promise((r) => setImmediate(r));
+  };
+
+  // 2. Crash recovery: uiPath rejects immediately during both backoff and recovery boot,
+  //    while non-uiPath requests still wait for the recovered hub.
+  children[0].exit(9);
+  await expectUiRejected('recovery backoff');
+  t.mock.timers.tick(500);
+  assert.equal(children.length, 2, 'recovery child forked and currently booting');
+  await expectUiRejected('recovery booting');
+
+  const apiDuringRecovery = host.fetch('/api/machines');
+  children[1].emit('message', { t: 'ready' });
+  assert.equal((await apiDuringRecovery).status, 200);
+
+  // 3. Development replacement: uiPath rejects immediately while stopping the old child
+  //    (replacing) and while booting the replacement child (development).
+  const restarting = host.restart();
+  await expectUiRejected('development replacing');
+  children[1].exit(0);
+  assert.equal(children.length, 3, 'replacement child forked and currently booting');
+  await expectUiRejected('development booting');
+
+  children[2].emit('message', { t: 'ready' });
+  await restarting;
+  assert.equal((await host.fetch('/api/ui/settings')).status, 200);
+
+  const stopping = host.stop(30);
+  t.mock.timers.tick(30);
+  await stopping;
 });
 
 test('a crash restarts the hub, the requests meanwhile wait for it; crashing on and on gives up', async (t) => {

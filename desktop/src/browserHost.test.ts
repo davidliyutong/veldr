@@ -1090,3 +1090,31 @@ test('clearPartitionData tracks sessions for later clearProfile, clearProfile pr
   f.host.configureSession('persist:profile-work');
   assert.equal(workSes.getUserAgent(), f.host.userAgentFor('standard'));
 });
+
+test('persist:browser session stays uninstantiated until lazily needed by clearPartitionData or first view placement', async () => {
+  const f = await createFixture([], { blockWebAuthn: true });
+  assert.equal(f.sessions.size, 0, 'constructing BrowserHost and syncing profiles never eagerly opens persist:browser');
+
+  // Registering a lazy browser view does not touch persist:browser yet.
+  assert.deepEqual(f.host.create('main', { viewId: 'v-lazy', url: 'https://example.com/' }), { ok: true });
+  assert.equal(f.sessions.size, 0);
+
+  // Clearing the Default profile before any view was shown clears storage & cache lazily
+  // without marking the session configured, so the first view still installs full policy.
+  assert.equal(await f.host.clearPartitionData(''), true);
+  const ses = f.sessions.get(BROWSER_PARTITION)!;
+  assert.ok(ses);
+  assert.equal(ses.storageCleared, 1);
+  assert.equal(ses.cacheCleared, 1);
+  assert.equal(f.host.isManagedSession(ses), false);
+  assert.equal(ses.permReqHandler, undefined);
+
+  // First non-null placement lazily configures permissions, UA, WebAuthn deny, downloads, and managed status.
+  assert.equal(f.host.place('main', 'v-lazy', { x: 0, y: 0, width: 600, height: 400 }), true);
+  assert.equal(f.host.isManagedSession(ses), true);
+  assert.ok(ses.permReqHandler);
+  assert.ok(ses.permCheckHandler);
+  assert.ok(ses.headersReceived);
+  assert.ok(ses.willDownloadHandler);
+  assert.equal(ses.getUserAgent(), STANDARD_UA);
+});
