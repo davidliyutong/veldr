@@ -66,6 +66,12 @@ function withSection<R>(e: Entry, fn: <T extends Entry['x']>(section: TransferSe
   return e.kind === 'upload' ? fn(uploadsSection, e.x) : fn(downloadsSection, e.x);
 }
 
+/** Finished items still within the recent-done banner window as of `clock`. */
+function recentFinished<T extends { status: string; ended?: number }>(items: readonly T[], seenAt: number, clock: number): T[] {
+  const now = Math.max(clock, Date.now());
+  return items.filter((x) => x.status === 'done' && x.ended !== undefined && x.ended > seenAt && now - x.ended < RECENT_MS);
+}
+
 /** The status bar's item and its popover (see the header). */
 export function TransfersStatusItem() {
   const open = useTransfersPopover((s) => s.open);
@@ -79,19 +85,18 @@ export function TransfersStatusItem() {
   const id = useId();
   // Opened from the keyboard (a click of detail 0): its first control takes it.
   const [keyboard, setKeyboard] = useState(false);
-  const [, tick] = useState(0);
+  const [clock, setClock] = useState(0);
 
   const downRunning = downActive.filter((x) => x.status !== 'interrupted');
   const running = upActive.length + downRunning.length;
-  const now = Date.now();
   const finished = [...upHistory, ...downHistory];
   const failed = finished.filter((x) => x.status === 'failed' && (x.ended ?? 0) > seenAt).length;
-  const recent = finished.filter((x) => x.status === 'done' && x.ended !== undefined && x.ended > seenAt && now - x.ended < RECENT_MS);
+  const recent = recentFinished(finished, seenAt, clock);
   // The item is its icon again once the last of the recent ones is no longer recent.
   const lastEnd = recent.length ? Math.max(...recent.map((x) => x.ended!)) : undefined;
   useEffect(() => {
     if (lastEnd === undefined) return;
-    const timer = setTimeout(() => tick((n) => n + 1), Math.max(0, lastEnd + RECENT_MS - Date.now()) + 1);
+    const timer = setTimeout(() => setClock(Date.now()), Math.max(0, lastEnd + RECENT_MS - Date.now()) + 1);
     return () => clearTimeout(timer);
   }, [lastEnd]);
   // Shown, the shell is asked where the finished downloads are now.

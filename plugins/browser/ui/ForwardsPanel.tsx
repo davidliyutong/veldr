@@ -1069,7 +1069,7 @@ export function ForwardsPanel() {
     const ats = forwardRead.map((m) => scans[m]?.at);
     return ats.length && ats.every((a) => a !== undefined) ? Math.min(...(ats as number[])) : undefined;
   };
-  useMinuteClock(
+  const now = useMinuteClock(
     visibleGroups.some((g) => readAt(g) !== undefined),
     30_000,
   );
@@ -1193,6 +1193,7 @@ export function ForwardsPanel() {
                   : undefined
               }
               readAt={readAt(i.group)}
+              now={now}
               refreshing={refreshing.busy}
             />
           ) : i.kind === 'note' ? (
@@ -1294,6 +1295,7 @@ function GroupHead({
   scope,
   count,
   readAt,
+  now,
   refreshing,
 }: {
   group: PortGroupId;
@@ -1302,6 +1304,7 @@ function GroupHead({
   scope?: ReactNode;
   count?: number;
   readAt?: number;
+  now: number;
   refreshing: boolean;
 }) {
   return (
@@ -1311,7 +1314,7 @@ function GroupHead({
       {count !== undefined && <span className="ports-group-count">{count}</span>}
       {(refreshing || readAt !== undefined) && (
         <span className="ports-group-time" data-group-time="">
-          {refreshing ? t('ui.refreshing') : t('ui.updatedAgo', { when: ago(readAt!) })}
+          {refreshing ? t('ui.refreshing') : t('ui.updatedAgo', { when: ago(readAt!, now) })}
         </span>
       )}
     </span>

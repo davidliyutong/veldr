@@ -19,6 +19,7 @@ async function readPrices(signal: AbortSignal) {
 function usePricingReport() {
   const access = useAccess();
   const lifetime = useRef<AbortSignal | undefined>(undefined);
+  const activeRef = useRef<() => boolean>(() => false);
   const [value, setValue] = useState<Awaited<ReturnType<typeof readPrices>>>();
 
   const [pending, setPending] = useState(true);
@@ -49,6 +50,7 @@ function usePricingReport() {
     const owner = new AbortController();
     reader.bind(owner.signal, () => {});
     lifetime.current = owner.signal;
+    activeRef.current = reader.capture();
     setValue(undefined);
 
     setPending(true);
@@ -64,13 +66,13 @@ function usePricingReport() {
       offReconnect();
       stop();
       lifetime.current = undefined;
+      activeRef.current = () => false;
       owner.abort();
     };
   }, [reader, refresh, access]);
 
   useLayoutEffect(() => refresh(), [refresh, access]);
-  const active = reader.capture();
-  const signal = () => (active() && access === useAccess.getState() ? lifetime.current : undefined);
+  const signal = () => (activeRef.current() && access === useAccess.getState() ? lifetime.current : undefined);
   return { value, pending, refresh, signal, access };
 }
 

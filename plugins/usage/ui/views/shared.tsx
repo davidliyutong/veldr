@@ -99,14 +99,17 @@ export function issueReason(i: { status: string; code?: string }): string {
 }
 
 /** A used percentage's level: over the first threshold, out, or fine. */
-export function levelPct(usedPct: number): 'out' | 'warn' | 'ok' {
-  const th = parseThresholds(useSettings.getState().values['usage.thresholds']?.value)[0] ?? 80;
+export function levelPct(
+  usedPct: number,
+  thresholds: unknown = useSettings.getState().values['usage.thresholds']?.value,
+): 'out' | 'warn' | 'ok' {
+  const th = parseThresholds(thresholds)[0] ?? 80;
   return usedPct >= 100 ? 'out' : usedPct >= th ? 'warn' : 'ok';
 }
 
 /** A window's level: over the first threshold, out, or fine. */
-export function level(w: UsageWindow): 'out' | 'warn' | 'ok' {
-  return levelPct(w.usedPct);
+export function level(w: UsageWindow, thresholds?: unknown): 'out' | 'warn' | 'ok' {
+  return levelPct(w.usedPct, thresholds);
 }
 
 /** A window's bar in its service's color (the warning and error colors over

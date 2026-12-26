@@ -46,10 +46,14 @@ export function followToastHistory(): () => void {
   });
 }
 
+function unavailableDrafts(_version: number, _machines: unknown) {
+  return allUnsaved().filter((d) => d.guard.unavailable?.());
+}
+
 export function UnavailableDrafts() {
-  useSyncExternalStore(onUnsavedChange, unsavedVersion);
-  useStore((s) => s.machines);
-  const drafts = allUnsaved().filter((d) => d.guard.unavailable?.());
+  const version = useSyncExternalStore(onUnsavedChange, unsavedVersion);
+  const machines = useStore((s) => s.machines);
+  const drafts = unavailableDrafts(version, machines);
   if (!drafts.length) return null;
   return (
     <RequestStack label={t('unsaved.title')}>

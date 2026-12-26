@@ -95,10 +95,10 @@ export function ProviderView({
  * value (or explicit credits) when available. */
 function MergedSummaryBar({ account: a }: { account: MergedUsageAccount }) {
   const remaining = useUsage((s) => s.remaining);
-  useSettings((s) => s.values['usage.thresholds']);
+  const thresholds = useSettings((s) => s.values['usage.thresholds']?.value);
   const usedPct = a.summary.usedPct;
   const shown = usedPct !== undefined ? clampShown(usedPct, remaining) : undefined;
-  const lvl = usedPct !== undefined ? levelPct(usedPct) : 'ok';
+  const lvl = usedPct !== undefined ? levelPct(usedPct, thresholds) : 'ok';
   const valText = mergedValueText(a, remaining);
   const cycleText = a.summary.window ? cycleWindowLabel(a.summary.window) : undefined;
   const detailText = [cycleText, valText].filter(Boolean).join(' · ');

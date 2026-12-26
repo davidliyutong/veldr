@@ -304,26 +304,24 @@ function dynamicLocale(): Plugin {
   };
 }
 
-// React Compiler for participating plugins (auto-memoizes components,
-// handlers, and JSX without manual React.memo / useCallback). Runs in both
-// the UI's build and Vitest so render-count tests verify compiled output.
+// React Compiler across the renderer, shared UI packages, and all plugin UIs
+// (auto-memoizes components, handlers, and JSX without manual React.memo /
+// useCallback). Runs in both the UI's build and Vitest so render-count tests
+// verify compiled output.
 const compilerPreset = reactCompilerPreset();
-const compilerPlugins = builds
-  .filter((entry) => entry.compiler)
-  .map(({ id }) =>
-    babel({
-      include: new RegExp(String.raw`[\\/]plugins[\\/]${id}[\\/]ui[\\/].*\.(?:ts|tsx)$`),
-      presets: [
-        {
-          ...compilerPreset,
-          rolldown: {
-            ...compilerPreset.rolldown,
-            applyToEnvironmentHook: (env) => env.config.consumer === 'client' || Boolean(process.env.VITEST),
-          },
-        },
-      ],
-    }),
-  );
+const compilerPlugin = babel({
+  parallel: true,
+  include: /[\\/](?:renderer[\\/]src|packages[\\/](?:ui|session-views)[\\/]src|plugins[\\/][^\\/]+[\\/]ui)[\\/].*\.(?:ts|tsx)$/,
+  presets: [
+    {
+      ...compilerPreset,
+      rolldown: {
+        ...compilerPreset.rolldown,
+        applyToEnvironmentHook: (env) => env.config.consumer === 'client' || Boolean(process.env.VITEST),
+      },
+    },
+  ],
+});
 
 export default defineConfig({
   // Root plugin entry points share the renderer's dependencies.
@@ -342,7 +340,7 @@ export default defineConfig({
     // Panels, panes and preview bodies use a real mount with rollback in the registry.
     // A self-accepting Fast Refresh boundary would bypass that owner.
     react({ refreshExclude: [/node_modules/, /\/plugins\/[a-z][a-z0-9]*\/ui\/(?:index|previewBody|paneBody)\.tsx$/] }),
-    ...compilerPlugins,
+    compilerPlugin,
     brand(),
     desktopOnly(),
     bundledLicenses(),

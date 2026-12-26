@@ -441,9 +441,9 @@ export function startRename(m: string, viewId: string) {
 }
 
 /** The menu of the agents a new chat on machine m may be with. */
-export function kindsMenu(m: string, o: { cwd?: string } = {}): MenuEntry[] {
+export function kindsMenu(m: string, o: { cwd?: string; agents?: Parameters<typeof offeredKinds>[1] } = {}): MenuEntry[] {
   void loadAgents(m);
-  return offeredKinds(m).map((k) => ({
+  return offeredKinds(m, o.agents).map((k) => ({
     label: agentName(k.id),
     icon: createElement(kindIcon(k.id)),
     run: () => void newChat(m, k.id, o),

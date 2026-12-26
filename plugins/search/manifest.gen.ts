@@ -6,7 +6,6 @@ export const manifest = {
   api: 'workbench',
   entrypoints: { hub: 'hub/index.ts', machine: 'machine/index.ts', ui: 'ui/package.ts' },
   order: 28,
-  build: true,
   ui: 'lazy',
   hub: { host: 'extension', reload: false },
   operation: 'search',

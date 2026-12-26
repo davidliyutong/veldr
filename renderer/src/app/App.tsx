@@ -25,7 +25,6 @@ import * as L from '../core/layout';
 import { activateByEvent } from '../plugin-host/platform';
 import {
   BUILTIN_STATUS_WIDGETS,
-  describedView,
   describeView,
   leafView,
   PluginOverlays,
@@ -173,8 +172,6 @@ export const StatusBar = memo(function StatusBar({ connected }: { connected: boo
   const hiddenList = useStore((s) => s.hiddenStatusWidgets);
   const hidden = new Set(hiddenList);
   const plugins = useActivePlugins();
-  // Re-rendered when the bindings change.
-  useKeys((s) => s.effective);
   const m = useStore((s) => s.machineId);
   const machine = useStore((s) => (s.machineId ? s.machines[s.machineId] : undefined));
   // The focused pane: a terminal (its title and directory), VS Code (its
@@ -188,13 +185,18 @@ export const StatusBar = memo(function StatusBar({ connected }: { connected: boo
   const title = useTerms((s) => (m && terminal ? terminalTitle(s.machines[m]?.terminals[terminal], terminal) : undefined));
   // A plugin or adapted legacy pane's title and path follow its plugin's state too.
   const adapted = leaf ? leafView(leaf) : undefined;
-  useViewsOf(() => (m && adapted ? describedView(m, adapted) : ''));
+  const adaptedTitle = useViewsOf(() => {
+    if (!m || !adapted) return undefined;
+    const d = describeView(m, adapted);
+    return d.aboutTitle ?? d.title;
+  });
+  const adaptedPath = useViewsOf(() => (m && adapted ? describeView(m, adapted).path : undefined));
   const about = !leaf
     ? undefined
     : L.isPreviewLeaf(leaf)
       ? { title: t('preview.title'), path: leaf.preview.path }
       : adapted
-        ? (({ title, aboutTitle, path }) => ({ title: aboutTitle ?? title, path }))(describeView(m!, adapted))
+        ? { title: adaptedTitle ?? '', path: adaptedPath }
         : { title, path: cwd };
   const counts = useStore((s) => {
     let ready = 0;
@@ -364,10 +366,11 @@ function PaneAbout({ text }: { text: string }) {
 function ConnectionStatus({ connected }: { connected: boolean }) {
   const pop = usePopoverTrigger<HTMLButtonElement>();
   // While it shows disconnected, the next attempt's time counts down.
-  const [, tick] = useState(0);
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!pop.open || connected) return;
-    const id = setInterval(() => tick((n) => n + 1), 1000);
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [pop.open, connected]);
   const lost = conn.lastClose;
@@ -383,13 +386,13 @@ function ConnectionStatus({ connected }: { connected: boolean }) {
         {lost && (
           <p className="muted" data-conn-reason="">
             {t(connected ? 'statusbar.connection.lastLost' : 'statusbar.connection.lost', {
-              ago: since(lost.at),
+              ago: since(lost.at, now),
               reason: closeReason(lost.code),
             })}
           </p>
         )}
         {!connected && next !== undefined && (
-          <p className="muted">{t('statusbar.connection.next', { in: duration(Math.max(0, next - Date.now())) })}</p>
+          <p className="muted">{t('statusbar.connection.next', { in: duration(Math.max(0, next - now)) })}</p>
         )}
         {!connected && (
           <div className="statusbar-conn-actions">
@@ -421,7 +424,8 @@ function closeReason(code: number): string {
 
 /** A command the status bar offers: its name, and its key when it has one. */
 function StatusCommand({ widgetId, command }: { widgetId: string; command: string }) {
-  const key = keyHint(command);
+  const effective = useKeys((s) => s.effective);
+  const key = keyHint(command, effective);
   return (
     <button className="status-command" data-command={command} data-status-widget={widgetId} onClick={() => runCommand(command)}>
       {commandLabel(command)}

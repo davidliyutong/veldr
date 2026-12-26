@@ -25,7 +25,7 @@ import {
   problemText,
   resolvePageLabel,
   settingLabel,
-  shownInRows,
+  shownInRowsFor,
   valueLabel,
 } from './settings/helpers';
 import { useRememberedScroll } from './settings/memory';
@@ -90,10 +90,10 @@ function SettingsBody({ view }: { view: SettingsView }) {
   // Never expose global writes while a machine target is unresolved.
   const machine = view.machine ? machines.find((m) => m.id === view.machine) : undefined;
   const scope = view.machine ?? '';
-  const rows = useMemo(() => st.defs.filter((d) => shownInRows(d) || d.key.startsWith('terminal.colors.')), [st.defs, plugins]);
+  const rows = useMemo(() => st.defs.filter((d) => shownInRowsFor(d, plugins) || d.key.startsWith('terminal.colors.')), [st.defs, plugins]);
   const catalogFor = (target?: MachineState) => {
     const defs = target ? rows.filter((d) => machineScoped(d, target)) : rows;
-    const shown = st.sections.filter((s) => defs.some((d) => d.section === s.id && shownInRows(d)));
+    const shown = st.sections.filter((s) => defs.some((d) => d.section === s.id && shownInRowsFor(d, plugins)));
     const routes = settingsPages({ shown, all: st.sections, plugins, core, machine: target });
     return { defs, routes };
   };

@@ -33,6 +33,10 @@ import { PluginBoundary } from '../plugin-host/PluginBoundary';
 /** The key a pane's header finds its body's store by. */
 export const paneHeaderKey = (m: string, pane: string) => `${m}\u0000${pane}`;
 
+function readPaneViewState(view: L.PluginView, m: string, _activePlugins: unknown) {
+  return paneViewState(view, m);
+}
+
 export const PluginPane = memo(function PluginPane({
   m,
   pane,
@@ -51,9 +55,9 @@ export const PluginPane = memo(function PluginPane({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   // Re-rendered when a plugin is turned on or off, or finishes lazy-loading.
-  useActivePlugins();
+  const activePlugins = useActivePlugins(m);
   const retained = useHubPlugins((s) => s.retained.has(view.plugin));
-  const current = paneViewState(view, m);
+  const current = readPaneViewState(view, m, activePlugins);
   const state = retained && current.kind === 'off' ? { kind: 'shown' as const, def: current.def } : current;
   const uri = ('def' in state && state.def.doc?.(m, view)) || '';
   const subscribe = useCallback((fn: () => void) => (uri ? workingCopies.onReplacement(uri, fn) : () => {}), [uri]);
@@ -189,11 +193,11 @@ interface TitleProps {
  * struck through while what it shows is gone (PaneViewDef.useGone), its
  * tooltip then saying so. */
 export function ViewTitle(p: TitleProps & { view: L.PluginView }) {
-  useActivePlugins();
-  const { def, on } = paneView(p.view.plugin, p.view.kind, p.m);
+  const activePlugins = useActivePlugins(p.m);
+  const activePlugin = activePlugins.find((x) => x.id === p.view.plugin);
   const preview = useViewsOf(() => !!paneView(p.view.plugin, p.view.kind, p.m).def?.preview?.(p.m, p.view));
   const className = `${p.className} ${preview ? 'is-preview' : ''}`;
-  const use = on ? def?.useGone : undefined;
+  const use = activePlugin ? paneView(p.view.plugin, p.view.kind, p.m).def?.useGone : undefined;
   // A component of its own for the hook, which only an active plugin has.
   if (use) return <GoneTitle key={`${p.view.plugin}:${p.view.kind}`} {...p} className={className} useGone={() => use(p.m, p.view)} />;
   return (
@@ -266,9 +270,9 @@ function leafIcon(m: string, leaf: L.Leaf) {
 
 /** Optional colored dot on a plugin pane's tab header (`PaneViewDef.useTabIndicator`). */
 export function TabIndicatorMark({ m, view }: { m: string; view: L.PluginView }) {
-  useActivePlugins();
-  const { def, on } = paneView(view.plugin, view.kind, m);
-  const use = on ? def?.useTabIndicator : undefined;
+  const activePlugins = useActivePlugins(m);
+  const activePlugin = activePlugins.find((x) => x.id === view.plugin);
+  const use = activePlugin ? paneView(view.plugin, view.kind, m).def?.useTabIndicator : undefined;
   return use ? <TabIndicatorInner key={`${view.plugin}:${view.kind}`} useIndicator={() => use(m, view)} /> : null;
 }
 

@@ -148,7 +148,7 @@ export function ChatsPanel() {
   const home = useStore((s) => (m ? s.machines[m]?.info?.home : undefined));
   const states = useChats((s) => (m ? (s.states[m] ?? EMPTY) : EMPTY));
   const known = useChats((s) => (m ? !!s.full[m] : false));
-  useChats((s) => (m ? s.agents[m] : undefined));
+  const agents = useChats((s) => (m ? s.agents[m] : undefined));
   const [shown, setShown] = useState(SHOWN_CHATS);
   const [showArchived, setShowArchived] = useState(false);
   const [shownArchived, setShownArchived] = useState(SHOWN_CHATS);
@@ -185,11 +185,11 @@ export function ChatsPanel() {
     // nothing at all).
     const empty = t('chat.noAgents', { machine: machineLabel(m) });
     const button = from ?? headerNew(root.current);
-    if (button) return openMenuAt(button, kindsMenu(m), empty);
+    if (button) return openMenuAt(button, kindsMenu(m, { agents }), empty);
     const r = root.current?.getBoundingClientRect();
     openMenu(
       { clientX: r?.right ?? 0, clientY: r?.top ?? 0, type: 'click', preventDefault() {}, stopPropagation() {} },
-      kindsMenu(m),
+      kindsMenu(m, { agents }),
       empty,
     );
   };
@@ -200,7 +200,7 @@ export function ChatsPanel() {
   const blankMenu = (): MenuEntry[] => {
     const out: MenuEntry[] = [];
     if (canNew) {
-      const kinds = ready ? kindsMenu(m!) : [];
+      const kinds = ready ? kindsMenu(m!, { agents }) : [];
       out.push(
         kinds.length
           ? { label: t('chat.new'), icon: <Plus />, submenu: kinds }

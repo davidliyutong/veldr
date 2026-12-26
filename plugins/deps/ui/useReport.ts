@@ -10,6 +10,7 @@ import { onDepsChanged } from './api';
 export function useReport<T>(read: (signal: AbortSignal) => Promise<T>, source = '') {
   const access = useAccess();
   const lifetime = useRef<AbortSignal | undefined>(undefined);
+  const activeRef = useRef<() => boolean>(() => false);
   const [value, setValue] = useState<T>();
   const [error, setError] = useState<unknown>();
   const [pending, setPending] = useState(true);
@@ -42,6 +43,7 @@ export function useReport<T>(read: (signal: AbortSignal) => Promise<T>, source =
     const owner = new AbortController();
     reader.bind(owner.signal, () => {});
     lifetime.current = owner.signal;
+    activeRef.current = reader.capture();
     setValue(undefined);
     setError(undefined);
     setPending(true);
@@ -55,11 +57,11 @@ export function useReport<T>(read: (signal: AbortSignal) => Promise<T>, source =
       off();
       stop();
       lifetime.current = undefined;
+      activeRef.current = () => false;
       owner.abort();
     };
   }, [reader, refresh, access]);
   useLayoutEffect(() => refresh(), [refresh, access, source]);
-  const active = reader.capture();
-  const signal = () => (active() && access === useAccess.getState() ? lifetime.current : undefined);
+  const signal = () => (activeRef.current() && access === useAccess.getState() ? lifetime.current : undefined);
   return { value, error, pending, refresh, signal, access };
 }

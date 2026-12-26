@@ -31,7 +31,7 @@ export function RefreshButton({
 }) {
   const when = state.doneAt ?? updatedAt;
   // The "updated" line follows the shared clock only while shown and visible.
-  useMinuteClock(when !== undefined, 30_000);
+  const now = useMinuteClock(when !== undefined, 30_000);
   const text = label ?? t('ui.refresh');
   return (
     <span className="ui-refresh">
@@ -50,7 +50,7 @@ export function RefreshButton({
             : note
               ? note
               : when !== undefined
-                ? t('ui.updatedAgo', { when: ago(when) })
+                ? t('ui.updatedAgo', { when: ago(when, now) })
                 : ''}
       </span>
     </span>

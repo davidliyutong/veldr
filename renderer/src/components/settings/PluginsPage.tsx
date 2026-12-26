@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ChevronDown, ChevronUp, FileUp, FolderOpen, Puzzle, Search, Settings as SettingsIcon } from 'lucide-react';
-import { useSettings, type Section, type SettingDef } from '../../core/settings';
+import { useSettings, type Section, type SettingDef, type SettingState } from '../../core/settings';
 import { enableSetting, enabledOn, pluginSwitch, pluginName, usePluginList } from '../../plugin-host/registry';
 import type { PluginDef } from '../../plugin-host/api';
 import { useStore } from '../../state/store';
@@ -126,13 +126,17 @@ function PluginItem({ p, notes, control }: { p: PluginDef; notes?: ReactNode; co
   );
 }
 
+function pluginHeaderActive(p: PluginDef, machine: string | undefined, values: Record<string, SettingState>, _row: unknown) {
+  return machine ? enabledOn(p, machine, values) : pluginSwitch(p, values);
+}
+
 /** The plugin, its description and switch: the top of its settings page;
  * says when it is off. */
 export function PluginHeader({ p, machine, withSwitch = true }: { p: PluginDef; machine?: string; withSwitch?: boolean }) {
   const values = useSettings((s) => s.values);
   const [error, setError] = useState<string>();
-  useHubPlugins((s) => pluginRow(p.id, s));
-  const on = machine ? enabledOn(p, machine, values) : pluginSwitch(p, values);
+  const row = useHubPlugins((s) => pluginRow(p.id, s));
+  const on = pluginHeaderActive(p, machine, values, row);
   const key = enableSetting(p);
   const exceptions = !machine && key && Object.values(values[key]?.machines ?? {}).includes(true);
   return (

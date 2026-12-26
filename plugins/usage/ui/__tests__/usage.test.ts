@@ -2272,9 +2272,11 @@ describe('usage panel and status item', () => {
     await act(async () => pricingOffNote!.querySelector('button')!.click());
     expect(useStore.getState().settingsTab?.view).toEqual({ page: 'pricing' });
 
-    // Chinese locale renders 未知 instead of Unknown.
+    // Chinese locale renders 未知 instead of Unknown (production reloads on locale change).
     try {
       setLocale('zh-CN');
+      await act(async () => root.unmount());
+      root = createRoot(host);
       await renderPanel();
       expect(host.querySelector('.usage-big')?.textContent).toBe('未知');
       expect(host.querySelector('[data-pricing-off]')?.textContent).toContain('模型定价插件已停用');

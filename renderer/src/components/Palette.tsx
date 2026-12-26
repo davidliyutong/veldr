@@ -35,6 +35,17 @@ import { IconButton } from '@workspace/ui/IconButton';
 export { matchScore } from '@workspace/ui/match';
 export { agentStartItems } from '../commands/paletteItems';
 
+function buildPaletteItems(
+  window: Window,
+  mode: PaletteMode,
+  targets: ReturnType<typeof paletteTargets>,
+  _plugins: unknown,
+  _generation: unknown,
+  _keys: unknown,
+): PaletteEntry[] {
+  return inWindow(window, () => (targets ? targetedItems(targets) : paletteItems(mode)));
+}
+
 export function Palette() {
   const mode = useWindowUI((s) => s.mode);
   return <Presence value={mode}>{(m) => <PaletteView mode={m} />}</Presence>;
@@ -74,7 +85,7 @@ function PaletteView({ mode }: { mode: PaletteMode }) {
   const generation = useHubPlugins((s) => s.document);
   const keys = useKeys();
   const items = useMemo<PaletteEntry[]>(
-    () => inWindow(window, () => (targets ? targetedItems(targets) : paletteItems(mode))),
+    () => buildPaletteItems(window, mode, targets, plugins, generation, keys),
     [mode, targets, window, plugins, generation, keys],
   );
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);

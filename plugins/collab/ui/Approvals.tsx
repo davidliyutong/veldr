@@ -28,7 +28,7 @@ import {
   type CollabSession,
   type CollabTakeover,
 } from './api';
-import { agentName, agentTitle, hasWorkspace, Link, shownChat, showAgent, showWorkspace, useCollabAction, viewPane, Where } from './agents';
+import { agentName, agentTitle, Link, shownChat, showAgent, showWorkspace, useCollabAction, viewPane, Where } from './agents';
 import { BROWSER_ACT, Decision } from './constants';
 import './collab.css';
 
@@ -61,7 +61,8 @@ const useSession = (id: string): CollabSession | undefined => useCollab((s) => s
 function FromAgent({ sessionId, node, workspace }: { sessionId: string; node: string; workspace: string }) {
   const s = useSession(sessionId);
   // Followed, so that a workspace this page reads later becomes a link.
-  useTerms((st) => st.machines[node]?.layout);
+  const layout = useTerms((st) => st.machines[node]?.layout);
+  const workspaceExists = !!layout?.workspaces.some((w) => w.id === workspace);
   return (
     <div>
       <span className="collab-prompt-agent" data-prompt-agent={sessionId}>
@@ -71,7 +72,7 @@ function FromAgent({ sessionId, node, workspace }: { sessionId: string; node: st
         </Link>
       </span>
       {' · '}
-      <Link onShow={hasWorkspace(node, workspace) ? () => showWorkspace(node, workspace) : undefined} data-link="workspace">
+      <Link onShow={workspaceExists ? () => showWorkspace(node, workspace) : undefined} data-link="workspace">
         <Where node={node} workspace={workspace} />
       </Link>
     </div>
