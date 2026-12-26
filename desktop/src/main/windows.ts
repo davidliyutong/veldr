@@ -75,9 +75,11 @@ export interface WindowController {
 export function createWindowController(state: MainState, onFail: (error: unknown) => Promise<void>): WindowController {
   function showMain(): void {
     if (!state.serving || state.quitting) return;
-    const win = state.mainWindow;
-    if (win && !win.isDestroyed()) bringForward(win);
-    else createWindow();
+    const main = state.windows.get(MAIN_WINDOW_ID);
+    if (main?.kind === 'main' && !main.win.isDestroyed()) {
+      if (!main.revealed && main.showWindow) main.showWindow();
+      bringForward(main.win);
+    } else createWindow();
   }
 
   /** Callers already asked the pages, or the hub they show is gone. */
@@ -138,7 +140,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     }
     const win = new BrowserWindow({
       ...defaults(NAME),
-      ...(!state.screenshotMode.enabled && { x: resolved?.bounds?.x, y: resolved?.bounds?.y }),
+      ...(!state.screenshotMode.enabled && resolved?.bounds ? { x: resolved.bounds.x, y: resolved.bounds.y } : {}),
       width: state.screenshotMode.enabled ? state.screenshotMode.width : (resolved?.bounds?.width ?? MAIN_DEFAULT_WIDTH),
       height: state.screenshotMode.enabled ? state.screenshotMode.height : (resolved?.bounds?.height ?? MAIN_DEFAULT_HEIGHT),
       minWidth: MAIN_MIN_WIDTH,
@@ -253,9 +255,10 @@ export function createWindowController(state: MainState, onFail: (error: unknown
         win.maximize();
       }
       win.show();
+      if (entry.kind === 'main') entry.revealed = true;
     };
     const entry: TrackedWindow =
-      key === undefined ? { ...shared, kind: 'main', guard: guard(), showWindow } : { ...shared, kind: 'detached' };
+      key === undefined ? { ...shared, kind: 'main', guard: guard(), showWindow, revealed: false } : { ...shared, kind: 'detached' };
     state.windows.set(id, entry);
     if (drawnMaterial(state)) applyMaterial(state, win);
     if (hubId !== DEFAULT_LOCAL_HUB_ID) state.remoteHubs?.attachWindow(id, hubId);
@@ -275,7 +278,12 @@ export function createWindowController(state: MainState, onFail: (error: unknown
         : undefined;
     const detachedGate = entry.kind === 'detached' ? detachedRevealGate(showWindow) : undefined;
     entry.revealPage = mainGate ? () => mainGate.pageReady() : () => detachedGate?.ready();
-    entry.cancelReveal = mainGate ? () => mainGate.abort() : () => detachedGate?.abort();
+    entry.cancelReveal = mainGate
+      ? () => {
+          mainGate.abort();
+          if (state.bootGate === mainGate) state.bootGate = undefined;
+        }
+      : () => detachedGate?.abort();
 
     const focus = (focused: boolean) => {
       if (!current()) return;
@@ -299,7 +307,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
         return;
       }
       if (!state.screenshotMode.enabled && state.startupState) {
-        const geom = captureMainWindowGeometry(win);
+        const geom = entry.revealed && !shouldMaximize ? captureMainWindowGeometry(win) : undefined;
         state.startupState.flush(geom?.bounds, geom?.maximized);
       }
       if (!entry.guard.onClose(state.systemShutdown)) event.preventDefault();
@@ -347,12 +355,13 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     contents.on('did-finish-load', () => {
       if (!current()) return;
       applyZoom(state);
+      mainGate?.windowReady();
       detachedGate?.armFallback();
     });
     if (detachedGate && !contents.isLoading()) detachedGate.armFallback();
     if (entry.kind === 'main') {
       const recordGeometry = () => {
-        if (!current() || state.screenshotMode.enabled || !state.startupState) return;
+        if (!current() || !entry.revealed || shouldMaximize || state.screenshotMode.enabled || !state.startupState) return;
         const geom = captureMainWindowGeometry(win);
         if (geom) state.startupState.noteWindow(geom.bounds, geom.maximized);
       };

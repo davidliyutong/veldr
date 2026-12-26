@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -101,6 +101,21 @@ test('readStartupState ignores missing, malformed, oversized, and symlink files;
         false,
       );
       assert.equal(JSON.parse(readFileSync(outside, 'utf8')).theme, 'light');
+
+      // Symlinked parent directory is refused on both read and write.
+      const realDir = join(dir, 'real-dir');
+      mkdirSync(realDir, { mode: 0o700 });
+      const realFile = join(realDir, STARTUP_STATE_FILE);
+      writeFileSync(realFile, JSON.stringify({ theme: 'light' }), { mode: 0o600 });
+      const linkDir = join(dir, 'link-dir');
+      symlinkSync(realDir, linkDir);
+      const viaLinkDir = join(linkDir, STARTUP_STATE_FILE);
+      assert.equal(readStartupState(viaLinkDir), undefined);
+      assert.equal(
+        writeStartupState(viaLinkDir, { theme: 'dark', material: DEFAULT_MATERIAL, zoom: 1, uiFontSize: 13, language: 'auto' }),
+        false,
+      );
+      assert.equal(JSON.parse(readFileSync(realFile, 'utf8')).theme, 'light');
     }
   });
 });

@@ -49,13 +49,15 @@ test('startupGate shows once both hubReady and pageReady fire (page first)', () 
   let shown = 0;
   const timers = fakeTimers();
   const g = startupGate(() => shown++, { setTimer: timers.setTimer });
+  // windowReady() before hubReady() does not start burning the fallback grace period.
   g.windowReady();
-  assert.equal(timers.count(), 1);
+  assert.equal(timers.count(), 0);
   g.pageReady();
   assert.equal(timers.count(), 0);
   assert.equal(shown, 0);
   g.hubReady();
   assert.equal(shown, 1);
+  assert.equal(timers.count(), 0);
 });
 
 test('startupGate falls back after 2.5s when pageReady never arrives after ready-to-show', () => {
@@ -75,14 +77,21 @@ test('startupGate falls back after 2.5s when pageReady never arrives after ready
   assert.equal(shown, 1);
 });
 
-test('startupGate reveals on fallback even if fallback elapses before hubReady', () => {
+test('startupGate waits for hubReady before arming the 2.5s fallback so slow hub boots never flash a blank window', () => {
   let shown = 0;
   const timers = fakeTimers();
   const g = startupGate(() => shown++, { setTimer: timers.setTimer });
   g.windowReady();
+  // Fallback must NOT arm while hub is still booting.
+  assert.equal(timers.count(), 0);
   timers.fireAll();
   assert.equal(shown, 0);
+  // Once hubReady fires, the full 2.5s grace period arms for the renderer to paint.
   g.hubReady();
+  assert.equal(shown, 0);
+  assert.deepEqual(timers.delays(), [PAGE_READY_FALLBACK_MS]);
+  // If pageReady arrives during that window, it cancels the fallback and reveals cleanly.
+  timers.fireAll();
   assert.equal(shown, 1);
 });
 
@@ -110,6 +119,7 @@ test('startupGate abort cancels pending fallback timer and suppresses any future
   let shown = 0;
   const timers = fakeTimers();
   const g = startupGate(() => shown++, { setTimer: timers.setTimer });
+  g.hubReady();
   g.windowReady();
   assert.equal(timers.count(), 1);
   g.abort();

@@ -336,10 +336,14 @@ describe('detached tab windows', () => {
     }
   });
 
-  it('reveals a desktop detached window via windows.ready after stylesheet cloning and rAF without premature focus', async () => {
+  it('reveals a desktop detached window via windows.ready after pending stylesheet load and double-rAF without premature focus', async () => {
     const baseStyle = document.createElement('style');
     baseStyle.textContent = '.detached-ready { color: green; }';
     document.head.append(baseStyle);
+    const linkStyle = document.createElement('link');
+    linkStyle.rel = 'stylesheet';
+    linkStyle.href = 'https://example.invalid/app.css';
+    document.head.append(linkStyle);
 
     const frame = document.body.appendChild(document.createElement('iframe'));
     const child = frame.contentWindow!;
@@ -366,21 +370,34 @@ describe('detached tab windows', () => {
       expect(await openDetachedTab('local', 'ws1', 0)).toBe(true);
       // Desktop detached mount clones stylesheets without calling target.focus() prematurely.
       expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual(['.detached-ready { color: green; }']);
+      const clonedLink = child.document.head.querySelector<HTMLLinkElement>('link[rel="stylesheet"]');
+      expect(clonedLink).toBeTruthy();
+      expect(clonedLink!.sheet).toBeNull();
       expect(focusSpy).not.toHaveBeenCalled();
       expect(readySpy).not.toHaveBeenCalled();
 
       await act(async () => root.render(createElement(DetachedTabs)));
-      // Portal committed, rAF queued, ready not sent until rAF runs.
+      // Portal committed, waiting for pending <link rel="stylesheet"> to finish loading before rAF.
       expect(child.document.querySelector('.detached-app')).toBeTruthy();
+      expect(pendingRafs).toHaveLength(0);
+      expect(readySpy).not.toHaveBeenCalled();
+
+      // Once stylesheet finishes loading, double-rAF gates windows.ready.
+      await act(async () => void clonedLink!.dispatchEvent(new Event('load')));
       expect(pendingRafs).toHaveLength(1);
       expect(readySpy).not.toHaveBeenCalled();
 
       await act(async () => pendingRafs.shift()!(16));
+      expect(pendingRafs).toHaveLength(1);
+      expect(readySpy).not.toHaveBeenCalled();
+
+      await act(async () => pendingRafs.shift()!(32));
       expect(readySpy).toHaveBeenCalledOnce();
     } finally {
       act(() => portalTabs().forEach((p) => p.dispose()));
       frame.remove();
       baseStyle.remove();
+      linkStyle.remove();
     }
   });
 

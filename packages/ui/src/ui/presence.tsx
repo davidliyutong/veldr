@@ -26,33 +26,32 @@ export function parseDuration(value: string): number {
   return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0;
 }
 
-const sheetCache = new WeakMap<Document, { count: number; has: boolean }>();
+const sheetCache = new WeakMap<Document, { sheet: CSSStyleSheet }>();
+
+function hasMotionToken(sheet: CSSStyleSheet): boolean {
+  if (sheet.href) return true;
+  const text = (sheet.ownerNode as Element | null)?.textContent;
+  return Boolean(text && text.includes('--ds-motion-exit'));
+}
 
 function hasMotionStylesheet(doc: Document): boolean {
-  const sheets = doc.styleSheets;
-  const adopted = doc.adoptedStyleSheets?.length ?? 0;
-  const count = (sheets?.length ?? 0) + adopted;
-  if (count === 0) return false;
+  if ((doc.adoptedStyleSheets?.length ?? 0) > 0) return true;
   const cached = sheetCache.get(doc);
-  if (cached && cached.count === count && cached.has) return true;
-  let has = adopted > 0;
-  if (!has && sheets) {
-    for (let i = 0; i < sheets.length; i++) {
-      const sheet = sheets[i];
-      if (!sheet) continue;
-      if (sheet.href) {
-        has = true;
-        break;
-      }
-      const text = (sheet.ownerNode as Element | null)?.textContent;
-      if (text && text.includes('--ds-motion-exit')) {
-        has = true;
-        break;
-      }
+  if (cached) {
+    const owner = cached.sheet.ownerNode as Node | null;
+    if (owner?.isConnected && hasMotionToken(cached.sheet)) return true;
+    sheetCache.delete(doc);
+  }
+  const sheets = doc.styleSheets;
+  if (!sheets || sheets.length === 0) return false;
+  for (let i = 0; i < sheets.length; i++) {
+    const sheet = sheets[i];
+    if (sheet && hasMotionToken(sheet)) {
+      sheetCache.set(doc, { sheet });
+      return true;
     }
   }
-  sheetCache.set(doc, { count, has });
-  return has;
+  return false;
 }
 
 /** How long an overlay's exit lasts now, in milliseconds. */

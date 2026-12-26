@@ -2,6 +2,8 @@
 // so the main BrowserWindow starts on frame 0 with the user's theme, material,
 // zoom, UI font size, language, bounds, and maximized state before the hub
 // finishes starting and pushes live settings.
+import { lstatSync } from 'node:fs';
+import { dirname } from 'node:path';
 import tokens from '../../spec/tokens.json';
 import { readRegularSync } from '../../backend/shared/host/regular';
 import { write } from '../../backend/shared/host/userfile';
@@ -126,10 +128,18 @@ export function resolveStartupBounds(bounds: StartupBounds, workArea: Rect): Sta
   );
 }
 
+/** Refuses if the immediate parent directory is a symlink or non-directory.
+ * Checking only dirname(file) preserves OS root symlinks like macOS /tmp -> /private/tmp. */
+function hasSafeParentDir(file: string): boolean {
+  const st = lstatSync(dirname(file), { throwIfNoEntry: false });
+  return st === undefined || (!st.isSymbolicLink() && st.isDirectory());
+}
+
 /** Synchronously reads and validates `<userData>/startup-state.json`.
  * Returns undefined on missing, malformed, oversized, or non-regular files. */
 export function readStartupState(file: string): StartupState | undefined {
   try {
+    if (!hasSafeParentDir(file)) return undefined;
     const bytes = readRegularSync(file, MAX_STARTUP_STATE_BYTES, { noFollow: true });
     if (!bytes) return undefined;
     const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -143,6 +153,7 @@ export function readStartupState(file: string): StartupState | undefined {
  * Windows, refusing symlinks). Best-effort: returns false on I/O failure. */
 export function writeStartupState(file: string, state: StartupState): boolean {
   try {
+    if (!hasSafeParentDir(file)) return false;
     const sanitized = parseStartupState(state);
     if (!sanitized) return false;
     const payload = JSON.stringify(sanitized) + '\n';

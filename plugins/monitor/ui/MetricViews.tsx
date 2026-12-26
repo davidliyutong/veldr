@@ -11,7 +11,7 @@ import type { HistoryPoint } from './state';
 
 /** Clamped percentage gauge bar whose fill shifts to warning/error at high levels. */
 export function Meter({ pct, color, level, small }: { pct: number; color: string; level: MetricLevel; small?: boolean }) {
-  const clamped = Math.max(0, Math.min(100, pct));
+  const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
   const fillColor = level === 'hot' ? 'var(--error)' : level === 'warn' ? 'var(--warning)' : color;
   return (
     <div className={`monitor-meter${small ? ' small' : ''}`}>

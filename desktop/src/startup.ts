@@ -52,6 +52,7 @@ export function startupGate(show: () => void, opts: StartupGateOptions = {}): St
   const fallbackMs = opts.fallbackMs ?? PAGE_READY_FALLBACK_MS;
   const setTimer = opts.setTimer ?? defaultTimer;
   let serving = false;
+  let painted = false;
   let pageDone = false;
   let shown = false;
   let aborted = false;
@@ -76,6 +77,14 @@ export function startupGate(show: () => void, opts: StartupGateOptions = {}): St
     maybeShow();
   };
 
+  const armFallback = () => {
+    if (aborted || shown || pageDone || cancelFallback || !serving || !painted) return;
+    cancelFallback = setTimer(() => {
+      cancelFallback = undefined;
+      completePage();
+    }, fallbackMs);
+  };
+
   return {
     get serving() {
       return serving;
@@ -84,13 +93,12 @@ export function startupGate(show: () => void, opts: StartupGateOptions = {}): St
       if (aborted) return;
       serving = true;
       maybeShow();
+      armFallback();
     },
     windowReady() {
-      if (aborted || shown || pageDone || cancelFallback) return;
-      cancelFallback = setTimer(() => {
-        cancelFallback = undefined;
-        completePage();
-      }, fallbackMs);
+      if (aborted || shown || pageDone) return;
+      painted = true;
+      armFallback();
     },
     pageReady() {
       completePage();

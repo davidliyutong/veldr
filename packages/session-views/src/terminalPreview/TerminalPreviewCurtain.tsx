@@ -314,7 +314,8 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
       }
       // Fix layout height once before starting rAF frames so every frame
       // animates GPU-composited translateY only; commit final height on settle.
-      const motionH = startVel > 0 && to < 1 ? 1 : Math.max(heightRef.current, fracRef.current, to);
+      const activeH = fracRef.current > DRAWN_FRACTION ? heightRef.current : 0;
+      const motionH = startVel > 0 && to < 1 ? 1 : Math.max(activeH, fracRef.current, to);
       setMotionHeight(motionH);
       layerRef.current?.setAttribute('data-animating', 'true');
       springToRef.current = to;

@@ -163,9 +163,9 @@ describe('wheel stepping', () => {
 });
 
 describe('localStorage appearance mirror', () => {
-  it('applies cached theme, accent, material, opacity, uiFontSize, and density synchronously before settings load', () => {
+  it('applies cached appearance before UI settings load, ignores early backend catalog loads, and reconciles when catalog.ui loads', () => {
     setHostForTest(createDesktopHost({ materials: ['glass'] }));
-    useSettings.setState({ loaded: false, values: {} });
+    useSettings.setState({ loaded: false, catalog: {}, values: {} });
     storage.set(
       APPEARANCE_CACHE_KEY,
       JSON.stringify({
@@ -188,9 +188,28 @@ describe('localStorage appearance mirror', () => {
       expect(root.style.fontSize).toBe('15px');
       expect(root.dataset.density).toBe('comfortable');
 
-      // Reconciles cleanly back to authoritative hub settings when settings finish loading
+      // Backend settings loading first sets loaded=true while catalog.ui is still absent:
+      // must preserve cached appearance and localStorage without flashing defaults.
+      useSettings.setState({ loaded: true, catalog: { backend: { sections: [], defsRev: 1 } } });
+      expect(root.dataset.theme).toBe('light');
+      expect(root.dataset.accent).toBe('amber');
+      expect(root.dataset.material).toBe('glass');
+      expect(root.style.fontSize).toBe('15px');
+      expect(root.dataset.density).toBe('comfortable');
+      expect(readCachedAppearance()).toMatchObject({
+        theme: 'light',
+        colorTheme: 'amber',
+        material: 'glass',
+        uiFontSize: 15,
+        density: 'comfortable',
+      });
+
+      // Once catalog.ui arrives, reconciles cleanly back to authoritative hub settings
       // (even when hub values match builtin defaults and prefs references don't change).
-      useSettings.setState({ loaded: true });
+      useSettings.setState({
+        loaded: true,
+        catalog: { backend: { sections: [], defsRev: 1 }, ui: { sections: [], defsRev: 1 } },
+      });
       expect(root.dataset.material).toBeUndefined();
       expect(root.dataset.density).toBeUndefined();
       expect(root.style.fontSize).toBe('13px');
@@ -202,7 +221,7 @@ describe('localStorage appearance mirror', () => {
     } finally {
       stop();
       setHostForTest(undefined);
-      useSettings.setState({ loaded: false, values: {} });
+      useSettings.setState({ loaded: false, catalog: {}, values: {} });
     }
   });
 

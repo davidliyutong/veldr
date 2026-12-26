@@ -66,7 +66,8 @@ export interface DetachedEntry extends WindowEntry {
   transferred?: boolean;
 }
 
-export type TrackedWindow = (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard; showWindow?: () => void }) | DetachedEntry;
+export type TrackedWindow =
+  (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard; showWindow?: () => void; revealed?: boolean }) | DetachedEntry;
 
 export interface MainState {
   readonly platform: Platform;
@@ -254,12 +255,10 @@ export function liveWindows(state: MainState): TrackedWindow[] {
 }
 
 /** Captures the main window's restorable geometry without clobbering normal
- * bounds while maximized, minimized (Windows -32000 coords), or fullscreen. */
-export function captureMainWindowGeometry(win: BrowserWindow | undefined): { bounds?: StartupBounds; maximized: boolean } | undefined {
-  if (!win || win.isDestroyed()) return undefined;
-  const maximized = win.isMaximized();
-  const bounds = !win.isMinimized() && !win.isFullScreen() ? win.getNormalBounds() : undefined;
-  return { bounds, maximized };
+ * bounds or maximized state while minimized (Windows -32000 coords) or fullscreen. */
+export function captureMainWindowGeometry(win: BrowserWindow | undefined): { bounds: StartupBounds; maximized: boolean } | undefined {
+  if (!win || win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return undefined;
+  return { bounds: win.getNormalBounds(), maximized: win.isMaximized() };
 }
 
 export function advanceQuit(state: MainState, finish: () => void): void {
@@ -318,6 +317,10 @@ export function retireWindow(state: MainState, entry: TrackedWindow): boolean {
   state.presence?.removeWindow(id);
   state.remoteHubs?.detachWindow(id);
   if (entry.kind === 'main') {
+    if (state.bootGate) {
+      state.bootGate.abort();
+      state.bootGate = undefined;
+    }
     state.plugins?.emitMainWindowClosing(win);
     forgetMainPage(state);
   }

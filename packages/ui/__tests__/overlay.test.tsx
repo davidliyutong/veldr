@@ -426,6 +426,18 @@ describe('exits', () => {
       // With tokens.css loaded: static tokens.motion.exit without getComputedStyle.
       styleEl.textContent = ':root { --ds-motion-exit: 100ms; }';
       expect(exitDuration()).toBe(MOTION_EXIT_MS);
+      // Replacing the motion <style> with an unrelated <style> of the same count invalidates cache.
+      const replacement = document.createElement('style');
+      replacement.textContent = '.unrelated { display: block; }';
+      styleEl.replaceWith(replacement);
+      expect(exitDuration()).toBe(0);
+      replacement.replaceWith(styleEl);
+      expect(exitDuration()).toBe(MOTION_EXIT_MS);
+      // Mutating the cached <style> to remove --ds-motion-exit also invalidates cache.
+      styleEl.textContent = '.other { color: blue; }';
+      expect(exitDuration()).toBe(0);
+      styleEl.textContent = ':root { --ds-motion-exit: 100ms; }';
+      expect(exitDuration()).toBe(MOTION_EXIT_MS);
       // Explicit data-motion="reduced" forces instant exit.
       document.documentElement.dataset.motion = 'reduced';
       expect(exitDuration()).toBe(0);

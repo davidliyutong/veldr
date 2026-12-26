@@ -76,7 +76,8 @@ export function TaskProgress({ task, action }: { task: Task; action?: ReactNode 
     isIndeterminate: indeterminate,
   });
   const detail = taskDetail(task);
-  const fill = Math.max(0, Math.min(100, task.percent ?? 0)) / 100;
+  const rawPct = task.percent ?? 0;
+  const fill = (Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0) / 100;
   return (
     <div className="ui-task" data-task={task.id} data-state={task.state} data-indeterminate={indeterminate || undefined}>
       <div className="ui-task-head">

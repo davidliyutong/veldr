@@ -126,6 +126,7 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
   if (state.reportingError || state.quitting) return;
   state.reportingError = true;
   state.bootGate?.abort();
+  state.bootGate = undefined;
   console.error(error);
   // Stop before showing a modal dialog, including after a startup timeout.
   disposeRuntimeServices(state);
@@ -148,7 +149,8 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
 export function registerAppLifecycle(state: MainState, windows: WindowController): void {
   app.on('before-quit', (event) => {
     if (!state.screenshotMode.enabled && state.startupState) {
-      const geom = captureMainWindowGeometry(state.mainWindow);
+      const main = state.windows.get(MAIN_WINDOW_ID);
+      const geom = main?.kind === 'main' && main.revealed ? captureMainWindowGeometry(main.win) : undefined;
       state.startupState.flush(geom?.bounds, geom?.maximized);
     }
     // Close tracked windows sequentially (dirty windows first) so cancelling quit
@@ -165,6 +167,7 @@ export function registerAppLifecycle(state: MainState, windows: WindowController
     }
     state.quitting = true;
     state.bootGate?.abort();
+    state.bootGate = undefined;
     disposeRuntimeServices(state);
     state.notifications.closeAll();
     if (state.stopped) return;

@@ -115,24 +115,64 @@ function DetachedTab({ portal }: { portal: PortalTab }) {
     portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
   );
   useLayoutEffect(() => followWindow(portal), [portal]);
-  // Reveal the hidden detached BrowserWindow once mount() has cloned stylesheets
-  // and this portal has committed its first frame (preventing blank white flash).
+  // Reveal the hidden detached BrowserWindow once mount() has cloned stylesheets,
+  // all cloned <link rel="stylesheet"> tags have settled, and this portal has
+  // committed its first paint (double-rAF, matching main.tsx).
   useEffect(() => {
     let cancelled = false;
-    let raf = 0;
+    let raf1 = 0;
+    let raf2 = 0;
     const win = !target.closed && typeof target.requestAnimationFrame === 'function' ? target : mainWindow();
+    const cleanups: Array<() => void> = [];
     const signal = () => {
       if (cancelled) return;
       portal.ports.window.signalReady();
     };
-    if (typeof win?.requestAnimationFrame === 'function') {
-      raf = win.requestAnimationFrame(signal);
+    const scheduleReveal = () => {
+      if (cancelled) return;
+      if (typeof win?.requestAnimationFrame === 'function') {
+        raf1 = win.requestAnimationFrame(() => {
+          raf1 = 0;
+          if (cancelled) return;
+          raf2 = win.requestAnimationFrame(() => {
+            raf2 = 0;
+            signal();
+          });
+        });
+      } else {
+        signal();
+      }
+    };
+    const pendingLinks = target.closed
+      ? []
+      : Array.from(target.document.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')).filter((link) => !link.sheet);
+    if (pendingLinks.length === 0) {
+      scheduleReveal();
     } else {
-      signal();
+      let remaining = pendingLinks.length;
+      const done = () => {
+        remaining -= 1;
+        if (remaining <= 0) scheduleReveal();
+      };
+      for (const link of pendingLinks) {
+        const onFinish = () => {
+          link.removeEventListener('load', onFinish);
+          link.removeEventListener('error', onFinish);
+          done();
+        };
+        link.addEventListener('load', onFinish, { once: true });
+        link.addEventListener('error', onFinish, { once: true });
+        cleanups.push(() => {
+          link.removeEventListener('load', onFinish);
+          link.removeEventListener('error', onFinish);
+        });
+      }
     }
     return () => {
       cancelled = true;
-      if (raf && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(raf);
+      for (const cleanup of cleanups) cleanup();
+      if (raf1 && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(raf1);
+      if (raf2 && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(raf2);
     };
   }, [portal, target]);
   useLayoutEffect(() => {

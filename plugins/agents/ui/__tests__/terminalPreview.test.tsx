@@ -725,6 +725,44 @@ describe('TerminalPreviewCurtain component behavior', () => {
       expect(layoutHeight()).toBeCloseTo(0.5, 3);
       expect(offsetY()).toBe('0%');
 
+      // Fullscreen -> Cli -> Split must NOT inherit stale heightRef=1 when reopening from folded.
+      await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen));
+      for (let i = 0; i < 120 && frames.size; i++) {
+        t += 16;
+        const batch = [...frames.values()];
+        frames.clear();
+        await act(async () => {
+          for (const cb of batch) cb(t);
+        });
+      }
+      expect(layoutHeight()).toBe(1);
+
+      await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Cli));
+      for (let i = 0; i < 120 && frames.size; i++) {
+        t += 16;
+        const batch = [...frames.values()];
+        frames.clear();
+        await act(async () => {
+          for (const cb of batch) cb(t);
+        });
+      }
+      expect(fraction()).toBe(0);
+
+      await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split));
+      expect(layer.getAttribute('data-animating')).toBe('true');
+      expect(layoutHeight()).toBeCloseTo(0.5, 3);
+      for (let i = 0; i < 120 && frames.size; i++) {
+        t += 16;
+        const batch = [...frames.values()];
+        frames.clear();
+        await act(async () => {
+          for (const cb of batch) cb(t);
+        });
+        expect(layoutHeight()).toBeCloseTo(0.5, 3);
+      }
+      expect(layoutHeight()).toBeCloseTo(0.5, 3);
+      expect(offsetY()).toBe('0%');
+
       // With reduced motion, mode changes commit immediately with zero rAF frames.
       mockReducedMotion(true);
       await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen));

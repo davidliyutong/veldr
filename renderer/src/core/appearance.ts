@@ -276,7 +276,7 @@ export function writeCachedAppearance(p: Pick<Prefs, keyof AppearanceCache>): vo
 
 function hasAuthoritativeSettings(): boolean {
   const state = useSettings.getState();
-  if (state.loaded) return true;
+  if (state.catalog.ui) return true;
   return MIRRORED_SETTING_KEYS.some((key) => {
     const row = state.values[key];
     return row !== undefined && row.source !== 'default';
@@ -294,13 +294,17 @@ export function initAppearance() {
   if (!cached && hasAuthoritativeSettings()) writeCachedAppearance(getPrefs());
   const offPrefs = usePrefs.subscribe((s, prev) => {
     if (s.prefs !== prev.prefs) {
-      cached = undefined;
-      apply(s.prefs);
-      writeCachedAppearance(s.prefs);
+      if (hasAuthoritativeSettings()) {
+        cached = undefined;
+        apply(s.prefs);
+        writeCachedAppearance(s.prefs);
+      } else {
+        apply(effective());
+      }
     }
   });
   const offSettings = useSettings.subscribe((s, prev) => {
-    if (s.loaded && !prev.loaded) {
+    if (Boolean(s.catalog.ui) && !prev.catalog.ui) {
       cached = undefined;
       const prefs = getPrefs();
       apply(prefs);

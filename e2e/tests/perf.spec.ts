@@ -410,10 +410,11 @@ async function dragHandle(app: Page, selector: string, offsets: readonly number[
   await expect(wsRows).toHaveCount(2);
 
   const tabs = app.getByRole('tablist', { name: 'Tabs' }).getByRole('tab');
-  while ((await tabs.count()) > 0) {
+  for (let attempts = 0; attempts < 10 && (await tabs.count()) > 0; attempts++) {
     await app.keyboard.press(`${mod}+w`);
     await app.waitForTimeout(100);
   }
+  await expect(tabs).toHaveCount(0);
   await expect(app.locator('.workspace-empty[data-empty="tabs"]')).toBeVisible();
   await wsRows.nth(0).click();
   await expect(tabs).toHaveCount(3);
