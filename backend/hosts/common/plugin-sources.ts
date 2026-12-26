@@ -64,55 +64,84 @@ async function materialize(base: string, bundled: BundledSource) {
   const directory = join(hostDir(base), 'plugin-source');
   await ensurePrivateDir(directory);
   const pins = new Map<string, Pin>();
-  for (const { id, bytes, defaultInstall } of await bundled()) {
-    const sha = digest(bytes);
-    const name = 'plugin-' + pluginId.parse(id) + '-' + sha + '.zip';
-    if ([...pins.values()].some((p) => p.id === id)) throw Error('duplicate bundled plugin: ' + id);
+  const seenIds = new Set<string>();
+  const buffers = new Map<string, Buffer>();
+  const entries = (await bundled()).map(({ id, bytes, defaultInstall }) => {
+    const parsed = pluginId.parse(id);
+    if (seenIds.has(parsed)) throw Error('duplicate bundled plugin: ' + id);
+    seenIds.add(parsed);
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+    const sha = digest(buf);
+    const name = 'plugin-' + parsed + '-' + sha + '.zip';
     pins.set(name, { id, digest: sha, defaultInstall });
-    const path = join(directory, name);
-    const cached = await readRegular(path, MAX_ZIP, { noFollow: true }).catch(() => null);
-    if (!cached || digest(cached) !== sha) write(path, bytes, { private: true, lock: false });
-  }
+    buffers.set(name, buf);
+    return { name, sha, buf };
+  });
+  await Promise.all(
+    entries.map(async ({ name, sha, buf }) => {
+      const path = join(directory, name);
+      const cached = await readRegular(path, MAX_ZIP, { noFollow: true }).catch(() => null);
+      if (!cached || digest(cached) !== sha) write(path, buf, { private: true, lock: false });
+    }),
+  );
   const source = localSource('builtin', await realpath(directory));
-  for (const { name } of await source.files()) {
-    if (/^plugin-[a-z][a-z0-9]*-[0-9a-f]{64}\.zip$/.test(name) && !pins.has(name)) await unlink(join(directory, name));
-  }
-  return { source, pins };
+  const stale = (await source.files()).filter(({ name }) => /^plugin-[a-z][a-z0-9]*-[0-9a-f]{64}\.zip$/.test(name) && !pins.has(name));
+  await Promise.all(stale.map(({ name }) => unlink(join(directory, name))));
+  return { source, pins, buffers: buffers as ReadonlyMap<string, Buffer> };
 }
 
-async function index(source: Source, validate: Validate, pins?: ReadonlyMap<string, Pin>): Promise<Index> {
+async function index(
+  source: Source,
+  validate: Validate,
+  pins?: ReadonlyMap<string, Pin>,
+  buffers?: ReadonlyMap<string, Buffer>,
+): Promise<Index & { verified: Map<string, Distribution> }> {
   const { id, kind, location } = source;
   const info: PluginSource = { id, kind, location, unavailable: false, rejected: [], packages: [] };
   const candidates: Candidate[] = [];
+  const verified = new Map<string, Distribution>();
   const files = await source.files().catch(() => {
     info.unavailable = true;
     return [];
   });
+  const targets = pins ? files.filter((file) => pins.has(file.name)) : files;
+  type Outcome = { ok: true; file: PackageFile; pin?: Pin; dist: Distribution } | { ok: false; file: PackageFile; error: unknown };
+  const outcomes: Outcome[] = await Promise.all(
+    targets.map(async (file): Promise<Outcome> => {
+      const pin = pins?.get(file.name);
+      try {
+        const bytes = buffers?.get(file.name) ?? (await file.read());
+        const dist = await validate(bytes);
+        if (pin && (dist.digest !== pin.digest || dist.manifest.id !== pin.id)) throw new PackageFailure('changed');
+        return { ok: true, file, pin, dist };
+      } catch (error) {
+        return { ok: false, file, error };
+      }
+    }),
+  );
   const seen = new Set<string>();
-  for (const file of files) {
-    const pin = pins?.get(file.name);
-    if (pins && !pin) continue;
-    try {
-      const dist = await validate(await file.read());
-      if (pin && (dist.digest !== pin.digest || dist.manifest.id !== pin.id)) throw new PackageFailure('changed');
-      if (seen.has(dist.digest)) continue;
-      seen.add(dist.digest);
-      const preview = { ...describePackage(dist), source: id, defaultInstall: !!pin?.defaultInstall };
-      info.packages.push(preview);
-      candidates.push({
-        ...preview,
-        location,
-        async open() {
-          const bytes = await file.read();
-          if (digest(bytes) !== preview.digest) throw new PackageFailure('changed');
-          return { dist: await validate(bytes), source: id, bytes };
-        },
-      });
-    } catch (error) {
-      info.rejected.push({ file: file.name, issue: packageIssue(error) });
+  for (const outcome of outcomes) {
+    if (!outcome.ok) {
+      info.rejected.push({ file: outcome.file.name, issue: packageIssue(outcome.error) });
+      continue;
     }
+    const { file, pin, dist } = outcome;
+    if (seen.has(dist.digest)) continue;
+    seen.add(dist.digest);
+    verified.set(dist.digest, dist);
+    const preview = { ...describePackage(dist), source: id, defaultInstall: !!pin?.defaultInstall };
+    info.packages.push(preview);
+    candidates.push({
+      ...preview,
+      location,
+      async open() {
+        const bytes = await file.read();
+        if (digest(bytes) !== preview.digest) throw new PackageFailure('changed');
+        return { dist: await validate(bytes), source: id, bytes };
+      },
+    });
   }
-  return { info, candidates };
+  return { info, candidates, verified };
 }
 
 export const directoryId = (directory: string) => digest(Buffer.from(directory));
@@ -126,11 +155,16 @@ export class PackageSources {
     this.#validate = validate;
   }
 
-  async initialize(base: string, bundled: BundledSource, report: (error: unknown) => void) {
-    const { source, pins } = await materialize(base, bundled);
-    this.#builtin = await index(source, this.#validate, pins);
+  async initialize(
+    base: string,
+    bundled: BundledSource,
+    report: (error: unknown) => void,
+  ): Promise<{ defaults: Candidate[]; verified: ReadonlyMap<string, Distribution> }> {
+    const { source, pins, buffers } = await materialize(base, bundled);
+    const { info, candidates, verified } = await index(source, this.#validate, pins, buffers);
+    this.#builtin = { info, candidates };
     if (this.#builtin.candidates.length !== pins.size) report(Error('incomplete bundled plugin source'));
-    return this.#builtin.candidates.filter((item) => item.defaultInstall);
+    return { defaults: this.#builtin.candidates.filter((item) => item.defaultInstall), verified };
   }
 
   shipped(id: string, sha: string) {
@@ -139,10 +173,9 @@ export class PackageSources {
 
   async scan(only?: string) {
     const sources = this.#builtin && (!only || only === 'builtin') ? [this.#builtin] : [];
-    for (const { id, kind, location } of this.#store.sources()) {
-      if (only && only !== id) continue;
-      if (kind === 'directory') sources.push(await index(localSource(id, location), this.#validate));
-    }
+    const dirs = this.#store.sources().filter(({ id, kind }) => (!only || only === id) && kind === 'directory');
+    const scanned = await Promise.all(dirs.map(({ id, location }) => index(localSource(id, location), this.#validate)));
+    for (const { info, candidates } of scanned) sources.push({ info, candidates });
     return sources;
   }
 

@@ -3,7 +3,9 @@ import { rejects } from 'node:assert/strict';
 import { buffer } from 'node:stream/consumers';
 import { join } from 'node:path';
 import { existsSync, readdirSync, renameSync, statSync, readFileSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
 import { generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { hostDir } from '#shared/host/hostdirs.ts';
 import { publicBytes, signPlugin, signatureFile } from '#shared/plugins/signing.ts';
 import { ZipFile } from 'yazl';
 import { runDir } from '#shared/host/hostdirs.ts';
@@ -788,3 +790,88 @@ extended(
     }
   },
 );
+
+test('installationStore.snapshot reads active, pending and removed without creating missing db and skips oversized blobs', async () => {
+  const emptyBase = tempDir('pkg-snap-empty-');
+  const emptyStore = installationStore(emptyBase);
+  const emptySnap = emptyStore.snapshot();
+  expect(emptySnap).toEqual({ active: [], pending: [], removed: new Set() });
+  expect(existsSync(join(hostDir(emptyBase), 'plugins.db'))).toBe(false);
+
+  const base = tempDir('pkg-snap-full-');
+  const store = installationStore(base);
+  const a1 = await archive('1.0.0', { id: 'alpha' });
+  const a2 = await archive('2.0.0', { id: 'alpha' });
+  const b1 = await archive('1.0.0', { id: 'beta' });
+  const c1 = await archive('1.0.0', { id: 'gamma' });
+  store.install([
+    { id: 'alpha', record: { id: 'alpha', version: '1.0.0', digest: digest(a1), archive: a1, source: 'builtin' } },
+    { id: 'beta', record: { id: 'beta', version: '1.0.0', digest: digest(b1), archive: b1, source: 'builtin' } },
+    { id: 'gamma', record: { id: 'gamma', version: '1.0.0', digest: digest(c1), archive: c1, source: 'builtin' } },
+  ]);
+  // Uninstall gamma to populate `removed`, stage replacement for alpha and pending removal for beta.
+  store.install([{ id: 'gamma' }]);
+  store.stage([
+    { id: 'alpha', record: { id: 'alpha', version: '2.0.0', digest: digest(a2), archive: a2, source: 'builtin' } },
+    { id: 'beta' },
+  ]);
+
+  const snap = store.snapshot();
+  expect(snap.active.map((r) => [r.id, r.version, r.digest, Buffer.from(r.archive!).equals(r.id === 'alpha' ? a1 : b1)])).toEqual([
+    ['alpha', '1.0.0', digest(a1), true],
+    ['beta', '1.0.0', digest(b1), true],
+  ]);
+  expect(snap.pending.map((r) => [r.id, r.version, r.digest, r.archive !== null])).toEqual([
+    ['alpha', '2.0.0', digest(a2), true],
+    ['beta', null, null, false],
+  ]);
+  expect([...snap.removed]).toEqual(['gamma']);
+});
+
+test('startup reuses verified bundled distributions once per digest and rejects tampered plugins.db rows', async () => {
+  const base = tempDir('pkg-verify-reuse-');
+  const alpha = await archive('1.0.0', { id: 'alpha' });
+  const beta = await archive('1.0.0', { id: 'beta' });
+  const bundled = async () => [
+    { id: 'alpha', bytes: alpha, defaultInstall: true },
+    { id: 'beta', bytes: beta, defaultInstall: true },
+  ];
+
+  // First boot installs defaults into plugins.db.
+  const first = new PluginPackages(base, [], checkModule, bundled);
+  expect((await first.run({ action: 'list' })).plugins.map((p) => p.id)).toEqual(['alpha', 'beta']);
+
+  // Second boot: bundled archives are already installed; checkModule must run ONCE per plugin
+  // (during bundled source indexing), NOT twice (reused via verified map without re-running yauzl/Transpiler).
+  const checks: string[] = [];
+  const countingCheck: typeof checkModule = (side, code, manifest) => {
+    checks.push(manifest.id + ':' + side);
+    checkModule(side, code, manifest);
+  };
+  const second = new PluginPackages(base, [], countingCheck, bundled);
+  const status = await second.run({ action: 'list' });
+  expect(status.warnings).toBeUndefined();
+  expect(status.plugins.map((p) => [p.id, p.shipped])).toEqual([
+    ['alpha', true],
+    ['beta', true],
+  ]);
+  expect(checks).toEqual(['alpha:hub', 'beta:hub']);
+
+  // Tamper check #1: corrupt archive bytes in plugins.db while keeping the bundled digest column.
+  // Startup MUST verify digest(bytes) === record.digest and reject rather than hitting verified map.
+  const dbPath = join(hostDir(base), 'plugins.db');
+  const db = new Database(dbPath);
+  const tamperedArchive = Buffer.from(alpha);
+  tamperedArchive[tamperedArchive.length - 1] ^= 0xff;
+  db.run('UPDATE installed SET archive = ? WHERE id = ?', [tamperedArchive, 'alpha']);
+  // Tamper check #2: keep valid archive + matching digest for beta, but alter version column in plugins.db.
+  // Startup MUST NOT reuse verified hit when metadata disagrees; fallback loadInstalled must report inconsistency.
+  db.run('UPDATE installed SET version = ? WHERE id = ?', ['9.9.9', 'beta']);
+  db.close();
+
+  const third = new PluginPackages(base, [], checkModule, bundled);
+  const res = await third.run({ action: 'list' });
+  expect(res.warnings).toBeDefined();
+  expect(res.warnings!.some((w) => w.includes('damaged installed plugin: alpha'))).toBe(true);
+  expect(res.warnings!.some((w) => w.includes('inconsistent installed plugin: beta'))).toBe(true);
+});

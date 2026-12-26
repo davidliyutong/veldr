@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { activationOrder, needsReload } from './manifest.ts';
+import { activationLevels, activationOrder, needsReload } from './manifest.ts';
 import { hubManifest } from '#shared/plugins/manifest.ts';
 import { checkClaims } from './routes.ts';
 import { declareHub } from './declarations.ts';
@@ -11,7 +11,17 @@ const client = { id: 'c', order: 1, hub: { ...base, requires: ['p'] } };
 
 test('only required providers determine activation levels, with cycles and unsafe reload edges rejected', () => {
   const observer = { id: 'o', order: 2, hub: { ...base, uses: ['c'] } };
+  expect(activationLevels([client, provider, observer]).map((level) => level.map((p) => p.id))).toEqual([['o', 'p'], ['c']]);
   expect(activationOrder([client, provider, observer]).map((p) => p.id)).toEqual(['o', 'p', 'c']);
+  const diamond = [
+    { id: 'e', order: 1, hub: { requires: ['c', 'd'] } },
+    { id: 'd', order: 2, hub: { requires: ['a', 'b'] } },
+    { id: 'c', order: 1, hub: { requires: ['a'] } },
+    { id: 'b', order: 2, hub: {} },
+    { id: 'a', order: 1, hub: {} },
+  ];
+  expect(activationLevels(diamond).map((level) => level.map((p) => p.id))).toEqual([['a', 'b'], ['c', 'd'], ['e']]);
+  expect(activationOrder(diamond).map((p) => p.id)).toEqual(['a', 'b', 'c', 'd', 'e']);
   expect(() => activationOrder([client, { ...provider, hub: { ...base, requires: ['c'] } }])).toThrow('cyclic');
   expect(() => activationOrder([observer])).toThrow('invalid hub dependency');
   expect(() => activationOrder([{ ...client, desktop: true }, provider])).toThrow('reload');

@@ -9,7 +9,7 @@ import { collectCapabilities, coreCapabilities, pluginCapabilities } from '../hu
 import type { Http } from '../http/app.ts';
 import type { Declarations } from './declarations.ts';
 import type { Kernel } from './host.ts';
-import { activationOrder, type Entry } from './manifest.ts';
+import { activationLevels, type Entry } from './manifest.ts';
 import { hubManifest, pluginId } from '#shared/plugins/manifest.ts';
 import { installPages, type PageSlot } from './pages.ts';
 import { checkClaims } from './routes.ts';
@@ -76,10 +76,11 @@ export function resolveEntry(entry: CatalogEntry): Resolved {
 /** The effective catalog owns all reservations, including disabled entries.
  * Building another one never runs plugin code beyond its declarations. */
 export function catalogOf(byId: ReadonlyMap<string, Resolved>) {
-  const entries = activationOrder(
+  const levels: readonly (readonly Resolved[])[] = activationLevels(
     [...byId.values()].map((e) => e.manifest),
     { allowMissing: true },
-  ).map((m) => byId.get(m.id)!);
+  ).map((level) => level.map((m) => byId.get(m.id)!));
+  const entries = levels.flat();
   // Admission must work even if all currently disabled plugins are
   // later enabled together, before any code or store changes hands.
   const packages = entries.map(distributionOf).filter((d): d is Distribution => !!d);
@@ -154,7 +155,7 @@ export function catalogOf(byId: ReadonlyMap<string, Resolved>) {
     if (pkg?.panel) keys.push('view.panel.' + pkg.id);
     shortcuts.push(...pluginShortcuts(pkg.id, pkg.shortcuts ?? [], keys, pkg.shortcutSection));
   }
-  return { entries, byId, capabilities, ui, switches, dependents, agents, forward, values, shortcuts, sections };
+  return { entries, levels, byId, capabilities, ui, switches, dependents, agents, forward, values, shortcuts, sections };
 }
 
 export type Catalog = ReturnType<typeof catalogOf>;
