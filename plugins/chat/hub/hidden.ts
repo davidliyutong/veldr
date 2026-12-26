@@ -12,6 +12,9 @@ const MIGRATIONS = [
 		at INTEGER NOT NULL,
 		PRIMARY KEY (user, machine, kind, session)
 	);`,
+  `CREATE INDEX idx_chat_hidden_user_at ON chat_hidden_sessions (user, at DESC);
+	CREATE INDEX idx_chat_hidden_at ON chat_hidden_sessions (at DESC);
+	CREATE INDEX idx_chat_hidden_machine ON chat_hidden_sessions (machine);`,
 ];
 
 /** How many sessions one user keeps hidden, at most. */

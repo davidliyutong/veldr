@@ -536,7 +536,7 @@ export function routes(
     const side = b.side === true;
     if (upToSeq && !side) c.var.audit.upToSeq = upToSeq;
     if (side) c.var.audit.side = true;
-    let kind = board.watch.snapshot().machines[c.var.machine.id]?.states.find((s) => s.id === id)?.kind;
+    let kind = board.watch.stateOf(c.var.machine.id, id)?.kind;
     if (!kind) {
       try {
         const listed = await ask(c, { op: chat.Op.Chats }, { start: false });

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, test } from 'bun:test';
+import { afterEach, describe, expect, jest, spyOn, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
@@ -609,5 +609,61 @@ describe('page', () => {
     jest.useRealTimers();
     expect(await pg.closed()).toBe(1013);
     expect(page.closed).toBe(true);
+  });
+
+  test('relay skips JSON.parse for non-ack frames while parsing standard, reordered, and oversized acks', async () => {
+    const r = await start();
+    const id = newChat(r);
+    const pg = await r.page();
+    pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
+    await pg.expect('attached');
+    await attachedN(r, 1);
+
+    const parseSpy = spyOn(JSON, 'parse');
+    try {
+      const largePayload = 'x'.repeat(8192);
+      const largeEv = { seq: 1, t: chat.EventType.Update, live: true, item: 'm1', update: { text: largePayload } } satisfies chat.Event;
+      const plainEv = { seq: 2, t: chat.EventType.Turn, state: chat.TurnState.Start } satisfies chat.Event;
+      const ackLikeEv = {
+        seq: 3,
+        t: chat.EventType.Update,
+        live: true,
+        item: 'm2',
+        update: { text: 'contains "ack" token' },
+      } satisfies chat.Event;
+      await r.host.emit(id, largeEv);
+      await r.host.emit(id, plainEv);
+      await r.host.emit(id, ackLikeEv);
+
+      const m1 = await pg.expect('event');
+      const m2 = await pg.expect('event');
+      const m3 = await pg.expect('event');
+      expect(ev(m1)).toEqual(largeEv);
+      expect(ev(m2)).toEqual(plainEv);
+      expect(ev(m3)).toEqual(ackLikeEv);
+
+      // Sub.relay must not call JSON.parse on raw non-ack event lines that lack the ack token.
+      const rawLargeLine = JSON.stringify(largeEv);
+      const rawPlainLine = JSON.stringify(plainEv);
+      const parsedInputs = parseSpy.mock.calls.map((c) => c[0]);
+      expect(parsedInputs).not.toContain(rawLargeLine);
+      expect(parsedInputs).not.toContain(rawPlainLine);
+
+      // Oversized (> 4096 B) ack starting with {"t":"ack" still routes as an ack.
+      r.host.ackErr.set('compact', { code: chat.Code.Failed, message: 'e'.repeat(5000) });
+      pg.send({ op: 'command', id: 'big-ack', m: 'gpu', chat: id, cmd: { op: 'compact' } });
+      const bigAck = await pg.expect('ack');
+      expect(bigAck).toMatchObject({ t: 'ack', id: 'big-ack', error: { code: chat.Code.Failed } });
+
+      // Reordered small ack ({"id":...,"t":"ack"}) still routes via the fallback token check.
+      r.host.holdAcks = true;
+      pg.send({ op: 'command', id: 'reordered-ack', m: 'gpu', chat: id, cmd: { op: 'cancel' } });
+      await waitFor('command recorded', () => r.host.commands.length === 2);
+      const hubCmdId = r.host.commands.at(-1)!.id;
+      await r.host.emit(id, { id: hubCmdId, t: chat.EventType.Ack });
+      expect(await pg.expect('ack')).toEqual({ t: 'ack', id: 'reordered-ack' });
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

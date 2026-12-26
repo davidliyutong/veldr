@@ -195,7 +195,7 @@ export class ChatSwitchboard {
 
   /** Last watched workspaceId of chat id on machine m, if known. */
   workspaceOf(m: string, id: string): string | undefined {
-    const ws = this.watch.snapshot().machines[m]?.states.find((s) => s.id === id)?.workspaceId;
+    const ws = this.watch.stateOf(m, id)?.workspaceId;
     return ws || undefined;
   }
 
@@ -321,7 +321,7 @@ export class ChatSwitchboard {
         };
       },
     );
-    const states = this.watch.snapshot().machines[m]?.states;
+    const states = this.watch.statesOf(m);
     return {
       sessions: overlaySessionChats(cached.sessions, o.kind, states),
       nextCursor: cached.nextCursor,
