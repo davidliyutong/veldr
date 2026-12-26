@@ -67,7 +67,7 @@ it('draws a message that streams a block at a time, once a frame, and settles in
     // The first block is not drawn again.
     expect(rendered).toEqual(['One.', 'Two', 'Two and']);
     // Completion without cross-block definitions settles in place: block 0 is
-    // NOT re-rendered or unmounted, and .md-stream/.conv-stream disappear.
+    // NOT re-rendered or unmounted, .md-stream disappears, and .md-settled keeps streamClassName.
     await act(async () => {
       source.emit({
         seq: 1,
@@ -80,8 +80,7 @@ it('draws a message that streams a block at a time, once a frame, and settles in
     expect(rendered).toEqual(['One.', 'Two', 'Two and', 'Two and three.']);
     expect(qa('.md-mock')[0]).toBe(block0El);
     expect(q('.md-stream')).toBeNull();
-    expect(q('.conv-stream')).toBeNull();
-    expect(q('.md-settled.md-settled-compact')).not.toBeNull();
+    expect(q('.md-settled.conv-stream')).not.toBeNull();
     expect(messages()).toEqual(['One.', 'Two and three.']);
   } finally {
     vi.useRealTimers();

@@ -8,7 +8,7 @@
 // folds with ← →, a table sorts by its headers.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type ReactElement, act } from 'react';
+import { type ReactElement, act, useState } from 'react';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
 
 import { closeMenu, isItem, useMenu, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
@@ -962,5 +962,54 @@ describe('performance caches (Wave 5C)', () => {
     expect(focusedKey()).toBe('row003');
     // Each arrow re-renders rows (25 rows * 1 canPick each); without memoized pickable it would be 2x (50 per render).
     expect(selectable.mock.calls.length - beforeArrows).toBeLessThanOrEqual(50);
+  });
+
+  it('restores keyboard focus to the row when an inline editor inside it unmounts without changing keys', async () => {
+    const items = many(5);
+    const getKey = (i: Item) => i.id;
+    const textValue = (i: Item) => i.name;
+
+    function InlineEditHarness() {
+      const [editing, setEditing] = useState<string | null>(null);
+      return (
+        <List
+          label="Inline edit"
+          items={items}
+          getKey={getKey}
+          textValue={textValue}
+          onRename={(key) => setEditing(key)}
+          renderRow={(i) =>
+            editing === i.id ? (
+              <input
+                data-inline-rename={i.id}
+                defaultValue={i.name}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Escape') {
+                    ev.stopPropagation();
+                    setEditing(null);
+                  }
+                }}
+              />
+            ) : (
+              <RowContent title={i.name} />
+            )
+          }
+        />
+      );
+    }
+
+    await render(<InlineEditHarness />);
+    focus('row001');
+    press('F2');
+    const input = ui.host.querySelector<HTMLInputElement>('input[data-inline-rename="row001"]')!;
+    expect(input).not.toBeNull();
+    act(() => input.focus());
+    expect(document.activeElement).toBe(input);
+
+    // Closing the inline input unmounts the focused element without changing items/keys:
+    // focus must return to row001 rather than falling to document.body.
+    press('Escape', {}, input);
+    expect(ui.host.querySelector('input[data-inline-rename]')).toBeNull();
+    expect(document.activeElement).toBe(row('row001'));
   });
 });

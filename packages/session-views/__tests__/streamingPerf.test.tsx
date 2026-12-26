@@ -5,9 +5,10 @@
 // 2. `<Pieces>` memoizes each line (`CodeLine`) so unchanged prefix lines skip reconciliation.
 // 3. `useObserveMountedItems` does not re-measure unchanged items or call `getComputedStyle` on streaming tail updates.
 
-import { act, createElement, createRef, useRef } from 'react';
+import { act, createElement, createRef, StrictMode, useRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Conversation as State, ImageContent, Item, ToolDiff, ToolItem } from '@workspace/conversation/model';
+import type { WindowState } from '@workspace/conversation/source';
 import { clearSavedScrolls, peekSavedScroll } from '@workspace/conversation/scrollState';
 import { FakeSource, prompt } from '@workspace/conversation/testing/fakeSource';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
@@ -21,6 +22,8 @@ import {
   highlight,
   highlightCached,
   highlightIncrementalSync,
+  lookupStreamingHandoff,
+  stashStreamingHandoff,
   type Piece,
 } from '@workspace/session-views/highlight/highlighter';
 import { markdownBody } from '@workspace/session-views/markdown/MarkdownBody';
@@ -484,6 +487,47 @@ describe('async cold large Code rendering & abort-on-unmount', () => {
     for (let i = 0; i < 5; i++) await nextMacrotask();
     expect(highlightCached(abortedCode, 'typescript')).toBeUndefined();
   });
+
+  it('never stashes stale incremental handoff state under a wrong language or unhighlighted suffix on unmount', async () => {
+    await act(async () => {
+      ui.draw(createElement(Code, { text: 'const seed = 1;', lang: 'typescript' }));
+    });
+    for (let i = 0; i < 15 && !highlightIncrementalSync('const seed = 1;', 'typescript', undefined, { cache: false }); i++) {
+      await act(async () => void (await Promise.resolve()));
+    }
+    const tsState = highlightIncrementalSync('const a = 1;', 'typescript', undefined, { cache: false })!;
+    expect(tsState).toBeDefined();
+
+    // Direct guard: stashStreamingHandoff ignores mismatched state.lang vs id, and removes prevLang key on switch.
+    stashStreamingHandoff('const a = 1;', 'python', tsState);
+    expect(lookupStreamingHandoff('const a = 1;', 'python')).toBeUndefined();
+    stashStreamingHandoff('const a = 1;', 'typescript', tsState);
+    expect(lookupStreamingHandoff('const a = 1;', 'typescript')).toBe(tsState);
+
+    // 1. Live <Code> starts with 5 lines of TS, then grows past COLD_SYNC_MAX_CHARS & >40 new lines
+    //    (async slice pending) and unmounts immediately.
+    const shortTs = Array.from({ length: 5 }, (_, i) => `const k${i} = ${i};`).join('\n');
+    const longTs = `${shortTs}\n${Array.from({ length: 120 }, (_, i) => `export const extra_long_identifier_${i}: string = "value_${i}";`).join('\n')}`;
+    expect(longTs.length).toBeGreaterThan(COLD_SYNC_MAX_CHARS);
+    await act(async () => ui.draw(createElement(Code, { text: shortTs, lang: 'typescript', live: true })));
+    act(() => ui.draw(createElement(Code, { text: longTs, lang: 'typescript', live: true })));
+    await ui.unmount();
+
+    // Handoff must be keyed by the 5-line tokenized prefix, NOT falsely mapped as an exact match for the 70-line text.
+    const prefixHandoff = lookupStreamingHandoff(shortTs, 'typescript');
+    expect(prefixHandoff?.rawLines).toHaveLength(5);
+    const longLookup = lookupStreamingHandoff(longTs, 'typescript');
+    expect(longLookup?.rawLines).toHaveLength(5);
+
+    // 2. Live <Code> switches lang from typescript to python and unmounts before python tokenizes:
+    //    TS incRef must NOT be stashed under python.
+    const switchCode = 'const onlyTs = 99;';
+    await act(async () => ui.draw(createElement(Code, { text: switchCode, lang: 'typescript', live: true })));
+    act(() => ui.draw(createElement(Code, { text: switchCode, lang: 'python', live: true })));
+    await ui.unmount();
+    const pyEntry = lookupStreamingHandoff(switchCode, 'python');
+    expect(pyEntry === undefined || pyEntry.lang === 'python').toBe(true);
+  });
 });
 
 describe('ToolCall WeakMap diff cache across remount', () => {
@@ -532,6 +576,7 @@ describe('Base64Image ref-counted Blob URL pool', () => {
   });
 
   it('caches base64 validation, uses ref-counted LRU Blob URLs, never revokes mounted images, and falls back to data URLs', async () => {
+    vi.useFakeTimers();
     const created: string[] = [];
     const revoked: string[] = [];
     const origCreate = URL.createObjectURL;
@@ -572,23 +617,66 @@ describe('Base64Image ref-counted Blob URL pool', () => {
       // 2. Mounting > MAX_BLOB_URLS (35) images simultaneously revokes ZERO while all are mounted!
       const manyBlocks = Array.from({ length: MAX_BLOB_URLS + 3 }, (_, i) => makeImgBlock(i));
       await act(async () => ui.draw(createElement(Blocks, { blocks: manyBlocks, ctx })));
+      vi.advanceTimersByTime(0);
       expect(created).toHaveLength(MAX_BLOB_URLS + 3);
       expect(revoked).toHaveLength(0);
 
-      // Unmounting all 35 drops refCount -> 0 and immediately evicts the 3 oldest down to MAX_BLOB_URLS (32).
+      // Unmounting all 35 defers eviction to a macrotask (protecting StrictMode) and trims unreferenced down to MAX_BLOB_URLS (32).
       await ui.unmount();
+      expect(revoked).toHaveLength(0);
+      vi.advanceTimersByTime(0);
       expect(revoked).toEqual(['blob:pool/0', 'blob:pool/1', 'blob:pool/2']);
 
-      // Mounting a 36th distinct image evicts the next LRU unreferenced entry (blob:pool/3).
+      // Mounting a 36th distinct image keeps 32 unreferenced entries intact while active; once unmounted, evicts blob:pool/3.
       await act(async () => ui.draw(createElement(Blocks, { blocks: [makeImgBlock(999)], ctx })));
-      expect(revoked).toEqual(['blob:pool/0', 'blob:pool/1', 'blob:pool/2', 'blob:pool/3']);
+      vi.advanceTimersByTime(0);
+      expect(revoked).toEqual(['blob:pool/0', 'blob:pool/1', 'blob:pool/2']);
       await ui.unmount();
+      vi.advanceTimersByTime(0);
+      expect(revoked).toEqual(['blob:pool/0', 'blob:pool/1', 'blob:pool/2', 'blob:pool/3']);
 
       // 3. Fallback to data: URL when URL.createObjectURL is unavailable.
       (URL as unknown as { createObjectURL?: unknown }).createObjectURL = undefined;
       const fallbackBlock = makeImgBlock(500);
       await act(async () => ui.draw(createElement(Blocks, { blocks: [fallbackBlock], ctx })));
       expect(ui.host.querySelector('img.conv-image')?.getAttribute('src')).toBe(`data:image/png;base64,${fallbackBlock.data}`);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it('survives React StrictMode with >= MAX_BLOB_URLS mounted images without revoking or double-decoding', async () => {
+    vi.useFakeTimers();
+    const created: string[] = [];
+    const revoked: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => {
+      const url = `blob:strict/${created.length}`;
+      created.push(url);
+      return url;
+    });
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revoked.push(url);
+    });
+    try {
+      const blocks = Array.from({ length: MAX_BLOB_URLS + 3 }, (_, i) => makeImgBlock(2000 + i));
+      await act(async () => ui.draw(createElement(StrictMode, null, createElement(Blocks, { blocks, ctx }))));
+      vi.advanceTimersByTime(0);
+      // Every image created exactly once despite StrictMode double-invoke, and zero revocations!
+      expect(created).toHaveLength(MAX_BLOB_URLS + 3);
+      expect(revoked).toHaveLength(0);
+
+      // Adding a 36th image while 35 are mounted never revokes its syncUrl before retention.
+      const expanded = [...blocks, makeImgBlock(2999)];
+      await act(async () => ui.draw(createElement(StrictMode, null, createElement(Blocks, { blocks: expanded, ctx }))));
+      vi.advanceTimersByTime(0);
+      expect(created).toHaveLength(MAX_BLOB_URLS + 4);
+      expect(revoked).toHaveLength(0);
+      const imgs = [...ui.host.querySelectorAll<HTMLImageElement>('img.conv-image')];
+      expect(imgs).toHaveLength(MAX_BLOB_URLS + 4);
+      expect(imgs.at(-1)?.getAttribute('src')).toBe(`blob:strict/${MAX_BLOB_URLS + 3}`);
     } finally {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
@@ -727,5 +815,104 @@ describe('useVirtualSelection virtual-offset debounced scroll & hidden listener 
       atEnd: false,
       scrollTop: 180,
     });
+  });
+
+  it('refines DOM anchor via findAnchorItem on idle/hide so unhide restores with 0 px jump, and cancels pending save on hasLater toEnd', async () => {
+    vi.useFakeTimers();
+    class WindowFakeSource extends FakeSource {
+      private winState: WindowState = { hasEarlier: false, hasLater: false, loading: false };
+      private winSubs = new Set<(state: WindowState) => void>();
+      jumpToLatest?: () => Promise<void>;
+      subscribeWindow(fn: (state: WindowState) => void) {
+        this.winSubs.add(fn);
+        fn(this.winState);
+        return () => void this.winSubs.delete(fn);
+      }
+      setWindow(patch: Partial<WindowState>) {
+        this.winState = { ...this.winState, ...patch };
+        for (const fn of this.winSubs) fn(this.winState);
+      }
+    }
+    const source = new WindowFakeSource('chat-dom-anchor');
+    const emittedIds: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const ev = prompt(`item ${i}`);
+      emittedIds.push(`message:user:${ev.seq}`);
+      source.emit(ev);
+    }
+    const indexById = new Map(emittedIds.map((id, i) => [id, i]));
+    const handleRef = createRef<ConversationHandle>();
+
+    await act(async () => ui.draw(createElement(Conversation, { ref: handleRef, source, kind: 'claude', shown: true })));
+    const log = ui.host.querySelector<HTMLElement>('[role="log"]')!;
+    const list = ui.host.querySelector<HTMLElement>('.conv-list')!;
+    let scrollTop = 410;
+    const LIST_PADDING_TOP = 36;
+    const ITEM_HEIGHT = 80;
+    const VIEW_TOP = 100;
+    Object.defineProperties(log, {
+      scrollHeight: { configurable: true, get: () => LIST_PADDING_TOP + 20 * ITEM_HEIGHT },
+      clientHeight: { configurable: true, get: () => 500 },
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = v;
+        },
+      },
+    });
+    const rectOf = (top: number, height: number): DOMRect =>
+      ({ top, bottom: top + height, left: 0, right: 400, width: 400, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    const origBcr = HTMLElement.prototype.getBoundingClientRect;
+    const bcrSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === log) return rectOf(VIEW_TOP, 500);
+      const id = this.getAttribute('data-item');
+      const idx = id ? indexById.get(id) : undefined;
+      if (idx !== undefined && list.contains(this)) {
+        const top = VIEW_TOP + LIST_PADDING_TOP + idx * ITEM_HEIGHT - scrollTop;
+        return rectOf(top, ITEM_HEIGHT);
+      }
+      return origBcr.call(this);
+    });
+
+    // Enter browsing state and settle measured virtual range, then verify active scroll ticks read 0 DOM rects.
+    scrollTop = 410;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    scrollTop = 412;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    bcrSpy.mockClear();
+    scrollTop = 414;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    scrollTop = 410;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(bcrSpy).toHaveBeenCalledTimes(0);
+
+    // Hide captures exact DOM-relative anchorOffset via findAnchorItem (accounting for LIST_PADDING_TOP).
+    await act(async () => ui.draw(createElement(Conversation, { ref: handleRef, source, kind: 'claude', shown: false })));
+    const savedOnHide = peekSavedScroll('chat-dom-anchor');
+    // At scrollTop=410 with LIST_PADDING_TOP=36 and ITEM_HEIGHT=80: item index 4 has
+    // top = VIEW_TOP + 36 + 320 - 410 = VIEW_TOP - 54, bottom = VIEW_TOP + 26 > VIEW_TOP + 1 -> anchorOffset = -54.
+    expect(savedOnHide?.anchorItemId).toBe(emittedIds[4]);
+    expect(savedOnHide?.anchorOffset).toBe(-54);
+
+    // Unhide restores via applySavedScroll with ZERO scroll jump (scrollTop stays 410, not shifted by LIST_PADDING_TOP!).
+    await act(async () => ui.draw(createElement(Conversation, { ref: handleRef, source, kind: 'claude', shown: true })));
+    expect(scrollTop).toBe(410);
+
+    // When hasLater is true, toEnd() calls jumpToLatest() AND cancels any pending 120ms debounced scroll save!
+    const jumpToLatest = vi.fn(async () => {
+      source.setWindow({ hasLater: false });
+    });
+    source.jumpToLatest = jumpToLatest;
+    await act(async () => source.setWindow({ hasLater: true }));
+    clearSavedScrolls();
+    scrollTop = 250;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(peekSavedScroll('chat-dom-anchor')).toBeUndefined();
+
+    await act(async () => handleRef.current!.scrollToEnd());
+    expect(jumpToLatest).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(SCROLL_SAVE_DEBOUNCE_MS * 2);
+    expect(peekSavedScroll('chat-dom-anchor')).toBeUndefined();
   });
 });

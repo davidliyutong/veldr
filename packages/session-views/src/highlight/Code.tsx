@@ -17,6 +17,7 @@ import {
   type IncrementalHighlightState,
   type Piece,
 } from './highlighter';
+import { langOf } from './languages';
 import './highlight.css';
 
 /** The colored lines of text in language lang, or undefined until they are
@@ -30,14 +31,15 @@ import './highlight.css';
 export function useHighlight(text: string, lang: string | undefined, live = false): Piece[][] | undefined {
   'use no memo';
   const incRef = useRef<IncrementalHighlightState | undefined>(undefined);
-  const stashedTextRef = useRef<string | undefined>(undefined);
+  const stashedKeyRef = useRef<{ lang: string; text: string } | undefined>(undefined);
   const latestRef = useRef({ text, lang, live });
   latestRef.current = { text, lang, live };
 
   const cache = !live;
   const cached = highlightCached(text, lang);
+  const resolvedLang = lang ? langOf(lang)?.id : undefined;
 
-  if (!cached && !incRef.current && lang) {
+  if (!cached && resolvedLang && incRef.current?.lang !== resolvedLang) {
     const handoff = lookupStreamingHandoff(text, lang);
     if (handoff) incRef.current = handoff;
   }
@@ -51,8 +53,8 @@ export function useHighlight(text: string, lang: string | undefined, live = fals
   if (syncInc) {
     incRef.current = syncInc;
     if (live) {
-      stashStreamingHandoff(text, lang, syncInc, stashedTextRef.current);
-      stashedTextRef.current = text;
+      stashStreamingHandoff(text, syncInc.lang, syncInc, stashedKeyRef.current?.text, stashedKeyRef.current?.lang);
+      stashedKeyRef.current = { lang: syncInc.lang, text };
     }
   }
   const syncLines = cached ?? syncInc?.lines;
@@ -63,13 +65,18 @@ export function useHighlight(text: string, lang: string | undefined, live = fals
   }>();
 
   // Stash live incremental state on unmount so a remounted settled block
-  // (e.g. open fence closing or cross-block fallback) adopts prior rule stacks.
+  // (e.g. open fence closing or cross-block fallback) adopts prior rule stacks,
+  // keying strictly under the state's own language and tokenized text.
   useEffect(() => {
     return () => {
       const cur = latestRef.current;
-      if (cur.live && incRef.current && cur.lang) {
-        stashStreamingHandoff(cur.text, cur.lang, incRef.current, stashedTextRef.current);
-      }
+      const inc = incRef.current;
+      if (!cur.live || !inc || !cur.lang) return;
+      const curLang = langOf(cur.lang)?.id;
+      if (!curLang || inc.lang !== curLang) return;
+      const incText = inc.rawLines.join('\n');
+      stashStreamingHandoff(incText, inc.lang, inc, stashedKeyRef.current?.text, stashedKeyRef.current?.lang);
+      stashedKeyRef.current = { lang: inc.lang, text: incText };
     };
   }, []);
 
@@ -80,8 +87,8 @@ export function useHighlight(text: string, lang: string | undefined, live = fals
         if (res) {
           incRef.current = res;
           if (live) {
-            stashStreamingHandoff(text, lang, res, stashedTextRef.current);
-            stashedTextRef.current = text;
+            stashStreamingHandoff(text, res.lang, res, stashedKeyRef.current?.text, stashedKeyRef.current?.lang);
+            stashedKeyRef.current = { lang: res.lang, text };
           }
           startTransition(() => setDone({ text, lang, lines: res.lines }));
         } else {
@@ -96,8 +103,8 @@ export function useHighlight(text: string, lang: string | undefined, live = fals
         if (res) {
           incRef.current = res;
           if (live) {
-            stashStreamingHandoff(text, lang, res, stashedTextRef.current);
-            stashedTextRef.current = text;
+            stashStreamingHandoff(text, res.lang, res, stashedKeyRef.current?.text, stashedKeyRef.current?.lang);
+            stashedKeyRef.current = { lang: res.lang, text };
           }
           setDone({ text, lang, lines: res.lines });
         } else {

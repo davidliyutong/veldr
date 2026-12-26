@@ -963,4 +963,31 @@ describe('Wave 5A: frame-budgeted visible VT parsing, snapshot decode protection
     expect(link.acked).toBe('\x1b[?2026h'.length + body.byteLength);
     pane.dispose();
   });
+
+  it('does not call flushVisibleSync on ordered (termcore) resize drags while visibleQueue has deferred output', async () => {
+    const { pane, link, slot, roCbs, raf } = await makeAttachedPane('t-ordered-resize-no-flush', { synchronized: true });
+    let seq = 10n;
+    const body = enc('R'.repeat(INLINE_FAST_MAX_BYTES + 128) + '\r\nORDERED-QUEUED');
+    seq += BigInt(body.byteLength);
+    const pay = deltaPayload(seq, body);
+    link.handler!.output(pay, FrameKind.Output);
+    // Deferred in visibleQueue (unacked).
+    expect(link.acked).toBe(0);
+
+    // Resize drags on an ordered stream send remote resize requests without flushing visibleQueue synchronously!
+    slot.rect.width = 640;
+    pane.remeasure();
+    expect(link.acked).toBe(0);
+
+    slot.rect.width = 720;
+    for (const cb of roCbs) cb([{ target: slot.el } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+    expect(link.acked).toBe(0);
+    expect(link.resized.length).toBeGreaterThanOrEqual(1);
+
+    // Normal rAF budget drains the queued output cleanly.
+    raf.flushAll();
+    expect(link.acked).toBe(pay.byteLength);
+    expect(pane.screenText()).toContain('ORDERED-QUEUED');
+    pane.dispose();
+  });
 });

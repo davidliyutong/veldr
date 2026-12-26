@@ -1117,13 +1117,22 @@ function ChangesView({
   // and `.git-rows` offsetTop, and one ResizeObserver (gated on `panelShown`)
   // re-measures all offsets on container resize.
   const [sectionOffsets, setSectionOffsets] = useState<Partial<Record<Group, number>>>({});
+  const anchorGroupRef = useRef<Group | undefined>(undefined);
+  const restoreFocusRef = useRef(false);
+  const prevStatusRef = useRef(status);
+  const prevLayoutRef = useRef<Partial<Record<Group, { top: number; height: number }>>>({});
   const readSectionOffsets = useCallback((el: HTMLElement | null) => {
     if (!el) return;
+    const cur: Partial<Record<Group, { top: number; height: number }>> = {};
     const next: Partial<Record<Group, number>> = {};
     for (const g of GROUPS) {
-      const body = el.querySelector<HTMLElement>(`.git-section-${g} .git-rows`);
+      const sec = el.querySelector<HTMLElement>(`.git-section-${g}`);
+      if (!sec) continue;
+      cur[g] = { top: sec.offsetTop, height: sec.offsetHeight };
+      const body = sec.querySelector<HTMLElement>('.git-rows');
       if (body) next[g] = body.offsetTop;
     }
+    prevLayoutRef.current = cur;
     setSectionOffsets((prev) => {
       for (const g of GROUPS) {
         if ((prev[g] ?? 0) !== (next[g] ?? 0)) return next;
@@ -1131,10 +1140,6 @@ function ChangesView({
       return prev;
     });
   }, []);
-  const anchorGroupRef = useRef<Group | undefined>(undefined);
-  const restoreFocusRef = useRef(false);
-  const prevStatusRef = useRef(status);
-  const prevLayoutRef = useRef<Partial<Record<Group, { top: number; height: number }>>>({});
   useLayoutEffect(() => {
     const el = list.current;
     if (!el) return;
@@ -1202,7 +1207,6 @@ function ChangesView({
     open.untracked,
     lists.lastCommit.length,
     rowH,
-    view.top,
     view.height,
     panelShown,
   ]);

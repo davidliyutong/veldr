@@ -114,6 +114,13 @@ describe('whiteboard cloneJson & flush-time cloning (Wave 5C)', () => {
     };
     expect(JSON.stringify(sceneMod.cloneJson(complex))).toBe(JSON.stringify(JSON.parse(JSON.stringify(complex))));
 
+    // Non-cloneable properties (e.g. functions in customData) fall back to JSON round-trip instead of throwing DataCloneError.
+    const withFn = {
+      id: 'stroke-fn',
+      customData: { label: 'kept', helper: () => 42 },
+    };
+    expect(sceneMod.cloneJson(withFn)).toEqual({ id: 'stroke-fn', customData: { label: 'kept' } });
+
     // Verify #bundle() during offline disconnect preserves exact JSON-serialized stroke payload on reconnect.
     const { handle } = await openBoard();
     const raw = {

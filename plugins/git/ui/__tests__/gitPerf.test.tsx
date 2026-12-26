@@ -193,6 +193,19 @@ describe('GitPanel CommitBox isolation', () => {
       // With offset=0 and scrollTop=600, top rows (f00.ts) are scrolled out of view.
       expect(p.host.querySelector('[data-path="src/f00.ts"]')).toBeNull();
 
+      // Scrolling alone (changing view.top) must NOT re-run ChangesView's section offsetTop layout measurement.
+      const sectionEl = p.host.querySelector<HTMLElement>('.git-section-changes')!;
+      const offsetTopSpy = vi.fn(() => 0);
+      Object.defineProperty(sectionEl, 'offsetTop', { get: offsetTopSpy, configurable: true });
+      for (let top = 620; top <= 700; top += 20) {
+        groupsEl.scrollTop = top;
+        await act(async () => {
+          groupsEl.dispatchEvent(new Event('scroll', { bubbles: true }));
+        });
+      }
+      expect(offsetTopSpy).toHaveBeenCalledTimes(0);
+      Reflect.deleteProperty(sectionEl, 'offsetTop');
+
       // Now offsetTop shifts to 600 (e.g. section above grew on resize) and ResizeObserver fires:
       // ChangeSection must re-measure offsetTop=600 so row 0 (f00.ts) becomes visible again!
       Object.defineProperty(rowsEl, 'offsetTop', { value: 600, configurable: true });

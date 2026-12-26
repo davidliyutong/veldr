@@ -675,12 +675,53 @@ describe('streamBlocksIncremental & StreamMarkdown zero-unmount completion', () 
       ),
     );
     expect(ui.host.querySelector('.md-stream')).toBeNull();
-    expect(ui.host.querySelector('.conv-stream')).toBeNull();
-    const settledWrap = ui.host.querySelector<HTMLElement>('.md-settled.md-settled-compact')!;
+    const settledWrap = ui.host.querySelector<HTMLElement>('.md-settled.conv-stream')!;
     expect(settledWrap).toBe(liveWrap);
     expect(settledWrap.hasAttribute('data-live')).toBe(false);
     expect(settledWrap.children[0]).toBe(block0Node);
     expect(settledWrap.children[1]).toBe(block1Node);
+
+    // Non-append static message swap on the same mounted StreamMarkdown resets
+    // wasLiveRef and renders <Markdown> directly without .md-settled.
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: 'Completely different historical message',
+          live: false,
+          variant: 'compact',
+          streamClassName: 'conv-stream',
+        }),
+      ),
+    );
+    expect(ui.host.querySelector('.md-stream')).toBeNull();
+    expect(ui.host.querySelector('.md-settled')).toBeNull();
+    expect(ui.host.querySelectorAll('.markdown')).toHaveLength(1);
+    await ui.unmount();
+
+    // Custom streamClassName is preserved on .md-settled after settling.
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: 'First\n\nSecond',
+          live: true,
+          variant: 'compact',
+          streamClassName: 'custom-stream',
+        }),
+      ),
+    );
+    expect(ui.host.querySelector('.md-stream.custom-stream')).not.toBeNull();
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: 'First\n\nSecond',
+          live: false,
+          variant: 'compact',
+          streamClassName: 'custom-stream',
+        }),
+      ),
+    );
+    expect(ui.host.querySelector('.md-stream')).toBeNull();
+    expect(ui.host.querySelector('.md-settled.custom-stream')).not.toBeNull();
     await ui.unmount();
 
     // 3. Cross-block reference-link definition transitions to whole <Markdown> via startTransition,
@@ -723,6 +764,65 @@ describe('streamBlocksIncremental & StreamMarkdown zero-unmount completion', () 
     expect(ui.host.querySelector('.md-stream')).toBeNull();
     expect(ui.host.querySelector('.md-settled')).toBeNull();
     expect(highlightCached('const answer = 42;', 'typescript') ?? lookupStreamingHandoff('const answer = 42;', 'typescript')).toBeDefined();
+
+    // 4. Starting a new live session on the same mounted StreamMarkdown after a
+    //    cross-block collapse resets synchronously on frame 1 (renders .md-stream).
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: 'Fresh live chunk',
+          live: true,
+          variant: 'compact',
+          streamClassName: 'conv-stream',
+        }),
+      ),
+    );
+    expect(ui.host.querySelector('.md-stream.conv-stream')).not.toBeNull();
+    await ui.unmount();
+  });
+
+  it('detects loose lists, indented continuations, and blockquoted link defs as hasCrossBlock and collapses cleanly on settle', async () => {
+    const cases: Array<{ name: string; md: string; verify: () => void }> = [
+      {
+        name: 'loose ordered list',
+        md: '1. First item\n\n1. Second item\n\n1. Third item',
+        verify: () => {
+          const ols = ui.host.querySelectorAll('ol');
+          expect(ols).toHaveLength(1);
+          expect(ols[0].querySelectorAll('li')).toHaveLength(3);
+        },
+      },
+      {
+        name: 'indented list continuation',
+        md: '- List item\n\n    Nested paragraph inside item',
+        verify: () => {
+          expect(ui.host.querySelector('li p:nth-of-type(2)')?.textContent).toContain('Nested paragraph inside item');
+          expect(ui.host.querySelector('pre code')).toBeNull();
+        },
+      },
+      {
+        name: 'blockquoted reference-link definition',
+        md: 'Read [the spec][bqref].\n\n> [bqref]: https://example.com/bq',
+        verify: () => {
+          expect(ui.host.querySelector('a[href="https://example.com/bq"]')).not.toBeNull();
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      let inc = streamBlocksIncremental('');
+      for (let i = 4; i <= c.md.length; i += 4) inc = streamBlocksIncremental(c.md.slice(0, i), inc);
+      inc = streamBlocksIncremental(c.md, inc);
+      expect(inc.hasCrossBlock, c.name).toBe(true);
+
+      await act(async () => ui.draw(createElement(StreamMarkdown, { text: c.md, live: true, variant: 'compact' })));
+      await act(async () => ui.draw(createElement(StreamMarkdown, { text: c.md, live: false, variant: 'compact' })));
+      await vi.waitFor(() => {
+        expect(ui.host.querySelector('.md-settled')).toBeNull();
+        c.verify();
+      });
+      await ui.unmount();
+    }
   });
 });
 

@@ -45,6 +45,7 @@ interface VirtualTreeReveal {
   readonly indexById: ReadonlyMap<string, number>;
   readonly rowHeight: number;
   readonly fallbackHeight: number;
+  readonly firstGroupHeader?: boolean;
 }
 
 /** A tree's keyboard: the row it is on (the cursor), moved by the keys
@@ -78,8 +79,8 @@ function useTreeKeys(
         const el = ref.current;
         const idx = virtual.indexById.get(nav.to);
         if (el && idx !== undefined) {
-          const top = idx * virtual.rowHeight;
-          const nextTop = revealTop(el.scrollTop, viewH, top, top + virtual.rowHeight);
+          const top = idx === 1 && virtual.firstGroupHeader && nav.to === rows[0]?.id ? 0 : idx * virtual.rowHeight;
+          const nextTop = revealTop(el.scrollTop, viewH, top, (idx + 1) * virtual.rowHeight);
           if (nextTop !== el.scrollTop) {
             el.scrollTop = nextTop;
             el.dispatchEvent(new Event('scroll'));
@@ -410,7 +411,7 @@ function Objects(p: NavigatorProps & { sideRef: RefObject<HTMLElement | null> })
       if (o) select(o);
     },
     (id, unfold) => setExpanded((prev) => ({ ...prev, [id]: unfold })),
-    { indexById, rowHeight: rowH, fallbackHeight: NAV_FALLBACK_HEIGHT },
+    { indexById, rowHeight: rowH, fallbackHeight: NAV_FALLBACK_HEIGHT, firstGroupHeader: navItems[0]?.kind === 'group' },
   );
   const viewH = scroll.height || NAV_FALLBACK_HEIGHT;
   const clampedTop = Math.min(scroll.top, Math.max(0, navItems.length * rowH - viewH));

@@ -30,6 +30,7 @@ import {
   AUTO_LOAD_MARGIN,
   backAtEnd,
   END_SLACK,
+  findAnchorItem,
   findItemEl,
   holdsEnd,
   itemIdAtPointer,
@@ -190,7 +191,12 @@ export function useVirtualSelection({
       if (el.clientHeight === 0 || el.scrollHeight === 0) return;
       const items = convRef.current.items;
       const end = winRef.current.hasLater ? false : (endOverride ?? stickToEnd(el.scrollTop, el.scrollHeight, el.clientHeight));
-      const anchorInfo = end ? undefined : virtualAnchor((layoutOverride ?? getLayout()).offsets, items, el.scrollTop);
+      const domAnchor = !end && immediate ? findAnchorItem(el, listRef.current) : undefined;
+      const anchorInfo = end
+        ? undefined
+        : domAnchor?.anchorItemId
+          ? domAnchor
+          : virtualAnchor((layoutOverride ?? getLayout()).offsets, items, el.scrollTop);
       const anchorSeq = anchorInfo?.anchorItemId ? itemSeq(convRef.current, anchorInfo.anchorItemId) : undefined;
       const next: SavedScrollState = {
         atEnd: end,
@@ -213,10 +219,27 @@ export function useVirtualSelection({
         saveTimerRef.current = undefined;
         const pending = pendingSaveRef.current;
         pendingSaveRef.current = undefined;
-        if (pending) setSavedScroll(pending.id, pending.state, false);
+        if (!pending) return;
+        let state = pending.state;
+        const curEl = scrollRef.current;
+        if (!state.atEnd && curEl && shownRef.current && curEl.clientHeight > 0 && sourceIdRef.current === pending.id) {
+          const settledAnchor = findAnchorItem(curEl, listRef.current);
+          if (settledAnchor.anchorItemId) {
+            const settledSeq = itemSeq(convRef.current, settledAnchor.anchorItemId);
+            const { anchorSeq: _oldSeq, ...base } = state;
+            state = {
+              ...base,
+              anchorItemId: settledAnchor.anchorItemId,
+              anchorOffset: settledAnchor.anchorOffset,
+              ...(settledSeq !== undefined ? { anchorSeq: settledSeq } : {}),
+            };
+            lastKnownScroll.current = state;
+          }
+        }
+        setSavedScroll(pending.id, state, false);
       }, SCROLL_SAVE_DEBOUNCE_MS);
     },
-    [getLayout, cancelPendingScrollSave],
+    [getLayout, cancelPendingScrollSave, scrollRef],
   );
 
   /** Keeps the user's place while items come before those shown. */
@@ -283,7 +306,8 @@ export function useVirtualSelection({
       if (sourceIdRef.current === source.id && el && shownRef.current && el.clientHeight > 0 && el.scrollHeight > 0) {
         const items = convRef.current.items;
         const end = winRef.current.hasLater ? false : stickToEnd(el.scrollTop, el.scrollHeight, el.clientHeight);
-        const anchorInfo = end ? undefined : virtualAnchor(getLayout().offsets, items, el.scrollTop);
+        const domAnchor = end ? undefined : findAnchorItem(el, listRef.current);
+        const anchorInfo = end ? undefined : domAnchor?.anchorItemId ? domAnchor : virtualAnchor(getLayout().offsets, items, el.scrollTop);
         const anchorSeq = anchorInfo?.anchorItemId ? itemSeq(convRef.current, anchorInfo.anchorItemId) : undefined;
         const next: SavedScrollState = {
           atEnd: end,
@@ -301,6 +325,7 @@ export function useVirtualSelection({
   }, [source, cancelPendingScrollSave, clearRestore, resetMeasured, getLayout, scrollRef]);
 
   const toEnd = useCallback(() => {
+    cancelPendingScrollSave();
     clearRestore();
     leftByUser.current = false;
     atEnd.current = true;
@@ -315,7 +340,7 @@ export function useVirtualSelection({
       follow(el);
       recordScroll(el, true, true);
     }
-  }, [clearRestore, recordScroll, scrollRef]);
+  }, [cancelPendingScrollSave, clearRestore, recordScroll, scrollRef]);
 
   const earlier = pageAction(!!source.loadEarlier && win.hasEarlier && !win.loading, earlierRequest);
   const later = pageAction(!!source.loadLater && win.hasLater && !win.loading, laterRequest);
@@ -621,8 +646,13 @@ export function useVirtualSelection({
     const wasShown = prevShown.current;
     prevShown.current = isShown;
     if (!isShown && wasShown) {
-      cancelPendingScrollSave();
-      if (lastKnownScroll.current) setSavedScroll(sourceIdRef.current, lastKnownScroll.current, true);
+      const el = scrollRef.current;
+      if (el && el.clientHeight > 0 && el.scrollHeight > 0) {
+        recordScroll(el, undefined, true);
+      } else {
+        cancelPendingScrollSave();
+        if (lastKnownScroll.current) setSavedScroll(sourceIdRef.current, lastKnownScroll.current, true);
+      }
       return;
     }
     if (!isShown || wasShown) return;
@@ -638,7 +668,7 @@ export function useVirtualSelection({
       }
     }
     focusReveal();
-  }, [isShown, cancelPendingScrollSave, applyRestore, armSettle, focusReveal, scrollRef]);
+  }, [isShown, cancelPendingScrollSave, recordScroll, applyRestore, armSettle, focusReveal, scrollRef]);
 
   // After each change: back to where the user was when items came before
   // those shown (the distance from the end kept), else restore saved scroll on

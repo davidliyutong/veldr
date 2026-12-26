@@ -152,12 +152,27 @@ function detailsDelta(line: string): number {
   return opens - closes;
 }
 
+/** Container prefix (`>` blockquote or list marker) stripped before checking
+ * for reference-link / footnote definitions without regex backtracking. */
+const CONTAINER_PREFIX = /^(?: {0,3}>[ \t]?| {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)/;
 /** Reference link or GFM footnote definition (`[id]: url` / `[^1]: note`)
  * that can resolve against content in another block. */
-const CROSS_BLOCK_DEF = /^[ ]{0,3}\[[^\]]+\]:/;
+const CROSS_BLOCK_DEF = /^ {0,3}\[[^\]]+\]:/;
 const SETEXT_UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*\r?$/;
 const INDENTED_CONTINUATION = /^[ \t]+\S/;
 const LIST_MARKER = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
+const BLOCK_LIST_LINE = /(?:^|\n) {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
+
+function isCrossBlockDef(line: string): boolean {
+  if (!line.includes(']:')) return false;
+  let rest = line;
+  while (true) {
+    const m = CONTAINER_PREFIX.exec(rest);
+    if (!m) break;
+    rest = rest.slice(m[0].length);
+  }
+  return CROSS_BLOCK_DEF.test(rest);
+}
 
 function firstLine(block: string): string {
   const nl = block.indexOf('\n');
@@ -228,7 +243,7 @@ export function streamBlocksIncremental(md: string, prev?: StreamBlocksState): S
         if (blockStart < 0) blockStart = lineStart;
         blockEnd = lineEnd;
       } else {
-        if (!hasCrossBlock && CROSS_BLOCK_DEF.test(line)) hasCrossBlock = true;
+        if (!hasCrossBlock && isCrossBlockDef(line)) hasCrossBlock = true;
         if (trackComment(line, false)) {
           comment = true;
           if (blockStart < 0) blockStart = lineStart;
@@ -263,6 +278,13 @@ export function streamBlocksIncremental(md: string, prev?: StreamBlocksState): S
 
   const blocks: string[] = prefixCount > 0 ? prev!.blocks.slice(0, prefixCount) : [];
   for (let i = 0; i < scanned.length; i++) blocks.push(scanned[i]);
+
+  for (let i = Math.max(1, prefixCount); i < blocks.length && !hasCrossBlock; i++) {
+    const curFirst = firstLine(blocks[i]);
+    if (INDENTED_CONTINUATION.test(curFirst) || (LIST_MARKER.test(curFirst) && BLOCK_LIST_LINE.test(blocks[i - 1]))) {
+      hasCrossBlock = true;
+    }
+  }
 
   if (scanned.length === 0) {
     return {

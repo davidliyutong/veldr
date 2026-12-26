@@ -146,6 +146,14 @@ export class GuiSession {
       },
       { capture: true, passive: true, signal },
     );
+    const vv = commandWindow().visualViewport;
+    if (vv) {
+      const markDirty = () => {
+        this.rectDirty = true;
+      };
+      vv.addEventListener('resize', markDirty, { passive: true, signal });
+      vv.addEventListener('scroll', markDirty, { passive: true, signal });
+    }
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(() => this.fit());
       ro.observe(host);
@@ -621,6 +629,7 @@ export class GuiSession {
     listen(el, 'pointerdown', (e) => {
       const input = this.control;
       if (!input) return;
+      this.rectDirty = true;
       this.clipboard.recordInput();
       el.setPointerCapture(e.pointerId);
       this.ensureRects();
@@ -714,6 +723,7 @@ export class GuiSession {
       if (this.clipboard.handlePasteEvent(e, this.getImeMode())) this.ime.input.value = '';
     });
     listen(commandWindow(), 'focus', () => {
+      this.rectDirty = true;
       this.ime.focus();
       this.input({ cmd: 'focus' });
     });

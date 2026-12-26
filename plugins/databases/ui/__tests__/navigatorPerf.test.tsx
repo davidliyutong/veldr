@@ -108,6 +108,12 @@ describe('Databases Navigator virtualization & keyboard navigation (Wave 5C)', (
     await act(async () => void tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true })));
     expect(tree.querySelector('[data-column]')).toBeNull();
 
+    // Keyboard Home from deep scroll jumps to the first object AND reveals the top schema group header (scrollTop === 0).
+    await act(async () => void tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true })));
+    expect(tree.scrollTop).toBe(0);
+    expect(tree.querySelector('.db-group')?.textContent).toBe('public');
+    expect(tree.querySelector('.tree-row.cursor')?.getAttribute('data-id')).toBe('public.table_000');
+
     // Filtering while scrolled deep clamps scrollTop so matching items remain visible.
     const search = ui.host.querySelector<HTMLInputElement>('.db-search input')!;
     await act(async () => dispatchInput(search, 'table_005'));

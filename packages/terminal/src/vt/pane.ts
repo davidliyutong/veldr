@@ -66,8 +66,6 @@ export class TermPane {
   private holdTimer?: number;
   /** Kept while its tab is not shown: output is taken, nothing is drawn or measured. */
   private hidden = false;
-  /** True while setShown(true) is running viewport.restoreOnShow(). */
-  private restoringOnShow = false;
   private overlay: Overlay = { focused: false, blinkOn: true, matches: [] };
   private lastBarTotal = -1;
   private lastBarOffset = -1;
@@ -184,15 +182,8 @@ export class TermPane {
         isDisposed: () => this.disposed,
         isHidden: () => this.hidden,
         getStream: () => this.streamCtrl.stream,
-        orderedGrid: () => {
-          const term = this.term;
-          const g = this.viewport.grid;
-          const gridChanged = !!term && (g.cols !== term.cols || g.rows !== term.rows);
-          if (gridChanged && (!this.restoringOnShow || !this.streamCtrl.orderedGrid)) {
-            this.streamCtrl.flushVisibleSync();
-          }
-          return this.streamCtrl.orderedGrid;
-        },
+        orderedGrid: () => this.streamCtrl.orderedGrid,
+        beforeLocalResize: () => this.streamCtrl.flushVisibleSync(),
         onAttachNeeded: () => this.streamCtrl.retryAttach(),
         configureTerm: (term) => this.streamCtrl.configure(term),
         resetScrollOffset: () => this.resetScrollOffset(),
@@ -329,7 +320,6 @@ export class TermPane {
   /** Measures the grid again: the terminal's own size changed, or whether
    * the pane sizes it (PaneOptions.sizing). */
   remeasure() {
-    this.streamCtrl.flushVisibleSync();
     this.viewport.measureSize(true);
     this.streamCtrl.refreshDisplay();
   }
@@ -358,12 +348,7 @@ export class TermPane {
     this.startBlink();
     if (shown) {
       this.streamCtrl.onShown();
-      this.restoringOnShow = true;
-      try {
-        this.viewport.restoreOnShow();
-      } finally {
-        this.restoringOnShow = false;
-      }
+      this.viewport.restoreOnShow();
       this.find.onShown();
       return;
     }

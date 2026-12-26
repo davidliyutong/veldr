@@ -19,6 +19,7 @@ export interface PaneViewportHost {
   isHidden(): boolean;
   getStream(): number | undefined;
   orderedGrid(): boolean;
+  beforeLocalResize?(): void;
   onAttachNeeded(): void;
   configureTerm(term: Terminal): void;
   resetScrollOffset(): void;
@@ -258,8 +259,12 @@ export class PaneViewportController {
     const ordered = this.h.orderedGrid();
     // On ordered streams a local estimate must not reflow the emulator
     // ahead of PTY output that still belongs to the previous grid.
-    if (term && ordered) term.resize(term.cols, term.rows, m.cw, m.ch);
-    else term?.resize(cols, rows, m.cw, m.ch);
+    if (term && ordered) {
+      term.resize(term.cols, term.rows, m.cw, m.ch);
+    } else {
+      if (term && (changed || cols !== term.cols || rows !== term.rows)) this.h.beforeLocalResize?.();
+      term?.resize(cols, rows, m.cw, m.ch);
+    }
     const localReflowed = changed && !ordered;
     if (changed) this.h.resetScrollOffset();
     if (localReflowed || wasCollapsed) this.renderer.invalidate();

@@ -455,15 +455,80 @@ describe('a viewed program window', () => {
       expect(stageRectSpy).toHaveBeenCalledTimes(5);
       expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 50, y: 80 });
 
-      // pointerdown reuses cached hostOrigin without extra getBoundingClientRect() calls.
+      // pointerdown invalidates cached rects so clicking after a layout shift without resize/pointerenter
+      // uses fresh coordinates, while subsequent pointermoves reuse the refreshed cache with 0 extra reads.
+      stageLeft = 45;
+      stageTop = 25;
+      hostLeft = 45;
+      hostTop = 25;
       host.setPointerCapture = vi.fn();
       host.hasPointerCapture = vi.fn(() => false);
       host.dispatchEvent(new MouseEvent('pointerdown', { clientX: 70, clientY: 50, button: 0 }));
-      expect(stageRectSpy).toHaveBeenCalledTimes(5);
-      expect(hostRectSpy).toHaveBeenCalledTimes(5);
-      expect(ws.sent.at(-1)).toEqual({ cmd: 'button', x: 40, y: 40, button: 1, down: true });
+      expect(stageRectSpy).toHaveBeenCalledTimes(6);
+      expect(hostRectSpy).toHaveBeenCalledTimes(6);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'button', x: 25, y: 25, button: 1, down: true });
+
+      for (let i = 0; i < 10; i++) {
+        host.dispatchEvent(new MouseEvent('pointermove', { clientX: 75 + i, clientY: 55 + i }));
+      }
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(6);
+      expect(hostRectSpy).toHaveBeenCalledTimes(6);
+
+      // window focus invalidates cached rects (e.g. layout shifted while window was unfocused).
+      stageLeft = 20;
+      stageTop = 30;
+      window.dispatchEvent(new Event('focus'));
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 80, clientY: 90 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(7);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 60, y: 60 });
     } finally {
       vi.stubGlobal('ResizeObserver', OrigRO);
+    }
+  });
+
+  it('invalidates cached rects on visualViewport resize and scroll', async () => {
+    const vv = new EventTarget();
+    const prevVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: vv });
+    try {
+      const { ws } = await open();
+      const stage = host.querySelector<HTMLElement>('.gui-stage')!;
+      let stageLeft = 10;
+      const stageRectSpy = vi.spyOn(stage, 'getBoundingClientRect').mockImplementation(() => ({
+        left: stageLeft,
+        top: 0,
+        right: stageLeft + 320,
+        bottom: 240,
+        width: 320,
+        height: 240,
+        x: stageLeft,
+        y: 0,
+        toJSON: () => ({}),
+      }));
+
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 50, clientY: 50 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(1);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 40, y: 50 });
+
+      stageLeft = 22;
+      vv.dispatchEvent(new Event('resize'));
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 50, clientY: 50 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(2);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 28, y: 50 });
+
+      stageLeft = 30;
+      vv.dispatchEvent(new Event('scroll'));
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 50, clientY: 50 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(3);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 20, y: 50 });
+    } finally {
+      if (prevVV) Object.defineProperty(window, 'visualViewport', prevVV);
+      else Reflect.deleteProperty(window, 'visualViewport');
     }
   });
 });

@@ -52,9 +52,21 @@ export function StreamMarkdown({ text, live, streamClassName, ...rest }: StreamM
   'use no memo';
   const isLive = Boolean(live);
   const wasLiveRef = useRef(isLive);
-  if (isLive) wasLiveRef.current = true;
   const blocksStateRef = useRef<StreamBlocksState | undefined>(undefined);
-  const [collapseWhole, setCollapseWhole] = useState(false);
+  const [collapsedForText, setCollapsedForText] = useState<string | undefined>(undefined);
+
+  if (isLive) {
+    wasLiveRef.current = true;
+  } else if (wasLiveRef.current && blocksStateRef.current && !text.startsWith(blocksStateRef.current.text)) {
+    wasLiveRef.current = false;
+    blocksStateRef.current = undefined;
+  }
+
+  const collapseWhole = !isLive && collapsedForText === text;
+  if (collapseWhole) {
+    wasLiveRef.current = false;
+    blocksStateRef.current = undefined;
+  }
 
   const shouldSplit = isLive || (wasLiveRef.current && !collapseWhole);
   const state = useMemo(() => {
@@ -66,25 +78,20 @@ export function StreamMarkdown({ text, live, streamClassName, ...rest }: StreamM
 
   useEffect(() => {
     if (isLive) {
-      if (collapseWhole) setCollapseWhole(false);
+      if (collapsedForText !== undefined) setCollapsedForText(undefined);
       return;
     }
     if (wasLiveRef.current && state?.hasCrossBlock && !collapseWhole) {
       startTransition(() => {
-        setCollapseWhole(true);
+        setCollapsedForText(text);
       });
     }
-  }, [isLive, state?.hasCrossBlock, collapseWhole]);
+  }, [isLive, state?.hasCrossBlock, collapseWhole, collapsedForText, text]);
 
   if (!state) return <Markdown text={text} {...rest} />;
 
-  const cls = isLive
-    ? streamClassName
-      ? `md-stream ${streamClassName}`
-      : 'md-stream'
-    : streamClassName
-      ? 'md-settled md-settled-compact'
-      : 'md-settled';
+  const baseCls = isLive ? 'md-stream' : 'md-settled';
+  const cls = streamClassName ? `${baseCls} ${streamClassName}` : baseCls;
   const lastIdx = state.blocks.length - 1;
   return (
     <div className={cls} data-live={isLive ? '' : undefined}>

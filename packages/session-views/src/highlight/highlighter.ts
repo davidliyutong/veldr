@@ -113,10 +113,19 @@ function putCached(lang: string, code: string, lines: Piece[][]) {
 
 /** Stashes a live `<Code>` block's incremental Shiki state into the separate
  * handoff cache (replacing any previous transient key for that block). */
-export function stashStreamingHandoff(code: string, id: string | undefined, state: IncrementalHighlightState, prevCode?: string): void {
+export function stashStreamingHandoff(
+  code: string,
+  id: string | undefined,
+  state: IncrementalHighlightState,
+  prevCode?: string,
+  prevLang?: string,
+): void {
   const l = langOf(id);
-  if (!l || code.length > MAX_HIGHLIGHT) return;
-  if (prevCode !== undefined && prevCode !== code) streamingHandoffCache.delete(highlightKey(l.id, prevCode));
+  if (!l || code.length > MAX_HIGHLIGHT || state.lang !== l.id) return;
+  const prevId = prevLang !== undefined ? langOf(prevLang)?.id : l.id;
+  if (prevId && prevCode !== undefined && (prevId !== l.id || prevCode !== code)) {
+    streamingHandoffCache.delete(highlightKey(prevId, prevCode));
+  }
   streamingHandoffCache.set(highlightKey(l.id, code), state);
 }
 

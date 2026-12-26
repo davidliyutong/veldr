@@ -468,7 +468,7 @@ function View<T>(p: ViewProps<T>): ReactElement {
 
   // Focus moved to a row not drawn yet (windowed) lands once it is.
   const pending = useRef<string | undefined>(undefined);
-  const [focusGen, setFocusGen] = useState(0);
+  const [, setFocusGen] = useState(0);
   const focusRow = (key: string) => {
     setFocusKey(key);
     const el = scroller.current;
@@ -482,10 +482,12 @@ function View<T>(p: ViewProps<T>): ReactElement {
     }
   };
 
-  // The keyboard stays in the list when its row goes (deleted, folded).
+  // The keyboard stays in the list when its row goes (deleted, folded) or an
+  // inline editor inside a row unmounts without changing row keys.
   const focusInside = useRef(false);
   const lostFrom = useRef<Element | undefined>(undefined);
   useLayoutEffect(() => {
+    if (pending.current === undefined && lostFrom.current === undefined && !focusInside.current) return;
     if (pending.current !== undefined) {
       const row = rowEl(pending.current);
       if (row) {
@@ -499,8 +501,7 @@ function View<T>(p: ViewProps<T>): ReactElement {
     const active = document.activeElement;
     if (!((lost && !lost.isConnected) || focusInside.current) || (active && active !== document.body) || roving === undefined) return;
     rowEl(roving)?.focus({ preventScroll: true });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusKey, roving, rows.length, focusGen, keys]);
+  });
 
   const targetsFor = (ks: string[]): CollectionTargets<T> => {
     const items = ks.map((k) => byKey.get(k)!.item);

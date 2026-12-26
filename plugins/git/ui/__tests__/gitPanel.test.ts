@@ -1480,6 +1480,7 @@ describe('GitPanel', () => {
         offsetTop: { configurable: true, get: () => height },
         offsetHeight: { configurable: true, value: 240 },
       });
+      Object.defineProperty(groupsEl, 'clientHeight', { configurable: true, value: 300 });
       groupsEl.scrollTop = 120;
       await act(async () => void groupsEl.dispatchEvent(new Event('scroll')));
       return {

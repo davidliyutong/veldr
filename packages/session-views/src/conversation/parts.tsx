@@ -3,7 +3,7 @@
 // than its text. A block's members are read as text only when they are
 // strings (asText): the blocks come from a machine.
 
-import { createContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useLayoutEffect, useMemo, useState } from 'react';
 import { FileText, ImageIcon, Square } from 'lucide-react';
 import { HoldButton } from '@workspace/ui/HoldButton';
 import { Spinner } from '@workspace/ui/Spinner';
@@ -167,33 +167,34 @@ function isValidRasterImage(b: ImageContent): boolean {
 interface BlobPoolEntry {
   readonly url: string;
   refCount: number;
-  batch: number;
 }
 
 const blobUrlPool = new Map<string, BlobPoolEntry>();
-let blobRenderBatch = 0;
-let blobBatchScheduled = false;
+let blobEvictTimer: ReturnType<typeof setTimeout> | undefined;
 
-function scheduleBlobBatchFlush(): void {
-  if (blobBatchScheduled) return;
-  blobBatchScheduled = true;
-  queueMicrotask(() => {
-    blobBatchScheduled = false;
-    blobRenderBatch++;
-    evictBlobUrlPool(false);
-  });
-}
-
-function evictBlobUrlPool(skipCurrentBatch: boolean): void {
-  if (blobUrlPool.size <= MAX_BLOB_URLS) return;
+function evictUnreferencedBlobUrls(): void {
+  let unreferenced = 0;
+  for (const entry of blobUrlPool.values()) {
+    if (entry.refCount === 0) unreferenced++;
+  }
+  if (unreferenced <= MAX_BLOB_URLS) return;
   for (const [k, entry] of blobUrlPool) {
-    if (blobUrlPool.size <= MAX_BLOB_URLS) break;
-    if (entry.refCount > 0 || (skipCurrentBatch && entry.batch === blobRenderBatch)) continue;
+    if (unreferenced <= MAX_BLOB_URLS) break;
+    if (entry.refCount > 0) continue;
     blobUrlPool.delete(k);
+    unreferenced--;
     if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       URL.revokeObjectURL(entry.url);
     }
   }
+}
+
+function scheduleBlobEviction(): void {
+  if (blobEvictTimer !== undefined) return;
+  blobEvictTimer = setTimeout(() => {
+    blobEvictTimer = undefined;
+    evictUnreferencedBlobUrls();
+  }, 0);
 }
 
 function getOrCreateBlobUrl(key: string, mimeType: string, data: string): string {
@@ -211,9 +212,8 @@ function getOrCreateBlobUrl(key: string, mimeType: string, data: string): string
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
-    blobUrlPool.set(key, { url, refCount: 0, batch: blobRenderBatch });
-    scheduleBlobBatchFlush();
-    evictBlobUrlPool(true);
+    blobUrlPool.set(key, { url, refCount: 0 });
+    scheduleBlobEviction();
     return url;
   } catch {
     return `data:${mimeType};base64,${data}`;
@@ -231,11 +231,19 @@ function releaseBlobUrl(key: string): void {
   const entry = blobUrlPool.get(key);
   if (!entry) return;
   entry.refCount = Math.max(0, entry.refCount - 1);
-  evictBlobUrlPool(false);
+  if (entry.refCount === 0) {
+    blobUrlPool.delete(key);
+    blobUrlPool.set(key, entry);
+    scheduleBlobEviction();
+  }
 }
 
 /** Revokes and clears all unreferenced Blob URLs (used for test isolation). */
 export function clearBlobUrlPool(): void {
+  if (blobEvictTimer !== undefined) {
+    clearTimeout(blobEvictTimer);
+    blobEvictTimer = undefined;
+  }
   for (const [k, entry] of blobUrlPool) {
     if (entry.refCount > 0) continue;
     blobUrlPool.delete(k);
@@ -250,7 +258,7 @@ function Base64Image({ mimeType, data, alt }: { mimeType: string; data: string; 
   const syncUrl = useMemo(() => getOrCreateBlobUrl(key, mimeType, data), [key, mimeType, data]);
   const [effectUrl, setEffectUrl] = useState<{ key: string; url: string } | undefined>(undefined);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const url = retainBlobUrl(key, mimeType, data);
     if (url !== syncUrl) setEffectUrl({ key, url });
     return () => releaseBlobUrl(key);
