@@ -24,7 +24,7 @@ import { activeRows, detectRowShift } from '../src/vt/terminal/types';
 import { TermPane } from '@workspace/terminal/vt/pane';
 import { linkAtCell } from '../src/vt/pane/hoverMath';
 import { frameText, restorePaneScroll } from '../src/vt/pane/prelude';
-import { TerminalReplica } from '../src/vt/pane/replica';
+import { PENDING_OUTPUT_FLUSH_BYTES, TerminalReplica } from '../src/vt/pane/replica';
 import { cellAtClient } from '../src/vt/pane/types';
 import { noteScroll, resetScrollMemory } from '@workspace/terminal/vt/scrollMemory';
 import { snapshot } from '../src/vt/snapshot';
@@ -929,7 +929,7 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     t.dispose();
   });
 
-  it('buffers mid-decode live output until history completes so \\x1b[3J clears scrollback cleanly, and flushes eagerly at 64 KiB', () => {
+  it('buffers mid-decode live output until history completes so \\x1b[3J clears scrollback cleanly, and flushes eagerly at 1 MiB emergency cap', () => {
     const rafQueue: Array<{ id: number; cb: FrameRequestCallback; cancelled: boolean }> = [];
     let nextRafId = 1;
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
@@ -1013,10 +1013,13 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     replica.dispose();
     curTerm!.dispose();
 
-    // 64 KiB cap flushes remaining history synchronously and preserves exact seq continuity.
+    // Above 64 KiB does NOT prematurely flush history (safely above termcore's 256 KiB window);
+    // reaching the 1 MiB emergency cap flushes remaining history synchronously and preserves exact seq + ackBytes.
+    expect(PENDING_OUTPUT_FLUSH_BYTES).toBe(1024 * 1024);
     rafQueue.length = 0;
     let capTerm: Terminal | undefined;
     let capCompleted = false;
+    let flushedAckBytes = 0;
     const capReplica = new TerminalReplica(
       vt,
       'ep2',
@@ -1029,26 +1032,41 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
         complete: (restored) => {
           if (restored) capCompleted = true;
         },
+        onFlushedPendingAck: (ackBytes) => {
+          flushedAckBytes += ackBytes;
+        },
       },
       undefined,
       { historyBudgetMs: 0, historyMaxSteps: 1 },
     );
     capReplica.accept(FrameKind.Snapshot, snapshotPayload(100n, image, 0, image.bytes.length));
-    const chunk1 = new Uint8Array(40 * 1024).fill(0x41);
-    const chunk2 = new Uint8Array(30 * 1024).fill(0x42);
+    const chunk1 = new Uint8Array(128 * 1024).fill(0x41);
+    const chunk2 = new Uint8Array(400 * 1024).fill(0x42);
+    const chunk3 = new Uint8Array(512 * 1024).fill(0x43);
     const seq1 = 100n + BigInt(chunk1.length);
     const seq2 = seq1 + BigInt(chunk2.length);
-    capReplica.accept(FrameKind.Output, deltaPayload(seq1, chunk1));
+    const seq3 = seq2 + BigInt(chunk3.length);
+    const p1 = deltaPayload(seq1, chunk1);
+    const p2 = deltaPayload(seq2, chunk2);
+    const p3 = deltaPayload(seq3, chunk3);
+    capReplica.accept(FrameKind.Output, p1);
     expect(capReplica.loadingHistory).toBe(true);
     expect(capCompleted).toBe(false);
-    capReplica.accept(FrameKind.Output, deltaPayload(seq2, chunk2));
+    capReplica.accept(FrameKind.Output, p2);
+    // 528 KiB (> old 64 KiB cap, < 1 MiB emergency cap): time-sliced decoding stays active!
+    expect(capReplica.loadingHistory).toBe(true);
+    expect(capCompleted).toBe(false);
+    expect(flushedAckBytes).toBe(0);
+    // Crossing 1 MiB (1040 KiB) triggers emergency synchronous flush with full withheld ackBytes.
+    capReplica.accept(FrameKind.Output, p3);
     expect(capReplica.loadingHistory).toBe(false);
     expect(capCompleted).toBe(true);
-    expect(capReplica.cursor).toEqual({ epoch: 'ep2', seq: String(seq2) });
+    expect(capReplica.cursor).toEqual({ epoch: 'ep2', seq: String(seq3) });
+    expect(flushedAckBytes).toBe(p1.byteLength + p2.byteLength + p3.byteLength);
     expect(rafQueue.every((r) => r.cancelled)).toBe(true);
     const tail = enc('TAIL');
-    capReplica.accept(FrameKind.Output, deltaPayload(seq2 + BigInt(tail.length), tail));
-    expect(capReplica.cursor).toEqual({ epoch: 'ep2', seq: String(seq2 + BigInt(tail.length)) });
+    capReplica.accept(FrameKind.Output, deltaPayload(seq3 + BigInt(tail.length), tail));
+    expect(capReplica.cursor).toEqual({ epoch: 'ep2', seq: String(seq3 + BigInt(tail.length)) });
     capReplica.dispose();
     capTerm!.dispose();
   });

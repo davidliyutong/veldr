@@ -71,6 +71,17 @@ export const RESIZE_BURST_MS = 100;
 export const HIDDEN_DRAIN_INTERVAL_MS = 150;
 export const HIDDEN_DRAIN_BUDGET_MS = 3;
 export const HIDDEN_DRAIN_MAX_BYTES = 16 * 1024;
+// Frame-budgeted visible VT parsing: small bursts under INLINE_FAST_MAX_*
+// parse inline for 0-frame echo latency; larger bursts queue and drain at the
+// top of TermPane.draw() under VISIBLE_PARSE_* while withholding credit.
+export const INLINE_FAST_MAX_BYTES = 32 * 1024;
+export const INLINE_FAST_MAX_MS = 4;
+export const VISIBLE_PARSE_BUDGET_MS = 6;
+export const VISIBLE_PARSE_MAX_BYTES = 128 * 1024;
+// Synchronous catch-up budget when revealing a hidden pane; any excess moves
+// to visibleQueue and drains within VISIBLE_PARSE_* per frame.
+export const SHOW_SYNC_BUDGET_MS = 8;
+export const SHOW_SYNC_MAX_BYTES = 64 * 1024;
 
 /** Where a terminal's stream comes from: the hub's terminal protocol
  * (@workspace/terminal/connection), or a PTY of the hub host (plugins/machines/ui/AuthDialog.tsx). */

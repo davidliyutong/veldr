@@ -66,6 +66,8 @@ export class TermPane {
   private holdTimer?: number;
   /** Kept while its tab is not shown: output is taken, nothing is drawn or measured. */
   private hidden = false;
+  /** True while setShown(true) is running viewport.restoreOnShow(). */
+  private restoringOnShow = false;
   private overlay: Overlay = { focused: false, blinkOn: true, matches: [] };
   private lastBarTotal = -1;
   private lastBarOffset = -1;
@@ -105,7 +107,7 @@ export class TermPane {
       getDpr: () => this.viewport.dpr,
       getScrollOffsetPx: () => this.scrollOffsetPx,
       getStream: () => this.streamCtrl.stream,
-      flushHistory: () => this.streamCtrl.flushHistory(),
+      flushHistory: () => this.streamCtrl.flushVisibleSync(),
       send: (bytes, user) => this.send(bytes, user),
       paste: (text, opts) => this.paste(text, opts),
       type: (text) => this.type(text),
@@ -145,7 +147,7 @@ export class TermPane {
       setScrollOffsetPx: (px, deferComposite) => this.setScrollOffsetPx(px, deferComposite),
       resetScrollOffset: () => this.resetScrollOffset(),
       supportsSmoothScroll: () => typeof this.viewport.renderer?.setScrollOffset === 'function',
-      flushHistory: () => this.streamCtrl.flushHistory(),
+      flushHistory: () => this.streamCtrl.flushVisibleSync(),
       focus: () => this.focus(),
       send: (bytes, user) => this.send(bytes, user),
       paste: (text, opts) => this.paste(text, opts),
@@ -163,7 +165,7 @@ export class TermPane {
       getTerm: () => this.term,
       isDisposed: () => this.disposed,
       isHidden: () => this.hidden,
-      flushHistory: () => this.streamCtrl.flushHistory(),
+      flushHistory: () => this.streamCtrl.flushVisibleSync(),
       resetScrollOffset: () => this.resetScrollOffset(),
       onFind: (text) => this.o.onFind(text),
       setOverlayMatches: (matches, schedule) => {
@@ -182,7 +184,15 @@ export class TermPane {
         isDisposed: () => this.disposed,
         isHidden: () => this.hidden,
         getStream: () => this.streamCtrl.stream,
-        orderedGrid: () => this.streamCtrl.orderedGrid,
+        orderedGrid: () => {
+          const term = this.term;
+          const g = this.viewport.grid;
+          const gridChanged = !!term && (g.cols !== term.cols || g.rows !== term.rows);
+          if (gridChanged && (!this.restoringOnShow || !this.streamCtrl.orderedGrid)) {
+            this.streamCtrl.flushVisibleSync();
+          }
+          return this.streamCtrl.orderedGrid;
+        },
         onAttachNeeded: () => this.streamCtrl.retryAttach(),
         configureTerm: (term) => this.streamCtrl.configure(term),
         resetScrollOffset: () => this.resetScrollOffset(),
@@ -319,6 +329,7 @@ export class TermPane {
   /** Measures the grid again: the terminal's own size changed, or whether
    * the pane sizes it (PaneOptions.sizing). */
   remeasure() {
+    this.streamCtrl.flushVisibleSync();
     this.viewport.measureSize(true);
     this.streamCtrl.refreshDisplay();
   }
@@ -347,7 +358,12 @@ export class TermPane {
     this.startBlink();
     if (shown) {
       this.streamCtrl.onShown();
-      this.viewport.restoreOnShow();
+      this.restoringOnShow = true;
+      try {
+        this.viewport.restoreOnShow();
+      } finally {
+        this.restoringOnShow = false;
+      }
       this.find.onShown();
       return;
     }
@@ -355,6 +371,7 @@ export class TermPane {
     this.find.cancelRaf();
     this.cancelHoldTimer();
     this.hideMath();
+    this.streamCtrl.onHidden();
     this.streamCtrl.ack();
     this.viewport.releaseOnHide();
   }
@@ -393,7 +410,7 @@ export class TermPane {
       this.streamCtrl.ack();
       return;
     }
-    if (!this.streamCtrl.painting && this.renderer && this.waitForHold()) return;
+    if (!this.streamCtrl.painting && !this.streamCtrl.hasVisiblePending() && this.renderer && this.waitForHold()) return;
     if (this.renderer?.scheduleFrame) {
       this.cancelDraw = this.renderer.scheduleFrame(() => {
         this.cancelDraw = undefined;
@@ -434,14 +451,23 @@ export class TermPane {
   }
 
   private draw() {
+    if (this.hidden) return this.streamCtrl.ack();
+    const moreVisible = this.streamCtrl.drainVisible();
+    if (this.disposed) return;
     const term = this.term;
-    if (!term) return;
     // Nothing is drawn, the output is taken: its credit goes back, so a
     // hidden terminal (which has no renderer) keeps up with its program.
-    if (this.streamCtrl.painting || this.hidden) return this.streamCtrl.ack();
+    if (!term || this.streamCtrl.painting || this.hidden) {
+      this.streamCtrl.ack();
+      if (moreVisible && !this.hidden && !this.disposed) this.schedule();
+      return;
+    }
     const r = this.renderer;
     if (!r) return;
-    if (this.waitForHold()) return;
+    if (this.waitForHold()) {
+      if (moreVisible && !this.disposed) this.schedule();
+      return;
+    }
     const changed = term.update(this.frame);
     const reducedMotion = this.host.ownerDocument?.documentElement?.dataset?.motion === 'reduced';
     if (this.scrollOffsetPx !== 0 && (this.frame.overscanBelow === 0 || term.altScreen || term.atBottom || reducedMotion)) {
@@ -463,6 +489,7 @@ export class TermPane {
     this.streamCtrl.ack();
     this.input.placeTextarea();
     this.reportScroll();
+    if (moreVisible && !this.hidden && !this.disposed) this.schedule();
   }
 
   /** Gives the host the terminal's own background (--term-bg), which a
@@ -610,7 +637,7 @@ export class TermPane {
 
   /** Selects the screen and the scrollback (the menu's Select All). */
   selectAll() {
-    this.streamCtrl.flushHistory();
+    this.streamCtrl.flushVisibleSync();
     const term = this.term;
     if (!term) return;
     forgetProgramClipboard();
@@ -621,7 +648,7 @@ export class TermPane {
   /** Only local history can be erased from a replica. The next delta can
    * depend on every active row and even a partially accepted CSI. */
   clearHistory(): boolean {
-    this.streamCtrl.flushHistory();
+    this.streamCtrl.flushVisibleSync();
     const term = this.term;
     if (this.streamCtrl.loadingHistory || !term?.clearHistory(this.streamCtrl.orderedGrid)) return false;
     this.resetScrollOffset();
@@ -642,7 +669,7 @@ export class TermPane {
   }
 
   selectionText(): string | undefined {
-    this.streamCtrl.flushHistory();
+    this.streamCtrl.flushVisibleSync();
     return this.term?.selectionText();
   }
 
@@ -661,6 +688,7 @@ export class TermPane {
 
   /** Opens find with the selection as the query when it is one short line. */
   openFind() {
+    this.streamCtrl.flushVisibleSync();
     this.find.openFind();
   }
 

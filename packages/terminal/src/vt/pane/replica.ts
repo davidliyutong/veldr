@@ -14,9 +14,17 @@ import type { Terminal } from '../terminal';
 /** Per-frame CPU budget for time-sliced history decoding once READY is mounted. */
 export const HISTORY_SLICE_BUDGET_MS = 4;
 
-/** Maximum buffered live Output bytes while time-sliced history decoding is active
- * before flushing remaining history synchronously to bound memory. */
-const PENDING_OUTPUT_FLUSH_BYTES = 64 * 1024;
+/** Emergency cap on buffered live Output bytes while time-sliced history
+ * decoding is active before flushing remaining history synchronously. Safely
+ * above termcore's 256 KiB viewer credit window so withheld Output acks bound
+ * memory cleanly without prematurely defeating time-sliced decoding. */
+export const PENDING_OUTPUT_FLUSH_BYTES = 1024 * 1024;
+
+export interface DeferredOutputChunk {
+  seq: bigint;
+  bytes: Uint8Array;
+  ackBytes: number;
+}
 
 type Phase =
   | { kind: 'waiting' }
@@ -28,7 +36,7 @@ type Phase =
       image: Checkpoint;
       decoder: SnapshotDecoder;
       seq: bigint;
-      pendingOutput: Array<{ seq: bigint; bytes: Uint8Array }>;
+      pendingOutput: DeferredOutputChunk[];
       pendingSeq: bigint;
       pendingBytes: number;
       raf?: number;
@@ -43,6 +51,12 @@ export interface ReplicaHost {
   complete(restored: boolean): void;
   /** Optional notification after an incremental history rAF slice makes progress. */
   onHistoryProgress?(): void;
+  /** Optional handoff of buffered live output when async history decoding
+   * completes, so the host can drain and ack chunks within its frame budget. */
+  onDeferredOutput?(chunks: DeferredOutputChunk[]): void;
+  /** Optional notification when synchronous flushHistory() consumes buffered
+   * output whose credit acks were withheld during history decoding. */
+  onFlushedPendingAck?(ackBytes: number): void;
   /** Optional error hook when an async history rAF slice fails validation. */
   onError?(err: unknown): void;
 }
@@ -85,26 +99,48 @@ export class TerminalReplica {
     return this.phase.kind === 'history' || this.phase.kind === 'decoding';
   }
 
-  private finishDecoding(decoding: Extract<Phase, { kind: 'decoding' }>) {
+  private finishDecoding(decoding: Extract<Phase, { kind: 'decoding' }>, defer: boolean) {
     if (this.phase !== decoding) return;
     decoding.decoder.dispose();
+    const snapshotSeq = decoding.seq;
     const pending = decoding.pendingOutput;
-    this.phase = { kind: 'live', seq: decoding.seq };
+    this.phase = { kind: 'live', seq: snapshotSeq };
     this.host.complete(true);
-    for (let i = 0; i < pending.length; i++) {
+    if (this.phase.kind !== 'live' || pending.length === 0) return;
+    const filtered = pending.filter((chunk) => chunk.seq > snapshotSeq);
+    if (filtered.length === 0) return;
+    if (defer && this.host.onDeferredOutput) {
+      this.host.onDeferredOutput(filtered);
+      return;
+    }
+    let ackBytes = 0;
+    for (let i = 0; i < filtered.length; i++) {
       if (this.phase.kind !== 'live') return;
-      const chunk = pending[i]!;
+      const chunk = filtered[i]!;
       this.host.current().write(chunk.bytes);
       if (this.phase.kind !== 'live') return;
       this.phase.seq = chunk.seq;
+      ackBytes += chunk.ackBytes;
     }
+    if (ackBytes > 0) this.host.onFlushedPendingAck?.(ackBytes);
+  }
+
+  /** Applies a deferred output chunk handed out via `onDeferredOutput()` in
+   * strict sequence order once the replica is live. */
+  acceptDeferred(seq: bigint, bytes: Uint8Array): void {
+    const phase = this.phase;
+    if (phase.kind !== 'live') throw new Error('terminal: missing checkpoint');
+    if (!bytes.length || seq !== phase.seq + BigInt(bytes.length)) throw new Error('terminal: output gap');
+    this.host.current().write(bytes);
+    if (this.phase === phase) phase.seq = seq;
   }
 
   /** Synchronously finishes any in-flight time-sliced history decode so
-   * immediate scroll, search, copy, selection, or resize sees complete scrollback. */
-  flushHistory(): void {
+   * immediate scroll, search, copy, selection, or resize sees complete scrollback.
+   * Returns true if a decoding phase was flushed. */
+  flushHistory(): boolean {
     const phase = this.phase;
-    if (phase.kind !== 'decoding') return;
+    if (phase.kind !== 'decoding') return false;
     if (phase.raf !== undefined) {
       cancelAnimationFrame(phase.raf);
       phase.raf = undefined;
@@ -119,7 +155,8 @@ export class TerminalReplica {
       }
       throw err;
     }
-    this.finishDecoding(phase);
+    this.finishDecoding(phase, false);
+    return true;
   }
 
   private advanceHistory(decoding: Extract<Phase, { kind: 'decoding' }>, fromRaf: boolean) {
@@ -139,7 +176,7 @@ export class TerminalReplica {
     }
     if (this.phase !== decoding) return;
     if (done) {
-      this.finishDecoding(decoding);
+      this.finishDecoding(decoding, fromRaf);
       return;
     }
     this.host.onHistoryProgress?.();
@@ -219,7 +256,7 @@ export class TerminalReplica {
       const bytes = data.subarray(CURSOR_BYTES);
       if (phase.kind === 'decoding') {
         if (!bytes.length || seq !== phase.pendingSeq + BigInt(bytes.length)) throw new Error('terminal: output gap');
-        phase.pendingOutput.push({ seq, bytes: bytes.slice() });
+        phase.pendingOutput.push({ seq, bytes: bytes.slice(), ackBytes: data.byteLength });
         phase.pendingSeq = seq;
         phase.pendingBytes += bytes.length;
         if (phase.pendingBytes >= PENDING_OUTPUT_FLUSH_BYTES) this.flushHistory();
