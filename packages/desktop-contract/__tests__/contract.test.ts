@@ -433,7 +433,7 @@ function packRawRecords(records: Array<{ aux: number; data: Uint8Array }>): Uint
   return b;
 }
 
-describe('PortSocket raw batching and transferable send', () => {
+describe('PortSocket raw batching and binary send', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -582,12 +582,12 @@ describe('PortSocket raw batching and transferable send', () => {
     expect(sent).toEqual([]);
   });
 
-  it('uses transferable ArrayBuffer for views and Blobs while keeping caller ArrayBuffer non-transferred', async () => {
+  it('sends tight ArrayBuffers for views and Blobs without transfer lists (Electron MessagePortMain drops transferred ArrayBuffers to null)', async () => {
     const { ws, sent, deliver } = setupPortSocket();
     await Promise.resolve();
     deliver({ t: 'open', protocol: '' });
 
-    // 1. ArrayBufferView (subarray): copies into fresh owned ArrayBuffer and transfers it without touching caller's buffer.
+    // 1. Subarray view: slices to a tight ArrayBuffer without transferring it.
     const backing = new Uint8Array([1, 2, 3, 4, 5]);
     const sub = backing.subarray(1, 4);
     ws.send(sub);
@@ -596,20 +596,27 @@ describe('PortSocket raw batching and transferable send', () => {
     expect(viewCall.msg).toBeInstanceOf(ArrayBuffer);
     expect(viewCall.msg).not.toBe(backing.buffer);
     expect([...new Uint8Array(viewCall.msg as ArrayBuffer)]).toEqual([2, 3, 4]);
-    expect(viewCall.transfer).toEqual([viewCall.msg]);
+    expect(viewCall.transfer).toBeUndefined();
 
-    // 2. Caller-owned ArrayBuffer: MUST NOT be in transfer list.
-    const owned = new Uint8Array([9, 8]).buffer;
-    ws.send(owned);
+    // 2. Full-buffer view: passes backing ArrayBuffer directly without extra slice or transfer list.
+    const full = new Uint8Array([10, 20, 30]);
+    ws.send(full);
     expect(sent.length).toBe(2);
-    expect(sent[1]!.msg).toBe(owned);
+    expect(sent[1]!.msg).toBe(full.buffer);
     expect(sent[1]!.transfer).toBeUndefined();
 
-    // 3. Blob: transfers the freshly read ArrayBuffer.
+    // 3. Caller-owned ArrayBuffer: passed directly without transfer list.
+    const owned = new Uint8Array([9, 8]).buffer;
+    ws.send(owned);
+    expect(sent.length).toBe(3);
+    expect(sent[2]!.msg).toBe(owned);
+    expect(sent[2]!.transfer).toBeUndefined();
+
+    // 4. Blob: reads ArrayBuffer and posts without transfer list.
     ws.send(new Blob([new Uint8Array([6, 7])]));
-    await vi.waitFor(() => expect(sent.length).toBe(3));
-    expect(sent[2]!.msg).toBeInstanceOf(ArrayBuffer);
-    expect([...new Uint8Array(sent[2]!.msg as ArrayBuffer)]).toEqual([6, 7]);
-    expect(sent[2]!.transfer).toEqual([sent[2]!.msg]);
+    await vi.waitFor(() => expect(sent.length).toBe(4));
+    expect(sent[3]!.msg).toBeInstanceOf(ArrayBuffer);
+    expect([...new Uint8Array(sent[3]!.msg as ArrayBuffer)]).toEqual([6, 7]);
+    expect(sent[3]!.transfer).toBeUndefined();
   });
 });

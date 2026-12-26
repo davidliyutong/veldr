@@ -232,11 +232,15 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
         throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
       const port = this._port;
       if (this.readyState !== OPEN || !port) return;
+      // Electron's MessagePortMain only transfers MessagePorts, not ArrayBuffers:
+      // passing an ArrayBuffer in the transfer list delivers `null` in Main.
       if (typeof data === 'string' || data instanceof ArrayBuffer) port.postMessage(data);
       else if (ArrayBuffer.isView(data)) {
-        const ab = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer;
-        port.postMessage(ab, [ab]);
-      } else if (data instanceof Blob) void data.arrayBuffer().then((ab) => this.readyState === OPEN && port.postMessage(ab, [ab]));
+        const u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        const ab =
+          u8.buffer instanceof ArrayBuffer && u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength ? u8.buffer : u8.slice().buffer;
+        port.postMessage(ab);
+      } else if (data instanceof Blob) void data.arrayBuffer().then((ab) => this.readyState === OPEN && port.postMessage(ab));
       else port.postMessage(String(data));
     }
 
