@@ -146,23 +146,27 @@ describe('RowsGrid virtualization and memoized row stability', () => {
     const rowEl = (id: number) => ui.host.querySelector<HTMLTableRowElement>(`.db-grid tbody tr[data-sel-id="${id}"]`)!;
     const gutter = (id: number) => rowEl(id).querySelector<HTMLElement>('td.db-gutter')!;
 
-    // Selecting row 0 re-renders ONLY row 0 (2 IconButtons), NOT the other ~31 mounted rows!
+    // Selecting row 0 updates row 0 without re-rendering any unaffected mounted rows
+    // (React Compiler also memoizes DataRow's <IconButton> elements across `selected` flips -> 0..2).
     iconButtonRenders.count = 0;
     await act(async () => {
       gutter(0).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
     expect(rowEl(0).getAttribute('aria-selected')).toBe('true');
+    expect(rowEl(0).classList.contains('picked')).toBe(true);
     expect(rowEl(2).getAttribute('aria-selected')).toBe('false');
-    expect(iconButtonRenders.count).toBe(2);
+    expect(iconButtonRenders.count).toBeLessThanOrEqual(2);
 
-    // Selecting row 2 re-renders ONLY row 0 (deselected) and row 2 (selected) -> 4 IconButtons total!
+    // Selecting row 2 updates only row 0 (deselected) and row 2 (selected) -> 0..4 IconButtons total!
     iconButtonRenders.count = 0;
     await act(async () => {
       gutter(2).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
     expect(rowEl(0).getAttribute('aria-selected')).toBe('false');
+    expect(rowEl(0).classList.contains('picked')).toBe(false);
     expect(rowEl(2).getAttribute('aria-selected')).toBe('true');
-    expect(iconButtonRenders.count).toBe(4);
+    expect(rowEl(2).classList.contains('picked')).toBe(true);
+    expect(iconButtonRenders.count).toBeLessThanOrEqual(4);
 
     // Scroll away so row 2 is unmounted, then press ArrowDown: cursor steps to off-screen
     // row 3 and the virtualized reveal fallback scrolls back to reveal and mount row 3.
