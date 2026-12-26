@@ -15,8 +15,9 @@
 import {
   getLoadedNativeAddonSync,
   type NativeAddon,
-  type NativeStdioBatch,
+  type NativeStdioInbound,
   type NativeStdioL1Mux,
+  type NativeStdioOutbound,
   type NativeStdioStreamInfo,
 } from '../../shared/native/index';
 import { MAX_MESSAGE, type Port } from '../../shared/proto/hublink/bridgewire';
@@ -59,19 +60,26 @@ class NativeStdioStream implements MuxStream {
   readonly openPayload: Uint8Array;
 
   private readonly native: NativeStdioL1Mux;
-  private readonly applyBatch: (b: NativeStdioBatch) => void;
+  private readonly applyOutbound: (out: NativeStdioOutbound) => void;
+  private readonly scheduleStreamDrain: (streamId: number) => void;
   /** @internal */
   readonly events = new NativeStreamEvents(this);
   private attached = false;
 
-  constructor(info: NativeStdioStreamInfo, native: NativeStdioL1Mux, applyBatch: (b: NativeStdioBatch) => void) {
+  constructor(
+    info: NativeStdioStreamInfo,
+    native: NativeStdioL1Mux,
+    applyOutbound: (out: NativeStdioOutbound) => void,
+    scheduleStreamDrain: (streamId: number) => void,
+  ) {
     this.id = info.id;
     this.kind = info.kind as StreamKind;
     this.sendLane = info.sendLane as LaneClass;
     this.recvLane = info.recvLane as LaneClass;
     this.openPayload = info.openPayload;
     this.native = native;
-    this.applyBatch = applyBatch;
+    this.applyOutbound = applyOutbound;
+    this.scheduleStreamDrain = scheduleStreamDrain;
   }
 
   get closed(): boolean {
@@ -89,23 +97,25 @@ class NativeStdioStream implements MuxStream {
 
   trySend(msg: Uint8Array, opts?: StreamSendOptions): boolean {
     const res = this.native.streamTrySend(this.id, msg, opts?.fin, opts?.aux);
-    this.applyBatch(res.batch);
+    this.applyOutbound(res.outbound);
     return res.ok;
   }
 
   end(): void {
-    this.applyBatch(this.native.streamEnd(this.id));
+    this.applyOutbound(this.native.streamEnd(this.id));
   }
 
   cancel(code?: CancelCodeValue, reason?: string): void {
-    this.applyBatch(this.native.streamCancel(this.id, code, reason));
+    this.applyOutbound(this.native.streamCancel(this.id, code, reason));
+    this.scheduleStreamDrain(this.id);
   }
 
   onMessage(fn: (msg: Uint8Array, aux: number) => void): void {
     this.events.onMessage(fn);
     if (!this.attached) {
       this.attached = true;
-      this.applyBatch(this.native.streamAttach(this.id));
+      this.native.streamAttach(this.id);
+      this.scheduleStreamDrain(this.id);
     }
   }
 
@@ -114,7 +124,8 @@ class NativeStdioStream implements MuxStream {
   }
 
   resume(): void {
-    this.applyBatch(this.native.streamResume(this.id));
+    this.native.streamResume(this.id);
+    this.scheduleStreamDrain(this.id);
   }
 
   onEnd(fn: () => void): void {
@@ -125,6 +136,11 @@ class NativeStdioStream implements MuxStream {
     this.events.onCancel(fn);
   }
 }
+
+type StdioWork =
+  | { readonly kind: 'outbound'; readonly out: NativeStdioOutbound }
+  | { readonly kind: 'inbound'; readonly inp: NativeStdioInbound }
+  | { readonly kind: 'drainStream'; readonly streamId: number };
 
 function makeNativeStdioMux(
   addon: NativeAddon,
@@ -154,104 +170,170 @@ function makeNativeStdioMux(
   let writableOpen = true;
   let drainAttached = false;
   let bulkYieldScheduled = false;
+  let inboundPaused = false;
   let closed = false;
+
+  const syncInboundPause = (shouldPause: boolean): void => {
+    if (closed) return;
+    if (shouldPause && !inboundPaused) {
+      inboundPaused = true;
+      readable.pause();
+    } else if (!shouldPause && inboundPaused) {
+      inboundPaused = false;
+      readable.resume();
+    }
+  };
 
   const onDrain = () => {
     drainAttached = false;
     if (closed || native.isClosed) return;
     writableOpen = true;
-    applyBatch(native.setWritable(true));
+    applyOutbound(native.setWritable(true));
   };
 
-  const pendingBatches: NativeStdioBatch[] = [];
-  let applyingBatch = false;
+  const pendingWork: StdioWork[] = [];
+  let applying = false;
 
-  const applyBatch = (initial: NativeStdioBatch): void => {
-    pendingBatches.push(initial);
-    if (applyingBatch) return;
-    applyingBatch = true;
+  const drainStream = (streamId: number): void => {
+    for (;;) {
+      const st = streams.get(streamId);
+      if (!st) break;
+      const ev = native.streamTryRecv(streamId);
+      if (!ev) {
+        if (native.streamIsRetired(streamId)) streams.delete(streamId);
+        break;
+      }
+      if (ev.kind === 'cancelled' || (ev.kind === 'end' && native.streamIsRetired(streamId))) {
+        streams.delete(streamId);
+      }
+      st.events.deliver(ev);
+    }
+  };
+
+  const processOutbound = (out: NativeStdioOutbound): void => {
+    if (out.outboundWire && out.outboundWire.byteLength > 0 && !closed) {
+      let backpressured = false;
+      try {
+        if (!writable.write(out.outboundWire)) backpressured = true;
+      } catch (err) {
+        closeWith(err instanceof Error ? err.message : String(err));
+        return;
+      }
+      if (!closed && backpressured && writableOpen) {
+        writableOpen = false;
+        const pausedOut = native.setWritable(false);
+        if (!drainAttached) {
+          drainAttached = true;
+          writable.once('drain', onDrain);
+        }
+        pendingWork.push({ kind: 'outbound', out: pausedOut });
+      }
+    }
+
+    if (out.yieldBulk && writableOpen && !bulkYieldScheduled && !closed && !native.isClosed) {
+      bulkYieldScheduled = true;
+      setImmediate(() => {
+        bulkYieldScheduled = false;
+        if (!closed && writableOpen && !native.isClosed) {
+          applyOutbound(native.flushOutbound());
+        }
+      });
+    }
+
+    for (const retiredId of out.retiredStreamIds) {
+      streams.delete(retiredId);
+    }
+
+    if (out.closedReason !== undefined) {
+      closed = true;
+    }
+  };
+
+  const processInbound = (inp: NativeStdioInbound): void => {
+    for (const msg of inp.sessionMessages) {
+      try {
+        handlers.onSessionMessage?.(msg);
+      } catch {
+        // One rejected message must not drop the rest of the batch.
+      }
+    }
+
+    for (const info of inp.newStreams) {
+      const st = new NativeStdioStream(info, native, applyOutbound, scheduleStreamDrain);
+      streams.set(info.id, st);
+      acceptNativeStream(st, handlers.onStream);
+    }
+
+    for (const streamId of inp.readableStreamIds) {
+      drainStream(streamId);
+    }
+
+    if (inp.closedReason !== undefined) {
+      closed = true;
+    }
+
+    if (!closed && !native.isClosed) {
+      // Flush all generated L1 CREDIT / PONG / CANCEL / unblocked DATA frames once.
+      processOutbound(native.flushOutbound());
+      syncInboundPause(native.shouldPauseInbound);
+    }
+  };
+
+  const runWork = (item: StdioWork): void => {
+    pendingWork.push(item);
+    if (applying) return;
+    applying = true;
     try {
-      while (pendingBatches.length > 0) {
-        const batch = pendingBatches.shift()!;
-        if (batch.outboundWire.length > 0 && !closed) {
-          let backpressured = false;
-          let writeFailed = false;
-          for (const wire of batch.outboundWire) {
-            try {
-              if (!writable.write(wire)) backpressured = true;
-            } catch (err) {
-              writeFailed = true;
-              closeWith(err instanceof Error ? err.message : String(err));
-              break;
-            }
+      while (pendingWork.length > 0) {
+        const next = pendingWork.shift()!;
+        if (next.kind === 'outbound') {
+          processOutbound(next.out);
+        } else if (next.kind === 'inbound') {
+          processInbound(next.inp);
+        } else {
+          drainStream(next.streamId);
+          if (!closed && !native.isClosed) {
+            processOutbound(native.flushOutbound());
+            syncInboundPause(native.shouldPauseInbound);
           }
-          if (writeFailed) continue;
-          if (!closed && backpressured && writableOpen) {
-            writableOpen = false;
-            const pausedBatch = native.setWritable(false);
-            if (!drainAttached) {
-              drainAttached = true;
-              writable.once('drain', onDrain);
-            }
-            pendingBatches.push(pausedBatch);
-          }
-        }
-
-        if (batch.yieldBulk && writableOpen && !bulkYieldScheduled && !closed && !native.isClosed) {
-          bulkYieldScheduled = true;
-          setImmediate(() => {
-            bulkYieldScheduled = false;
-            if (!closed && writableOpen && !native.isClosed) {
-              applyBatch(native.flushOutbound());
-            }
-          });
-        }
-
-        for (const msg of batch.sessionMessages) {
-          try {
-            handlers.onSessionMessage?.(msg);
-          } catch {
-            // One rejected message must not drop the rest of the batch.
-          }
-        }
-
-        for (const info of batch.newStreams) {
-          const st = new NativeStdioStream(info, native, applyBatch);
-          streams.set(info.id, st);
-          acceptNativeStream(st, handlers.onStream);
-        }
-
-        for (const { streamId, event } of batch.streamEvents) {
-          streams.get(streamId)?.events.deliver(event);
-        }
-
-        for (const retiredId of batch.retiredStreamIds) {
-          streams.delete(retiredId);
-        }
-
-        if (batch.closedReason !== undefined) {
-          closed = true;
         }
       }
     } finally {
-      applyingBatch = false;
-      if (closed) {
+      if (closed && streams.size > 0) {
+        for (const id of [...streams.keys()]) {
+          drainStream(id);
+        }
         streams.clear();
+      }
+      applying = false;
+      if (closed) {
         notifyDisconnect();
       }
     }
   };
 
+  const applyOutbound = (out: NativeStdioOutbound): void => {
+    runWork({ kind: 'outbound', out });
+  };
+
+  const applyInbound = (inp: NativeStdioInbound): void => {
+    runWork({ kind: 'inbound', inp });
+  };
+
+  const scheduleStreamDrain = (streamId: number): void => {
+    runWork({ kind: 'drainStream', streamId });
+  };
+
   const closeWith = (reason: string) => {
     if (closed) return;
     closed = true;
-    applyBatch(native.onTransportClosed(reason));
+    applyOutbound(native.onTransportClosed(reason));
   };
 
   readable.on('data', (chunk: Buffer | Uint8Array | string) => {
     if (closed || native.isClosed) return;
     const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-    applyBatch(native.pushWire(bytes));
+    applyInbound(native.pushWire(bytes));
   });
   readable.once('end', () => closeWith('readable ended'));
   readable.once('close', () => closeWith('readable closed'));
@@ -264,13 +346,13 @@ function makeNativeStdioMux(
       return closed || native.isClosed;
     },
     sendSessionMessage(data: Uint8Array): void {
-      applyBatch(native.sendSessionMessage(data));
+      applyOutbound(native.sendSessionMessage(data));
     },
     openStream(opts: OpenStreamOptions): MuxStream {
       const res = native.openStream(opts.kind ?? 'request', opts.payload ?? EMPTY_U8, opts.fin);
-      const st = new NativeStdioStream(res.stream, native, applyBatch);
+      const st = new NativeStdioStream(res.stream, native, applyOutbound, scheduleStreamDrain);
       streams.set(res.stream.id, st);
-      applyBatch(res.batch);
+      applyOutbound(res.outbound);
       return st;
     },
     stats(): MuxStats {
@@ -279,7 +361,7 @@ function makeNativeStdioMux(
     close(reason = 'closed'): void {
       if (closed) return;
       closed = true;
-      applyBatch(native.close(reason));
+      applyOutbound(native.close(reason));
     },
   };
 }

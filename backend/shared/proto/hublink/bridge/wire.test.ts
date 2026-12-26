@@ -2,17 +2,21 @@ import { describe, expect, it } from 'bun:test';
 import { createMemoryTransportPair } from '../memory';
 import { Multiplexer } from '../mux';
 import { HublinkStreamPort } from '../streamport';
+import { Credit, bytesStream, pump } from './flow';
 import {
   AUX_BYTES,
   AUX_CHUNK,
   AUX_JSON,
   AUX_TEXT,
+  MAX_BODY_CHUNK,
   TOO_BIG,
   batchedElectronPort,
   electronPort,
   isPort,
+  nodePort,
   pipePort,
   type ElectronPort,
+  type NodePort,
 } from './wire';
 
 const enc = new TextEncoder();
@@ -319,5 +323,45 @@ describe('batchedElectronPort and pipePort', () => {
     p2.serverPort.post('plain-text');
     p2.flush();
     expect(fakePlain.posted).toEqual([{ t: 'open', protocol: '' }, 'plain-text']);
+  });
+
+  it('pump skips unnecessary compact() copies for HublinkStreamPort while electronPort/nodePort compact MessagePort subviews', async () => {
+    const slab = new Uint8Array(MAX_BODY_CHUNK * 2 + 17);
+    for (let i = 0; i < slab.byteLength; i++) slab[i] = i & 0xff;
+
+    const sent: Uint8Array[] = [];
+    const credit = new Credit(16);
+    const ok = await pump(bytesStream(slab), credit, (chunk) => sent.push(chunk));
+    expect(ok).toBe(true);
+    expect(sent).toHaveLength(3);
+    // Zero-copy subarray views directly referencing `slab.buffer`!
+    expect(sent[0]!.buffer).toBe(slab.buffer);
+    expect(sent[1]!.buffer).toBe(slab.buffer);
+    expect(sent[2]!.buffer).toBe(slab.buffer);
+
+    // electronPort & nodePort still compact subviews so MessagePort never structured-clones the whole slab.
+    const fakeE = fakeElectronPort();
+    const ep = electronPort(fakeE.port);
+    ep.post({ t: 'chunk', data: sent[2]! });
+    ep.post(sent[2]!);
+    const eChunk = fakeE.posted[0] as { t: string; data: Uint8Array };
+    expect(eChunk.data.byteLength).toBe(17);
+    expect(eChunk.data.buffer.byteLength).toBe(17);
+    const eRaw = fakeE.posted[1] as Uint8Array;
+    expect(eRaw.byteLength).toBe(17);
+    expect(eRaw.buffer.byteLength).toBe(17);
+
+    const nodePosted: unknown[] = [];
+    const np = nodePort({
+      on() {},
+      close() {},
+      postMessage(m) {
+        nodePosted.push(m);
+      },
+    } satisfies NodePort);
+    np.post({ t: 'chunk', data: sent[2]! });
+    const nChunk = nodePosted[0] as { t: string; data: Uint8Array };
+    expect(nChunk.data.byteLength).toBe(17);
+    expect(nChunk.data.buffer.byteLength).toBe(17);
   });
 });

@@ -619,4 +619,103 @@ describe('PortSocket raw batching and binary send', () => {
     expect([...new Uint8Array(sent[3]!.msg as ArrayBuffer)]).toEqual([6, 7]);
     expect(sent[3]!.transfer).toBeUndefined();
   });
+
+  it('delivers zero-slice Uint8Array views in binaryViewMode, keeps Blob/ArrayBuffer exact, hides internals on replace=true, and tracks PortSocketStats', async () => {
+    vi.useFakeTimers();
+    const enc = new TextEncoder();
+    const { ws, sent, deliver } = setupPortSocket();
+    await Promise.resolve();
+
+    type InternalSocket = WebSocket & {
+      setBinaryViewMode?(enabled: boolean): void;
+      getStats?(): {
+        rawBatchesIn: number;
+        dataFramesIn: number;
+        dataBytesIn: number;
+        ackFramesOut: number;
+        ackImmediateCount: number;
+        ackTimerCount: number;
+        ackBytesOut: number;
+        txFramesOut: number;
+      };
+    };
+    const internal = ws as InternalSocket;
+    expect(typeof internal.setBinaryViewMode).toBe('function');
+    expect(typeof internal.getStats).toBe('function');
+
+    const received: unknown[] = [];
+    ws.onmessage = (e) => received.push(e.data);
+    deliver({ t: 'open', protocol: '' });
+
+    // 1. Default binaryType='blob' in raw batch delivers exact Blob without intermediate ArrayBuffer.slice.
+    const batch1 = packRawRecords([{ aux: 2, data: new Uint8Array([11, 22, 33]) }]);
+    deliver({ t: 'raw', b: batch1 });
+    expect(received[0]).toBeInstanceOf(Blob);
+    expect([...new Uint8Array(await (received[0] as Blob).arrayBuffer())]).toEqual([11, 22, 33]);
+
+    // 2. Opt-in binaryViewMode delivers zero-slice Uint8Array subviews backed by the raw batch buffer!
+    internal.setBinaryViewMode!(true);
+    const batch2 = packRawRecords([
+      { aux: 2, data: new Uint8Array([1, 2, 3, 4]) },
+      { aux: 2, data: new Uint8Array([5, 6]) },
+    ]);
+    deliver({ t: 'raw', b: batch2 });
+    const v1 = received[1] as Uint8Array;
+    const v2 = received[2] as Uint8Array;
+    expect(v1).toBeInstanceOf(Uint8Array);
+    expect(v2).toBeInstanceOf(Uint8Array);
+    expect(v1.buffer).toBe(batch2.buffer);
+    expect(v2.buffer).toBe(batch2.buffer);
+    expect([...v1]).toEqual([1, 2, 3, 4]);
+    expect([...v2]).toEqual([5, 6]);
+
+    // Also works for single-frame binary delivery without copying.
+    const single = new Uint8Array([77, 88, 99]);
+    deliver(single);
+    expect(received[3]).toBe(single);
+
+    // 3. Disabling binaryViewMode restores exact-sized ArrayBuffer delivery for binaryType='arraybuffer'.
+    internal.setBinaryViewMode!(false);
+    ws.binaryType = 'arraybuffer';
+    deliver({ t: 'raw', b: packRawRecords([{ aux: 2, data: new Uint8Array([42, 43]) }]) });
+    expect(received[4]).toBeInstanceOf(ArrayBuffer);
+    expect([...new Uint8Array(received[4] as ArrayBuffer)]).toEqual([42, 43]);
+
+    // 4. Stats counters reflect raw batches, frames, bytes, timer ACK, immediate ACK, and tx frames.
+    vi.advanceTimersByTime(0); // flushes timer ACK for 3 + 4 + 2 + 3 + 2 = 14 bytes
+    const big = new Uint8Array(65_536).fill(0xcd);
+    deliver({
+      t: 'raw',
+      b: packRawRecords([
+        { aux: 2, data: big },
+        { aux: 1, data: enc.encode('hi') },
+      ]),
+    });
+    vi.advanceTimersByTime(0); // flushes timer ACK for 'hi' (2 bytes)
+    ws.send('tx-1');
+    ws.send(new Uint8Array([1, 2]));
+    const stats = internal.getStats!();
+    expect(stats).toEqual({
+      rawBatchesIn: 4,
+      dataFramesIn: 7,
+      dataBytesIn: 14 + 65_536 + 2,
+      ackFramesOut: 3,
+      ackImmediateCount: 1,
+      ackTimerCount: 2,
+      ackBytesOut: 14 + 65_536 + 2,
+      txFramesOut: 2,
+    });
+    expect(sent.length).toBe(5); // 3 ACKs + 2 tx frames
+
+    // 5. replace=true (VS Code shim) MUST NOT expose setBinaryViewMode or getStats!
+    class NativeWs {
+      constructor(public url: string) {}
+    }
+    vi.stubGlobal('WebSocket', NativeWs);
+    const standalone = new Function(`return (${installPortSocket.toString()})`)() as typeof installPortSocket;
+    expect(standalone(true)).toBeUndefined();
+    const vsWs = new globalThis.WebSocket('wss://app.localhost/code') as unknown as Record<string, unknown>;
+    expect('setBinaryViewMode' in vsWs).toBe(false);
+    expect('getStats' in vsWs).toBe(false);
+  });
 });

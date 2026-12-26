@@ -1,14 +1,21 @@
 import { describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { Reader } from '#shared/lib/streamio.ts';
-import { resolveNativeAddonSync } from '#shared/native/index.ts';
+import { loadNativeAddonSync, resolveNativeAddonSync } from '#shared/native/index.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { CancelCode, type CancelCodeValue } from '#shared/proto/hublink/frame.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import { Multiplexer, type MuxStream } from '#shared/proto/hublink/mux.ts';
+import { NativeHublinkMuxAdapter } from '#shared/proto/hublink/nativeSession.ts';
 import { startFusedRtcClient, startFusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
+import { acceptServerSession, openClientSession } from '#shared/proto/hublink/session.ts';
+import { connectSocket, listenSocket } from '#shared/proto/hublink/socket.ts';
+import { WssEndpointServer, connectWssTransport } from '#shared/proto/hublink-transports/wss.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
 import type { Audit } from '../audit.ts';
 import type { PairedDevice } from '../devices/index.ts';
@@ -637,6 +644,153 @@ describe.skipIf(!hasNativeSplice)('serveForwardStream native Rust net-splice fas
     } finally {
       rtc.close();
       quic.close();
+    }
+  }, 15_000);
+
+  test('automatically hits takeNativeSpliceHandle() over WSS (Mode A) and client.sock (Mode B) into Rust QUIC', async () => {
+    loadNativeAddonSync();
+    const quic = await quicPair();
+    const dir = mkdtempSync(join(tmpdir(), 'hl-fwd-splice-'));
+    const sockPath = join(dir, 'c.sock');
+    const serverKp = generateX25519KeyPair();
+    const clientKp = generateX25519KeyPair();
+    const payload = Buffer.from(JSON.stringify({ t: 'forward', m: 'm1', port: 8080 }));
+
+    const verifySpliceOverPair = async (
+      cSession: Awaited<ReturnType<typeof openClientSession>>,
+      nextServerStream: () => Promise<MuxStream>,
+    ) => {
+      expect(cSession.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+      let spliceTaken = false;
+      let tsWritableUsed = false;
+      const upload = randomBytes(192 * 1024);
+      const reply = randomBytes(96 * 1024);
+
+      const backend = (async () => {
+        const st = await quic.qServer.accept();
+        const chunks: Buffer[] = [];
+        await new Promise<void>((resolve, reject) => {
+          st.on('data', (c: Buffer) => chunks.push(c))
+            .once('end', resolve)
+            .once('error', reject);
+          st.resume();
+        });
+        expect(Buffer.concat(chunks).equals(upload)).toBe(true);
+        st.end(reply);
+      })();
+
+      const { deps } = makeDeps({
+        dial: async () => {
+          const qs = await quic.qClient.open();
+          return {
+            readable: qs,
+            writable: new Writable({
+              write(_c, _e, cb) {
+                tsWritableUsed = true;
+                cb();
+              },
+            }),
+            takeNativeSplice: async () => {
+              spliceTaken = true;
+              return qs.takeNativeSpliceHandle();
+            },
+            close: () => qs.destroy(),
+          };
+        },
+      });
+
+      const cs = cSession.openStream({ kind: 'forward', payload });
+      const ss = await nextServerStream();
+      expect(typeof ss.takeNativeSpliceHandle).toBe('function');
+
+      const got: Buffer[] = [];
+      const done = Promise.withResolvers<void>();
+      cs.onMessage((m) => got.push(Buffer.from(m)));
+      cs.onEnd(() => done.resolve());
+
+      const served = serveForwardStream(ss, deps);
+      await cs.send(upload, { fin: true });
+      await Promise.all([backend, done.promise, served]);
+      expect(spliceTaken).toBe(true);
+      expect(tsWritableUsed).toBe(false);
+      expect(Buffer.concat(got).equals(reply)).toBe(true);
+    };
+
+    try {
+      // 1. Over WSS (NativeHublinkMessageBridge)
+      let wssStreamWaiter!: (s: MuxStream) => void;
+      const wssStreamP = new Promise<MuxStream>((r) => (wssStreamWaiter = r));
+      let wssServerSessionP!: Promise<Awaited<ReturnType<typeof acceptServerSession>>>;
+      const wssSrv = new WssEndpointServer({
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        tls: { mode: 'self-signed' },
+        onConnection: (t) => {
+          wssServerSessionP = acceptServerSession(t, {
+            hello: HELLO,
+            staticKeyPair: serverKp,
+            lookupDevice: () => ({ status: 'ok', deviceId: 'wss-splice-dev' }),
+            mux: { onStream: (s) => wssStreamWaiter(s) },
+          });
+        },
+      });
+      const started = await wssSrv.start();
+      try {
+        const clientT = await connectWssTransport({
+          url: started.url,
+          tls: { mode: 'pinned', pinnedSpkiSha256: started.spkiPin! },
+        });
+        const cSess = await openClientSession(clientT, {
+          hello: HELLO,
+          staticKeyPair: clientKp,
+          serverStaticPubKey: serverKp.publicKey,
+        });
+        const sSess = await wssServerSessionP;
+        expect(sSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+        await verifySpliceOverPair(cSess, () => wssStreamP);
+        cSess.close('done');
+        sSess.close('done');
+      } finally {
+        await wssSrv.close();
+      }
+
+      // 2. Over client.sock relayed (NativeHublinkByteStreamBridge)
+      if (process.platform !== 'win32') {
+        let sockStreamWaiter!: (s: MuxStream) => void;
+        const sockStreamP = new Promise<MuxStream>((r) => (sockStreamWaiter = r));
+        let sockServerSessionP!: Promise<Awaited<ReturnType<typeof acceptServerSession>>>;
+        const sockSrv = await listenSocket(
+          sockPath,
+          (t) => {
+            sockServerSessionP = acceptServerSession(t, {
+              hello: HELLO,
+              staticKeyPair: serverKp,
+              lookupDevice: () => ({ status: 'ok', deviceId: 'sock-splice-dev' }),
+              mux: { onStream: (s) => sockStreamWaiter(s) },
+            });
+          },
+          { detectRelay: true },
+        );
+        try {
+          const clientT = await connectSocket(sockPath, { relayed: true });
+          const cSess = await openClientSession(clientT, {
+            hello: HELLO,
+            staticKeyPair: clientKp,
+            serverStaticPubKey: serverKp.publicKey,
+          });
+          const sSess = await sockServerSessionP;
+          expect(sSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+          await verifySpliceOverPair(cSess, () => sockStreamP);
+          cSess.close('done');
+          sSess.close('done');
+        } finally {
+          await sockSrv.close();
+        }
+      }
+    } finally {
+      quic.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);
 });

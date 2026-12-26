@@ -8,6 +8,19 @@
 // the tests check them against shell.ts and the bridge,
 // backend/shared/proto/hublink/bridgewire.ts, whose frames it speaks).
 
+/** Lightweight zero-allocation traffic counters exposed on internal PortSocket
+ * instances (never on the `replace=true` VS Code WebSocket shim). */
+export interface PortSocketStats {
+  rawBatchesIn: number;
+  dataFramesIn: number;
+  dataBytesIn: number;
+  ackFramesOut: number;
+  ackImmediateCount: number;
+  ackTimerCount: number;
+  ackBytesOut: number;
+  txFramesOut: number;
+}
+
 /** What installPortSocket gives the web UI: WebSocket's constructor. */
 export type PortSocketClass = new (url: string | URL, protocols?: string | string[]) => WebSocket;
 
@@ -69,6 +82,8 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
     _unacked: number;
     _ackTimer: ReturnType<typeof setTimeout> | undefined;
     _closing: { code: number; reason: string } | null;
+    _binaryViewMode: boolean;
+    _stats: PortSocketStats;
 
     constructor(url: string | URL, protocols?: string | string[]) {
       super();
@@ -87,6 +102,17 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
       this._unacked = 0;
       this._ackTimer = undefined;
       this._closing = null;
+      this._binaryViewMode = false;
+      this._stats = {
+        rawBatchesIn: 0,
+        dataFramesIn: 0,
+        dataBytesIn: 0,
+        ackFramesOut: 0,
+        ackImmediateCount: 0,
+        ackTimerCount: 0,
+        ackBytesOut: 0,
+        txFramesOut: 0,
+      };
       const list = protocols === undefined ? [] : Array.isArray(protocols) ? protocols : [protocols];
       pending.set(channels!.open(u.pathname + u.search, list.map(String)), this);
     }
@@ -139,16 +165,28 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
     _receive(d: unknown): void {
       if (this.readyState === CLOSED) return;
       if (typeof d === 'string' || d instanceof ArrayBuffer || ArrayBuffer.isView(d)) {
-        let data: string | ArrayBuffer | Blob;
-        if (typeof d === 'string') data = d;
-        else {
+        let data: string | ArrayBuffer | Uint8Array | Blob;
+        if (typeof d === 'string') {
+          data = d;
+        } else if (this._binaryViewMode) {
+          data =
+            d instanceof Uint8Array
+              ? d
+              : d instanceof ArrayBuffer
+                ? new Uint8Array(d)
+                : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+        } else if (this.binaryType === 'arraybuffer') {
           const v = d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-          const ab = v.byteOffset === 0 && v.byteLength === v.buffer.byteLength ? (v.buffer as ArrayBuffer) : v.slice().buffer;
-          data = this.binaryType === 'arraybuffer' ? ab : new Blob([ab]);
+          data = v.byteOffset === 0 && v.byteLength === v.buffer.byteLength ? (v.buffer as ArrayBuffer) : v.slice().buffer;
+        } else {
+          data = new Blob([d instanceof ArrayBuffer ? d : new Uint8Array(d.buffer as ArrayBuffer, d.byteOffset, d.byteLength)]);
         }
-        this._unacked += typeof d === 'string' ? d.length : d.byteLength;
-        if (this._unacked >= ACK_BYTES) this._ack();
-        else if (this._ackTimer === undefined) this._ackTimer = setTimeout(() => this._ack(), 0);
+        const size = typeof d === 'string' ? d.length : d.byteLength;
+        this._stats.dataFramesIn++;
+        this._stats.dataBytesIn += size;
+        this._unacked += size;
+        if (this._unacked >= ACK_BYTES) this._ack(true);
+        else if (this._ackTimer === undefined) this._ackTimer = setTimeout(() => this._ack(false), 0);
         this._fire(new MessageEvent('message', { data, origin: g.location.origin }));
         return;
       }
@@ -162,6 +200,7 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
               ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
               : null;
         if (!b) return;
+        this._stats.rawBatchesIn++;
         const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
         let off = 0;
         const end = b.byteLength;
@@ -174,15 +213,25 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
           if (aux === AUX_TEXT) {
             const str = dec.decode(b.subarray(off, off + len));
             off += len;
+            this._stats.dataFramesIn++;
+            this._stats.dataBytesIn += str.length;
             this._unacked += str.length;
-            if (this._unacked >= ACK_BYTES) this._ack();
+            if (this._unacked >= ACK_BYTES) this._ack(true);
             this._fire(new MessageEvent('message', { data: str, origin: g.location.origin }));
           } else if (aux === AUX_BYTES) {
-            const ab = (b.buffer as ArrayBuffer).slice(b.byteOffset + off, b.byteOffset + off + len);
+            let data: ArrayBuffer | Uint8Array | Blob;
+            if (this._binaryViewMode) {
+              data = b.subarray(off, off + len);
+            } else if (this.binaryType === 'arraybuffer') {
+              data = (b.buffer as ArrayBuffer).slice(b.byteOffset + off, b.byteOffset + off + len);
+            } else {
+              data = new Blob([new Uint8Array(b.buffer as ArrayBuffer, b.byteOffset + off, len)]);
+            }
             off += len;
-            const data = this.binaryType === 'arraybuffer' ? ab : new Blob([ab]);
+            this._stats.dataFramesIn++;
+            this._stats.dataBytesIn += len;
             this._unacked += len;
-            if (this._unacked >= ACK_BYTES) this._ack();
+            if (this._unacked >= ACK_BYTES) this._ack(true);
             this._fire(new MessageEvent('message', { data, origin: g.location.origin }));
           } else if (aux === AUX_JSON) {
             let ctrl: { t?: unknown; code?: unknown; reason?: unknown; protocol?: unknown } | null = null;
@@ -203,18 +252,25 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
           }
         }
         if (this.readyState !== CLOSED && this._unacked > 0) {
-          if (this._unacked >= ACK_BYTES) this._ack();
-          else if (this._ackTimer === undefined) this._ackTimer = setTimeout(() => this._ack(), 0);
+          if (this._unacked >= ACK_BYTES) this._ack(true);
+          else if (this._ackTimer === undefined) this._ackTimer = setTimeout(() => this._ack(false), 0);
         }
         return;
       }
       this._control(m);
     }
 
-    _ack(): void {
+    _ack(immediate: boolean): void {
       clearTimeout(this._ackTimer);
       this._ackTimer = undefined;
-      if (this._unacked > 0 && this._port && this.readyState !== CLOSED) this._port.postMessage({ t: 'ack', n: this._unacked });
+      if (this._unacked > 0 && this._port && this.readyState !== CLOSED) {
+        const n = this._unacked;
+        this._stats.ackFramesOut++;
+        if (immediate) this._stats.ackImmediateCount++;
+        else this._stats.ackTimerCount++;
+        this._stats.ackBytesOut += n;
+        this._port.postMessage({ t: 'ack', n });
+      }
       this._unacked = 0;
     }
 
@@ -234,14 +290,25 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
       if (this.readyState !== OPEN || !port) return;
       // Electron's MessagePortMain only transfers MessagePorts, not ArrayBuffers:
       // passing an ArrayBuffer in the transfer list delivers `null` in Main.
-      if (typeof data === 'string' || data instanceof ArrayBuffer) port.postMessage(data);
-      else if (ArrayBuffer.isView(data)) {
+      if (typeof data === 'string' || data instanceof ArrayBuffer) {
+        this._stats.txFramesOut++;
+        port.postMessage(data);
+      } else if (ArrayBuffer.isView(data)) {
         const u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
         const ab =
           u8.buffer instanceof ArrayBuffer && u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength ? u8.buffer : u8.slice().buffer;
+        this._stats.txFramesOut++;
         port.postMessage(ab);
-      } else if (data instanceof Blob) void data.arrayBuffer().then((ab) => this.readyState === OPEN && port.postMessage(ab));
-      else port.postMessage(String(data));
+      } else if (data instanceof Blob) {
+        void data.arrayBuffer().then((ab) => {
+          if (this.readyState !== OPEN) return;
+          this._stats.txFramesOut++;
+          port.postMessage(ab);
+        });
+      } else {
+        this._stats.txFramesOut++;
+        port.postMessage(String(data));
+      }
     }
 
     close(code?: number, reason?: string): void {
@@ -259,7 +326,24 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
   ] as const)
     Object.defineProperty(PortSocket, k, { value: v });
 
-  if (!replace) return PortSocket as unknown as PortSocketClass;
+  if (!replace) {
+    // Internal opt-ins for first-party consumers (e.g. TermConnection zero-slice
+    // Uint8Array subview delivery & ACK measurement): never exposed to VS Code's
+    // `replace=true` WebSocket shim.
+    Object.defineProperty(PortSocket.prototype, 'setBinaryViewMode', {
+      value(this: PortSocket, enabled: boolean) {
+        this._binaryViewMode = Boolean(enabled);
+      },
+      configurable: true,
+    });
+    Object.defineProperty(PortSocket.prototype, 'getStats', {
+      value(this: PortSocket): PortSocketStats {
+        return { ...this._stats };
+      },
+      configurable: true,
+    });
+    return PortSocket as unknown as PortSocketClass;
+  }
 
   // VS Code's frames: WebSockets to the page's own host are channels; any
   // other address is a WebSocket of the network.

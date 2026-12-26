@@ -1,5 +1,5 @@
 // Credit-based body flow control and chunking helpers for HTTP over bridged streams.
-import { MAX_BODY_CHUNK, WINDOW, asBytes, compact } from './wire';
+import { MAX_BODY_CHUNK, WINDOW, asBytes } from './wire';
 
 export class Credit {
   private n: number;
@@ -147,7 +147,7 @@ export async function pump(body: ReadableStream<Uint8Array>, credit: Credit, sen
         }
         const end = Math.min(off + MAX_BODY_CHUNK, value.byteLength);
         const slice = off === 0 && end === value.byteLength ? value : value.subarray(off, end);
-        send(compact(slice));
+        send(slice);
       }
     }
   } finally {

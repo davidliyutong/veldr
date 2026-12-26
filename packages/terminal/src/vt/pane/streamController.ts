@@ -586,7 +586,7 @@ export class PaneStreamController {
   }
 
   private enqueueHidden(ev: QueuedStreamEvent) {
-    if (ev.kind === 'output' && ev.data.buffer.byteLength > ev.data.byteLength + 1024) {
+    if (ev.kind === 'output' && ev.data.buffer.byteLength > ev.data.byteLength) {
       ev.data = ev.data.slice();
     }
     this.hiddenQueue.push(ev);
