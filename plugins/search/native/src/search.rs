@@ -1,13 +1,16 @@
 // Core directory walk and streaming file search backed by `ignore`,
 // `grep-searcher`, and `regex` with bounded memory, file/line/result limits,
-// cancellation, deadline enforcement, and deterministic UTF-8 byte-order output.
+// bounded parallel file scanning, cancellation, deadline enforcement, and
+// deterministic UTF-8 byte-order output.
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkMatch};
@@ -23,6 +26,21 @@ pub const MAX_FILES: usize = 100_000;
 /// Maximum line length searched/returned (256 KiB); longer matching lines are
 /// skipped and counted in `skipped_long_lines`.
 pub const MAX_LINE_BYTES: usize = 256 << 10;
+
+/// Candidate file count up to which searches stay inline on the coordinator
+/// thread with zero thread-spawn overhead.
+const PARALLEL_THRESHOLD: usize = 16;
+/// Upper bound on scoped file-scanning workers per search.
+const MAX_WORKERS: usize = 4;
+/// Smaller initial batches fan out medium trees across workers quickly before
+/// ramping up to `STEADY_BATCH_SIZE` to amortize queue locking on large trees.
+const INITIAL_BATCH_SIZE: usize = 4;
+const STEADY_BATCH_SIZE: usize = 16;
+const INITIAL_BATCH_COUNT: usize = 8;
+/// Maximum candidate batches buffered between coordinator and workers.
+const WORK_QUEUE_CAPACITY: usize = 32;
+/// Maximum time a blocked queue waiter sleeps before rechecking cancel/deadline.
+const QUEUE_WAIT_SLICE: Duration = Duration::from_millis(10);
 
 /// Safety bounds on ignore files (`.gitignore`, `.ignore`, `.rgignore`).
 const MAX_IGNORE_FILE_BYTES: u64 = 128 << 10;
@@ -93,20 +111,44 @@ impl StopReason {
     }
 }
 
+enum FileHit {
+    Match {
+        item: SearchMatch,
+        span_count: usize,
+    },
+    SkippedLongLine,
+}
+
+struct CollectedFile {
+    seq: usize,
+    path: String,
+    hits: Vec<FileHit>,
+}
+
 #[derive(Default)]
 struct Found {
-    files: Vec<SearchFile>,
+    files: Vec<CollectedFile>,
     match_count: usize,
-    skipped_long_lines: u32,
+    max_match_seq: usize,
 }
 
 /// What a running search shares with the thread that waits for it. A search
 /// stuck in a filesystem call never holds `found`, so its waiter can still
 /// take the matches.
-#[derive(Default)]
 pub struct SearchState {
     cancelled: AtomicBool,
+    max_results: AtomicUsize,
     found: Mutex<Found>,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            max_results: AtomicUsize::new(usize::MAX),
+            found: Mutex::new(Found::default()),
+        }
+    }
 }
 
 impl SearchState {
@@ -127,26 +169,105 @@ impl SearchState {
     fn take(&self, stopped: Option<StopReason>) -> SearchOutput {
         let mut found =
             std::mem::take(&mut *self.found.lock().unwrap_or_else(PoisonError::into_inner));
-        found
-            .files
-            .sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-        let skipped = found.skipped_long_lines;
-        let reason = stopped.or((skipped > 0).then_some(StopReason::LongLine));
+        let max_results = self.max_results.load(Ordering::Acquire);
+
+        // Trim in deterministic DFS traversal order first so parallel overshoot
+        // yields the exact same prefix as single-threaded traversal, then sort
+        // the kept files in deterministic UTF-8 raw byte order.
+        found.files.sort_by_key(|f| f.seq);
+
+        let mut kept_files: Vec<SearchFile> = Vec::with_capacity(found.files.len());
+        let mut match_count: usize = 0;
+        let mut skipped_long_lines: u32 = 0;
+        let mut reached_max = false;
+        let mut trimmed_by_max_results = false;
+
+        for cf in found.files {
+            if reached_max {
+                if cf.hits.iter().any(|h| matches!(h, FileHit::Match { .. })) {
+                    trimmed_by_max_results = true;
+                }
+                break;
+            }
+            let mut file_matches: Vec<SearchMatch> = Vec::new();
+            for hit in cf.hits {
+                match hit {
+                    FileHit::SkippedLongLine => {
+                        skipped_long_lines = skipped_long_lines.saturating_add(1);
+                    }
+                    FileHit::Match {
+                        mut item,
+                        span_count,
+                    } => {
+                        let left = max_results.saturating_sub(match_count);
+                        if left == 0 {
+                            trimmed_by_max_results = true;
+                            reached_max = true;
+                            break;
+                        }
+                        if span_count <= left {
+                            match_count += span_count;
+                            file_matches.push(item);
+                            if match_count >= max_results {
+                                reached_max = true;
+                                break;
+                            }
+                        } else {
+                            item.ranges.truncate(left);
+                            match_count += left;
+                            file_matches.push(item);
+                            trimmed_by_max_results = true;
+                            reached_max = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !file_matches.is_empty() {
+                kept_files.push(SearchFile {
+                    path: cf.path,
+                    matches: file_matches,
+                });
+            }
+        }
+
+        kept_files.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+
+        let reason = stopped
+            .or((trimmed_by_max_results || reached_max).then_some(StopReason::MaxResults))
+            .or((skipped_long_lines > 0).then_some(StopReason::LongLine));
         SearchOutput {
             engine: "native".to_string(),
-            files: found.files,
-            match_count: found.match_count.min(u32::MAX as usize) as u32,
+            files: kept_files,
+            match_count: match_count.min(u32::MAX as usize) as u32,
             truncated: reason.map(|_| true),
             reason: reason.map(|r| r.as_str().to_string()),
-            skipped_long_lines: (skipped > 0).then_some(skipped),
+            skipped_long_lines: (skipped_long_lines > 0).then_some(skipped_long_lines),
         }
     }
 
-    fn add(&self, file: Option<SearchFile>, match_count: usize, skipped_long_lines: u32) {
+    /// Records a file with at least one match or skipped long line.
+    /// Returns `Some(cutoff_seq)` once cumulative matches reach `max_results`,
+    /// where `cutoff_seq` is the highest `seq` among all files that contributed
+    /// matches so far (guaranteeing `0..=cutoff_seq` holds at least
+    /// `max_results` matches).
+    fn record_file(
+        &self,
+        file: CollectedFile,
+        file_matches: usize,
+        max_results: usize,
+    ) -> Option<usize> {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        found.files.extend(file);
-        found.match_count = match_count;
-        found.skipped_long_lines = skipped_long_lines;
+        if file_matches > 0 {
+            found.match_count = found.match_count.saturating_add(file_matches);
+            if file.seq > found.max_match_seq {
+                found.max_match_seq = file.seq;
+            }
+        }
+        let cutoff = (found.match_count >= max_results && (max_results > 0 || file_matches > 0))
+            .then_some(found.max_match_seq);
+        found.files.push(file);
+        cutoff
     }
 }
 
@@ -166,11 +287,13 @@ struct FileSink<'a> {
     deadline: Instant,
     max_line_bytes: usize,
     max_results: usize,
-    match_count: &'a mut usize,
-    skipped_long_lines: &'a mut u32,
-    matches: Vec<SearchMatch>,
+    match_count: usize,
+    hits: Vec<FileHit>,
     cancelled_hit: bool,
     timed_out: bool,
+    hit_max_results: bool,
+    seq: usize,
+    cutoff_seq: Option<&'a AtomicUsize>,
 }
 
 impl Sink for FileSink<'_> {
@@ -184,6 +307,11 @@ impl Sink for FileSink<'_> {
         if Instant::now() >= self.deadline {
             self.timed_out = true;
             return Ok(false);
+        }
+        if let Some(cutoff) = self.cutoff_seq {
+            if self.seq > cutoff.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
         }
 
         let mut line = mat.bytes();
@@ -216,12 +344,13 @@ impl Sink for FileSink<'_> {
                     }
                 }
             }
-            *self.skipped_long_lines = self.skipped_long_lines.saturating_add(1);
+            self.hits.push(FileHit::SkippedLongLine);
             return Ok(true);
         }
 
-        let left = self.max_results.saturating_sub(*self.match_count);
+        let left = self.max_results.saturating_sub(self.match_count);
         if left == 0 {
+            self.hit_max_results = true;
             return Ok(false);
         }
 
@@ -246,14 +375,21 @@ impl Sink for FileSink<'_> {
 
         let ex = excerpt(line, &spans);
         let line_no = mat.line_number().unwrap_or(0).min(u64::from(u32::MAX)) as u32;
-        self.matches.push(SearchMatch {
-            line: line_no,
-            col: ex.col,
-            preview: ex.preview,
-            ranges: ex.ranges,
+        self.hits.push(FileHit::Match {
+            item: SearchMatch {
+                line: line_no,
+                col: ex.col,
+                preview: ex.preview,
+                ranges: ex.ranges,
+            },
+            span_count: spans.len(),
         });
-        *self.match_count += spans.len();
-        Ok(*self.match_count < self.max_results)
+        self.match_count += spans.len();
+        if self.match_count >= self.max_results {
+            self.hit_max_results = true;
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -448,7 +584,767 @@ fn resolve_root(dir: &str) -> Result<PathBuf, SearchError> {
     Ok(root)
 }
 
+struct SearchCtx<'a> {
+    opts: &'a SearchOptions,
+    state: &'a SearchState,
+    matcher: &'a QueryMatcher,
+    deadline: Instant,
+}
+
+struct Candidate {
+    seq: usize,
+    rel: String,
+    path: PathBuf,
+}
+
+struct WalkFrame {
+    dir: PathBuf,
+    ignores: IgnoreChain,
+}
+
+enum WalkEvent {
+    File(Candidate),
+    Done,
+    Stopped(StopReason),
+    Cancelled,
+}
+
+/// Deterministic DFS directory walker in UTF-8 raw byte order, applying
+/// repository-bounded `.gitignore`/`.ignore`/`.rgignore` rules and
+/// `IgnoreBudget` identically for inline and parallel search.
+struct Walker<'a> {
+    root: &'a Path,
+    ctx: &'a SearchCtx<'a>,
+    include: &'a GlobMatcher,
+    exclude: &'a GlobMatcher,
+    ignore_budget: IgnoreBudget,
+    stack: Vec<WalkFrame>,
+    pending_entries: std::vec::IntoIter<(OsString, PathBuf, Option<fs::FileType>)>,
+    current_ignores: IgnoreChain,
+    current_subdirs: Vec<PathBuf>,
+    next_seq: usize,
+    checks: u32,
+}
+
+impl<'a> Walker<'a> {
+    fn new(
+        root: &'a Path,
+        ctx: &'a SearchCtx<'a>,
+        include: &'a GlobMatcher,
+        exclude: &'a GlobMatcher,
+        ignore_budget: IgnoreBudget,
+        initial_ignores: IgnoreChain,
+    ) -> Self {
+        Self {
+            root,
+            ctx,
+            include,
+            exclude,
+            ignore_budget,
+            stack: vec![WalkFrame {
+                dir: root.to_path_buf(),
+                ignores: initial_ignores,
+            }],
+            pending_entries: Vec::new().into_iter(),
+            current_ignores: IgnoreChain::default(),
+            current_subdirs: Vec::new(),
+            next_seq: 0,
+            checks: 0,
+        }
+    }
+
+    #[inline]
+    fn check_deadline_amortized(&mut self) -> bool {
+        let n = self.checks;
+        self.checks = n.wrapping_add(1);
+        (n & 63) == 0 && Instant::now() >= self.ctx.deadline
+    }
+
+    fn next_file(&mut self) -> WalkEvent {
+        loop {
+            while let Some((_name, entry_path, ft_opt)) = self.pending_entries.next() {
+                if self.ctx.state.is_cancelled() {
+                    return WalkEvent::Cancelled;
+                }
+                if self.check_deadline_amortized() {
+                    return WalkEvent::Stopped(StopReason::Timeout);
+                }
+
+                let Some(rel) = rel_posix(self.root, &entry_path) else {
+                    continue;
+                };
+                if self.exclude.self_matches(&rel) {
+                    continue;
+                }
+
+                let ft = match ft_opt {
+                    Some(ft) => ft,
+                    None => match fs::symlink_metadata(&entry_path) {
+                        Ok(m) => m.file_type(),
+                        Err(_) => continue,
+                    },
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let is_dir = ft.is_dir();
+                if !is_dir && !ft.is_file() {
+                    continue;
+                }
+                if !self.ctx.opts.no_ignore && self.current_ignores.is_ignored(&entry_path, is_dir)
+                {
+                    continue;
+                }
+
+                if is_dir {
+                    self.current_subdirs.push(entry_path);
+                    continue;
+                }
+
+                if !self.include.is_empty() && !self.include.any_matches(&rel) {
+                    continue;
+                }
+
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                return WalkEvent::File(Candidate {
+                    seq,
+                    rel,
+                    path: entry_path,
+                });
+            }
+
+            // Push subdirectories in reverse sorted order so DFS pops them in
+            // ascending UTF-8 raw byte order.
+            if !self.current_subdirs.is_empty() {
+                let subdirs = std::mem::take(&mut self.current_subdirs);
+                let ignores = std::mem::take(&mut self.current_ignores);
+                for sub in subdirs.into_iter().rev() {
+                    self.stack.push(WalkFrame {
+                        dir: sub,
+                        ignores: ignores.clone(),
+                    });
+                }
+            }
+
+            let Some(frame) = self.stack.pop() else {
+                return WalkEvent::Done;
+            };
+            if self.ctx.state.is_cancelled() {
+                return WalkEvent::Cancelled;
+            }
+            if Instant::now() >= self.ctx.deadline {
+                return WalkEvent::Stopped(StopReason::Timeout);
+            }
+            if frame.dir != self.root && !verify_non_symlink_dir(&frame.dir) {
+                continue;
+            }
+
+            let Ok(rd) = fs::read_dir(&frame.dir) else {
+                continue;
+            };
+            let mut entries: Vec<(OsString, PathBuf, Option<fs::FileType>)> = Vec::new();
+            for ent in rd {
+                if self.ctx.state.is_cancelled() {
+                    return WalkEvent::Cancelled;
+                }
+                if self.check_deadline_amortized() {
+                    return WalkEvent::Stopped(StopReason::Timeout);
+                }
+                let Ok(ent) = ent else {
+                    continue;
+                };
+                let ft = ent.file_type().ok();
+                entries.push((ent.file_name(), ent.path(), ft));
+            }
+            // Deterministic UTF-8 raw byte order per directory.
+            entries.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+
+            let mut ignores = frame.ignores;
+            if !self.ctx.opts.no_ignore {
+                let has = |name: &str| {
+                    entries
+                        .binary_search_by(|e| e.0.as_encoded_bytes().cmp(name.as_bytes()))
+                        .is_ok()
+                };
+                if ignores
+                    .enter(&frame.dir, has, &mut self.ignore_budget)
+                    .is_err()
+                {
+                    return WalkEvent::Stopped(StopReason::Rules);
+                }
+            }
+
+            self.current_ignores = ignores;
+            self.pending_entries = entries.into_iter();
+        }
+    }
+}
+
+fn build_searcher() -> Searcher {
+    SearcherBuilder::new()
+        .line_number(true)
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        .memory_map(MmapChoice::never())
+        .build()
+}
+
+struct QueueInner {
+    batches: VecDeque<Vec<Candidate>>,
+    closed: bool,
+}
+
+struct WorkQueue {
+    inner: Mutex<QueueInner>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl WorkQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                batches: VecDeque::with_capacity(WORK_QUEUE_CAPACITY),
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+
+    /// Pushes one non-empty candidate batch, returning `false` when the search
+    /// should stop walking (queue closed, cancelled, timed out, or past cutoff).
+    fn push(&self, batch: Vec<Candidate>, shared: &SharedSearch<'_>) -> bool {
+        let first_seq = match batch.first() {
+            Some(c) => c.seq,
+            None => return true,
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if guard.closed
+                || shared.check_hard_stop()
+                || first_seq > shared.cutoff_seq.load(Ordering::Acquire)
+            {
+                return false;
+            }
+            if guard.batches.len() < WORK_QUEUE_CAPACITY {
+                guard.batches.push_back(batch);
+                self.not_empty.notify_one();
+                return true;
+            }
+            let Some(wait) = shared.wait_slice() else {
+                shared.timed_out.store(true, Ordering::Release);
+                shared.stop_flag.store(true, Ordering::Release);
+                return false;
+            };
+            let (g, _) = self
+                .not_full
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = g;
+        }
+    }
+
+    fn pop(&self, shared: &SharedSearch<'_>) -> Option<Vec<Candidate>> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if shared.check_hard_stop() {
+                return None;
+            }
+            if let Some(batch) = guard.batches.pop_front() {
+                self.not_full.notify_one();
+                return Some(batch);
+            }
+            if guard.closed {
+                return None;
+            }
+            let Some(wait) = shared.wait_slice() else {
+                shared.timed_out.store(true, Ordering::Release);
+                shared.stop_flag.store(true, Ordering::Release);
+                return None;
+            };
+            let (g, _) = self
+                .not_empty
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = g;
+        }
+    }
+}
+
+struct QueueCloser<'a>(&'a WorkQueue);
+
+impl Drop for QueueCloser<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+struct SharedSearch<'a> {
+    ctx: &'a SearchCtx<'a>,
+    files_read: AtomicUsize,
+    cutoff_seq: AtomicUsize,
+    stop_flag: AtomicBool,
+    max_results_hit: AtomicBool,
+    max_files_hit: AtomicBool,
+    timed_out: AtomicBool,
+    cancelled_hit: AtomicBool,
+}
+
+impl<'a> SharedSearch<'a> {
+    fn new(ctx: &'a SearchCtx<'a>) -> Self {
+        Self {
+            ctx,
+            files_read: AtomicUsize::new(0),
+            cutoff_seq: AtomicUsize::new(usize::MAX),
+            stop_flag: AtomicBool::new(false),
+            max_results_hit: AtomicBool::new(false),
+            max_files_hit: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            cancelled_hit: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn check_hard_stop(&self) -> bool {
+        if self.ctx.state.is_cancelled() {
+            self.cancelled_hit.store(true, Ordering::Release);
+            self.stop_flag.store(true, Ordering::Release);
+            return true;
+        }
+        if self.stop_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        if Instant::now() >= self.ctx.deadline {
+            self.timed_out.store(true, Ordering::Release);
+            self.stop_flag.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn wait_slice(&self) -> Option<Duration> {
+        let now = Instant::now();
+        if now >= self.ctx.deadline {
+            return None;
+        }
+        Some((self.ctx.deadline - now).min(QUEUE_WAIT_SLICE))
+    }
+}
+
+enum ScanFileOutcome {
+    Skipped,
+    MaxFiles,
+    Cancelled,
+    Done {
+        matches: usize,
+        timed_out: bool,
+        hit_max_results: bool,
+        cutoff: Option<usize>,
+    },
+}
+
+/// Opens a candidate regular file without pre-open `lstat`, validates `fstat`
+/// regular-file type and `max_file_size`, reserves a `files_read` slot only
+/// after validation, and scans with `searcher`. Acquires `state.found` only
+/// when the file produced at least one match or skipped long line.
+fn scan_candidate(
+    cand: Candidate,
+    ctx: &SearchCtx<'_>,
+    matcher: &QueryMatcher,
+    searcher: &mut Searcher,
+    file_max_results: usize,
+    cutoff_seq: Option<&AtomicUsize>,
+    reserve_file: impl FnOnce() -> bool,
+) -> ScanFileOutcome {
+    let Ok(file) = open_regular_nonblocking(&cand.path) else {
+        return ScanFileOutcome::Skipped;
+    };
+    // Validate via fstat on the open descriptor to reject symlinks/FIFOs and
+    // oversized files without a redundant pre-open `symlink_metadata` lstat.
+    let Ok(fd_meta) = file.metadata() else {
+        return ScanFileOutcome::Skipped;
+    };
+    if !fd_meta.file_type().is_file() || fd_meta.len() > ctx.opts.max_file_size {
+        return ScanFileOutcome::Skipped;
+    }
+
+    // Reserve a `files_read` slot only after verifying the file is a regular
+    // file within `max_file_size`, so oversized/non-regular files never count
+    // toward `max_files`.
+    if !reserve_file() {
+        return ScanFileOutcome::MaxFiles;
+    }
+
+    let mut sink = FileSink {
+        matcher,
+        cancelled: &ctx.state.cancelled,
+        deadline: ctx.deadline,
+        max_line_bytes: ctx.opts.max_line_bytes,
+        max_results: file_max_results,
+        match_count: 0,
+        hits: Vec::new(),
+        cancelled_hit: false,
+        timed_out: false,
+        hit_max_results: false,
+        seq: cand.seq,
+        cutoff_seq,
+    };
+
+    // Cap bytes read to `ctx.opts.max_file_size` so growing/virtual files cannot exceed it,
+    // and wrap `matcher` with per-search cancellation and deadline enforcement.
+    let bounded = matcher.bounded(&ctx.state.cancelled, ctx.deadline);
+    let _ = searcher.search_reader(&bounded, file.take(ctx.opts.max_file_size), &mut sink);
+    match bounded.abort_reason() {
+        Some(MatchAbort::Cancelled) => sink.cancelled_hit = true,
+        Some(MatchAbort::TimedOut) => sink.timed_out = true,
+        None => {}
+    }
+    if sink.cancelled_hit {
+        return ScanFileOutcome::Cancelled;
+    }
+
+    let file_matches = sink.match_count;
+    let cutoff = if !sink.hits.is_empty() {
+        ctx.state.record_file(
+            CollectedFile {
+                seq: cand.seq,
+                path: cand.rel,
+                hits: sink.hits,
+            },
+            file_matches,
+            ctx.opts.max_results,
+        )
+    } else {
+        None
+    };
+
+    ScanFileOutcome::Done {
+        matches: file_matches,
+        timed_out: sink.timed_out,
+        hit_max_results: sink.hit_max_results,
+        cutoff,
+    }
+}
+
+fn run_inline(
+    prebuf: Vec<Candidate>,
+    walker: &mut Walker<'_>,
+    prebuf_stop: Option<StopReason>,
+    ctx: &SearchCtx<'_>,
+) -> Result<SearchOutput, SearchError> {
+    let mut searcher = build_searcher();
+    let mut match_count: usize = 0;
+    let mut files_read: usize = 0;
+    let mut stopped: Option<StopReason> = None;
+
+    let mut process = |cand: Candidate| -> Result<bool, SearchError> {
+        if ctx.state.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        if Instant::now() >= ctx.deadline {
+            stopped = Some(StopReason::Timeout);
+            return Ok(false);
+        }
+        let remaining = ctx.opts.max_results.saturating_sub(match_count);
+        match scan_candidate(
+            cand,
+            ctx,
+            ctx.matcher,
+            &mut searcher,
+            remaining,
+            None,
+            || {
+                if files_read >= ctx.opts.max_files {
+                    false
+                } else {
+                    files_read += 1;
+                    true
+                }
+            },
+        ) {
+            ScanFileOutcome::Skipped => Ok(true),
+            ScanFileOutcome::MaxFiles => {
+                stopped = Some(StopReason::MaxFiles);
+                Ok(false)
+            }
+            ScanFileOutcome::Cancelled => Err(SearchError::Cancelled),
+            ScanFileOutcome::Done {
+                matches,
+                timed_out,
+                hit_max_results,
+                ..
+            } => {
+                match_count += matches;
+                if timed_out {
+                    stopped = Some(StopReason::Timeout);
+                    return Ok(false);
+                }
+                if hit_max_results
+                    || (ctx.opts.max_results > 0 && match_count >= ctx.opts.max_results)
+                {
+                    stopped = Some(StopReason::MaxResults);
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+        }
+    };
+
+    let mut keep_going = true;
+    for cand in prebuf {
+        if !process(cand)? {
+            keep_going = false;
+            break;
+        }
+    }
+
+    if keep_going {
+        if let Some(reason) = prebuf_stop {
+            stopped = Some(reason);
+        } else {
+            loop {
+                match walker.next_file() {
+                    WalkEvent::File(cand) => {
+                        if !process(cand)? {
+                            break;
+                        }
+                    }
+                    WalkEvent::Done => break,
+                    WalkEvent::Stopped(reason) => {
+                        stopped = Some(reason);
+                        break;
+                    }
+                    WalkEvent::Cancelled => return Err(SearchError::Cancelled),
+                }
+            }
+        }
+    }
+
+    if ctx.state.is_cancelled() && stopped != Some(StopReason::Timeout) {
+        return Err(SearchError::Cancelled);
+    }
+    Ok(ctx.state.take(stopped))
+}
+
+fn run_parallel(
+    prebuf: Vec<Candidate>,
+    walker: &mut Walker<'_>,
+    ctx: &SearchCtx<'_>,
+    worker_count: usize,
+) -> Result<SearchOutput, SearchError> {
+    let queue = WorkQueue::new();
+    let shared = SharedSearch::new(ctx);
+    let mut rules_hit = false;
+    let mut fallback_prebuf: Option<Vec<Candidate>> = None;
+
+    std::thread::scope(|scope| {
+        let mut spawned: usize = 0;
+        for _ in 0..worker_count {
+            let worker_matcher = ctx.matcher.clone();
+            let q = &queue;
+            let s = &shared;
+            let spawn_res = std::thread::Builder::new()
+                .name("search-worker".to_string())
+                .spawn_scoped(scope, move || {
+                    let mut searcher = build_searcher();
+                    'worker: while let Some(batch) = q.pop(s) {
+                        for cand in batch {
+                            if s.check_hard_stop() {
+                                break 'worker;
+                            }
+                            let seq = cand.seq;
+                            if seq > s.cutoff_seq.load(Ordering::Acquire) {
+                                break 'worker;
+                            }
+                            match scan_candidate(
+                                cand,
+                                s.ctx,
+                                &worker_matcher,
+                                &mut searcher,
+                                s.ctx.opts.max_results,
+                                Some(&s.cutoff_seq),
+                                || {
+                                    s.files_read
+                                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                            (n < s.ctx.opts.max_files).then_some(n + 1)
+                                        })
+                                        .is_ok()
+                                },
+                            ) {
+                                ScanFileOutcome::Skipped => {}
+                                ScanFileOutcome::MaxFiles => {
+                                    s.max_files_hit.store(true, Ordering::Release);
+                                    s.stop_flag.store(true, Ordering::Release);
+                                    q.close();
+                                    break 'worker;
+                                }
+                                ScanFileOutcome::Cancelled => {
+                                    s.cancelled_hit.store(true, Ordering::Release);
+                                    s.stop_flag.store(true, Ordering::Release);
+                                    q.close();
+                                    break 'worker;
+                                }
+                                ScanFileOutcome::Done {
+                                    timed_out,
+                                    hit_max_results,
+                                    cutoff,
+                                    ..
+                                } => {
+                                    if timed_out {
+                                        s.timed_out.store(true, Ordering::Release);
+                                        s.stop_flag.store(true, Ordering::Release);
+                                        q.close();
+                                        break 'worker;
+                                    }
+                                    let effective_cutoff = cutoff.or_else(|| {
+                                        (hit_max_results && s.ctx.opts.max_results == 0)
+                                            .then_some(seq)
+                                    });
+                                    if let Some(c) = effective_cutoff {
+                                        s.max_results_hit.store(true, Ordering::Release);
+                                        s.cutoff_seq.fetch_min(c, Ordering::AcqRel);
+                                        q.close();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            if spawn_res.is_ok() {
+                spawned += 1;
+            }
+        }
+
+        if spawned == 0 {
+            fallback_prebuf = Some(prebuf);
+            return;
+        }
+
+        let _close_on_exit = QueueCloser(&queue);
+        let mut batches_pushed: usize = 0;
+        let mut batch: Vec<Candidate> = Vec::with_capacity(INITIAL_BATCH_SIZE);
+
+        let push_batch = |batch: &mut Vec<Candidate>, batches_pushed: &mut usize| -> bool {
+            if batch.is_empty() {
+                return true;
+            }
+            let next_cap = if *batches_pushed + 1 < INITIAL_BATCH_COUNT {
+                INITIAL_BATCH_SIZE
+            } else {
+                STEADY_BATCH_SIZE
+            };
+            let full = std::mem::replace(batch, Vec::with_capacity(next_cap));
+            *batches_pushed += 1;
+            queue.push(full, &shared)
+        };
+
+        // Feed pre-buffered candidates first in exact DFS sequence order.
+        let mut keep_walking = true;
+        for cand in prebuf {
+            let target = if batches_pushed < INITIAL_BATCH_COUNT {
+                INITIAL_BATCH_SIZE
+            } else {
+                STEADY_BATCH_SIZE
+            };
+            batch.push(cand);
+            if batch.len() >= target && !push_batch(&mut batch, &mut batches_pushed) {
+                keep_walking = false;
+                break;
+            }
+        }
+
+        if keep_walking {
+            loop {
+                if shared.check_hard_stop()
+                    || walker.next_seq > shared.cutoff_seq.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                match walker.next_file() {
+                    WalkEvent::File(cand) => {
+                        let target = if batches_pushed < INITIAL_BATCH_COUNT {
+                            INITIAL_BATCH_SIZE
+                        } else {
+                            STEADY_BATCH_SIZE
+                        };
+                        batch.push(cand);
+                        if batch.len() >= target && !push_batch(&mut batch, &mut batches_pushed) {
+                            break;
+                        }
+                    }
+                    WalkEvent::Done => break,
+                    WalkEvent::Stopped(StopReason::Timeout) => {
+                        shared.timed_out.store(true, Ordering::Release);
+                        shared.stop_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                    WalkEvent::Stopped(StopReason::Rules) => {
+                        rules_hit = true;
+                        break;
+                    }
+                    WalkEvent::Stopped(_) => break,
+                    WalkEvent::Cancelled => {
+                        shared.cancelled_hit.store(true, Ordering::Release);
+                        shared.stop_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !batch.is_empty() && !shared.check_hard_stop() {
+            let _ = push_batch(&mut batch, &mut batches_pushed);
+        }
+    });
+
+    if let Some(prebuf) = fallback_prebuf {
+        return run_inline(prebuf, walker, None, ctx);
+    }
+
+    let timed_out = shared.timed_out.load(Ordering::Acquire);
+    let cancelled_hit = shared.cancelled_hit.load(Ordering::Acquire);
+    if cancelled_hit || (ctx.state.is_cancelled() && !timed_out) {
+        return Err(SearchError::Cancelled);
+    }
+
+    let stopped = if timed_out {
+        Some(StopReason::Timeout)
+    } else if shared.max_results_hit.load(Ordering::Acquire) {
+        Some(StopReason::MaxResults)
+    } else if shared.max_files_hit.load(Ordering::Acquire) {
+        Some(StopReason::MaxFiles)
+    } else if rules_hit {
+        Some(StopReason::Rules)
+    } else {
+        None
+    };
+
+    Ok(ctx.state.take(stopped))
+}
+
 pub fn run_search(opts: &SearchOptions, state: &SearchState) -> Result<SearchOutput, SearchError> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_WORKERS);
+    run_search_with_workers(opts, state, workers)
+}
+
+fn run_search_with_workers(
+    opts: &SearchOptions,
+    state: &SearchState,
+    max_workers: usize,
+) -> Result<SearchOutput, SearchError> {
+    state.max_results.store(opts.max_results, Ordering::Release);
     if opts.timeout_ms == 0 {
         return Ok(state.take(Some(StopReason::Timeout)));
     }
@@ -474,17 +1370,6 @@ pub fn run_search(opts: &SearchOptions, state: &SearchState) -> Result<SearchOut
     exclude_patterns.extend(opts.excludes.iter().cloned());
     let exclude = GlobMatcher::new(&exclude_patterns);
 
-    let mut searcher = SearcherBuilder::new()
-        .line_number(true)
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .memory_map(MmapChoice::never())
-        .build();
-
-    let mut match_count: usize = 0;
-    let mut files_read: usize = 0;
-    let mut skipped_long_lines: u32 = 0;
-    let mut stopped: Option<StopReason> = None;
-
     let mut ignore_budget = IgnoreBudget::new();
     let mut initial_ignores = IgnoreChain::default();
     if !opts.no_ignore {
@@ -502,183 +1387,48 @@ pub fn run_search(opts: &SearchOptions, state: &SearchState) -> Result<SearchOut
         }
     }
 
-    struct WalkFrame {
-        dir: PathBuf,
-        ignores: IgnoreChain,
+    let ctx = SearchCtx {
+        opts,
+        state,
+        matcher: &matcher,
+        deadline,
+    };
+    let mut walker = Walker::new(
+        &root,
+        &ctx,
+        &include,
+        &exclude,
+        ignore_budget,
+        initial_ignores,
+    );
+
+    let worker_count = max_workers.clamp(1, MAX_WORKERS);
+    if worker_count <= 1 || opts.max_files <= PARALLEL_THRESHOLD {
+        return run_inline(Vec::new(), &mut walker, None, &ctx);
     }
-    let mut stack: Vec<WalkFrame> = vec![WalkFrame {
-        dir: root.clone(),
-        ignores: initial_ignores,
-    }];
 
-    'walk: while let Some(frame) = stack.pop() {
-        if state.is_cancelled() {
-            return Err(SearchError::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            stopped = Some(StopReason::Timeout);
-            break;
-        }
-        if frame.dir != root && !verify_non_symlink_dir(&frame.dir) {
-            continue;
-        }
-
-        let Ok(rd) = fs::read_dir(&frame.dir) else {
-            continue;
-        };
-        let mut entries: Vec<(std::ffi::OsString, PathBuf, Option<fs::FileType>)> = Vec::new();
-        for ent in rd {
-            if state.is_cancelled() {
-                return Err(SearchError::Cancelled);
-            }
-            if Instant::now() >= deadline {
-                stopped = Some(StopReason::Timeout);
-                break 'walk;
-            }
-            let Ok(ent) = ent else {
-                continue;
-            };
-            let ft = ent.file_type().ok();
-            entries.push((ent.file_name(), ent.path(), ft));
-        }
-        // Deterministic UTF-8 raw byte order per directory.
-        entries.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
-
-        let mut ignores = frame.ignores;
-        if !opts.no_ignore {
-            let has = |name: &str| {
-                entries
-                    .binary_search_by(|e| e.0.as_encoded_bytes().cmp(name.as_bytes()))
-                    .is_ok()
-            };
-            if ignores.enter(&frame.dir, has, &mut ignore_budget).is_err() {
-                stopped = Some(StopReason::Rules);
+    // Buffer up to `PARALLEL_THRESHOLD + 1` candidate paths first so small
+    // searches (<= 16 candidate files) stay inline with zero thread-spawn
+    // overhead, while larger searches immediately parallelize from file #0.
+    let mut prebuf: Vec<Candidate> = Vec::with_capacity(PARALLEL_THRESHOLD + 1);
+    let mut prebuf_stop: Option<StopReason> = None;
+    while prebuf.len() <= PARALLEL_THRESHOLD {
+        match walker.next_file() {
+            WalkEvent::File(cand) => prebuf.push(cand),
+            WalkEvent::Done => break,
+            WalkEvent::Stopped(reason) => {
+                prebuf_stop = Some(reason);
                 break;
             }
-        }
-
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-        for (_name, entry_path, ft_opt) in entries {
-            if state.is_cancelled() {
-                return Err(SearchError::Cancelled);
-            }
-            if Instant::now() >= deadline {
-                stopped = Some(StopReason::Timeout);
-                break 'walk;
-            }
-
-            let Some(rel) = rel_posix(&root, &entry_path) else {
-                continue;
-            };
-            if exclude.self_matches(&rel) {
-                continue;
-            }
-
-            let ft = match ft_opt {
-                Some(ft) => ft,
-                None => match fs::symlink_metadata(&entry_path) {
-                    Ok(m) => m.file_type(),
-                    Err(_) => continue,
-                },
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let is_dir = ft.is_dir();
-            if !is_dir && !ft.is_file() {
-                continue;
-            }
-            if !opts.no_ignore && ignores.is_ignored(&entry_path, is_dir) {
-                continue;
-            }
-
-            if is_dir {
-                subdirs.push(entry_path);
-                continue;
-            }
-
-            if !include.is_empty() && !include.any_matches(&rel) {
-                continue;
-            }
-
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() || meta.len() > opts.max_file_size {
-                continue;
-            }
-
-            if files_read >= opts.max_files {
-                stopped = Some(StopReason::MaxFiles);
-                break 'walk;
-            }
-            files_read += 1;
-
-            let Ok(file) = open_regular_nonblocking(&entry_path) else {
-                continue;
-            };
-            // Re-check fstat on the open descriptor to prevent TOCTOU with symlinks/FIFOs.
-            let Ok(fd_meta) = file.metadata() else {
-                continue;
-            };
-            if !fd_meta.file_type().is_file() || fd_meta.len() > opts.max_file_size {
-                continue;
-            }
-
-            let mut sink = FileSink {
-                matcher: &matcher,
-                cancelled: &state.cancelled,
-                deadline,
-                max_line_bytes: opts.max_line_bytes,
-                max_results: opts.max_results,
-                match_count: &mut match_count,
-                skipped_long_lines: &mut skipped_long_lines,
-                matches: Vec::new(),
-                cancelled_hit: false,
-                timed_out: false,
-            };
-
-            // Cap bytes read to `opts.max_file_size` so growing/virtual files cannot exceed it,
-            // and wrap `matcher` with per-search cancellation and deadline enforcement.
-            let bounded = matcher.bounded(&state.cancelled, deadline);
-            let _ = searcher.search_reader(&bounded, file.take(opts.max_file_size), &mut sink);
-            match bounded.abort_reason() {
-                Some(MatchAbort::Cancelled) => sink.cancelled_hit = true,
-                Some(MatchAbort::TimedOut) => sink.timed_out = true,
-                None => {}
-            }
-            if sink.cancelled_hit {
-                return Err(SearchError::Cancelled);
-            }
-            let timed_out = sink.timed_out;
-            let file = (!sink.matches.is_empty()).then_some(SearchFile {
-                path: rel,
-                matches: sink.matches,
-            });
-            state.add(file, match_count, skipped_long_lines);
-            if timed_out {
-                stopped = Some(StopReason::Timeout);
-                break 'walk;
-            }
-            if match_count >= opts.max_results {
-                stopped = Some(StopReason::MaxResults);
-                break 'walk;
-            }
-        }
-
-        // Push subdirectories in reverse sorted order so DFS pops them in ascending byte order.
-        for sub in subdirs.into_iter().rev() {
-            stack.push(WalkFrame {
-                dir: sub,
-                ignores: ignores.clone(),
-            });
+            WalkEvent::Cancelled => return Err(SearchError::Cancelled),
         }
     }
 
-    if state.is_cancelled() && stopped != Some(StopReason::Timeout) {
-        return Err(SearchError::Cancelled);
+    if prebuf.len() <= PARALLEL_THRESHOLD || prebuf_stop.is_some() {
+        return run_inline(prebuf, &mut walker, prebuf_stop, &ctx);
     }
-    Ok(state.take(stopped))
+
+    run_parallel(prebuf, &mut walker, &ctx, worker_count)
 }
 
 #[cfg(test)]
@@ -1148,5 +1898,259 @@ mod tests {
             assert_eq!(out.truncated, Some(true));
             assert_eq!(out.reason.as_deref(), Some("rules"));
         }
+    }
+
+    #[test]
+    fn parallel_search_matches_single_threaded_deterministically_on_large_tree() {
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        owned.push((".gitignore".to_string(), b"ignored_dir/\n*.skip\n".to_vec()));
+        for i in 0..160usize {
+            let dir = format!("pkg_{:02}", i / 20);
+            let path = format!("{dir}/file_{i:03}.txt");
+            let body = if i % 7 == 0 {
+                // Mix of multi-match lines, CRLF, and long skipped lines.
+                let mut b = format!("header {i}\r\nfirst needle and needle here\r\n").into_bytes();
+                if i % 14 == 0 {
+                    b.extend(std::iter::repeat_n(b'x', 600));
+                    b.extend_from_slice(b"needle\n");
+                }
+                b.extend_from_slice(b"tail needle\n");
+                b
+            } else if i % 11 == 0 {
+                b"binary\x00needle\n".to_vec()
+            } else {
+                format!("no match in file {i}\nsecond line\n").into_bytes()
+            };
+            owned.push((path, body));
+        }
+        owned.push(("ignored_dir/hit.txt".to_string(), b"needle\n".to_vec()));
+        owned.push(("pkg_00/drop.skip".to_string(), b"needle\n".to_vec()));
+        // Also test DFS vs path byte order difference (`a_file.txt` vs `a/sub.txt`).
+        owned.push(("a_file.txt".to_string(), b"needle\n".to_vec()));
+        owned.push(("a/sub.txt".to_string(), b"needle\n".to_vec()));
+
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let t = TempTree::new(&refs);
+
+        let mut opts = t.opts("needle");
+        opts.max_line_bytes = 512;
+        let s1 = SearchState::default();
+        let single = run_search_with_workers(&opts, &s1, 1).unwrap();
+        assert!(!single.files.is_empty());
+        assert!(single.skipped_long_lines.unwrap_or(0) > 0);
+
+        for _ in 0..5 {
+            let s4 = SearchState::default();
+            let parallel = run_search_with_workers(&opts, &s4, 4).unwrap();
+            assert_eq!(parallel, single);
+        }
+
+        // Regex search with inner literal + nullable fallback also match single-threaded.
+        for (query, regex) in [(r"\w+needle\w*", true), (r"a*?", true), (r"needle", false)] {
+            let mut ropts = t.opts(query);
+            ropts.regex = regex;
+            ropts.max_line_bytes = 512;
+            let single_r = run_search_with_workers(&ropts, &SearchState::default(), 1).unwrap();
+            let parallel_r = run_search_with_workers(&ropts, &SearchState::default(), 4).unwrap();
+            assert_eq!(parallel_r, single_r, "parity failed for {query}");
+        }
+    }
+
+    #[test]
+    fn max_results_truncation_is_deterministic_under_parallel_workers() {
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..140usize {
+            let path = format!("dir_{:02}/f_{i:03}.txt", i / 10);
+            // Put heavier match density in later files so later workers can reach
+            // `max_results` before earlier workers finish.
+            let body = if i >= 80 {
+                "needle needle needle needle needle\n".repeat(4)
+            } else {
+                "needle and needle\nsecond needle\n".to_string()
+            };
+            owned.push((path, body.into_bytes()));
+        }
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let t = TempTree::new(&refs);
+
+        for limit in [1, 5, 25, 50, 123] {
+            let mut opts = t.opts("needle");
+            opts.max_results = limit;
+            let single = run_search_with_workers(&opts, &SearchState::default(), 1).unwrap();
+            assert_eq!(single.match_count as usize, limit);
+            assert_eq!(single.truncated, Some(true));
+            assert_eq!(single.reason.as_deref(), Some("max_results"));
+
+            for iter in 0..8 {
+                let parallel = run_search_with_workers(&opts, &SearchState::default(), 4).unwrap();
+                assert_eq!(
+                    parallel, single,
+                    "parallel max_results={limit} diverged on iteration {iter}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn max_files_excludes_oversized_and_non_regular_files() {
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        // 25 valid small files and 10 oversized files interleaved before and after them.
+        for i in 0..25usize {
+            owned.push((format!("ok_{i:02}.txt"), b"needle\n".to_vec()));
+        }
+        let oversized = vec![b'z'; 2048];
+        for i in 0..10usize {
+            owned.push((format!("aa_big_{i:02}.txt"), oversized.clone()));
+            owned.push((format!("zz_big_{i:02}.txt"), oversized.clone()));
+        }
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let t = TempTree::new(&refs);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use std::process::Command;
+            symlink(t.dir.join("ok_00.txt"), t.dir.join("aa_link.txt")).unwrap();
+            let status = Command::new("mkfifo")
+                .arg(t.dir.join("aa_fifo"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        // Exactly 25 valid regular files <= 512 bytes: max_files = 25 must NOT truncate,
+        // both inline (1 worker) and parallel (4 workers).
+        for workers in [1, 4] {
+            let mut opts = t.opts("needle");
+            opts.max_file_size = 512;
+            opts.max_files = 25;
+            let out = run_search_with_workers(&opts, &SearchState::default(), workers).unwrap();
+            assert_eq!(
+                out.files.len(),
+                25,
+                "workers={workers} should read all 25 valid files"
+            );
+            assert_eq!(out.truncated, None, "workers={workers} should not truncate");
+            assert_eq!(out.reason, None);
+
+            // With max_files = 24, exactly 24 valid files are read and reason is max_files.
+            opts.max_files = 24;
+            let cut = run_search_with_workers(&opts, &SearchState::default(), workers).unwrap();
+            assert_eq!(cut.files.len(), 24, "workers={workers}");
+            assert_eq!(cut.truncated, Some(true));
+            assert_eq!(cut.reason.as_deref(), Some("max_files"));
+        }
+
+        // Small inline limit (max_files = 2) with oversized files sorted before valid files.
+        let mut small = t.opts("needle");
+        small.max_file_size = 512;
+        small.max_files = 2;
+        let out_small = run_search_with_workers(&small, &SearchState::default(), 4).unwrap();
+        assert_eq!(out_small.files.len(), 2);
+        assert_eq!(out_small.truncated, Some(true));
+        assert_eq!(out_small.reason.as_deref(), Some("max_files"));
+    }
+
+    #[test]
+    fn cancellation_and_timeout_stop_parallel_workers_promptly() {
+        let big_line = "a".repeat(200_000);
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..40usize {
+            owned.push((format!("slow_{i:02}.txt"), big_line.as_bytes().to_vec()));
+        }
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let t = TempTree::new(&refs);
+
+        // Mid-search cancellation stops parallel workers promptly with Cancelled.
+        let mut cancel_opts = t.opts(r"a.*b|a");
+        cancel_opts.regex = true;
+        cancel_opts.max_results = 100_000_000;
+        cancel_opts.timeout_ms = 10_000;
+        let state = Arc::new(SearchState::default());
+        let state_bg = Arc::clone(&state);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            state_bg.cancel();
+        });
+        let t0 = Instant::now();
+        let res = run_search_with_workers(&cancel_opts, &state, 4);
+        canceller.join().unwrap();
+        assert!(matches!(res, Err(SearchError::Cancelled)));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "parallel cancellation took {:?}",
+            t0.elapsed()
+        );
+
+        // Short timeout stops parallel workers promptly with Timeout.
+        let mut timeout_opts = t.opts(r"a.*b|a");
+        timeout_opts.regex = true;
+        timeout_opts.max_results = 100_000_000;
+        timeout_opts.timeout_ms = 40;
+        let t1 = Instant::now();
+        let to_out = run_search_with_workers(&timeout_opts, &SearchState::default(), 4).unwrap();
+        assert_eq!(to_out.truncated, Some(true));
+        assert_eq!(to_out.reason.as_deref(), Some("timeout"));
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "parallel timeout took {:?}",
+            t1.elapsed()
+        );
+
+        // `expire()` mid-search returns sorted, bounded timeout results while
+        // the parallel workers wind down cleanly.
+        let exp_state = Arc::new(SearchState::default());
+        let exp_bg = Arc::clone(&exp_state);
+        let mut exp_opts = t.opts(r"a.*b|a");
+        exp_opts.regex = true;
+        exp_opts.max_results = 100_000_000;
+        exp_opts.timeout_ms = 10_000;
+        let exp_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            exp_bg.expire()
+        });
+        let exp_res = run_search_with_workers(&exp_opts, &exp_state, 4);
+        let expired_out = exp_handle.join().unwrap();
+        assert!(matches!(exp_res, Err(SearchError::Cancelled)));
+        assert_eq!(expired_out.truncated, Some(true));
+        assert_eq!(expired_out.reason.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn rule_limit_stops_parallel_search_and_keeps_earlier_files() {
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..40usize {
+            owned.push((format!("a_{i:02}.txt"), b"needle\n".to_vec()));
+        }
+        let large = vec![b'#'; MAX_IGNORE_FILE_BYTES as usize + 1];
+        owned.push(("z_sub/.gitignore".to_string(), large));
+        owned.push(("z_sub/secret.txt".to_string(), b"needle\n".to_vec()));
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let t = TempTree::new(&refs);
+
+        let single =
+            run_search_with_workers(&t.opts("needle"), &SearchState::default(), 1).unwrap();
+        let parallel =
+            run_search_with_workers(&t.opts("needle"), &SearchState::default(), 4).unwrap();
+        assert_eq!(parallel, single);
+        assert_eq!(parallel.files.len(), 40);
+        assert_eq!(parallel.truncated, Some(true));
+        assert_eq!(parallel.reason.as_deref(), Some("rules"));
+        assert!(!parallel.files.iter().any(|f| f.path.starts_with("z_sub/")));
     }
 }

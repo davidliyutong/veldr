@@ -2,11 +2,14 @@
 // native single-line `\n` exclusion, nullable-regex non-empty HIR rewrite,
 // and Unicode UAX #18 whole-word boundaries) and VS Code-style include/exclude
 // glob compilation.
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use grep_matcher::{LineTerminator, Match, Matcher as GrepMatcher, NoCaptures};
+use grep_matcher::{
+    ByteSet, LineMatchKind, LineTerminator, Match, Matcher as GrepMatcher, NoCaptures,
+};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use regex::bytes::RegexBuilder as BytesRegexBuilder;
 use regex::Regex;
@@ -447,19 +450,43 @@ impl QueryMatcher {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<Vec<(usize, usize)>, MatchAbort> {
+        let Some(ref inner) = self.inner else {
+            return Ok(Vec::new());
+        };
         let mut out = Vec::new();
         let mut pos = 0;
-        while out.len() < max && pos <= line.len() {
-            Self::check_bounds(cancelled, deadline)?;
-            let Some((s, e)) =
-                self.find_non_empty_bounded(line, pos, Some(cancelled), Some(deadline))?
-            else {
-                break;
-            };
-            out.push((s, e));
-            pos = e;
+        if self.guaranteed_non_empty {
+            while out.len() < max && pos <= line.len() {
+                Self::check_bounds(cancelled, deadline)?;
+                let Some(m) = inner
+                    .find_at(line, pos)
+                    .ok()
+                    .flatten()
+                    .filter(|m| m.end() > m.start())
+                else {
+                    break;
+                };
+                out.push((m.start(), m.end()));
+                pos = m.end();
+            }
+        } else {
+            while out.len() < max && pos <= line.len() {
+                Self::check_bounds(cancelled, deadline)?;
+                let Some((s, e)) =
+                    self.find_non_empty_bounded(line, pos, Some(cancelled), Some(deadline))?
+                else {
+                    break;
+                };
+                out.push((s, e));
+                pos = e;
+            }
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_guaranteed_non_empty(&self) -> bool {
+        self.guaranteed_non_empty
     }
 
     /// Test helper: collects up to `max` non-empty match spans on a single line.
@@ -488,23 +515,41 @@ impl QueryMatcher {
             inner: self,
             cancelled,
             deadline,
-            aborted: std::cell::Cell::new(None),
+            checks: Cell::new(0),
+            aborted: Cell::new(None),
         }
     }
 }
 
 /// Per-search `grep_matcher::Matcher` adapter that enforces `cancelled` and
-/// `deadline` inside `find_at` and records the exact `MatchAbort` reason.
+/// `deadline` while delegating non-nullable matchers directly to `RegexMatcher`
+/// so `grep-searcher` retains SIMD literal prefiltering.
 pub struct BoundedMatcher<'a> {
     inner: &'a QueryMatcher,
     cancelled: &'a AtomicBool,
     deadline: Instant,
-    aborted: std::cell::Cell<Option<MatchAbort>>,
+    checks: Cell<u32>,
+    aborted: Cell<Option<MatchAbort>>,
 }
 
 impl BoundedMatcher<'_> {
     pub fn abort_reason(&self) -> Option<MatchAbort> {
         self.aborted.get()
+    }
+
+    #[inline]
+    fn check_abort(&self) -> Result<(), MatchAbort> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            self.aborted.set(Some(MatchAbort::Cancelled));
+            return Err(MatchAbort::Cancelled);
+        }
+        let n = self.checks.get();
+        self.checks.set(n.wrapping_add(1));
+        if (n & 63) == 0 && Instant::now() >= self.deadline {
+            self.aborted.set(Some(MatchAbort::TimedOut));
+            return Err(MatchAbort::TimedOut);
+        }
+        Ok(())
     }
 }
 
@@ -512,7 +557,19 @@ impl GrepMatcher for BoundedMatcher<'_> {
     type Captures = NoCaptures;
     type Error = MatchAbort;
 
+    #[inline]
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, Self::Error> {
+        if self.inner.guaranteed_non_empty {
+            self.check_abort()?;
+            let Some(ref re) = self.inner.inner else {
+                return Ok(None);
+            };
+            return Ok(re
+                .find_at(haystack, at)
+                .ok()
+                .flatten()
+                .filter(|m| m.end() > m.start()));
+        }
         match self.inner.find_non_empty_bounded(
             haystack,
             at,
@@ -527,15 +584,65 @@ impl GrepMatcher for BoundedMatcher<'_> {
         }
     }
 
+    #[inline]
     fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
         Ok(NoCaptures::new())
     }
 
+    #[inline]
+    fn is_match_at(&self, haystack: &[u8], at: usize) -> Result<bool, Self::Error> {
+        if self.inner.guaranteed_non_empty {
+            self.check_abort()?;
+            let Some(ref re) = self.inner.inner else {
+                return Ok(false);
+            };
+            return Ok(re.is_match_at(haystack, at).unwrap_or(false));
+        }
+        Ok(self.shortest_match_at(haystack, at)?.is_some())
+    }
+
+    #[inline]
+    fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, Self::Error> {
+        if self.inner.guaranteed_non_empty {
+            self.check_abort()?;
+            let Some(ref re) = self.inner.inner else {
+                return Ok(None);
+            };
+            return Ok(re.shortest_match_at(haystack, at).ok().flatten());
+        }
+        Ok(self.find_at(haystack, at)?.map(|m| m.end()))
+    }
+
+    #[inline]
+    fn non_matching_bytes(&self) -> Option<&ByteSet> {
+        if self.inner.guaranteed_non_empty {
+            self.inner
+                .inner
+                .as_ref()
+                .and_then(|re| re.non_matching_bytes())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn line_terminator(&self) -> Option<LineTerminator> {
         match &self.inner.inner {
             Some(re) => re.line_terminator(),
             None => Some(LineTerminator::byte(b'\n')),
         }
+    }
+
+    #[inline]
+    fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, Self::Error> {
+        if self.inner.guaranteed_non_empty {
+            self.check_abort()?;
+            let Some(ref re) = self.inner.inner else {
+                return Ok(None);
+            };
+            return Ok(re.find_candidate_line(haystack).ok().flatten());
+        }
+        Ok(self.shortest_match(haystack)?.map(LineMatchKind::Confirmed))
     }
 }
 
@@ -839,5 +946,93 @@ mod tests {
         ]);
         let path = format!("x/{}", "a".repeat(250));
         assert!(!evil.any_matches(&path));
+    }
+
+    #[test]
+    fn bounded_matcher_fast_path_delegation_and_nullable_fallback() {
+        use std::time::Duration;
+
+        let cancel = AtomicBool::new(false);
+        let far = Instant::now() + Duration::from_secs(10);
+
+        // Literal and HIR-rewritten regexes use the non-empty fast path with
+        // delegated `non_matching_bytes`, `find_candidate_line`,
+        // `shortest_match_at`, and `is_match_at`.
+        let lit = QueryMatcher::compile("needle", false, true, false).unwrap();
+        assert!(lit.is_guaranteed_non_empty());
+        let b_lit = lit.bounded(&cancel, far);
+        assert!(b_lit.non_matching_bytes().is_some());
+        assert!(b_lit.is_match_at(b"xx needle yy", 0).unwrap());
+        assert!(!b_lit.is_match_at(b"xx needle yy", 4).unwrap());
+        assert_eq!(
+            b_lit.shortest_match_at(b"xx needle yy", 0).unwrap(),
+            Some(9)
+        );
+        assert!(b_lit
+            .find_candidate_line(b"line1\nxx needle yy\n")
+            .unwrap()
+            .is_some());
+        assert!(b_lit
+            .find_candidate_line(b"no hit here\n")
+            .unwrap()
+            .is_none());
+
+        // Inner-literal regex also takes the fast path.
+        let inner_lit = QueryMatcher::compile(r"\w+needle\w*", true, true, false).unwrap();
+        assert!(inner_lit.is_guaranteed_non_empty());
+        let b_inner = inner_lit.bounded(&cancel, far);
+        assert!(b_inner.non_matching_bytes().is_some());
+        assert!(b_inner
+            .find_candidate_line(b"alpha\nmy_needle_1\n")
+            .unwrap()
+            .is_some());
+        assert!(b_inner.is_match_at(b"my_needle_1", 0).unwrap());
+        assert!(!b_inner.is_match_at(b"needle", 0).unwrap());
+
+        // Lazy nullable regex (`a*?`) falls back to bounded retry loop, skipping
+        // zero-length matches without false positives.
+        let lazy = QueryMatcher::compile(r"a*?", true, false, false).unwrap();
+        assert!(!lazy.is_guaranteed_non_empty());
+        let b_lazy = lazy.bounded(&cancel, far);
+        assert!(b_lazy.non_matching_bytes().is_none());
+        assert_eq!(b_lazy.find_at(b"aaa", 0).unwrap(), None);
+        assert_eq!(b_lazy.shortest_match_at(b"aaa", 0).unwrap(), None);
+        assert!(!b_lazy.is_match_at(b"aaa", 0).unwrap());
+        assert!(b_lazy.find_candidate_line(b"aaa\n").unwrap().is_none());
+
+        // Cancellation is noticed immediately on every call (never amortized).
+        let live_cancel = AtomicBool::new(false);
+        let b_cancel = lit.bounded(&live_cancel, far);
+        assert!(b_cancel.is_match_at(b"needle", 0).unwrap());
+        live_cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            b_cancel.is_match_at(b"needle", 0),
+            Err(MatchAbort::Cancelled)
+        );
+        assert_eq!(b_cancel.abort_reason(), Some(MatchAbort::Cancelled));
+
+        // Expired deadline fires immediately on first check (n == 0) and after
+        // 64 calls (amortized clock read).
+        let past = Instant::now() - Duration::from_millis(1);
+        let b_to = lit.bounded(&cancel, past);
+        assert!(matches!(
+            b_to.find_candidate_line(b"needle"),
+            Err(MatchAbort::TimedOut)
+        ));
+        assert_eq!(b_to.abort_reason(), Some(MatchAbort::TimedOut));
+
+        let soon = Instant::now() + Duration::from_millis(5);
+        let b_amort = lit.bounded(&cancel, soon);
+        assert!(b_amort.is_match_at(b"needle", 0).unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+        let mut timed_out_within_64 = false;
+        for _ in 0..64 {
+            if matches!(b_amort.is_match_at(b"needle", 0), Err(MatchAbort::TimedOut)) {
+                timed_out_within_64 = true;
+                break;
+            }
+        }
+        assert!(timed_out_within_64);
+        assert_eq!(b_amort.abort_reason(), Some(MatchAbort::TimedOut));
     }
 }
