@@ -27,10 +27,11 @@ import {
   Table2,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { openMenu, type MenuEntry } from '@workspace/ui/contextMenu';
 import { locale, t } from '@host/i18n';
 import { isMac } from '@workspace/input/keys';
+import { useSize } from '@host/sizes';
 import { useStore } from '@host/windowState';
 import { DEFAULT_PAGE_SIZE, isSignedInt64Literal, MAX_PAGE_SIZE, SQLITE_ROWID_COL } from '../shared/contract.ts';
 import {
@@ -67,7 +68,7 @@ import {
 } from '@workspace/ui';
 import { IconButtonSize } from '@workspace/ui/IconButton';
 import { clickSelection, selectBand, type Selection } from '@workspace/ui/selection';
-import { revealTop } from '@workspace/ui/windowed';
+import { revealTop, useScrollView, visibleRange } from '@workspace/ui/windowed';
 
 /** Serializes a single cell value for clipboard copy. */
 export function formatCellCopy(v: unknown): string {
@@ -318,6 +319,105 @@ const SORT_ICONS = { [SortDir.Asc]: ArrowUp, [SortDir.Desc]: ArrowDown } as cons
 export const PAGE_SIZES = [25, DEFAULT_PAGE_SIZE, 100, MAX_PAGE_SIZE] as const;
 
 const NO_ROWS: readonly Record<string, unknown>[] = [];
+const EMPTY_KEYS: readonly string[] = [];
+/** Rows kept mounted above and below the viewport when virtualizing large pages. */
+const ROW_OVERSCAN = 8;
+
+const preventShiftTextSelect = (e: React.MouseEvent) => {
+  if (e.shiftKey) e.preventDefault();
+};
+
+interface PreparedCell {
+  readonly kind: ReturnType<typeof cellKind>;
+  readonly text: string;
+}
+
+interface PreparedRow {
+  readonly row: Record<string, unknown>;
+  readonly keyTruncated: boolean;
+  readonly cells: readonly PreparedCell[];
+}
+
+interface DataRowProps {
+  index: number;
+  rowNumber: string;
+  prepared: PreparedRow;
+  columns: readonly DbColumn[];
+  numeric: readonly string[];
+  selected: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+  mutating: boolean;
+  onRowClick(e: React.MouseEvent, index: number): void;
+  onRowDoubleClick(index: number): void;
+  onRowContextMenu(e: React.MouseEvent, index: number, colIndex?: number): void;
+  onEditRow(row: Record<string, unknown>): void;
+  onDeleteRow(row: Record<string, unknown>): void;
+}
+
+const DataRow = memo(function DataRow({
+  index,
+  rowNumber,
+  prepared,
+  columns,
+  numeric,
+  selected,
+  canUpdate,
+  canDelete,
+  mutating,
+  onRowClick,
+  onRowDoubleClick,
+  onRowContextMenu,
+  onEditRow,
+  onDeleteRow,
+}: DataRowProps) {
+  const { row, keyTruncated, cells } = prepared;
+  return (
+    <tr
+      data-sel-id={String(index)}
+      aria-selected={selected}
+      className={selected ? 'picked' : undefined}
+      onDoubleClick={canUpdate && !keyTruncated ? () => onRowDoubleClick(index) : undefined}
+      // Shift on a row selects rows, not the text between.
+      onMouseDown={preventShiftTextSelect}
+      onClick={(e) => onRowClick(e, index)}
+    >
+      <td className="db-gutter" tabIndex={-1} onContextMenu={(e) => onRowContextMenu(e, index)}>
+        <span>{rowNumber}</span>
+        {(canUpdate || canDelete) && (
+          <span className="db-row-actions">
+            {canUpdate && (
+              <IconButton
+                icon={Pencil}
+                label={t('databases.rows.edit')}
+                disabledReason={keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : undefined}
+                onPress={() => onEditRow(row)}
+              />
+            )}
+            {canDelete && (
+              <IconButton
+                icon={Trash2}
+                danger
+                label={t('databases.rows.delete')}
+                disabledReason={keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : mutating ? 'running' : undefined}
+                onPress={() => onDeleteRow(row)}
+              />
+            )}
+          </span>
+        )}
+      </td>
+      {columns.map((col, i) => {
+        const cell = cells[i]!;
+        return (
+          <td key={col.name} className={`db-td ${cell.kind}${numeric[i]}`} onContextMenu={(e) => onRowContextMenu(e, index, i)}>
+            <div className="db-cell">{cell.text}</div>
+          </td>
+        );
+      })}
+      <td className="db-fill" onContextMenu={(e) => onRowContextMenu(e, index)} />
+    </tr>
+  );
+});
 
 export function RowsGrid({
   result,
@@ -373,9 +473,27 @@ export function RowsGrid({
   // takes the rows between, ⌘/Ctrl+A every row of the page, and a press
   // dragged down the numbers sweeps over rows. A new page (another table,
   // page, filter or sort, or the same read again) starts with none.
+  const rowH = useSize('row');
+  const scroll = useScrollView(600, rowH, ROW_OVERSCAN);
   const rows = result?.rows ?? NO_ROWS;
-  const primaryKeys = result?.primaryKeys ?? [];
+  const primaryKeys = result?.primaryKeys ?? EMPTY_KEYS;
   const ids = useMemo(() => rows.map((_, i) => String(i)), [rows]);
+  // Pre-format all cells once per result/columns change so row selection and
+  // scrolling never re-run formatCellValue / cellKind / hasTruncatedKey.
+  const preparedRows = useMemo<readonly PreparedRow[]>(
+    () =>
+      rows.map((row) => ({
+        row,
+        keyTruncated: hasTruncatedKey(row, primaryKeys),
+        cells: columns.map((col) => {
+          const v = row[col.name];
+          return { kind: cellKind(v), text: formatCellValue(v).text };
+        }),
+      })),
+    [rows, columns, primaryKeys],
+  );
+  // A column of numbers is aligned to the right, its header too.
+  const numeric = useMemo(() => columns.map((c) => (isNumericType(c.type) ? ' num' : '')), [columns]);
   const rowsOf = (picked: readonly string[]) => picked.map((id) => rows[Number(id)]).filter((r): r is Record<string, unknown> => !!r);
   const deleteRows = canDelete && onDeleteRows ? onDeleteRows : undefined;
   const sel = useSelection({
@@ -393,30 +511,48 @@ export function RowsGrid({
   const { set: setSelection } = sel;
   useEffect(() => setSelection({ selection: [] }), [result, setSelection]);
   const wrap = sel.listProps.ref;
+  const setWrap = useCallback(
+    (el: HTMLDivElement | null) => {
+      wrap.current = el;
+      scroll.ref(el);
+    },
+    [wrap, scroll.ref],
+  );
+
+  // Virtualized visible window: only rows in viewport + overscan mount into <tbody>.
+  const totalRows = preparedRows.length;
+  const clampedTop = Math.min(scroll.top, Math.max(0, totalRows * rowH - scroll.height));
+  const [rawFirst, rawLast] = visibleRange(totalRows, rowH, clampedTop, scroll.height, ROW_OVERSCAN);
+  const firstVisible = Math.min(rawFirst, rawLast);
+  const lastVisible = rawLast;
+  const topSpacer = firstVisible * rowH;
+  const bottomSpacer = (totalRows - lastVisible) * rowH;
+
   // The row at the keyboard shows below the header, which stays at the
   // top: the browser's own scroll on focus counts a row under it as shown.
   const cursor = sel.state.cursor;
   useEffect(() => {
     const el = wrap.current;
-    const row = cursor === undefined ? null : el?.querySelector<HTMLElement>(`tbody tr[data-sel-id="${cursor}"]`);
-    if (!el || !row) return;
+    if (!el || cursor === undefined) return;
     const head = el.querySelector('thead')?.getBoundingClientRect().height ?? 0;
-    const at = el.getBoundingClientRect().top - el.scrollTop;
-    const { top, bottom } = row.getBoundingClientRect();
-    el.scrollTop = revealTop(el.scrollTop, el.clientHeight - head, top - at - head, bottom - at - head);
-  }, [cursor, wrap]);
-  const bandBase = useRef<Selection>({ selection: [] });
-  const marquee = useMarquee({
-    scroller: wrap,
-    sweep: true,
-    rowsIn: (top, bottom) => (wrap.current ? bandRows(wrap.current, top, bottom) : []),
-    onStart: () => {
-      bandBase.current = sel.state;
-      wrap.current?.focus({ preventScroll: true });
-    },
-    onBand: (band, additive) => sel.set(selectBand(bandBase.current, band, additive)),
-    onCancel: () => sel.set(bandBase.current),
-  });
+    const row = el.querySelector<HTMLElement>(`tbody tr[data-sel-id="${cursor}"]`);
+    if (row) {
+      const at = el.getBoundingClientRect().top - el.scrollTop;
+      const { top, bottom } = row.getBoundingClientRect();
+      el.scrollTop = revealTop(el.scrollTop, el.clientHeight - head, top - at - head, bottom - at - head);
+      return;
+    }
+    const idx = Number(cursor);
+    if (Number.isInteger(idx) && idx >= 0 && idx < rows.length) {
+      const rowTop = idx * rowH;
+      const nextTop = revealTop(el.scrollTop, Math.max(0, el.clientHeight - head), rowTop, rowTop + rowH);
+      if (nextTop !== el.scrollTop) {
+        el.scrollTop = nextTop;
+        el.dispatchEvent(new Event('scroll'));
+      }
+    }
+  }, [cursor, wrap, rows.length, rowH]);
+
   /** A right click on a row: its own menu, or with several selected and it
    * among them, the menu of them all. */
   const menuOf = (r: number, cell?: { value: unknown; col: DbColumn }): MenuEntry[] => {
@@ -454,11 +590,92 @@ export function RowsGrid({
       }),
     ];
   };
-  /** A press on a row's number: selects; with ⌘/Ctrl or Shift, several. */
-  const pickRow = (ev: React.MouseEvent, r: number) => {
-    if ((ev.target as HTMLElement).closest('button')) return;
-    sel.click(ev, String(r));
-  };
+
+  // Latest values read by stable row callbacks so memo(DataRow) never re-renders
+  // unaffected rows when selection or scroll state changes.
+  const latestRef = useRef({
+    rows,
+    columns,
+    sel,
+    menuOf,
+    onEdit,
+    onDelete,
+    firstVisible,
+    lastVisible,
+    ids,
+    rowH,
+  });
+  useLayoutEffect(() => {
+    latestRef.current = {
+      rows,
+      columns,
+      sel,
+      menuOf,
+      onEdit,
+      onDelete,
+      firstVisible,
+      lastVisible,
+      ids,
+      rowH,
+    };
+  });
+
+  const onRowClick = useCallback((e: React.MouseEvent, r: number) => {
+    const el = e.target as HTMLElement;
+    const { sel: s } = latestRef.current;
+    // A number selects; a cell does with ⌘/Ctrl or Shift, else ends the selection.
+    if (el.closest('td.db-gutter') || clickSelection(e) !== 'only') {
+      if (el.closest('button')) return;
+      s.click(e, String(r));
+    } else if (s.count) {
+      s.clear();
+    }
+  }, []);
+
+  const onRowDoubleClick = useCallback((r: number) => {
+    const { rows: curRows, onEdit: edit } = latestRef.current;
+    const row = curRows[r];
+    if (row) edit(row);
+  }, []);
+
+  const onRowContextMenu = useCallback((e: React.MouseEvent, r: number, colIndex?: number) => {
+    const { rows: curRows, columns: curCols, menuOf: buildMenu } = latestRef.current;
+    const row = curRows[r];
+    if (!row) return;
+    if (colIndex !== undefined) {
+      const col = curCols[colIndex];
+      if (col) {
+        openMenu(e, buildMenu(r, { value: row[col.name], col }));
+        return;
+      }
+    }
+    openMenu(e, buildMenu(r));
+  }, []);
+
+  const onEditRow = useCallback((row: Record<string, unknown>) => latestRef.current.onEdit(row), []);
+  const onDeleteRow = useCallback((row: Record<string, unknown>) => latestRef.current.onDelete(row), []);
+
+  const bandBase = useRef<Selection>({ selection: [] });
+  const marquee = useMarquee({
+    scroller: wrap,
+    sweep: true,
+    rowsIn: (top, bottom) => {
+      const el = wrap.current;
+      if (!el) return [];
+      const { firstVisible: f, lastVisible: l, ids: curIds, rowH: rh } = latestRef.current;
+      if (f === 0 && l === curIds.length) return bandRows(el, top, bottom);
+      const head = el.querySelector('thead')?.getBoundingClientRect().height ?? 0;
+      const from = Math.max(0, Math.floor((top - head) / rh));
+      const to = Math.min(curIds.length - 1, Math.floor((bottom - head - 0.001) / rh));
+      return from <= to ? curIds.slice(from, to + 1) : [];
+    },
+    onStart: () => {
+      bandBase.current = sel.state;
+      wrap.current?.focus({ preventScroll: true });
+    },
+    onBand: (band, additive) => sel.set(selectBand(bandBase.current, band, additive)),
+    onCancel: () => sel.set(bandBase.current),
+  });
 
   if (!result || !result.rows.length) {
     return (
@@ -473,8 +690,6 @@ export function RowsGrid({
       </div>
     );
   }
-  // A column of numbers is aligned to the right, its header too.
-  const numeric = columns.map((c) => (isNumericType(c.type) ? ' num' : ''));
   const first = (result.page - 1) * result.pageSize + 1;
   const count = sel.count;
   const pickedRows = () => rowsOf(sel.selected);
@@ -507,15 +722,39 @@ export function RowsGrid({
       onPress: () => deleteRows(pickedRows()),
     });
   }
+  const visibleRows: React.ReactNode[] = [];
+  for (let r = firstVisible; r < lastVisible; r++) {
+    visibleRows.push(
+      <DataRow
+        key={r}
+        index={r}
+        rowNumber={n(first + r)}
+        prepared={preparedRows[r]!}
+        columns={columns}
+        numeric={numeric}
+        selected={sel.isSelected(String(r))}
+        canUpdate={canUpdate}
+        canDelete={canDelete}
+        mutating={mutating}
+        onRowClick={onRowClick}
+        onRowDoubleClick={onRowDoubleClick}
+        onRowContextMenu={onRowContextMenu}
+        onEditRow={onEditRow}
+        onDeleteRow={onDeleteRow}
+      />,
+    );
+  }
+  const colSpan = columns.length + 2;
   return (
     <>
       {count > 1 && <SelectionBar count={count} onClear={sel.clear} className="db-selection" actions={selectionActions} />}
       <div
-        ref={wrap}
+        ref={setWrap}
         className={`db-grid-wrap${loading ? ' busy' : ''}`}
         tabIndex={0}
         data-autofocus
         aria-busy={loading}
+        onScroll={scroll.onScroll}
         onKeyDown={sel.listProps.onKeyDown}
         onMouseDown={sel.listProps.onMouseDown}
         onPointerDown={(e) => {
@@ -587,68 +826,17 @@ export function RowsGrid({
               </tr>
             </thead>
             <tbody>
-              {result.rows.map((row, r) => {
-                const keyTruncated = hasTruncatedKey(row, primaryKeys);
-                return (
-                  <tr
-                    key={r}
-                    data-sel-id={String(r)}
-                    aria-selected={sel.isSelected(String(r))}
-                    className={sel.isSelected(String(r)) ? 'picked' : undefined}
-                    onDoubleClick={canUpdate && !keyTruncated ? () => onEdit(row) : undefined}
-                    // Shift on a row selects rows, not the text between.
-                    onMouseDown={(e) => e.shiftKey && e.preventDefault()}
-                    onClick={(e) => {
-                      const el = e.target as HTMLElement;
-                      // A number selects; a cell does with ⌘/Ctrl or Shift, else ends the selection.
-                      if (el.closest('td.db-gutter') || clickSelection(e) !== 'only') pickRow(e, r);
-                      else if (sel.count) sel.clear();
-                    }}
-                  >
-                    <td className="db-gutter" tabIndex={-1} onContextMenu={(e) => openMenu(e, menuOf(r))}>
-                      <span>{n(first + r)}</span>
-                      {(canUpdate || canDelete) && (
-                        <span className="db-row-actions">
-                          {canUpdate && (
-                            <IconButton
-                              icon={Pencil}
-                              label={t('databases.rows.edit')}
-                              disabledReason={keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : undefined}
-                              onPress={() => onEdit(row)}
-                            />
-                          )}
-                          {canDelete && (
-                            <IconButton
-                              icon={Trash2}
-                              danger
-                              label={t('databases.rows.delete')}
-                              disabledReason={
-                                keyTruncated ? { text: t('databases.rows.truncatedKeyReadOnly') } : mutating ? 'running' : undefined
-                              }
-                              onPress={() => onDelete(row)}
-                            />
-                          )}
-                        </span>
-                      )}
-                    </td>
-                    {columns.map((col, i) => {
-                      const v = row[col.name];
-                      const kind = cellKind(v);
-                      const text = formatCellValue(v).text;
-                      return (
-                        <td
-                          key={col.name}
-                          className={`db-td ${kind}${numeric[i]}`}
-                          onContextMenu={(e) => openMenu(e, menuOf(r, { value: v, col }))}
-                        >
-                          <div className="db-cell">{text}</div>
-                        </td>
-                      );
-                    })}
-                    <td className="db-fill" onContextMenu={(e) => openMenu(e, menuOf(r))} />
-                  </tr>
-                );
-              })}
+              {topSpacer > 0 && (
+                <tr className="db-spacer" aria-hidden="true">
+                  <td colSpan={colSpan} style={{ height: topSpacer }} />
+                </tr>
+              )}
+              {visibleRows}
+              {bottomSpacer > 0 && (
+                <tr className="db-spacer" aria-hidden="true">
+                  <td colSpan={colSpan} style={{ height: bottomSpacer }} />
+                </tr>
+              )}
             </tbody>
           </table>
         </IconButtonSize.Provider>

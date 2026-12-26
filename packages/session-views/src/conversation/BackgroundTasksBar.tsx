@@ -11,7 +11,7 @@ import { Spinner } from '@workspace/ui/Spinner';
 import { Tooltip } from '@workspace/ui/Tooltip';
 import { commandOf, formatTokens, inputText } from './format';
 import { isSubagent, subagentType } from './items';
-import { itemById, taskMeta, toolItemId, type Conversation } from '@workspace/conversation/model';
+import { inProgressToolItems, itemById, taskMeta, toolItemId, toolsStateToken, type Conversation } from '@workspace/conversation/model';
 import { formatDuration, TaskStopButton } from './parts';
 import type { BackgroundTask } from '@workspace/conversation/source';
 import { usePersistentState } from '@workspace/ui/persistentState';
@@ -34,9 +34,19 @@ const KIND_ICON = {
 
 const isActiveStatus = (s: BackgroundTask['status']) => s === 'running' || s === 'pending';
 
+const EMPTY_ACTIVE_TASKS: ActiveTaskEntry[] = [];
+const activeTasksCache = new WeakMap<object, Map<string, ActiveTaskEntry[]>>();
+
 /** Collects running/pending background tasks and subagents from `conv.chat.tasks`
- * merged with running background/subagent tool items in `conv.items`. */
+ * merged with running background/subagent tool items in `conv.items`.
+ * Cached per structural tool/task state token so streaming text ticks return in O(1). */
 export function activeBackgroundTasks(conv: Conversation, kind?: string): ActiveTaskEntry[] {
+  const token = toolsStateToken(conv);
+  const kindKey = kind ?? '';
+  let byKind = activeTasksCache.get(token);
+  const cached = byKind?.get(kindKey);
+  if (cached !== undefined) return cached;
+
   const out: ActiveTaskEntry[] = [];
   const seenIds = new Set<string>();
   const seenTools = new Set<string>();
@@ -68,8 +78,7 @@ export function activeBackgroundTasks(conv: Conversation, kind?: string): Active
     out.push(entry);
   }
 
-  for (const it of conv.items) {
-    if (it.kind !== 'tool' || it.status !== 'in_progress') continue;
+  for (const it of inProgressToolItems(conv)) {
     const rawToolId = it.id.startsWith('tool:') ? it.id.slice(5) : it.id;
     const tm = taskMeta(it);
     const sub = isSubagent(it);
@@ -101,7 +110,13 @@ export function activeBackgroundTasks(conv: Conversation, kind?: string): Active
     out.push(entry);
   }
 
-  return out;
+  const result = out.length ? out : EMPTY_ACTIVE_TASKS;
+  if (!byKind) {
+    byKind = new Map();
+    activeTasksCache.set(token, byKind);
+  }
+  byKind.set(kindKey, result);
+  return result;
 }
 
 export interface BackgroundTasksBarProps {

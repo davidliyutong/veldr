@@ -24,19 +24,36 @@ export interface VirtualLayout {
   totalHeight: number;
 }
 
-/** Rough vertical footprint (px, including inter-item margin) of an unmeasured item. */
+const estimatedHeights = new WeakMap<Item, number>();
+
+function countLines(txt: string): number {
+  let lines = 1;
+  let pos = -1;
+  while ((pos = txt.indexOf('\n', pos + 1)) !== -1) lines++;
+  return lines;
+}
+
+/** Rough vertical footprint (px, including inter-item margin) of an unmeasured item.
+ * Memoized per immutable `Item` instance so unmeasured history items never re-run
+ * `blocksText` or line counting on streaming frames. */
 export function estimateItemHeight(item: Item): number {
   switch (item.kind) {
     case 'message': {
+      const cached = estimatedHeights.get(item);
+      if (cached !== undefined) return cached;
       const txt = blocksText(item.content);
       const len = txt.length;
-      const newlines = len > 0 ? txt.split('\n').length : 1;
+      const newlines = len > 0 ? countLines(txt) : 1;
+      let h: number;
       if (item.role === 'user') {
         const lines = Math.max(newlines, Math.ceil(len / 68));
-        return 44 + Math.min(260, Math.max(1, lines) * 20) + 22;
+        h = 44 + Math.min(260, Math.max(1, lines) * 20) + 22;
+      } else {
+        const lines = Math.max(newlines, Math.ceil(len / 78));
+        h = 36 + Math.min(520, Math.max(1, lines) * 22) + 12;
       }
-      const lines = Math.max(newlines, Math.ceil(len / 78));
-      return 36 + Math.min(520, Math.max(1, lines) * 22) + 12;
+      estimatedHeights.set(item, h);
+      return h;
     }
     case 'thought':
     case 'tool':
@@ -57,6 +74,53 @@ export function buildVirtualLayout(items: readonly Item[], measured: ReadonlyMap
   const offsets = new Float64Array(n + 1);
   let y = 0;
   for (let i = 0; i < n; i++) {
+    const it = items[i];
+    const h = measured.get(it.id) ?? estimateItemHeight(it);
+    y += h > 0 ? h : 32;
+    offsets[i + 1] = y;
+  }
+  return { offsets, totalHeight: y };
+}
+
+/** Incrementally updates cumulative pixel offsets from `fromIndex` to the tail.
+ * When `items` keeps the same length (`prev.offsets.length === items.length + 1`),
+ * updates `prev.offsets` in place in O(items.length - fromIndex) without allocating
+ * a new `Float64Array`, returning `prev` unchanged when no offset moved. When
+ * items were appended past the tail, copies the unchanged prefix and computes only
+ * the suffix starting at `fromIndex`. Falls back to `buildVirtualLayout` if
+ * `fromIndex <= 0` or the list shrank. */
+export function updateTailVirtualLayout(
+  prev: VirtualLayout,
+  items: readonly Item[],
+  measured: ReadonlyMap<string, number>,
+  fromIndex: number,
+): VirtualLayout {
+  const n = items.length;
+  const prevLen = prev.offsets.length - 1;
+  if (fromIndex <= 0 || fromIndex > prevLen || n < prevLen) {
+    return buildVirtualLayout(items, measured);
+  }
+  if (n === prevLen) {
+    if (fromIndex >= n) return prev;
+    const offsets = prev.offsets;
+    let y = offsets[fromIndex];
+    let changed = false;
+    for (let i = fromIndex; i < n; i++) {
+      const it = items[i];
+      const h = measured.get(it.id) ?? estimateItemHeight(it);
+      y += h > 0 ? h : 32;
+      if (offsets[i + 1] !== y) {
+        offsets[i + 1] = y;
+        changed = true;
+      }
+    }
+    if (!changed && prev.totalHeight === y) return prev;
+    return { offsets, totalHeight: y };
+  }
+  const offsets = new Float64Array(n + 1);
+  offsets.set(prev.offsets.subarray(0, fromIndex + 1));
+  let y = offsets[fromIndex];
+  for (let i = fromIndex; i < n; i++) {
     const it = items[i];
     const h = measured.get(it.id) ?? estimateItemHeight(it);
     y += h > 0 ? h : 32;

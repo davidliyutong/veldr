@@ -571,8 +571,14 @@
 .db-td.object .db-cell {
   color: var(--fg-dim);
 }
-.db-grid tbody tr:hover > td {
+.db-grid tbody tr:not(.db-spacer):hover > td {
   background: var(--bg-2);
+}
+.db-grid tbody tr.db-spacer > td {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  pointer-events: none;
 }
 /* Row numbers stay in view, a row's edit and delete over its number while
    it is pointed at or has the keyboard. */

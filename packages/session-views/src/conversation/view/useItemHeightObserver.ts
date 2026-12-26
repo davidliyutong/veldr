@@ -1,11 +1,12 @@
-// Mounted item height measurement via a shared ResizeObserver and cached virtual layout builder.
+// Mounted item height measurement via a shared ResizeObserver and incremental virtual layout builder.
 import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
-import { itemById, type Conversation as State } from '@workspace/conversation/model';
-import { buildVirtualLayout, estimateItemHeight, type VirtualLayout, type VirtualRange } from '../virtual';
+import { itemById, itemIndex, itemsChangeIndex, type Conversation as State } from '@workspace/conversation/model';
+import { buildVirtualLayout, estimateItemHeight, updateTailVirtualLayout, type VirtualLayout, type VirtualRange } from '../virtual';
 
 export interface VirtualLayoutCache {
   measuredRef: RefObject<Map<string, number>>;
   measureGenRef: RefObject<number>;
+  recordMeasured: (id: string, height: number) => void;
   getLayout: () => VirtualLayout;
   resetMeasured: () => void;
 }
@@ -14,25 +15,64 @@ export function useVirtualLayoutCache(convRef: RefObject<State>): VirtualLayoutC
   /** Measured item heights (px, including top margin) keyed by item.id, refined by ResizeObserver. */
   const measuredRef = useRef<Map<string, number>>(new Map());
   const measureGenRef = useRef(0);
+  /** Generation last bumped via `recordMeasured`, so direct external edits to `measuredRef` still trigger a full rebuild. */
+  const trackedGenRef = useRef(0);
+  const dirtyIdsRef = useRef<Set<string>>(new Set());
   const layoutCacheRef = useRef<{ items: State['items']; gen: number; layout: VirtualLayout } | undefined>(undefined);
+
+  const recordMeasured = useCallback((id: string, height: number) => {
+    measuredRef.current.set(id, height);
+    measureGenRef.current++;
+    trackedGenRef.current = measureGenRef.current;
+    dirtyIdsRef.current.add(id);
+  }, []);
 
   const resetMeasured = useCallback(() => {
     measuredRef.current.clear();
+    dirtyIdsRef.current.clear();
     measureGenRef.current++;
+    trackedGenRef.current = measureGenRef.current;
     layoutCacheRef.current = undefined;
   }, []);
 
   const getLayout = useCallback((): VirtualLayout => {
-    const curItems = convRef.current.items;
+    const conv = convRef.current;
+    const curItems = conv.items;
     const gen = measureGenRef.current;
     const cached = layoutCacheRef.current;
     if (cached && cached.items === curItems && cached.gen === gen) return cached.layout;
-    const layout = buildVirtualLayout(curItems, measuredRef.current);
+
+    let layout: VirtualLayout;
+    if (cached && cached.items.length > 0 && curItems.length >= cached.items.length) {
+      let fromIndex = itemsChangeIndex(cached.items, curItems);
+      if (fromIndex > 0 && cached.gen !== gen) {
+        if (trackedGenRef.current !== gen || dirtyIdsRef.current.size > 64) {
+          fromIndex = 0;
+        } else {
+          for (const id of dirtyIdsRef.current) {
+            const idx = itemIndex(conv, id);
+            if (idx === undefined) {
+              fromIndex = 0;
+              break;
+            }
+            if (idx < fromIndex) fromIndex = idx;
+          }
+        }
+      }
+      layout =
+        fromIndex > 0
+          ? updateTailVirtualLayout(cached.layout, curItems, measuredRef.current, fromIndex)
+          : buildVirtualLayout(curItems, measuredRef.current);
+    } else {
+      layout = buildVirtualLayout(curItems, measuredRef.current);
+    }
+
+    dirtyIdsRef.current.clear();
     layoutCacheRef.current = { items: curItems, gen, layout };
     return layout;
   }, [convRef]);
 
-  return { measuredRef, measureGenRef, getLayout, resetMeasured };
+  return { measuredRef, measureGenRef, recordMeasured, getLayout, resetMeasured };
 }
 
 export function useObserveMountedItems({
@@ -58,7 +98,7 @@ export function useObserveMountedItems({
   range: VirtualRange;
   sourceKey?: unknown;
 }) {
-  const { measuredRef, measureGenRef } = cache;
+  const { measuredRef, recordMeasured } = cache;
   const itemObserverRef = useRef<ResizeObserver | undefined>(undefined);
   const observedElsRef = useRef<Set<Element>>(new Set());
   // Cache resolved CSS margin-top per (previous sibling class, element class)
@@ -118,8 +158,7 @@ export function useObserveMountedItems({
         const item = itemById(convRef.current, id);
         const oldH = prev ?? (item ? estimateItemHeight(item) : h);
         if (prev === undefined || Math.abs(h - prev) >= 1) {
-          measuredRef.current.set(id, h);
-          measureGenRef.current++;
+          recordMeasured(id, h);
           if (needAnchor && bottom <= viewTop + 1) {
             scrollAdjust += h - oldH;
           }
@@ -138,7 +177,7 @@ export function useObserveMountedItems({
       marginBySig.clear();
       if (itemObserverRef.current === ro) itemObserverRef.current = undefined;
     };
-  }, [scrollRef, convRef, shownRef, atEndRef, restoreActiveRef, measuredRef, measureGenRef, readMarginTop]);
+  }, [scrollRef, convRef, shownRef, atEndRef, restoreActiveRef, measuredRef, recordMeasured, readMarginTop]);
 
   // Identity of the currently mounted item IDs in the virtualized window:
   // unchanged while streaming text into an existing item, so the effect below
@@ -175,8 +214,7 @@ export function useObserveMountedItems({
           const h = rect.height + mt;
           const prev = measuredRef.current.get(id);
           if (prev === undefined || Math.abs(h - prev) >= 1) {
-            measuredRef.current.set(id, h);
-            measureGenRef.current++;
+            recordMeasured(id, h);
           }
         }
       }
@@ -187,5 +225,5 @@ export function useObserveMountedItems({
         observed.delete(prevEl);
       }
     }
-  }, [range.start, range.end, windowKey, sourceKey, listRef, scrollRef, shownRef, measuredRef, measureGenRef, readMarginTop]);
+  }, [range.start, range.end, windowKey, sourceKey, listRef, scrollRef, shownRef, measuredRef, recordMeasured, readMarginTop]);
 }

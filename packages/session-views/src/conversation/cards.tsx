@@ -251,13 +251,18 @@ function permissionHeading(item: PermissionItem, agent: string): string {
 /** The answer this page gave to a card (Answering.answered), and how to
  * keep another: the card is drawn again when it changes. */
 function useMine(item: string): [string | undefined, (answer: string | undefined) => void] {
-  const answering = useContext(AnsweringContext);
-  const [, redraw] = useState(0);
+  const { answered } = useContext(AnsweringContext);
+  const [local, setLocal] = useState<{ store: Map<string, string>; item: string; value: string | undefined }>(() => ({
+    store: answered,
+    item,
+    value: answered.get(item),
+  }));
+  const value = local.store === answered && local.item === item ? local.value : answered.get(item);
   const set = (answer: string | undefined) => {
-    keepAnswer(answering.answered, item, answer);
-    redraw((n) => n + 1);
+    keepAnswer(answered, item, answer);
+    setLocal({ store: answered, item, value: answer });
   };
-  return [answering.answered.get(item), set];
+  return [value, set];
 }
 
 /** The answers of a permission or a plan: its options while it waits and

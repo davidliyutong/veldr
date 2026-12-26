@@ -8,7 +8,7 @@ import { isDomElement, useWindow } from '@workspace/ui/window';
 // NoticeBar: deleted, offline, attach failure; the failed agent's stderr)
 // and the conversation itself.
 import { useProviders } from '@host/providers';
-import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from 'react';
 import { WifiOff } from 'lucide-react';
 import { actions } from '@host/workspace';
 import { openMenu } from '@workspace/ui/contextMenu';
@@ -38,6 +38,8 @@ import { chatGone, chatTitle, follow, liveKey, useChatHandedOverTo, useChats } f
 import { chatRef } from './view';
 
 export { stateLabel, useChatKind };
+
+const openGitPanel = () => showPanel('git');
 
 function useChatGitBranch(m: string, cwd: string | undefined): string | undefined {
   const git = useService(m && cwd ? GitRepoService : undefined);
@@ -173,6 +175,15 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     [m, pane],
   );
 
+  const openProjectMenu = useCallback(
+    (e: MouseEvent) => {
+      if (cwd) openMenu(e, folderMenu(m, cwd));
+    },
+    [m, cwd],
+  );
+  const onProjectMenu = cwd ? openProjectMenu : undefined;
+  const onBranchOpen = gitEnabled ? openGitPanel : undefined;
+
   const onOpenFile = useCallback(
     (path: string, line?: number, col?: number) => {
       const resolved = path.startsWith('~/') && home ? home + path.slice(1) : path;
@@ -247,8 +258,8 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             rewindRequest={rewindRequest}
             base={mdBase}
             branch={branch}
-            onProjectMenu={cwd ? (e) => openMenu(e, folderMenu(m, cwd)) : undefined}
-            onBranchOpen={gitEnabled ? () => showPanel('git') : undefined}
+            onProjectMenu={onProjectMenu}
+            onBranchOpen={onBranchOpen}
             viewOnly={!!handedOverTo}
             allowFull={allowFull}
             compactOptions={compactOptions}

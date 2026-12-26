@@ -55,7 +55,6 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
   const [shown, setShown] = useState({ source, conv: EMPTY });
   const taken = useRef(onTaken);
   const visible = useRef(isShown);
-  visible.current = isShown;
   const flushNow = useRef<(() => void) | undefined>(undefined);
   const cancelPending = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
