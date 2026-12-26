@@ -7,6 +7,7 @@ import { mathAt } from '../../math';
 import { renderMath } from '../../mathRender';
 import type { Cells } from '../renderer';
 import { WIDE_HEAD, type Frame, type Row, type Terminal } from '../terminal';
+import { activeRows } from '../terminal/types';
 import {
   MATH_APPROACH_MS,
   MATH_LEAVE_MS,
@@ -23,6 +24,8 @@ import {
 /** The link at a cell: an OSC 8 hyperlink (web links only), or a URL or
  * path in the text, also one wrapped over several rows. */
 export function linkAtCell(frame: Frame, term: Terminal | undefined, col: number, row: number): PaneLink | undefined {
+  const totalRows = activeRows(frame);
+  if (row < 0 || row >= totalRows) return;
   const r = frame.lines[row];
   if (!r || col < 0 || col >= r.codes.length) return;
   if (r.link[col]) {
@@ -53,7 +56,6 @@ export function linkAtCell(frame: Frame, term: Terminal | undefined, col: number
         if (!up) break;
         cells.unshift(up);
       }
-      const totalRows = frame.lines.length;
       for (let y = row + 1; y < totalRows; y++) {
         const prevEnd = rowLinkEnd(frame.lines[y - 1]);
         if (prevEnd <= 0 || cells[cells.length - 1].to < prevEnd) break;
@@ -65,7 +67,7 @@ export function linkAtCell(frame: Frame, term: Terminal | undefined, col: number
     }
   }
   const rowText = (y: number) => rowCols(frame.lines[y]);
-  for (const l of linksAround(row, 0, frame.lines.length, rowText))
+  for (const l of linksAround(row, 0, totalRows, rowText))
     if (l.cells.some((c) => c.y === row && col >= c.from && col < c.to)) return { cells: l.cells, link: { kind: l.kind, text: l.text } };
 }
 
@@ -237,7 +239,7 @@ export class PaneHoverMathController {
     const frame = this.h.getFrame();
     const c = this.h.cellAt(clientX, clientY);
     this.lastMathCell = { col: c.col, row: c.row };
-    const totalRows = frame.lines.length;
+    const totalRows = activeRows(frame);
     if (c.row < 0 || c.row >= totalRows) return this.leaveMath();
     const found = mathAt(c.col, c.row, 0, totalRows, (y) => rowCols(frame.lines[y]));
     const next = found && { cells: found.cells, tex: found.tex, display: found.display };

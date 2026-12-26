@@ -58,7 +58,8 @@ interface FakeGLRecord {
   texturesDeleted: number;
   fbosCreated: number;
   fbosDeleted: number;
-  texSubUploads: Array<{ tex: unknown; x: number; y: number; w: number; h: number }>;
+  pixelStore: Record<number, unknown>;
+  texSubUploads: Array<{ tex: unknown; x: number; y: number; w: number; h: number; src: unknown }>;
   bufferSubUploads: Array<{ byteLength: number }>;
   compositeDraws: Array<{
     viewport: [number, number, number, number];
@@ -89,6 +90,7 @@ function makeFakeGL(contextOptions: unknown): FakeGLRecord {
     texturesDeleted: 0,
     fbosCreated: 0,
     fbosDeleted: 0,
+    pixelStore: {},
     texSubUploads: [],
     bufferSubUploads: [],
     compositeDraws: [],
@@ -118,7 +120,12 @@ function makeFakeGL(contextOptions: unknown): FakeGLRecord {
     RGBA: 0x1908,
     RGBA8: 0x8058,
     FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
     COLOR_ATTACHMENT0: 0x8ce0,
+    UNPACK_ROW_LENGTH: 0x0cf2,
+    UNPACK_SKIP_ROWS: 0x0cf3,
+    UNPACK_SKIP_PIXELS: 0x0cf4,
     UNPACK_ALIGNMENT: 0x0cf5,
     UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
     SCISSOR_TEST: 0x0c11,
@@ -157,10 +164,12 @@ function makeFakeGL(contextOptions: unknown): FakeGLRecord {
     },
     activeTexture: () => {},
     texParameteri: () => {},
-    pixelStorei: () => {},
+    pixelStorei: (pname: number, param: unknown) => {
+      rec.pixelStore[pname] = param;
+    },
     texImage2D: () => {},
-    texSubImage2D: (_t: number, _l: number, x: number, y: number, w: number, h: number) => {
-      rec.texSubUploads.push({ tex: rec.boundTex, x, y, w, h });
+    texSubImage2D: (_t: number, _l: number, x: number, y: number, w: number, h: number, _f: number, _ty: number, src?: unknown) => {
+      rec.texSubUploads.push({ tex: rec.boundTex, x, y, w, h, src });
     },
     createFramebuffer: () => {
       rec.fbosCreated++;
@@ -429,17 +438,25 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     expect(rA.host.atlas.partitionCount).toBe(2);
     expect(rA.host.atlas.generation).toBe(genBefore);
 
-    // Atlas uploads only newly added sub-rectangles (never the entire 1024x1024 atlas).
+    // Atlas uploads only newly added sub-rectangles directly from the 2D canvas
+    // (never the entire 1024x1024 atlas, 0 getImageData calls, and UNPACK_* reset to 0).
     const atlasSubBefore = glRec.texSubUploads.filter((u) => u.tex === rA.host.atlasTex).length;
+    const getImgSpy = vi.spyOn(rA.host.atlas.ctx, 'getImageData');
     tB.writeText('Z');
     tB.update(fB);
     rB.render(fB, LOOK, OV);
+    expect(getImgSpy).not.toHaveBeenCalled();
+    getImgSpy.mockRestore();
     const newAtlasSubs = glRec.texSubUploads.filter((u) => u.tex === rA.host.atlasTex).slice(atlasSubBefore);
     expect(newAtlasSubs.length).toBeGreaterThan(0);
     for (const sub of newAtlasSubs) {
       expect(sub.w).toBeLessThan(rA.host.atlas.size);
       expect(sub.h).toBe(METRICS_B.ch);
+      expect(sub.src).toBe(rA.host.atlas.canvas);
     }
+    expect(glRec.pixelStore[0x0cf2 /* UNPACK_ROW_LENGTH */]).toBe(0);
+    expect(glRec.pixelStore[0x0cf3 /* UNPACK_SKIP_ROWS */]).toBe(0);
+    expect(glRec.pixelStore[0x0cf4 /* UNPACK_SKIP_PIXELS */]).toBe(0);
 
     tA.dispose();
     tB.dispose();

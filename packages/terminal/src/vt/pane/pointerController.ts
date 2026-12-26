@@ -9,6 +9,7 @@ import { forgetProgramClipboard, programClipboard, programClipboardCopied, userI
 import { openVtLink, vtHost } from '../host';
 import { isMac, modsOf, mouseButton, wheelLines } from '../input';
 import type { Frame, Terminal } from '../terminal';
+import { activeRows } from '../terminal/types';
 import type { PaneHoverMathController } from './hoverMath';
 import { cellAtClient, clampCellCoord, overOverlay, type PaneOptions } from './types';
 
@@ -111,7 +112,7 @@ export class PanePointerController {
   }
 
   private clampCell(c: { col: number; row: number }) {
-    return clampCellCoord(c, this.h.getTerm(), this.h.getFrame().lines.length);
+    return clampCellCoord(c, this.h.getTerm(), activeRows(this.h.getFrame()));
   }
 
   /** The program gets the mouse (it asked, Shift not held, not read-only). */

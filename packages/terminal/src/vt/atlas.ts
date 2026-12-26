@@ -505,6 +505,8 @@ export class MetricPartition {
   readonly packedIds = new Map<number, number>();
   /** Numeric glyph IDs for multi-codepoint grapheme clusters. */
   readonly graphemeIds = new Map<string, number>();
+  /** Shelf bands `[y, y + h)` owned by this partition in the SharedAtlas canvas. */
+  readonly shelves: Array<{ y: number; h: number }> = [];
   shelfX = 0;
   shelfY = -1;
   /** Active slot renderers retaining this metric partition (pruned on release to 0). */
@@ -519,26 +521,33 @@ export class MetricPartition {
     this.asciiIds.fill(0);
     this.packedIds.clear();
     this.graphemeIds.clear();
+    this.shelves.length = 0;
     this.shelfX = 0;
     this.shelfY = -1;
   }
 }
+
+const INITIAL_SLOT_CAP = 1024;
 
 /** Window-shared, metric-partitioned glyph atlas with numeric glyph IDs and
  * tight sub-rectangle dirty tracking for WebGL2 texSubImage2D uploads. */
 export class SharedAtlas {
   readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   readonly ctx: Ctx2D;
+  private readonly initialSize: number;
   private readonly partitions = new Map<string, MetricPartition>();
+  /** Sorted, non-overlapping, coalesced free shelf bands below `nextShelfY`. */
+  private readonly freeShelves: Array<{ y: number; h: number }> = [];
+  private freeHeight = 0;
   private nextShelfY = 0;
   /** Number of allocated glyph IDs (valid IDs are 1..slotCount). */
   slotCount = 0;
-  private slotCap = 1024;
-  slotX = new Uint16Array(1024);
-  slotY = new Uint16Array(1024);
-  slotW = new Uint16Array(1024);
-  slotH = new Uint16Array(1024);
-  slotColored = new Uint8Array(1024);
+  private slotCap = INITIAL_SLOT_CAP;
+  slotX = new Uint16Array(INITIAL_SLOT_CAP);
+  slotY = new Uint16Array(INITIAL_SLOT_CAP);
+  slotW = new Uint16Array(INITIAL_SLOT_CAP);
+  slotH = new Uint16Array(INITIAL_SLOT_CAP);
+  slotColored = new Uint8Array(INITIAL_SLOT_CAP);
   /** Newly rasterized sub-rectangles packed as [x, y, w, h, ...] for texSubImage2D. */
   dirtyRects = new Int32Array(64 * 4);
   dirtyCount = 0;
@@ -546,6 +555,7 @@ export class SharedAtlas {
   generation = 0;
 
   constructor(size = 1024, doc?: Document) {
+    this.initialSize = size;
     this.canvas =
       typeof OffscreenCanvas !== 'undefined'
         ? new OffscreenCanvas(size, size)
@@ -585,25 +595,88 @@ export class SharedAtlas {
     return p;
   }
 
-  /** Releases a previously acquired partition and prunes it once no slot uses it. */
+  /** Releases a previously acquired partition and reclaims its shelves once no slot uses it. */
   releasePartition(p: MetricPartition): void {
     if (p.refCount > 0) p.refCount--;
     if (p.refCount === 0 && this.partitions.get(p.key) === p) {
       this.partitions.delete(p.key);
+      const released = p.shelves.slice();
       p.clear();
       if (this.partitions.size === 0) {
-        this.nextShelfY = 0;
-        this.slotCount = 0;
-        this.dirtyCount = 0;
-        this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+        this.shrinkToInitial();
+      } else if (released.length > 0) {
+        this.reclaimShelves(released);
       }
     }
+  }
+
+  /** Resets the atlas back to `initialSize` and initial typed-array capacities when idle. */
+  private shrinkToInitial() {
+    const init = this.initialSize;
+    if (this.canvas.width !== init || this.canvas.height !== init) {
+      this.canvas.width = init;
+      this.canvas.height = init;
+    }
+    if (this.slotCap > INITIAL_SLOT_CAP) {
+      this.slotCap = INITIAL_SLOT_CAP;
+      this.slotX = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotY = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotW = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotH = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotColored = new Uint8Array(INITIAL_SLOT_CAP);
+    }
+    if (this.dirtyRects.length > 64 * 4) {
+      this.dirtyRects = new Int32Array(64 * 4);
+    }
+    this.nextShelfY = 0;
+    this.freeShelves.length = 0;
+    this.freeHeight = 0;
+    this.slotCount = 0;
+    this.dirtyCount = 0;
+    this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.generation++;
+  }
+
+  /** Inserts released shelf bands into `freeShelves`, coalesces adjacent bands,
+   * and lowers `nextShelfY` for any tail bands touching the high-water mark. */
+  private reclaimShelves(released: Array<{ y: number; h: number }>) {
+    for (let i = 0; i < released.length; i++) {
+      const b = released[i];
+      if (b.h > 0) this.freeShelves.push({ y: b.y, h: b.h });
+    }
+    if (this.freeShelves.length === 0) return;
+    this.freeShelves.sort((a, b) => a.y - b.y);
+    let write = 0;
+    for (let i = 1; i < this.freeShelves.length; i++) {
+      const cur = this.freeShelves[write];
+      const next = this.freeShelves[i];
+      if (cur.y + cur.h >= next.y) {
+        cur.h = Math.max(cur.y + cur.h, next.y + next.h) - cur.y;
+      } else {
+        this.freeShelves[++write] = next;
+      }
+    }
+    this.freeShelves.length = write + 1;
+    while (this.freeShelves.length > 0) {
+      const last = this.freeShelves[this.freeShelves.length - 1];
+      if (last.y + last.h >= this.nextShelfY) {
+        this.nextShelfY = Math.min(this.nextShelfY, last.y);
+        this.freeShelves.pop();
+      } else {
+        break;
+      }
+    }
+    let totalFree = 0;
+    for (let i = 0; i < this.freeShelves.length; i++) totalFree += this.freeShelves[i].h;
+    this.freeHeight = totalFree;
   }
 
   /** Clears all cached glyphs across every partition and bumps generation. */
   reset() {
     for (const p of this.partitions.values()) p.clear();
     this.nextShelfY = 0;
+    this.freeShelves.length = 0;
+    this.freeHeight = 0;
     this.slotCount = 0;
     this.dirtyCount = 0;
     this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -665,25 +738,59 @@ export class SharedAtlas {
     this.slotCap = cap;
   }
 
-  /** Allocates space on partition `p`'s shelf; grows or resets the atlas if full. */
+  /** Allocates space on partition `p`'s shelf; reuses free shelf bands (best-fit),
+   * compacts in place when fragmented, or grows/resets the atlas if full. */
   private allocBox(p: MetricPartition, w: number, h: number): number {
     const cw = this.canvas.width;
     const ch = this.canvas.height;
     const clampedW = Math.min(w, cw);
     const clampedH = Math.min(h, ch);
     if (p.shelfY < 0 || p.shelfX + clampedW > cw) {
-      if (this.nextShelfY + clampedH > ch) {
-        if (cw < 4096) {
-          const next = cw * 2;
-          this.canvas.width = next;
-          this.canvas.height = next;
+      let bestIdx = -1;
+      let bestH = Infinity;
+      for (let i = 0; i < this.freeShelves.length; i++) {
+        const b = this.freeShelves[i];
+        if (b.h >= clampedH && b.h < bestH) {
+          bestH = b.h;
+          bestIdx = i;
+          if (b.h === clampedH) break;
         }
-        this.reset();
+      }
+      if (bestIdx >= 0) {
+        const band = this.freeShelves[bestIdx];
+        const y = band.y;
+        if (band.h === clampedH) {
+          this.freeShelves.splice(bestIdx, 1);
+        } else {
+          band.y += clampedH;
+          band.h -= clampedH;
+        }
+        this.freeHeight -= clampedH;
+        // Clear reused shelf pixels so old glyphs from released partitions never bleed.
+        this.ctx?.clearRect(0, y, cw, clampedH);
+        p.shelfY = y;
+        p.shelfX = 0;
+        p.shelves.push({ y, h: clampedH });
+      } else if (this.nextShelfY + clampedH <= ch) {
+        const y = this.nextShelfY;
+        this.nextShelfY += clampedH;
+        p.shelfY = y;
+        p.shelfX = 0;
+        p.shelves.push({ y, h: clampedH });
+      } else {
+        if (this.freeHeight >= ch * 0.25) {
+          // Compact live partitions at the current size instead of growing the GPU texture.
+          this.reset();
+        } else {
+          if (cw < 4096) {
+            const next = cw * 2;
+            this.canvas.width = next;
+            this.canvas.height = next;
+          }
+          this.reset();
+        }
         return this.allocBox(p, w, h);
       }
-      p.shelfY = this.nextShelfY;
-      this.nextShelfY += clampedH;
-      p.shelfX = 0;
     }
     const x = p.shelfX;
     const y = p.shelfY;
