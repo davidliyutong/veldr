@@ -87,7 +87,7 @@ import {
   type Tone,
 } from '@workspace/ui';
 import { FileOpenerService, serviceRegistry } from '@host/services';
-import { APP_NAME } from '@workspace/client-core/brand';
+import { APP_NAME, PTY_HOLDER_BIN } from '@workspace/client-core/brand';
 import { errorText, type Metrics, type ProcessInfo, type RemovableVolume, type SignalName, type VolumeAction } from './api';
 import {
   branchPids,
@@ -137,7 +137,7 @@ const LEVEL_TONE: Record<ReturnType<typeof metricLevel>, Tone> = { ok: 'neutral'
  * terminals' holders, chat host): ending it ends terminals and agents too. */
 export function ownProcess(proc: Pick<ProcessInfo, 'name' | 'command'>): boolean {
   const text = `${proc.name} ${proc.command ?? ''}`;
-  return text.includes(APP_NAME) || /\bpty-holder\b/.test(text) || /\btermcore\b/.test(text) || /\bherdr-core\b/.test(text);
+  return text.includes(APP_NAME) || text.includes(PTY_HOLDER_BIN) || /\btermcore\b/.test(text) || /\bherdr-core\b/.test(text);
 }
 
 /** How many processes a question names before "and N more". */

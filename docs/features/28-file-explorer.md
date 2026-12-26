@@ -12,7 +12,7 @@ Refreshing a directory supersedes its previous listing, even at the same root. C
 
 Disk changes invalidate every view of the path. A [watch](06-quick-look-and-files.md#files-that-change) expires when either its subscriber or its provider leaves. Poll where watches are unavailable, including on some network mounts. Keep a shared poll alive until its last path leaves. A push, a newer poll or a disconnect invalidates older observations. A delayed deletion notice from the previous connection cannot prove a file is gone.
 
-Filename filtering follows the visible tree, including files ignored by Git. Settings, the tree and the node must agree on basename patterns and count Unicode code points. The project walker skips metadata only [statistics](54-project-statistics.md) needs. Recursive queries have budgets because a mount can stop responding. Count directory sizes on demand and stay on that file system to avoid a walk on every listing.
+Filename search respects Git ignore rules by default. Including ignored files leaves the tree’s hidden-file and exclusion settings intact. Settings, the tree and the node must agree on basename patterns and count Unicode code points. The project walker skips metadata only [statistics](54-project-statistics.md) needs. Recursive queries have budgets because a mount can stop responding. Count directory sizes on demand and stay on that file system to avoid a walk on every listing.
 
 ## Moving and copying
 

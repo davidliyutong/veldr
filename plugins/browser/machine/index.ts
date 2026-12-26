@@ -7,7 +7,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { execa } from '../../../backend/shared/vendor/execa.ts';
-import { SLUG } from '../../../backend/shared/lib/brand.ts';
+import { PTY_HOLDER_BIN, SLUG } from '../../../backend/shared/lib/brand.ts';
 import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { closeStream } from '../../../backend/shared/proto/yamux.ts';
@@ -52,7 +52,7 @@ const SKIP_PROCESS_NAMES: ReadonlySet<string> = new Set([
   'qwen',
   'agy',
   'antigravity',
-  'pty-holder',
+  PTY_HOLDER_BIN,
   'termcore',
   SLUG,
 ]);

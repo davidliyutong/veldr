@@ -18,7 +18,7 @@ import {
 import { connect } from 'node:net';
 import { join, posix } from 'node:path';
 import { dirsFor, dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
-import { env as brandEnv } from '#shared/lib/brand.ts';
+import { env as brandEnv, PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import {
   CHAT_HOST_NAME,
@@ -669,10 +669,10 @@ if (process.platform !== 'win32')
       let finalCore: InternalCore | undefined;
       try {
         // --- Generation 2 -> Generation 3 takeover ---
-        // Install a distinct pre-existing v1 pty-holder executable at <hostDir>/pty-holder
+        // Install a distinct pre-existing v1 pty-holder executable at <hostDir>/<holder>
         // plus a running v1 holder, an offline .exit record, and a v1 termcore-<hostid>.db
         // (with NO termcore.meta, as left after old TS InternalCoreServer detached).
-        const installedHolder = join(dirs.host, 'pty-holder');
+        const installedHolder = join(dirs.host, PTY_HOLDER_BIN);
         const holderBytes = readFileSync(holderBin);
         writeFileSync(installedHolder, `#!/bin/sh\nexec '${holderBin}' "$@"\n`, { mode: 0o700 });
         const oldHolderIno = statSync(installedHolder).ino;
@@ -737,7 +737,7 @@ if (process.platform !== 'win32')
         st.close();
 
         // Packaged Gen-3 node carries updated pty-holder & termcore bytes; ensure atomic rename
-        // genuinely replaces <hostDir>/pty-holder with a new inode (preserving macOS FDA path
+        // genuinely replaces <hostDir>/<holder> with a new inode (preserving macOS FDA path
         // while the live Gen-2 holder keeps running) and Zig termcore adopts both t1 & t2.exit.
         const coreBytes = readFileSync(coreBin);
         const gen3NodeA = new TerminalCore('it', dirs, {

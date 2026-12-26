@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SLUG } from '../../backend/shared/lib/brand';
+import { PTY_HOLDER_BIN, SLUG } from '../../backend/shared/lib/brand';
 import { bundleOf, FULL_DISK_ACCESS_URL, privacyActions, reopenCommand, terminalCoreExecutable, type PrivacyOptions } from './privacy';
 
 const exe = `/Users/u/.${SLUG}-desktop/hosts/mac-1/hc/herdr-core`;
-const holder = `/Users/u/.${SLUG}-desktop/hosts/mac-1/pty-holder`;
+const holder = `/Users/u/.${SLUG}-desktop/hosts/mac-1/${PTY_HOLDER_BIN}`;
 const app = `/Applications/${SLUG}.app`;
 
 /** The privacy actions of a platform, with every effect recorded. */
@@ -56,7 +56,7 @@ test(
       [`/Users/u/.${SLUG}/hosts/mac-1/hc/herdr-core`]: 3,
       // Both programs installed: the kind decides, not which changed last.
       [`/Users/u/.${SLUG}-pty/hosts/mac-1/hc/herdr-core`]: 9,
-      [`/Users/u/.${SLUG}-pty/hosts/mac-1/pty-holder`]: 5,
+      [`/Users/u/.${SLUG}-pty/hosts/mac-1/${PTY_HOLDER_BIN}`]: 5,
     };
     const fs = {
       readdirSync: (dir: string) => {
@@ -76,7 +76,7 @@ test(
     assert.equal(terminalCoreExecutable('/Users/u', 'desktop', 'herdr-core', fs), exe);
     assert.equal(terminalCoreExecutable('/Users/u', '', 'herdr-core', fs), `/Users/u/.${SLUG}/hosts/mac-1/hc/herdr-core`);
     assert.equal(terminalCoreExecutable('/Users/u', 'fda', 'herdr-core', fs), '');
-    assert.equal(terminalCoreExecutable('/Users/u', 'pty', 'internal', fs), `/Users/u/.${SLUG}-pty/hosts/mac-1/pty-holder`);
+    assert.equal(terminalCoreExecutable('/Users/u', 'pty', 'internal', fs), `/Users/u/.${SLUG}-pty/hosts/mac-1/${PTY_HOLDER_BIN}`);
     assert.equal(terminalCoreExecutable('/Users/u', 'pty', 'herdr-core', fs), `/Users/u/.${SLUG}-pty/hosts/mac-1/hc/herdr-core`);
     assert.equal(terminalCoreExecutable('/Users/u', 'desktop', 'internal', fs), '');
     const { a, done } = actions();

@@ -271,6 +271,7 @@ describe('file tree rows', () => {
     hidden: false,
     filter: '',
     filterRegex: false,
+    noIgnore: false,
     expanded: {},
     dirs: {},
     mtimes: {},
@@ -588,6 +589,7 @@ describe('FilesPanel', () => {
       hidden: false,
       filter: '',
       filterRegex: false,
+      noIgnore: false,
       filterSearch: undefined,
       expanded: {},
       dirs: {},
@@ -1596,6 +1598,12 @@ describe('FilesPanel', () => {
     await advance(FILTER_SEARCH_MS);
     expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/lib/nested', '/home/u/src/lib/nested/DeepTarget42.ts']);
     expect(row('/home/u/src/lib/nested/DeepTarget42.ts').querySelector('mark')?.textContent).toBe('DeepTarget');
+
+    const include = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('files.noIgnore')}"]`)!;
+    await act(async () => include.click());
+    expect(calls.at(-1)?.url).toContain('noIgnore=1');
+    await act(async () => include.click());
+    expect(calls.at(-1)?.url).not.toContain('noIgnore=1');
 
     // Toggle regex mode via the button inside the filter field.
     const rxBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('files.regex')}"]`)!;

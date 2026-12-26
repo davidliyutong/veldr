@@ -359,16 +359,13 @@ describe('the panel', () => {
     return (useMenu.getState().menu?.entries ?? []).filter(isItem);
   };
 
-  it('toggles noIgnore from its "⋯", bypasses cache, re-runs immediately and updates engine status', async () => {
+  it('toggles noIgnore from the search field, bypasses cache, re-runs immediately and updates engine status', async () => {
     setSearch({ query: 'needle' });
     await ui.renderAsync(inPanel(SearchPanel));
     await act(async () => settle());
     expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
-    // No longer a toggle in the query's field.
-    expect(ui.host.querySelector(`button[aria-label="${t('search.noIgnore')}"]`)).toBeNull();
-    const item = (await moreItems()).find((i) => i.label === t('search.noIgnore'))!;
-    expect(item).toBeDefined();
-    await act(async () => item.run!());
+    const button = ui.host.querySelector<HTMLButtonElement>(`button[aria-label="${t('search.noIgnore')}"]`)!;
+    await act(async () => button.click());
     await act(async () => settle());
     expect(useSearch.getState().noIgnore).toBe(true);
     expect(requests.map((r) => r.p)).toEqual([
@@ -382,7 +379,12 @@ describe('the panel', () => {
     await ui.renderAsync(inPanel(SearchPanel));
     const field = ui.host.querySelector<HTMLElement>('.search-field')!;
     const toggles = [...field.querySelectorAll<HTMLButtonElement>('button')];
-    expect(toggles.map((b) => b.getAttribute('aria-label'))).toEqual([t('search.matchCase'), t('search.wholeWord'), t('search.regex')]);
+    expect(toggles.map((b) => b.getAttribute('aria-label'))).toEqual([
+      t('search.matchCase'),
+      t('search.wholeWord'),
+      t('search.regex'),
+      t('search.noIgnore'),
+    ]);
     expect(toggles.every((b) => b.classList.contains('ui-icon-button') && !b.hasAttribute('title'))).toBe(true);
     expect(tooltipText(toggles[2])).toBe(t('search.regex'));
     await act(async () => toggles[2].click());

@@ -16,7 +16,7 @@ export const en = {
   'search.matchCase': 'Match Case',
   'search.wholeWord': 'Match Whole Word',
   'search.regex': 'Use Regular Expression',
-  'search.noIgnore': 'Include .gitignore ignored files',
+  'search.noIgnore': 'Include files ignored by .gitignore',
   'search.details': 'Toggle Search Details',
   'search.include': 'files to include',
   'search.exclude': 'files to exclude',

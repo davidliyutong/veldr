@@ -16,7 +16,20 @@ import { isHtmlElement, useWindow } from '@workspace/ui/window';
 
 import { setClipboard, useFileClipboard } from './clipboard';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronsDownUp, Download, Eye, EyeOff, FileText, FolderPlus, FolderSync, Info, RefreshCw, Regex, Trash2 } from 'lucide-react';
+import {
+  ChevronsDownUp,
+  Download,
+  Eye,
+  EyeOff,
+  FilterX,
+  FileText,
+  FolderPlus,
+  FolderSync,
+  Info,
+  RefreshCw,
+  Regex,
+  Trash2,
+} from 'lucide-react';
 
 import { useTerms } from '@host/terminals';
 import { PanelInstance, recentDirectory, useWorkbenchTarget } from '@host/panelScope';
@@ -32,7 +45,16 @@ import { isDeleteKey, isRenameKey, isToggleKey } from '@host/rowKeys';
 import { useSize } from '@host/sizes';
 import { revealTop, useScrollView, visibleRange } from '@workspace/ui/windowed';
 import { TreeRow, TreeRowHints } from '@host/treeRow';
-import { TypeAhead, clickAdds, clickSelection, navigationKey, selectBand, stepId, type Selection } from '@workspace/ui/selection';
+import {
+  FoldClicks,
+  TypeAhead,
+  clickAdds,
+  clickSelection,
+  navigationKey,
+  selectBand,
+  stepId,
+  type Selection,
+} from '@workspace/ui/selection';
 import { Marquee, useMarquee } from '@workspace/ui/useMarquee';
 import { FileIcon } from '@workspace/session-views/fileIcons';
 import { PathBar, pathEditKey } from '@host/pathBar';
@@ -77,6 +99,7 @@ import {
   setExpanded,
   setFilter,
   setFilterRegex,
+  setNoIgnore,
   setFollow,
   setHidden,
   setLastAutoRevealed,
@@ -226,6 +249,7 @@ export function FilesPanel() {
     if (useUsedExplorer.getState().id !== instance) useUsedExplorer.setState({ id: instance });
   };
   const decorationVersion = useDecorationVersion((d) => d.v);
+  const [folderClicks] = useState(() => new FoldClicks());
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
   // Rows are --h-row high, which scales with the UI font size.
@@ -318,7 +342,7 @@ export function FilesPanel() {
 
   const rows = useMemo(
     () => treeRows(s),
-    [s.m, s.root, s.dirs, s.expanded, s.hidden, s.filter, s.filterRegex, s.filterSearch, s.edit, s.exclude, s.sort],
+    [s.m, s.root, s.dirs, s.expanded, s.hidden, s.filter, s.filterRegex, s.noIgnore, s.filterSearch, s.edit, s.exclude, s.sort],
   );
   const compiledFilter = useMemo(() => compileFilter(s.filter, s.filterRegex), [s.filter, s.filterRegex]);
   const kinds = useMemo(() => new Map(rows.map((r) => [r.path, r.dir])), [rows]);
@@ -733,7 +757,8 @@ export function FilesPanel() {
       if (how !== 'only') return select(row.path, how === 'range' && clickAdds(ev) ? 'addRange' : how, rows);
       select(row.path);
       if (row.dir) {
-        if (ev.detail < 2) setExpanded(row.path, !row.expanded);
+        if (folderClicks.double(row.path, ev)) goTo(row.path);
+        else setExpanded(row.path, !row.expanded);
       }
       // A click shows the file in the preview editor; a double click keeps it
       // open (onDoubleClick), in the same pane.
@@ -843,8 +868,7 @@ export function FilesPanel() {
         onClick={(ev) => onRowClick(ev, row)}
         onDoubleClick={(ev) => {
           if (mode.on || clickSelection(ev) !== 'only') return;
-          if (row.dir) goTo(row.path);
-          else void openPath(m, row.path, false);
+          if (!row.dir) void openPath(m, row.path, false);
         }}
         onContextMenu={(ev) =>
           T(() => {
@@ -976,6 +1000,7 @@ export function FilesPanel() {
           }
         />
         <IconButton icon={Regex} label={t('files.regex')} pressed={s.filterRegex} onPress={() => T(() => setFilterRegex(!s.filterRegex))} />
+        <IconButton icon={FilterX} label={t('files.noIgnore')} pressed={s.noIgnore} onPress={() => T(() => setNoIgnore(!s.noIgnore))} />
       </div>
       <div
         ref={setTreeEl}

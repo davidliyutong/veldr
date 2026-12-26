@@ -12,6 +12,7 @@ import { waitFor } from '../../../e2e/harness/wait';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PTY_HOLDER_BIN } from '../../../backend/shared/lib/brand.ts';
 import { paths } from '../../../e2e/harness/paths';
 
 /** The SSH machine of the hub, once its state is `status`. */
@@ -57,7 +58,7 @@ async function pidOf(sshd: SSHMachine, re: RegExp): Promise<string[]> {
 /** A terminal of the node's own terminal core, the default: its pty-holder;
  * not the chat host's, the product's own hidden terminal, which the page
  * starts whenever the machine is ready. */
-const HOLDER = /\/pty-holder (?!.*(?:\schat-host\s|\/chat-host\.mjs\s)).*--sock /;
+const HOLDER = new RegExp(String.raw`/${PTY_HOLDER_BIN} (?!.*(?:\schat-host\s|/chat-host\.mjs\s)).*--sock `);
 
 test('an SSH machine added from the sidebar runs terminals and shows its files', async ({ app, instance, sshd }) => {
   // The sidebar head's Add Machine opens its dialog, which offers the alias
@@ -331,11 +332,12 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   // terminals, the chat host and the agents it ran; the hub stopped, its
   // `node dial` on the machine ends with the ssh session, and the node
   // without a client after NodeIdle (15 s).
-  const mine = /pty-holder|termcore|herdr-core|chat-host|kimi|node --instance|node dial/;
+  const terminals = new RegExp(`${PTY_HOLDER_BIN}|termcore|herdr-core|chat-host|kimi`);
+  const mine = new RegExp(`${terminals.source}|node --instance|node dial`);
   expect(await pidOf(sshd, /node dial/)).toHaveLength(1);
   expect(await pidOf(sshd, /node --instance/)).toHaveLength(1);
   await instance.api('POST', `/api/m/${id}/hc/stop`);
-  await waitFor(async () => (await pidOf(sshd, /pty-holder|termcore|herdr-core|chat-host|kimi/)).length === 0, {
+  await waitFor(async () => (await pidOf(sshd, terminals)).length === 0, {
     what: 'the terminal core, the chat host and the agent to end on the machine',
     timeout: 45_000,
   });

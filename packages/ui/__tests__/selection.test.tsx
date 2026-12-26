@@ -25,6 +25,7 @@ import {
   type ListSelection,
 } from '@workspace/ui';
 import {
+  FoldClicks,
   clearKeepCursor,
   clickAdds,
   prune,
@@ -45,6 +46,17 @@ const click = (el: Element, init: MouseEventInit = {}) =>
   act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init })));
 const key = (el: Element, k: string, init: KeyboardEventInit = {}) =>
   act(async () => void el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init })));
+
+it('only treats a fast second click on the same folding row as a double click', () => {
+  const clicks = new FoldClicks();
+  const pair = (delay: number, next = 'a') => {
+    expect(clicks.double('a', { detail: 1, timeStamp: 100 })).toBe(false);
+    return clicks.double(next, { detail: 2, timeStamp: 100 + delay });
+  };
+  expect(pair(150)).toBe(true);
+  expect(pair(320)).toBe(false);
+  expect(pair(150, 'b')).toBe(false);
+});
 
 describe('the reducer', () => {
   const ids = ['a', 'b', 'c', 'd', 'e'];

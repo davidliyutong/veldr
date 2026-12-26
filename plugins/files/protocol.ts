@@ -173,6 +173,7 @@ export const filesProtocol = defineProtocol('files', {
       limit: z.number().int().min(1).max(MAX_FIND_LIMIT).optional(),
       match: z.enum(['fuzzy', 'name']).optional(),
       regex: z.boolean().optional(),
+      noIgnore: z.boolean().optional(),
       hidden: z.boolean().optional(),
       exclude: z.array(z.string().max(MAX_PATTERN)).max(MAX_PATTERNS).optional(),
     }),

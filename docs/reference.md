@@ -683,7 +683,7 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | --- | --- |
 | `POST /api/m/{id}/p/files/stat` | The state of paths with an optional file stamp for change detection ([28](features/28-file-explorer.md)). |
 | `POST /api/m/{id}/p/files/usage` | What paths hold: counts and sizes. |
-| `GET /api/m/{id}/p/files/find` | Files and folders below a directory, by name. |
+| `GET /api/m/{id}/p/files/find` | Files and folders below a directory. For `match=name`, `noIgnore=1` bypasses `.gitignore` while retaining hidden-file and exclusion filters. |
 | `POST /api/m/{id}/p/files/{action}` | `mkdir`, `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `untrash`, `remove`. |
 | `POST /api/m/{id}/p/files/write` | Saves a file against its size, modification time and optional `sha256` of the loaded bytes. A paired desktop requires `save.preconditions` to send a digest. A node unable to verify a supplied digest returns `outdated` through the hub. |
 | `POST /api/m/{id}/p/files/upload` | Uploads a file (optional resumable `uploadId`, `offset`, `totalBytes`, `sourceFingerprint` query params or `X-Upload-*` headers). |

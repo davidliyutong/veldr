@@ -5,7 +5,7 @@
 // `hc` Generation 1 on `<run>/hc.sock` over one detached `pty-holder` per
 // terminal. Both executables are carried by compiled builds (`termcore.gz` and
 // `pty-holder.gz`, backend/scripts/build.ts), installed at fixed per-host paths
-// `<hostDir>/termcore` and `<hostDir>/pty-holder` via atomic rename so running
+// `<hostDir>/termcore` and `<hostDir>/<holder>` via atomic rename so running
 // holders keep their inode and macOS Full Disk Access path. `<run>/termcore.lock`
 // (flock, handed off atomically to `termcore` via `--lock-fd`) keeps one daemon
 // per instance and host across 3-generation takeovers and rollbacks.
@@ -21,7 +21,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { lstat, readdir, readFile, stat } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
-import { env as brandEnv, ENV_PREFIX } from '#shared/lib/brand.ts';
+import { env as brandEnv, ENV_PREFIX, PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
@@ -37,7 +37,6 @@ import { tryLock } from '../sys/fs.ts';
 import { peerCred, socketFd, startToken } from '../sys/proc.ts';
 import { termcoreDbPath } from './store.ts';
 
-export const PTY_HOLDER_BIN = 'pty-holder';
 export const TERMCORE_BIN = 'termcore';
 /** Finished terminals' records are kept this long by termcore. */
 export const FINISHED_RETENTION_MS = 24 * 60 * 60_000;

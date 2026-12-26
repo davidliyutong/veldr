@@ -13,7 +13,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CaseSensitive,
-  Check,
+  FilterX,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
@@ -190,12 +190,6 @@ export function SearchPanel() {
       disabled: !!noResults,
       disabledReason: noResults,
       run: () => result && void copyWithFeedback(allResultsText(result)),
-    },
-    'sep',
-    {
-      label: t('search.noIgnore'),
-      icon: s.noIgnore ? <Check /> : <EyeOff />,
-      run: () => setSearch({ noIgnore: !s.noIgnore }),
     },
     'sep',
     {
@@ -463,7 +457,7 @@ export function SearchPanel() {
 
   // The match options: toggles in the query's field, their names in their
   // tooltips.
-  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
+  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex' | 'noIgnore', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
     <IconButton icon={Icon} label={t(label)} pressed={s[key]} onPress={() => setSearch({ [key]: !s[key] })} />
   );
 
@@ -522,6 +516,7 @@ export function SearchPanel() {
           {toggle('caseSensitive', 'search.matchCase', CaseSensitive)}
           {toggle('wholeWord', 'search.wholeWord', WholeWord)}
           {toggle('regex', 'search.regex', Regex)}
+          {toggle('noIgnore', 'search.noIgnore', FilterX)}
         </div>
         <IconButton
           icon={ListFilter}

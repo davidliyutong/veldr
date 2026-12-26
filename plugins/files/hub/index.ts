@@ -258,6 +258,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
         throw new Fail('bad_request', 400, `${key} must be 1 or 0`);
       };
       const regex = parseFlag('regex');
+      const noIgnore = parseFlag('noIgnore');
       const hidden = parseFlag('hidden');
       let exclude: string[] | undefined;
       if (q.has('exclude')) {
@@ -276,6 +277,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
           ...(limit !== undefined ? { limit } : {}),
           ...(match !== undefined ? { match } : {}),
           ...(regex !== undefined ? { regex } : {}),
+          ...(noIgnore !== undefined ? { noIgnore } : {}),
           ...(hidden !== undefined ? { hidden } : {}),
           ...(exclude !== undefined ? { exclude } : {}),
         },

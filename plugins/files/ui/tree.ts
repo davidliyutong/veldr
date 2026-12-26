@@ -102,6 +102,7 @@ export interface TreeState {
   filter: string;
   /** Interpret filter as a case-insensitive regular expression. */
   filterRegex: boolean;
+  noIgnore: boolean;
   /** Whole-project recursive matches for the current filter, fetched from the machine. */
   filterSearch?: FilterSearch;
   /** Expanded directories, by path (also outside the root, so going back
@@ -146,6 +147,7 @@ const initialTree = (): TreeState => ({
   ...fromSettings(),
   filter: '',
   filterRegex: false,
+  noIgnore: false,
   expanded: {},
   dirs: {},
   mtimes: {},
@@ -433,9 +435,9 @@ export function filterHighlight(name: string, filter: string | CompiledFilter, r
 
 /** Stable cache key for whole-project recursive filter results. */
 export function filterSearchKey(
-  s: Pick<TreeState, 'root' | 'filter' | 'hidden' | 'exclude'> & Partial<Pick<TreeState, 'm' | 'filterRegex'>>,
+  s: Pick<TreeState, 'root' | 'filter' | 'hidden' | 'exclude'> & Partial<Pick<TreeState, 'm' | 'noIgnore' | 'filterRegex'>>,
 ): string {
-  return `${s.m ?? ''}\0${s.root ?? ''}\0${s.filterRegex ? '1' : '0'}\0${s.hidden ? '1' : '0'}\0${(s.exclude ?? []).join('\x1f')}\0${s.filter}`;
+  return `${s.m ?? ''}\0${s.root ?? ''}\0${s.noIgnore ? '1' : '0'}\0${s.filterRegex ? '1' : '0'}\0${s.hidden ? '1' : '0'}\0${(s.exclude ?? []).join('\x1f')}\0${s.filter}`;
 }
 
 /** The tree's rows: the root's entries and those of the expanded
@@ -445,7 +447,7 @@ export function filterSearchKey(
  * folders, keeping matching files/folders and auto-expanding their ancestors. */
 export function treeRows(
   s: Pick<TreeState, 'root' | 'dirs' | 'expanded' | 'hidden' | 'filter' | 'edit' | 'exclude' | 'sort'> &
-    Partial<Pick<TreeState, 'm' | 'filterRegex' | 'filterSearch'>>,
+    Partial<Pick<TreeState, 'm' | 'noIgnore' | 'filterRegex' | 'filterSearch'>>,
 ): Row[] {
   if (!s.root) return [];
   const root = s.root;
@@ -820,6 +822,7 @@ export function scheduleFilterSearch(debounced = true) {
             query: compiled.query,
             match: 'name',
             regex: s.filterRegex,
+            noIgnore: s.noIgnore,
             hidden: s.hidden,
             exclude: s.exclude,
             limit: FILTER_FIND_LIMIT,
@@ -1288,6 +1291,11 @@ export function setHidden(hidden: boolean) {
 export function setFilter(filter: string) {
   set({ filter });
   scheduleFilterSearch(true);
+}
+
+export function setNoIgnore(noIgnore: boolean) {
+  set({ noIgnore });
+  scheduleFilterSearch(false);
 }
 
 export function setFilterRegex(filterRegex: boolean) {

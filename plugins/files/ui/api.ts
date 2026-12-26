@@ -59,6 +59,7 @@ export interface FindParams {
   query: string;
   match?: 'fuzzy' | 'name';
   regex?: boolean;
+  noIgnore?: boolean;
   hidden?: boolean;
   exclude?: readonly string[];
   limit?: number;
@@ -183,6 +184,7 @@ export const filesApi = {
     if (p.query) q.set('query', p.query);
     if (p.match) q.set('match', p.match);
     if (p.regex) q.set('regex', '1');
+    if (p.noIgnore) q.set('noIgnore', '1');
     if (p.hidden !== undefined) q.set('hidden', p.hidden ? '1' : '0');
     if (p.limit !== undefined) q.set('limit', String(p.limit));
     if (p.exclude !== undefined) {

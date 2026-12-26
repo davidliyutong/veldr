@@ -5,6 +5,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createTLSServer } from 'node:tls';
+import { PTY_HOLDER_BIN } from '../../../../backend/shared/lib/brand.ts';
 import type { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { Op } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
@@ -580,6 +581,7 @@ describe('probe', () => {
     const semverPort = await makeTrap();
     const mcpNodePort = await makeTrap();
     const ownPidPort = await makeTrap();
+    const holderPort = await makeTrap();
     const normalHttpPort = (await rawServer((c) => {
       c.once('data', () => c.end('HTTP/1.1 200 OK\r\n\r\n'));
     }))!;
@@ -593,6 +595,7 @@ describe('probe', () => {
             { port: semverPort, process: '2.1.90', pid: 40003 },
             { port: mcpNodePort, process: 'node', pid: 40004 },
             { port: ownPidPort, process: 'bun', pid: 40005 },
+            { port: holderPort, process: PTY_HOLDER_BIN },
             { port: normalHttpPort, process: 'node', pid: 40006 },
           ],
           own: [40005],
@@ -611,7 +614,7 @@ describe('probe', () => {
     writeFileSync(join(r.home, '.claude', 'ide', `${ideLockPort}.lock`), JSON.stringify({ port: ideLockPort, pid: 99999 }));
 
     const { results } = await call(machineOf(r.session), browserProtocol, 'probe', {
-      ports: [ideLockPort, claudeBinPort, semverPort, mcpNodePort, ownPidPort, normalHttpPort],
+      ports: [ideLockPort, claudeBinPort, semverPort, mcpNodePort, ownPidPort, holderPort, normalHttpPort],
     });
     expect(results).toEqual([{ port: normalHttpPort, protocol: 'http' }]);
     expect([...dialed]).toEqual([]);

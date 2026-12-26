@@ -12,7 +12,7 @@
 import type { Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
-import { AGENT_DIR, DATA_DIR_NAME } from '#shared/lib/brand.ts';
+import { AGENT_DIR, DATA_DIR_NAME, PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
 import * as hostid from '#shared/host/hostid.ts';
 import { sweepPending } from './pending.ts';
 import { pruneTempSockets } from './sockets.ts';
@@ -75,7 +75,7 @@ async function entries(dir: string): Promise<string[]> {
 }
 
 /** Entries of another host's directory kept as long as the directory. */
-const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', 'pty-holder', 'termcore', 'chat-host.mjs']);
+const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', PTY_HOLDER_BIN, 'termcore', 'chat-host.mjs']);
 
 /** The node's own terminal core's state (termcore/store.ts): one database
  * per host id beside the hosts' directories; another host's goes once it

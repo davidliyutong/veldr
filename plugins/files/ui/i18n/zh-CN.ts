@@ -16,6 +16,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'files.openSelected': '打开 {n} 个文件',
   'files.reason.noFiles': '没有选中文件。',
   'files.filter': '筛选',
+  'files.noIgnore': '包含 .gitignore 忽略的文件',
   'files.regex': '使用正则表达式',
   'files.searching': '正在搜索…',
   'files.filterTruncated': '仅显示前 {n} 条匹配结果，请缩小筛选范围。',

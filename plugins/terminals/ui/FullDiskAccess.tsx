@@ -9,7 +9,7 @@ import { useWindow } from '@workspace/ui/window';
 // turned on, with that action.
 
 import { useEffect, useRef, useState } from 'react';
-import { APP_NAME } from '@workspace/client-core/brand';
+import { APP_NAME, PTY_HOLDER_BIN } from '@workspace/client-core/brand';
 import { machineControl, useCoreBusy } from '@host/machineControl';
 import { FDA_ROW } from './commands';
 import { fetchPrivacy, relaunchApp, type Access, type PrivacyState } from './privacyApi';
@@ -22,7 +22,7 @@ import { SettingItem } from '@host/settingItem';
 /** Whether a settings search finds the row. */
 export function fullDiskAccessMatches(q: string): boolean {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = [t('fda.title'), t('fda.desc'), t('settings.group.permissions'), 'pty-holder', 'herdr-core'].join(' ').toLowerCase();
+  const text = [t('fda.title'), t('fda.desc'), t('settings.group.permissions'), PTY_HOLDER_BIN, 'herdr-core'].join(' ').toLowerCase();
   return words.length > 0 && words.every((w) => text.includes(w));
 }
 
@@ -77,7 +77,7 @@ function FullDiskAccessRow({ m, privacy }: { m: string; privacy: FullDiskAccessP
   const granted = state?.terminals === 'granted' && state.files === 'granted';
   // The program macOS grants the terminals' access to (the hub names its
   // path); before the hub answered, the built-in core's.
-  const program = state?.hc ? state.hc.slice(state.hc.lastIndexOf('/') + 1) : 'pty-holder';
+  const program = state?.hc ? state.hc.slice(state.hc.lastIndexOf('/') + 1) : PTY_HOLDER_BIN;
   // A node of an earlier release names herdr-core's path and no kind.
   const kind = state?.kind ?? (state?.hc ? 'herdr-core' : 'internal');
   const terminalsDenied = state?.terminals === 'denied';

@@ -1,3 +1,4 @@
+import { FoldClicks } from '@workspace/ui/selection';
 import { useWindow } from '@workspace/ui/window';
 import {
   machineMenu,
@@ -670,6 +671,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
   // A fold the user chose is kept per machine (this browser), so it is as
   // it was after a reload or a hub switch.
   const disabled = m.status === 'disabled';
+  const [clicks] = useState(() => new FoldClicks());
   const [open, setOpen] = useMachineUnfolded(m.id);
   const [wasDisabled, setWasDisabled] = useState(disabled);
   if (disabled !== wasDisabled) {
@@ -735,18 +737,12 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
             block: selectedGroup(MACHINES, m.id),
           });
         }}
-        // A click folds or unfolds; the second click of a double click
-        // leaves it as the first left it, and the double click renames.
         // With ⌘/Ctrl or Shift it selects instead.
         onClick={(e) => {
           if (renamingMachine || (e.target as HTMLElement).closest('button')) return;
           if (clickRow(e, MACHINES, m.id)) return;
-          if (e.detail < 2) setOpen(!open);
-        }}
-        onDoubleClick={(e) => {
-          if (renamingMachine || (e.target as HTMLElement).closest('button') || e.shiftKey || e.metaKey || e.ctrlKey) return;
-          setOpen((o) => !o);
-          startMachineRename(m.id);
+          setOpen(!open);
+          if (clicks.double(m.id, e)) startMachineRename(m.id);
         }}
         onContextMenu={(e) => {
           e.stopPropagation();

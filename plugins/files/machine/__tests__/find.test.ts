@@ -94,12 +94,14 @@ describe('findFiles', () => {
     writeFileSync(join(root, 'a/b/c/deep/.env.local'), '');
 
     // Whole-project substring filename search finds unexpanded deeply nested files,
-    // including gitignored files not excluded by files.exclude, while skipping .git and hidden files by default.
+    // skipping ignored files, .git and hidden files by default.
     const sub = await findFiles({ dir: root, query: 'widget', match: 'name' });
     expect(sub.matches.map((m) => m.rel)).toEqual(['a/b/c/deep/Widget12.tsx']);
 
     const gitignored = await findFiles({ dir: root, query: 'debug.log', match: 'name' });
-    expect(gitignored.matches.map((m) => m.rel)).toEqual(['debug.log']);
+    expect(gitignored.matches).toEqual([]);
+    const included = await findFiles({ dir: root, query: 'debug.log', match: 'name', noIgnore: true });
+    expect(included.matches.map((m) => m.rel)).toEqual(['debug.log']);
 
     // Regex matching on filenames (case-insensitive) and path patterns (when containing /).
     const rx = await findFiles({ dir: root, query: '^(button.*|widget\\d+)\\.tsx$', match: 'name', regex: true });
@@ -253,7 +255,7 @@ describe('bounds', () => {
       },
     });
     expect(r.matches.map((m) => m.rel)).toEqual(['README.md']);
-    expect(seen.sort()).toEqual([join(root, 'README.md'), join(root, 'gone.md'), join(root, 'link.md')]);
+    expect(seen.sort()).toEqual([join(root, '.gitignore'), join(root, 'README.md'), join(root, 'gone.md'), join(root, 'link.md')]);
   });
 
   test('once stopped it starts no call: not for the folder searched, not for another folder', async () => {

@@ -16,6 +16,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Access } from '#shared/proto/agentproto/index.ts';
 import { dirsOf } from '#shared/host/hostdirs.ts';
+import { PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { cleanEnv, hiddenEnv } from './env.ts';
 import { TerminalCore } from './core.ts';
@@ -74,7 +75,7 @@ describe('housekeeping', () => {
     const dir = join(h.home, 'hosts');
     for (const name of ['me', 'idle', 'gone', 'recent']) mkdirSync(join(dir, name, 'hc'), { recursive: true });
     for (const name of ['idle', 'gone']) writeFileSync(join(dir, name, 'node.log'), '');
-    writeFileSync(join(dir, 'idle', 'pty-holder'), '');
+    writeFileSync(join(dir, 'idle', PTY_HOLDER_BIN), '');
     writeFileSync(join(dir, 'idle', 'termcore'), '');
     writeFileSync(join(dir, 'idle', 'chat-host.mjs'), '');
     age(join(dir, 'idle'), 40 * DAY);
@@ -82,7 +83,7 @@ describe('housekeeping', () => {
     age(join(dir, 'me'), 400 * DAY);
     await pruneHosts(dir, 'me', new Date(), discard);
     expect(existsSync(join(dir, 'idle', 'hc'))).toBe(true);
-    expect(existsSync(join(dir, 'idle', 'pty-holder'))).toBe(true);
+    expect(existsSync(join(dir, 'idle', PTY_HOLDER_BIN))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'termcore'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'chat-host.mjs'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'node.log'))).toBe(false);

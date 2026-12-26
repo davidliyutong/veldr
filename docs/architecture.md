@@ -11,7 +11,7 @@ Mobile PWA ──────────────hublink over WSS/WebRTC─�
   └─ sign-in ──▶ Cloud Worker (optional)               └─ one session per machine: ssh or the local socket, yamux (QUIC optional)
                                                             ▼
                                                        node (`veldr node`, one per machine and namespace)
-                                                         ├─ terminal core on hc.sock: standalone `termcore` + a `pty-holder` per terminal (or herdr-core)
+                                                         ├─ terminal core on hc.sock: standalone `termcore` + a `veldr-pty` per terminal (or herdr-core)
                                                          ├─ chat host, a hidden terminal ──▶ coding agents headless
                                                          ├─ features' machine sides: files, git, search, monitor, agents, history, …
                                                          ├─ code-server; an X display and window manager for program windows

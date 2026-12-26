@@ -92,6 +92,7 @@ export interface FindOptions {
   limit?: number;
   match?: 'fuzzy' | 'name';
   regex?: boolean;
+  noIgnore?: boolean;
   hidden?: boolean;
   exclude?: readonly string[];
   maxVisited?: number;
@@ -143,6 +144,7 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
   if (!o.dir || o.dir.includes('\0')) throw new Fail('bad_params', 400, 'dir required');
   const mode = o.match ?? 'fuzzy';
   const isNameMode = mode === 'name';
+  const respectGitignore = !isNameMode || !o.noIgnore;
   const signal = o.signal ?? new AbortController().signal;
   const timeoutMs = o.timeoutMs ?? (isNameMode ? EXPLORER_TIMEOUT_MS : FIND_TIMEOUT_MS);
   const deadline = Date.now() + timeoutMs;
@@ -198,7 +200,7 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
     const walked = await walkDir({
       dir: o.dir,
       mode: 'bfs',
-      respectGitignore: !isNameMode,
+      respectGitignore,
       includeHidden: allowHidden,
       allowNames,
       skipDirs,
@@ -239,7 +241,7 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
       dir: o.dir,
       calls: w,
       pending,
-      ignore: !isNameMode,
+      ignore: respectGitignore,
       maxEntries: maxVisited,
       opendir: o.opendir,
       initial: null,

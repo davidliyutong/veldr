@@ -18,6 +18,7 @@ export const en = {
   'files.openSelected': 'Open {n} Files',
   'files.reason.noFiles': 'No file is selected.',
   'files.filter': 'Filter',
+  'files.noIgnore': 'Include files ignored by .gitignore',
   'files.regex': 'Use Regular Expression',
   'files.searching': 'Searching…',
   'files.filterTruncated': 'Showing first {n} matches; refine the filter to narrow results.',

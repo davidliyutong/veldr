@@ -238,6 +238,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
               limit: p.limit,
               match: p.match,
               regex: p.regex,
+              noIgnore: p.noIgnore,
               hidden: p.hidden,
               exclude: p.exclude,
               signal: ctx.signal,
