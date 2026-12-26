@@ -340,4 +340,36 @@ describe('terminal connection', () => {
     expect(sentAttaches(sockets[1])).toHaveLength(0);
     conn.close();
   });
+
+  it('opts into setBinaryViewMode(true) when available and decodes zero-slice Uint8Array subviews', async () => {
+    const viewModes: boolean[] = [];
+    const socket = Object.assign(new FakeSocket(), {
+      setBinaryViewMode(enabled: boolean) {
+        viewModes.push(enabled);
+      },
+    });
+    const conn = new TermConnection(() => socket);
+    conn.start();
+    socket.onopen!();
+    expect(socket.binaryType).toBe('arraybuffer');
+    expect(viewModes).toEqual([true]);
+
+    const got: Uint8Array[] = [];
+    const attached = conn.attach({ machine: 'x', terminal: 't1', cols: 80, rows: 24 }, { output: (d) => got.push(d), closed: () => {} });
+    const req = socket.sent[0] as { rid: number };
+    socket.text({ t: 'attached', rid: req.rid, s: 7 });
+    await attached;
+
+    // Deliver a Uint8Array subview backed by a larger batch slab (simulating PortSocket raw batch).
+    const slab = new Uint8Array(4096);
+    const frame = encodeFrame(7, FrameKind.Data, new TextEncoder().encode('hello-view'));
+    slab.set(frame, 128);
+    const subview = slab.subarray(128, 128 + frame.byteLength);
+    socket.onmessage!({ data: subview });
+
+    expect(got).toHaveLength(1);
+    expect(new TextDecoder().decode(got[0]!)).toBe('hello-view');
+    expect(got[0]!.buffer).toBe(slab.buffer);
+    conn.close();
+  });
 });

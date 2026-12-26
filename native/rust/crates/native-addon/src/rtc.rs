@@ -1,15 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use napi::bindgen_prelude::{Buffer, Uint8Array};
 use napi::Result;
 use napi_derive::napi;
-use net_hublink::{
-    x25519_public_from_private, ClientSessionOptions, DeviceLookupResult, Hello, HublinkSession,
-    Role, ServerSessionOptions, X25519KeyPair, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_REJECT_CLOSE_DELAY, DH_LEN,
-};
+use net_hublink::HublinkSession;
 use net_rtc::{
     IceRestartPhase, LanePacket, RtcError, RtcEvent, RtcHublinkSession, RtcIceCandidate,
     RtcIceServer, RtcPeer, RtcPeerControl, RtcRole, RtcSessionConfig, RtcSessionDescription,
@@ -18,8 +14,10 @@ use net_rtc::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{coded_error, rtc_error};
+pub use crate::hublink::NativeDeviceLookupRequest;
 use crate::hublink::{
-    build_mux_options, parse_lane_class, NativeHello, NativeHublinkSession, NativeMuxOptions,
+    build_client_session_options, build_server_session_options, parse_lane_class, NativeHello,
+    NativeHublinkSession, NativeMuxOptions, PendingLookup,
 };
 
 #[napi(object)]
@@ -300,31 +298,6 @@ fn convert_rtc_event(ev: RtcEvent) -> NativeRtcEvent {
     }
 }
 
-fn to_key_32(bytes: &[u8], label: &str) -> Result<[u8; DH_LEN]> {
-    bytes.try_into().map_err(|_| {
-        coded_error(
-            "invalid_config",
-            format!("{label} must be {DH_LEN} bytes, got {}", bytes.len()),
-        )
-    })
-}
-
-fn to_keypair(priv_bytes: &[u8], pub_bytes: &[u8]) -> Result<X25519KeyPair> {
-    let private_key = to_key_32(priv_bytes, "static_private_key")?;
-    let public_key = to_key_32(pub_bytes, "static_public_key")?;
-    let derived = x25519_public_from_private(&private_key);
-    if derived != public_key {
-        return Err(coded_error(
-            "invalid_config",
-            "static_public_key does not match static_private_key",
-        ));
-    }
-    Ok(X25519KeyPair {
-        private_key,
-        public_key,
-    })
-}
-
 // ============================================================================
 // Standalone L0 WebRTC Peer (`net-rtc::RtcPeer`)
 // ============================================================================
@@ -444,22 +417,15 @@ pub async fn rtc_start_fused_client(
     client_opts: NativeFusedClientOptions,
 ) -> Result<NativeFusedRtcClient> {
     let cfg = to_rtc_config(rtc_cfg, Some(RtcRole::Offerer))?;
-    let static_kp = to_keypair(
+    let opts = build_client_session_options(
+        client_opts.hello,
         client_opts.static_private_key.as_ref(),
         client_opts.static_public_key.as_ref(),
-    )?;
-    let server_pk = to_key_32(
         client_opts.server_static_pub_key.as_ref(),
-        "server_static_pub_key",
+        client_opts.handshake_timeout_ms,
+        client_opts.mux,
+        false,
     )?;
-    let mut opts = ClientSessionOptions::new(client_opts.hello.into(), static_kp, server_pk);
-    opts.handshake_timeout = client_opts
-        .handshake_timeout_ms
-        .map(|ms| Duration::from_millis(u64::from(ms)))
-        .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
-    if let Some(m) = client_opts.mux {
-        opts.mux = Some(build_mux_options(Role::Initiator, false, Some(m)));
-    }
 
     let fused = RtcHublinkSession::start_client(cfg, opts)
         .await
@@ -540,67 +506,6 @@ impl NativeFusedRtcClient {
 // Fused WebRTC + Noise IK + 3-lane L1 Mux (Answerer / Server)
 // ============================================================================
 
-type PendingLookup = (
-    [u8; DH_LEN],
-    Hello,
-    oneshot::Sender<std::result::Result<DeviceLookupResult, String>>,
-);
-
-#[napi]
-pub struct NativeDeviceLookupRequest {
-    pubkey: [u8; DH_LEN],
-    hello: NativeHello,
-    reply: Mutex<Option<oneshot::Sender<std::result::Result<DeviceLookupResult, String>>>>,
-}
-
-#[napi]
-impl NativeDeviceLookupRequest {
-    #[napi(getter)]
-    pub fn pubkey(&self) -> Buffer {
-        Buffer::from(self.pubkey.to_vec())
-    }
-
-    #[napi(getter)]
-    pub fn hello(&self) -> NativeHello {
-        self.hello.clone()
-    }
-
-    #[napi]
-    pub fn resolve_ok(&self, device_id: String) {
-        if let Some(tx) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(Ok(DeviceLookupResult::Ok { device_id }));
-        }
-    }
-
-    #[napi]
-    pub fn resolve_unknown(&self, allow_pairing: bool) {
-        if let Some(tx) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(Ok(DeviceLookupResult::Unknown { allow_pairing }));
-        }
-    }
-
-    #[napi]
-    pub fn resolve_revoked(&self) {
-        if let Some(tx) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(Ok(DeviceLookupResult::Revoked));
-        }
-    }
-
-    #[napi]
-    pub fn resolve_drop(&self, reason: String) {
-        if let Some(tx) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(Ok(DeviceLookupResult::Drop { reason }));
-        }
-    }
-
-    #[napi]
-    pub fn reject(&self, message: String) {
-        if let Some(tx) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(Err(message));
-        }
-    }
-}
-
 #[napi]
 pub struct NativeFusedRtcServer {
     signaling: RtcSignalingHandle,
@@ -615,22 +520,15 @@ pub async fn rtc_start_fused_server(
     server_opts: NativeFusedServerOptions,
 ) -> Result<NativeFusedRtcServer> {
     let cfg = to_rtc_config(rtc_cfg, Some(RtcRole::Answerer))?;
-    let static_kp = to_keypair(
+    let opts = build_server_session_options(
+        server_opts.hello,
         server_opts.static_private_key.as_ref(),
         server_opts.static_public_key.as_ref(),
+        server_opts.handshake_timeout_ms,
+        server_opts.reject_close_delay_ms,
+        server_opts.mux,
+        false,
     )?;
-    let mut opts = ServerSessionOptions::new(server_opts.hello.into(), static_kp);
-    opts.handshake_timeout = server_opts
-        .handshake_timeout_ms
-        .map(|ms| Duration::from_millis(u64::from(ms)))
-        .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
-    opts.reject_close_delay = server_opts
-        .reject_close_delay_ms
-        .map(|ms| Duration::from_millis(u64::from(ms)))
-        .unwrap_or(DEFAULT_REJECT_CLOSE_DELAY);
-    if let Some(m) = server_opts.mux {
-        opts.mux = Some(build_mux_options(Role::Responder, false, Some(m)));
-    }
 
     let (lookup_tx, lookup_rx) = oneshot::channel::<PendingLookup>();
     let fused = RtcHublinkSession::start_server(cfg, opts, move |pubkey, hello| async move {
@@ -695,11 +593,7 @@ impl NativeFusedRtcServer {
             guard.take()?
         };
         let (pubkey, hello, reply) = rx.await.ok()?;
-        Some(NativeDeviceLookupRequest {
-            pubkey,
-            hello: hello.into(),
-            reply: Mutex::new(Some(reply)),
-        })
+        Some(NativeDeviceLookupRequest::new(pubkey, hello, reply))
     }
 
     #[napi]

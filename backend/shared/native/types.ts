@@ -250,38 +250,116 @@ export interface NativeStdioBatch {
   readonly closedReason?: string;
 }
 
+export interface NativeStdioOutbound {
+  readonly outboundWire?: Buffer;
+  readonly yieldBulk: boolean;
+  readonly retiredStreamIds: number[];
+  readonly closedReason?: string;
+}
+
+export interface NativeStdioInbound {
+  readonly sessionMessages: Buffer[];
+  readonly newStreams: NativeStdioStreamInfo[];
+  readonly readableStreamIds: number[];
+  readonly shouldPauseInbound: boolean;
+  readonly closedReason?: string;
+}
+
 export interface NativeStdioOpenResult {
   readonly stream: NativeStdioStreamInfo;
-  readonly batch: NativeStdioBatch;
+  readonly outbound: NativeStdioOutbound;
 }
 
 export interface NativeStdioTrySendResult {
   readonly ok: boolean;
-  readonly batch: NativeStdioBatch;
+  readonly outbound: NativeStdioOutbound;
 }
 
 export interface NativeStdioL1Mux {
   readonly isClosed: boolean;
+  readonly shouldPauseInbound: boolean;
   stats(): NativeMuxStats;
-  setWritable(writable: boolean): NativeStdioBatch;
-  pushWire(chunk: Uint8Array): NativeStdioBatch;
-  flushOutbound(): NativeStdioBatch;
-  sendSessionMessage(data: Uint8Array): NativeStdioBatch;
+  setWritable(writable: boolean): NativeStdioOutbound;
+  pushWire(chunk: Uint8Array): NativeStdioInbound;
+  flushOutbound(): NativeStdioOutbound;
+  sendSessionMessage(data: Uint8Array): NativeStdioOutbound;
   openStream(kind: string, payload: Uint8Array, fin?: boolean | null): NativeStdioOpenResult;
-  streamAttach(streamId: number): NativeStdioBatch;
+  streamAttach(streamId: number): void;
+  streamTryRecv(streamId: number): NativeStreamEvent | null;
+  streamIsRetired(streamId: number): boolean;
   streamTrySend(streamId: number, data: Uint8Array, fin?: boolean | null, aux?: number | null): NativeStdioTrySendResult;
-  streamEnd(streamId: number): NativeStdioBatch;
-  streamCancel(streamId: number, code?: number | null, reason?: string | null): NativeStdioBatch;
+  streamEnd(streamId: number): NativeStdioOutbound;
+  streamCancel(streamId: number, code?: number | null, reason?: string | null): NativeStdioOutbound;
   streamPause(streamId: number, bypassBridgeControl: boolean): void;
-  streamResume(streamId: number): NativeStdioBatch;
+  streamResume(streamId: number): void;
   streamIsClosed(streamId: number): boolean;
   streamRecvBufferedBytes(streamId: number): number;
-  onTransportClosed(reason?: string | null): NativeStdioBatch;
-  close(reason?: string | null): NativeStdioBatch;
+  onTransportClosed(reason?: string | null): NativeStdioOutbound;
+  close(reason?: string | null): NativeStdioOutbound;
 }
 
 export interface NativeStdioL1MuxConstructor {
   new (opts: NativeStdioL1MuxOptions): NativeStdioL1Mux;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4D: Rust NativeHublinkSession L0 Bridges (WSS, SSH, client.sock)
+// ---------------------------------------------------------------------------
+
+export interface NativeHublinkMessageBridgeOptions {
+  readonly kind: string;
+  readonly maxMessage?: number;
+  readonly singlePipe?: boolean;
+  readonly highWaterMark?: number;
+  readonly lowWaterMark?: number;
+}
+
+export interface NativeHublinkMessageBridge {
+  readonly closeReason: string | null;
+  pushInbound(msg: Uint8Array, lane?: string | null): boolean;
+  waitInboundWritable(): Promise<void>;
+  pullOutbound(): Promise<Buffer[] | null>;
+  close(reason?: string | null): void;
+}
+
+export interface NativeHublinkByteStreamBridgeOptions {
+  readonly kind: string;
+  readonly maxMessage?: number;
+  readonly initialBytes?: Uint8Array;
+  readonly highWaterMark?: number;
+  readonly lowWaterMark?: number;
+}
+
+export interface NativeHublinkByteStreamBridge {
+  readonly closeReason: string | null;
+  pushWire(chunk: Uint8Array): boolean;
+  waitInboundWritable(): Promise<void>;
+  endInbound(): void;
+  pullWire(): Promise<Buffer | null>;
+  close(reason?: string | null): void;
+}
+
+export interface NativeHublinkClientOptions {
+  readonly hello: NativeHello;
+  readonly staticPrivateKey: Uint8Array;
+  readonly staticPublicKey: Uint8Array;
+  readonly serverStaticPubKey: Uint8Array;
+  readonly handshakeTimeoutMs?: number;
+  readonly mux?: NativeMuxOptions;
+}
+
+export interface NativeHublinkServerOptions {
+  readonly hello: NativeHello;
+  readonly staticPrivateKey: Uint8Array;
+  readonly staticPublicKey: Uint8Array;
+  readonly handshakeTimeoutMs?: number;
+  readonly rejectCloseDelayMs?: number;
+  readonly mux?: NativeMuxOptions;
+}
+
+export interface NativeHublinkServerAcceptor {
+  nextDeviceLookup(): Promise<NativeDeviceLookupRequest | null>;
+  waitSession(): Promise<NativeHublinkSession>;
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +822,16 @@ export interface NativeAddon {
   readonly NativeQuicPeer: NativeQuicPeerConstructor;
   readonly NativeYamuxSession: NativeYamuxSessionConstructor;
   readonly NativeStdioL1Mux: NativeStdioL1MuxConstructor;
+  hublinkCreateMessageBridge?(opts: NativeHublinkMessageBridgeOptions): NativeHublinkMessageBridge;
+  hublinkCreateByteStreamBridge?(opts: NativeHublinkByteStreamBridgeOptions): NativeHublinkByteStreamBridge;
+  hublinkOpenClientOnBridge?(
+    bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge,
+    clientOpts: NativeHublinkClientOptions,
+  ): Promise<NativeHublinkSession>;
+  hublinkAcceptServerOnBridge?(
+    bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge,
+    serverOpts: NativeHublinkServerOptions,
+  ): NativeHublinkServerAcceptor;
   rtcCreatePeer(cfg: NativeRtcSessionConfig): Promise<NativeRtcPeer>;
   rtcStartFusedClient(rtcCfg: NativeRtcSessionConfig, clientOpts: NativeFusedClientOptions): Promise<NativeFusedRtcClient>;
   rtcStartFusedServer(rtcCfg: NativeRtcSessionConfig, serverOpts: NativeFusedServerOptions): Promise<NativeFusedRtcServer>;

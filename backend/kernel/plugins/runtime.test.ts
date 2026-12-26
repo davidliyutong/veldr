@@ -500,6 +500,75 @@ test('HEAD cancels the unread GET body immediately and keeps the owner until can
   }
 });
 
+test('buffered c.json/c.text/c.body responses skip TransformStream while Content-Length ReadableStreams keep retirement tracking', async () => {
+  const jsonRoute = { path: '/api/p/sample/json', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const textRoute = { path: '/api/p/sample/text', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const bytesRoute = { path: '/api/p/sample/bytes', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const sizedStreamRoute = { path: '/api/p/sample/sized-stream', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const closing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let bufferedJsonRes: Response | undefined;
+
+  const { start, runtime, http, draining, state } = router([
+    {
+      ...plugin('sample', (ctx) => {
+        ctx.http.handle(jsonRoute, (c) => {
+          bufferedJsonRes = c.json({ ok: true });
+          return bufferedJsonRes;
+        });
+        ctx.http.handle(textRoute, (c) => c.text('hello-fast'));
+        ctx.http.handle(bytesRoute, (c) => c.body(new Uint8Array([1, 2, 3]), 200, { 'Content-Length': '3' }));
+        ctx.http.handle(sizedStreamRoute, () => {
+          const body = new ReadableStream<Uint8Array>({
+            start(ctl) {
+              ctl.enqueue(new Uint8Array([9, 8, 7]));
+            },
+            cancel() {
+              closing.resolve();
+              return release.promise;
+            },
+          });
+          return new Response(body, { headers: { 'Content-Length': '100' } });
+        });
+      }),
+      declarations: () => ({ id: 'sample', routes: [jsonRoute, textRoute, bytesRoute, sizedStreamRoute] }),
+    },
+  ]);
+  await start();
+  try {
+    // 1. Buffered c.json / c.text / c.body responses return the exact Response without TransformStream wrapping.
+    const jRes = await http.current.app.fetch(new Request('http://localhost' + jsonRoute.path), { desktop: true });
+    expect(jRes).toBe(bufferedJsonRes!);
+    expect(await jRes.json()).toEqual({ ok: true });
+
+    const headJson = await http.current.app.fetch(new Request('http://localhost' + jsonRoute.path, { method: 'HEAD' }), { desktop: true });
+    expect(headJson.status).toBe(200);
+    expect(headJson.body).toBeNull();
+
+    const tRes = await http.current.app.fetch(new Request('http://localhost' + textRoute.path), { desktop: true });
+    expect(await tRes.text()).toBe('hello-fast');
+
+    const bRes = await http.current.app.fetch(new Request('http://localhost' + bytesRoute.path), { desktop: true });
+    expect([...new Uint8Array(await bRes.arrayBuffer())]).toEqual([1, 2, 3]);
+
+    // 2. A real ReadableStream WITH Content-Length STILL holds plugin retirement until cancel() completes.
+    const sRes = await http.current.app.fetch(new Request('http://localhost' + sizedStreamRoute.path), { desktop: true });
+    expect(sRes.status).toBe(200);
+    expect(sRes.headers.get('content-length')).toBe('100');
+    const stopping = runtime.set('sample', false);
+    await closing.promise;
+    await draining.promise;
+    expect(state('sample').kind).toBe('retiring');
+    await expect(sRes.arrayBuffer()).rejects.toBeDefined();
+    release.resolve();
+    await stopping;
+    expect(state('sample').kind).toBe('off');
+  } finally {
+    release.resolve();
+    await runtime.shutdown(AbortSignal.timeout(1000));
+  }
+});
+
 test('a disabled route precedes machine lookup and audit, a stream holds retirement through source cancellation', async () => {
   const machine = {
     path: '/api/m/:id/test',

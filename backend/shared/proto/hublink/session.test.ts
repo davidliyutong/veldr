@@ -4,15 +4,18 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { loadNativeAddonSync, resolveNativeAddonSync } from '../../native/index';
 import { generateX25519KeyPair } from './crypto';
 import { ENCRYPTED_OVERHEAD, FrameType, MAX_WIRE_FRAME, fragmentMessage } from './frame';
 import { byteStreamTransport, encodeLengthPrefixed } from './framing';
 import { HUBLINK_PROLOGUE, HublinkHandshakeError, encodeHelloReply, type Hello } from './hello';
 import { createMemoryTransportPair } from './memory';
+import { NativeHublinkMuxAdapter } from './nativeSession';
 import { NoiseIKResponder, derivePerLaneCiphers } from './noise';
 import { acceptServerSession, openClientSession } from './session';
 import { connectSocket, listenSocket } from './socket';
 import { stdioTransport } from './stdio';
+import { MIN_MAX_MESSAGE, firstControl, type Lane, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
 
 const toHex = (b: Uint8Array) => Buffer.from(b).toString('hex');
@@ -312,12 +315,19 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     });
 
     const received: Uint8Array[] = [];
+    const gotMessage = Promise.withResolvers<Uint8Array>();
     const session = await openClientSession(transport, {
       hello: baseHello(),
       staticKeyPair: clientKeys,
       serverStaticPubKey: serverKeys.publicKey,
-      mux: { onSessionMessage: (m) => received.push(m) },
+      mux: {
+        onSessionMessage: (m) => {
+          received.push(m);
+          gotMessage.resolve(m);
+        },
+      },
     });
+    await gotMessage.promise;
     session.close();
     serverPeer.close();
     expect(received).toHaveLength(1);
@@ -500,6 +510,268 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.skipIf(!resolveNativeAddonSync())('Wave 4D: Native Rust HublinkSession bridges (Mode A & Mode B)', () => {
+  test.skipIf(process.platform === 'win32')(
+    'client.sock uses NativeHublinkByteStreamBridge (relayed) and NativeHublinkMessageBridge (after peekFirstMessage), exposing takeNativeSpliceHandle',
+    async () => {
+      loadNativeAddonSync();
+      const dir = mkdtempSync(join(tmpdir(), 'hl-native-sock-'));
+      const sockPath = join(dir, 'h.sock');
+      const clientKeys = generateX25519KeyPair();
+      const serverKeys = generateX25519KeyPair();
+
+      try {
+        let serverSessP!: Promise<Awaited<ReturnType<typeof acceptServerSession>>>;
+        let lastRelayed = false;
+        const srv = await listenSocket(
+          sockPath,
+          (t, info) => {
+            lastRelayed = info.relayed;
+            if (!info.relayed) {
+              // Simulate direct client.sock peekFirstMessage() wrapping via firstControl(peek: true)
+              serverSessP = firstControl(t, {
+                timeoutMs: 5_000,
+                timeoutReason: 'peek timeout',
+                error: (r) => new Error(r ?? 'peek'),
+                peek: true,
+              }).then((peeked) => {
+                peeked.resume();
+                return acceptServerSession(peeked.transport, {
+                  hello: baseHello(),
+                  staticKeyPair: serverKeys,
+                  lookupDevice: () => ({ status: 'ok', deviceId: 'direct-dev' }),
+                  mux: {
+                    onStream(st) {
+                      st.onMessage((m) => void st.send(m, { fin: true }));
+                    },
+                  },
+                });
+              });
+            } else {
+              serverSessP = acceptServerSession(t, {
+                hello: baseHello(),
+                staticKeyPair: serverKeys,
+                lookupDevice: () => ({ status: 'ok', deviceId: 'relayed-dev' }),
+                mux: {
+                  onStream(st) {
+                    st.onMessage((m) => void st.send(m, { fin: true }));
+                  },
+                },
+              });
+            }
+          },
+          { detectRelay: true },
+        );
+
+        try {
+          for (const relayed of [true, false]) {
+            const clientT = await connectSocket(sockPath, { relayed });
+            const cSess = await openClientSession(clientT, {
+              hello: baseHello(),
+              staticKeyPair: clientKeys,
+              serverStaticPubKey: serverKeys.publicKey,
+            });
+            const sSess = await serverSessP;
+            expect(lastRelayed).toBe(relayed);
+            expect(cSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+            expect(sSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+            expect(cSess.verifyKey).toBe(sSess.verifyKey);
+
+            const st = cSess.openStream({ kind: 'forward', payload: Buffer.from('f') });
+            expect(typeof st.takeNativeSpliceHandle).toBe('function');
+            const payload = Buffer.alloc(128 * 1024, relayed ? 0x33 : 0x44);
+            const got = new Promise<Uint8Array>((r) => st.onMessage((m) => r(m)));
+            await st.send(payload, { fin: true });
+            expect(Buffer.from(await got).equals(payload)).toBe(true);
+
+            cSess.close('done');
+            sSess.close('done');
+          }
+        } finally {
+          await srv.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test('Mode A & Mode B preserve rejectCloseDelayMs encrypted HelloReject, lookupDevice errors, and lane backpressure', async () => {
+    loadNativeAddonSync();
+    const clientKeys = generateX25519KeyPair();
+    const serverKeys = generateX25519KeyPair();
+
+    // 1. Mode B (byteStreamTransport): server reject flushes HelloReject across rejectCloseDelayMs
+    {
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      const ct = byteStreamTransport(s2c, c2s, { kind: 'ssh', endWritableOnClose: true });
+      const st = byteStreamTransport(c2s, s2c, { kind: 'ssh', endWritableOnClose: true });
+      const [ce, se] = await Promise.all([
+        openClientSession(ct, {
+          hello: baseHello({ proto: { min: 1, max: 1 } }),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }).catch((e) => e),
+        acceptServerSession(st, {
+          hello: baseHello({ proto: { min: 2, max: 3 }, build: 'hub-native-v2' }),
+          staticKeyPair: serverKeys,
+          rejectCloseDelayMs: 250,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'd1' }),
+        }).catch((e) => e),
+      ]);
+      expect(ce).toBeInstanceOf(HublinkHandshakeError);
+      expect(ce.code).toBe('proto_mismatch');
+      expect(ce.peerProto).toEqual({ min: 2, max: 3 });
+      expect(ce.peerBuild).toBe('hub-native-v2');
+      expect(se).toBeInstanceOf(HublinkHandshakeError);
+      expect(se.code).toBe('proto_mismatch');
+      expect(s2c.listenerCount('data')).toBe(0);
+    }
+
+    // 2. Mode B: lookupDevice throwing preserves original error on server
+    {
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      const ct = byteStreamTransport(s2c, c2s, { kind: 'socket', endWritableOnClose: true });
+      const st = byteStreamTransport(c2s, s2c, { kind: 'socket', endWritableOnClose: true });
+      const customErr = new Error('native-lookup-boom');
+      const [ce, se] = await Promise.all([
+        openClientSession(ct, {
+          hello: baseHello({ proto: { min: 1, max: 1 } }),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }).catch((e) => e),
+        acceptServerSession(st, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => {
+            throw customErr;
+          },
+        }).catch((e) => e),
+      ]);
+      expect(se).toBe(customErr);
+      expect(ce).toBeInstanceOf(HublinkHandshakeError);
+      expect(ce.code).toBe('handshake_failed');
+      expect(s2c.listenerCount('data')).toBe(0);
+    }
+
+    // 3. Mode A (single-pipe WSS-like message Transport): backpressure via lane.send() -> false + onDrain()
+    {
+      let drainCount = 0;
+      let backpressuredCount = 0;
+      type MockEnd = {
+        readonly transport: Transport;
+        setPeer(p: MockEnd): void;
+        deliver(msg: Uint8Array): void;
+        close(reason: string): void;
+      };
+      const makeSinglePipePair = () => {
+        const makeEnd = (): MockEnd => {
+          let onMsg: ((m: Uint8Array) => void) | undefined;
+          const drains = new Set<() => void>();
+          const closes = new Set<(r: string) => void>();
+          let closed = false;
+          let peer!: MockEnd;
+          let gate = false;
+          const lane: Lane = {
+            send(msg) {
+              if (closed) return false;
+              queueMicrotask(() => peer.deliver(msg));
+              // Apply backpressure every 2nd message > 8 KiB and release via onDrain on next tick.
+              if (msg.byteLength > 8192 && !gate) {
+                gate = true;
+                backpressuredCount++;
+                setTimeout(() => {
+                  gate = false;
+                  drainCount++;
+                  for (const fn of [...drains]) fn();
+                }, 0);
+                return false;
+              }
+              return !gate;
+            },
+            onDrain(fn) {
+              drains.add(fn);
+            },
+            onMessage(fn) {
+              onMsg = fn;
+            },
+          };
+          const transport: Transport = {
+            kind: 'wss',
+            maxMessage: MIN_MAX_MESSAGE,
+            lanes: { control: lane, events: lane, bulk: lane },
+            close(reason = 'closed') {
+              if (closed) return;
+              closed = true;
+              for (const fn of [...closes]) fn(reason);
+              closes.clear();
+              queueMicrotask(() => peer.close(reason));
+            },
+            onClose(fn) {
+              if (closed) queueMicrotask(() => fn('closed'));
+              else closes.add(fn);
+            },
+          };
+          return {
+            transport,
+            setPeer(p: ReturnType<typeof makeEnd>) {
+              peer = p;
+            },
+            deliver(msg: Uint8Array) {
+              if (!closed) onMsg?.(msg);
+            },
+            close(reason: string) {
+              transport.close(reason);
+            },
+          };
+        };
+        const a = makeEnd();
+        const b = makeEnd();
+        a.setPeer(b);
+        b.setPeer(a);
+        return { client: a.transport, server: b.transport };
+      };
+
+      const { client, server } = makeSinglePipePair();
+      const recvDone = Promise.withResolvers<Uint8Array>();
+      const [cSess, sSess] = await Promise.all([
+        openClientSession(client, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(server, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'wss-bp' }),
+          mux: {
+            onStream(st) {
+              const parts: Buffer[] = [];
+              st.onMessage((m) => parts.push(Buffer.from(m)));
+              st.onEnd(() => recvDone.resolve(Buffer.concat(parts)));
+            },
+          },
+        }),
+      ]);
+      expect(cSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+      expect(sSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+
+      const big = Buffer.alloc(256 * 1024, 0x5c);
+      const st = cSess.openStream({ kind: 'upload' });
+      await st.send(big, { fin: true });
+      const got = await recvDone.promise;
+      expect(Buffer.from(got).equals(big)).toBe(true);
+      expect(backpressuredCount).toBeGreaterThan(0);
+      expect(drainCount).toBeGreaterThan(0);
+
+      cSess.close('done');
+      sSess.close('done');
     }
   });
 });

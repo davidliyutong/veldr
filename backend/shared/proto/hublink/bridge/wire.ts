@@ -106,9 +106,22 @@ export function isPort(v: unknown): v is Port {
   );
 }
 
+/** Ensures `MessagePort.postMessage` never structured-clones a large backing
+ * slab behind a small `Uint8Array` subarray (`{ t: 'chunk', data }` or raw). */
+function compactForMessagePort(m: unknown): unknown {
+  if (m instanceof Uint8Array) return compact(m);
+  if (typeof m === 'object' && m !== null && (m as { t?: unknown }).t === 'chunk') {
+    const data = (m as { data?: unknown }).data;
+    if (data instanceof Uint8Array && (data.byteOffset !== 0 || data.byteLength !== data.buffer.byteLength)) {
+      return { t: 'chunk', data: data.slice() };
+    }
+  }
+  return m;
+}
+
 export function electronPort(p: ElectronPort): Port {
   return {
-    post: (m) => p.postMessage(m),
+    post: (m) => p.postMessage(compactForMessagePort(m)),
     listen(message, closed) {
       p.on('message', (e) => message(e.data));
       p.on('close', once(closed));
@@ -167,7 +180,7 @@ export function batchedElectronPort(p: ElectronPort): Port {
     post(m) {
       if (closed || peerClosed) return;
       flush();
-      p.postMessage(m);
+      p.postMessage(compactForMessagePort(m));
     },
     postRaw(aux, data) {
       if (closed || peerClosed) return;
@@ -210,7 +223,7 @@ export function batchedElectronPort(p: ElectronPort): Port {
 
 export function nodePort(p: NodePort): Port {
   return {
-    post: (m) => p.postMessage(m),
+    post: (m) => p.postMessage(compactForMessagePort(m)),
     listen(message, closed) {
       p.on('message', message);
       p.on('close', once(closed));

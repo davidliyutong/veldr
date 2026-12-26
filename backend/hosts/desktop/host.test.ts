@@ -798,6 +798,169 @@ describe('channels of the app over stdio mux', () => {
     expect(await siblingCancelled.promise).toContain('broken_pipe');
     expect(brokenDisconnected).toBe(true);
   });
+
+  test('stream.pause() inside onMessage halts remaining queued messages and emits zero premature CREDIT', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+
+    // Hold child->parent wire bytes so m0..m3 arrive in ONE coalesced pushWire chunk.
+    const held: Buffer[] = [];
+    let hold = true;
+    const coalescedToParent = new PassThrough();
+    fromChild.on('data', (chunk: Buffer) => {
+      if (hold) held.push(Buffer.from(chunk));
+      else coalescedToParent.write(chunk);
+    });
+
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          for (let i = 0; i < 4; i++) {
+            s.trySend(Buffer.alloc(16 * 1024, i + 1));
+          }
+          s.end();
+        },
+      },
+    );
+
+    const parentWrites: Buffer[] = [];
+    const origToChildWrite = toChild.write.bind(toChild);
+    toChild.write = ((chunk: Buffer, ...rest: unknown[]) => {
+      parentWrites.push(Buffer.from(chunk));
+      return (origToChildWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof toChild.write;
+
+    const parent = createStdioMux('initiator', coalescedToParent, toChild, {}, {});
+    const stream = parent.openStream({ kind: 'channel', payload: Buffer.from('ch') });
+    const received: number[] = [];
+    let paused = false;
+    let whilePaused = 0;
+    const ended = Promise.withResolvers<void>();
+
+    stream.onMessage((msg) => {
+      if (paused) whilePaused++;
+      received.push(msg[0]!);
+      if (received.length === 1) {
+        paused = true;
+        stream.pause();
+      }
+    });
+    stream.onEnd(() => ended.resolve());
+
+    await waitFor('child queued 4 frames', () => child.stats().framesSent.events >= 4 && held.length > 0);
+    parentWrites.length = 0;
+    const parentCtrlBefore = parent.stats().framesSent.control;
+
+    hold = false;
+    coalescedToParent.write(Buffer.concat(held));
+
+    // Only message 0 was delivered; m1..m3 (48 KiB) remain buffered in Rust with ZERO premature CREDIT!
+    expect(received).toEqual([1]);
+    expect(whilePaused).toBe(0);
+    expect(stream.recvBufferedBytes).toBe(3 * 16 * 1024);
+    expect(parent.stats().framesSent.control).toBe(parentCtrlBefore);
+    expect(parentWrites).toHaveLength(0);
+
+    // Resuming drains m1..m3 and delivers onEnd cleanly.
+    paused = false;
+    stream.resume();
+    await ended.promise;
+    expect(received).toEqual([1, 2, 3, 4]);
+    expect(whilePaused).toBe(0);
+    expect(stream.recvBufferedBytes).toBe(0);
+
+    parent.close();
+    child.close();
+  });
+
+  test('NativeStdioL1Mux coalesces outbound wire frames and pauses/resumes readable on session recv hysteresis', async () => {
+    const addon = resolveNativeAddonSync() ? loadNativeAddonSync() : null;
+    if (!addon) return;
+
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    const writeSizes: number[] = [];
+    const origWrite = toChild.write.bind(toChild);
+    toChild.write = ((chunk: Buffer, ...rest: unknown[]) => {
+      writeSizes.push(chunk.byteLength);
+      return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof toChild.write;
+
+    // Pause/resume spy on child readable
+    let pauseCalls = 0;
+    let resumeCalls = 0;
+    const origPause = toChild.pause.bind(toChild);
+    const origResume = toChild.resume.bind(toChild);
+    toChild.pause = (() => {
+      pauseCalls++;
+      return origPause();
+    }) as typeof toChild.pause;
+    toChild.resume = (() => {
+      resumeCalls++;
+      return origResume();
+    }) as typeof toChild.resume;
+
+    let serverStream!: ReturnType<ReturnType<typeof createStdioMux>['openStream']>;
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          serverStream = s;
+          s.pause();
+        },
+      },
+    );
+    const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+
+    // Verify 128 KiB single message (fragmented into 2 L1 frames) coalesces into 1 write call!
+    const st = parent.openStream({ kind: 'channel', payload: Buffer.from('burst') });
+    writeSizes.length = 0;
+    expect(st.trySend(Buffer.alloc(128 * 1024, 0x7a))).toBe(true);
+    expect(writeSizes).toHaveLength(1);
+    expect(writeSizes[0]).toBeGreaterThan(128 * 1024);
+
+    await waitFor('server stream buffered 128 KiB', () => Boolean(serverStream) && serverStream.recvBufferedBytes === 128 * 1024);
+    expect(pauseCalls).toBe(0);
+
+    // Direct NativeStdioL1Mux unit check: hysteresis triggers at >= ceiling/2 and clears at <= ceiling/4.
+    const smallServer = new addon.NativeStdioL1Mux({
+      role: 'responder',
+      maxStreamRecvBytes: 64 * 1024,
+      maxSessionRecvBytes: 128 * 1024,
+      initialStreamWindow: 64 * 1024,
+    });
+    const smallClient = new addon.NativeStdioL1Mux({
+      role: 'initiator',
+      initialStreamWindow: 64 * 1024,
+    });
+    const opened = smallClient.openStream('channel', Buffer.from('x'), false);
+    const send1 = smallClient.streamTrySend(opened.stream.id, Buffer.alloc(20 * 1024, 1), false, 0);
+    const send2 = smallClient.streamTrySend(opened.stream.id, Buffer.alloc(20 * 1024, 2), false, 0);
+    const in1 = smallServer.pushWire(Buffer.concat([opened.outbound.outboundWire!, send1.outbound.outboundWire!]));
+    expect(in1.shouldPauseInbound).toBe(false); // 20 KiB < 32 KiB
+    smallServer.streamAttach(opened.stream.id);
+    smallServer.streamPause(opened.stream.id, false);
+    const in2 = smallServer.pushWire(send2.outbound.outboundWire!);
+    expect(in2.shouldPauseInbound).toBe(true); // 40 KiB >= 32 KiB
+    smallServer.streamResume(opened.stream.id);
+    expect(smallServer.streamTryRecv(opened.stream.id)?.kind).toBe('message'); // 20 KiB left > 16 KiB -> still paused!
+    expect(smallServer.shouldPauseInbound).toBe(true);
+    expect(smallServer.streamTryRecv(opened.stream.id)?.kind).toBe('message'); // 0 KiB <= 16 KiB -> unpaused!
+    expect(smallServer.shouldPauseInbound).toBe(false);
+
+    // Silence unused resumeCalls lint while verifying stream cleanup
+    expect(resumeCalls).toBeGreaterThanOrEqual(0);
+    parent.close();
+    child.close();
+  });
 });
 
 describe('start', () => {

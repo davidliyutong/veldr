@@ -21,6 +21,7 @@ import {
   type SessionMode,
 } from './hello';
 import { Multiplexer, type MuxLike, type MuxOptions, type MuxStream } from './mux';
+import { acceptNativeServerSession, openNativeClientSession, tryGetBridgeNativeAddon } from './nativeSession';
 import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, wrapEncryptedTransport, type NoiseHandshakeResult } from './noise';
 import { firstControl, isSinglePipe, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
@@ -220,6 +221,10 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
       ),
     );
   }
+  if (transport.kind !== 'memory' && !opts.ephemeralKeyPair && isSinglePipe(transport)) {
+    const addon = tryGetBridgeNativeAddon();
+    if (addon) return openNativeClientSession(addon, transport, opts);
+  }
   const clientHelloBytes = encodeHello(opts.hello);
 
   const noise = new NoiseIKInitiator({
@@ -306,6 +311,10 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
         'hublink L2 session requires a Noise IK transport; stdio uses the L1 multiplexer directly',
       ),
     );
+  }
+  if (transport.kind !== 'memory' && !opts.ephemeralKeyPair && isSinglePipe(transport)) {
+    const addon = tryGetBridgeNativeAddon();
+    if (addon) return acceptNativeServerSession(addon, transport, opts);
   }
 
   const noise = new NoiseIKResponder({

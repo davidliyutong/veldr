@@ -35,6 +35,8 @@ export interface Socket {
   onmessage: ((ev: { data: unknown }) => void) | null;
   send(data: string | Uint8Array): void;
   close(): void;
+  /** Optional internal PortSocket zero-slice Uint8Array subview delivery mode. */
+  setBinaryViewMode?(enabled: boolean): void;
 }
 
 const RETRY_MIN_MS = 500;
@@ -88,6 +90,7 @@ export class TermConnection {
   private bind(attempt: Attempt<Socket>) {
     const { socket } = attempt;
     socket.binaryType = 'arraybuffer';
+    socket.setBinaryViewMode?.(true);
     socket.onopen = () => {
       if (!attempt.opened()) return;
       if (this.opens) this.send({ t: 'opens' });
@@ -104,7 +107,7 @@ export class TermConnection {
     socket.onmessage = (ev) => {
       if (this.channel.active !== attempt) return;
       if (typeof ev.data === 'string') this.text(ev.data);
-      else this.binary(ev.data as ArrayBuffer);
+      else this.binary(ev.data as ArrayBuffer | Uint8Array);
     };
   }
 
@@ -134,7 +137,7 @@ export class TermConnection {
     this.channel.active?.socket.send(JSON.stringify(msg));
   }
 
-  private binary(data: ArrayBuffer): void {
+  private binary(data: ArrayBuffer | Uint8Array): void {
     const frame = decodeFrame(data);
     const handler = frame && this.streams.get(frame.stream);
     if (!frame || !handler) return;
