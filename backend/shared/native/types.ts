@@ -319,6 +319,7 @@ export interface NativeHublinkMessageBridge {
   pushInbound(msg: Uint8Array, lane?: string | null): boolean;
   waitInboundWritable(): Promise<void>;
   pullOutbound(): Promise<Buffer[] | null>;
+  waitClosed(): Promise<string>;
   close(reason?: string | null): void;
 }
 
@@ -336,6 +337,7 @@ export interface NativeHublinkByteStreamBridge {
   waitInboundWritable(): Promise<void>;
   endInbound(): void;
   pullWire(): Promise<Buffer | null>;
+  waitClosed(): Promise<string>;
   close(reason?: string | null): void;
 }
 

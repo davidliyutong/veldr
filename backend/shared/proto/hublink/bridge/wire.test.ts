@@ -11,6 +11,7 @@ import {
   MAX_BODY_CHUNK,
   TOO_BIG,
   batchedElectronPort,
+  compact,
   electronPort,
   isPort,
   nodePort,
@@ -363,5 +364,34 @@ describe('batchedElectronPort and pipePort', () => {
     const nChunk = nodePosted[0] as { t: string; data: Uint8Array };
     expect(nChunk.data.byteLength).toBe(17);
     expect(nChunk.data.buffer.byteLength).toBe(17);
+
+    // Buffer.prototype.slice() returns a zero-copy view in Node/Bun; compact() and MessagePort
+    // adapters MUST detach both oversized Buffer.alloc subarrays and pooled Buffer.from views.
+    const bigBuf = Buffer.alloc(1 << 20, 0x5a);
+    const bufSub = bigBuf.subarray(0, 100);
+    const compacted = compact(bufSub);
+    expect(compacted.byteLength).toBe(100);
+    expect(compacted.buffer.byteLength).toBe(100);
+    expect(compacted.buffer).not.toBe(bigBuf.buffer);
+
+    const pooled = Buffer.from('hi');
+    const fakeBufPort = fakeElectronPort();
+    const epBuf = electronPort(fakeBufPort.port);
+    epBuf.post({ t: 'chunk', data: bufSub });
+    epBuf.post(pooled);
+    const epChunk = fakeBufPort.posted[0] as { t: string; data: Uint8Array };
+    expect(epChunk.data.byteLength).toBe(100);
+    expect(epChunk.data.buffer.byteLength).toBe(100);
+    const epPooled = fakeBufPort.posted[1] as Uint8Array;
+    expect(epPooled.byteLength).toBe(2);
+    expect(epPooled.buffer.byteLength).toBe(2);
+
+    const fakeBatchedBuf = fakeElectronPort();
+    const bpBuf = batchedElectronPort(fakeBatchedBuf.port);
+    bpBuf.postRaw!(AUX_BYTES, bufSub);
+    await Promise.resolve();
+    const bpPosted = fakeBatchedBuf.posted[0] as Uint8Array;
+    expect(bpPosted.byteLength).toBe(100);
+    expect(bpPosted.buffer.byteLength).toBe(100);
   });
 });

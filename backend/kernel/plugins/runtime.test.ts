@@ -504,10 +504,12 @@ test('buffered c.json/c.text/c.body responses skip TransformStream while Content
   const jsonRoute = { path: '/api/p/sample/json', method: 'GET', kind: 'http', owner: 'backend' } as const;
   const textRoute = { path: '/api/p/sample/text', method: 'GET', kind: 'http', owner: 'backend' } as const;
   const bytesRoute = { path: '/api/p/sample/bytes', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const blobRoute = { path: '/api/p/sample/blob', method: 'GET', kind: 'http', owner: 'backend' } as const;
   const sizedStreamRoute = { path: '/api/p/sample/sized-stream', method: 'GET', kind: 'http', owner: 'backend' } as const;
   const closing = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let bufferedJsonRes: Response | undefined;
+  let blobRes: Response | undefined;
 
   const { start, runtime, http, draining, state } = router([
     {
@@ -518,6 +520,10 @@ test('buffered c.json/c.text/c.body responses skip TransformStream while Content
         });
         ctx.http.handle(textRoute, (c) => c.text('hello-fast'));
         ctx.http.handle(bytesRoute, (c) => c.body(new Uint8Array([1, 2, 3]), 200, { 'Content-Length': '3' }));
+        ctx.http.handle(blobRoute, (c) => {
+          blobRes = c.newResponse(new Blob([new Uint8Array([4, 5, 6])]), 200);
+          return blobRes;
+        });
         ctx.http.handle(sizedStreamRoute, () => {
           const body = new ReadableStream<Uint8Array>({
             start(ctl) {
@@ -531,7 +537,7 @@ test('buffered c.json/c.text/c.body responses skip TransformStream while Content
           return new Response(body, { headers: { 'Content-Length': '100' } });
         });
       }),
-      declarations: () => ({ id: 'sample', routes: [jsonRoute, textRoute, bytesRoute, sizedStreamRoute] }),
+      declarations: () => ({ id: 'sample', routes: [jsonRoute, textRoute, bytesRoute, blobRoute, sizedStreamRoute] }),
     },
   ]);
   await start();
@@ -550,6 +556,11 @@ test('buffered c.json/c.text/c.body responses skip TransformStream while Content
 
     const bRes = await http.current.app.fetch(new Request('http://localhost' + bytesRoute.path), { desktop: true });
     expect([...new Uint8Array(await bRes.arrayBuffer())]).toEqual([1, 2, 3]);
+
+    // Blob / Bun.file inputs are NOT in the buffered positive allowlist and stay wrapped by streamBody.
+    const blRes = await http.current.app.fetch(new Request('http://localhost' + blobRoute.path), { desktop: true });
+    expect(blRes).not.toBe(blobRes!);
+    expect([...new Uint8Array(await blRes.arrayBuffer())]).toEqual([4, 5, 6]);
 
     // 2. A real ReadableStream WITH Content-Length STILL holds plugin retirement until cancel() completes.
     const sRes = await http.current.app.fetch(new Request('http://localhost' + sizedStreamRoute.path), { desktop: true });

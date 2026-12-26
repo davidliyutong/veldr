@@ -11,7 +11,8 @@ import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, MAX_INLINE, Op, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Conn as HCConn } from '#shared/proto/hc/index.ts';
 import { defineProtocol } from '#shared/proto/protocol.ts';
-import { closeStream, pairDuplex } from '#shared/proto/yamux.ts';
+import { closeStream, pairDuplex, Session as Yamux } from '#shared/proto/yamux.ts';
+import { loadNativeAddonSync, resolveNativeAddonSync } from '#shared/native/index.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
@@ -183,7 +184,9 @@ describe('file operations', () => {
 
     // Bidirectional streaming + independent half-close + pre-read bytes past header.
     const echoSock = join(r.dirs.run, 'echo.sock');
+    let echoAccepts = 0;
     const srv3 = createServer({ allowHalfOpen: true }, (c) => {
+      echoAccepts++;
       const chunks: Buffer[] = [];
       c.on('data', (d) => chunks.push(typeof d === 'string' ? Buffer.from(d) : d));
       c.once('end', () => {
@@ -197,6 +200,29 @@ describe('file operations', () => {
       const parts: Buffer[] = [];
       for (let b = await conn.reader.chunk(); b; b = await conn.reader.chunk()) parts.push(b);
       expect(Buffer.concat(parts).toString()).toBe('got:preread-tail');
+      expect(echoAccepts).toBe(1);
+
+      // Pipelined header + body + immediate peer FIN (stream enters 'received-fin' before
+      // takeNativeSpliceHandle): pipeUnix must splice on ONE Unix connect (no phantom accept).
+      if (resolveNativeAddonSync()) loadNativeAddonSync();
+      echoAccepts = 0;
+      const [agentEnd, rawClientEnd] = duplexPair();
+      void r.agent.serve(agentEnd, 'pipelined-hub', '');
+      const rawMux = new Yamux(rawClientEnd, true);
+      try {
+        const pipeStream = await rawMux.open();
+        pipeStream.write(JSON.stringify({ op: Op.DialUnix, path: 'echo.sock' }) + '\n');
+        pipeStream.end('hello-pipelined');
+        const pipeReader = new Reader(pipeStream);
+        expect(await readLine<Reply>(pipeReader)).toEqual({ ok: true });
+        const pipedParts: Buffer[] = [];
+        for (let b = await pipeReader.chunk(); b; b = await pipeReader.chunk()) pipedParts.push(b);
+        expect(Buffer.concat(pipedParts).toString()).toBe('got:hello-pipelined');
+        expect(echoAccepts).toBe(1);
+      } finally {
+        rawMux.close();
+        rawClientEnd.destroy();
+      }
 
       // Fallback path when stream has no native splice handle (plain Duplex).
       const [hubEnd, nodeEnd] = duplexPair();

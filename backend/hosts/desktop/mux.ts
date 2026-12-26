@@ -140,7 +140,8 @@ class NativeStdioStream implements MuxStream {
 type StdioWork =
   | { readonly kind: 'outbound'; readonly out: NativeStdioOutbound }
   | { readonly kind: 'inbound'; readonly inp: NativeStdioInbound }
-  | { readonly kind: 'drainStream'; readonly streamId: number };
+  | { readonly kind: 'drainStream'; readonly streamId: number }
+  | { readonly kind: 'flushOutbound' };
 
 function makeNativeStdioMux(
   addon: NativeAddon,
@@ -273,9 +274,9 @@ function makeNativeStdioMux(
     }
 
     if (!closed && !native.isClosed) {
-      // Flush all generated L1 CREDIT / PONG / CANCEL / unblocked DATA frames once.
-      processOutbound(native.flushOutbound());
-      syncInboundPause(native.shouldPauseInbound);
+      // Queue flushOutbound behind any re-entrant outbound frames enqueued during
+      // onSessionMessage / onStream / onMessage so wire frames stay strictly ordered.
+      pendingWork.push({ kind: 'flushOutbound' });
     }
   };
 
@@ -290,8 +291,12 @@ function makeNativeStdioMux(
           processOutbound(next.out);
         } else if (next.kind === 'inbound') {
           processInbound(next.inp);
-        } else {
+        } else if (next.kind === 'drainStream') {
           drainStream(next.streamId);
+          if (!closed && !native.isClosed) {
+            pendingWork.push({ kind: 'flushOutbound' });
+          }
+        } else {
           if (!closed && !native.isClosed) {
             processOutbound(native.flushOutbound());
             syncInboundPause(native.shouldPauseInbound);

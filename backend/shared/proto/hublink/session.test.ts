@@ -773,5 +773,290 @@ describe.skipIf(!resolveNativeAddonSync())('Wave 4D: Native Rust HublinkSession 
       cSess.close('done');
       sSess.close('done');
     }
+
+    // 5. Stalled-peer `session.close('device_revoked')` closes transport promptly in BOTH Mode A (WSS) & Mode B (byte-stream).
+    {
+      // 5a. Mode A (WSS): server `lane.send()` stalls (`return false`, never emits drain).
+      const makeStallableWssPair = () => {
+        let serverStalled = false;
+        let serverTransportClosed = false;
+        const stalledP = Promise.withResolvers<void>();
+        const serverClosedP = Promise.withResolvers<string>();
+        interface StallEnd {
+          transport: Transport;
+          setPeer(p: StallEnd): void;
+          deliver(msg: Uint8Array): void;
+          close(reason: string): void;
+        }
+        const makeEnd = (isServer: boolean): StallEnd => {
+          let onMsg: ((msg: Uint8Array) => void) | undefined;
+          const drains = new Set<() => void>();
+          const closes = new Set<(r: string) => void>();
+          let closed = false;
+          let peer!: StallEnd;
+          const lane: Lane = {
+            send(msg) {
+              if (closed) return false;
+              if (isServer && serverStalled) {
+                stalledP.resolve();
+                return false;
+              }
+              queueMicrotask(() => peer.deliver(msg));
+              return true;
+            },
+            onDrain(fn) {
+              drains.add(fn);
+            },
+            onMessage(fn) {
+              onMsg = fn;
+            },
+          };
+          const transport: Transport = {
+            kind: 'wss',
+            maxMessage: MIN_MAX_MESSAGE,
+            lanes: { control: lane, events: lane, bulk: lane },
+            close(reason = 'closed') {
+              if (closed) return;
+              closed = true;
+              if (isServer) {
+                serverTransportClosed = true;
+                serverClosedP.resolve(reason);
+              }
+              for (const fn of [...closes]) fn(reason);
+              closes.clear();
+              queueMicrotask(() => peer.close(reason));
+            },
+            onClose(fn) {
+              if (closed) queueMicrotask(() => fn('closed'));
+              else closes.add(fn);
+            },
+          };
+          return {
+            transport,
+            setPeer(p: StallEnd) {
+              peer = p;
+            },
+            deliver(msg: Uint8Array) {
+              if (!closed) onMsg?.(msg);
+            },
+            close(reason: string) {
+              transport.close(reason);
+            },
+          };
+        };
+        const a = makeEnd(false);
+        const b = makeEnd(true);
+        a.setPeer(b);
+        b.setPeer(a);
+        return {
+          client: a.transport,
+          server: b.transport,
+          stallServer() {
+            serverStalled = true;
+          },
+          stalledP: stalledP.promise,
+          get serverTransportClosed() {
+            return serverTransportClosed;
+          },
+          serverClosedP: serverClosedP.promise,
+        };
+      };
+
+      const pairA = makeStallableWssPair();
+      const [cA, sA] = await Promise.all([
+        openClientSession(pairA.client, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(pairA.server, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'revoked-wss' }),
+        }),
+      ]);
+      pairA.stallServer();
+      const floodA = sA.openStream({ kind: 'download' });
+      floodA.trySend(Buffer.alloc(128 * 1024, 0x11));
+      await pairA.stalledP;
+      await Promise.resolve();
+      sA.close('device_revoked');
+      const reasonA = await pairA.serverClosedP;
+      expect(pairA.serverTransportClosed).toBe(true);
+      expect(reasonA).toBe('device_revoked');
+      cA.close('done');
+
+      // 5b. Mode B (byte-stream): server `writable.write()` stalls (`return false`, never emits drain).
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      let stallBs = false;
+      const stalledB = Promise.withResolvers<void>();
+      const origS2cWrite = s2c.write.bind(s2c);
+      s2c.write = ((chunk: unknown, ...rest: unknown[]) => {
+        if (stallBs) {
+          stalledB.resolve();
+          return false;
+        }
+        return (origS2cWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof s2c.write;
+      const bsClient = byteStreamTransport(s2c, c2s, { kind: 'socket' });
+      const bsServer = byteStreamTransport(c2s, s2c, { kind: 'socket' });
+      const bsClosedP = Promise.withResolvers<string>();
+      bsServer.onClose((r) => bsClosedP.resolve(r));
+
+      const [cB, sB] = await Promise.all([
+        openClientSession(bsClient, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(bsServer, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'revoked-bs' }),
+        }),
+      ]);
+      stallBs = true;
+      const floodB = sB.openStream({ kind: 'download' });
+      // Fill past ChannelIo high-water (> 2 MiB) so Rust writer task also blocks on ChannelIo::poll_write.
+      for (let i = 0; i < 48; i++) {
+        if (!floodB.trySend(Buffer.alloc(64 * 1024, 0x22))) break;
+      }
+      await stalledB.promise;
+      await Promise.resolve();
+      sB.close('device_revoked');
+      const reasonB = await bsClosedP.promise;
+      expect(reasonB).toBe('device_revoked');
+      cB.close('done');
+    }
+
+    // 6. Mode A (WSS) inbound backpressure invokes pauseInbound while server awaits slow lookupDevice.
+    {
+      let pauses = 0;
+      let resumes = 0;
+      const pausedOnce = Promise.withResolvers<void>();
+      const lookupStarted = Promise.withResolvers<void>();
+      const lookupGate = Promise.withResolvers<void>();
+
+      let serverOnMsg: ((m: Uint8Array) => void) | undefined;
+      let clientOnMsg: ((m: Uint8Array) => void) | undefined;
+      let pairClosed = false;
+      const sCloses = new Set<(r: string) => void>();
+      const cCloses = new Set<(r: string) => void>();
+      const closeBoth = (reason = 'closed') => {
+        if (pairClosed) return;
+        pairClosed = true;
+        for (const fn of [...sCloses]) fn(reason);
+        for (const fn of [...cCloses]) fn(reason);
+      };
+      const cLane: Lane = {
+        send(m) {
+          if (pairClosed) return false;
+          queueMicrotask(() => {
+            if (!pairClosed) serverOnMsg?.(m);
+          });
+          return true;
+        },
+        onDrain() {},
+        onMessage(fn) {
+          clientOnMsg = fn;
+        },
+      };
+      const sLane: Lane = {
+        send(m) {
+          if (pairClosed) return false;
+          queueMicrotask(() => {
+            if (!pairClosed) clientOnMsg?.(m);
+          });
+          return true;
+        },
+        onDrain() {},
+        onMessage(fn) {
+          serverOnMsg = fn;
+        },
+      };
+      const wssClient: Transport = {
+        kind: 'wss',
+        maxMessage: MIN_MAX_MESSAGE,
+        lanes: { control: cLane, events: cLane, bulk: cLane },
+        close: closeBoth,
+        onClose: (fn) => void cCloses.add(fn),
+      };
+      const wssServer: Transport = {
+        kind: 'wss',
+        maxMessage: MIN_MAX_MESSAGE,
+        lanes: { control: sLane, events: sLane, bulk: sLane },
+        close: closeBoth,
+        onClose: (fn) => void sCloses.add(fn),
+        pauseInbound() {
+          pauses++;
+          pausedOnce.resolve();
+        },
+        resumeInbound() {
+          resumes++;
+        },
+      };
+
+      const clientP = openClientSession(wssClient, {
+        hello: baseHello(),
+        staticKeyPair: clientKeys,
+        serverStaticPubKey: serverKeys.publicKey,
+      });
+      const serverP = acceptServerSession(wssServer, {
+        hello: baseHello(),
+        staticKeyPair: serverKeys,
+        rejectCloseDelayMs: 10,
+        lookupDevice: async () => {
+          lookupStarted.resolve();
+          await lookupGate.promise;
+          return { status: 'revoked' };
+        },
+      });
+      clientP.catch(() => {});
+      serverP.catch(() => {});
+
+      await lookupStarted.promise;
+      // Flood > 2 MiB of inbound frames behind msg1 while accept_server_session is parked in lookupDevice.
+      const floodMsg = Buffer.alloc(64 * 1024, 0x33);
+      for (let i = 0; i < 40 && pauses === 0; i++) {
+        serverOnMsg!(floodMsg);
+      }
+      await pausedOnce.promise;
+      expect(pauses).toBeGreaterThanOrEqual(1);
+
+      lookupGate.resolve();
+      await expect(serverP).rejects.toBeInstanceOf(HublinkHandshakeError);
+      await expect(clientP).rejects.toBeInstanceOf(HublinkHandshakeError);
+      expect(resumes).toBe(0);
+    }
+
+    // 7. Synchronous throw in hublinkAcceptServerOnBridge closes transport immediately (no leaked socket/tasks).
+    {
+      let transportClosed = false;
+      const closes = new Set<(r: string) => void>();
+      const lane: Lane = { send: () => true, onDrain: () => {}, onMessage: () => {} };
+      const badTransport: Transport = {
+        kind: 'wss',
+        maxMessage: MIN_MAX_MESSAGE,
+        lanes: { control: lane, events: lane, bulk: lane },
+        close(reason = 'closed') {
+          if (transportClosed) return;
+          transportClosed = true;
+          for (const fn of [...closes]) fn(reason);
+        },
+        onClose(fn) {
+          closes.add(fn);
+        },
+      };
+      const mismatchedKeys = { privateKey: serverKeys.privateKey, publicKey: clientKeys.publicKey };
+      await expect(
+        acceptServerSession(badTransport, {
+          hello: baseHello(),
+          staticKeyPair: mismatchedKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'never' }),
+        }),
+      ).rejects.toThrow(/invalid_config/);
+      expect(transportClosed).toBe(true);
+    }
   });
 });

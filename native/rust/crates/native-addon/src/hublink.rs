@@ -16,7 +16,7 @@ use net_hublink::{
     MuxStreamHandle, OpenStreamOptions, PollOutbound, Role, SendOutcome, ServerSessionOptions,
     SessionMode, StreamEvent, StreamKind, StreamLanes, StreamSendOptions, TransportKind,
     VersionRange, X25519KeyPair, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REJECT_CLOSE_DELAY, DH_LEN,
-    FRAME_HEADER_LEN, LENGTH_PREFIX_BYTES, MAX_WIRE_FRAME, MIN_MAX_MESSAGE,
+    FRAME_HEADER_LEN, LENGTH_PREFIX_BYTES, MAX_PENDING_MESSAGES, MAX_WIRE_FRAME, MIN_MAX_MESSAGE,
 };
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
@@ -839,6 +839,15 @@ impl StdioL1Inner {
         }
     }
 
+    fn peek_inbound_pause(&self) -> bool {
+        let recv_bytes = self.mux.stats().session_recv_bytes;
+        if self.inbound_paused {
+            recv_bytes > self.inbound_pause_low
+        } else {
+            recv_bytes >= self.inbound_pause_high
+        }
+    }
+
     fn update_inbound_pause(&mut self) -> bool {
         let recv_bytes = self.mux.stats().session_recv_bytes;
         if self.inbound_paused {
@@ -901,7 +910,7 @@ impl StdioL1Inner {
             }
         }
 
-        let should_pause_inbound = self.update_inbound_pause();
+        let should_pause_inbound = self.peek_inbound_pause();
         let closed_reason = self.take_closed_reason();
 
         NativeStdioInbound {
@@ -1539,11 +1548,53 @@ struct MessageOutQueue {
     close_reason: Option<String>,
 }
 
+const MESSAGE_BRIDGE_HIGH_MSGS: usize = MAX_PENDING_MESSAGES / 2;
+const MESSAGE_BRIDGE_LOW_MSGS: usize = MAX_PENDING_MESSAGES / 4;
+
 struct MessageInQueue {
-    msgs: VecDeque<(LaneClass, Bytes)>,
+    msgs: VecDeque<(LaneClass, Vec<u8>)>,
     bytes: usize,
+    forwarded_bytes: usize,
+    forwarded_msgs: usize,
     eof: bool,
     eof_reason: Option<String>,
+}
+
+struct TrackedInboundBytes {
+    data: Vec<u8>,
+    shared: Arc<MessageBridgeShared>,
+}
+
+impl AsRef<[u8]> for TrackedInboundBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for TrackedInboundBytes {
+    fn drop(&mut self) {
+        let len = self.data.len();
+        let (wake_forwarder, wake_writer) = {
+            let mut inq = self.shared.in_q.lock().unwrap_or_else(|e| e.into_inner());
+            inq.forwarded_bytes = inq.forwarded_bytes.saturating_sub(len);
+            inq.forwarded_msgs = inq.forwarded_msgs.saturating_sub(1);
+            let in_flight_bytes = inq.bytes.saturating_add(inq.forwarded_bytes);
+            let in_flight_msgs = inq.msgs.len().saturating_add(inq.forwarded_msgs);
+            let wake_fwd = !inq.msgs.is_empty()
+                && (inq.forwarded_msgs == 0
+                    || (inq.forwarded_bytes < self.shared.high_water_mark
+                        && inq.forwarded_msgs < MESSAGE_BRIDGE_HIGH_MSGS));
+            let wake_wr = in_flight_bytes <= self.shared.low_water_mark
+                && in_flight_msgs <= MESSAGE_BRIDGE_LOW_MSGS;
+            (wake_fwd, wake_wr)
+        };
+        if wake_forwarder {
+            self.shared.in_readable_notify.notify_one();
+        }
+        if wake_writer {
+            self.shared.in_writable_notify.notify_waiters();
+        }
+    }
 }
 
 struct MessageBridgeShared {
@@ -1552,8 +1603,10 @@ struct MessageBridgeShared {
     single_pipe: bool,
     high_water_mark: usize,
     low_water_mark: usize,
+    hard_byte_limit: usize,
     out_q: Mutex<MessageOutQueue>,
     out_readable_notify: Notify,
+    close_notify: Notify,
     in_q: Mutex<MessageInQueue>,
     in_readable_notify: Notify,
     in_writable_notify: Notify,
@@ -1587,6 +1640,7 @@ impl MessageBridgeShared {
             }
         }
         self.out_readable_notify.notify_waiters();
+        self.close_notify.notify_waiters();
         {
             let mut inq = self.in_q.lock().unwrap_or_else(|e| e.into_inner());
             inq.eof = true;
@@ -1600,7 +1654,9 @@ impl MessageBridgeShared {
     }
 
     /// Peer/JS transport closed: keep already-pushed inbound messages queued so
-    /// the forwarder delivers them before emitting `L0Event::Closed`.
+    /// `spawn_inbound_forwarder` (the sole emitter of `L0Event::Closed` for
+    /// JS-initiated closes) delivers every in-flight & queued frame strictly
+    /// before emitting `L0Event::Closed`.
     fn close_from_js(&self, reason: &str) {
         let r = if reason.is_empty() {
             "closed".to_string()
@@ -1615,36 +1671,70 @@ impl MessageBridgeShared {
             }
         }
         self.out_readable_notify.notify_waiters();
-        let has_pending_in = {
+        self.close_notify.notify_waiters();
+        {
             let mut inq = self.in_q.lock().unwrap_or_else(|e| e.into_inner());
             inq.eof = true;
             inq.eof_reason.get_or_insert_with(|| r.clone());
-            !inq.msgs.is_empty()
-        };
+        }
         self.in_readable_notify.notify_waiters();
         self.in_writable_notify.notify_waiters();
-        if !has_pending_in {
-            self.send_closed_event_once(&r);
+    }
+
+    async fn wait_closed(&self) -> String {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let out = self.out_q.lock().unwrap_or_else(|e| e.into_inner());
+                if out.closed {
+                    return out
+                        .close_reason
+                        .clone()
+                        .unwrap_or_else(|| "closed".to_string());
+                }
+            }
+            notified.await;
         }
     }
 
     fn push_inbound(&self, lane: LaneClass, data: &[u8]) -> bool {
-        let mut inq = self.in_q.lock().unwrap_or_else(|e| e.into_inner());
-        if inq.eof {
-            return false;
-        }
-        let wire_lane = if self.single_pipe {
-            LaneClass::Control
-        } else {
-            lane
+        let overflow = {
+            let mut inq = self.in_q.lock().unwrap_or_else(|e| e.into_inner());
+            if inq.eof {
+                return false;
+            }
+            let in_flight_bytes = inq
+                .bytes
+                .saturating_add(inq.forwarded_bytes)
+                .saturating_add(data.len());
+            let in_flight_msgs = inq
+                .msgs
+                .len()
+                .saturating_add(inq.forwarded_msgs)
+                .saturating_add(1);
+            if in_flight_bytes > self.hard_byte_limit || in_flight_msgs > MAX_PENDING_MESSAGES {
+                true
+            } else {
+                let wire_lane = if self.single_pipe {
+                    LaneClass::Control
+                } else {
+                    lane
+                };
+                inq.bytes = inq.bytes.saturating_add(data.len());
+                inq.msgs.push_back((wire_lane, data.to_vec()));
+                let writable = in_flight_bytes < self.high_water_mark
+                    && in_flight_msgs < MESSAGE_BRIDGE_HIGH_MSGS;
+                drop(inq);
+                self.in_readable_notify.notify_one();
+                return writable;
+            }
         };
-        inq.bytes += data.len();
-        inq.msgs
-            .push_back((wire_lane, Bytes::copy_from_slice(data)));
-        let writable = inq.bytes < self.high_water_mark;
-        drop(inq);
-        self.in_readable_notify.notify_one();
-        writable
+        if overflow {
+            self.close_from_rust("inbound_overflow");
+        }
+        false
     }
 
     async fn wait_inbound_writable(&self) {
@@ -1654,7 +1744,12 @@ impl MessageBridgeShared {
             notified.as_mut().enable();
             {
                 let inq = self.in_q.lock().unwrap_or_else(|e| e.into_inner());
-                if inq.eof || inq.bytes <= self.low_water_mark {
+                let in_flight_bytes = inq.bytes.saturating_add(inq.forwarded_bytes);
+                let in_flight_msgs = inq.msgs.len().saturating_add(inq.forwarded_msgs);
+                if inq.eof
+                    || (in_flight_bytes <= self.low_water_mark
+                        && in_flight_msgs <= MESSAGE_BRIDGE_LOW_MSGS)
+                {
                     return;
                 }
             }
@@ -1732,23 +1827,36 @@ impl MessageBridgeShared {
                     return;
                 }
 
-                let (batch, eof_reason, wake_writer) = {
+                let (batch, eof_reason, has_more_forwardable) = {
                     let mut inq = shared.in_q.lock().unwrap_or_else(|e| e.into_inner());
-                    if !inq.msgs.is_empty() {
+                    let can_forward = inq.forwarded_msgs == 0
+                        || (inq.forwarded_bytes < shared.high_water_mark
+                            && inq.forwarded_msgs < MESSAGE_BRIDGE_HIGH_MSGS);
+                    if !inq.msgs.is_empty() && can_forward {
                         let mut batch =
                             Vec::with_capacity(inq.msgs.len().min(MESSAGE_BRIDGE_MAX_BATCH));
                         let mut drained = 0usize;
-                        while let Some(item) = inq.msgs.pop_front() {
-                            drained += item.1.len();
-                            batch.push(item);
+                        while let Some((lane, data)) = inq.msgs.pop_front() {
+                            let len = data.len();
+                            inq.bytes = inq.bytes.saturating_sub(len);
+                            inq.forwarded_bytes = inq.forwarded_bytes.saturating_add(len);
+                            inq.forwarded_msgs = inq.forwarded_msgs.saturating_add(1);
+                            drained = drained.saturating_add(len);
+                            batch.push((
+                                lane,
+                                Bytes::from_owner(TrackedInboundBytes {
+                                    data,
+                                    shared: shared.clone(),
+                                }),
+                            ));
                             if batch.len() >= MESSAGE_BRIDGE_MAX_BATCH
-                                || drained >= shared.low_water_mark
+                                || drained >= shared.low_water_mark.max(1)
+                                || inq.forwarded_bytes >= shared.high_water_mark
+                                || inq.forwarded_msgs >= MESSAGE_BRIDGE_HIGH_MSGS
                             {
                                 break;
                             }
                         }
-                        inq.bytes = inq.bytes.saturating_sub(drained);
-                        let wake = inq.bytes <= shared.low_water_mark;
                         let eof_after = if inq.msgs.is_empty() && inq.eof {
                             Some(
                                 inq.eof_reason
@@ -1758,21 +1866,20 @@ impl MessageBridgeShared {
                         } else {
                             None
                         };
-                        (batch, eof_after, wake)
-                    } else if inq.eof {
+                        let more = !inq.msgs.is_empty()
+                            && inq.forwarded_bytes < shared.high_water_mark
+                            && inq.forwarded_msgs < MESSAGE_BRIDGE_HIGH_MSGS;
+                        (batch, eof_after, more)
+                    } else if inq.msgs.is_empty() && inq.eof {
                         let r = inq
                             .eof_reason
                             .clone()
                             .unwrap_or_else(|| "closed".to_string());
-                        (Vec::new(), Some(r), true)
+                        (Vec::new(), Some(r), false)
                     } else {
                         (Vec::new(), None, false)
                     }
                 };
-
-                if wake_writer {
-                    shared.in_writable_notify.notify_waiters();
-                }
 
                 for (lane, payload) in batch {
                     if shared
@@ -1797,10 +1904,7 @@ impl MessageBridgeShared {
 
                 // Yield between chunks so the mux driver processes inbound frames
                 // before we move more from `in_q`.
-                if !{
-                    let inq = shared.in_q.lock().unwrap_or_else(|e| e.into_inner());
-                    inq.msgs.is_empty()
-                } {
+                if has_more_forwardable {
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -1913,12 +2017,14 @@ pub fn hublink_create_message_bridge(
         .unwrap_or_else(|| BRIDGE_LOW_WATER.min(high_water_mark.saturating_sub(1)));
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let hard_byte_limit = high_water_mark.saturating_mul(2).max(max_message);
     let shared = Arc::new(MessageBridgeShared {
         kind: parse_transport_kind(&opts.kind),
         max_message,
         single_pipe: opts.single_pipe.unwrap_or(true),
         high_water_mark,
         low_water_mark,
+        hard_byte_limit,
         out_q: Mutex::new(MessageOutQueue {
             msgs: VecDeque::new(),
             bytes: 0,
@@ -1927,9 +2033,12 @@ pub fn hublink_create_message_bridge(
             close_reason: None,
         }),
         out_readable_notify: Notify::new(),
+        close_notify: Notify::new(),
         in_q: Mutex::new(MessageInQueue {
             msgs: VecDeque::new(),
             bytes: 0,
+            forwarded_bytes: 0,
+            forwarded_msgs: 0,
             eof: false,
             eof_reason: None,
         }),
@@ -1977,6 +2086,11 @@ impl NativeHublinkMessageBridge {
     }
 
     #[napi]
+    pub async fn wait_closed(&self) -> String {
+        self.shared.wait_closed().await
+    }
+
+    #[napi]
     pub fn close(&self, reason: Option<String>) {
         self.shared
             .close_from_js(reason.as_deref().unwrap_or("closed"));
@@ -1999,6 +2113,8 @@ pub struct NativeHublinkByteStreamBridgeOptions {
 struct TrackingL0Sender {
     inner: Arc<dyn L0Sender>,
     close_reason: Arc<Mutex<Option<String>>>,
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
 }
 
 impl L0Sender for TrackingL0Sender {
@@ -2029,7 +2145,9 @@ impl L0Sender for TrackingL0Sender {
                 });
             }
         }
+        self.closed.store(true, Ordering::Release);
         self.inner.close(reason);
+        self.closed_notify.notify_waiters();
     }
 }
 
@@ -2038,6 +2156,8 @@ pub struct NativeHublinkByteStreamBridge {
     bridge: Arc<ChannelBridge>,
     sender: Arc<dyn L0Sender>,
     close_reason: Arc<Mutex<Option<String>>>,
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
     transport: Mutex<Option<L0Transport>>,
 }
 
@@ -2105,9 +2225,13 @@ pub fn hublink_create_byte_stream_bridge(
             .map_err(|e| hublink_error(e.into()))?;
 
     let close_reason = Arc::new(Mutex::new(None));
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_notify = Arc::new(Notify::new());
     let sender: Arc<dyn L0Sender> = Arc::new(TrackingL0Sender {
         inner: raw_l0.sender,
         close_reason: close_reason.clone(),
+        closed: closed.clone(),
+        closed_notify: closed_notify.clone(),
     });
     let l0 = L0Transport {
         sender: sender.clone(),
@@ -2118,6 +2242,8 @@ pub fn hublink_create_byte_stream_bridge(
         bridge: Arc::new(bridge),
         sender,
         close_reason,
+        closed,
+        closed_notify,
         transport: Mutex::new(Some(l0)),
     })
 }
@@ -2153,6 +2279,24 @@ impl NativeHublinkByteStreamBridge {
     }
 
     #[napi]
+    pub async fn wait_closed(&self) -> String {
+        loop {
+            let notified = self.closed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::Acquire) {
+                return self
+                    .close_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "closed".to_string());
+            }
+            notified.await;
+        }
+    }
+
+    #[napi]
     pub fn close(&self, reason: Option<String>) {
         self.bridge.end_inbound();
         self.sender.close(reason.as_deref().unwrap_or("closed"));
@@ -2162,6 +2306,16 @@ impl NativeHublinkByteStreamBridge {
 // ----------------------------------------------------------------------------
 // Bridge Session Open / Accept Entry Points
 // ----------------------------------------------------------------------------
+
+#[cfg_attr(test, allow(dead_code))]
+fn bridge_is_single_pipe(
+    bridge: Either<&NativeHublinkMessageBridge, &NativeHublinkByteStreamBridge>,
+) -> bool {
+    match bridge {
+        Either::A(msg) => msg.shared.single_pipe,
+        Either::B(_) => true,
+    }
+}
 
 #[cfg_attr(test, allow(dead_code))]
 fn take_bridge_transport(
@@ -2180,8 +2334,8 @@ pub fn hublink_open_client_on_bridge<'env>(
     bridge: Either<&NativeHublinkMessageBridge, &NativeHublinkByteStreamBridge>,
     client_opts: NativeHublinkClientOptions,
 ) -> Result<PromiseRaw<'env, NativeHublinkSession>> {
-    let l0 = take_bridge_transport(bridge)?;
-    let single_pipe = l0.sender.is_single_pipe();
+    // Validate options BEFORE detaching transport / spawning inbound forwarder.
+    let single_pipe = bridge_is_single_pipe(bridge);
     let opts = build_client_session_options(
         client_opts.hello,
         client_opts.static_private_key.as_ref(),
@@ -2191,6 +2345,7 @@ pub fn hublink_open_client_on_bridge<'env>(
         client_opts.mux,
         single_pipe,
     )?;
+    let l0 = take_bridge_transport(bridge)?;
 
     env.spawn_future(async move {
         let session = open_client_session(l0, opts).await.map_err(hublink_error)?;
@@ -2216,8 +2371,8 @@ pub fn hublink_accept_server_on_bridge(
     bridge: Either<&NativeHublinkMessageBridge, &NativeHublinkByteStreamBridge>,
     server_opts: NativeHublinkServerOptions,
 ) -> Result<NativeHublinkServerAcceptor> {
-    let l0 = take_bridge_transport(bridge)?;
-    let single_pipe = l0.sender.is_single_pipe();
+    // Validate options BEFORE detaching transport / spawning inbound forwarder.
+    let single_pipe = bridge_is_single_pipe(bridge);
     let opts = build_server_session_options(
         server_opts.hello,
         server_opts.static_private_key.as_ref(),
@@ -2227,6 +2382,7 @@ pub fn hublink_accept_server_on_bridge(
         server_opts.mux,
         single_pipe,
     )?;
+    let l0 = take_bridge_transport(bridge)?;
 
     let (lookup_tx, lookup_rx) = oneshot::channel::<PendingLookup>();
     let (session_tx, session_rx) = oneshot::channel();
@@ -2485,7 +2641,7 @@ mod tests {
         let in1 = server.drain_inbound();
         assert!(!in1.should_pause_inbound); // 20 KiB < 32 KiB
 
-        // Pause stream 1 and push another 15 KiB -> 35 KiB >= 32 KiB -> pause!
+        // Pause stream 1 and push another 15 KiB -> 35 KiB >= 32 KiB -> peek true!
         server.streams.get_mut(&1).unwrap().attached = true;
         server.streams.get(&1).unwrap().stream.pause(None);
         feed_wire(
@@ -2494,12 +2650,197 @@ mod tests {
         );
         let in2 = server.drain_inbound();
         assert!(in2.should_pause_inbound);
+        // Latch only updates when update_inbound_pause() runs after JS drains readable streams.
+        assert!(server.update_inbound_pause());
 
         // Resume and pop only the 20 KiB message -> 15 KiB remaining <= 16 KiB -> unpause!
         let entry = server.streams.get_mut(&1).unwrap();
         entry.stream.resume();
         let _ = entry.stream.try_recv().unwrap();
         assert!(!server.update_inbound_pause());
+
+        // Post-drain latch regression (#230 P2 #6): paused stream 1 holds 20 KiB (between
+        // low=16 KiB and high=32 KiB); active unpaused stream 2 transiently pushes session
+        // recv to 36 KiB >= 32 KiB, JS drains stream 2 back to 20 KiB -> must NOT latch true!
+        let open2 = encode_frame(
+            FrameType::Open,
+            0,
+            3,
+            net_hublink::encode_open_aux(StreamKind::Channel, StreamKind::Channel.default_lanes()),
+            b"",
+        )
+        .unwrap();
+        let data_s2_16k = encode_frame(FrameType::Data, 0, 3, 0, &vec![3u8; 16 * 1024]).unwrap();
+        let mut s1_20k = make_stdio_inner(Role::Responder, 64 * 1024, 128 * 1024);
+        feed_wire(&mut s1_20k, &chunk1);
+        let _ = s1_20k.drain_inbound();
+        s1_20k.streams.get_mut(&1).unwrap().attached = true;
+        s1_20k.streams.get(&1).unwrap().stream.pause(None);
+        assert!(!s1_20k.update_inbound_pause()); // 20 KiB < 32 KiB
+
+        let mut chunk2 = Vec::new();
+        chunk2.extend_from_slice(&encode_length_prefixed(&open2, None).unwrap());
+        chunk2.extend_from_slice(&encode_length_prefixed(&data_s2_16k, None).unwrap());
+        feed_wire(&mut s1_20k, &chunk2);
+        let in_burst = s1_20k.drain_inbound();
+        assert!(in_burst.should_pause_inbound); // transient peek: 36 KiB >= 32 KiB
+                                                // JS drains active stream 2 immediately before calling should_pause_inbound getter:
+        let s2_entry = s1_20k.streams.get_mut(&3).unwrap();
+        s2_entry.attached = true;
+        s2_entry.stream.control_handle().attach();
+        assert!(matches!(
+            s2_entry.stream.try_recv(),
+            Some(StreamEvent::Message(_))
+        ));
+        // Post-drain bytes = 20 KiB (< high=32 KiB) -> MUST remain unpaused!
+        assert!(!s1_20k.update_inbound_pause());
+    }
+
+    #[tokio::test]
+    async fn message_bridge_close_from_js_preserves_trailing_frames_and_bounds_inbound() {
+        // 1. Trailing frames strictly precede L0Event::Closed when close_from_js runs mid-burst (#230 P1 #3).
+        for _iter in 0..16 {
+            let bridge = hublink_create_message_bridge(NativeHublinkMessageBridgeOptions {
+                kind: "wss".to_string(),
+                max_message: Some(MIN_MAX_MESSAGE as u32),
+                single_pipe: Some(true),
+                high_water_mark: Some(1024 * 1024),
+                low_water_mark: Some(256 * 1024),
+            })
+            .unwrap();
+            let mut l0 = bridge.take_transport().unwrap();
+            let total = 150usize;
+            for i in 0..total {
+                assert!(bridge
+                    .shared
+                    .push_inbound(LaneClass::Control, &(i as u32).to_be_bytes()));
+            }
+            bridge.shared.close_from_js("peer_eof");
+
+            let mut received = Vec::with_capacity(total);
+            let mut closed_reason = None;
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), l0.events.recv())
+                .await
+                .unwrap()
+            {
+                match ev {
+                    L0Event::Message { payload, .. } => {
+                        let n = u32::from_be_bytes(payload.as_ref().try_into().unwrap()) as usize;
+                        received.push(n);
+                    }
+                    L0Event::Closed { reason } => {
+                        closed_reason = Some(reason);
+                        break;
+                    }
+                    L0Event::Drain { .. } => {}
+                }
+            }
+            assert_eq!(received, (0..total).collect::<Vec<_>>());
+            assert_eq!(closed_reason.as_deref(), Some("peer_eof"));
+        }
+
+        // 2. Bounded Mode A inbound backpressure across in_q + event_tx (#230 P2 #5).
+        let bridge = hublink_create_message_bridge(NativeHublinkMessageBridgeOptions {
+            kind: "wss".to_string(),
+            max_message: Some(MIN_MAX_MESSAGE as u32),
+            single_pipe: Some(true),
+            high_water_mark: Some(64 * 1024),
+            low_water_mark: Some(16 * 1024),
+        })
+        .unwrap();
+        let mut l0 = bridge.take_transport().unwrap();
+        let chunk = vec![0x42u8; 16 * 1024];
+        // Push 4x 16 KiB = 64 KiB without polling event_rx (simulates slow lookupDevice).
+        assert!(bridge.shared.push_inbound(LaneClass::Control, &chunk)); // 16 KiB
+        assert!(bridge.shared.push_inbound(LaneClass::Control, &chunk)); // 32 KiB
+        assert!(bridge.shared.push_inbound(LaneClass::Control, &chunk)); // 48 KiB
+                                                                         // Yield so spawn_inbound_forwarder runs and moves frames into event_tx.
+        tokio::task::yield_now().await;
+        assert!(!bridge.shared.push_inbound(LaneClass::Control, &chunk)); // 64 KiB >= HWM!
+
+        // wait_inbound_writable must stay parked while event_rx has not consumed frames.
+        let waiter = tokio::spawn({
+            let shared = bridge.shared.clone();
+            async move {
+                shared.wait_inbound_writable().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        // Drain 3x 16 KiB from event_rx -> remaining 16 KiB <= LWM -> waiter resolves!
+        for _ in 0..3 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), l0.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(ev, L0Event::Message { .. }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 3. Hard overflow closes bridge if caller ignores push_inbound() == false.
+        let mut closed = false;
+        for _ in 0..16 {
+            let _ = bridge.shared.push_inbound(LaneClass::Control, &chunk);
+            if bridge.close_reason().as_deref() == Some("inbound_overflow") {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "expected inbound_overflow close on unbounded flood");
+    }
+
+    #[tokio::test]
+    async fn byte_stream_bridge_close_unblocks_stalled_writer_and_wait_closed() {
+        let bs = hublink_create_byte_stream_bridge(NativeHublinkByteStreamBridgeOptions {
+            kind: "socket".to_string(),
+            max_message: Some(MIN_MAX_MESSAGE as u32),
+            initial_bytes: None,
+            high_water_mark: Some(128 * 1024),
+            low_water_mark: Some(32 * 1024),
+        })
+        .unwrap();
+        let l0 = bs.take_transport().unwrap();
+        // Saturate ChannelIo outbound (> 2 MiB) without ever calling pull_wire().
+        let block = Bytes::from(vec![0xaa; 64 * 1024]);
+        for _ in 0..64 {
+            let _ = l0.sender.try_send(LaneClass::Control, block.clone());
+        }
+        tokio::task::yield_now().await;
+
+        let wait_closed = tokio::spawn({
+            let closed = bs.closed.clone();
+            let notify = bs.closed_notify.clone();
+            let reason = bs.close_reason.clone();
+            async move {
+                loop {
+                    let n = notify.notified();
+                    tokio::pin!(n);
+                    n.as_mut().enable();
+                    if closed.load(Ordering::Acquire) {
+                        return reason.lock().unwrap().clone().unwrap_or_default();
+                    }
+                    n.await;
+                }
+            }
+        });
+
+        l0.sender.close("device_revoked");
+        let got_reason = tokio::time::timeout(Duration::from_secs(2), wait_closed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_reason, "device_revoked");
+
+        // Draining pull_outbound must reach None promptly (writer task called shutdown).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bs.bridge.pull_outbound().await.is_some() {}
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

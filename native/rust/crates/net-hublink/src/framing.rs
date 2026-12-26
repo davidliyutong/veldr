@@ -324,7 +324,7 @@ where
     let r_sender = sender.clone();
     let r_event_tx = event_tx.clone();
     let r_closed = closed.clone();
-    let r_close_notify = close_notify;
+    let r_close_notify = close_notify.clone();
     let initial = opts.initial_bytes;
     tokio::spawn(async move {
         if !initial.is_empty() {
@@ -380,21 +380,70 @@ where
     let w_event_tx = event_tx;
     let w_queued = queued_bytes;
     let w_paused = paused;
+    let w_closed = closed;
+    let w_close_notify = close_notify;
     let low_water = opts.low_water_mark;
     tokio::spawn(async move {
         while let Some(cmd) = writer_rx.recv().await {
             match cmd {
                 WriterCmd::Frame(framed) => {
                     let len = framed.len();
-                    if let Err(err) = writer.write_all(&framed).await {
-                        w_sender.close(&err.to_string());
-                        break;
+                    let close_notified = w_close_notify.notified();
+                    tokio::pin!(close_notified);
+                    close_notified.as_mut().enable();
+                    // Allow already-queued frames (e.g. HelloReject) to write when
+                    // the underlying writer has space, but never deadlock on a
+                    // stalled peer once close() has been requested.
+                    let write_res = if w_closed.load(Ordering::Acquire) {
+                        tokio::select! {
+                            biased;
+                            res = writer.write_all(&framed) => Some(res),
+                            _ = tokio::task::yield_now() => None,
+                        }
+                    } else {
+                        tokio::select! {
+                            res = writer.write_all(&framed) => Some(res),
+                            _ = &mut close_notified => None,
+                        }
+                    };
+                    match write_res {
+                        Some(Ok(())) => {}
+                        Some(Err(err)) => {
+                            w_sender.close(&err.to_string());
+                            break;
+                        }
+                        None => {
+                            let _ = writer.shutdown().await;
+                            break;
+                        }
                     }
                     // Batch-flush if no more frames are immediately queued.
                     if writer_rx.is_empty() {
-                        if let Err(err) = writer.flush().await {
-                            w_sender.close(&err.to_string());
-                            break;
+                        let flush_close = w_close_notify.notified();
+                        tokio::pin!(flush_close);
+                        flush_close.as_mut().enable();
+                        let flush_res = if w_closed.load(Ordering::Acquire) {
+                            tokio::select! {
+                                biased;
+                                res = writer.flush() => Some(res),
+                                _ = tokio::task::yield_now() => None,
+                            }
+                        } else {
+                            tokio::select! {
+                                res = writer.flush() => Some(res),
+                                _ = &mut flush_close => None,
+                            }
+                        };
+                        match flush_res {
+                            Some(Ok(())) => {}
+                            Some(Err(err)) => {
+                                w_sender.close(&err.to_string());
+                                break;
+                            }
+                            None => {
+                                let _ = writer.shutdown().await;
+                                break;
+                            }
                         }
                     }
                     let prev = w_queued.fetch_sub(len, Ordering::AcqRel);

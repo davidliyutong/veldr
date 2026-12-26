@@ -555,9 +555,23 @@ function wireByteStreamBridge(addon: BridgeNativeAddon, detached: DetachedByteSt
 
   if (readable.isPaused()) readable.resume();
 
+  let bridgeClosed = false;
+  void bridge.waitClosed().then(
+    () => {
+      bridgeClosed = true;
+      wakeDrain();
+    },
+    () => {
+      bridgeClosed = true;
+      wakeDrain();
+    },
+  );
+
   // Outbound pump ALWAYS drains until `pullWire()` returns `null` so:
   //   1. Encrypted `HelloReject` / `GOAWAY` frames flush cleanly (`rejectCloseDelayMs`), and
   //   2. Rust's `ChannelIo` writer task can never block on a full outbound queue on EPIPE.
+  // If the peer is stalled on `drainWaiter` when Rust closes (e.g. device revocation),
+  // `waitClosed()` wakes `drainWaiter` immediately and closes the socket.
   void (async () => {
     try {
       for (;;) {
@@ -573,10 +587,12 @@ function wireByteStreamBridge(addon: BridgeNativeAddon, detached: DetachedByteSt
           continue;
         }
         if (!ok && !writeFailed) {
+          if (bridgeClosed) break;
           await new Promise<void>((resolve) => {
-            if (writeFailed) return resolve();
+            if (writeFailed || bridgeClosed) return resolve();
             drainWaiter = resolve;
           });
+          if (bridgeClosed) break;
         }
       }
     } catch {
@@ -614,7 +630,10 @@ function wireMessageBridge(addon: BridgeNativeAddon, transport: Transport): Wire
 
   const lane = transport.lanes.control;
   let transportClosed = false;
+  let bridgeClosed = false;
   let ignoringInbound = false;
+  let inboundPaused = false;
+  let inboundWaitScheduled = false;
   let drainWaiter: (() => void) | null = null;
 
   const wakeDrain = () => {
@@ -623,22 +642,62 @@ function wireMessageBridge(addon: BridgeNativeAddon, transport: Transport): Wire
     w?.();
   };
 
+  void bridge.waitClosed().then(
+    () => {
+      bridgeClosed = true;
+      wakeDrain();
+    },
+    () => {
+      bridgeClosed = true;
+      wakeDrain();
+    },
+  );
+
+  const pauseTransportInbound = () => {
+    if (inboundPaused || transportClosed || ignoringInbound) return;
+    inboundPaused = true;
+    transport.pauseInbound?.();
+    if (!inboundWaitScheduled) {
+      inboundWaitScheduled = true;
+      void bridge.waitInboundWritable().then(
+        () => {
+          inboundWaitScheduled = false;
+          if (!inboundPaused) return;
+          inboundPaused = false;
+          if (!transportClosed && !ignoringInbound) {
+            transport.resumeInbound?.();
+          }
+        },
+        () => {
+          inboundWaitScheduled = false;
+          inboundPaused = false;
+        },
+      );
+    }
+  };
+
   lane.onDrain(wakeDrain);
   transport.onClose((reason) => {
     transportClosed = true;
+    inboundPaused = false;
     wakeDrain();
     bridge.close(reason);
   });
   lane.onMessage((msg) => {
     if (transportClosed || ignoringInbound) return;
-    bridge.pushInbound(msg);
+    if (!bridge.pushInbound(msg)) {
+      pauseTransportInbound();
+    }
   });
 
   // Outbound pump respects `lane.send() -> false` + `lane.onDrain()` (which
   // enforces `ws.bufferedAmount <= LWM` on WSS) and keeps draining until
   // `pullOutbound()` returns `null` so `HelloReject` / `GOAWAY` always flush.
+  // If the peer stalls on `drainWaiter` while Rust closes (e.g. device revocation),
+  // `waitClosed()` wakes `drainWaiter` immediately and closes `transport`.
   void (async () => {
     try {
+      let abortedByClose = false;
       for (;;) {
         const batch = await bridge.pullOutbound();
         if (!batch) break;
@@ -654,12 +713,21 @@ function wireMessageBridge(addon: BridgeNativeAddon, transport: Transport): Wire
             break;
           }
           if (!ok && !transportClosed) {
+            if (bridgeClosed) {
+              abortedByClose = true;
+              break;
+            }
             await new Promise<void>((resolve) => {
-              if (transportClosed) return resolve();
+              if (transportClosed || bridgeClosed) return resolve();
               drainWaiter = resolve;
             });
+            if (bridgeClosed) {
+              abortedByClose = true;
+              break;
+            }
           }
         }
+        if (abortedByClose) break;
       }
     } catch {
       // ignore teardown errors
@@ -774,6 +842,7 @@ export async function acceptNativeServerSession(
   opts: ServerSessionOptions,
 ): Promise<HublinkSession> {
   const wired = wireBridgeForTransport(addon, transport);
+  let acceptorCreated = false;
   let hasLookupError = false;
   let lookupError: unknown;
   try {
@@ -785,6 +854,7 @@ export async function acceptNativeServerSession(
       ...(opts.rejectCloseDelayMs !== undefined ? { rejectCloseDelayMs: opts.rejectCloseDelayMs } : {}),
       mux: toNativeMuxOptions(opts.mux),
     });
+    acceptorCreated = true;
     void pumpAcceptorDeviceLookup(acceptor, opts.lookupDevice, (err) => {
       hasLookupError = true;
       lookupError = err;
@@ -796,9 +866,15 @@ export async function acceptNativeServerSession(
       onClose: opts.mux?.onClose,
     });
   } catch (err) {
-    // Stop reading further inbound data while letting the outbound pump flush
-    // any encrypted HelloReject across `rejectCloseDelayMs` until Rust closes.
-    wired.stopInboundData();
+    if (!acceptorCreated) {
+      // Synchronous throw before Rust took ownership of the transport: tear down
+      // bridge, outbound pump, and underlying socket immediately.
+      wired.abortNow('accept_failed');
+    } else {
+      // Stop reading further inbound data while letting the outbound pump flush
+      // any encrypted HelloReject across `rejectCloseDelayMs` until Rust closes.
+      wired.stopInboundData();
+    }
     if (hasLookupError) throw lookupError;
     const hs = parseNativeHandshakeError(err);
     if (hs) throw hs;

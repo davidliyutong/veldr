@@ -113,7 +113,7 @@ function compactForMessagePort(m: unknown): unknown {
   if (typeof m === 'object' && m !== null && (m as { t?: unknown }).t === 'chunk') {
     const data = (m as { data?: unknown }).data;
     if (data instanceof Uint8Array && (data.byteOffset !== 0 || data.byteLength !== data.buffer.byteLength)) {
-      return { t: 'chunk', data: data.slice() };
+      return { t: 'chunk', data: compact(data) };
     }
   }
   return m;
@@ -274,7 +274,7 @@ export function later(fn: () => void, ms: number): Timer {
 }
 
 export function compact(b: Uint8Array): Uint8Array {
-  return b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice();
+  return b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : new Uint8Array(b);
 }
 
 export function exceedsLimit(d: string | Uint8Array, limit: number): boolean {

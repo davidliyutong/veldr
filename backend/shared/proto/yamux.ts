@@ -967,7 +967,7 @@ export class NativeYamuxStreamAdapter extends Duplex implements MuxStream {
   }
 
   async takeNativeSpliceHandle(): Promise<NativeSpliceHandoff | null> {
-    if (this.destroyed || this.mux.closed || this.state !== 'open') return null;
+    if (this.destroyed || this.mux.closed || (this.state !== 'open' && this.state !== 'received-fin')) return null;
     const handle = this.native.spliceHandle;
     if (!handle) return null;
     this.state = 'spliced';

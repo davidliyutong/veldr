@@ -47,6 +47,8 @@ function trackBufferedResponse(c: Ctx): () => Response | undefined {
   const origHtml = c.html;
   const origBody = c.body;
   const origNewResponse = c.newResponse;
+  const isBufferedBody = (data: unknown): boolean =>
+    data == null || typeof data === 'string' || data instanceof ArrayBuffer || ArrayBuffer.isView(data);
   Object.defineProperties(c, {
     json: {
       value: (...args: Parameters<typeof origJson>) => {
@@ -75,8 +77,7 @@ function trackBufferedResponse(c: Ctx): () => Response | undefined {
     body: {
       value: (...args: Parameters<typeof origBody>) => {
         const res = origBody(...args);
-        const data: unknown = args[0];
-        if (data === null || !(data instanceof ReadableStream)) buffered = res;
+        if (isBufferedBody(args[0])) buffered = res;
         return res;
       },
       configurable: true,
@@ -84,8 +85,7 @@ function trackBufferedResponse(c: Ctx): () => Response | undefined {
     newResponse: {
       value: (...args: Parameters<typeof origNewResponse>) => {
         const res = origNewResponse(...args);
-        const data: unknown = args[0];
-        if (data === null || !(data instanceof ReadableStream)) buffered = res;
+        if (isBufferedBody(args[0])) buffered = res;
         return res;
       },
       configurable: true,

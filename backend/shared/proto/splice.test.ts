@@ -141,6 +141,32 @@ describe.skipIf(!resolveNativeAddonSync()).each([
         for (const c of wedgedConns) c.destroy();
         wedgedSrv.close();
       }
+
+      // 3. Peer half-close ('received-fin') before takeNativeSpliceHandle() still splices cleanly.
+      {
+        const { local: l3, remote: r3 } = await openPair(pair);
+        const receivedHead = new Promise<Buffer>((res) => l3.once('data', res));
+        const receivedFin = new Promise<void>((res) => l3.once('end', res));
+        r3.end('pipelined-fin-payload');
+        const head = await receivedHead;
+        await receivedFin;
+        expect(l3.readableEnded).toBe(true);
+
+        const u3 = await addon.unixConnectSpliceHandle!(sockPath, 2000);
+        const h3 = await l3.takeNativeSpliceHandle!();
+        expect(h3).not.toBeNull();
+        const initial = h3!.initialReadBytes ? Buffer.concat([head, h3!.initialReadBytes]) : head;
+        const s3 = addon.spliceStreams(u3.handle, h3!.handle, initial, 64 * 1024, 5000);
+        u3.close();
+        const remoteGot = (async () => {
+          const parts: Buffer[] = [];
+          for await (const c of r3) parts.push(Buffer.from(c));
+          return Buffer.concat(parts);
+        })();
+        const rep3 = await s3.wait();
+        expect(rep3.outcome).toBe('closed');
+        expect((await remoteGot).toString()).toBe('echo:pipelined-fin-payload');
+      }
     } finally {
       srv.close();
       pair.near.close();

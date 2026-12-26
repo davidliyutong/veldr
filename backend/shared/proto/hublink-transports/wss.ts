@@ -257,6 +257,24 @@ export function wrapWebSocketTransport(ws: WebSocket, opts: WrapWsOptions): Tran
       }
       closeListeners.add(fn);
     },
+    pauseInbound() {
+      if (closed) return;
+      try {
+        if (typeof ws.pause === 'function') ws.pause();
+        else rawSocket?.pause?.();
+      } catch {
+        rawSocket?.pause?.();
+      }
+    },
+    resumeInbound() {
+      if (closed) return;
+      try {
+        if (typeof ws.resume === 'function') ws.resume();
+        else rawSocket?.resume?.();
+      } catch {
+        rawSocket?.resume?.();
+      }
+    },
   };
 }
 

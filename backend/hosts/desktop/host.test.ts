@@ -949,17 +949,104 @@ describe('channels of the app over stdio mux', () => {
     smallServer.streamAttach(opened.stream.id);
     smallServer.streamPause(opened.stream.id, false);
     const in2 = smallServer.pushWire(send2.outbound.outboundWire!);
-    expect(in2.shouldPauseInbound).toBe(true); // 40 KiB >= 32 KiB
+    expect(in2.shouldPauseInbound).toBe(true); // peek: 40 KiB >= 32 KiB
+    expect(smallServer.shouldPauseInbound).toBe(true); // latch updates after drain pass
     smallServer.streamResume(opened.stream.id);
     expect(smallServer.streamTryRecv(opened.stream.id)?.kind).toBe('message'); // 20 KiB left > 16 KiB -> still paused!
     expect(smallServer.shouldPauseInbound).toBe(true);
     expect(smallServer.streamTryRecv(opened.stream.id)?.kind).toBe('message'); // 0 KiB <= 16 KiB -> unpaused!
     expect(smallServer.shouldPauseInbound).toBe(false);
 
+    // Post-drain hysteresis (#230 P2 #6): paused stream holds 20 KiB (< 32 KiB),
+    // active sibling transiently crosses 32 KiB and is drained -> stays unpaused.
+    const s1 = smallClient.openStream('channel', Buffer.from('p'), false);
+    const s1Send = smallClient.streamTrySend(s1.stream.id, Buffer.alloc(20 * 1024, 3), false, 0);
+    smallServer.pushWire(Buffer.concat([s1.outbound.outboundWire!, s1Send.outbound.outboundWire!]));
+    smallServer.streamAttach(s1.stream.id);
+    smallServer.streamPause(s1.stream.id, false);
+    expect(smallServer.shouldPauseInbound).toBe(false);
+    const s2 = smallClient.openStream('channel', Buffer.from('a'), false);
+    const s2Send = smallClient.streamTrySend(s2.stream.id, Buffer.alloc(16 * 1024, 4), false, 0);
+    const inBurst = smallServer.pushWire(Buffer.concat([s2.outbound.outboundWire!, s2Send.outbound.outboundWire!]));
+    expect(inBurst.shouldPauseInbound).toBe(true); // transient 36 KiB >= 32 KiB
+    smallServer.streamAttach(s2.stream.id);
+    expect(smallServer.streamTryRecv(s2.stream.id)?.kind).toBe('message'); // drained back to 20 KiB
+    expect(smallServer.shouldPauseInbound).toBe(false);
+
     // Silence unused resumeCalls lint while verifying stream cleanup
     expect(resumeCalls).toBeGreaterThanOrEqual(0);
     parent.close();
     child.close();
+  });
+
+  test('re-entrant 70 KiB bulk download + end and 300 KiB control sends preserve strict wire frame order', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+
+    // 1. Re-entrant 70 KiB bulk `download` trySend + end() inside onStream (singlePipeBulkBurst = 1).
+    {
+      const toChild = new PassThrough();
+      const fromChild = new PassThrough();
+      const bulkPayload = Buffer.alloc(70 * 1024);
+      for (let i = 0; i < bulkPayload.length; i++) bulkPayload[i] = (i * 13 + 7) & 0xff;
+
+      const child = createStdioMux(
+        'responder',
+        toChild,
+        fromChild,
+        {},
+        {
+          onStream(s) {
+            expect(s.trySend(bulkPayload)).toBe(true);
+            s.end();
+          },
+        },
+      );
+      const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+      const st = parent.openStream({ kind: 'download', payload: Buffer.from('dl') });
+      const parts: Buffer[] = [];
+      const done = Promise.withResolvers<void>();
+      st.onMessage((chunk) => parts.push(Buffer.from(chunk)));
+      st.onEnd(() => done.resolve());
+      await done.promise;
+      expect(Buffer.concat(parts).equals(bulkPayload)).toBe(true);
+      parent.close();
+      child.close();
+    }
+
+    // 2. Re-entrant 300 KiB control trySend inside onMessage (> 256 KiB STDIO_OUTBOUND_MAX_BYTES).
+    {
+      const toChild = new PassThrough();
+      const fromChild = new PassThrough();
+      const bigControl = Buffer.alloc(300 * 1024);
+      for (let i = 0; i < bigControl.length; i++) bigControl[i] = (i * 31 + 3) & 0xff;
+
+      const child = createStdioMux(
+        'responder',
+        toChild,
+        fromChild,
+        {},
+        {
+          onStream(s) {
+            s.onMessage(() => {
+              expect(s.trySend(bigControl)).toBe(true);
+              s.end();
+            });
+          },
+        },
+      );
+      const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+      const st = parent.openStream({ kind: 'request', payload: Buffer.from('req') });
+      const parts: Buffer[] = [];
+      const done = Promise.withResolvers<void>();
+      st.onMessage((chunk) => parts.push(Buffer.from(chunk)));
+      st.onEnd(() => done.resolve());
+      st.trySend(Buffer.from('go'));
+      await done.promise;
+      expect(parts).toHaveLength(1);
+      expect(parts[0]!.equals(bigControl)).toBe(true);
+      parent.close();
+      child.close();
+    }
   });
 });
 

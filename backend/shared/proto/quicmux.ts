@@ -230,7 +230,7 @@ export class QuicStream extends Duplex implements MuxStream {
   /** Transfers ownership of the underlying `NativeQuicStream` to `net-splice`,
    * preserving every already-buffered byte in exact order with zero loss. */
   async takeNativeSpliceHandle(): Promise<NativeSpliceHandoff | null> {
-    if (this.destroyed || this.mux.closed || this.state !== 'open') return null;
+    if (this.destroyed || this.mux.closed || (this.state !== 'open' && this.state !== 'received-fin')) return null;
     const handle = this.native.spliceHandle;
     if (!handle) return null;
     this.state = 'spliced';

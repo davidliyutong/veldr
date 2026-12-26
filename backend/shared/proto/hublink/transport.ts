@@ -50,6 +50,9 @@ export interface Transport {
   readonly kind: TransportKind;
   close(reason?: string): void;
   onClose(fn: (reason: string) => void): void;
+  /** Optional inbound backpressure hooks for socket-backed transports (e.g. WSS). */
+  pauseInbound?(): void;
+  resumeInbound?(): void;
 }
 
 /** Minimum Transport.maxMessage required by hublink (64 KiB). */
@@ -172,6 +175,8 @@ export function firstControl<K extends TransportKind>(
     lanes: isSinglePipe(source) ? { control, bulk: control, events: control } : { ...source.lanes, control },
     close: (reason?: string) => source.close(reason),
     onClose: (fn: (reason: string) => void) => source.onClose(fn),
+    ...(source.pauseInbound ? { pauseInbound: () => source.pauseInbound!() } : {}),
+    ...(source.resumeInbound ? { resumeInbound: () => source.resumeInbound!() } : {}),
   };
   const resume = () => {
     if (state.kind === 'closed') throw options.error(state.reason);

@@ -86,7 +86,7 @@ export function dialSocket(path: string, timeoutMs = 5000): Promise<Socket> {
  * reply, then bytes both ways until both directions finish. opened runs once the pipe is open. */
 export async function pipeUnix(conn: Conn, path: string, opened?: () => void): Promise<void> {
   const st = conn.stream;
-  const addon = st.takeNativeSpliceHandle && !st.readableEnded ? getLoadedNativeAddonSync() : null;
+  const addon = st.takeNativeSpliceHandle && !st.destroyed ? getLoadedNativeAddonSync() : null;
   if (addon?.unixConnectSpliceHandle && st.takeNativeSpliceHandle) {
     let unix: NativeUnixSpliceHandle;
     try {

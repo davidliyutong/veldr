@@ -3183,9 +3183,6 @@ pub const Server = struct {
         if (term.meta.reason) |r| {
             if (std.mem.eql(u8, r, "stop_requested")) return;
         }
-        const prev_dirty = term.meta_dirty;
-        term.meta_dirty = false;
-        errdefer term.meta_dirty = prev_dirty;
         const st = &(self.store orelse return error.CoreStopped);
         if (term.meta.keep) {
             try st.recordTermination(term.meta.address, term.meta.pid orelse 0, term.meta.created_ms, sig);
@@ -4496,13 +4493,28 @@ test "Server batches display metadata, flushes on clean detach barrier, and keep
         try std.testing.expectEqualStrings("initial", before.title);
     }
 
-    // Lifecycle write (`recordTermination`) clears meta_dirty and persists immediately with synchronous=FULL.
+    // Lifecycle write (`recordTermination`) persists reason/signal immediately with
+    // synchronous=FULL without touching display columns, so `term.meta_dirty` stays true
+    // and the batched display flush still persists title/cwd/cols/rows while keeping reason.
     try srv.recordTermination(term, null);
-    try std.testing.expect(!term.meta_dirty);
+    try std.testing.expect(term.meta_dirty);
     {
         var after_term = (try srv.store.?.getTerminal("t1")).?;
         defer after_term.deinit(a);
         try std.testing.expectEqualStrings("stop_requested", after_term.reason.?);
+        try std.testing.expectEqualStrings("initial", after_term.title);
+    }
+
+    srv.flushDirtyMetadata();
+    try std.testing.expect(!term.meta_dirty);
+    {
+        var after_flush = (try srv.store.?.getTerminal("t1")).?;
+        defer after_flush.deinit(a);
+        try std.testing.expectEqualStrings("batched-title", after_flush.title);
+        try std.testing.expectEqualStrings("/batched-cwd", after_flush.cwd);
+        try std.testing.expectEqual(@as(u16, 111), after_flush.cols);
+        try std.testing.expectEqual(@as(u16, 33), after_flush.rows);
+        try std.testing.expectEqualStrings("stop_requested", after_flush.reason.?);
     }
 
     // Make another dirty display update, then cleanly detach (shutdown with stop_kill_terminals=false):
