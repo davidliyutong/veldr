@@ -20,7 +20,7 @@ import * as fs from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { sameFile } from '#shared/host/regular.ts';
 import { MODE_BITS, owned } from './owner.ts';
-import { closeConn, DB, NewerError, open, userVersion, type Conn } from './store.ts';
+import { closeConn, DB, NewerError, notLink, open, userVersion, type Conn } from './store.ts';
 
 /** The name of a machine's shared database in its agent's data directory,
  * which is kept per host (hostFile: ~/.<slug>[-<instance>]/machine-<host>.db).
@@ -53,10 +53,46 @@ export interface Pool {
    * replaced since is opened again. */
   file: fs.BigIntStats;
   refs: number;
+  /** Set when a SQLite I/O/corruption error or dirty transaction state makes
+   * retaining the connection across handles unsafe. */
+  poisoned?: boolean;
+  /** Armed while parked idle (refs === 0) under opt-in worker retention. */
+  idleTimer?: ReturnType<typeof setTimeout>;
 }
+
+/** Opt-in per-worker-thread retention settings for idle shared pools.
+ * Never enabled globally on the main thread or maintenance workers. */
+export interface SharedPoolRetentionOptions {
+  /** How long an idle connection (refs === 0) stays warm before closing, in ms. */
+  readonly idleMs: number;
+  /** Maximum number of idle pools retained simultaneously (LRU-evicted; default 4). */
+  readonly maxPools?: number;
+}
+
+export interface SharedPoolRetentionStats {
+  readonly hits: number;
+  readonly misses: number;
+  readonly evicted: number;
+  readonly retained: number;
+}
+
+export interface SharedPoolRetention {
+  /** Immediately closes retained idle pool(s) (all if path omitted, or the matching path). */
+  release(path?: string): void;
+  stats(): SharedPoolRetentionStats;
+}
+
+const DEFAULT_MAX_RETAINED_POOLS = 4;
+const SIDE_FILES = ['-wal', '-shm', '-journal'] as const;
 
 /** The pools this process has open, by path. */
 export const pools = new Map<string, Pool>();
+
+let retentionConfig: { readonly idleMs: number; readonly maxPools: number } | null = null;
+/** Retained idle pools (refs === 0), maintained in LRU insertion order. */
+const idlePools = new Set<Pool>();
+const closedPools = new WeakSet<Pool>();
+const retentionStats = { hits: 0, misses: 0, evicted: 0 };
 
 const lstat = (p: string): fs.BigIntStats | undefined => {
   try {
@@ -65,6 +101,115 @@ const lstat = (p: string): fs.BigIntStats | undefined => {
     return undefined;
   }
 };
+
+function closePoolOnce(p: Pool): void {
+  if (closedPools.has(p)) return;
+  closedPools.add(p);
+  closeConn(p.conn);
+}
+
+function evictIdle(p: Pool, countEvicted = true): void {
+  if (p.idleTimer !== undefined) {
+    clearTimeout(p.idleTimer);
+    p.idleTimer = undefined;
+  }
+  const wasIdle = idlePools.delete(p);
+  if (p.refs > 0) return;
+  if (pools.get(p.path) === p) pools.delete(p.path);
+  if (wasIdle && countEvicted) retentionStats.evicted++;
+  closePoolOnce(p);
+}
+
+function releaseRetained(path?: string): void {
+  if (path === undefined) {
+    for (const p of [...idlePools]) evictIdle(p, false);
+    return;
+  }
+  const resolved = isAbsolute(path) ? resolveDir(resolve(path)) : resolve(path);
+  const st = lstat(resolved);
+  for (const p of [...idlePools]) {
+    if (p.path === resolved || (st && sameFile(st, p.file))) evictIdle(p, false);
+  }
+}
+
+/** Configures opt-in idle connection retention for the current thread (typically
+ * a long-lived state worker thread). Passing null disables retention and closes
+ * all currently retained idle connections immediately. */
+export function configureSharedPoolRetention(opts: SharedPoolRetentionOptions | null): SharedPoolRetention {
+  if (opts === null) {
+    retentionConfig = null;
+    releaseRetained();
+    retentionStats.hits = 0;
+    retentionStats.misses = 0;
+    retentionStats.evicted = 0;
+  } else {
+    const idleMs = opts.idleMs;
+    const maxPools = opts.maxPools ?? DEFAULT_MAX_RETAINED_POOLS;
+    if (!Number.isFinite(idleMs) || idleMs <= 0) throw new RangeError(`store: retention idleMs must be > 0 (got ${idleMs})`);
+    if (!Number.isInteger(maxPools) || maxPools < 1) throw new RangeError(`store: retention maxPools must be >= 1 (got ${maxPools})`);
+    const sameConfig = retentionConfig !== null && retentionConfig.idleMs === idleMs && retentionConfig.maxPools === maxPools;
+    retentionConfig = { idleMs, maxPools };
+    if (!sameConfig) {
+      retentionStats.hits = 0;
+      retentionStats.misses = 0;
+      retentionStats.evicted = 0;
+      for (const p of [...idlePools]) {
+        if (p.idleTimer !== undefined) clearTimeout(p.idleTimer);
+        p.idleTimer = setTimeout(() => evictIdle(p, true), idleMs);
+        p.idleTimer.unref?.();
+      }
+      while (idlePools.size > maxPools) {
+        const oldest = idlePools.values().next().value;
+        if (!oldest) break;
+        evictIdle(oldest, true);
+      }
+    }
+  }
+  return {
+    release: releaseRetained,
+    stats: () => ({
+      hits: retentionStats.hits,
+      misses: retentionStats.misses,
+      evicted: retentionStats.evicted,
+      retained: idlePools.size,
+    }),
+  };
+}
+
+function reusePool(p: Pool, requestedPath: string): DB {
+  const wasIdle = p.refs === 0;
+  if (wasIdle) {
+    if (p.idleTimer !== undefined) {
+      clearTimeout(p.idleTimer);
+      p.idleTimer = undefined;
+    }
+    idlePools.delete(p);
+    // Side-file symlink guard (docs/features/38-sqlite-state.md Invariant #1):
+    // an idle connection must refuse any swapped -wal/-shm/-journal symlink.
+    try {
+      for (const suffix of SIDE_FILES) notLink(p.path + suffix);
+      if (requestedPath !== p.path) {
+        notLink(requestedPath);
+        for (const suffix of SIDE_FILES) notLink(requestedPath + suffix);
+      }
+    } catch (e) {
+      if (pools.get(p.path) === p) pools.delete(p.path);
+      closePoolOnce(p);
+      throw e;
+    }
+  }
+  try {
+    const db = handle(p, true);
+    if (retentionConfig && wasIdle) retentionStats.hits++;
+    return db;
+  } catch (e) {
+    if (wasIdle) {
+      if (pools.get(p.path) === p) pools.delete(p.path);
+      closePoolOnce(p);
+    }
+    throw e;
+  }
+}
 
 /** Opens the shared database at path, an absolute path, as open does
  * (creating it and its directory, private to the user), with the store's
@@ -79,15 +224,17 @@ export function openShared(path: string): DB {
   const st = lstat(path);
   const p = pools.get(path);
   if (p) {
-    if (st && sameFile(st, p.file)) return handle(p);
-    // The file went or was replaced: its holders keep the old pool until
-    // they close it.
+    if (st && sameFile(st, p.file)) return reusePool(p, path);
+    // The file went or was replaced: remove from pools. An idle pool is closed
+    // immediately so no FD leaks; active holders keep their old pool until close.
     pools.delete(path);
+    if (p.refs === 0) evictIdle(p, false);
   }
   if (st) {
     // The same file by another path (a link above it).
-    for (const q of pools.values()) if (sameFile(st, q.file)) return handle(q);
+    for (const q of pools.values()) if (sameFile(st, q.file)) return reusePool(q, path);
   }
+  if (retentionConfig) retentionStats.misses++;
   const db = open(path, { migrations: LAYOUT });
   const file = lstat(path);
   if (!file) {
@@ -96,7 +243,7 @@ export function openShared(path: string): DB {
   }
   const pool: Pool = { path, conn: db.conn, file, refs: 0 };
   pools.set(path, pool);
-  return handle(pool);
+  return handle(pool, false);
 }
 
 /** Borrow one connection for a synchronous operation, including all the
@@ -168,18 +315,48 @@ function writableLayout(conn: Conn): boolean {
   return false;
 }
 
-function handle(p: Pool): DB {
-  if (p.refs) writableLayout(p.conn);
+function handle(p: Pool, reused: boolean): DB {
+  if (reused) writableLayout(p.conn);
   else if (p.conn.newer) p.conn.newer = newerLayout(p.conn.version);
   p.refs++;
   return new DB(p.conn, p);
 }
 
-/** Releases a handle of p, and closes p with its last handle. */
+function canRetain(p: Pool): boolean {
+  if (p.poisoned) return false;
+  if (p.conn.depth !== 0) return false;
+  try {
+    if ((p.conn.sqlite as { isTransaction?: boolean }).isTransaction === true) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/** Releases a handle of p, and closes p with its last handle (or parks it idle
+ * when opt-in per-worker retention is enabled and the connection is healthy). */
 export function releaseHandle(p: Pool): void {
   if (--p.refs > 0) return;
+  if (retentionConfig && pools.get(p.path) === p && canRetain(p)) {
+    if (p.idleTimer !== undefined) clearTimeout(p.idleTimer);
+    p.idleTimer = setTimeout(() => evictIdle(p, true), retentionConfig.idleMs);
+    p.idleTimer.unref?.();
+    idlePools.delete(p);
+    idlePools.add(p);
+    while (idlePools.size > retentionConfig.maxPools) {
+      const oldest = idlePools.values().next().value;
+      if (!oldest || oldest === p) break;
+      evictIdle(oldest, true);
+    }
+    return;
+  }
+  if (p.idleTimer !== undefined) {
+    clearTimeout(p.idleTimer);
+    p.idleTimer = undefined;
+  }
+  idlePools.delete(p);
   if (pools.get(p.path) === p) pools.delete(p.path);
-  closeConn(p.conn);
+  closePoolOnce(p);
 }
 
 /** path in the directory its directory links to, when that directory is a

@@ -46,6 +46,14 @@ function byIndex(a: Element, b: Element): number {
 
 type ApplyResult = { readonly ok: true } | { readonly ok: false; readonly bytes: number };
 
+export interface SceneSavePayload {
+  readonly data: WhiteboardData;
+  /** Referenced file IDs already persisted on disk and omitted from data.files. */
+  readonly unchangedFiles: readonly string[];
+  /** Complete set of file IDs that exist in storage once this save commits. */
+  readonly persistedFiles: readonly string[];
+}
+
 export class LiveScene {
   /** The elements not deleted, in the order they were first stored or drawn. */
   readonly #elements = new Map<string, Element>();
@@ -56,6 +64,8 @@ export class LiveScene {
   readonly #extra: Record<string, unknown>;
   /** Every image the session knows, referenced or not: its JSON's size. */
   readonly #files = new Map<string, { data: BoardFile; bytes: number }>();
+  /** File IDs known to be persisted in storage (omitted from repeat autosaves). */
+  readonly #persistedFileIds = new Set<string>();
   /** How many elements reference each image. */
   readonly #refs = new Map<string, number>();
   readonly #max: number;
@@ -66,7 +76,10 @@ export class LiveScene {
     this.#appState = { ...appState };
     this.#max = maxBytes;
     for (const [id, file] of Object.entries(files ?? {})) {
-      if (file && typeof file === 'object') this.#files.set(id, { data: file as BoardFile, bytes: utf8Length(JSON.stringify(file)) });
+      if (file && typeof file === 'object') {
+        this.#files.set(id, { data: file as BoardFile, bytes: utf8Length(JSON.stringify(file)) });
+        this.#persistedFileIds.add(id);
+      }
     }
     for (const el of elements) if (isElement(el)) this.#set(el);
   }
@@ -212,5 +225,34 @@ export class LiveScene {
       if (file) files[id] = file.data;
     }
     return { ...this.#extra, appState: { ...this.#appState }, elements: [...this.#elements.values()].sort(byIndex), files };
+  }
+
+  /** Builds an incremental save payload that omits already-persisted image blobs
+   * (listing them in unchangedFiles) so 1s autosaves skip multi-megabyte files. */
+  toSavePayload(): SceneSavePayload {
+    const files: Record<string, unknown> = Object.create(null);
+    const unchangedFiles: string[] = [];
+    const persistedFiles: string[] = [];
+    for (const id of this.#refs.keys()) {
+      const file = this.#files.get(id);
+      if (!file) continue;
+      persistedFiles.push(id);
+      if (this.#persistedFileIds.has(id)) {
+        unchangedFiles.push(id);
+      } else {
+        files[id] = file.data;
+      }
+    }
+    return {
+      data: { ...this.#extra, appState: { ...this.#appState }, elements: [...this.#elements.values()].sort(byIndex), files },
+      unchangedFiles,
+      persistedFiles,
+    };
+  }
+
+  /** Records the exact set of file IDs persisted by the last committed save. */
+  markFilesPersisted(fileIds: Iterable<string>): void {
+    this.#persistedFileIds.clear();
+    for (const id of fileIds) this.#persistedFileIds.add(id);
   }
 }

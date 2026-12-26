@@ -8,6 +8,10 @@ export {
   NewerError,
   exists,
   openShared,
+  configureSharedPoolRetention,
+  type SharedPoolRetention,
+  type SharedPoolRetentionOptions,
+  type SharedPoolRetentionStats,
 } from '../shared/store/index.ts';
 export { registerMachineCleanup } from '../shared/plugins/storage.ts';
 export type { MachineOwner } from '../kernel/plugins/machines.ts';

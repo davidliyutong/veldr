@@ -563,4 +563,44 @@ describe('the scene a session holds', () => {
       Buffer.byteLength(JSON.stringify(new LiveScene({ elements: [] }, 1 << 20).toData())),
     );
   });
+
+  test('autosaves skip already-persisted file blobs, prune deleted images, and re-persist on undo', async () => {
+    const store = new HeldStore();
+    const h = harness({ store });
+    const b = await h.board();
+    const a = h.page();
+    a.open(b.id);
+    await waitFor('joined', () => !!a.of('joined').length);
+
+    const file = { id: 'img1', mimeType: 'image/png', dataURL: 'data:image/png;base64,' + 'A'.repeat(256), created: 1 };
+    expect((await h.request('PUT', `/api/p/whiteboard/boards/${b.id}/files/img1`, { body: JSON.stringify(file) })).status).toBe(200);
+
+    a.claim(b.id, a.joined().at);
+    // Stroke 1 adds image element: first save persists img1 in data.files (not unchangedFiles).
+    a.stroke(b.id, 1, [el('pic', 1, { type: 'image', fileId: 'img1' })]);
+    await waitFor('first save', () => a.of('saved').at(-1)?.n === 1);
+    expect(store.saves[0]?.data.files).toEqual({ img1: file });
+    expect(store.saves[0]?.unchangedFiles).toBeUndefined();
+
+    // Stroke 2 adds a rectangle: second save omits img1 from data.files and lists it in unchangedFiles!
+    a.stroke(b.id, 2, [el('r1', 1)]);
+    await waitFor('second save', () => a.of('saved').at(-1)?.n === 2);
+    expect(store.saves[1]?.data.files).toEqual({});
+    expect(store.saves[1]?.unchangedFiles).toEqual(['img1']);
+    expect(await store.getFile(b.id, 'img1')).toEqual(file);
+
+    // Stroke 3 deletes the image element: third save omits img1 from both, pruning it from storage.
+    a.stroke(b.id, 3, [el('pic', 2, { isDeleted: true })]);
+    await waitFor('third save', () => a.of('saved').at(-1)?.n === 3);
+    expect(store.saves[2]?.data.files).toEqual({});
+    expect(store.saves[2]?.unchangedFiles).toBeUndefined();
+    expect(await store.getFile(b.id, 'img1')).toBeUndefined();
+
+    // Stroke 4 restores (undoes) the image element: fourth save re-sends img1 in data.files!
+    a.stroke(b.id, 4, [el('pic', 3, { type: 'image', fileId: 'img1' })]);
+    await waitFor('fourth save', () => a.of('saved').at(-1)?.n === 4);
+    expect(store.saves[3]?.data.files).toEqual({ img1: file });
+    expect(store.saves[3]?.unchangedFiles).toBeUndefined();
+    expect(await store.getFile(b.id, 'img1')).toEqual(file);
+  });
 });

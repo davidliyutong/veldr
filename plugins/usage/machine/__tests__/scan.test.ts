@@ -733,3 +733,41 @@ test('charge retention starts with pricing and reads do not extend it', async ()
   expect(chargeBatch(base, { ...batch, now: batch.now + 89 * 86400_000 })).toEqual([quote]);
   expect(chargeBatch(base, { ...batch, now: batch.now + 90 * 86400_000 })).toEqual([null]);
 });
+
+test('cacheOperations retains SQLite connection on worker thread and releases on dispose after finishLoad', async () => {
+  const { existsSync, writeFileSync } = await import('node:fs');
+  const { Worker } = await import('node:worker_threads');
+  const { StateWorker } = await import('../../../../backend/shared/lib/state-worker.ts');
+  const base = tempHome();
+  const dbPath = cacheDB(base);
+  const cacheUrl = new URL('../cache.ts', import.meta.url).href;
+  const workerLibUrl = new URL('../../../../backend/shared/lib/state-worker.ts', import.meta.url).href;
+  const script = join(base, 'cache-ret-worker.ts');
+  writeFileSync(
+    script,
+    `
+    import { workerData } from 'node:worker_threads';
+    import { serveStateWorker } from ${JSON.stringify(workerLibUrl)};
+    import { cacheOperations } from ${JSON.stringify(cacheUrl)};
+    serveStateWorker(cacheOperations(workerData.base));
+    `,
+  );
+  const w = new StateWorker<ReturnType<typeof import('../cache.ts').cacheOperations>>(() => new Worker(script, { workerData: { base } }));
+  try {
+    const sig = AbortSignal.timeout(5_000);
+    const quote = { priced: true, cost: 1, label: 'ok', basis: 'user' as const };
+    const batch = { scope: 's', keys: ['k1'], now: Date.UTC(2027, 0, 1) };
+    expect(await w.write('charges', sig, { ...batch, save: [{ quote, key: 'k1', version: 'v1' }] })).toEqual([quote]);
+    // Connection stays warm on the worker thread across calls.
+    expect(existsSync(dbPath + '-wal')).toBe(true);
+    expect(await w.request('charges', sig, batch)).toEqual([quote]);
+    expect(existsSync(dbPath + '-wal')).toBe(true);
+
+    // Start a load and then dispose(): finishes load and releases retained connection immediately.
+    await w.request('load', sig, 1, true);
+    await w.request('dispose', sig);
+    expect(existsSync(dbPath + '-wal')).toBe(false);
+  } finally {
+    await w.close();
+  }
+});

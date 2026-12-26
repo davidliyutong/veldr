@@ -344,7 +344,13 @@ class LiveBoard {
     writes.done = (async () => {
       let failed = false;
       try {
-        const res = await this.#o.store.save(this.id, { version: this.version, data: phase.scene.toData(), nowMs: this.#o.now() });
+        const payload = phase.scene.toSavePayload();
+        const res = await this.#o.store.save(this.id, {
+          version: this.version,
+          data: payload.data,
+          ...(payload.unchangedFiles.length > 0 ? { unchangedFiles: payload.unchangedFiles } : {}),
+          nowMs: this.#o.now(),
+        });
         if (this.phase !== phase) return;
         if (!res.ok) {
           if (res.reason === 'not_found') return this.#end({ t: 'gone', board: this.id });
@@ -355,6 +361,7 @@ class LiveBoard {
           failed = true;
           return;
         }
+        phase.scene.markFilesPersisted(payload.persistedFiles);
         phase.failures = 0;
         this.version = res.board.version;
         this.storedSeq = seq;
