@@ -622,6 +622,10 @@ export async function bootApp(
       }),
   });
   state.profileWhitelist = profiles;
+  // Populate allowed profiles and UA modes synchronously before any early
+  // browser.create IPC arrives; icon fetching stays deferred until post-ready
+  // (state.webAppIcons is constructed below) so persist:browser stays lazy.
+  profiles.sync();
   webApps.onChange((rev) => {
     profiles.sync();
     broadcastWebAppsCatalog(state, rev);
@@ -769,8 +773,9 @@ export async function bootApp(
   state.serving = true;
   gate.hubReady();
   schedulePostReady(state, () => {
-    // Startup discovers registrations. Only explicit removals authorize cleanup.
-    profiles.sync();
+    // Sync web app auto-icons lazily after reveal so persist:browser stays
+    // uninstantiated during cold start.
+    state.webAppIcons?.sync(profiles.apps());
     void hubsManager.start();
     if (debugPort.kind === 'enabled') {
       const endpoint = readDevToolsEndpoint(userDataDir);

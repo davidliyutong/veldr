@@ -162,6 +162,10 @@ function staticWorkbenchImports(root: string, entry: string, allImports: Readonl
         found.add('@host/icons');
         continue;
       }
+      if (path === 'react/jsx-dev-runtime') {
+        found.add('react/jsx-runtime');
+        continue;
+      }
       if (WORKBENCH_SPEC.test(path)) {
         found.add(path);
         continue;

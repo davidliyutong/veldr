@@ -58,6 +58,7 @@ const BACKOFF_MIN_MS = 300;
 const MAX_OFFLINE_MESSAGES = 256;
 const MAX_OFFLINE_LENGTH = 256 << 10;
 const MAX_PRECONNECT_INCOMING = 512;
+const PRECONNECT_SNAPSHOT_TYPES: ReadonlySet<unknown> = new Set(['machines', 'plugins', 'settings', 'keybindings']);
 
 class Conn {
   private readonly channel = new SocketCycle(
@@ -141,7 +142,16 @@ class Conn {
       if (!attempt.current()) return;
       const message = eventMessage(event);
       if (!message) return;
-      if (!this.listener && this.incoming.length >= MAX_PRECONNECT_INCOMING) this.incoming.shift();
+      if (!this.listener) {
+        if (PRECONNECT_SNAPSHOT_TYPES.has(message.t)) {
+          const prev = this.incoming.findIndex((m) => m.t === message.t);
+          if (prev >= 0) this.incoming.splice(prev, 1);
+        }
+        if (this.incoming.length >= MAX_PRECONNECT_INCOMING) {
+          const drop = this.incoming.findIndex((m) => !PRECONNECT_SNAPSHOT_TYPES.has(m.t));
+          this.incoming.splice(drop >= 0 ? drop : 0, 1);
+        }
+      }
       this.incoming.push(message);
       if (this.listener) this.scheduleFlush();
     };

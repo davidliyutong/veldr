@@ -1118,3 +1118,17 @@ test('persist:browser session stays uninstantiated until lazily needed by clearP
   assert.ok(ses.willDownloadHandler);
   assert.equal(ses.getUserAgent(), STANDARD_UA);
 });
+
+test('syncing ProfileWhitelist before WebAppIcons exists resolves custom profiles early while keeping persist:browser lazy', async () => {
+  const f = await createFixture(['work'], { blockWebAuthn: true });
+  f.setApps([{ id: 'app-work', name: 'Work Mail', url: 'https://work.example/', profile: 'work' }]);
+  // Simulates lifecycle.ts calling profiles.sync() right after webApps.load() (before webAppIcons exists / post-ready sync).
+  const synced = f.profiles.sync();
+  assert.equal(synced.ok, true);
+  assert.deepEqual(f.profiles.resolve('work'), { ok: true, partition: 'persist:profile-work', profile: 'work' });
+  assert.equal(f.sessions.size, 0, 'profiles.sync() before post-ready icon sync never touches persist:browser or profile sessions');
+
+  // An early restored Browser/Web App pane creating a custom-profile view succeeds immediately instead of returning unknown_profile.
+  assert.deepEqual(f.host.create('main', { viewId: 'v-work', url: 'https://work.example/', profile: 'work' }), { ok: true });
+  assert.equal(f.sessions.size, 0);
+});

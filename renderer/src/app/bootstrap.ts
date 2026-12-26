@@ -5,9 +5,9 @@
 import { latestLoad } from '../lib/listReader';
 import { applySession } from '../platform/access';
 import { currentAppearance } from '../core/appearance';
-import { storage } from '@workspace/client-core/brand';
+import { APP_SLUG, storage } from '@workspace/client-core/brand';
 import { isLocale } from '@workspace/ui/locale';
-import { loadLocale } from '../i18n';
+import { detectLocale, loadLocale } from '../i18n';
 import { loadKeybindings } from '../commands/keybindings';
 import { getPrefs, usePrefs } from '../core/prefs';
 import { loadOwner } from '../core/settings';
@@ -18,6 +18,26 @@ import { loadTermFont, type TermFontWeight } from '@workspace/terminal/fonts';
 
 const FONT_WEIGHT_KEY = 'termFontWeight';
 const LOCALE_CACHE_KEY = 'locale';
+const LOCALE_RELOAD_GUARD_KEY = `${APP_SLUG}.localeReloaded`;
+
+function clearLocaleReloadGuard(): void {
+  try {
+    sessionStorage.removeItem(LOCALE_RELOAD_GUARD_KEY);
+  } catch {
+    // Storage refused.
+  }
+}
+
+function claimLocaleReloadGuard(target: string): boolean {
+  try {
+    if (sessionStorage.getItem(LOCALE_RELOAD_GUARD_KEY) === target) return false;
+    sessionStorage.setItem(LOCALE_RELOAD_GUARD_KEY, target);
+    return true;
+  } catch {
+    // Without sessionStorage, refuse to reload so restricted storage never loops.
+    return false;
+  }
+}
 
 export function cachedFontWeight(): TermFontWeight {
   try {
@@ -84,7 +104,9 @@ let stopPrefsWatch: (() => void) | undefined;
 /** Starts initial hub fetches and terminal font preload in parallel (once per
  * page). Subsequent calls return the same promises so mounting App does not
  * duplicate requests already initiated by main.tsx. */
-export function startBootstrap(opts: { preloadFont?: boolean; connect?: boolean } = {}): BootstrapLoads {
+export function startBootstrap(
+  opts: { preloadFont?: boolean; connect?: boolean; reloadOnLocaleMismatch?: boolean | (() => void) } = {},
+): BootstrapLoads {
   if (loads) return loads;
   stopPrefsWatch ??= usePrefs.subscribe((s, prev) => {
     if (s.prefs.locale !== prev.prefs.locale) rememberLocale(s.prefs.locale);
@@ -101,15 +123,26 @@ export function startBootstrap(opts: { preloadFont?: boolean; connect?: boolean 
   const initialLocale = loadLocale(savedLocale ?? 'auto');
   const backend = loadOwner.backend();
   const ui = loadOwner.ui().then(async (ok) => {
+    const mountedLocale = await initialLocale;
     if (ok) {
       const actualLocale = getPrefs().locale;
       rememberLocale(actualLocale);
-      await loadLocale(actualLocale);
       const actualWeight = currentAppearance().fontWeight;
       rememberFontWeight(actualWeight);
       if (opts.preloadFont && actualWeight !== guessedWeight) void loadTermFont(actualWeight);
-    } else {
-      await initialLocale;
+      const targetLocale = detectLocale(actualLocale);
+      if (savedLocale !== undefined && opts.reloadOnLocaleMismatch) {
+        if (targetLocale === mountedLocale) {
+          clearLocaleReloadGuard();
+        } else if (claimLocaleReloadGuard(targetLocale)) {
+          // Match prefs.ts / SettingRow.tsx: static labels are captured at mount,
+          // so a stale cached locale reloads once cleanly instead of remounting App.
+          const doReload = typeof opts.reloadOnLocaleMismatch === 'function' ? opts.reloadOnLocaleMismatch : () => location.reload();
+          doReload();
+          return ok;
+        }
+      }
+      await loadLocale(actualLocale);
     }
     return ok;
   });

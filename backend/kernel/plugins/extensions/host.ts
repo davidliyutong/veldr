@@ -212,6 +212,8 @@ export class ExtensionHost {
   #session?: Session;
   #starting?: Promise<Session>;
   #stopping?: { session: Session; done: Promise<void> };
+  #stopSeq = 0;
+  #activating = 0;
   get pid() {
     return this.#session?.child.pid;
   }
@@ -219,8 +221,15 @@ export class ExtensionHost {
   async #ensureSession(spawn: SpawnExtensionHost, log: (text: string) => void, lost: Lost): Promise<Session> {
     if (this.#starting) return this.#starting;
     if (this.#session && !this.#session.peer.closed) return this.#session;
+    const stopSeqBefore = this.#stopSeq;
     const start = (async () => {
-      if (this.#session?.peer.closed) await this.stop();
+      if (this.#session?.peer.closed) {
+        await this.stop();
+        // A concurrent external stop() increments #stopSeq beyond our own stop() call.
+        if (this.#stopSeq > stopSeqBefore + 1) throw Error('extension host stopped');
+      } else if (this.#stopSeq !== stopSeqBefore) {
+        throw Error('extension host stopped');
+      }
       return (this.#session ??= new Session(spawn, log, lost));
     })();
     this.#starting = start;
@@ -232,38 +241,51 @@ export class ExtensionHost {
   }
 
   async activate(spawn: SpawnExtensionHost, source: ExtensionSource, { info }: Resolved, ctx: Context, lost: Lost) {
-    const session = await this.#ensureSession(spawn, ctx.logger, lost);
-    const { peer } = session;
+    ctx.signal.throwIfAborted();
+    let session: Session | undefined;
+    let peer!: Session['peer'];
     const { seq } = ctx.activation;
     const pages = new Map<string, Page>();
     const binding = { ctx, info, pages };
-    session.bindings.set(seq, binding);
     let prepared = false,
       committed = false;
     let force: ReturnType<typeof setTimeout> | undefined;
-    const abort = () => {
-      force = setTimeout(() => session.child.kill(), ctx.signal.reason === 'shutdown' ? 2000 : 8000);
-    };
-    ctx.signal.addEventListener('abort', abort, { once: true });
-    ctx.dispose(async (reason, deadline) => {
-      const kill = () => session.child.kill();
-      deadline.addEventListener('abort', kill, { once: true });
-      try {
-        if (prepared && !peer.closed) {
-          try {
-            await peer.call('retire', { seq, reason });
-          } catch (error) {
-            if (!peer.closed) throw error;
+    this.#activating++;
+    try {
+      session = await this.#ensureSession(spawn, ctx.logger, lost);
+      ctx.signal.throwIfAborted();
+      peer = session.peer;
+      const owned = session;
+      const abort = () => {
+        force = setTimeout(() => owned.child.kill(), ctx.signal.reason === 'shutdown' ? 2000 : 8000);
+      };
+      ctx.dispose(async (reason, deadline) => {
+        const kill = () => owned.child.kill();
+        deadline.addEventListener('abort', kill, { once: true });
+        try {
+          if (prepared && !peer.closed) {
+            try {
+              await peer.call('retire', { seq, reason });
+            } catch (error) {
+              if (!peer.closed) throw error;
+            }
           }
+        } finally {
+          if (peer.closed) await owned.child.exited;
+          deadline.removeEventListener('abort', kill);
+          clearTimeout(force);
+          owned.bindings.delete(seq);
+          if (!owned.bindings.size && !this.#activating && owned === this.#session) await this.stop();
         }
-      } finally {
-        if (peer.closed) await session.child.exited;
-        deadline.removeEventListener('abort', kill);
-        clearTimeout(force);
-        session.bindings.delete(seq);
-        if (!session.bindings.size && session === this.#session) await this.stop();
-      }
-    });
+      });
+      owned.bindings.set(seq, binding);
+      ctx.signal.addEventListener('abort', abort, { once: true });
+    } catch (error) {
+      this.#activating--;
+      if (session && !session.bindings.size && !this.#activating && session === this.#session) await this.stop();
+      throw error;
+    }
+    this.#activating--;
     const keys = Object.keys(info.settings?.settings ?? {});
     const snapshot = (selection = keys) => Object.fromEntries(selection.map((key) => [key, ctx.settings.get(key)]));
     const settings = snapshot();
@@ -346,6 +368,7 @@ export class ExtensionHost {
   }
 
   async stop() {
+    this.#stopSeq++;
     const session = this.#session;
     if (!session) return;
     if (this.#stopping?.session === session) return this.#stopping.done;

@@ -118,6 +118,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   private readonly reconnectMinMs: number;
   private readonly reconnectMaxMs: number;
   private disposed = false;
+  private loadPromise?: Promise<readonly StoredHubRecord[]>;
   /** The pairing by code under way (one at a time). */
   private pairing?: AbortController;
   // SSH can reveal the hub id only in its reply. Keep exclusions in request
@@ -162,12 +163,24 @@ export class RemoteHubManager implements RemoteSessionProvider {
     this.reconnectMaxMs = opts.reconnectMaxMs ?? RECONNECT_MAX_MS;
   }
 
+  /** Ensures `hubs.json` has been loaded at least once (single-flight) before
+   * store-dependent IPC handlers read or mutate paired hubs. */
+  async ensureLoaded(): Promise<readonly StoredHubRecord[]> {
+    if (this.store.status !== 'initial') return this.store.list();
+    if (!this.loadPromise) {
+      this.loadPromise = this.store.load().finally(() => {
+        this.loadPromise = undefined;
+      });
+    }
+    return this.loadPromise;
+  }
+
   /** Loads `hubs.json`, reads the
    * plaintext device pubkey when remote hubs are configured, and starts
    * background sessions for hubs with notifications enabled. Never touches
    * the system keychain or `safeStorage` when no remote hub connects. */
   async start(): Promise<{ removedPartitions: string[] }> {
-    const records = await this.store.load();
+    const records = await this.ensureLoaded();
     if (!this.store.writable) return { removedPartitions: [] };
     if (records.length > 0) {
       await this.deviceKeys.readPublicKeyHex().catch(() => '');
@@ -264,6 +277,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   /** Returns the current paired hubs snapshot for the UI without touching the
    * system keychain or `safeStorage`. */
   async listSnapshot(activeHubId: string): Promise<HubListSnapshot> {
+    await this.ensureLoaded();
     const devicePubkey = await this.deviceKeys.readPublicKeyHex().catch(() => '');
     return {
       activeHubId,
@@ -294,6 +308,12 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   attachWindow(windowId: string, hubId: string): void {
     if (this.disposed || this.runtimes.get(hubId)?.attachedWindows.has(windowId)) return;
+    if (this.store.status === 'initial') {
+      void this.ensureLoaded().then(() => {
+        if (!this.disposed) this.attachWindow(windowId, hubId);
+      });
+      return;
+    }
     this.detachWindow(windowId);
     if (!this.store.connectionRecord(hubId)) return;
     this.ensureRuntime(hubId).attachedWindows.add(windowId);
@@ -354,6 +374,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   /** Explicit calls may connect even without a window or a background subscription. */
   connect(hubId: string): Promise<RemoteSessionSnapshot> {
     if (this.disposed) return Promise.resolve({ state: 'disconnected', error: 'disposed' });
+    if (this.store.status === 'initial') return this.ensureLoaded().then(() => this.connect(hubId));
     const rec = this.store.connectionRecord(hubId);
     if (!rec) return Promise.resolve(this.snapshot(hubId));
     const rt = this.ensureRuntime(hubId);
@@ -386,6 +407,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   }
 
   async reconnect(hubId: string): Promise<boolean> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.connectionRecord(hubId)) return false;
     const rt = this.ensureRuntime(hubId);
     if (rt.connection.state === 'removing') return false;
@@ -656,6 +678,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   }
 
   async setNotifications(hubId: string, enabled: boolean): Promise<boolean> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.connectionRecord(hubId)) return false;
     const rt = this.ensureRuntime(hubId);
     const prior = rt.connection;
@@ -719,6 +742,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
    * P6 non-owner pairing request over restricted dial-only SSH when `serverPubkey`
    * is supplied. Locks the returned `{hubId, pubkey}` permanently in `hubs.json`. */
   async pairSsh(args: PairSshArgs): Promise<PairSshResult> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.writable) return { ok: false, error: 'unavailable' };
     return this.runPairing((ctx) => runSshPairing(ctx, args));
   }
@@ -727,6 +751,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
    * one pairing at a time (`busy` while one runs), its progress through
    * `onPairProgress`, cancelled by cancelPair. */
   async pairOffer(args: PairOfferArgs): Promise<PairOfferResult> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.writable) return { ok: false, error: 'unavailable' };
     if (this.pairing) return { ok: false, error: 'busy' };
     const ctrl = new AbortController();
@@ -748,6 +773,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   async cloudCommand(cmd: DesktopCloudCommand): Promise<DesktopCloudResult> {
     try {
+      await this.ensureLoaded();
+      if (this.disposed) return { phase: 'error', error: 'unavailable' };
       if (cmd.action === 'remove' || cmd.action === 'forget') {
         if (this.store.get(cmd.id)?.address.kind !== 'rtc') return { phase: 'error', error: 'not_found' };
         return (await this.removeHub(cmd.id, cmd.action === 'forget'))
@@ -786,6 +813,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
   /** The partition can be cleared only after the original registration is gone
    * from the catalog and its windows have closed. */
   async removeHub(hubId: string, forget = false): Promise<boolean> {
+    if (this.disposed) return false;
+    await this.ensureLoaded();
     if (this.disposed) return false;
     const rec = this.store.get(hubId);
     if (!rec || !this.store.writable) return false;

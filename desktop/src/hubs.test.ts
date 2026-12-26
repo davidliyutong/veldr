@@ -408,6 +408,48 @@ test('DeviceKeyStore & RemoteHubManager never touch prepareKeychain or safeStora
     assert.deepEqual(spy1.calls, { available: 0, encrypt: 0, decrypt: 0 });
     mgrEmpty.dispose();
 
+    // 1b. Calling listSnapshot() BEFORE start() loads hubs.json single-flight without false catalogError: true.
+    const dirPre = await mkdtemp(join(tmpdir(), 'hubs-pre-start-'));
+    try {
+      const mgrMissing = new RemoteHubManager({
+        userDataDir: dirPre,
+        safeStorage: fakeSafeStorage(true),
+        appVersion: '1.0.0-test',
+      });
+      const missingSnap = await mgrMissing.listSnapshot('local');
+      assert.equal(missingSnap.catalogError, undefined);
+      assert.deepEqual(missingSnap.hubs, []);
+      mgrMissing.dispose();
+
+      await writeFile(
+        join(dirPre, 'hubs.json'),
+        JSON.stringify({
+          version: 1,
+          hubs: [{ id: 'lab', name: 'Lab', pubkey: 'aa'.repeat(32), address: { kind: 'ssh', target: 'lab' }, notifications: false }],
+        }),
+        { mode: 0o600 },
+      );
+      const mgrEarly = new RemoteHubManager({
+        userDataDir: dirPre,
+        safeStorage: fakeSafeStorage(true),
+        appVersion: '1.0.0-test',
+      });
+      let loadCalls = 0;
+      const origLoad = mgrEarly.store.load.bind(mgrEarly.store);
+      mgrEarly.store.load = () => {
+        loadCalls++;
+        return origLoad();
+      };
+      const [earlySnap] = await Promise.all([mgrEarly.listSnapshot('local'), mgrEarly.start()]);
+      assert.equal(loadCalls, 1);
+      assert.equal(earlySnap.catalogError, undefined);
+      assert.equal(earlySnap.hubs.length, 1);
+      assert.equal(earlySnap.hubs[0]?.id, 'lab');
+      mgrEarly.dispose();
+    } finally {
+      await rm(dirPre, { recursive: true, force: true });
+    }
+
     // 2. Corrupt device-key.json: load() and loadOrCreate() return null without touching keychain.
     await writeFile(join(dir, DEVICE_KEY_FILE), '{not-json', { mode: 0o600 });
     let corruptPrepare = 0;

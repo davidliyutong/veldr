@@ -1,4 +1,3 @@
-import { Fragment, useSyncExternalStore, type ReactNode } from 'react';
 import { mainWindow } from '@workspace/ui/window';
 import { createRoot } from 'react-dom/client';
 import './desktopHosts';
@@ -26,7 +25,7 @@ import { guardImeKeys } from '@workspace/ui/ime';
 import { containSelections } from '@workspace/session-views/selectionScope';
 import { startBootstrap } from './bootstrap';
 import { initLongTaskObserver, pageUsage, renderMetrics, resetPerfMetrics, startFrameCollector } from '../platform/perf';
-import { locale, onLocaleChange, t } from '../i18n';
+import { t } from '../i18n';
 import { ErrorState } from '@workspace/ui/States';
 import { configureTooltips } from '@workspace/ui/Tooltip';
 import { UiProvider } from '@workspace/ui/UiProvider';
@@ -78,11 +77,6 @@ function signalWindowReadyAfterPaint() {
   }
 }
 
-function LocaleRoot({ children }: { children: ReactNode }) {
-  const active = useSyncExternalStore(onLocaleChange, () => locale);
-  return <Fragment key={active}>{children}</Fragment>;
-}
-
 if (standalone) {
   // Fetch settings and the standalone page chunk in parallel.
   const { settings } = startBootstrap({ preloadFont: standalone.route.preloadFont ?? false });
@@ -102,14 +96,12 @@ if (standalone) {
   // terminal font in parallel. Render as soon as the cached locale chunk (or
   // first-boot UI settings) resolves without waiting on /api/backend/settings
   // or font decoding; terminals adopt the bundled font once loaded (whenTermFont).
-  const { mountReady } = startBootstrap({ preloadFont: true, connect: true });
+  const { mountReady } = startBootstrap({ preloadFont: true, connect: true, reloadOnLocaleMismatch: true });
   initUpdateCheck();
   void mountReady.then(() => {
     createRoot(mainWindow()?.document.getElementById('root')!).render(
       <UiProvider>
-        <LocaleRoot>
-          <App />
-        </LocaleRoot>
+        <App />
       </UiProvider>,
     );
     signalWindowReadyAfterPaint();

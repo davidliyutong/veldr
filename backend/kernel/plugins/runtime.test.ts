@@ -1233,6 +1233,45 @@ test('ExtensionHost coalesces concurrent level-0 activations behind one Session 
       releaseOld();
       await racing;
       expect(directSpawns).toBe(2);
+
+      // Aborted activation while #ensureSession awaits dead-session stop must not leak bindings or an orphan process.
+      const releaseOld2 = directReleaseExit!;
+      directChild!.kill();
+      await Promise.resolve();
+      await Promise.resolve();
+      const abortCtrl = new AbortController();
+      const sealedCtx = {
+        ...makeCtx(5, 'exta'),
+        signal: abortCtrl.signal,
+        dispose: () => {
+          throw Error('registration_closed');
+        },
+      } as unknown as import('./runtime.ts').Context;
+      const abortedAct = direct.activate(directSpawn, 'exta', resolved[0]!, sealedCtx, () => {});
+      await Promise.resolve();
+      abortCtrl.abort(Error('activate_timeout'));
+      releaseOld2();
+      // Let #ensureSession spawn the session and catch trigger stop() on the orphaned session, then release its exit gate.
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      directReleaseExit?.();
+      await expect(abortedAct).rejects.toThrow('activate_timeout');
+      expect(direct.pid).toBeUndefined();
+
+      // Concurrent external stop() during #ensureSession's dead-session teardown must prevent spawning a new session.
+      await direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(6, 'exta'), () => {});
+      const spawnsBeforeStop = directSpawns;
+      const releaseOld3 = directReleaseExit!;
+      directChild!.kill();
+      await Promise.resolve();
+      await Promise.resolve();
+      const racedAct = direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(7, 'exta'), () => {});
+      await Promise.resolve();
+      const externalStop = direct.stop();
+      releaseOld3();
+      await externalStop;
+      await expect(racedAct).rejects.toThrow('extension host stopped');
+      expect(directSpawns).toBe(spawnsBeforeStop);
+      expect(direct.pid).toBeUndefined();
     } finally {
       directReleaseExit?.();
       await direct.stop();

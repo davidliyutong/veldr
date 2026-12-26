@@ -478,6 +478,35 @@ extended('packPlugin splits manifestImports for lazy plugins and embeds panel me
       manifestImports: ['@host/owned/private'],
     }),
   ).toThrow('unknown workbench export');
+
+  // TSX manifest files map dev JSX transform (react/jsx-dev-runtime) to production react/jsx-runtime.
+  const jsxDir = tempDir('pkg-lazy-jsx-');
+  writeFileSync(
+    join(jsxDir, 'manifest.json'),
+    JSON.stringify({
+      id: 'samplejsx',
+      api: 'workbench',
+      version: '1.0.0',
+      engines: { host: '^1' },
+      entrypoints: { ui: 'ui/package.ts' },
+      ui: 'lazy',
+    }),
+  );
+  write(
+    join(jsxDir, 'ui/package.ts'),
+    "export { manifest } from './manifest'; export const loadPlugin = () => import('./index').then((m) => m.plugin);\n",
+    { private: true, lock: false },
+  );
+  write(join(jsxDir, 'ui/manifest.tsx'), "export const manifest = { id: 'samplejsx', badge: () => <span>ok</span> };\n", {
+    private: true,
+    lock: false,
+  });
+  write(join(jsxDir, 'ui/index.ts'), "import { manifest } from './manifest'; export const plugin = { ...manifest };\n", {
+    private: true,
+    lock: false,
+  });
+  const packedJsx = await packPlugin(jsxDir);
+  expect(packedJsx.manifest.manifestImports).toContain('react/jsx-runtime');
 });
 
 extended('a build-only installation choice cannot change a signed release or its imported manifest', async () => {
