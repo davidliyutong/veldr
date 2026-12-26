@@ -562,9 +562,18 @@ export class PooledStateWorker<M extends Operations> implements StateWorkerClien
   }
 }
 
+export interface ServeStateWorkerPoolOptions {
+  /** Called in the close handler only after the closing slot's dispose()
+   * settles and no open slots remain on the worker thread. */
+  readonly onEmpty?: () => void;
+}
+
 /** Serves multiple logical store slots on one worker thread. The pool sends
  * an open, call or close only after the previous one was answered. */
-export function serveStateWorkerPool(open: (data: unknown) => Operations | Promise<Operations>): void {
+export function serveStateWorkerPool(
+  open: (data: unknown) => Operations | Promise<Operations>,
+  opts: ServeStateWorkerPoolOptions = {},
+): void {
   const port = parentPort!;
   const slots = new Map<string, Operations>();
   const active = new Map<number, AbortController>();
@@ -593,14 +602,23 @@ export function serveStateWorkerPool(open: (data: unknown) => Operations | Promi
       void (async () => {
         const ops = slots.get(m.slot);
         slots.delete(m.slot);
+        let reply: PoolReply;
         try {
           await ops?.dispose?.(new AbortController().signal);
-          port.postMessage({ type: 'closed', slot: m.slot, ok: true } satisfies PoolReply);
+          reply = { type: 'closed', slot: m.slot, ok: true };
         } catch (e) {
-          const reply = errorReplyFields(e);
-          stateLog(`state-worker-pool close ${m.slot} failed (${reply.code}): ${reply.message}`);
-          port.postMessage({ type: 'closed', slot: m.slot, ...reply } satisfies PoolReply);
+          const err = errorReplyFields(e);
+          stateLog(`state-worker-pool close ${m.slot} failed (${err.code}): ${err.message}`);
+          reply = { type: 'closed', slot: m.slot, ...err };
         }
+        if (slots.size === 0) {
+          try {
+            opts.onEmpty?.();
+          } catch (e) {
+            stateLog(`state-worker-pool onEmpty failed: ${(e as Error).message}`);
+          }
+        }
+        port.postMessage(reply);
       })();
       return;
     }

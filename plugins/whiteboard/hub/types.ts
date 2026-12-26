@@ -2,8 +2,14 @@
 // Node-only: runs in both Bun and Electron's Node hub hosts.
 import { z } from '../../../backend/shared/vendor/zod.ts';
 
-import { WHITEBOARD_MAX_TITLE_CHARS, type WorkspaceRef, type WhiteboardSummary } from '../shared/contract.ts';
-export { WHITEBOARD_MAX_TITLE_CHARS, sanitizeTitle, type WorkspaceRef, type WhiteboardSummary } from '../shared/contract.ts';
+import { WHITEBOARD_MAX_TITLE_CHARS, type BoardFile, type WorkspaceRef, type WhiteboardSummary } from '../shared/contract.ts';
+export {
+  WHITEBOARD_MAX_TITLE_CHARS,
+  sanitizeTitle,
+  type BoardFile,
+  type WorkspaceRef,
+  type WhiteboardSummary,
+} from '../shared/contract.ts';
 
 /** Hard cap on a board's stored scene (16 MiB). */
 export { WHITEBOARD_MAX_PAYLOAD_BYTES } from '../shared/contract.ts';
@@ -53,6 +59,9 @@ export interface CreateBoardInput {
 export interface SaveBoardInput {
   version: number;
   data: WhiteboardData;
+  /** File IDs already stored in whiteboard_files that remain referenced by this
+   * save and are omitted from data.files to avoid resending large blobs. */
+  unchangedFiles?: readonly string[];
   nowMs?: number;
 }
 
@@ -85,6 +94,8 @@ export type DeleteBoardResult = { ok: true; id: string } | { ok: false; reason: 
 export interface WhiteboardPersistence {
   list(filter?: WhiteboardListFilter): Promise<WhiteboardSummary[]>;
   get(id: string): Promise<WhiteboardRecord | undefined>;
+  /** Single stored image of a board without loading or parsing its scene. */
+  getFile(boardId: string, fileId: string): Promise<BoardFile | undefined>;
   /** The board without its scene. */
   summary(id: string): Promise<WhiteboardSummary | undefined>;
   create(input: CreateBoardInput): Promise<CreateBoardResult>;

@@ -9,6 +9,7 @@ import { MemoryWhiteboardStore } from './store.ts';
 import type {
   BindWorkspacesInput,
   BindWorkspacesResult,
+  BoardFile,
   CreateBoardInput,
   CreateBoardResult,
   DeleteBoardResult,
@@ -77,6 +78,11 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
   get(id: string): Promise<WhiteboardRecord | undefined> {
     if (this.fallback) return this.fallback.get(id);
     return this.run((w, s) => w.request('get', s, id));
+  }
+
+  getFile(boardId: string, fileId: string): Promise<BoardFile | undefined> {
+    if (this.fallback) return this.fallback.getFile(boardId, fileId);
+    return this.run((w, s) => w.request('getFile', s, boardId, fileId));
   }
 
   summary(id: string): Promise<WhiteboardSummary | undefined> {

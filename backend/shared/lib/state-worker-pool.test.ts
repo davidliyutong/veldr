@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { threadId as mainThreadId, Worker } from 'node:worker_threads';
 import { Fail } from '#shared/lib/fail.ts';
@@ -887,6 +887,114 @@ describe('StateWorkerPool', () => {
       const recovered = await survivor.request('info', sig);
       expect(recovered.threadId).not.toBe(t1);
       expect(Atomics.load(survivorCounters, 0)).toBe(2);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test('hub-state-worker retains shared SQLite connection across pooled calls and releases immediately when slots.size === 0 (while maintenance never retains)', async () => {
+    const dir = tempDir('state-pool-retention-');
+    const settingsFile = join(dir, 'settings-dev.json');
+    const hubDb = hubDBBeside(settingsFile, 'settings');
+    const pool = new StateWorkerPool({
+      domain: hubDb,
+      openWorker: () => new Worker(HUB_STATE_WORKER_URL, { workerData: { kind: 'pool' } }),
+      onLog: discard,
+    });
+    const providers = new WorkerModelCache(hubDb, discard, pool);
+    const vault = new WorkerAccessLog({ db: hubDb, logger: discard, pool });
+    const maintenanceWorker = new StateWorker<typeof maintenance>(
+      () => new Worker(HUB_STATE_WORKER_URL, { workerData: { kind: 'maintenance' } }),
+      discard,
+    );
+
+    try {
+      await providers.put('openai', [{ id: 'gpt-4.1', name: 'GPT-4.1', caps: ['text'] }], 1_700_000_000_000, 'ret');
+      await vault.add({ time: '2026-01-01T00:00:00.000Z', m: 'local', tool: 'get', names: ['K'], result: 'allowed' }, false, true);
+      // While slots are open on the pooled worker, the shared SQLite WAL connection stays warm.
+      expect(existsSync(hubDb + '-wal')).toBe(true);
+
+      // Closing one of two slots leaves the sibling's warm connection intact on the same thread.
+      const t1 = pool.threadId;
+      await providers.close();
+      expect(pool.activeSlots).toBe(1);
+      expect(pool.threadId).toBe(t1);
+      expect(existsSync(hubDb + '-wal')).toBe(true);
+      expect((await vault.list()).map((r) => r.names?.[0])).toEqual(['K']);
+
+      // Closing the last slot triggers onEmpty() AFTER dispose() settles, releasing retained DB connections immediately
+      // even while the worker thread itself is still alive.
+      await vault.close();
+      expect(pool.activeSlots).toBe(0);
+      expect(pool.threadId).toBe(t1);
+      expect(existsSync(hubDb + '-wal')).toBe(false);
+
+      // One-shot maintenance worker does not retain connections after completing an operation.
+      await maintenanceWorker.request('forget', AbortSignal.timeout(5_000), settingsFile, 'nonexistent-machine');
+      expect(existsSync(hubDb + '-wal')).toBe(false);
+    } finally {
+      await maintenanceWorker.close();
+      await pool.close();
+    }
+  });
+
+  test('serveStateWorkerPool invokes onEmpty strictly after await dispose() settles and only when slots.size === 0', async () => {
+    const dir = tempDir('state-pool-on-empty-');
+    const workerFile = join(dir, 'on-empty-worker.ts');
+    const poolModuleUrl = new URL('./state-worker-pool.ts', import.meta.url).href;
+    writeFileSync(
+      workerFile,
+      `
+      import { workerData } from 'node:worker_threads';
+      import { serveStateWorkerPool } from ${JSON.stringify(poolModuleUrl)};
+      const log = workerData.log as Int32Array;
+      const idx = workerData.idx as Int32Array;
+      const push = (code: number) => {
+        const i = Atomics.add(idx, 0, 1);
+        Atomics.store(log, i, code);
+      };
+      serveStateWorkerPool(
+        (slotData) => {
+          const d = slotData as { id: number; failDispose?: boolean };
+          return {
+            ping: () => d.id,
+            dispose: async () => {
+              await Promise.resolve();
+              push(d.id * 10 + 1); // dispose started/settled marker
+              if (d.failDispose) throw new Error('dispose failed');
+            },
+          };
+        },
+        {
+          onEmpty: () => push(99),
+        },
+      );
+      `,
+    );
+
+    const log = new Int32Array(new SharedArrayBuffer(64));
+    const idx = new Int32Array(new SharedArrayBuffer(4));
+    const pool = new StateWorkerPool({
+      domain: 'on-empty-test',
+      openWorker: () => new Worker(workerFile, { workerData: { log, idx } }),
+      onLog: discard,
+    });
+    const events = () => Array.from(log.subarray(0, Atomics.load(idx, 0)));
+
+    try {
+      const s1 = pool.open<{ ping: (s: AbortSignal) => number }>({ id: 1 }, { name: 's1' });
+      const s2 = pool.open<{ ping: (s: AbortSignal) => number }>({ id: 2, failDispose: true }, { name: 's2' });
+      const sig = AbortSignal.timeout(5_000);
+      expect(await s1.request('ping', sig)).toBe(1);
+      expect(await s2.request('ping', sig)).toBe(2);
+
+      // Closing s1 while s2 remains open runs s1.dispose (11) but MUST NOT call onEmpty (99).
+      await s1.close();
+      expect(events()).toEqual([11]);
+
+      // Closing last slot s2 (even with failing dispose) runs s2.dispose (21) BEFORE onEmpty (99).
+      await s2.close();
+      expect(events()).toEqual([11, 21, 99]);
     } finally {
       await pool.close();
     }

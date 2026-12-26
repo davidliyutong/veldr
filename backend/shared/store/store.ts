@@ -99,7 +99,30 @@ export interface Conn {
 }
 
 /** Prepared statements kept per connection at most. */
-const MAX_STATEMENTS = 128;
+const MAX_STATEMENTS = 256;
+
+const POISONING_SQLITE_PRIMARY = new Set([
+  7, // SQLITE_NOMEM
+  10, // SQLITE_IOERR
+  11, // SQLITE_CORRUPT
+  13, // SQLITE_FULL
+  14, // SQLITE_CANTOPEN
+  15, // SQLITE_PROTOCOL
+  26, // SQLITE_NOTADB
+]);
+
+const POISONING_SQLITE_MSG =
+  /\b(?:SQLITE_IOERR|SQLITE_CORRUPT|SQLITE_NOTADB|SQLITE_FULL|SQLITE_PROTOCOL|SQLITE_CANTOPEN|SQLITE_NOMEM)\b|disk I\/O error|database disk image is malformed|file is not a database|database or disk is full/i;
+
+function isPoisoningSqliteError(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const err = e as { errcode?: unknown; errno?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+  if (typeof err.errcode === 'number' && POISONING_SQLITE_PRIMARY.has(err.errcode & 0xff)) return true;
+  if (err.name === 'SQLiteError' && typeof err.errno === 'number' && POISONING_SQLITE_PRIMARY.has(err.errno & 0xff)) return true;
+  if (typeof err.message === 'string' && POISONING_SQLITE_MSG.test(err.message)) return true;
+  if (err.cause && err.cause !== e) return isPoisoningSqliteError(err.cause);
+  return false;
+}
 
 /** An open database: open's own connection, or a handle of a shared
  * database's (openShared). */
@@ -141,15 +164,28 @@ export class DB {
     return this.conn.sqlite;
   }
 
+  #noteError(e: unknown): never {
+    if (this.pool && isPoisoningSqliteError(e)) this.pool.poisoned = true;
+    throw e;
+  }
+
   /** Runs sql, which may hold several statements, without parameters. */
   exec(sql: string): void {
-    this.sqlite.exec(sql);
+    try {
+      this.sqlite.exec(sql);
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** A new prepared statement of sql, the caller's (to iterate, or to set
    * its options). */
   prepare(sql: string): StatementSync {
-    return this.sqlite.prepare(sql);
+    try {
+      return this.sqlite.prepare(sql);
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** The prepared statement of sql that run, get and all share, kept for
@@ -158,7 +194,11 @@ export class DB {
     const db = this.sqlite;
     let st = this.conn.statements.get(sql);
     if (!st) {
-      st = db.prepare(sql);
+      try {
+        st = db.prepare(sql);
+      } catch (e) {
+        this.#noteError(e);
+      }
       if (this.conn.statements.size >= MAX_STATEMENTS) this.conn.statements.clear();
       this.conn.statements.set(sql, st);
     }
@@ -167,17 +207,29 @@ export class DB {
 
   /** Runs one statement with params. */
   run(sql: string, ...params: SQLInputValue[]): StatementResultingChanges {
-    return this.cached(sql).run(...params);
+    try {
+      return this.cached(sql).run(...params);
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** The first row of one statement with params; undefined for none. */
   get<T = Row>(sql: string, ...params: SQLInputValue[]): T | undefined {
-    return this.cached(sql).get(...params) as T | undefined;
+    try {
+      return this.cached(sql).get(...params) as T | undefined;
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** Every row of one statement with params. */
   all<T = Row>(sql: string, ...params: SQLInputValue[]): T[] {
-    return this.cached(sql).all(...params) as T[];
+    try {
+      return this.cached(sql).all(...params) as T[];
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** Runs fn in a transaction, which takes the database's write lock when
@@ -199,7 +251,11 @@ export class DB {
     const c = this.conn;
     const db = this.sqlite;
     const sp = `store_${c.depth}`;
-    db.exec(c.depth === 0 ? begin : `SAVEPOINT ${sp}`);
+    try {
+      db.exec(c.depth === 0 ? begin : `SAVEPOINT ${sp}`);
+    } catch (e) {
+      this.#noteError(e);
+    }
     const outer = c.depth === 0;
     c.depth++;
     try {
@@ -210,10 +266,12 @@ export class DB {
       db.exec(outer ? 'COMMIT' : `RELEASE ${sp}`);
       return r;
     } catch (e) {
+      if (this.pool && isPoisoningSqliteError(e)) this.pool.poisoned = true;
       try {
         db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
       } catch {
-        // SQLite rolled the transaction back itself
+        // SQLite rolled the transaction back itself; poison if a transaction still lingers.
+        if (this.pool && (db as { isTransaction?: boolean }).isTransaction === true) this.pool.poisoned = true;
       }
       throw e;
     } finally {
@@ -229,14 +287,20 @@ export class DB {
   durable<T>(fn: (db: DB) => T): T {
     const db = this.sqlite;
     if (this.conn.depth > 0) throw new Error('store: a durable transaction inside another transaction');
-    db.exec('PRAGMA synchronous = FULL');
+    try {
+      db.exec('PRAGMA synchronous = FULL');
+    } catch (e) {
+      this.#noteError(e);
+    }
     try {
       return this.update(fn);
     } finally {
-      try {
-        db.exec('PRAGMA synchronous = NORMAL');
-      } catch {
-        // closed by fn
+      if (!this.#closed) {
+        try {
+          db.exec('PRAGMA synchronous = NORMAL');
+        } catch {
+          if (this.pool) this.pool.poisoned = true;
+        }
       }
     }
   }
@@ -430,7 +494,7 @@ function privateFile(path: string): void {
 
 /** Fails for a path that is there and is not a regular file of this user
  * (a journal file SQLite would open). */
-function notLink(path: string): void {
+export function notLink(path: string): void {
   let st: fs.Stats;
   try {
     st = fs.lstatSync(path);
