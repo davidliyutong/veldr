@@ -22,17 +22,14 @@ import { t } from '../i18n';
 import { commandLabel, runCommand } from '../commands/keymap';
 import { APP_NAME } from '@workspace/client-core/brand';
 import { readPersistent, writePersistent } from '@workspace/ui/persistentState';
-import {
-  EmptyState,
-  IconButton,
-  SelectionBar,
-  Tooltip,
-  useContextMenuTrigger,
-  useFloatSurface,
-  useRegion,
-  type ActionBarItem,
-} from '@workspace/ui';
-import { IconButtonSize } from '@workspace/ui/IconButton';
+import type { ActionBarItem } from '@workspace/ui/ActionBar';
+import { useFloatSurface } from '@workspace/ui/overlay';
+import { SelectionBar } from '@workspace/ui/SelectionBar';
+import { EmptyState } from '@workspace/ui/States';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { useContextMenuTrigger } from '@workspace/ui/useContextMenuTrigger';
+import { useRegion } from '@workspace/ui/useRegion';
+import { IconButton, IconButtonSize } from '@workspace/ui/IconButton';
 import { HubSwitcher } from './hubs/HubSwitcher';
 import { startMachineDrag, startWorkspaceDrag } from '../workbench/reorderDrag';
 import { openMenu, type MenuEntry } from '@workspace/ui/contextMenu';

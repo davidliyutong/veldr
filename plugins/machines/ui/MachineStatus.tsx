@@ -4,8 +4,12 @@ import { t } from '@host/i18n';
 import { backendText, failureText, isMachineRetrying, machineCodeText, machineStatusLabel, type MachineState } from '@host/machine';
 import { useStore } from '@host/windowState';
 import { useCoreBusy } from './coreActivity';
-import { ActionBar, copyWithFeedback, HoverCard, IconButton, Tooltip, useTask } from '@workspace/ui';
-import { IconButtonSize } from '@workspace/ui/IconButton';
+import { ActionBar } from '@workspace/ui/ActionBar';
+import { HoverCard } from '@workspace/ui/HoverCard';
+import { useTask } from '@workspace/ui/tasks';
+import { copyWithFeedback } from '@workspace/ui/toast';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { IconButton, IconButtonSize } from '@workspace/ui/IconButton';
 import { deployTaskId, DeployProgress } from './DeployProgress';
 
 export function MachineStatus({ m, backendError }: { m: MachineState; backendError?: string }) {

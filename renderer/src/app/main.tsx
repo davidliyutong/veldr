@@ -1,3 +1,4 @@
+import { Fragment, useSyncExternalStore, type ReactNode } from 'react';
 import { mainWindow } from '@workspace/ui/window';
 import { createRoot } from 'react-dom/client';
 import './desktopHosts';
@@ -25,8 +26,11 @@ import { guardImeKeys } from '@workspace/ui/ime';
 import { containSelections } from '@workspace/session-views/selectionScope';
 import { startBootstrap } from './bootstrap';
 import { initLongTaskObserver, pageUsage, renderMetrics, resetPerfMetrics, startFrameCollector } from '../platform/perf';
-import { t } from '../i18n';
-import { configureTooltips, configureWheelSteps, ErrorState, UiProvider } from '@workspace/ui';
+import { locale, onLocaleChange, t } from '../i18n';
+import { ErrorState } from '@workspace/ui/States';
+import { configureTooltips } from '@workspace/ui/Tooltip';
+import { UiProvider } from '@workspace/ui/UiProvider';
+import { configureWheelSteps } from '@workspace/ui/useWheelStep';
 import { keyHint } from '../commands/keymap';
 import { installDesktopMentions } from '../mentions/desktop';
 
@@ -74,6 +78,11 @@ function signalWindowReadyAfterPaint() {
   }
 }
 
+function LocaleRoot({ children }: { children: ReactNode }) {
+  const active = useSyncExternalStore(onLocaleChange, () => locale);
+  return <Fragment key={active}>{children}</Fragment>;
+}
+
 if (standalone) {
   // Fetch settings and the standalone page chunk in parallel.
   const { settings } = startBootstrap({ preloadFont: standalone.route.preloadFont ?? false });
@@ -89,15 +98,18 @@ if (standalone) {
   initDesktopPresence({ unlockSound: false });
 } else {
   applyTitlebar();
-  // Fetch settings, keybindings, config and the bundled terminal font in
-  // parallel. Render as soon as settings (locale) resolve without waiting on
-  // font decoding; terminals adopt the bundled font once loaded (whenTermFont).
-  const { settings } = startBootstrap({ preloadFont: true });
+  // Fetch settings, keybindings, config, /ws, /api/v1/term and the bundled
+  // terminal font in parallel. Render as soon as the cached locale chunk (or
+  // first-boot UI settings) resolves without waiting on /api/backend/settings
+  // or font decoding; terminals adopt the bundled font once loaded (whenTermFont).
+  const { mountReady } = startBootstrap({ preloadFont: true, connect: true });
   initUpdateCheck();
-  void settings.then(() => {
+  void mountReady.then(() => {
     createRoot(mainWindow()?.document.getElementById('root')!).render(
       <UiProvider>
-        <App />
+        <LocaleRoot>
+          <App />
+        </LocaleRoot>
       </UiProvider>,
     );
     signalWindowReadyAfterPaint();

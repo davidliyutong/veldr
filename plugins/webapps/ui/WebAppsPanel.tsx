@@ -15,22 +15,17 @@
 // - A row says where the App is (host and port) and, with a dot, whether a
 //   tab shows it now.
 
-import { ColorDot } from '@workspace/ui';
+import { ColorDot, StatusDot } from '@workspace/ui/Badge';
 import { useEffect, useRef, useState } from 'react';
 import { Plus, Settings, Trash2 } from 'lucide-react';
-import {
-  EmptyState,
-  InlineFormPopover,
-  InlineRename,
-  List,
-  renameClick,
-  StatusDot,
-  Tooltip,
-  usePanelHeader,
-  useSelectionMode,
-  type MenuEntry,
-  type PopoverAnchor,
-} from '@workspace/ui';
+import { List, useSelectionMode } from '@workspace/ui/Collection';
+import type { MenuEntry } from '@workspace/ui/contextMenu';
+import { InlineFormPopover } from '@workspace/ui/InlineForm';
+import { InlineRename, renameClick } from '@workspace/ui/InlineRename';
+import { usePanelHeader } from '@workspace/ui/PanelHeader';
+import type { PopoverAnchor } from '@workspace/ui/Popover';
+import { EmptyState } from '@workspace/ui/States';
+import { Tooltip } from '@workspace/ui/Tooltip';
 import { commandWindow } from '@workspace/ui/window';
 import { hostCaps } from '@host/desktop';
 import { t } from '@host/i18n';

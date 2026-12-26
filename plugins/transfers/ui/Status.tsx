@@ -27,21 +27,16 @@ import { useTransfers, type Transfer } from './uploads';
 import type { ListState } from './transferList';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { useStore } from '@host/windowState';
-import {
-  EmptyState,
-  HoldButton,
-  List,
-  Popover,
-  Spinner,
-  summarize,
-  TaskProgress,
-  taskDetail,
-  Tooltip,
-  undoToast,
-  useTask,
-  useTasks,
-  type MenuEntry,
-} from '@workspace/ui';
+import { List } from '@workspace/ui/Collection';
+import type { MenuEntry } from '@workspace/ui/contextMenu';
+import { HoldButton } from '@workspace/ui/HoldButton';
+import { Popover } from '@workspace/ui/Popover';
+import { Spinner } from '@workspace/ui/Spinner';
+import { EmptyState } from '@workspace/ui/States';
+import { TaskProgress, taskDetail } from '@workspace/ui/TaskProgress';
+import { summarize, useTask, useTasks } from '@workspace/ui/tasks';
+import { undoToast } from '@workspace/ui/toast';
+import { Tooltip } from '@workspace/ui/Tooltip';
 import { duration } from '@workspace/ui/time';
 import { downloadsSection } from './Downloads';
 import { confirmCancel, FINISHED, hideTransfers, showTransfers, useTransfersPopover, type TransferSection } from './rows';

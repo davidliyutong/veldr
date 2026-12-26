@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowUp, Copy, EyeOff, Pencil, Power, PowerOff, RotateCw, Settings, Square, Trash2, Wrench } from 'lucide-react';
 import { captureMachine } from '@host/writeContext';
 import { captureConnection, connectionOptions } from './connection';
-import { actionMenuItem } from '@workspace/ui';
+import { actionMenuItem } from '@workspace/ui/ActionBar';
 import { connectionActions, coreActions } from './connectionActions';
 import { coreBusy } from './coreActivity';
 import { machineActions } from './actions';

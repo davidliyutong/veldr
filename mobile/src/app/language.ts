@@ -7,7 +7,8 @@
 // Service Worker, which cannot read the page's localStorage, finds the
 // language to word lock-screen notifications in (push/swHandler.ts).
 import { installMessages } from '@workspace/session-i18n';
-import { loadLocale as loadKitLocale, type Locale, detectLocale } from '@workspace/ui/kit';
+import { detectLocale, type Locale } from '@workspace/ui/kit';
+import { loadLocale as loadMobileLocale } from '../i18n/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { MobileNamespaceStore } from '../storage/idb.ts';
 import { setAppearance, type LanguageChoice } from './appearance.ts';
@@ -54,7 +55,7 @@ function keepForServiceWorker(choice: LanguageChoice, prefs?: LanguagePrefs): vo
  * them), and keeps it for the Service Worker. */
 export async function applyLanguage(choice: LanguageChoice, prefs?: LanguagePrefs): Promise<void> {
   const token = ++selection;
-  const pending = loadKitLocale(choice, webLocaleLoaded ? prepareMessages : undefined);
+  const pending = loadMobileLocale(choice, webLocaleLoaded ? prepareMessages : undefined);
   switching = pending;
   const next = await pending;
   if (token !== selection) return;

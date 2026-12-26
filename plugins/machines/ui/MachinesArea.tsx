@@ -10,8 +10,8 @@ import { t } from '@host/i18n';
 import { machineScoped, useSettings } from '@host/settings';
 import { useStore } from '@host/windowState';
 
-export const MACHINES_PAGE = 'machines';
-export const MACHINE_DIFF_PAGE = 'machineDiff';
+import { MACHINE_DIFF_PAGE, MACHINES_PAGE } from './pages';
+export { MACHINE_DIFF_PAGE, MACHINES_PAGE };
 
 /** Where a link of the area goes from: the page it is on. */
 export type MachinesPlace = 'all' | 'one' | 'diff';

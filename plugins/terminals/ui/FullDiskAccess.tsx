@@ -16,7 +16,8 @@ import { fetchPrivacy, relaunchApp, type Access, type PrivacyState } from './pri
 import { host, type FullDiskAccessPort } from '@host/desktop';
 import { t } from '@host/i18n';
 import { useStore } from '@host/windowState';
-import { disabledTriggerProps, Tooltip, type DisabledReason } from '@workspace/ui';
+import { disabledTriggerProps, type DisabledReason } from '@workspace/ui/disabled';
+import { Tooltip } from '@workspace/ui/Tooltip';
 import { SettingItem } from '@host/settingItem';
 
 /** Whether a settings search finds the row. */
@@ -26,7 +27,11 @@ export function fullDiskAccessMatches(q: string): boolean {
   return words.length > 0 && words.every((w) => text.includes(w));
 }
 
-const dot: Record<Access, string> = { granted: 'ms-ready', denied: 'ms-auth_required', unknown: '' };
+const dot: Record<Access, string> = {
+  granted: 'ms-ready',
+  denied: 'ms-auth_required',
+  unknown: '',
+};
 
 function AccessState({ a }: { a?: Access }) {
   return (

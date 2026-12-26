@@ -7,6 +7,7 @@ import type { EditorPreview } from '@host/preview';
 import { loadMarkdownPackages } from '@workspace/session-views/markdown/packages';
 import { isMarkdownPath } from '@workspace/session-views/markdown/links';
 import { collectSyncAnchors } from '@workspace/session-views/markdown/scrollSync';
+import './preview.css';
 
 // Retain only the initially resolved module as the first rollback
 // target. A rejected import is retryable on the next mount.

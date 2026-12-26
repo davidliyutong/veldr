@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
-import { RequestCard, RequestStack, copyWithFeedback } from '@workspace/ui';
+import { RequestCard } from '@workspace/ui/RequestCard';
+import { copyWithFeedback } from '@workspace/ui/toast';
 import { allUnsaved, onUnsavedChange, unsavedVersion } from '../state/panes';
 import { t } from '../i18n';
 // The window's notification area (ui/notifications.tsx) showing the
@@ -12,7 +13,7 @@ import { t } from '../i18n';
 // whose time ran out, the area one the user dismissed or acted on; any
 // other was taken away by the app.
 import { markToastLeaving, toastLeft } from '@workspace/ui/notifyHistory';
-import { NotificationRegion } from '@workspace/ui/notifications';
+import { NotificationRegion, RequestStack } from '@workspace/ui/notifications';
 import { pauseToasts, resumeToasts, useStore } from '../state/store';
 
 /** Takes a toast away (its dismiss button, its action once run). */

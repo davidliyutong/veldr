@@ -8,13 +8,20 @@ export const PLUGIN_ERROR_CODES = [
 ] as const;
 export const MACHINE_CLEANUP_CODES = ['machine_cleanup_pending', 'machine_registry_unavailable'] as const;
 
-export type ActivationId = Readonly<{ generation: number; plugin: string; seq: number }>;
+export type ActivationId = Readonly<{
+  generation: number;
+  plugin: string;
+  seq: number;
+}>;
 export type PluginState =
   | { kind: 'off' }
   | { kind: 'blocked'; by: { plugin: string } | 'hubRestart' }
   | { kind: 'activating' | 'retiring'; activation: ActivationId }
   | { kind: 'active'; activation: ActivationId }
-  | { kind: 'failed'; code: 'activate_failed' | 'activate_timeout' | 'commit_invalid' };
+  | {
+      kind: 'failed';
+      code: 'activate_failed' | 'activate_timeout' | 'commit_invalid';
+    };
 
 export interface RestartRequest {
   readonly hubId: string;
@@ -32,7 +39,11 @@ export interface PluginsDocument {
   readonly capabilities: readonly string[];
   readonly generation: number;
   readonly hubRestartRequired: boolean;
-  readonly restart?: { id: string; phase: 'pending' | 'retiring' | 'activating' | 'finished'; request: RestartRequest };
+  readonly restart?: {
+    id: string;
+    phase: 'pending' | 'retiring' | 'activating' | 'finished';
+    request: RestartRequest;
+  };
   readonly plugins: readonly {
     id: string;
     reload: boolean;
@@ -94,6 +105,13 @@ export function inDependencyOrder<T extends { readonly id: string }>(
   return result;
 }
 
+export interface PanelIconData {
+  readonly name: string;
+  readonly size: number;
+  readonly node: readonly (readonly [string, Readonly<Record<string, string>>])[];
+  readonly aliases?: readonly string[];
+}
+
 /** Supplied by the device's own hub. A remote plugin document may only
  * enable a matching workspace binding, never name executable UI code. */
 export interface LocalPackage {
@@ -102,15 +120,23 @@ export interface LocalPackage {
   readonly workbench?: UiPlacement & {
     readonly shipped: boolean;
     readonly imports: readonly string[];
+    /** Workbench exports evaluated at module top level for lazy manifests. */
+    readonly manifestImports?: readonly string[];
     readonly mode?: 'startup' | 'resident' | 'settings' | 'lazy';
     readonly panel?: string;
+    readonly panelIcon?: PanelIconData;
+    readonly panelLabel?: LocalizedLabel;
     readonly editorExtensions?: readonly string[];
   };
   readonly id: string;
   readonly digest: string;
   readonly version: string;
   readonly title?: LocalizedLabel;
-  readonly commands: readonly { readonly id: string; readonly title: LocalizedLabel }[];
+  readonly description?: LocalizedLabel;
+  readonly commands: readonly {
+    readonly id: string;
+    readonly title: LocalizedLabel;
+  }[];
   readonly ui: boolean;
   readonly extension: boolean;
   readonly workspace: boolean;
@@ -176,7 +202,12 @@ export interface PluginRequirement {
 }
 
 export type DependencyProblem = { id: string; consumer: string } & (
-  { kind: 'missing' | 'required' | 'pending' | 'version'; range: string; version?: string } | { kind: 'cycle' | 'limit' }
+  | {
+      kind: 'missing' | 'required' | 'pending' | 'version';
+      range: string;
+      version?: string;
+    }
+  | { kind: 'cycle' | 'limit' }
 );
 
 export interface PackageSpec extends PluginRequirement {
@@ -223,7 +254,13 @@ export interface PackageApproval {
 }
 export type PackageChange = PackageApproval &
   (
-    | { action: 'install' | 'update'; digest: string; unsigned?: string; source?: string; approval?: string }
+    | {
+        action: 'install' | 'update';
+        digest: string;
+        unsigned?: string;
+        source?: string;
+        approval?: string;
+      }
     | { action: 'uninstall'; digest: null }
   );
 
@@ -245,7 +282,11 @@ export interface InstalledPackage extends PluginRequirement {
 
 export type PluginNode = { id: string; label: string } & (
   | { status: 'disabled' | 'offline' }
-  | { status: 'syncing' | 'synced' | 'retrying'; pid?: number; installed: { id: string; version: string; digest: string }[] }
+  | {
+      status: 'syncing' | 'synced' | 'retrying';
+      pid?: number;
+      installed: { id: string; version: string; digest: string }[];
+    }
 );
 
 export interface PackageSnapshot {

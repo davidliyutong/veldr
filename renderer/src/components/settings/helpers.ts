@@ -1,7 +1,7 @@
 // Shared label, matching, formatting, and scoping helpers for the settings tab
 // (SettingsPage.tsx and its settings/* submodules).
 
-import type { DisabledReason } from '@workspace/ui';
+import type { DisabledReason } from '@workspace/ui/disabled';
 import type { KeyboardEvent } from 'react';
 import { hostCaps } from '../../host';
 import { hasMessage, t } from '../../i18n';
@@ -23,8 +23,12 @@ import {
   type SettingValue,
 } from '../../core/settings';
 import { ZOOM_KEY } from '../../core/zoom';
-import { schemeLabel } from './Colors';
 import { KEYS_PAGE, MACHINE_PAGE, sectionOwnerPlugin, type CorePage } from '../../plugin-host/settingsCatalog';
+
+export function schemeLabel(id: string): string {
+  const k = `settings.terminal.colorScheme.dark.${id}`;
+  return hasMessage(k) ? t(k) : id;
+}
 
 /** The name of the member of a family a setting is about ("Kimi Code"). */
 export function entityName(e: SettingEntity): string {

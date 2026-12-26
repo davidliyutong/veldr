@@ -6,7 +6,8 @@ import { actions } from '../actions';
 import { paneMenu } from '../commands/menus';
 import { t } from '../i18n';
 import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
-import { ActionBar, IconButton, type ActionBarItem } from '@workspace/ui';
+import { ActionBar, type ActionBarItem } from '@workspace/ui/ActionBar';
+import { IconButton } from '@workspace/ui/IconButton';
 
 /** How long a pane's own buttons stay as its header narrows, against the
  * content actions before them (a plugin's, 0 unless it says): Return to

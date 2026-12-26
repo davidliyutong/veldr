@@ -26,22 +26,16 @@ import { captureWrite } from '@host/writeContext';
 import { attentionFingerprint, useDismissedVersion } from '@host/dismissedAttention';
 import { shortPath, type MachineState } from '@host/machine';
 import { getViewChangeVersion, getViewStatusVersion, useViewsOf, useViewStatusOf } from '@host/registry';
-import type { MenuEntry } from '@workspace/ui/contextMenu';
+import { openMenu, openMenuAt, type MenuEntry } from '@workspace/ui/contextMenu';
 import { t } from '@host/i18n';
 import { agentKey, useSidebarPick } from '@host/swipe';
 import { usePersistentState } from '@workspace/ui/persistentState';
 import { clickSelection, targetsOf, type Selection } from '@workspace/ui/selection';
-import {
-  EmptyState,
-  IconButton,
-  List,
-  openMenu,
-  openMenuAt,
-  SelectToggle,
-  Tooltip,
-  useContextMenuTrigger,
-  useSelectionMode,
-} from '@workspace/ui';
+import { List, SelectToggle, useSelectionMode } from '@workspace/ui/Collection';
+import { IconButton } from '@workspace/ui/IconButton';
+import { EmptyState } from '@workspace/ui/States';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { useContextMenuTrigger } from '@workspace/ui/useContextMenuTrigger';
 import { StatusDot, statusLabel } from '@workspace/session-views/components/StatusDot';
 import './inbox.css';
 

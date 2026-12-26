@@ -23,16 +23,11 @@ import { PanelPanePlace } from '../plugin-host/panelHeader';
 import { leafView, paneView, pluginName, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugin-host/registry';
 import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
 import { resetPaneZoom, usePaneZoomPercent } from '../core/zoom';
-import {
-  Badge,
-  copyWithFeedback,
-  PaneHeaderStatus,
-  PINNED,
-  Tooltip,
-  usePaneHeaderContent,
-  usePaneHeaderStore,
-  type ActionBarItem,
-} from '@workspace/ui';
+import { PINNED, type ActionBarItem } from '@workspace/ui/ActionBar';
+import { Badge } from '@workspace/ui/Badge';
+import { PaneHeaderStatus, usePaneHeaderContent, usePaneHeaderStore } from '@workspace/ui/PaneHeaderSlot';
+import { copyWithFeedback } from '@workspace/ui/toast';
+import { Tooltip } from '@workspace/ui/Tooltip';
 
 interface Props {
   m: string;
