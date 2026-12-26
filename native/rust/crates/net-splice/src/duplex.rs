@@ -39,6 +39,9 @@ pub enum SpliceCancelReason {
         kind: std::io::ErrorKind,
         message: String,
     },
+    /// One direction reached clean EOF and the peer direction did not finish
+    /// within the configured half-close timeout.
+    HalfCloseTimeout { timeout_ms: u32 },
 }
 
 impl std::fmt::Display for SpliceCancelReason {
@@ -54,6 +57,9 @@ impl std::fmt::Display for SpliceCancelReason {
             Self::ShutdownError {
                 direction, message, ..
             } => write!(f, "shutdown error ({direction:?}): {message}"),
+            Self::HalfCloseTimeout { timeout_ms } => {
+                write!(f, "half-close timeout after {timeout_ms}ms")
+            }
         }
     }
 }

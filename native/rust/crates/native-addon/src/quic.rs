@@ -308,7 +308,7 @@ impl NativeQuicStream {
         let id = stream.id() as f64;
         let (recv, send) = stream.into_split();
         let state = Arc::new(QuicStreamState {
-            recv: Arc::new(tokio::sync::Mutex::new(RecvSide::Open(recv))),
+            recv: Arc::new(tokio::sync::Mutex::new(RecvSide::open(recv))),
             send: Arc::new(tokio::sync::Mutex::new(Some(send))),
             reset_cancel: CancellationToken::new(),
             splice_cancel: CancellationToken::new(),
@@ -427,10 +427,10 @@ impl NativeQuicStream {
         if self.state.splicing.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let RecvSide::Open(recv) = &mut *guard else {
+        let Some((recv, buf)) = guard.prepare_read(cap) else {
             return Ok(None);
         };
-        let mut buf = vec![0u8; cap];
+        let read_len = buf.len();
         let res = tokio::select! {
             biased;
             _ = self.state.splice_cancel.cancelled() => {
@@ -438,11 +438,12 @@ impl NativeQuicStream {
             }
             _ = self.state.reset_cancel.cancelled() => {
                 let code = self.state.reset_code.load(Ordering::Acquire);
-                recv.stop(code);
-                guard.close();
+                if let Some(mut recv) = guard.close() {
+                    recv.stop(code);
+                }
                 return Err(coded_error("ECONNRESET", "quic stream reset"));
             }
-            r = recv.read(&mut buf) => r,
+            r = recv.read(buf) => r,
         };
 
         match res {
@@ -451,17 +452,19 @@ impl NativeQuicStream {
                 Ok(None)
             }
             Ok(n) => {
-                buf.truncate(n);
                 if self.state.splicing.load(Ordering::Acquire) {
-                    let mut u = self
-                        .state
-                        .unread_for_splice
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    u.extend_from_slice(&buf);
+                    guard.complete_read(n, cap, read_len, |bytes| {
+                        let mut u = self
+                            .state
+                            .unread_for_splice
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        u.extend_from_slice(bytes);
+                    });
                     return Ok(None);
                 }
-                Ok(Some(Buffer::from(buf)))
+                let out = guard.complete_read(n, cap, read_len, |bytes| Buffer::from(bytes));
+                Ok(Some(out))
             }
             Err(e) => {
                 guard.close();

@@ -14,7 +14,7 @@ import {
   type SubscribeParams,
   type Subscribed,
 } from './types.ts';
-import { GENERATION, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, u32le } from './wire.ts';
+import { GENERATION, HcFramer, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, u32le, type Frame } from './wire.ts';
 
 const MAX_PENDING_CALLS = 1024;
 
@@ -107,14 +107,51 @@ export class Conn {
   private doneWaiters: Array<(err: Error) => void> = [];
   private readonly rw: Duplex;
   readonly snapshots: boolean;
-  private readonly reader: Reader;
+  private readonly framer = new HcFramer();
+  private readonly onData = (chunk: Buffer | Uint8Array | string) => {
+    if (this.failure) return;
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === 'string'
+        ? Buffer.from(chunk)
+        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (buf.length === 0) return;
+    try {
+      this.framer.push(buf, this.onFrame);
+    } catch (e) {
+      this.fail(e as Error);
+    }
+  };
+  private readonly onEnd = () => {
+    if (this.failure) return;
+    try {
+      this.framer.finish();
+      this.fail(new EOFError());
+    } catch (e) {
+      this.fail(e as Error);
+    }
+  };
 
   private constructor(rw: Duplex, reader: Reader, hello: Hello) {
     this.snapshots = !!hello.features?.includes('vt_snapshot');
     this.rw = rw;
-    this.reader = reader;
+    const initial = reader.releaseRaw();
+    const readerErr = reader.lastError;
+    const readerEnded = reader.isEnded;
     rw.on('error', (e) => this.fail(e));
-    void this.readLoop();
+    if (initial.length > 0) this.onData(initial);
+    if (!this.failure) {
+      if (readerErr) {
+        this.fail(readerErr);
+      } else if (readerEnded || rw.readableEnded || rw.destroyed) {
+        this.onEnd();
+      } else {
+        rw.once('end', this.onEnd);
+        rw.once('close', this.onEnd);
+        rw.on('data', this.onData);
+        rw.resume();
+      }
+    }
   }
 
   /** Says hello on rw, switches it to framed mode and takes rw over: close
@@ -153,6 +190,7 @@ export class Conn {
     const calls = this.calls!;
     const chans = this.chans!;
     this.calls = this.chans = null;
+    this.rw.off('data', this.onData).off('end', this.onEnd).off('close', this.onEnd);
     this.rw.destroy();
     for (const k of calls.values()) k.reject(err);
     for (const q of chans.values()) q.end(null, err);
@@ -167,38 +205,32 @@ export class Conn {
     this.rw.write(encodeFrame(channel, kind, payload));
   }
 
-  private async readLoop(): Promise<void> {
-    try {
-      for (;;) {
-        const f = await readFrame(this.reader);
-        if (f === null) throw new EOFError();
-        if (this.failure) return;
-        if (f.channel === 0) {
-          if (f.kind === Kind.Data) this.reply(f.payload);
-          continue;
-        }
-        const q = this.chans!.get(f.channel);
-        if (!q) continue; // a stream closed here; the core had more on the way
-        if (f.kind === Kind.Close) this.chans!.delete(f.channel);
-        if (f.kind === Kind.Data || f.kind === Kind.Resize || (this.snapshots && isSyncKind(f.kind))) {
-          if (!q.push({ kind: f.kind, payload: f.payload })) {
-            this.fail(new Error(`hc: channel ${f.channel}: the core sent more than its credit`));
-            return;
-          }
-        } else if (f.kind === Kind.Close) {
-          let exit: Exit | null = null;
-          try {
-            if (f.payload.length) exit = JSON.parse(f.payload.toString('utf8'));
-          } catch {
-            // empty when it answers our close
-          }
-          q.end(exit, null);
-        }
-      }
-    } catch (e) {
-      this.fail(e as Error);
+  private readonly onFrame = (f: Frame, shared: boolean): boolean => {
+    if (this.failure) return false;
+    if (f.channel === 0) {
+      if (f.kind === Kind.Data) this.reply(f.payload);
+      return !this.failure;
     }
-  }
+    const q = this.chans!.get(f.channel);
+    if (!q) return true; // a stream closed here; the core had more on the way
+    if (f.kind === Kind.Close) this.chans!.delete(f.channel);
+    if (f.kind === Kind.Data || f.kind === Kind.Resize || (this.snapshots && isSyncKind(f.kind))) {
+      const payload = shared && f.payload.length > 0 ? Buffer.from(f.payload) : f.payload;
+      if (!q.push({ kind: f.kind, payload })) {
+        this.fail(new Error(`hc: channel ${f.channel}: the core sent more than its credit`));
+        return false;
+      }
+    } else if (f.kind === Kind.Close) {
+      let exit: Exit | null = null;
+      try {
+        if (f.payload.length) exit = JSON.parse(f.payload.toString('utf8'));
+      } catch {
+        // empty when it answers our close
+      }
+      q.end(exit, null);
+    }
+    return !this.failure;
+  };
 
   /** Completes the call a message on channel 0 answers. Requests and
    * notifications from the core (it sends none to a client that did not

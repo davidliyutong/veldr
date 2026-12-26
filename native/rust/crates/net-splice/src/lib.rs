@@ -10,8 +10,10 @@
 pub mod duplex;
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 pub use duplex::{
@@ -29,6 +31,9 @@ pub struct SpliceConfig {
     pub chunk_size: usize,
     /// Cancellation token whose firing immediately aborts both relay directions.
     pub cancel: CancellationToken,
+    /// Optional timeout (ms) after one direction reaches clean EOF before
+    /// aborting a wedged peer direction (`None` or `Some(0)` disables).
+    pub half_close_timeout_ms: Option<u32>,
 }
 
 impl Default for SpliceConfig {
@@ -36,6 +41,7 @@ impl Default for SpliceConfig {
         Self {
             chunk_size: DEFAULT_CHUNK_BYTES,
             cancel: CancellationToken::new(),
+            half_close_timeout_ms: None,
         }
     }
 }
@@ -50,6 +56,11 @@ impl SpliceConfig {
 
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
         self.chunk_size = chunk_size.max(1);
+        self
+    }
+
+    pub fn with_half_close_timeout_ms(mut self, timeout_ms: Option<u32>) -> Self {
+        self.half_close_timeout_ms = timeout_ms.filter(|&ms| ms > 0);
         self
     }
 
@@ -149,6 +160,10 @@ where
         };
     }
 
+    let half_close_timeout = config.half_close_timeout_ms.filter(|&ms| ms > 0);
+    let half_close_notify = Notify::new();
+    let pumps_done = CancellationToken::new();
+
     let pump_ab = pump_direction(
         Direction::AToB,
         a_read,
@@ -156,6 +171,7 @@ where
         chunk_size,
         &tracker,
         &abort,
+        &half_close_notify,
         &a_to_b_bytes,
         &a_to_b_chunks,
     );
@@ -166,11 +182,42 @@ where
         chunk_size,
         &tracker,
         &abort,
+        &half_close_notify,
         &b_to_a_bytes,
         &b_to_a_chunks,
     );
 
-    let ((), ()) = tokio::join!(pump_ab, pump_ba);
+    let pumps = async {
+        let ((), ()) = tokio::join!(pump_ab, pump_ba);
+        pumps_done.cancel();
+    };
+
+    let half_close_guard = async {
+        let Some(timeout_ms) = half_close_timeout else {
+            return;
+        };
+        tokio::select! {
+            biased;
+            _ = pumps_done.cancelled() => return,
+            _ = abort.cancelled() => return,
+            _ = half_close_notify.notified() => {}
+        }
+        if tracker.is_finished() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = pumps_done.cancelled() => {}
+            _ = abort.cancelled() => {}
+            _ = tokio::time::sleep(Duration::from_millis(u64::from(timeout_ms))) => {
+                if tracker.cancel(SpliceCancelReason::HalfCloseTimeout { timeout_ms }) {
+                    abort.cancel();
+                }
+            }
+        }
+    };
+
+    let ((), ()) = tokio::join!(pumps, half_close_guard);
 
     // Ensure both stream halves are already dropped before invoking reset hooks.
     let state = tracker.state();
@@ -211,6 +258,7 @@ async fn pump_direction<R, W>(
     chunk_size: usize,
     tracker: &DuplexEndTracker,
     abort: &CancellationToken,
+    half_close_notify: &Notify,
     bytes_counter: &AtomicU64,
     chunks_counter: &AtomicU64,
 ) where
@@ -231,6 +279,9 @@ async fn pump_direction<R, W>(
 
         let n = match read_res {
             Ok(0) => {
+                // Arm the optional half-close watchdog as soon as one side hits
+                // EOF so a wedged writer.shutdown() or peer direction is bounded.
+                half_close_notify.notify_one();
                 // Clean EOF on reader: propagate FIN to writer independently of sibling direction.
                 let shutdown_res = tokio::select! {
                     biased;
@@ -760,5 +811,142 @@ mod tests {
         ));
         assert_eq!(reset_a.load(Ordering::SeqCst), 1);
         assert_eq!(reset_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn half_close_timeout_aborts_wedged_peer_in_either_direction() {
+        for a_closes_first in [true, false] {
+            let (mut peer_a, splice_a) = tokio::io::duplex(4 * 1024);
+            let (mut peer_b, splice_b) = tokio::io::duplex(4 * 1024);
+
+            let reset_a = Arc::new(AtomicUsize::new(0));
+            let reset_b = Arc::new(AtomicUsize::new(0));
+            let ra = reset_a.clone();
+            let rb = reset_b.clone();
+
+            let (a_r, a_w) = tokio::io::split(splice_a);
+            let (b_r, b_w) = tokio::io::split(splice_b);
+            let cfg = SpliceConfig::default().with_half_close_timeout_ms(Some(50));
+
+            let task = tokio::spawn(async move {
+                splice_with_reset(
+                    a_r,
+                    a_w,
+                    b_r,
+                    b_w,
+                    cfg,
+                    move |_| {
+                        ra.fetch_add(1, Ordering::SeqCst);
+                    },
+                    move |_| {
+                        rb.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await
+            });
+
+            if a_closes_first {
+                peer_a.write_all(b"half").await.unwrap();
+                peer_a.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                peer_b.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"half");
+            } else {
+                peer_b.write_all(b"half").await.unwrap();
+                peer_b.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                peer_a.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"half");
+            }
+
+            let report = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("wedged half-closed splice did not time out")
+                .unwrap();
+            assert_eq!(
+                report.outcome,
+                DuplexEndOutcome::Cancelled(SpliceCancelReason::HalfCloseTimeout {
+                    timeout_ms: 50
+                })
+            );
+            assert_eq!(reset_a.load(Ordering::SeqCst), 1);
+            assert_eq!(reset_b.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_close_before_half_close_timeout_does_not_wait_or_reset() {
+        let (mut peer_a, splice_a) = tokio::io::duplex(4 * 1024);
+        let (mut peer_b, splice_b) = tokio::io::duplex(4 * 1024);
+
+        let reset_a = Arc::new(AtomicUsize::new(0));
+        let reset_b = Arc::new(AtomicUsize::new(0));
+        let ra = reset_a.clone();
+        let rb = reset_b.clone();
+
+        let (a_r, a_w) = tokio::io::split(splice_a);
+        let (b_r, b_w) = tokio::io::split(splice_b);
+        let cfg = SpliceConfig::default().with_half_close_timeout_ms(Some(60_000));
+
+        let task = tokio::spawn(async move {
+            splice_with_reset(
+                a_r,
+                a_w,
+                b_r,
+                b_w,
+                cfg,
+                move |_| {
+                    ra.fetch_add(1, Ordering::SeqCst);
+                },
+                move |_| {
+                    rb.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+        });
+
+        peer_a.write_all(b"req").await.unwrap();
+        peer_a.shutdown().await.unwrap();
+        let mut req = Vec::new();
+        peer_b.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"req");
+
+        peer_b.write_all(b"resp").await.unwrap();
+        peer_b.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        peer_a.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"resp");
+
+        let report = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("splice waited for half-close timeout after clean close")
+            .unwrap();
+        assert_eq!(report.outcome, DuplexEndOutcome::Closed);
+        assert_eq!(reset_a.load(Ordering::SeqCst), 0);
+        assert_eq!(reset_b.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn external_cancel_preempts_half_close_timeout() {
+        let (mut peer_a, splice_a) = tokio::io::duplex(4 * 1024);
+        let (mut peer_b, splice_b) = tokio::io::duplex(4 * 1024);
+        let cancel = CancellationToken::new();
+        let cfg =
+            SpliceConfig::with_cancel(cancel.clone()).with_half_close_timeout_ms(Some(60_000));
+        let task = tokio::spawn(splice(splice_a, splice_b, cfg));
+
+        peer_a.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        peer_b.read_to_end(&mut got).await.unwrap();
+        cancel.cancel();
+
+        let report = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel did not preempt half-close timeout")
+            .unwrap();
+        assert_eq!(
+            report.outcome,
+            DuplexEndOutcome::Cancelled(SpliceCancelReason::TokenCancelled)
+        );
     }
 }

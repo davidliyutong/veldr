@@ -13,10 +13,14 @@ export class EOFError extends Error {
   }
 }
 
+const EMPTY_BUF = Buffer.alloc(0);
+
 export class Reader {
   private ended = false;
   private failed?: Error;
   private pending: Buffer[] = [];
+  /** Byte offset into `pending[0]`; always 0 when `pending` is empty. */
+  private headOff = 0;
   private waiters: Array<() => void> = [];
   private readonly wake = () => {
     const w = this.waiters;
@@ -41,16 +45,37 @@ export class Reader {
     stream.on('readable', this.wake).on('end', this.onEnd).on('close', this.onEnd).on('error', this.onError);
   }
 
+  /** Whether the underlying stream already emitted `'end'` or `'close'`. */
+  get isEnded(): boolean {
+    return this.ended;
+  }
+
+  /** Any `'error'` observed on the underlying stream before release. */
+  get lastError(): Error | undefined {
+    return this.failed;
+  }
+
+  private drainPending(): Buffer[] {
+    if (this.pending.length === 0) return [];
+    const out = this.pending;
+    if (this.headOff > 0) {
+      out[0] = out[0]!.subarray(this.headOff);
+    }
+    this.pending = [];
+    this.headOff = 0;
+    return out;
+  }
+
   /** Stops reading and returns the rest of the stream for other code: the
    * stream itself when nothing was read ahead, else a stream of what was
    * read ahead followed by the stream's own data. ('data' listeners and
    * pipes see nothing while the Reader's 'readable' listener is attached.) */
   release(): Readable {
     this.stream.off('readable', this.wake).off('end', this.onEnd).off('close', this.onEnd).off('error', this.onError);
-    if (!this.pending.length) return this.stream;
+    const chunks = this.drainPending();
+    if (chunks.length === 0) return this.stream;
     const out = new PassThrough();
-    for (const b of this.pending) out.write(b);
-    this.pending = [];
+    for (const b of chunks) out.write(b);
     if (this.ended || this.stream.readableEnded) out.end();
     else {
       this.stream.pipe(out);
@@ -63,28 +88,51 @@ export class Reader {
    * returning any bytes already read ahead in exact order. */
   releaseRaw(): Buffer {
     this.stream.off('readable', this.wake).off('end', this.onEnd).off('close', this.onEnd).off('error', this.onError);
-    if (!this.pending.length) return Buffer.alloc(0);
-    const out = this.pending.length === 1 ? this.pending[0]! : Buffer.concat(this.pending);
-    this.pending = [];
-    return out;
+    const chunks = this.drainPending();
+    if (chunks.length === 0) return EMPTY_BUF;
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
   }
 
   /** Gives bytes back: the next read starts with them. */
   unread(b: Buffer): void {
-    if (b.length) this.pending.unshift(b);
+    if (!b.length) return;
+    if (this.pending.length > 0 && this.headOff > 0) {
+      this.pending[0] = this.pending[0]!.subarray(this.headOff);
+      this.headOff = 0;
+    }
+    this.pending.unshift(b);
   }
 
   private waitMore(): Promise<void> {
     return new Promise((r) => this.waiters.push(r));
   }
 
+  private takeHead(max: number): Buffer | null {
+    if (this.pending.length === 0) return null;
+    const head = this.pending[0]!;
+    const start = this.headOff;
+    const avail = head.length - start;
+    if (avail <= max) {
+      this.pending.shift();
+      this.headOff = 0;
+      return start === 0 ? head : head.subarray(start);
+    }
+    this.headOff = start + max;
+    return head.subarray(start, this.headOff);
+  }
+
   /** The next bytes the stream has, at most max; null at its end. */
   async chunk(max = Infinity): Promise<Buffer | null> {
+    if (max <= 0) return EMPTY_BUF;
     for (;;) {
-      const b: Buffer | null = this.pending.length ? this.pending.shift()! : this.stream.read();
+      const fromPending = this.takeHead(max);
+      if (fromPending !== null) return fromPending;
+      const b: Buffer | null = this.stream.read();
       if (b !== null) {
+        if (b.length === 0) continue;
         if (b.length > max) {
-          this.unread(b.subarray(max));
+          this.pending.push(b);
+          this.headOff = max;
           return b.subarray(0, max);
         }
         return b;
@@ -95,41 +143,112 @@ export class Reader {
     }
   }
 
+  /** Reads a fixed-length header: null on clean EOF at byte 0, EOFError(true)
+   * on partial EOF (1..len-1 bytes). Fast-paths zero-copy subarray when the
+   * head buffer already holds at least len bytes. */
+  async readHeader(len: number): Promise<Buffer | null> {
+    if (len <= 0) return EMPTY_BUF;
+    if (this.pending.length > 0) {
+      const head = this.pending[0]!;
+      const start = this.headOff;
+      const avail = head.length - start;
+      if (avail >= len) {
+        if (avail === len) {
+          this.pending.shift();
+          this.headOff = 0;
+          return start === 0 ? head : head.subarray(start);
+        }
+        this.headOff = start + len;
+        return head.subarray(start, this.headOff);
+      }
+    }
+    const first = await this.chunk(len);
+    if (first === null) return null;
+    if (first.length === len) return first;
+    const parts: Buffer[] = [first];
+    let got = first.length;
+    while (got < len) {
+      const b = await this.chunk(len - got);
+      if (b === null) throw new EOFError(true);
+      parts.push(b);
+      got += b.length;
+    }
+    return Buffer.concat(parts, len);
+  }
+
   /** Exactly n bytes; EOFError when the stream ends first. */
   async exactly(n: number): Promise<Buffer> {
-    const parts: Buffer[] = [];
-    let got = 0;
+    if (n <= 0) return EMPTY_BUF;
+    const first = await this.chunk(n);
+    if (first === null) throw new EOFError(true);
+    if (first.length === n) return first;
+    const parts: Buffer[] = [first];
+    let got = first.length;
     while (got < n) {
       const b = await this.chunk(n - got);
       if (b === null) throw new EOFError(true);
       parts.push(b);
       got += b.length;
     }
-    return parts.length === 1 ? parts[0] : Buffer.concat(parts, n);
+    return Buffer.concat(parts, n);
   }
 
   /** One line without its newline, at most max bytes; at the end of the
    * stream, what is left if anything (EOFError when nothing is). */
   async line(max: number): Promise<string> {
-    const parts: Buffer[] = [];
+    let first: Buffer | null = null;
+    let parts: Buffer[] | null = null;
     let got = 0;
     for (;;) {
-      const b = await this.chunk();
-      if (b === null) {
-        if (got === 0) throw new EOFError();
-        return Buffer.concat(parts).toString('utf8');
+      if (this.pending.length === 0) {
+        const pulled: Buffer | null = this.stream.read();
+        if (pulled !== null) {
+          if (pulled.length === 0) continue;
+          this.pending.push(pulled);
+          this.headOff = 0;
+        } else {
+          if (this.failed) throw this.failed;
+          if (this.ended || this.stream.readableEnded || this.stream.destroyed) {
+            if (got === 0) throw new EOFError();
+            return parts ? Buffer.concat(parts, got).toString('utf8') : first!.toString('utf8');
+          }
+          await this.waitMore();
+          continue;
+        }
       }
-      const i = b.indexOf(10);
-      if (i >= 0) {
-        this.unread(b.subarray(i + 1));
-        parts.push(b.subarray(0, i));
-        got += i;
+      const head = this.pending[0]!;
+      const start = this.headOff;
+      const nl = head.indexOf(10, start);
+      if (nl >= 0) {
+        got += nl - start;
+        if (nl + 1 < head.length) {
+          this.headOff = nl + 1;
+        } else {
+          this.pending.shift();
+          this.headOff = 0;
+        }
         if (got > max) throw new Error('line too long');
-        return Buffer.concat(parts).toString('utf8');
+        if (first === null) {
+          return head.toString('utf8', start, nl);
+        }
+        const tail = head.subarray(start, nl);
+        if (parts === null) {
+          return Buffer.concat([first, tail], got).toString('utf8');
+        }
+        parts.push(tail);
+        return Buffer.concat(parts, got).toString('utf8');
       }
-      parts.push(b);
-      got += b.length;
+      const seg = start === 0 ? head : head.subarray(start);
+      this.pending.shift();
+      this.headOff = 0;
+      got += seg.length;
       if (got > max) throw new Error('line too long');
+      if (first === null) {
+        first = seg;
+      } else {
+        if (parts === null) parts = [first];
+        parts.push(seg);
+      }
     }
   }
 }
