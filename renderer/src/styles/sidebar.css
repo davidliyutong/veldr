@@ -65,11 +65,14 @@
   left: 3px;
   width: 2px;
   background: transparent;
-  transition: background 0.12s 0.1s;
+  transition: background 0.12s;
 }
 .sidebar-resizer:hover::after,
-body.resizing .sidebar-resizer::after {
+.sidebar-resizer[data-dragging]::after {
   background: var(--accent);
+}
+.sidebar-resizer[data-dragging]::after {
+  transition: none;
 }
 /* A row's "⋯" (machine, workspace: a kit IconButton) shown while the row
    is pointed at or has the keyboard. */

@@ -189,11 +189,14 @@
   left: 3px;
   width: 2px;
   background: transparent;
-  transition: background 0.12s 0.1s;
+  transition: background 0.12s;
 }
 .panel-resizer:hover::after,
-body.resizing .panel-resizer::after {
+.panel-resizer[data-dragging]::after {
   background: var(--accent);
+}
+.panel-resizer[data-dragging]::after {
+  transition: none;
 }
 .panel-backdrop {
   display: none;

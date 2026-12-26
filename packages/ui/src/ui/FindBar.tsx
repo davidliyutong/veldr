@@ -23,12 +23,13 @@ import { isDomElement, useWindow } from '../window';
 //   replaces: its field, Replace (Enter in it) and Replace All (⌘/Ctrl+Enter
 //   in it). The row opens with its toggle at the bar's start or with the
 //   editor's Replace key (⌘⌥F on macOS, Ctrl+H elsewhere).
-import { useEffect, useLayoutEffect, useRef, type ReactElement } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, type ReactElement } from 'react';
 import { CaseSensitive, ChevronDown, ChevronRight, ChevronUp, Regex, Replace, ReplaceAll, WholeWord, X } from 'lucide-react';
 import { t } from '../i18n/kit';
 import { isMac, keyLabel } from '@workspace/input/keys';
 import type { DisabledReason } from './disabled';
 import { IconButton, IconButtonSize } from './IconButton';
+import { useFloatSurface } from './overlay';
 import { Presence, type PresenceState } from './presence';
 
 /** What the bar says about the matches: "3 of 12", "12" without a current
@@ -164,6 +165,14 @@ function Bar({
   const document = useWindow()?.document;
 
   const root = useRef<HTMLDivElement>(null);
+  const floatRef = useFloatSurface<HTMLDivElement>(floating);
+  const setRoot = useCallback(
+    (el: HTMLDivElement | null) => {
+      root.current = el;
+      floatRef(el);
+    },
+    [floatRef],
+  );
   const input = useRef<HTMLInputElement>(null);
   const replaceInput = useRef<HTMLInputElement>(null);
   const replaceOpen = !!replace?.open;
@@ -266,7 +275,7 @@ function Bar({
 
   return (
     <div
-      ref={root}
+      ref={setRoot}
       className={`find-bar${floating ? '' : ' inline'}${className ? ` ${className}` : ''}`}
       {...(floating ? { 'data-float': '' } : {})}
       data-state={state}

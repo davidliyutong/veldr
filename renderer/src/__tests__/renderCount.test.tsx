@@ -172,38 +172,53 @@ describe('P0 render-count isolation', () => {
     const resizer = ui.host.querySelector<HTMLElement>('.sidebar-resizer')!;
     expect(resizer).not.toBeNull();
 
-    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-    counters.clear();
-    setItemSpy.mockClear();
+    vi.useFakeTimers();
+    try {
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+      const setPropSpy = vi.spyOn(appEl.style, 'setProperty');
+      counters.clear();
+      setItemSpy.mockClear();
 
-    await act(async () => {
-      resizer.dispatchEvent(pointerEvent('pointerdown', { clientX: 260 }));
-      for (let i = 1; i <= 20; i++) {
-        window.dispatchEvent(pointerEvent('pointermove', { clientX: 260 + i * 4 }));
-      }
-    });
+      await act(async () => {
+        resizer.dispatchEvent(pointerEvent('pointerdown', { clientX: 260 }));
+        for (let i = 1; i <= 20; i++) {
+          window.dispatchEvent(pointerEvent('pointermove', { clientX: 260 + i * 4 }));
+        }
+      });
 
-    // During pointermove: CSS variable moved directly on DOM, zero store commits,
-    // zero localStorage writes, and zero Workspace/pane renders.
-    expect(appEl.style.getPropertyValue('--sidebar-w')).toBe('340px');
-    expect(useStore.getState().sidebarWidth).toBe(260);
-    expect(setItemSpy).not.toHaveBeenCalled();
-    expect(countOf('workspace')).toBe(0);
-    expect(countOf('header:t1')).toBe(0);
-    expect(countOf('header:t2')).toBe(0);
-    expect(countOf('term:t1')).toBe(0);
-    expect(countOf('term:t2')).toBe(0);
+      expect(resizer.hasAttribute('data-dragging')).toBe(true);
+      // All 20 pointermove events within a frame coalesce into a single rAF DOM write.
+      expect(setPropSpy).toHaveBeenCalledTimes(0);
+      await act(async () => {
+        vi.advanceTimersToNextFrame();
+      });
+      expect(setPropSpy).toHaveBeenCalledTimes(1);
 
-    // On pointerup: width commits once to the store while panes still experience zero re-renders.
-    await act(async () => {
-      window.dispatchEvent(pointerEvent('pointerup', { clientX: 340 }));
-    });
-    expect(useStore.getState().sidebarWidth).toBe(340);
-    expect(countOf('workspace')).toBe(0);
-    expect(countOf('header:t1')).toBe(0);
-    expect(countOf('header:t2')).toBe(0);
-    expect(countOf('term:t1')).toBe(0);
-    expect(countOf('term:t2')).toBe(0);
+      // During pointermove: CSS variable moved directly on DOM, zero store commits,
+      // zero localStorage writes, and zero Workspace/pane renders.
+      expect(appEl.style.getPropertyValue('--sidebar-w')).toBe('340px');
+      expect(useStore.getState().sidebarWidth).toBe(260);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(countOf('workspace')).toBe(0);
+      expect(countOf('header:t1')).toBe(0);
+      expect(countOf('header:t2')).toBe(0);
+      expect(countOf('term:t1')).toBe(0);
+      expect(countOf('term:t2')).toBe(0);
+
+      // On pointerup: width commits once to the store while panes still experience zero re-renders.
+      await act(async () => {
+        window.dispatchEvent(pointerEvent('pointerup', { clientX: 340 }));
+      });
+      expect(resizer.hasAttribute('data-dragging')).toBe(false);
+      expect(useStore.getState().sidebarWidth).toBe(340);
+      expect(countOf('workspace')).toBe(0);
+      expect(countOf('header:t1')).toBe(0);
+      expect(countOf('header:t2')).toBe(0);
+      expect(countOf('term:t1')).toBe(0);
+      expect(countOf('term:t2')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('dragging a split divider updates --split-pos without re-rendering panes during pointermove', async () => {

@@ -372,11 +372,15 @@ describe('the rail', () => {
       act(() => useStore.getState().setPanel('files'));
       render();
       at('pointerdown', 1000, sash());
+      expect(sash().hasAttribute('data-dragging')).toBe(true);
+      at('pointermove', 950);
       at('pointermove', 900);
+      act(() => void vi.advanceTimersToNextFrame());
       // Followed without a render; kept on release.
       expect(host.style.getPropertyValue('--panel-w')).toBe(`${PANEL_WIDTH.def + 100}px`);
       expect(useStore.getState().panelWidth).toBe(PANEL_WIDTH.def);
       at('pointerup', 900);
+      expect(sash().hasAttribute('data-dragging')).toBe(false);
       expect(useStore.getState().panelWidth).toBe(PANEL_WIDTH.def + 100);
       expect(JSON.parse(storage.get('panelWidth')!)).toBe(PANEL_WIDTH.def + 100);
       // Another panel: the same width; none is kept per panel.

@@ -54,6 +54,7 @@ import {
   type PanelPlaceButton,
 } from '@workspace/ui/PanelHeader';
 import { Tooltip } from '@workspace/ui/Tooltip';
+import { useFloatSurface } from '@workspace/ui/overlay';
 import { useWheelStep } from '@workspace/ui/useWheelStep';
 import { useRegion } from '@workspace/ui/useRegion';
 
@@ -308,6 +309,7 @@ export const RightBar = memo(function RightBar({ covered = false }: { covered?: 
   // The button the rail's one Tab stop is on: the one the keyboard was on
   // last, else the panel shown's, else the first.
   const [focused, setFocused] = useState<string>();
+  const backdropRef = useFloatSurface<HTMLDivElement>(!!shown && !covered);
   const stop = [focused, id, dock].find((x) => x && visible.some((p) => p.id === x)) ?? visible[0]?.id;
   if (!panels.length) return null;
 
@@ -351,7 +353,9 @@ export const RightBar = memo(function RightBar({ covered = false }: { covered?: 
   return (
     <>
       {shown && <Panel panel={shown} covered={covered} />}
-      {shown && !covered && <div className="panel-backdrop" data-float="" onClick={() => useStore.getState().setPanel(undefined)} />}
+      {shown && !covered && (
+        <div ref={backdropRef} className="panel-backdrop" data-float="" onClick={() => useStore.getState().setPanel(undefined)} />
+      )}
       <nav
         ref={nav}
         className="panel-rail"
@@ -421,22 +425,46 @@ const PanelResizer = memo(function PanelResizer() {
     const start = ev.clientX;
     const startW = s.panelWidth;
     const panel = s.panel;
-    const appEl = ev.currentTarget.closest<HTMLElement>('.app');
+    const handle = ev.currentTarget;
+    const appEl = handle.closest<HTMLElement>('.app');
     let moved = false;
+    let lastApplied = startW;
+    let pendingW: number | undefined;
+    let raf: number | undefined;
     document.body.classList.add(DragClass.Resizing);
+    handle.setAttribute('data-dragging', '');
     const rawWidth = (e: PointerEvent) => startW - (e.clientX - start);
     const clamp = (w: number) => Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
     const applyVar = (w: number) => {
+      if (w === lastApplied) return;
+      lastApplied = w;
       if (!appEl) return;
       appEl.style.setProperty('--panel-w', `${w}px`);
       appEl.style.setProperty('--panel-px', `${w}px`);
     };
+    const flush = () => {
+      raf = undefined;
+      if (pendingW !== undefined) {
+        const w = pendingW;
+        pendingW = undefined;
+        applyVar(w);
+      }
+    };
     const move = (e: PointerEvent) => {
       moved = true;
-      applyVar(clamp(rawWidth(e)));
+      const w = clamp(rawWidth(e));
+      if (w === lastApplied && pendingW === undefined) return;
+      pendingW = w;
+      if (raf === undefined) raf = window.requestAnimationFrame(flush);
     };
     const finish = (e: PointerEvent, commit: boolean) => {
+      if (raf !== undefined) {
+        window.cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      pendingW = undefined;
       document.body.classList.remove(DragClass.Resizing);
+      handle.removeAttribute('data-dragging');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);

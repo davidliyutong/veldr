@@ -15,10 +15,15 @@ import { withTestRoot } from '@workspace/ui/testing/teardown';
 import { Dialog } from '@workspace/ui';
 import {
   closeTop,
+  notifyFloats,
   openOverlays,
+  registerFloat,
+  registeredFloats,
   resetOverlays,
   setOverlayFocusFallback,
+  useFloatSurface,
   useOverlay,
+  watchFloats,
   type CloseReason,
   type OverlayLayer,
 } from '@workspace/ui/overlay';
@@ -469,5 +474,87 @@ describe('exits', () => {
     expect(seen.at(-1)).toEqual([true, 'closed', 'x']);
     act(() => void vi.advanceTimersByTime(50));
     expect(seen.at(-1)).toEqual([false, 'closed', undefined]);
+  });
+});
+
+describe('the float registry', () => {
+  it('ref-counts registerFloat, notifies watchers, and ignores data-float="hint"', () => {
+    let calls = 0;
+    const stop = watchFloats(window, () => calls++);
+    try {
+      const el = document.createElement('div');
+      el.dataset.float = '';
+      document.body.append(el);
+      const off1 = registerFloat(el);
+      const off2 = registerFloat(el);
+      expect(registeredFloats(window).has(el)).toBe(true);
+      expect(calls).toBe(1);
+      // First disposer keeps the element registered; calling it twice is idempotent.
+      off1();
+      off1();
+      expect(registeredFloats(window).has(el)).toBe(true);
+      expect(calls).toBe(1);
+      notifyFloats(window);
+      expect(calls).toBe(2);
+      off2();
+      expect(registeredFloats(window).has(el)).toBe(false);
+      expect(calls).toBe(3);
+
+      const hint = document.createElement('div');
+      hint.dataset.float = 'hint';
+      document.body.append(hint);
+      const offHint = registerFloat(hint);
+      expect(registeredFloats(window).has(hint)).toBe(false);
+      expect(calls).toBe(3);
+      offHint();
+      expect(calls).toBe(3);
+      el.remove();
+      hint.remove();
+    } finally {
+      stop();
+    }
+  });
+
+  it('registers useFloatSurface while active and auto-registers non-hint useOverlay elements', () => {
+    let calls = 0;
+    const stop = watchFloats(window, () => calls++);
+    try {
+      function Surface({ active }: { active: boolean }) {
+        const ref = useFloatSurface<HTMLDivElement>(active);
+        return <div ref={ref} data-surface="" data-float={active ? '' : undefined} />;
+      }
+      function HintOverlay() {
+        const o = useOverlay<HTMLDivElement>({ layer: 'tooltip', onClose: () => {} });
+        return <div ref={o.ref} data-hint="" data-float="hint" />;
+      }
+      render(
+        <>
+          <Surface active={false} />
+          <HintOverlay />
+        </>,
+      );
+      expect(registeredFloats(window).size).toBe(0);
+      expect(calls).toBe(0);
+
+      render(
+        <>
+          <Surface active={true} />
+          <Float id="pop" closed={[]} />
+          <HintOverlay />
+        </>,
+      );
+      const surface = $('[data-surface]')!;
+      const pop = $('[data-id=pop]')!;
+      const hint = $('[data-hint]')!;
+      expect(registeredFloats(window).has(surface)).toBe(true);
+      expect(registeredFloats(window).has(pop)).toBe(true);
+      expect(registeredFloats(window).has(hint)).toBe(false);
+
+      render(<Surface active={false} />);
+      expect(registeredFloats(window).has(surface)).toBe(false);
+      expect(registeredFloats(window).has(pop)).toBe(false);
+    } finally {
+      stop();
+    }
   });
 });

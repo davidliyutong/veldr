@@ -15,7 +15,7 @@ import { useWindow } from '@workspace/ui/window';
 //
 // With no panel at the bottom there is no dock: the app's grid, its class
 // and its variables are the ones they were before the dock (appGrid).
-import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { Maximize2, Minimize2, PanelRight } from 'lucide-react';
 import { DOCK_HEIGHT, useStore } from '../state/store';
 import { usePanels } from '../plugin-host/registry';
@@ -25,6 +25,7 @@ import type { PanelDef } from '../plugin-host/api';
 import { DragClass } from '../workbench/drag';
 import { PanelTabsRow, type PanelPlaceButton } from '@workspace/ui/PanelHeader';
 import { Tooltip } from '@workspace/ui/Tooltip';
+import { useFloatSurface } from '@workspace/ui/overlay';
 import { useRegion } from '@workspace/ui/useRegion';
 import { dragPanel, narrowQuery, narrowWindow, RightBar, openRailMenu, PanelBody, PanelHead, railGroups, usePanelFrame } from './RightBar';
 
@@ -139,6 +140,15 @@ const DockPanel = memo(function DockPanel({ panel, tabs, covered }: { panel: Pan
   const frame = usePanelFrame();
   const maximized = useStore((s) => s.dockMaximized);
   const ref = useRef<HTMLElement>(null);
+  const floatRef = useFloatSurface<HTMLElement>(maximized);
+  const backdropRef = useFloatSurface<HTMLDivElement>(!covered);
+  const setSection = useCallback(
+    (el: HTMLElement | null) => {
+      ref.current = el;
+      floatRef(el);
+    },
+    [floatRef],
+  );
   const title = t(panel.title);
   const region = useRegion(ref, { label: title, enabled: !covered });
   useEffect(() => {
@@ -173,7 +183,7 @@ const DockPanel = memo(function DockPanel({ panel, tabs, covered }: { panel: Pan
       {/* Maximized it lies over the panes: native views give way (data-float). */}
       <section
         inert={covered}
-        ref={ref}
+        ref={setSection}
         className="dock"
         data-panel={panel.id}
         data-float={maximized ? '' : undefined}
@@ -198,7 +208,7 @@ const DockPanel = memo(function DockPanel({ panel, tabs, covered }: { panel: Pan
         />
       </section>
       {/* On a narrow window a press beside it hides it. */}
-      {!covered && <div className="dock-backdrop" data-float="" onClick={() => useStore.getState().setDock(undefined)} />}
+      {!covered && <div ref={backdropRef} className="dock-backdrop" data-float="" onClick={() => useStore.getState().setDock(undefined)} />}
     </>
   );
 });
@@ -254,16 +264,39 @@ const DockResizer = memo(function DockResizer() {
     const room = appEl && appEl.clientHeight > 0 ? appEl.clientHeight - status - PANES_MIN : DOCK_HEIGHT.max;
     const most = Math.max(DOCK_HEIGHT.min, Math.min(DOCK_HEIGHT.max, room));
     let moved = false;
+    let lastApplied = startH;
+    let pendingH: number | undefined;
+    let raf: number | undefined;
     document.body.classList.add(DragClass.ResizingRow);
     handle.setAttribute('data-dragging', '');
     const rawHeight = (e: PointerEvent) => startH - (e.clientY - start);
     const clamp = (h: number) => Math.round(Math.min(most, Math.max(DOCK_HEIGHT.min, h)));
-    const applyVar = (h: number) => appEl?.style.setProperty('--dock-h', `${h}px`);
+    const applyVar = (h: number) => {
+      if (h === lastApplied) return;
+      lastApplied = h;
+      appEl?.style.setProperty('--dock-h', `${h}px`);
+    };
+    const flush = () => {
+      raf = undefined;
+      if (pendingH !== undefined) {
+        const h = pendingH;
+        pendingH = undefined;
+        applyVar(h);
+      }
+    };
     const move = (e: PointerEvent) => {
       moved = true;
-      applyVar(clamp(rawHeight(e)));
+      const h = clamp(rawHeight(e));
+      if (h === lastApplied && pendingH === undefined) return;
+      pendingH = h;
+      if (raf === undefined) raf = window.requestAnimationFrame(flush);
     };
     const finish = (e: PointerEvent, commit: boolean) => {
+      if (raf !== undefined) {
+        window.cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      pendingH = undefined;
       document.body.classList.remove(DragClass.ResizingRow);
       handle.removeAttribute('data-dragging');
       window.removeEventListener('pointermove', move);

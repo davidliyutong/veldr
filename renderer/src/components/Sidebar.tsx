@@ -21,7 +21,16 @@ import { t } from '../i18n';
 import { commandLabel, runCommand } from '../commands/keymap';
 import { APP_NAME } from '@workspace/client-core/brand';
 import { readPersistent, writePersistent } from '@workspace/ui/persistentState';
-import { EmptyState, IconButton, SelectionBar, Tooltip, useContextMenuTrigger, useRegion, type ActionBarItem } from '@workspace/ui';
+import {
+  EmptyState,
+  IconButton,
+  SelectionBar,
+  Tooltip,
+  useContextMenuTrigger,
+  useFloatSurface,
+  useRegion,
+  type ActionBarItem,
+} from '@workspace/ui';
 import { IconButtonSize } from '@workspace/ui/IconButton';
 import { HubSwitcher } from './hubs/HubSwitcher';
 import { startMachineDrag, startWorkspaceDrag } from '../workbench/reorderDrag';
@@ -366,6 +375,7 @@ function workspaceBatch(keys: string[]): ActionBarItem[] {
 function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }) {
   const { target, ids, index } = useSwipe();
   const picked = useSidebarPick();
+  const floatRef = useFloatSurface<HTMLDivElement>(target === 'workspace');
   useEffect(() => {
     if (!picked) return;
     const agent = agentOfKey(picked);
@@ -381,7 +391,7 @@ function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }
   const key = isMac ? '⌘' : 'Alt';
   const done = agent && attentionList().find((i) => i.m === agent.m && i.terminal === agent.pane)?.status === 'done';
   return (
-    <div className="sidebar-switcher" data-float="" role="status">
+    <div ref={floatRef} className="sidebar-switcher" data-float="" role="status">
       <span className="sidebar-switcher-at">
         {agent
           ? t('sidebar.agentSwitcher', { n: index + 1, total: agents })
@@ -420,34 +430,61 @@ const SidebarResizer = memo(function SidebarResizer() {
     const s = useStore.getState();
     const start = ev.clientX;
     const startW = s.sidebarWidth;
-    const appEl = ev.currentTarget.closest<HTMLElement>('.app');
+    const handle = ev.currentTarget;
+    const appEl = handle.closest<HTMLElement>('.app');
     let moved = false;
+    let lastApplied = startW;
+    let pendingW: number | undefined;
+    let raf: number | undefined;
     document.body.classList.add(DragClass.Resizing);
+    handle.setAttribute('data-dragging', '');
     const rawWidth = (e: PointerEvent) => startW + e.clientX - start;
     const clamp = (w: number) => Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, w)));
+    const applyVar = (w: number) => {
+      if (w === lastApplied) return;
+      lastApplied = w;
+      appEl?.style.setProperty('--sidebar-w', `${w}px`);
+    };
+    const flush = () => {
+      raf = undefined;
+      if (pendingW !== undefined) {
+        const w = pendingW;
+        pendingW = undefined;
+        applyVar(w);
+      }
+    };
     const move = (e: PointerEvent) => {
       moved = true;
-      appEl?.style.setProperty('--sidebar-w', `${clamp(rawWidth(e))}px`);
+      const w = clamp(rawWidth(e));
+      if (w === lastApplied && pendingW === undefined) return;
+      pendingW = w;
+      if (raf === undefined) raf = window.requestAnimationFrame(flush);
     };
     const finish = (e: PointerEvent, commit: boolean) => {
+      if (raf !== undefined) {
+        window.cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      pendingW = undefined;
       document.body.classList.remove(DragClass.Resizing);
+      handle.removeAttribute('data-dragging');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
       if (!moved) return;
       if (!commit) {
-        appEl?.style.setProperty('--sidebar-w', `${startW}px`);
+        applyVar(startW);
         return;
       }
       // Dropped well below the narrowest width: hidden, at the width it had.
       if (rawWidth(e) < SIDEBAR_WIDTH.min - 60) {
-        appEl?.style.setProperty('--sidebar-w', `${startW}px`);
+        applyVar(startW);
         useStore.getState().setSidebarWidth(startW);
         useStore.getState().toggleSidebar();
         return;
       }
       const nextW = clamp(rawWidth(e));
-      appEl?.style.setProperty('--sidebar-w', `${nextW}px`);
+      applyVar(nextW);
       if (nextW !== startW) useStore.getState().setSidebarWidth(nextW);
     };
     const up = (e: PointerEvent) => finish(e, true);

@@ -7,6 +7,7 @@ import { providerColor } from '@workspace/session-views/components/AgentIcon';
 import { KINDS, kindColor, shownProviders } from './shared';
 
 import { BarChart, tipPosition } from '@workspace/ui/Chart';
+import { useFloatSurface } from '@workspace/ui/overlay';
 
 /** The cost or the tokens per day as bars (plain SVG): the cost in the
  * service's color, or, with `stacked`, in the services' colors; the tokens
@@ -56,6 +57,7 @@ export function DailyBars({
 
   const activeIdx = hoverIdx !== undefined && hoverIdx >= 0 && hoverIdx < chart.details.length ? hoverIdx : undefined;
   const hovered = activeIdx !== undefined ? chart.details[activeIdx] : undefined;
+  const tipRef = useFloatSurface<HTMLDivElement>(!!hovered && activeIdx !== undefined);
   const emptyDay = hovered ? hovered.cost === 0 && hovered.kinds.total === 0 && hovered.kinds.requests === 0 : false;
 
   return (
@@ -74,7 +76,7 @@ export function DailyBars({
         attributes={(i) => ({ 'data-day': chart.details[i].day })}
       />
       {hovered && activeIdx !== undefined && (
-        <div className="usage-daily-tooltip" data-float="" role="tooltip" style={tipPosition(activeIdx, chart.details.length)}>
+        <div ref={tipRef} className="usage-daily-tooltip" data-float="" role="tooltip" style={tipPosition(activeIdx, chart.details.length)}>
           <div className="usage-daily-tip-head">
             <span className="usage-daily-tip-date">{hovered.day}</span>
             <span className="usage-daily-tip-total">
