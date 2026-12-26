@@ -101,4 +101,33 @@ describe('useWhenShown', () => {
     await act(async () => useBox.setState({ a: 10, b: 'ready' }));
     expect(seen).toEqual([]);
   });
+
+  it('invalidates cached snapshot immediately when store prop changes while hidden', async () => {
+    const storeA = create<{ count: number }>(() => ({ count: 10 }));
+    const storeB = create<{ count: number }>(() => ({ count: 99 }));
+
+    const seen: number[] = [];
+    function Probe({ store, shown }: { store: SubscribableStore<{ count: number }>; shown: boolean }) {
+      const count = useWhenShown(store, (s) => s.count, shown);
+      seen.push(count);
+      return createElement('span', null, String(count));
+    }
+
+    await ui.renderAsync(createElement(Probe, { store: storeA, shown: true }));
+    expect(seen).toEqual([10]);
+
+    // Hide on storeA, then switch to storeB while still hidden: must NOT leak storeA's 10.
+    await ui.renderAsync(createElement(Probe, { store: storeA, shown: false }));
+    seen.length = 0;
+    await ui.renderAsync(createElement(Probe, { store: storeB, shown: false }));
+    expect(seen).toEqual([99]);
+
+    // Mutations on storeB while still hidden trigger 0 renders; showing reconciles to latest storeB state.
+    seen.length = 0;
+    await act(async () => storeB.setState({ count: 123 }));
+    expect(seen).toEqual([]);
+
+    await ui.renderAsync(createElement(Probe, { store: storeB, shown: true }));
+    expect(seen).toEqual([123]);
+  });
 });

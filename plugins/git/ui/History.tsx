@@ -38,6 +38,7 @@ import {
   Table,
   Tooltip,
   usePanelShown,
+  useWhenShown,
   type CollectionTargets,
   type SelectionModeControl,
   type TableColumn,
@@ -45,6 +46,7 @@ import {
 
 /** The commits of a page. */
 export const PAGE = 200;
+const gitStore = useGit;
 /** A lane's width in pixels. */
 const LANE = 12;
 /** The most of a row the lanes take (many branches open at once): the
@@ -112,7 +114,7 @@ export function History({
   const rowH = useSize('row');
   const shown = usePanelShown();
 
-  const remoteNames = useGit((s) => s.repos[repoKey(m, root)]?.info?.remotes);
+  const remoteNames = useWhenShown(gitStore, (s) => s.repos[repoKey(m, root)]?.info?.remotes, shown);
   const [scope, setScope] = useState<HistoryScope>(loadScope);
   const [remotes, setRemotes] = useState<boolean>(loadRemotes);
   const logScopeKey = `${m}\u0000${root}\u0000${scope}\u0000${scope === 'all' ? remotes : ''}`;

@@ -662,6 +662,16 @@ describe('page', () => {
       const hubCmdId = r.host.commands.at(-1)!.id;
       await r.host.emit(id, { id: hubCmdId, t: chat.EventType.Ack });
       expect(await pg.expect('ack')).toEqual({ t: 'ack', id: 'reordered-ack' });
+
+      // Oversized (> 4096 B) reordered ack with leading whitespace still routes while a command is pending.
+      pg.send({ op: 'command', id: 'reordered-big-ws-ack', m: 'gpu', chat: id, cmd: { op: 'cancel' } });
+      await waitFor('third command recorded', () => r.host.commands.length === 3);
+      const bigHubCmdId = r.host.commands.at(-1)!.id;
+      const rawLine = `  {"id":${JSON.stringify(bigHubCmdId)},"error":{"code":"failed","message":${JSON.stringify('z'.repeat(5000))}},"t":"ack"}\n`;
+      for (const [conn, chatId] of r.host.attached) {
+        if (chatId === id) conn.stream.write(rawLine);
+      }
+      expect(await pg.expect('ack')).toMatchObject({ t: 'ack', id: 'reordered-big-ws-ack', error: { code: chat.Code.Failed } });
     } finally {
       parseSpy.mockRestore();
     }

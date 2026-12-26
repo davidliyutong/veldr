@@ -142,8 +142,8 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
   const [shown, setShown] = useState({ source, conv: EMPTY });
   const taken = useRef(onTaken);
   const visible = useRef(isShown);
-  const flushNow = useRef<(() => void) | undefined>(undefined);
-  const hideNow = useRef<(() => void) | undefined>(undefined);
+  const flushNow = useRef<{ source: ChatSource; run: () => void } | undefined>(undefined);
+  const hideNow = useRef<{ source: ChatSource; run: () => void } | undefined>(undefined);
   useLayoutEffect(() => {
     taken.current = onTaken;
   });
@@ -151,6 +151,7 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
     let queue: QueuedEvent[] = [];
     let queueBytes = 0;
     let overflowed = false;
+    let rebuildFromEmpty = false;
     let sawReset = false;
     let resyncing = false;
     let live = true;
@@ -168,6 +169,7 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
     const checkHiddenOverflow = () => {
       if (!visible.current && (queue.length > MAX_HIDDEN_QUEUE_EVENTS || queueBytes > MAX_HIDDEN_QUEUE_BYTES)) {
         overflowed = true;
+        rebuildFromEmpty = false;
         queue = [];
         queueBytes = 0;
       }
@@ -295,9 +297,16 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
         queueBytes = 0;
         const snapshot: SourceEvent[] = [];
         if (source.resync) {
-          source.resync((ev) => {
+          const synced = source.resync((ev) => {
             if (typeof ev === 'object' && ev !== null) snapshot.push(ev);
-          });
+          }, onEvent);
+          if (synced === false) {
+            // Atomic replay batch is buffering in the source; defer rebuild
+            // until flushReplay() delivers the complete snapshot to onEvent.
+            rebuildFromEmpty = true;
+            sawReset = hadReset || snapshot.some((ev) => ev.t === 'reset');
+            return;
+          }
         } else {
           resyncing = true;
           try {
@@ -313,6 +322,7 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
             resyncing = false;
           }
         }
+        rebuildFromEmpty = false;
         const next = take(EMPTY, snapshot);
         const shouldReset = hadReset || (cur.last !== undefined && (next.last === undefined || next.last < cur.last));
         if (shouldReset) taken.current({ reset: true });
@@ -323,14 +333,20 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
       if (!queue.length) return;
       const batch = queue.map(materializeQueued);
       const hadReset = sawReset;
+      const fromEmpty = rebuildFromEmpty;
       queue = [];
       queueBytes = 0;
       sawReset = false;
+      rebuildFromEmpty = false;
       const cur = state.current;
-      const next = take(cur, batch);
-      if (next === cur) return;
+      const next = take(fromEmpty ? EMPTY : cur, batch);
+      if (!fromEmpty && next === cur) return;
       const first = cur.first;
-      if (hadReset || batch.some((ev) => ev.t === 'reset')) taken.current({ reset: true });
+      if (fromEmpty) {
+        const shouldReset =
+          hadReset || batch.some((ev) => ev.t === 'reset') || (cur.last !== undefined && (next.last === undefined || next.last < cur.last));
+        if (shouldReset) taken.current({ reset: true });
+      } else if (hadReset || batch.some((ev) => ev.t === 'reset')) taken.current({ reset: true });
       else if (
         first !== undefined &&
         batch.some((ev) => ev.t !== 'reset' && ev.t !== 'reattach' && !isLive(ev) && typeof ev.seq === 'number' && ev.seq < first)
@@ -339,8 +355,10 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
       state.current = next;
       setShown({ source, conv: next });
     };
-    flushNow.current = flush;
-    hideNow.current = onHide;
+    const flushHandle = { source, run: flush };
+    const hideHandle = { source, run: onHide };
+    flushNow.current = flushHandle;
+    hideNow.current = hideHandle;
     let off = source.subscribe(onEvent);
     initializing = false;
     // Synchronously flush initial replay when visible so the list renders
@@ -351,19 +369,19 @@ export function useConversation(source: ChatSource, isShown: boolean, onTaken: (
     return () => {
       live = false;
       cancel();
-      if (flushNow.current === flush) flushNow.current = undefined;
-      if (hideNow.current === onHide) hideNow.current = undefined;
+      if (flushNow.current === flushHandle) flushNow.current = undefined;
+      if (hideNow.current === hideHandle) hideNow.current = undefined;
       off();
     };
   }, [source]);
   useLayoutEffect(() => {
     visible.current = isShown;
     if (!isShown) {
-      hideNow.current?.();
+      if (hideNow.current?.source === source) hideNow.current.run();
       return;
     }
-    flushNow.current?.();
-  }, [isShown]);
+    if (flushNow.current?.source === source) flushNow.current.run();
+  }, [isShown, source]);
   // Until the effect has run for a new source, the old one's items are not
   // its.
   return shown.source === source ? shown.conv : EMPTY;

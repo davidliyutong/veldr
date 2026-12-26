@@ -8,7 +8,7 @@ import { useSettings } from '@host/settings';
 import { t } from '@host/i18n';
 import { accountCollapseKey, COLLAPSED_ACCOUNTS_KEY, loadCollapsedAccounts, saveCollapsedAccounts, useUsage } from '../state';
 import { openDeepseekKey } from '../DeepseekKey';
-import { Tooltip } from '@workspace/ui';
+import { Tooltip, usePanelShown, useWhenShown } from '@workspace/ui';
 import {
   costOf,
   cycleWindowLabel,
@@ -32,6 +32,10 @@ import { AccountCard } from './AccountCard';
 import { ProviderDiagnostics } from './ProviderDiagnostics';
 import { DailyBars } from './UsageChart';
 
+const usageStore = useUsage;
+const windowStore = useStore;
+const settingsStore = useSettings;
+
 export function ProviderView({
   provider,
   accounts,
@@ -43,8 +47,9 @@ export function ProviderView({
   cost?: CostReport;
   now: number;
 }) {
-  const snapshot = useUsage((s) => s.snapshot);
-  const machines = useStore((s) => s.machines);
+  const shown = usePanelShown();
+  const snapshot = useWhenShown(usageStore, (s) => s.snapshot, shown);
+  const machines = useWhenShown(windowStore, (s) => s.machines, shown);
   const merged = mergeProviderAccounts(accounts, provider, now, cost);
   const [collapsedMap, setCollapsedMap] = useRememberedState(COLLAPSED_ACCOUNTS_KEY, loadCollapsedAccounts, saveCollapsedAccounts);
   const toggleAccount = (accountKey: string) => {
@@ -94,8 +99,9 @@ export function ProviderView({
  * provider detail tab, showing the combined cycle usage and equivalent API
  * value (or explicit credits) when available. */
 function MergedSummaryBar({ account: a }: { account: MergedUsageAccount }) {
-  const remaining = useUsage((s) => s.remaining);
-  const thresholds = useSettings((s) => s.values['usage.thresholds']?.value);
+  const panelShown = usePanelShown();
+  const remaining = useWhenShown(usageStore, (s) => s.remaining, panelShown);
+  const thresholds = useWhenShown(settingsStore, (s) => s.values['usage.thresholds']?.value, panelShown);
   const usedPct = a.summary.usedPct;
   const shown = usedPct !== undefined ? clampShown(usedPct, remaining) : undefined;
   const lvl = usedPct !== undefined ? levelPct(usedPct, thresholds) : 'ok';
@@ -122,8 +128,9 @@ function MergedSummaryBar({ account: a }: { account: MergedUsageAccount }) {
 
 /** A service's own spend: today, 30 days, tokens, its chart and model. */
 function ProviderSpend({ provider }: { provider: string }) {
-  const cost = useUsage((s) => s.cost);
-  const metric = useUsage((s) => s.metric);
+  const shown = usePanelShown();
+  const cost = useWhenShown(usageStore, (s) => s.cost, shown);
+  const metric = useWhenShown(usageStore, (s) => s.metric, shown);
   if (!cost) return null;
   const rows = cost.rows.filter((r) => r.provider === provider);
   if (!rows.length) return null;

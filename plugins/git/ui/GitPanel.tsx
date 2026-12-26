@@ -139,6 +139,8 @@ export const CHANGES_VIEW = 'git.changesView';
 export const UNTRACKED_CHANGES = 'git.untrackedChanges';
 export const AUTO_FETCH = 'git.autoFetch';
 
+const settingsStore = useSettings;
+
 /** The status's files in VS Code's groups: conflicts, the index's changes,
  * the working tree's changes (untracked files among them, or apart when
  * separate). */
@@ -525,7 +527,7 @@ function RepoView({
   }, [m, root, shown]);
   // The tab shown, the same for every repository, in this browser.
   const [tab, setTab] = usePersistentChoice(GIT_TAB_KEY, 'changes', TABS);
-  const separate = useSettings((s) => s.values[UNTRACKED_CHANGES]?.value) === 'separate';
+  const separate = useWhenShown(settingsStore, (s) => s.values[UNTRACKED_CHANGES]?.value, shown) === 'separate';
   const status = st?.status;
   const info = st?.info;
   const stashes = useStashes(m, root, st?.refs ?? 0, shown);
@@ -558,7 +560,7 @@ function RepoView({
   // Fetches every remote now and then while the panel shows the
   // repository and the page is visible (git.autoFetch, minutes); pauses
   // completely when hidden and resumes cleanly on visible.
-  const autoFetch = Number(useSettings((s) => s.values[AUTO_FETCH]?.value) ?? 0);
+  const autoFetch = Number(useWhenShown(settingsStore, (s) => s.values[AUTO_FETCH]?.value, shown) ?? 0);
   const hasRemotes = !!info?.remotes.length;
   useEffect(() => {
     if (!shown || !(autoFetch > 0) || !hasRemotes) return;
@@ -1057,12 +1059,13 @@ function ChangesView({
   panelMenu(): MenuEntry[];
 }) {
   const document = useWindow()?.document;
+  const panelShown = usePanelShown();
 
   const rowH = useSize('row');
   // The list's selection mode (the header's Select).
   const mode = useSelectionMode();
   // The toolbar changes the setting. If writing it fails, keep the local choice.
-  const viewSetting = useSettings((s) => s.values[CHANGES_VIEW]?.value);
+  const viewSetting = useWhenShown(settingsStore, (s) => s.values[CHANGES_VIEW]?.value, panelShown);
   // What the view shows of the repository is kept while the panel is away
   // (memory.ts): collapsed folders, the selection, the commit box.
   const [viewHere, setViewHere] = useKept(m, root, 'view');

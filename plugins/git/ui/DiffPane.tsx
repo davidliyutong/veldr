@@ -406,7 +406,7 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
 
   const eolMode = useMixedLineEndings();
   const liveDiff = d.mode === 'worktree' || d.mode === 'staged';
-  const st = useRepo(m, d.repo, paneShown && liveDiff);
+  const st = useRepo(liveDiff ? m : undefined, liveDiff ? d.repo : undefined, paneShown);
   const host = useRef<HTMLDivElement>(null);
   const ed = useRef<{ editor: DiffEditor; monaco: Monaco; viewport: ReturnType<typeof diffViewport> }>(undefined);
   const copyRef = useRef<WorkingCopy | undefined>(undefined);
@@ -941,7 +941,7 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
     const followsChanged = !!prev && prev.key === key && prev.follows !== undefined && follows !== undefined && prev.follows !== follows;
     const revalidateOnShow = becameShown && liveDiff && !!loaded.current;
     if (!followsChanged && !revalidateOnShow) return;
-    void show(dirty);
+    void show(dirty, revalidateOnShow);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, follows, paneShown]);
 

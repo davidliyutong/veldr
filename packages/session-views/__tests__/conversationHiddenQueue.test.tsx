@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
 import { blocksText, type ChatEvent, type Conversation as State, type SourceEvent } from '@workspace/conversation/model';
+import { ChatSourceCore, type ChatConn, type ChatSourceHost } from '@workspace/conversation/chatSourceCore';
+import type { AttachedWindow, Event, SubHandler } from '@workspace/conversation/chatProtocol';
 import type { ChatSource } from '@workspace/conversation/source';
 import {
   MAX_HIDDEN_QUEUE_BYTES,
@@ -337,5 +339,115 @@ describe('useConversation bounded hidden queue', () => {
     } finally {
       src.dispose();
     }
+  });
+
+  it('defers overflow resync while ChatSourceCore is buffering replay (no partial snapshot or duplicate reset)', async () => {
+    let handler!: SubHandler;
+    const conn: ChatConn = {
+      attach(_m, _chat, h) {
+        handler = h;
+        return { id: 'sub-buf', detach: vi.fn() };
+      },
+      command: vi.fn(async () => {}),
+    };
+    const host: ChatSourceHost = {
+      conn,
+      events: vi.fn(async () => ({ events: [], first: 1, last: 0, hasEarlier: false, hasLater: false })),
+      viewOnly: () => false,
+      knownSeq: () => 0,
+      setLive: vi.fn(),
+    };
+    const core = new ChatSourceCore('m1', 'c-buf', host);
+    const taken: Taken[] = [];
+    let latestConv!: State;
+    const msg = (seq: number, text: string): Event => ({
+      seq,
+      t: 'update',
+      item: `i${seq}`,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+    });
+
+    try {
+      function Harness({ shown }: { shown: boolean }) {
+        latestConv = useConversation(core, shown, (what) => taken.push(what));
+        return null;
+      }
+
+      // Mount visible in historical window (seqs 1..2, hasLater: true).
+      await ui.renderAsync(createElement(Harness, { shown: true }));
+      await act(async () => {
+        handler.attached({ id: 'c-buf', state: 'idle', seq: 20 }, 1, false, {
+          replayFrom: 1,
+          replayTo: 2,
+          hasLater: true,
+        } satisfies AttachedWindow);
+        handler.event(msg(1, 'hist-1'));
+        handler.event(msg(2, 'hist-2'));
+      });
+      expect(latestConv.last).toBe(2);
+
+      // Hide and overflow the hidden queue by bytes.
+      await ui.renderAsync(createElement(Harness, { shown: false }));
+      const huge = 'q'.repeat((MAX_HIDDEN_QUEUE_BYTES >> 1) + 2048);
+      await act(async () => {
+        handler.event(msg(3, huge));
+      });
+
+      // Trigger jumpToLatest() which starts a buffering replay (target seq 20, batch starts with { t: 'reset' }).
+      const jumpDone = core.jumpToLatest();
+      handler.attached({ id: 'c-buf', state: 'idle', seq: 20 }, 1, false, {
+        replayFrom: 18,
+        replayTo: 20,
+      } satisfies AttachedWindow);
+      handler.event(msg(18, 'tail-18'));
+
+      // Show pane MID-buffering: must NOT apply partial [18] or emit premature reset!
+      await ui.renderAsync(createElement(Harness, { shown: true }));
+      expect(latestConv.last).toBe(2);
+      expect(taken).toEqual([]);
+
+      // Complete buffering replay (19, 20): commits complete [18, 19, 20] atomically with exactly ONE { reset: true }!
+      await act(async () => {
+        handler.event(msg(19, 'tail-19'));
+        handler.event(msg(20, 'tail-20'));
+        await jumpDone;
+      });
+      expect(latestConv.items.map((it) => (it.kind === 'message' ? blocksText(it.content) : ''))).toEqual([
+        'tail-18',
+        'tail-19',
+        'tail-20',
+      ]);
+      expect(taken).toEqual([{ reset: true }]);
+    } finally {
+      core.stop();
+    }
+  });
+
+  it('does not flush stale old source into new source onTaken when source and isShown change on the same render', async () => {
+    const srcA = new TestChatSource(true);
+    const srcB = new TestChatSource(true);
+    const takenA: Taken[] = [];
+    const takenB: Taken[] = [];
+    let latestConv!: State;
+
+    function Harness({ source, shown, onTaken }: { source: ChatSource; shown: boolean; onTaken: (what: Taken) => void }) {
+      latestConv = useConversation(source, shown, onTaken);
+      return null;
+    }
+
+    await ui.renderAsync(createElement(Harness, { source: srcA, shown: true, onTaken: (w) => takenA.push(w) }));
+    await act(async () => srcA.push(committedText(1, 'from-a', { item: 'a1' })));
+    await ui.renderAsync(createElement(Harness, { source: srcA, shown: false, onTaken: (w) => takenA.push(w) }));
+
+    // Queue a reset on hidden srcA.
+    await act(async () => srcA.push({ t: 'reset' }, committedText(1, 'reset-a', { item: 'a2' })));
+    srcB.history.push(committedText(1, 'from-b', { item: 'b1' }));
+
+    // Switch source srcA -> srcB AND shown false -> true in the SAME render!
+    await ui.renderAsync(createElement(Harness, { source: srcB, shown: true, onTaken: (w) => takenB.push(w) }));
+
+    // srcA's queued reset must NOT leak into srcB's onTaken!
+    expect(takenB).toEqual([]);
+    expect(latestConv.items.map((it) => (it.kind === 'message' ? blocksText(it.content) : ''))).toEqual(['from-b']);
   });
 });

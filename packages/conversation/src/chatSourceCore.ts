@@ -378,9 +378,17 @@ export class ChatSourceCore implements ChatSource {
   }
 
   /** Replays the current retained snapshot to `fn` without altering the caller's
-   * subscription state. */
-  resync(fn: Subscriber): void {
+   * subscription state. When an atomic replay batch is buffering, registers
+   * `subscriber` to receive the complete snapshot when the replay flushes and
+   * returns `false` so the caller does not apply a partial prefix now. */
+  resync(fn: Subscriber, subscriber?: Subscriber): boolean {
+    if (this.replay.kind === 'buffering') {
+      if (subscriber && this.fns.has(subscriber)) this.replay.joined.add(subscriber);
+      if (this.replay.batch.some((ev) => ev.t === 'reset')) fn({ t: 'reset' });
+      return false;
+    }
     this.snapshot(fn);
+    return true;
   }
 
   private snapshot(fn: Subscriber) {

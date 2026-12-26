@@ -2,7 +2,6 @@
 // counters, mounts, each process's stat and command line), statfs of the
 // mounted file systems, the GPUs (gpu.ts) and the hwmon sensors
 // (sensors.ts).
-import { readFile, readlink, stat } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { mapLimit } from '../../../backend/shared/lib/wait.ts';
@@ -438,25 +437,8 @@ export async function linuxProcesses(s: Sampling): Promise<Processes> {
   const ticks = new Map<number, number>();
   const listed = await mapLimit(pids, 32, async (pid): Promise<Process | null> => {
     const dir = join(o.procRoot, String(pid));
-    const info = await io.run(`proc:${pid}`, o.readMs, async () => {
-      const statRaw = await readFile(join(dir, 'stat'), 'utf8').catch(() => null);
-      const st = parsePidStat(statRaw ?? '');
-      if (!st) return null;
-      const [cmd, uid] = await Promise.all([
-        readFile(join(dir, 'cmdline')).catch(() => null),
-        stat(dir).then(
-          (entry) => entry.uid,
-          () => null,
-        ),
-      ]);
-      // A terminal's processes say where they run (only the user's own can be
-      // read), which maps them to panes; others cost no read.
-      const tty = ttyName(st.ttyNr);
-      const cwd = tty && uid === ownUid() ? await readlink(join(dir, 'cwd')).catch(() => null) : null;
-      return { st, cmd, uid, tty, cwd };
-    });
-    if (!info) return null;
-    const { st, cmd, uid, tty, cwd } = info;
+    const st = parsePidStat((await io.text(join(dir, 'stat'), o.readMs)) ?? '');
+    if (!st) return null;
     const t = st.utime + st.stime;
     ticks.set(pid, t);
     let cpuPct = 0;
@@ -468,6 +450,13 @@ export async function linuxProcesses(s: Sampling): Promise<Processes> {
       if (age > 0.5) cpuPct = round1((t / CLK_TCK / age) * 100);
     }
     const rss = st.rssPages * pageSize;
+    // Keep cmdline/cwd bounded independently of stat so a D-state process whose
+    // cmdline blocks in access_process_vm still falls back to st.comm.
+    const [cmd, uid] = await Promise.all([io.bytes(join(dir, 'cmdline'), o.readMs), io.uid(dir, o.readMs)]);
+    // A terminal's processes say where they run (only the user's own can be
+    // read), which maps them to panes; others cost no read.
+    const tty = ttyName(st.ttyNr);
+    const cwd = tty && uid === ownUid() ? await io.link(join(dir, 'cwd'), o.readMs) : null;
     return {
       ...(tty ? { tty } : {}),
       ...(cwd?.startsWith('/') ? { cwd } : {}),

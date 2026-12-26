@@ -788,14 +788,18 @@ export function followGitActivity(ctx: PluginContext) {
 }
 
 const gitStore = useGit;
+type RepoSlice = { key: string | undefined; value: RepoState | undefined };
+const sameRepoSlice = (a: RepoSlice, b: RepoSlice) => a.key === b.key && a.value === b.value;
 
 /** The state of a repository, followed while mounted and enabled. */
 export function useRepo(m: string | undefined, root: string | undefined, enabled = true): RepoState | undefined {
+  const key = m && root ? repoKey(m, root) : undefined;
   useEffect(() => {
-    if (!m || !root || !enabled) return;
-    return watchRepo(m, root);
-  }, [m, root, enabled]);
-  return useWhenShown(gitStore, (s) => (m && root ? s.repos[repoKey(m, root)] : undefined), enabled);
+    if (!key || !enabled) return;
+    return watchRepo(m!, root!);
+  }, [m, root, key, enabled]);
+  const slice = useWhenShown(gitStore, (s) => ({ key, value: key ? s.repos[key] : undefined }), enabled && Boolean(key), sameRepoSlice);
+  return key && slice.key === key ? slice.value : undefined;
 }
 
 /**

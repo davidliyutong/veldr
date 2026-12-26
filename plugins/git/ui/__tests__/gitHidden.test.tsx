@@ -151,6 +151,7 @@ import { PanelShownContext } from '@workspace/ui';
 import { withPlugins, withService } from '@test/plugins';
 import { readyMachine } from '@test/hub';
 import { useStore } from '../../../../renderer/src/state/store';
+import { useSettings } from '@host/settings';
 import { FileDecorationsService, FileExplorerService, FileOpenerService } from '@host/services';
 import { fileDecorationsApi } from '../../../files/ui/decorations';
 import { fileOpenerApi } from '../../../files/ui/opener';
@@ -205,6 +206,30 @@ describe('Git hidden panel and diff pane gating', () => {
 
     await ui.renderAsync(createElement(Probe, { enabled: true }));
     expect(seenVersions[0]).toBe(3);
+
+    // Clearing (m, root) returns undefined directly instead of freezing the prior RepoState,
+    // and switching to another repo while disabled never leaks repo A's RepoState.
+    const keyB = repoKey('m', '/repo-b');
+    useGit.setState((s) => ({ repos: { ...s.repos, [keyB]: { version: 7, refs: 7, readAt: 3 } } }));
+    seenVersions.length = 0;
+    function MultiProbe({ m, root, enabled }: { m?: string; root?: string; enabled: boolean }) {
+      seenVersions.push(useRepo(m, root, enabled)?.version);
+      return null;
+    }
+    await ui.renderAsync(createElement(MultiProbe, { m: 'm', root: ROOT, enabled: true }));
+    expect(seenVersions.at(-1)).toBe(3);
+
+    await ui.renderAsync(createElement(MultiProbe, { m: undefined, root: undefined, enabled: true }));
+    expect(seenVersions.at(-1)).toBeUndefined();
+
+    await ui.renderAsync(createElement(MultiProbe, { m: 'm', root: ROOT, enabled: true }));
+    expect(seenVersions.at(-1)).toBe(3);
+
+    await ui.renderAsync(createElement(MultiProbe, { m: 'm', root: '/repo-b', enabled: false }));
+    expect(seenVersions.at(-1)).toBeUndefined();
+
+    await ui.renderAsync(createElement(MultiProbe, { m: 'm', root: '/repo-b', enabled: true }));
+    expect(seenVersions.at(-1)).toBe(7);
   });
 
   it('GitPanel skips re-renders on useGit and useStore mutations while PanelShownContext is false', async () => {
@@ -239,21 +264,30 @@ describe('Git hidden panel and diff pane gating', () => {
     await ui.renderAsync(draw(false));
     renders = 0;
 
-    // Background repo status updates and machine switches trigger 0 GitPanel renders while hidden.
+    // Background repo status updates, settings updates, and machine switches trigger 0 GitPanel renders while hidden.
     await act(async () => {
       const k = repoKey('m', ROOT);
       useGit.setState((st) => ({
         repos: { ...st.repos, [k]: { ...(st.repos[k] ?? { version: 1, refs: 1, readAt: 0 }), version: 99 } },
+      }));
+      useSettings.setState((st) => ({
+        values: {
+          ...st.values,
+          'git.untrackedChanges': { value: 'separate', source: 'global' } as never,
+          'git.autoFetch': { value: 5, source: 'global' } as never,
+          'git.changesView': { value: 'tree', source: 'global' } as never,
+        },
       }));
       useStore.getState().selectMachine('n');
     });
     expect(renders).toBe(0);
   });
 
-  it('DiffPane disables useRepo in commit mode and revalidates worktree diff once on shown false -> true', async () => {
+  it('DiffPane disables useRepo in commit mode and revalidates worktree diff fresh on shown false -> true', async () => {
     resetPanel();
     const calls: string[] = [];
     let indexBlob = 'index-v1\n';
+    let wtBlob = 'wt-v1\n';
     vi.stubGlobal('fetch', async (input: string) => {
       const u = new URL(input, 'http://x');
       const action = u.pathname.split('/').pop()!;
@@ -261,7 +295,7 @@ describe('Git hidden panel and diff pane gating', () => {
       if (action === 'blob') {
         const src = u.searchParams.get('source');
         if (src === 'index') return new Response(JSON.stringify({ exists: true, text: indexBlob, size: indexBlob.length }));
-        if (src === 'worktree') return new Response(JSON.stringify({ exists: true, text: 'wt-v1\n', size: 6, mtime: 100, stamp: 's1' }));
+        if (src === 'worktree') return new Response(JSON.stringify({ exists: true, text: wtBlob, size: 6, mtime: 100, stamp: 's1' }));
         return new Response(JSON.stringify({ exists: true, text: 'commit-text\n', size: 12 }));
       }
       if (action === 'status')
@@ -285,19 +319,21 @@ describe('Git hidden panel and diff pane gating', () => {
     expect(calls.some((c) => c.startsWith('status:') || c.startsWith('watch:'))).toBe(false);
     await ui.unmount();
 
-    // 2. Worktree mode: hiding stops useGit re-renders; returning from hidden catches index-only git add.
+    // 2. Worktree mode: hiding stops useGit re-renders; returning from hidden runs fresh=true so both sides refresh
+    // even when pre-hide statusFilesRef still carries stale matching mtime/size/stamp.
     calls.length = 0;
     const wtView = { id: 'p-wt', plugin: 'git', kind: 'diff', repo: ROOT, path: 'a.ts', mode: 'worktree' };
     let wtRenders = 0;
-    const renderWt = (shown: boolean) =>
+    const renderWt = (shown: boolean, view: Record<string, unknown> = wtView) =>
       createElement(
         Profiler,
         { id: 'diff-wt', onRender: () => void (wtRenders += 1) },
-        createElement(DiffPane, { m: 'm', pane: 'view:p-wt', view: wtView, focused: true, shown }),
+        createElement(DiffPane, { m: 'm', pane: 'view:p-wt', view: view as never, focused: true, shown }),
       );
     await ui.renderAsync(renderWt(true));
     await flush();
     expect(diffEditors.at(-1)?.getModel().original.getValue()).toBe('index-v1\n');
+    expect(diffEditors.at(-1)?.getModel().modified.getValue()).toBe('wt-v1\n');
 
     // Hide pane.
     await ui.renderAsync(renderWt(false));
@@ -314,11 +350,20 @@ describe('Git hidden panel and diff pane gating', () => {
     });
     expect(wtRenders).toBe(0);
 
-    // Index changed via `git add` while hidden (even if st.version didn't advance again).
+    // Both index and worktree changed while hidden while pre-hide statusFilesRef still holds old mtime=100/size=6/stamp='s1'.
     indexBlob = 'index-v2-after-git-add\n';
+    wtBlob = 'wt-v2-changed\n';
     await ui.renderAsync(renderWt(true));
     await flush();
     expect(calls.some((c) => c === 'blob:index')).toBe(true);
+    expect(calls.some((c) => c === 'blob:worktree')).toBe(true);
     expect(diffEditors.at(-1)?.getModel().original.getValue()).toBe('index-v2-after-git-add\n');
+    expect(diffEditors.at(-1)?.getModel().modified.getValue()).toBe('wt-v2-changed\n');
+
+    // Switching the live DiffPane to commit mode clears useRepo instead of freezing prior worktree repo state.
+    calls.length = 0;
+    await ui.renderAsync(renderWt(true, commitView));
+    await flush();
+    expect(calls.some((c) => c.startsWith('status:') || c.startsWith('watch:'))).toBe(false);
   });
 });

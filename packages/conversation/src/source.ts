@@ -123,8 +123,10 @@ export interface ChatSource {
   subscribe(fn: (ev: SourceEvent) => void): () => void;
   /** Replays the source's current retained snapshot synchronously to `fn`
    * without tearing down the caller's subscription (used by hidden panes
-   * recovering from a bounded event queue overflow). */
-  resync?(fn: (ev: SourceEvent) => void): void;
+   * recovering from a bounded event queue overflow). Returns `false` when an
+   * atomic replay batch is currently buffering and `subscriber` will receive
+   * the full snapshot once the replay flushes. */
+  resync?(fn: (ev: SourceEvent) => void, subscriber?: (ev: SourceEvent) => void): boolean | void;
   /** Gives the stored events before those given so far to the
    * subscribers; resolves to whether there are earlier ones still. Absent
    * for a source that gives the whole log at once. */

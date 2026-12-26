@@ -268,7 +268,7 @@ describe('useQuickDiff and CursorStatus hidden gating', () => {
       expect(ui.host.querySelector('.files-editor-status')).not.toBeNull();
       expect(ui.host.querySelector('.files-editor-status')?.textContent).toContain('1');
 
-      // Return to visible with no changes: 0 redundant original() calls!
+      // Return to visible with unchanged original: revalidates original() once without churning decorations.
       await act(async () => {
         ui.draw(createElement(Harness, { shown: true }));
         await flushAsync();
@@ -276,9 +276,12 @@ describe('useQuickDiff and CursorStatus hidden gating', () => {
       expect(followActive).toBe(1);
       expect(contentListeners).toBe(1);
       expect(cursorListeners).toBe(1);
-      expect(originalSpy).toHaveBeenCalledTimes(1);
+      expect(originalSpy).toHaveBeenCalledTimes(2);
+      expect(activeCollections).toBe(1);
+      expect(clearedCollections).toBe(0);
 
-      // Hide again, mutate decoration version + buffer + cursor while hidden -> 0 calls while hidden.
+      // Hide again, simulate index-only `git add -p` on an already-MM file (originalText changes WITHOUT
+      // bumping decoration version) plus cursor move -> 0 calls while hidden.
       await act(async () => {
         ui.draw(createElement(Harness, { shown: false }));
         await flushAsync();
@@ -286,18 +289,14 @@ describe('useQuickDiff and CursorStatus hidden gating', () => {
       originalText = 'line1\nline2-edited\n';
       cursorPos = { line: 5, col: 9 };
       modelVersion = 2;
-      await act(async () => {
-        refreshDecorations();
-        await flushAsync();
-      });
-      expect(originalSpy).toHaveBeenCalledTimes(1);
+      expect(originalSpy).toHaveBeenCalledTimes(2);
 
-      // Show again: fetches original once and updates cursor label immediately.
+      // Show again: revalidates original even with unchanged decoration version and updates gutter & cursor immediately.
       await act(async () => {
         ui.draw(createElement(Harness, { shown: true }));
         await flushAsync();
       });
-      expect(originalSpy).toHaveBeenCalledTimes(2);
+      expect(originalSpy).toHaveBeenCalledTimes(3);
       expect(quickDiffCount).toBe(0);
       expect(ui.host.querySelector('.files-editor-status')?.textContent).toContain('5');
       expect(ui.host.querySelector('.files-editor-status')?.textContent).toContain('9');

@@ -24,7 +24,11 @@ import {
 } from '../model';
 import { ProviderLogo } from '@workspace/session-views/components/AgentIcon';
 import { AccountStatusBadge, Bar, accountStatus, clampShown, issueReason, level, levelPct } from './shared';
-import { Tooltip, type Status } from '@workspace/ui';
+import { Tooltip, usePanelShown, useWhenShown, type Status } from '@workspace/ui';
+
+const usageStore = useUsage;
+const windowStore = useStore;
+const settingsStore = useSettings;
 
 /** The look of the note that says what an account's state means. */
 const HINT_TONE: Partial<Record<Status, string>> = { attention: 'warning', error: 'error' };
@@ -90,10 +94,11 @@ function WindowSpendLine({ spend: s }: { spend: WindowSpend }) {
 }
 
 function WindowRow({ account, w, grouped, now }: { account: UsageAccount; w: UsageWindow; grouped: boolean; now: number }) {
-  const remaining = useUsage((s) => s.remaining);
-  const cost = useUsage((s) => s.cost);
+  const panelShown = usePanelShown();
+  const remaining = useWhenShown(usageStore, (s) => s.remaining, panelShown);
+  const cost = useWhenShown(usageStore, (s) => s.cost, panelShown);
   const spend = windowSpend(cost, account, w, now);
-  const thresholds = useSettings((s) => s.values['usage.thresholds']?.value);
+  const thresholds = useWhenShown(settingsStore, (s) => s.values['usage.thresholds']?.value, panelShown);
   const shown = clampShown(w.usedPct, remaining);
   const ahead = w.pace ? Math.round(w.usedPct - w.pace.expectedPct) : 0;
   // Past its reset the numbers are of the period before: said so, not
@@ -161,11 +166,12 @@ export function AccountCard({
   collapsed?: boolean;
   onToggle?: () => void;
 }) {
-  const machines = useStore((s) => s.machines);
-  const snapMachines = useUsage((s) => s.snapshot?.machines);
-  const remaining = useUsage((s) => s.remaining);
-  const incident = useUsage((s) => s.snapshot?.status[a.provider]);
-  const thresholds = useSettings((s) => s.values['usage.thresholds']?.value);
+  const shown = usePanelShown();
+  const machines = useWhenShown(windowStore, (s) => s.machines, shown);
+  const snapMachines = useWhenShown(usageStore, (s) => s.snapshot?.machines, shown);
+  const remaining = useWhenShown(usageStore, (s) => s.remaining, shown);
+  const incident = useWhenShown(usageStore, (s) => s.snapshot?.status[a.provider], shown);
+  const thresholds = useWhenShown(settingsStore, (s) => s.values['usage.thresholds']?.value, shown);
   const labelOf = (m: string) => machines[m]?.label ?? m;
   const isDisabled = (m: string) => {
     const st = machines[m];

@@ -56,11 +56,11 @@ const ACK_PREFIX_BUF = Buffer.from(`{"t":"${chat.EventType.Ack}"`, 'utf8');
 const ACK_TOKEN_BUF = Buffer.from(`"${chat.EventType.Ack}"`, 'utf8');
 const ACK_FALLBACK_MAX_BYTES = 4096;
 
-function mayBeAck(line: Buffer): boolean {
+function mayBeAck(line: Buffer, hasPending: boolean): boolean {
   if (line.length >= ACK_PREFIX_BUF.length && line.compare(ACK_PREFIX_BUF, 0, ACK_PREFIX_BUF.length, 0, ACK_PREFIX_BUF.length) === 0) {
     return true;
   }
-  return line.length <= ACK_FALLBACK_MAX_BYTES && line.includes(ACK_TOKEN_BUF);
+  return (hasPending || line.length <= ACK_FALLBACK_MAX_BYTES) && line.includes(ACK_TOKEN_BUF);
 }
 
 const bytes = (s: string) => Buffer.byteLength(s);
@@ -669,12 +669,14 @@ export class Sub {
         } catch {
           return undefined;
         }
+        let start = 0;
         let end = line.length;
-        while (end > 0 && (line[end - 1] === 0x20 || line[end - 1] === 0x09 || line[end - 1] === 0x0d)) end--;
-        if (end < 2 || line[0] !== 0x7b || line[end - 1] !== 0x7d) continue;
-        const frame = end === line.length ? line : line.subarray(0, end);
+        while (start < end && (line[start] === 0x20 || line[start] === 0x09 || line[start] === 0x0d)) start++;
+        while (end > start && (line[end - 1] === 0x20 || line[end - 1] === 0x09 || line[end - 1] === 0x0d)) end--;
+        if (end - start < 2 || line[start] !== 0x7b || line[end - 1] !== 0x7d) continue;
+        const frame = start === 0 && end === line.length ? line : line.subarray(start, end);
         const text = frame.toString('utf8');
-        if (mayBeAck(frame)) {
+        if (mayBeAck(frame, this.pending.size > 0)) {
           let head: unknown;
           try {
             head = JSON.parse(text);

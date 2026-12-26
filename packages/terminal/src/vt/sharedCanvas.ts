@@ -268,6 +268,13 @@ export class SharedWebGLHost {
   removeSlot(slot: SharedGLSlotRenderer) {
     if (!this.slots.delete(slot)) return;
     this.trimScratchFbo();
+    if (!this.disposed && !this.contextLost && this.atlas.partitionCount === 0 && this.atlasTexSize > this.atlas.size) {
+      const gl = this.gl;
+      const size = this.atlas.size;
+      this.atlasTexSize = size;
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
     this.markComposite();
   }
 

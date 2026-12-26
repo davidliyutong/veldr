@@ -282,8 +282,8 @@ describe('AiStore (SQLite hub DB)', () => {
 
   test('lists a repository’s cached explanations per file, sorted by path, narrowed to paths and bounded', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ai-files-'));
+    const store = new AiStore(join(dir, 'hub-files.db'), () => {});
     try {
-      const store = new AiStore(join(dir, 'hub-files.db'), () => {});
       store.putReviewBatch(
         [
           sampleEntry(1, { path: 'src/b.ts' }),
@@ -316,6 +316,28 @@ describe('AiStore (SQLite hub DB)', () => {
       expect(bounded.files).toHaveLength(CACHE_FILES_LIMIT);
       expect(bounded.files[0]!.path).toBe('f0000.ts');
     } finally {
+      store.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('deferred LRU touch flush skips without recreating a deleted database file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-touch-deleted-'));
+    const dbPath = join(dir, 'hub-deleted.db');
+    const store = new AiStore(dbPath, () => {});
+    try {
+      const e1 = sampleEntry(1);
+      store.putReviewBatch([e1], 1000);
+      expect(store.getReviewBatch([e1.cacheKey], 5000)[e1.cacheKey]).toBeDefined();
+      rmSync(dir, { recursive: true, force: true });
+      expect(existsSync(dir)).toBe(false);
+
+      // dispose() triggers #flushPendingTouches(); it must clear touches without recreating dir or DB.
+      store.dispose();
+      expect(existsSync(dir)).toBe(false);
+      expect(existsSync(dbPath)).toBe(false);
+    } finally {
+      store.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   });

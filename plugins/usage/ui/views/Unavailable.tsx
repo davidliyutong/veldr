@@ -10,13 +10,15 @@ import { confirmCheckDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { setSetting, useSettings } from '@host/settings';
 import { useStore } from '@host/windowState';
-import { since } from '@workspace/ui';
+import { since, usePanelShown, useWhenShown } from '@workspace/ui';
 import { providerName, type UsageAccount } from '../model';
 import { agyReadNow, usageActive, useUsage } from '../state';
 
 /** The setting that keeps reading Antigravity with agy. */
 const AGY_SETTING = 'usage.antigravityCli';
 const claimRead = writeClaims<string>();
+const usageStore = useUsage;
+const settingsStore = useSettings;
 
 export function Unavailable({
   account,
@@ -27,8 +29,9 @@ export function Unavailable({
   issues: NonNullable<UsageAccount['issues']>;
   labelOf(m: string): string;
 }) {
-  const offline = useUsage((s) => s.snapshot?.offline);
-  const always = useSettings((s) => s.values[AGY_SETTING]?.value === true);
+  const shown = usePanelShown();
+  const offline = useWhenShown(usageStore, (s) => s.snapshot?.offline, shown);
+  const always = useWhenShown(settingsStore, (s) => s.values[AGY_SETTING]?.value === true, shown);
   const machines = issues.map((i) => i.machine);
   const withAgy = account.provider === 'antigravity' ? issues.find((i) => i.cli)?.machine : undefined;
   const button = useRef<HTMLButtonElement>(null);

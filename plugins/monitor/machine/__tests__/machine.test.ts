@@ -248,25 +248,27 @@ describe('Linux', () => {
     expect(freshSummary).toEqual(concSummary);
   });
 
-  test('linuxGPUs and linuxProcesses route nvidia-smi through io.cmd and group per-PID reads under proc:<pid>', async () => {
+  test('linuxGPUs and linuxProcesses route nvidia-smi through io.cmd and keep D-state processes when cmdline times out', async () => {
     const files = Object.fromEntries(Object.entries(proc(0)).map(([k, v]) => [`proc/${k}`, v]));
+    // Add a D-state process (PID 9999) whose cmdline read will time out (e.g. holding mmap_lock).
+    files['proc/9999/stat'] = '9999 (stuck-io) D 1 9999 9999 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 50000 0 64 0';
+    files['proc/9999/cmdline'] = 'stuck-io\0--flag\0';
     const root = tree({ ...files, passwd: `me:x:${process.getuid!()}:0::/:/bin/sh\n` });
     const bin = tree({ 'nvidia-smi': '#!/bin/sh\necho "0, NVIDIA A100, 90, 2048, 40960, 55, 200.5, 400.0"\n' });
     chmodSync(join(bin, 'nvidia-smi'), 0o755);
 
     const io = new Bounded();
-    const runKeys: string[] = [];
     const cmdCalls: string[] = [];
-    const origRun = io.run.bind(io);
-    io.run = ((key: string, ms: number, f: () => Promise<unknown>) => {
-      runKeys.push(key);
-      return origRun(key, ms, f);
-    }) as typeof io.run;
     const origCmd = io.cmd.bind(io);
     io.cmd = ((file: string, args: string[], o: { env: Record<string, string>; ms: number; signal?: AbortSignal }) => {
       cmdCalls.push(file);
       return origCmd(file, args, o);
     }) as typeof io.cmd;
+    const origBytes = io.bytes.bind(io);
+    io.bytes = ((path: string, ms: number) => {
+      if (path.endsWith('/9999/cmdline')) return Promise.resolve(null);
+      return origBytes(path, ms);
+    }) as typeof io.bytes;
 
     const ac = new AbortController();
     const s: Sampling = {
@@ -289,13 +291,13 @@ describe('Linux', () => {
     expect(cmdCalls).toEqual(['nvidia-smi']);
 
     cmdCalls.length = 0;
-    runKeys.length = 0;
     const procs = await linuxProcesses(s);
-    expect(procs.total).toBe(1);
+    expect(procs.total).toBe(2);
     expect(cmdCalls).toEqual(['nvidia-smi']);
-    // All per-PID reads (stat, cmdline, uid, cwd) are grouped into one `proc:<pid>` io.run call.
-    expect(runKeys.filter((k) => k === 'proc:4242')).toHaveLength(1);
-    expect(runKeys.some((k) => k.includes('/4242/stat') || k.includes('/4242/cmdline') || k.endsWith('/4242'))).toBe(false);
+    const stuck = procs.processes?.find((p) => p.pid === 9999);
+    expect(stuck).toMatchObject({ pid: 9999, name: 'stuck-io', command: 'stuck-io', state: 'D' });
+    const normal = procs.processes?.find((p) => p.pid === 4242);
+    expect(normal).toMatchObject({ pid: 4242, name: 'python3', command: 'python3 train.py' });
   });
 
   test('metrics from /proc and /sys: CPU between samples (twice on the first), memory, rates, disks, GPUs, sensors', async () => {

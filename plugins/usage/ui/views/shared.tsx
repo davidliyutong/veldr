@@ -22,9 +22,21 @@ import {
   type UsageWindow,
 } from '../model';
 import { ProviderLogo } from '@workspace/session-views/components/AgentIcon';
-import { ActionBar, List, Segmented, StatusBadge, Tooltip, Truncate, type ActionBarItem, type Status } from '@workspace/ui';
+import {
+  ActionBar,
+  List,
+  Segmented,
+  StatusBadge,
+  Tooltip,
+  Truncate,
+  usePanelShown,
+  useWhenShown,
+  type ActionBarItem,
+  type Status,
+} from '@workspace/ui';
 
 const NONE: readonly never[] = [];
+const usageStore = useUsage;
 
 /** What a first load shows before the numbers come: the kit's placeholder
  * rows, not a spinner, holding the place of what comes (52, loading). */
@@ -151,7 +163,8 @@ export const kindColor = (k: Kind) => `var(--usage-kind-${k})`;
 
 /** The spend / tokens switch, shared by the overview and the services. */
 export function MetricSwitch() {
-  const metric = useUsage((s) => s.metric);
+  const shown = usePanelShown();
+  const metric = useWhenShown(usageStore, (s) => s.metric, shown);
   return (
     <Segmented<'spend' | 'tokens'>
       size="sm"

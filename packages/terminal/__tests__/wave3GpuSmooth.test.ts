@@ -1584,5 +1584,23 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
 
     t.dispose();
     r.dispose();
+
+    // 4. Disposing the last terminal immediately shrinks the GPU atlasTex back to 1024x1024 VRAM (without waiting for a new terminal).
+    const slotLast = makeSlotEl(document, { left: 0, top: 0, width: 240, height: 120 });
+    const rLast = createSharedRenderer(slotLast.el)!;
+    rLast.setMetrics({ ...METRICS_A, cw: 300, ch: 600 });
+    const tLast = makeTerm(10, 4);
+    tLast.writeText('EFGH');
+    const fLast = newFrame(10, 4);
+    tLast.update(fLast);
+    rLast.render(fLast, LOOK, OV);
+    expect(host.atlas.size).toBe(2048);
+
+    glRec.texImage2DCalls.length = 0;
+    tLast.dispose();
+    rLast.dispose();
+    expect(host.atlas.partitionCount).toBe(0);
+    expect(host.atlas.size).toBe(1024);
+    expect(glRec.texImage2DCalls.some((c) => c.tex === host.atlasTex && c.w === 1024 && c.h === 1024)).toBe(true);
   });
 });

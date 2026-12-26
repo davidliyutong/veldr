@@ -248,4 +248,33 @@ describe('ChatSourceCore byte caps, live coalescing, and resync', () => {
     const approxToolChars = liveAfter.filter((e) => e.t === 'update').reduce((sum, e) => sum + JSON.stringify(e).length * 2, 0);
     expect(approxToolChars).toBeLessThanOrEqual(MAX_LIVE_BYTES + 400_000);
   });
+
+  it('defers resync while buffering replay and joins the subscriber to receive the atomic flush', () => {
+    const h = createHarness();
+    sources.push(h.source);
+    const received: SourceEvent[] = [];
+    const sub = (ev: SourceEvent) => received.push(ev);
+    h.source.subscribe(sub);
+
+    // Initial history 1..5.
+    h.emitAttach({ id: 'c1', state: 'idle', seq: 5 }, 1);
+    for (let seq = 1; seq <= 5; seq++) h.emitEvent(bigEvent(seq, 10));
+    received.length = 0;
+
+    // Reconnect catch-up (> last + 8 -> enters buffering replay for 6..20).
+    h.emitAttach({ id: 'c1', state: 'idle', seq: 20 }, 1, true);
+    h.emitEvent(bigEvent(6, 10));
+    h.emitEvent(bigEvent(7, 10));
+    expect(received.filter((e) => e.t === 'update')).toHaveLength(0);
+
+    // resync() during buffering must return false (no partial stored replay) and register `sub` in replay.joined.
+    const partial: SourceEvent[] = [];
+    expect(h.source.resync((ev) => partial.push(ev), sub)).toBe(false);
+    expect(partial).toEqual([]);
+
+    // Complete buffering replay -> `sub` receives the full snapshot 1..20 once (no duplicate 6..7).
+    for (let seq = 8; seq <= 20; seq++) h.emitEvent(bigEvent(seq, 10));
+    const seqs = received.filter((e): e is ChatEvent => e.t === 'update' && typeof e.seq === 'number').map((e) => e.seq);
+    expect(seqs).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  });
 });

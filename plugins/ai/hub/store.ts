@@ -573,6 +573,10 @@ export class AiStore implements AiPersistence {
   #flushPendingTouches(): void {
     this.#clearTouchTimer();
     if (this.#pendingTouches.size === 0 || this.readOnly || this.closed) return;
+    if (!this.file || !exists(this.file)) {
+      this.#pendingTouches.clear();
+      return;
+    }
     this.use((db, writable) => {
       if (!writable) return;
       this.#flushPendingTouchesWithDB(db);

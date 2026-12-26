@@ -18,8 +18,9 @@ const decorationVersionStore = useDecorationVersion;
  * where the text (unsaved changes included) differs from version
  * control's, as VS Code shows them; the number of changed places.
  * While `!shown`, releases `provider.follow` and Monaco listeners while
- * keeping existing decorations intact, refreshing once on show if dirty
- * or decoration version changed. */
+ * keeping existing decorations intact, revalidating `provider.original`
+ * once on `shown: false -> true` (recomputing only if original text or
+ * buffer changed) so index-only git changes while hidden are never missed. */
 export function useQuickDiff(
   m: string,
   path: string,
@@ -39,6 +40,7 @@ export function useQuickDiff(
     { provider: ReturnType<typeof quickDiff>; m: string; path: string; editorTick: number; version: number } | undefined
   >(undefined);
   const lastComputeRef = useRef<{ versionId?: number; text?: string } | undefined>(undefined);
+  const staleOnShowRef = useRef(false);
 
   const compute = useCallback(() => {
     const editor = ed.current?.editor;
@@ -57,10 +59,15 @@ export function useQuickDiff(
   }, [provider, m, path, shown]);
 
   useEffect(() => {
-    if (!ready || !shown || !ed.current) return;
+    if (!shown) {
+      if (loadedRef.current) staleOnShowRef.current = true;
+      return;
+    }
+    if (!ready || !ed.current) return;
     const prev = loadedRef.current;
     const sameSource = prev && prev.provider === provider && prev.m === m && prev.path === path && prev.editorTick === editorTick;
-    if (sameSource && prev.version === version) {
+    const revalidate = staleOnShowRef.current;
+    if (sameSource && prev.version === version && !revalidate) {
       const editor = ed.current.editor;
       const curVer = editor.getModel?.()?.getAlternativeVersionId?.();
       const last = lastComputeRef.current;
@@ -73,9 +80,15 @@ export function useQuickDiff(
     const p = provider?.original(m, path) ?? Promise.resolve(undefined);
     p.catch(() => undefined).then((text) => {
       if (cancelled || provider !== quickDiff()) return;
+      staleOnShowRef.current = false;
+      const prevOriginal = original.current;
       loadedRef.current = { provider, m, path, editorTick, version };
       original.current = text;
-      compute();
+      const editor = ed.current?.editor;
+      const curVer = editor?.getModel?.()?.getAlternativeVersionId?.();
+      const last = lastComputeRef.current;
+      const bufferChanged = !last || (curVer !== undefined ? curVer !== last.versionId : editor?.getValue() !== last.text);
+      if (!sameSource || prevOriginal !== text || bufferChanged) compute();
     });
     return () => {
       cancelled = true;
