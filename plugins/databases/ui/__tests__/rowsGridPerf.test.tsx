@@ -21,6 +21,8 @@ vi.mock('@workspace/ui', async (orig) => {
   };
 });
 
+import { TOOLTIP_TIMING } from '@workspace/ui';
+import { t } from '@host/i18n';
 import * as dbApi from '../api';
 import { RowsGrid } from '../RowsGrid';
 
@@ -196,5 +198,54 @@ describe('RowsGrid virtualization and memoized row stability', () => {
 
     // Zero cell re-formatting occurred across all selection clicks and keyboard navigation!
     expect(formatSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it('uses delegated header tooltips without native title attributes and looks up multi-column sort via colSortMap', async () => {
+    const { columns, result } = makeWideDataset(10, 8);
+    const noop = () => {};
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        ui.draw(
+          createElement(RowsGrid, {
+            result,
+            columns,
+            target: { table: 'events', engine: dbApi.Engine.Postgres },
+            loading: false,
+            error: null,
+            onRetry: noop,
+            filtered: false,
+            sort: [
+              { column: 'id', dir: dbApi.SortDir.Asc },
+              { column: 'col_3', dir: dbApi.SortDir.Desc },
+            ],
+            canMutate: false,
+            mutating: false,
+            onSort: noop,
+            onEdit: noop,
+            onDelete: noop,
+          }),
+        );
+      });
+
+      const headers = [...ui.host.querySelectorAll<HTMLTableCellElement>('thead th.db-th:not(.db-gutter):not(.db-fill)')];
+      expect(headers[0]!.getAttribute('aria-sort')).toBe('ascending');
+      expect(headers[3]!.getAttribute('aria-sort')).toBe('descending');
+      expect(headers[1]!.hasAttribute('aria-sort')).toBe(false);
+
+      // Zero native title attributes anywhere in header buttons.
+      const sortBtns = [...ui.host.querySelectorAll<HTMLButtonElement>('.db-th-btn')];
+      expect(sortBtns).toHaveLength(8);
+      for (const btn of sortBtns) expect(btn.hasAttribute('title')).toBe(false);
+
+      // Hovering a column sort button shows delegated TooltipTargets hint.
+      act(() => {
+        sortBtns[3]!.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse', pointerId: 1 }));
+      });
+      act(() => void vi.advanceTimersByTime(TOOLTIP_TIMING.delay));
+      expect(document.querySelector('[role=tooltip]')?.textContent).toBe(t('databases.sortBy', { column: 'col_3' }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

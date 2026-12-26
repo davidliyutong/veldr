@@ -12,7 +12,7 @@ import { act, createElement } from 'react';
 import { withTestRoot } from '@test/teardown';
 import { settle } from '@test/hub';
 
-const layoutSpy = vi.hoisted(() => ({ calls: 0 }));
+const layoutSpy = vi.hoisted(() => ({ calls: 0, incrementalCalls: 0, prevPassed: [] as Array<unknown> }));
 const connSend = vi.hoisted(() => vi.fn());
 
 vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: connSend, connected: true } }));
@@ -25,6 +25,11 @@ vi.mock('../graph', async (orig) => {
       layoutSpy.calls += 1;
       return mod.layoutGraph(...args);
     }) as typeof mod.layoutGraph,
+    layoutGraphIncremental: ((...args: Parameters<typeof mod.layoutGraphIncremental>) => {
+      layoutSpy.incrementalCalls += 1;
+      layoutSpy.prevPassed.push(args[1]);
+      return mod.layoutGraphIncremental(...args);
+    }) as typeof mod.layoutGraphIncremental,
   };
 });
 
@@ -53,6 +58,8 @@ const flush = async () => {
 
 beforeEach(() => {
   layoutSpy.calls = 0;
+  layoutSpy.incrementalCalls = 0;
+  layoutSpy.prevPassed = [];
   savePref(filterKey('m', ROOT), []);
   useGit.setState({ repos: {} });
   useStore
@@ -168,6 +175,7 @@ describe('GraphPane working-tree separation', () => {
     const rows = () => [...ui.host.querySelectorAll<HTMLElement>('.git-graph-row')];
     expect(rows()[0]!.querySelector('.git-graph-desc')!.textContent).toBe('maincommit 0');
     layoutSpy.calls = 0;
+    layoutSpy.incrementalCalls = 0;
 
     const key = repoKey('m', ROOT);
     const setStatusFiles = (files: Array<{ path: string; x: string; y: string; kind: 'changed' | 'untracked' }>) =>
@@ -204,6 +212,69 @@ describe('GraphPane working-tree separation', () => {
     expect(rows()[0]!.querySelector('.git-graph-desc')!.textContent).toBe('maincommit 0');
 
     expect(layoutSpy.calls).toBe(0);
+    expect(layoutSpy.incrementalCalls).toBe(0);
+  });
+
+  it('reuses previous GraphState on loadMore pagination and resets cleanly when remotes filter changes', async () => {
+    // 60 commits on page 1 (60 * 24px = 1440px) so initial 600px viewport does not auto-load page 2 until scroll.
+    const page1 = Array.from({ length: 60 }, (_, i) =>
+      makeCommit(`c${String(i).padStart(3, '0')}`, 1_700_000_000 - i * 60, `commit ${i}`, `c${String(i + 1).padStart(3, '0')}`),
+    );
+    const page2 = Array.from({ length: 20 }, (_, i) => {
+      const idx = 60 + i;
+      return makeCommit(
+        `c${String(idx).padStart(3, '0')}`,
+        1_700_000_000 - idx * 60,
+        `commit ${idx}`,
+        ...(idx < 79 ? [`c${String(idx + 1).padStart(3, '0')}`] : []),
+      );
+    });
+
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input, 'http://x');
+      const action = url.pathname.split('/').pop()!;
+      if (action === 'log') {
+        const skip = Number(url.searchParams.get('skip') ?? 0);
+        return new Response(
+          JSON.stringify({
+            commits: skip === 0 ? page1 : page2,
+            more: skip === 0,
+            refs: [{ name: 'refs/heads/main', hash: 'c000' }],
+            stashes: [],
+            head: 'c000',
+            branch: 'main',
+          }),
+        );
+      }
+      if (action === 'status') return new Response(JSON.stringify({ branch: 'main', head: 'c000', ahead: 0, behind: 0, files: [] }));
+      if (action === 'repo')
+        return new Response(JSON.stringify({ root: ROOT, branch: 'main', head: 'c000', ahead: 0, behind: 0, remotes: [] }));
+      return new Response(JSON.stringify({ token: 't' }));
+    });
+
+    await act(async () =>
+      ui.draw(
+        createElement(GraphPane, {
+          m: 'm',
+          pane: 'view:gp',
+          view: { id: 'gp', plugin: 'git', kind: 'graph', repo: ROOT },
+          focused: true,
+        }),
+      ),
+    );
+    await flush();
+
+    // Trigger page 2 load by scrolling near bottom of page 1.
+    const listEl = ui.host.querySelector<HTMLDivElement>('.git-graph-list')!;
+    Object.defineProperty(listEl, 'clientHeight', { value: 600, configurable: true });
+    layoutSpy.prevPassed = [];
+    listEl.scrollTop = 60 * 24;
+    await act(async () => void listEl.dispatchEvent(new Event('scroll', { bubbles: true })));
+    await flush();
+
+    // Incremental call received previous GraphState covering the 60-commit prefix!
+    const lastPrev = layoutSpy.prevPassed.at(-1) as { commits?: unknown[] } | undefined;
+    expect(lastPrev?.commits?.length).toBe(60);
   });
 
   it('pauses repo watch and git log fetches while shown=false and resumes on shown=true', async () => {

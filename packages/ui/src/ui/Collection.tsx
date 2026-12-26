@@ -417,11 +417,15 @@ function View<T>(p: ViewProps<T>): ReactElement {
   const byKey = useMemo(() => new Map(rows.filter((r) => !r.loading).map((r) => [r.key, r] as const)), [rows]);
   const indexOf = useMemo(() => new Map(rows.map((r, i) => [r.key, i] as const)), [rows]);
   // The rows that can be selected: the selection's (selectable).
-  const canPick = (key: string) => {
-    const r = byKey.get(key);
-    return !!r && (!p.selectable || p.selectable(r.item));
-  };
-  const pickable = p.selectable ? keys.filter(canPick) : keys;
+  const selectable = p.selectable;
+  const canPick = useCallback(
+    (key: string) => {
+      const r = byKey.get(key);
+      return !!r && (!selectable || selectable(r.item));
+    },
+    [byKey, selectable],
+  );
+  const pickable = useMemo(() => (selectable ? keys.filter(canPick) : keys), [selectable, keys, canPick]);
 
   const sel = useSelection({
     ids: pickable,
@@ -464,6 +468,7 @@ function View<T>(p: ViewProps<T>): ReactElement {
 
   // Focus moved to a row not drawn yet (windowed) lands once it is.
   const pending = useRef<string | undefined>(undefined);
+  const [focusGen, setFocusGen] = useState(0);
   const focusRow = (key: string) => {
     setFocusKey(key);
     const el = scroller.current;
@@ -471,7 +476,10 @@ function View<T>(p: ViewProps<T>): ReactElement {
     if (windowed && el && i !== undefined) el.scrollTop = revealTop(el.scrollTop, el.clientHeight, i * h, (i + 1) * h);
     const row = rowEl(key);
     if (row) row.focus();
-    else pending.current = key;
+    else {
+      pending.current = key;
+      setFocusGen((n) => n + 1);
+    }
   };
 
   // The keyboard stays in the list when its row goes (deleted, folded).
@@ -491,7 +499,8 @@ function View<T>(p: ViewProps<T>): ReactElement {
     const active = document.activeElement;
     if (!((lost && !lost.isConnected) || focusInside.current) || (active && active !== document.body) || roving === undefined) return;
     rowEl(roving)?.focus({ preventScroll: true });
-  });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusKey, roving, rows.length, focusGen, keys]);
 
   const targetsFor = (ks: string[]): CollectionTargets<T> => {
     const items = ks.map((k) => byKey.get(k)!.item);
@@ -534,6 +543,9 @@ function View<T>(p: ViewProps<T>): ReactElement {
     scroller.current?.querySelector<HTMLElement>(`[data-edge="${back ? 'start' : 'end'}"]`)?.focus({ preventScroll: true });
 
   const endMode = () => p.selectionMode?.set(false);
+  // Lazily built on first keydown and reused across arrow/typeahead strokes
+  // until rows or textValue identity changes.
+  const navRowsCache = useRef<{ rows: readonly FlatRow<T>[]; textValue: CollectionProps<T>['textValue']; navRows: NavRow[] } | null>(null);
 
   const onKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
     // A row's menu key opened its menu.
@@ -564,13 +576,20 @@ function View<T>(p: ViewProps<T>): ReactElement {
       next?.focus();
       return consume();
     }
-    const navRows: NavRow[] = rows.map((r) => ({
-      id: r.key,
-      parent: r.parent,
-      expanded: r.expanded,
-      label: r.loading ? undefined : p.textValue(r.item),
-      skip: r.loading,
-    }));
+    let navRows: NavRow[];
+    const cachedNav = navRowsCache.current;
+    if (cachedNav && cachedNav.rows === rows && cachedNav.textValue === p.textValue) {
+      navRows = cachedNav.navRows;
+    } else {
+      navRows = rows.map((r) => ({
+        id: r.key,
+        parent: r.parent,
+        expanded: r.expanded,
+        label: r.loading ? undefined : p.textValue(r.item),
+        skip: r.loading,
+      }));
+      navRowsCache.current = { rows, textValue: p.textValue, navRows };
+    }
     const nav = navigationKey(ev, navRows, at, { page: page(), multi: multiple, typeahead, mac: isMac });
     if (nav) {
       if (nav.kind === 'move') moveTo(nav.to, nav.extend, at);

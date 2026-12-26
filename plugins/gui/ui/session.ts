@@ -99,6 +99,9 @@ export class GuiSession {
   private layers = new Map<number, HTMLCanvasElement>();
   private size = { w: 0, h: 0 };
   private scale = 1;
+  private stageOrigin = { left: 0, top: 0 };
+  private hostOrigin = { left: 0, top: 0 };
+  private rectDirty = true;
   private stats = new FrameStats(performance.now());
   private statsTimer?: ReturnType<typeof setInterval>;
   private ctx = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
@@ -136,6 +139,13 @@ export class GuiSession {
     this.ime = new GuiImeController({ host, canControl, onCommit: (text, mode) => this.clipboard.commitIme(text, mode) });
     const { signal } = this.lifetime;
     commandWindow().addEventListener('resize', () => this.fit(), { signal });
+    commandWindow().addEventListener(
+      'scroll',
+      () => {
+        this.rectDirty = true;
+      },
+      { capture: true, passive: true, signal },
+    );
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(() => this.fit());
       ro.observe(host);
@@ -555,6 +565,7 @@ export class GuiSession {
 
   /** Scales the window to fit this browser window, keeping its aspect. */
   private fit() {
+    this.rectDirty = true;
     const { w, h } = this.size;
     if (!w || !h) return;
     const vw = this.host.clientWidth;
@@ -565,10 +576,22 @@ export class GuiSession {
     this.stage.style.transform = `translate(${left}px, ${top}px) scale(${this.scale})`;
   }
 
+  private ensureRects() {
+    if (!this.rectDirty) return;
+    const sr = this.stage.getBoundingClientRect();
+    this.stageOrigin = { left: sr.left, top: sr.top };
+    const hr = this.host.getBoundingClientRect();
+    this.hostOrigin = { left: hr.left, top: hr.top };
+    this.rectDirty = false;
+  }
+
   /** Window coordinates of a pointer event. */
   private point(e: MouseEvent): { x: number; y: number } {
-    const r = this.stage.getBoundingClientRect();
-    return { x: Math.round((e.clientX - r.left) / this.scale), y: Math.round((e.clientY - r.top) / this.scale) };
+    this.ensureRects();
+    return {
+      x: Math.round((e.clientX - this.stageOrigin.left) / this.scale),
+      y: Math.round((e.clientY - this.stageOrigin.top) / this.scale),
+    };
   }
 
   private bindInput() {
@@ -576,6 +599,13 @@ export class GuiSession {
     const listen = <K extends keyof WindowEventMap>(target: Window | HTMLElement, type: K, fn: (e: WindowEventMap[K]) => void) => {
       target.addEventListener(type, fn as EventListener, { passive: false, signal: this.lifetime.signal });
     };
+    el.addEventListener(
+      'pointerenter',
+      () => {
+        this.rectDirty = true;
+      },
+      { passive: true, signal: this.lifetime.signal },
+    );
     listen(el, 'pointermove', (e) => {
       const input = this.control;
       if (!input) return;
@@ -593,8 +623,8 @@ export class GuiSession {
       if (!input) return;
       this.clipboard.recordInput();
       el.setPointerCapture(e.pointerId);
-      const rect = el.getBoundingClientRect();
-      this.ime.focus(e.clientX - rect.left, e.clientY - rect.top);
+      this.ensureRects();
+      this.ime.focus(e.clientX - this.hostOrigin.left, e.clientY - this.hostOrigin.top);
       const button = BUTTONS[e.button] ?? 1;
       input.buttons.set(e.pointerId, button);
       this.input({ cmd: 'button', ...this.point(e), button, down: true });

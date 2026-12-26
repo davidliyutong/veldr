@@ -902,3 +902,65 @@ describe('rows that cannot be selected (a group’s head)', () => {
     act(() => closeMenu(false));
   });
 });
+
+describe('performance caches (Wave 5C)', () => {
+  it('lazily caches navRows across arrow keydowns and invalidates only when rows or textValue change', async () => {
+    const items = many(50);
+    const textValue = vi.fn((i: Item) => i.name);
+    const getKey = (i: Item) => i.id;
+    const renderRow = (i: Item) => <RowContent title={i.name} />;
+
+    await render(<List label="Cached" items={items} getKey={getKey} textValue={textValue} renderRow={renderRow} multiple />);
+    // Lazy: zero textValue calls before any keydown.
+    expect(textValue).toHaveBeenCalledTimes(0);
+
+    focus('row000');
+    press('ArrowDown');
+    expect(focusedKey()).toBe('row001');
+    // Built once on first keydown (50 rows).
+    expect(textValue).toHaveBeenCalledTimes(50);
+
+    // 10 more navigation keys reuse cached navRows without calling textValue again.
+    press('ArrowDown');
+    press('ArrowDown');
+    press('ArrowUp');
+    press('End');
+    press('Home');
+    press('PageDown');
+    press('PageUp');
+    expect(focusedKey()).toBe('row000');
+    expect(textValue).toHaveBeenCalledTimes(50);
+
+    // Changing items invalidates cache and rebuilds once on the next keydown.
+    const nextItems = many(51);
+    await render(<List label="Cached" items={nextItems} getKey={getKey} textValue={textValue} renderRow={renderRow} multiple />);
+    expect(textValue).toHaveBeenCalledTimes(50);
+    focus('row000');
+    press('ArrowDown');
+    expect(focusedKey()).toBe('row001');
+    expect(textValue).toHaveBeenCalledTimes(101);
+  });
+
+  it('memoizes pickable derivation across focus and selection updates when items and selectable stay stable', async () => {
+    const items = many(25);
+    const selectable = vi.fn((i: Item) => i.id !== 'row000');
+    const getKey = (i: Item) => i.id;
+    const textValue = (i: Item) => i.name;
+    const renderRow = (i: Item) => <RowContent title={i.name} />;
+
+    await render(
+      <List label="Pickable" items={items} getKey={getKey} textValue={textValue} renderRow={renderRow} selectable={selectable} multiple />,
+    );
+    const callsAfterMount = selectable.mock.calls.length;
+    expect(callsAfterMount).toBeGreaterThan(0);
+
+    // Moving focus without changing items or selectable reuses memoized pickable (only row renders call canPick, not keys.filter).
+    focus('row001');
+    const beforeArrows = selectable.mock.calls.length;
+    press('ArrowDown');
+    press('ArrowDown');
+    expect(focusedKey()).toBe('row003');
+    // Each arrow re-renders rows (25 rows * 1 canPick each); without memoized pickable it would be 2x (50 per render).
+    expect(selectable.mock.calls.length - beforeArrows).toBeLessThanOrEqual(50);
+  });
+});

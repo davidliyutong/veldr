@@ -243,6 +243,9 @@ class BoardConnection {
 
   #pending: Batch[] = [];
   readonly #outbox = new Map<string, BoardElement>();
+  /** Raw mutated Excalidraw elements accumulated while `#drawingShape` is true;
+   * deep-cloned once at `#flush()`, `#bundle()`, `#data()`, or pointer-up. */
+  readonly #dirtyRaw = new Map<string, BoardElement>();
   #outboxSettings?: Record<string, unknown>;
   #flushTimer?: ReturnType<typeof setTimeout>;
   #letGoTimer?: ReturnType<typeof setTimeout>;
@@ -442,6 +445,7 @@ class BoardConnection {
       this.#onHub.add(id);
     }
     this.#at = at;
+    this.#dirtyRaw.clear();
     this.#outbox.clear();
     this.#outboxSettings = undefined;
     for (const stroke of buffered) if (stroke.seq > this.#at.seq) this.#take(stroke);
@@ -459,7 +463,10 @@ class BoardConnection {
   /** Takes a stroke of another window into the scene. */
   #take(e: Stroke): BoardElement[] {
     const elements = e.elements.filter(isBoardElement);
-    for (const el of elements) this.#elements.set(el.id, el);
+    for (const el of elements) {
+      this.#dirtyRaw.delete(el.id);
+      this.#elements.set(el.id, el);
+    }
     if (e.appState) this.#settings = sceneSettings({ ...persistentAppState(this.#settings), ...e.appState });
     this.#at = { session: this.#at.session, seq: e.seq };
     return elements;
@@ -501,7 +508,11 @@ class BoardConnection {
     s.role = roleOf(by);
     // Drawing moved on before this window let go (another window's time to
     // wait for it ran out): what it had not sent can no longer be.
-    if (by.kind !== 'you' && (was.kind === 'drawing' || was.kind === 'releasing') && (this.#outbox.size || this.#outboxSettings))
+    if (
+      by.kind !== 'you' &&
+      (was.kind === 'drawing' || was.kind === 'releasing') &&
+      (this.#outbox.size || this.#dirtyRaw.size || this.#outboxSettings)
+    )
       return this.#discard(nextN, 'discarded');
     this.#at = { session: this.#at.session, seq };
     if (!canDraw(s.role)) this.#endTextEditing();
@@ -526,7 +537,7 @@ class BoardConnection {
         for (const el of b.elements) again.set(el.id, el);
         settings = b.settings ?? settings;
       }
-      for (const [id, el] of again) if (!this.#outbox.has(id)) this.#outbox.set(id, el);
+      for (const [id, el] of again) if (!this.#outbox.has(id) && !this.#dirtyRaw.has(id)) this.#outbox.set(id, el);
       this.#outboxSettings ??= settings;
       this.#checkOverdue();
     } else if (role.kind === 'claiming' || role.kind === 'taking') this.#at = { session: this.#at.session, seq };
@@ -653,7 +664,7 @@ class BoardConnection {
       if (view.seen.has(el.id) && seen === version) continue;
       view.seen.set(el.id, version);
       // A deleted element the board never had is nobody's edit.
-      if (el.isDeleted === true && !this.#elements.has(el.id)) continue;
+      if (el.isDeleted === true && !this.#elements.has(el.id) && !this.#dirtyRaw.has(el.id)) continue;
       edits.push(el);
     }
     // A scene replaced (a file opened or dropped) leaves no deleted copy of
@@ -661,11 +672,22 @@ class BoardConnection {
     for (const id of [...view.seen.keys()]) {
       if (present.has(id)) continue;
       view.seen.delete(id);
-      const had = this.#elements.get(id);
+      const had = this.#dirtyRaw.get(id) ?? this.#elements.get(id);
       if (had && had.isDeleted !== true)
         replaced.push({ ...had, isDeleted: true, version: (versionOf(had) ?? 0) + 1, versionNonce: Math.floor(Math.random() * 2 ** 31) });
     }
     return { edits: [...edits, ...replaced], replaced };
+  }
+
+  /** Clones accumulated raw edits into `#elements` and `#outbox` at flush/bundle/data/pointer-up boundaries. */
+  #materializeDirty(): void {
+    if (this.#dirtyRaw.size === 0) return;
+    for (const [id, raw] of this.#dirtyRaw) {
+      const copy = cloneJson(raw);
+      this.#elements.set(id, copy);
+      this.#outbox.set(id, copy);
+    }
+    this.#dirtyRaw.clear();
   }
 
   changed(view: View, elements: readonly unknown[], appState: Record<string, unknown>, files: Record<string, unknown>): void {
@@ -690,33 +712,51 @@ class BoardConnection {
         this.#claim();
         this.#emit();
       }
-      const copies = edits.map(cloneJson);
-      for (const el of copies) {
-        this.#elements.set(el.id, el);
-        this.#outbox.set(el.id, el);
+      const captureImage = (el: BoardElement) => {
         const fileId = imageOf(el);
         const file = fileId ? files[fileId] : undefined;
         if (fileId && !this.#files.has(fileId) && file && typeof file === 'object') this.#files.set(fileId, file as BoardFile);
         // An image goes to the hub as soon as it is drawn.
         if (fileId && !this.#onHub.has(fileId)) this.#upload(fileId);
+      };
+      let mirror: BoardElement[];
+      if (busy) {
+        // Defer deep-cloning high-frequency pointermove edits until #flush() / #bundle() / #data() / pointer-up.
+        for (const el of edits) {
+          this.#dirtyRaw.set(el.id, el);
+          captureImage(el);
+        }
+        mirror = edits;
+      } else {
+        const copies = edits.map(cloneJson);
+        for (const el of copies) {
+          this.#dirtyRaw.delete(el.id);
+          this.#elements.set(el.id, el);
+          this.#outbox.set(el.id, el);
+          captureImage(el);
+        }
+        mirror = copies;
       }
       if (settingsChanged) {
         this.#settings = settings;
         this.#outboxSettings = settings;
       }
-      for (const other of this.#views)
-        if (other !== view) this.#applyTo(other, copies.map(cloneJson), settingsChanged ? this.#settings : undefined);
+      for (const other of this.#views) if (other !== view) this.#applyTo(other, mirror, settingsChanged ? this.#settings : undefined);
       // Its canvas keeps the deleted copies too, so that undoing the
       // replacement restores the elements as a later version everywhere.
-      if (replaced.length) this.#applyTo(view, replaced.map(cloneJson), undefined);
+      if (replaced.length) this.#applyTo(view, replaced, undefined);
       this.#scheduleFlush();
     }
-    // The pointer lifted, the text committed: what was drawn goes at once.
-    if (ended) this.#flush(true);
+    // The pointer lifted, the text committed: materialize and send what was drawn at once.
+    if (ended) {
+      this.#materializeDirty();
+      this.#flush(true);
+    }
     if (!this.#anyPointerDown()) this.#maybeLetGo();
   }
 
   #clearOutbox(): void {
+    this.#dirtyRaw.clear();
     this.#outbox.clear();
     this.#outboxSettings = undefined;
     if (this.#flushTimer !== undefined) clearTimeout(this.#flushTimer);
@@ -739,6 +779,10 @@ class BoardConnection {
       const fileId = imageOf(el);
       if (fileId && !this.#onHub.has(fileId) && this.#files.has(fileId)) return true;
     }
+    for (const el of this.#dirtyRaw.values()) {
+      const fileId = imageOf(el);
+      if (fileId && !this.#onHub.has(fileId) && this.#files.has(fileId)) return true;
+    }
     return false;
   }
 
@@ -749,13 +793,17 @@ class BoardConnection {
 
   /** Sends what this window drew, while it draws; an element waits for its image. */
   #flush(now: boolean): void {
-    if (now && this.#flushTimer !== undefined) {
-      clearTimeout(this.#flushTimer);
-      this.#flushTimer = undefined;
+    if (now) {
+      if (this.#flushTimer !== undefined) {
+        clearTimeout(this.#flushTimer);
+        this.#flushTimer = undefined;
+      }
+      this.#materializeDirty();
     }
     const s = this.#state;
     if (s.kind !== 'ready' || !(s.role.kind === 'drawing' || (s.role.kind === 'releasing' && !s.role.sent))) return;
     if (!canEditBoards(this.user)) return;
+    this.#materializeDirty();
     const ready: BoardElement[] = [];
     for (const el of this.#outbox.values()) {
       const fileId = imageOf(el);
@@ -787,6 +835,7 @@ class BoardConnection {
   /** Makes what was drawn and not sent a batch of its own, sent again
    * when the window may draw again. */
   #bundle(): void {
+    this.#materializeDirty();
     if (!this.#outbox.size && !this.#outboxSettings) return;
     const batch: Batch = {
       n: nextN++,
@@ -826,6 +875,11 @@ class BoardConnection {
             this.#outbox.delete(el.id);
             this.#elements.delete(el.id);
           }
+        for (const el of [...this.#dirtyRaw.values()])
+          if (el.fileId === fileId) {
+            this.#dirtyRaw.delete(el.id);
+            this.#elements.delete(el.id);
+          }
         for (const view of this.#views) this.#resetView(view, false);
         this.#emit();
         this.#flush(true);
@@ -861,11 +915,15 @@ class BoardConnection {
   }
 
   #data(): WhiteboardData {
-    return cloneJson({
-      elements: [...this.#elements.values()].filter((el) => el.isDeleted !== true),
-      appState: this.#settings,
-      files: Object.fromEntries(this.#files),
-    });
+    this.#materializeDirty();
+    // Shallow-copy immutable file records so multi-MB data URLs are not deep-cloned.
+    const files: Record<string, BoardFile> = {};
+    for (const [id, file] of this.#files) files[id] = { ...file };
+    return {
+      elements: cloneJson([...this.#elements.values()].filter((el) => el.isDeleted !== true)),
+      appState: cloneJson(this.#settings),
+      files,
+    };
   }
 
   attach(view: View, handle: CanvasHandle | undefined): void {
@@ -897,7 +955,7 @@ class BoardConnection {
     for (const el of canvas.elements()) {
       if (!isBoardElement(el) || (ids && !ids.has(el.id))) continue;
       view.seen.set(el.id, versionOf(el));
-      const mine = this.#elements.get(el.id);
+      const mine = this.#dirtyRaw.get(el.id) ?? this.#elements.get(el.id);
       if (mine && versionOf(mine) !== versionOf(el)) view.diverged = true;
     }
   }
