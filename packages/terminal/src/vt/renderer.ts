@@ -253,6 +253,8 @@ export interface Renderer {
   resize(width: number, height: number): void;
   /** Optional coordinated rAF scheduler (shared WebGL2 mode). */
   scheduleFrame?(cb: () => void): () => void;
+  /** Optional visibility toggle (shared WebGL2 mode releases FBO on hide while keeping buffers/slot). */
+  setVisible?(visible: boolean): void;
   /** Optional WebGL context loss/restore hooks (shared WebGL2 mode). */
   onContextEvents?(onRestore: () => void, onPermanentLoss?: () => void): void;
   dispose(): void;
@@ -262,7 +264,7 @@ export interface RendererOptions {
   /** Host element tracked as a slot in shared WebGL2 mode. */
   host?: HTMLElement;
   /** Optional immediate ResizeObserver hook for the slot. */
-  onResize?: () => void;
+  onResize?: (entry?: ResizeObserverEntry) => void;
   /** Lazily creates a per-pane 2D canvas if WebGL2 falls back to Canvas 2D. */
   ensureCanvas?: () => HTMLCanvasElement;
 }
