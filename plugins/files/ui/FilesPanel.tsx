@@ -1,4 +1,4 @@
-import { isHtmlElement } from '@workspace/ui/window';
+import { isHtmlElement, useWindow } from '@workspace/ui/window';
 // The file explorer's panel: a tree of a machine's files rooted at the
 // focused terminal's directory (or a directory chosen in the crumbs of its
 // header's scope row), as VS Code's explorer is: expand and collapse, a
@@ -123,6 +123,8 @@ import './files.css';
 
 /** How often the shown directories are checked for changes. */
 export const POLL_MS = 2000;
+/** Trailing throttle interval for persisting scroll position while scrolling. */
+export const SCROLL_SAVE_MS = 150;
 /** The DownloadURL of rows dragged out of the page ("type:name:url", as
  * Chromium takes it): one file as itself, anything else as the zip the
  * hub makes, named as the hub names it. */
@@ -170,7 +172,21 @@ export function FilesPanel() {
   const m = scope.m ?? null;
   const home = scope.home;
 
-  const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
+  const ownerWindow = useWindow();
+  // Narrow subscription to just the active editor pane & path string so
+  // unrelated terminal title/status/layout updates never re-render FilesPanel.
+  const activeEditorKey = useTerms((s) => {
+    const layout = m ? s.machines[m]?.layout : undefined;
+    if (!layout) return undefined;
+    const selectedWs = L.selectedWorkspace(layout);
+    const tab = selectedWs?.tabs[selectedWs.selected];
+    if (!tab?.focused) return undefined;
+    const leaf = L.leafOf(tab.root, tab.focused);
+    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
+    const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
+    return path ? `${tab.focused}\u0000${path}` : undefined;
+  });
+  const activeEditorPath = activeEditorKey ? activeEditorKey.slice(activeEditorKey.indexOf('\u0000') + 1) : undefined;
   const followed = scope.focusedDir;
   const recent = scope.recentDir;
   const ws = scope.wsId;
@@ -210,17 +226,19 @@ export function FilesPanel() {
   // opens nothing.
   const mode = useSelectionMode();
 
-  // The active editor file in the currently shown workspace/tab, if any.
-  const activeEditor = useMemo(() => {
-    if (!m || !layout) return undefined;
-    const selectedWs = L.selectedWorkspace(layout);
-    const tab = selectedWs?.tabs[selectedWs.selected];
-    if (!tab?.focused) return undefined;
-    const leaf = L.leafOf(tab.root, tab.focused);
-    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
-    const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
-    return path ? { pane: tab.focused, path } : undefined;
-  }, [m, layout]);
+  const scrollSaveRef = useRef<{ m: string; root: string; top: number; timer?: ReturnType<typeof setTimeout> } | undefined>(undefined);
+  const flushScrollSave = useCallback(() => {
+    const pending = scrollSaveRef.current;
+    if (!pending) return;
+    scrollSaveRef.current = undefined;
+    if (pending.timer !== undefined) clearTimeout(pending.timer);
+    T(() => setScrollMemory(pending.m, pending.root, pending.top));
+  }, [T]);
+  useLayoutEffect(() => flushScrollSave, [flushScrollSave]);
+  useEffect(() => {
+    ownerWindow?.addEventListener('pagehide', flushScrollSave);
+    return () => ownerWindow?.removeEventListener('pagehide', flushScrollSave);
+  }, [ownerWindow, flushScrollSave]);
 
   // The directories shown, for decoration providers: the explorer used last's.
   const shownKey = s.m === m && s.root ? shownDirs(s).sort().join('\n') : '';
@@ -238,30 +256,31 @@ export function FilesPanel() {
   // machine's tree is never drawn, nor asked about, under this one's.
   useLayoutEffect(() => {
     if (!m) return;
+    flushScrollSave();
     const st = tree.store.getState();
     T(() => showRoot(m, rootFor(st, m, ws, followed, home, recent), ws));
-  }, [m, ws, followed, recent, s.follow, home, tree]);
+  }, [m, ws, followed, recent, s.follow, home, tree, flushScrollSave, T]);
 
   // Auto-reveal and highlight the active editor file when it changes (while
   // staying within the current root, without changing the user's root).
   useEffect(
     () =>
       T(() => {
-        if (!activeEditor) {
+        if (!activeEditorKey || !activeEditorPath) {
           setLastAutoRevealed(undefined);
           return;
         }
         if (!m || s.m !== m || !s.root) return;
-        if (!within(activeEditor.path, s.root) || activeEditor.path === s.root) {
+        if (!within(activeEditorPath, s.root) || activeEditorPath === s.root) {
           setLastAutoRevealed(undefined);
           return;
         }
-        const key = `${m}\u0000${s.root}\u0000${activeEditor.pane}\u0000${activeEditor.path}`;
+        const key = `${m}\u0000${s.root}\u0000${activeEditorKey}`;
         if (key === getLastAutoRevealed()) return;
         setLastAutoRevealed(key);
-        revealVisiblePath(activeEditor.path);
+        revealVisiblePath(activeEditorPath);
       }),
-    [m, s.m, s.root, activeEditor, T],
+    [m, s.m, s.root, activeEditorKey, activeEditorPath, T],
   );
 
   // The hub's watches of the shown directories tell their changes sooner,
@@ -283,6 +302,7 @@ export function FilesPanel() {
     () => treeRows(s),
     [s.m, s.root, s.dirs, s.expanded, s.hidden, s.filter, s.filterRegex, s.filterSearch, s.edit, s.exclude, s.sort],
   );
+  const compiledFilter = useMemo(() => compileFilter(s.filter, s.filterRegex), [s.filter, s.filterRegex]);
   const kinds = useMemo(() => new Map(rows.map((r) => [r.path, r.dir])), [rows]);
   const isDir = (p: string) => kinds.get(p) ?? p === s.root;
 
@@ -715,7 +735,6 @@ export function FilesPanel() {
     return decorations.get(dir)![row.name];
   };
   const selected = new Set(s.selection);
-  const compiledFilter = compileFilter(s.filter, s.filterRegex);
   const activeSearchKey = compiledFilter.active ? filterSearchKey(s) : '';
   const activeSearch = compiledFilter.active && s.filterSearch?.key === activeSearchKey ? s.filterSearch : undefined;
   const filterError = compiledFilter.error
@@ -725,8 +744,8 @@ export function FilesPanel() {
       : activeSearch?.error;
   const filterLoading = !!activeSearch?.loading;
   const filterTruncated = !filterError && !filterLoading && !!activeSearch?.truncated && (activeSearch?.matches?.length ?? 0) > 0;
-  // The filter's text or regular expression in each name, marked.
-  const matched = (name: string): Array<[number, number]> | undefined => filterHighlight(name, s.filter, s.filterRegex);
+  // The filter's text or regular expression in each name, marked (reusing pre-compiled filter).
+  const matched = (name: string): Array<[number, number]> | undefined => filterHighlight(name, compiledFilter);
   const cut = new Set(clipboard?.cut && clipboard.m === m ? clipboard.paths : []);
   // The rows selected, counted under the tree once there are several.
   const shownSelection = s.selection.filter((p) => kinds.has(p));
@@ -766,7 +785,7 @@ export function FilesPanel() {
     }
     const deco = decorationOf(row);
     const renaming = s.edit?.kind === 'rename' && s.edit.path === row.path;
-    const isActive = activeEditor?.path === row.path;
+    const isActive = activeEditorPath === row.path;
     const icon = <FileIcon name={row.name} kind={row.dir ? 'dir' : 'file'} open={row.dir && row.expanded} link={row.link} />;
     return (
       <TreeRow
@@ -950,7 +969,21 @@ export function FilesPanel() {
           if (top !== lastScroll.current) {
             lastScroll.current = top;
             pendingScroll.current = undefined;
-            T(() => setScrollMemory(m, root, top));
+            const prev = scrollSaveRef.current;
+            if (prev && (prev.m !== m || prev.root !== root)) flushScrollSave();
+            const cur = scrollSaveRef.current;
+            if (cur) {
+              cur.top = top;
+            } else {
+              const entry: { m: string; root: string; top: number; timer?: ReturnType<typeof setTimeout> } = { m, root, top };
+              entry.timer = setTimeout(() => {
+                if (scrollSaveRef.current === entry) {
+                  scrollSaveRef.current = undefined;
+                  T(() => setScrollMemory(entry.m, entry.root, entry.top));
+                }
+              }, SCROLL_SAVE_MS);
+              scrollSaveRef.current = entry;
+            }
           }
           view.onScroll(e);
         }}

@@ -657,7 +657,7 @@ function MdPre({ node, children, ...rest }: ComponentProps<'pre'> & { node?: unk
     const segment = sourceOf(source, node);
     const open = segment !== undefined && isOpenFence(segment);
     return (
-      <Suspense fallback={<CodeBlock text={text} info={info} copyable={codeCopy} srcLine={srcLine} srcLineEnd={srcLineEnd} />}>
+      <Suspense fallback={<CodeBlock text={text} info={info} copyable={codeCopy} srcLine={srcLine} srcLineEnd={srcLineEnd} live={live} />}>
         <MermaidBlock
           text={text}
           info={info}
@@ -670,7 +670,7 @@ function MdPre({ node, children, ...rest }: ComponentProps<'pre'> & { node?: unk
       </Suspense>
     );
   }
-  return <CodeBlock text={text} info={info} copyable={codeCopy} srcLine={srcLine} srcLineEnd={srcLineEnd} />;
+  return <CodeBlock text={text} info={info} copyable={codeCopy} srcLine={srcLine} srcLineEnd={srcLineEnd} live={live} />;
 }
 
 /** The longest run of inline code without a place to break it. */
@@ -919,7 +919,7 @@ export function markdownBody(
     return cached;
   };
 
-  function renderCached(body: string, useHardBreaks: boolean, useSourceLines: boolean, lineOffset: number): ReactNode {
+  function renderCached(body: string, useHardBreaks: boolean, useSourceLines: boolean, lineOffset: number, live: boolean): ReactNode {
     const key = `${useHardBreaks ? '1' : '0'}\0${useSourceLines ? lineOffset : -1}\0${body}`;
     const hit = parseCache.get(key);
     if (hit !== undefined) return hit;
@@ -931,7 +931,7 @@ export function markdownBody(
       urlTransform,
       children: body,
     });
-    if (body.length <= MAX_PARSE_CACHE_TEXT && element != null) parseCache.set(key, element);
+    if (!live && body.length <= MAX_PARSE_CACHE_TEXT && element != null) parseCache.set(key, element);
     return element;
   }
 
@@ -967,8 +967,8 @@ export function markdownBody(
       [base?.m, base?.dir, base?.home, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, body, live],
     );
     const rendered = useMemo(
-      () => renderCached(body, useHardBreaks, useSourceLines, lineOffset),
-      [body, useHardBreaks, useSourceLines, lineOffset],
+      () => renderCached(body, useHardBreaks, useSourceLines, lineOffset, live),
+      [body, useHardBreaks, useSourceLines, lineOffset, live],
     );
     return (
       <MarkdownContext.Provider value={ctx}>

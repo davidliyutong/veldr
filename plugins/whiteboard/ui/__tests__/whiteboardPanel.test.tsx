@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { actions } from '../../../../renderer/src/actions';
+import { t } from '@host/i18n';
 import { storage } from '@workspace/client-core/brand';
 import { useDialog } from '@workspace/ui/dialogState';
 import { useStore } from '../../../../renderer/src/state/store';
@@ -21,7 +22,8 @@ import type * as L from '@host/layout';
 import type { WhiteboardSummary } from '../api';
 import { applyWhiteboardMessage, copyTitle, useWhiteboards } from '../state';
 import { closeMenu, useMenu, isItem } from '@workspace/ui/contextMenu';
-import { PANEL_HERE_ONLY_KEY, WhiteboardsPanel } from '../WhiteboardsPanel';
+import { FILTER_PERSIST_MS, PANEL_FILTER_KEY, PANEL_HERE_ONLY_KEY, WhiteboardsPanel } from '../WhiteboardsPanel';
+import { readPersistent } from '@workspace/ui/persistentState';
 import { hoverText } from '@test/hover';
 import { inPanel } from '@test/panel';
 import { PanelInstance } from '@host/panelScope';
@@ -543,5 +545,45 @@ describe('whiteboards panel', () => {
     await settle();
     expect(calls.length).toBe(before);
     expect(titles()).toEqual(['Untitled Whiteboard', 'Delta', 'Beta Prime']);
+  });
+
+  it('debounces filter localStorage persistence and flushes on pagehide', async () => {
+    await render();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      const input = host.querySelector<HTMLInputElement>(`input[aria-label="${t('whiteboard.panel.filter')}"]`)!;
+      expect(input).not.toBeNull();
+      for (const q of ['a', 'al', 'alp', 'alph', 'alpha']) {
+        typeInto(input, q);
+      }
+      // Typing rapidly triggers zero synchronous localStorage writes.
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // After debounce delay, a single write persists the final query.
+      act(() => {
+        vi.advanceTimersByTime(FILTER_PERSIST_MS);
+      });
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(readPersistent(PANEL_FILTER_KEY, '')).toBe('alpha');
+
+      // Pending filter changes flush immediately on pagehide.
+      setItemSpy.mockClear();
+      typeInto(input, 'beta');
+      expect(setItemSpy).not.toHaveBeenCalled();
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(readPersistent(PANEL_FILTER_KEY, '')).toBe('beta');
+
+      typeInto(input, '');
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+    } finally {
+      setItemSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

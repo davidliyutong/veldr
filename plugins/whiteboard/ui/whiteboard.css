@@ -34,7 +34,8 @@
 
 /* The header's dropdowns (the boards, the workspaces): as compact as its
    buttons. */
-.whiteboard-boards {
+.whiteboard-boards,
+.whiteboard-workspaces {
   display: inline-flex;
 }
 .picker-button.whiteboard-picker {

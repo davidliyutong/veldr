@@ -10,9 +10,10 @@
 // are selected (the header's Select, or ⌘/Ctrl- and Shift-clicks) and
 // deleted after one question. The list follows the hub's broadcasts
 // (state.ts applyWhiteboardMessage).
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDownAZ, Check, Clock, CopyPlus, ExternalLink, Pencil, PenTool, Plus, SearchX, Trash2 } from 'lucide-react';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
+import { useWindow } from '@workspace/ui/window';
 import { BoardRename } from './BoardRename';
 import { storage } from '@workspace/client-core/brand';
 import { commandItem, commandsFor } from '@host/commands';
@@ -29,11 +30,12 @@ import {
   RowContent,
   Segmented,
   Tooltip,
+  readPersistent,
   renameClick,
   usePanelHeader,
   usePersistentChoice,
-  usePersistentState,
   useSelectionMode,
+  writePersistent,
   type CollectionTargets,
   type SelectionStore,
 } from '@workspace/ui';
@@ -54,6 +56,10 @@ import './whiteboard.css';
 /** Where this browser keeps whether the panel shows the shown workspace's
  * boards only ('1') or all of them. */
 export const PANEL_HERE_ONLY_KEY = 'whiteboard.panel.hereOnly';
+/** Where this browser keeps the panel's filter query (debounced writes). */
+export const PANEL_FILTER_KEY = 'whiteboard.panel.filter';
+/** Debounce delay before persisting the filter query to localStorage. */
+export const FILTER_PERSIST_MS = 400;
 
 /** Which boards the panel lists: a fixed pair (a segmented control). */
 type Scope = 'all' | 'here';
@@ -84,8 +90,41 @@ export function WhiteboardsPanel() {
   const order = useWhiteboards((s) => s.order);
   const loaded = useWhiteboards((s) => s.loaded);
   const [error, setError] = useState<string>();
+  const ownerWindow = useWindow();
   // The filter's text and the order, kept in this browser as the scope is.
-  const [query, setQuery] = usePersistentState('whiteboard.panel.filter', '');
+  // Persist filter text with a debounce + pagehide/unmount flush to avoid
+  // synchronous localStorage writes on every keystroke.
+  const [query, setQueryState] = useState<string>(() => {
+    const saved = readPersistent(PANEL_FILTER_KEY, '');
+    return typeof saved === 'string' ? saved : '';
+  });
+  const pendingQueryRef = useRef<{ value: string; timer?: ReturnType<typeof setTimeout> } | undefined>(undefined);
+  const flushQuery = useCallback(() => {
+    const pending = pendingQueryRef.current;
+    if (!pending) return;
+    pendingQueryRef.current = undefined;
+    if (pending.timer !== undefined) clearTimeout(pending.timer);
+    writePersistent(PANEL_FILTER_KEY, pending.value);
+  }, []);
+  const setQuery = useCallback((next: string) => {
+    setQueryState(next);
+    if (pendingQueryRef.current?.timer !== undefined) clearTimeout(pendingQueryRef.current.timer);
+    const entry: { value: string; timer?: ReturnType<typeof setTimeout> } = { value: next };
+    entry.timer = setTimeout(() => {
+      if (pendingQueryRef.current === entry) {
+        pendingQueryRef.current = undefined;
+        writePersistent(PANEL_FILTER_KEY, entry.value);
+      }
+    }, FILTER_PERSIST_MS);
+    pendingQueryRef.current = entry;
+  }, []);
+  useEffect(() => {
+    ownerWindow?.addEventListener('pagehide', flushQuery);
+    return () => {
+      ownerWindow?.removeEventListener('pagehide', flushQuery);
+      flushQuery();
+    };
+  }, [ownerWindow, flushQuery]);
   const [sort, setSort] = usePersistentChoice('whiteboard.panel.sort', 'modified', SORTS);
   const [scope, setScopeState] = useState<Scope>(readScope);
   const [renaming, setRenaming] = useState<string>();

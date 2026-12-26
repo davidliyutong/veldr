@@ -9,7 +9,7 @@
 // CaptureUpdateAction.NEVER. updateScene without it records nothing at
 // once but folds the change into the next captured edit, so the canvas's
 // next undo would also undo another window's strokes.
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawProps } from '@excalidraw/excalidraw/types';
 import { libraries } from '@host/libraries';
 import type { ThemeKind } from '@host/appearance';
@@ -38,6 +38,21 @@ const LazyExcalidraw = lazy(async () => {
  * bundle, served with the app's code: nothing is fetched elsewhere. The
  * strings its zh-CN lacks the host supplies. */
 const EXCALIDRAW_LANG: Record<Locale, string> = { en: 'en', 'zh-CN': 'zh-CN' };
+
+/** Hoisted static UIOptions so Excalidraw's React.memo comparator never sees
+ * freshly allocated option objects across re-renders. */
+const EXCALIDRAW_UI_OPTIONS: ExcalidrawProps['UIOptions'] = {
+  canvasActions: {
+    // Boards are kept by the hub; Excalidraw's own save writes
+    // the file it opened.
+    saveToActiveFile: false,
+    toggleTheme: false,
+    saveAsImage: true,
+    loadScene: true,
+    export: { saveFileToDisk: true },
+    clearCanvas: true,
+  },
+};
 
 export interface ExcalidrawCanvasProps {
   /** Remount key when switching boardId. */
@@ -92,7 +107,7 @@ function canvasHandle(api: ExcalidrawImperativeAPI, container: () => HTMLElement
   };
 }
 
-export function ExcalidrawCanvas({
+export const ExcalidrawCanvas = memo(function ExcalidrawCanvas({
   boardKey,
   initialData,
   theme,
@@ -102,14 +117,17 @@ export function ExcalidrawCanvas({
   onApiReady,
   onSave,
 }: ExcalidrawCanvasProps) {
-  const initial: ExcalidrawInitialDataState = {
-    elements: (initialData.elements ?? []) as ExcalidrawInitialDataState['elements'],
-    appState: {
-      ...(initialData.appState ?? {}),
-      theme,
-    } as ExcalidrawInitialDataState['appState'],
-    files: (initialData.files ?? {}) as ExcalidrawInitialDataState['files'],
-  };
+  const initial = useMemo<ExcalidrawInitialDataState>(
+    () => ({
+      elements: (initialData.elements ?? []) as ExcalidrawInitialDataState['elements'],
+      appState: {
+        ...(initialData.appState ?? {}),
+        theme,
+      } as ExcalidrawInitialDataState['appState'],
+      files: (initialData.files ?? {}) as ExcalidrawInitialDataState['files'],
+    }),
+    [initialData, theme],
+  );
 
   // Excalidraw is a React.memo comparing its props (but initialData and
   // UIOptions) by identity, and its editor calls onChange from
@@ -164,22 +182,11 @@ export function ExcalidrawCanvas({
           aiEnabled={false}
           viewModeEnabled={viewOnly}
           handleKeyboardGlobally={false}
-          UIOptions={{
-            canvasActions: {
-              // Boards are kept by the hub; Excalidraw's own save writes
-              // the file it opened.
-              saveToActiveFile: false,
-              toggleTheme: false,
-              saveAsImage: true,
-              loadScene: true,
-              export: { saveFileToDisk: true },
-              clearCanvas: true,
-            },
-          }}
+          UIOptions={EXCALIDRAW_UI_OPTIONS}
           excalidrawAPI={handleApi}
           onChange={handleChange}
         />
       </Suspense>
     </div>
   );
-}
+});

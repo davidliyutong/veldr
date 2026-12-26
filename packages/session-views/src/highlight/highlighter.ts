@@ -180,14 +180,31 @@ function tokensToPieces(lineText: string, tokens: { start: number; role?: Role }
   return join(pieces);
 }
 
-function runIncremental(lang: string, code: string, tok: LineTokenizer, prev?: IncrementalHighlightState): IncrementalHighlightState {
+/** Options for incremental highlighting calls. */
+export interface HighlightIncrementalOptions {
+  /** Whether to write the highlighted lines into the shared LRU cache
+   * (default true). Pass false for live streaming prefixes so transient
+   * snapshots do not evict settled blocks across the app. */
+  cache?: boolean;
+}
+
+function runIncremental(
+  lang: string,
+  code: string,
+  tok: LineTokenizer,
+  prev?: IncrementalHighlightState,
+  cache = true,
+): IncrementalHighlightState {
   const rawLines = code.split(/\r?\n/);
   const canReuse = prev && prev.lang === lang;
   let prefix = 0;
   if (canReuse) {
     const limit = Math.min(prev.rawLines.length, rawLines.length);
     while (prefix < limit && prev.rawLines[prefix] === rawLines[prefix]) prefix++;
-    if (prefix === rawLines.length && rawLines.length === prev.rawLines.length) return prev;
+    if (prefix === rawLines.length && rawLines.length === prev.rawLines.length) {
+      if (cache) putCached(lang, code, prev.lines);
+      return prev;
+    }
   }
   const lines: Piece[][] = canReuse ? prev.lines.slice(0, prefix) : [];
   const states: unknown[] = canReuse ? prev.states.slice(0, prefix) : [];
@@ -208,7 +225,7 @@ function runIncremental(lang: string, code: string, tok: LineTokenizer, prev?: I
     state = r.state;
     states.push(state);
   }
-  putCached(lang, code, lines);
+  if (cache) putCached(lang, code, lines);
   return { lang, rawLines, states, lines };
 }
 
@@ -218,12 +235,13 @@ export function highlightIncrementalSync(
   code: string,
   id: string | undefined,
   prev?: IncrementalHighlightState,
+  options?: HighlightIncrementalOptions,
 ): IncrementalHighlightState | undefined {
   const l = langOf(id);
   if (!l || code.length > MAX_HIGHLIGHT) return undefined;
   const tokenizer = tokenizers.get(l.id);
   if (tokenizer?.kind !== 'ready') return;
-  return runIncremental(l.id, code, tokenizer.value, prev);
+  return runIncremental(l.id, code, tokenizer.value, prev, options?.cache ?? true);
 }
 
 /** Incrementally highlights code by reusing unchanged prefix lines and Shiki
@@ -232,10 +250,11 @@ export async function highlightIncremental(
   code: string,
   id: string | undefined,
   prev?: IncrementalHighlightState,
+  options?: HighlightIncrementalOptions,
 ): Promise<IncrementalHighlightState | undefined> {
   const l = langOf(id);
   if (!l || code.length > MAX_HIGHLIGHT) return undefined;
   const tok = await lineTokenizer(l.id);
   if (!tok) return undefined;
-  return runIncremental(l.id, code, tok, prev);
+  return runIncremental(l.id, code, tok, prev, options?.cache ?? true);
 }

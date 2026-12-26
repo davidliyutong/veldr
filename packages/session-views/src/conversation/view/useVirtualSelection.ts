@@ -554,6 +554,7 @@ export function useVirtualSelection({
     restoreActiveRef: restoreRef,
     items: conv.items,
     range,
+    sourceKey: source,
   });
 
   // When a kept pane becomes visible again, synchronously restore its scroll

@@ -50,16 +50,18 @@ export const CodeBlock = memo(function CodeBlock({
   copyable,
   srcLine,
   srcLineEnd,
+  live,
 }: {
   text: string;
   info: string;
   copyable: boolean;
   srcLine?: number;
   srcLineEnd?: number;
+  live?: boolean;
 }) {
   return (
     <CodeFrame text={text} info={info} copyable={copyable} srcLine={srcLine} srcLineEnd={srcLineEnd}>
-      <Code text={text} lang={languageByAlias(info)} />
+      <Code text={text} lang={languageByAlias(info)} live={live} />
     </CodeFrame>
   );
 });

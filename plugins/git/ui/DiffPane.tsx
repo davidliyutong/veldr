@@ -5,7 +5,7 @@ import { gitIndexCopyUri, indexBaseline, loadIndexCopy } from './indexCopy';
 // The index and worktree are independently editable. Commit and comparison
 // views have no working copy. Hunk commands use the displayed pair of blobs.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { saveHandlers } from '@host/saveKey';
 import { capturePlacement, withReviewedClose } from '@host/actionContext';
 import { captureMachine, captureWrite } from '@host/writeContext';
@@ -401,7 +401,7 @@ async function saveWorktree(
   }
 }
 
-export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
+export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: PaneViewProps) {
   const d = diffOf(view);
 
   const eolMode = useMixedLineEndings();
@@ -443,8 +443,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   // writable side; a submodule commit-pointer diff has neither.
   const held = L.isHeld(pane);
   const gutter = !held && !isSubmodule;
-  const shown = useRef({ inline, fold, diffWordWrap, gutter });
-  shown.current = { inline, fold, diffWordWrap, gutter };
+  const viewOpts = useRef({ inline, fold, diffWordWrap, gutter });
+  viewOpts.current = { inline, fold, diffWordWrap, gutter };
+  const paneShownRef = useRef(paneShown);
+  paneShownRef.current = paneShown;
   const statusFilesRef = useRef(st?.status?.files);
   statusFilesRef.current = st?.status?.files;
   const statusHeadRef = useRef(st?.status?.head);
@@ -759,7 +761,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     (async () => {
       const el = host.current;
       if (!el) return;
-      created = await createDiffEditor(el, { readOnly: !editable, originalEditable: false, ...viewOptions(shown.current) });
+      created = await createDiffEditor(el, { readOnly: !editable, originalEditable: false, ...viewOptions(viewOpts.current) });
       if (disposed) return created.editor.dispose();
       void addDiffGutterActions(diffGutterActions());
       const { monaco, editor } = created;
@@ -808,7 +810,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       target = original.uri.toString();
       gutterTargets.set(target, onGutter);
       // A choice made while the editor was being made.
-      editor.updateOptions(viewOptions(shown.current));
+      editor.updateOptions(viewOptions(viewOpts.current));
       const chord = monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS;
       // The read-only left side saves the right side too.
       keys = [editor.getModifiedEditor(), editor.getOriginalEditor()].map((side) => side.onKeyDown((e) => saveKeys.editor(e, chord)));
@@ -857,7 +859,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       }
       if (disposed) return;
       viewport.ready();
-      if (focused) modEditor.focus();
+      if (focused && paneShownRef.current) modEditor.focus();
     })();
     return () => {
       disposed = true;
@@ -894,14 +896,23 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     ed.current?.editor.getModifiedEditor().updateOptions({ readOnly: !editable });
   }, [editable]);
   useEffect(() => {
-    if (focused) ed.current?.editor.getModifiedEditor().focus();
-  }, [focused]);
+    if (focused && paneShown) ed.current?.editor.getModifiedEditor().focus();
+  }, [focused, paneShown]);
+
+  // Re-measure the diff editor when a kept hidden tab becomes visible again.
+  const wasShownRef = useRef(paneShown);
+  useLayoutEffect(() => {
+    const becameShown = paneShown && !wasShownRef.current;
+    wasShownRef.current = paneShown;
+    if (becameShown) ed.current?.editor.layout?.();
+  }, [paneShown]);
 
   // What the sides come from changed: the index or HEAD (the repository's
   // version) and, for the working tree's side, the file (its entry in the
   // status: letters, modification time and size, so an edit of a file
   // already listed counts). Both sides are read again; unsaved text stays.
-  // A commit's or a compare's sides never change.
+  // A commit's or a compare's sides never change. Hidden kept panes pause
+  // background blob fetches and perform a single stale refresh when shown again.
   const follows =
     d.mode === 'worktree' || d.mode === 'staged' ? (st?.status ? followed(st.version, d, st.status.files) : undefined) : 'fixed';
   const seen = useRef<{ key: string; follows?: string }>(undefined);
@@ -912,6 +923,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   };
   useEffect(() => {
     const prev = seen.current;
+    if (!paneShown) {
+      if (!prev || prev.key !== key || prev.follows === undefined) seen.current = { key, follows };
+      return;
+    }
     seen.current = { key, follows };
     // A new file is shown by the editor's own effect; an in-flight diff action
     // (applyPatch / wholeFile) refreshes the diff itself with side reuse once
@@ -927,7 +942,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       return;
     if (status.kind !== 'loading' && status.kind !== 'error') void show(dirty);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, follows]);
+  }, [key, follows, paneShown]);
 
   /** Whether the working tree's file is still the one the right side was
    * read from: staging or discarding ranges of an older version would act
@@ -1119,7 +1134,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const c = ed.current;
       return c ? { monaco: c.monaco, editors: [c.editor.getModifiedEditor(), c.editor.getOriginalEditor()] } : undefined;
     },
-    active: status.kind === 'ready',
+    active: status.kind === 'ready' && paneShown,
   });
   const name = baseName(d.path);
   const canRanges = !held && status.kind === 'ready' && changes > 0 && rules.ranges && !isSubmodule;
@@ -1442,7 +1457,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       {status.kind === 'error' && <ErrorState onRetry={() => void show(false, true)}>{status.message}</ErrorState>}
       {status.kind === 'loading' && <LoadingState>{t('git.loading')}</LoadingState>}
       <div ref={host} className="git-diff-host" hidden={status.kind !== 'ready' && status.kind !== 'draft'} />
-      {focused && (
+      {focused && paneShown && (
         <HunkBar
           ed={ed}
           root={rootRef}

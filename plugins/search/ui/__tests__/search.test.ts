@@ -34,7 +34,17 @@ import { useSettings } from '@host/settings';
 import { vscodeOn } from '@test/settings';
 import { SearchPanel, DEBOUNCE_MS } from '../SearchPanel';
 import { allResultsText, joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../model';
-import { openMatch, paramsFor, pushHistory, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../state';
+import {
+  flushSearchPersistence,
+  openMatch,
+  paramsFor,
+  PERSIST_DEBOUNCE_MS,
+  pushHistory,
+  RESPECT_IGNORE_SETTING,
+  runSearch,
+  setSearch,
+  useSearch,
+} from '../state';
 import type { SearchParams, SearchResult } from '../api';
 import { inPanel } from '@test/panel';
 import { readPersistent } from '@workspace/ui/persistentState';
@@ -161,20 +171,41 @@ describe('model', () => {
 });
 
 describe('what is kept', () => {
-  it('keeps the query and its options across reloads, not the ignore files’ switch (a setting)', () => {
-    setSearch({
-      query: 'needle',
-      regex: true,
-      include: '*.go',
-      noIgnore: true,
-    });
-    expect(readPersistent('search.panel', {})).toMatchObject({
-      query: 'needle',
-      regex: true,
-      include: '*.go',
-    });
-    expect(readPersistent('search.panel', {})).not.toHaveProperty('noIgnore');
-    setSearch({ query: '', regex: false, include: '', noIgnore: false });
+  it('keeps the query and its options across reloads (debounced + pagehide flush), not the ignore files’ switch (a setting)', () => {
+    vi.useFakeTimers();
+    try {
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+      // Rapid keystrokes debounce localStorage writes instead of writing synchronously on every character.
+      for (const q of ['n', 'ne', 'nee', 'need', 'needl', 'needle']) {
+        setSearch({ query: q });
+      }
+      setSearch({ regex: true, include: '*.go', noIgnore: true });
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // Advancing past the debounce window performs a single persisted write.
+      vi.advanceTimersByTime(PERSIST_DEBOUNCE_MS);
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(readPersistent('search.panel', {})).toMatchObject({
+        query: 'needle',
+        regex: true,
+        include: '*.go',
+      });
+      expect(readPersistent('search.panel', {})).not.toHaveProperty('noIgnore');
+
+      // Pending edits also flush immediately on pagehide so nothing is lost on reload.
+      setItemSpy.mockClear();
+      setSearch({ query: 'flushed-on-pagehide' });
+      expect(setItemSpy).not.toHaveBeenCalled();
+      window.dispatchEvent(new Event('pagehide'));
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(readPersistent('search.panel', {})).toMatchObject({ query: 'flushed-on-pagehide' });
+
+      setSearch({ query: '', regex: false, include: '', noIgnore: false });
+      flushSearchPersistence();
+      setItemSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
