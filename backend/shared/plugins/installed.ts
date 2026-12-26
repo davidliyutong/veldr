@@ -32,7 +32,18 @@ export interface RecordBytes extends Installed {
   archive: Uint8Array;
   machineState?: boolean;
 }
+export interface InstalledRecord extends Installed {
+  archive: Uint8Array | null;
+}
 type Pending = { id: string; version: string | null; digest: string | null; signer: string | null; source: string | null };
+export interface PendingRecord extends Pending {
+  archive: Uint8Array | null;
+}
+export interface StoreSnapshot {
+  active: InstalledRecord[];
+  pending: PendingRecord[];
+  removed: Set<string>;
+}
 export type PackageWrite = { id: string; record?: RecordBytes };
 
 export function installationStore(base: string) {
@@ -93,6 +104,20 @@ export function installationStore(base: string) {
     pending() {
       if (!exists(path)) return [];
       return use((db) => db.all<Pending>('SELECT id,version,digest,signer,source FROM pending ORDER BY id'));
+    },
+    snapshot(): StoreSnapshot {
+      if (!exists(path)) return { active: [], pending: [], removed: new Set() };
+      return use((db) => ({
+        active: db.all<InstalledRecord>(
+          'SELECT id,version,digest,signer,source,CASE WHEN length(archive)<=? THEN archive ELSE NULL END AS archive FROM installed ORDER BY id',
+          MAX_ZIP,
+        ),
+        pending: db.all<PendingRecord>(
+          'SELECT id,version,digest,signer,source,CASE WHEN digest IS NOT NULL AND length(archive)<=? THEN archive ELSE NULL END AS archive FROM pending ORDER BY id',
+          MAX_ZIP,
+        ),
+        removed: new Set(db.all<{ id: string }>('SELECT id FROM removed').map((row) => row.id)),
+      }));
     },
     read(id: string, pending = false) {
       if (!exists(path)) return;

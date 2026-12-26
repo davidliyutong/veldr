@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { ExecutableFile, installCarried } from './exefile.ts';
+import { EMBEDDED_DIGESTS_NAME } from '#shared/native/index.ts';
+import { carriedFile, ExecutableFile, installCarried } from './exefile.ts';
 import { tempHome } from './testing.ts';
 
 const h = tempHome();
@@ -93,5 +94,46 @@ describe('a helper the build carries', () => {
     const v = exe('helper');
     expect(await installCarried('helper.gz', path, v)).toBe(path);
     expect(await installCarried('helper.gz', path, null)).toBeNull();
+  });
+
+  test('embedded-digests.bin makes carriedFile lazy so cache hits skip reading and gunzipping', async () => {
+    const path = join(h.home, 'lazy', 'helper');
+    const v = exe('lazy-helper');
+    let gzReads = 0;
+    const embeddedFiles = [
+      {
+        name: EMBEDDED_DIGESTS_NAME,
+        async arrayBuffer() {
+          const b = Buffer.from(JSON.stringify({ 'helper.gz': v.digest }));
+          return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+        },
+      },
+      {
+        name: 'helper.gz',
+        async arrayBuffer() {
+          gzReads++;
+          return v.gz.buffer.slice(v.gz.byteOffset, v.gz.byteOffset + v.gz.byteLength);
+        },
+      },
+    ];
+
+    const carried = await carriedFile('helper.gz', { standalone: true, embeddedFiles });
+    expect(carried).not.toBeNull();
+    expect(carried!.digest).toBe(v.digest);
+    expect(typeof carried!.gz).toBe('function');
+    // Digest came from embedded-digests.bin without touching helper.gz.
+    expect(gzReads).toBe(0);
+
+    // Cold install reads and gunzips once.
+    expect(await installCarried('helper.gz', path, carried)).toBe(path);
+    expect(gzReads).toBe(1);
+    expect(readFileSync(path).equals(v.bytes)).toBe(true);
+
+    // Warm hit verifies disk file without reading helper.gz again.
+    const carried2 = await carriedFile('helper.gz', { standalone: true, embeddedFiles });
+    expect(await installCarried('helper.gz', path, carried2)).toBe(path);
+    expect(gzReads).toBe(1);
+    expect(await new ExecutableFile(path).ensure(carried2!)).toBe(false);
+    expect(gzReads).toBe(1);
   });
 });

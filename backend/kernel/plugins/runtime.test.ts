@@ -2,6 +2,12 @@ import { z } from 'zod';
 import { channelPair, type ChannelHandlers } from '../channel.ts';
 import { expect, test } from 'bun:test';
 import { PluginRuntime, type CatalogEntry } from './runtime.ts';
+import { resolveEntry } from './catalog.ts';
+import { declareHub } from './declarations.ts';
+import { defineExtensionPlugin, type ExtensionModules } from './extensions/api.ts';
+import { ExtensionHost } from './extensions/host.ts';
+import { testExtensionHost } from './extensions/testing.ts';
+import type { ExtensionHostProvider } from './extensions/contract.ts';
 import type { ContributionPoint, ServiceToken } from '../../../packages/services/src/index.ts';
 import { Guard } from '../http/guard.ts';
 import { memoryAudit, testMachines } from '../testingMachines.ts';
@@ -17,7 +23,15 @@ const plugin = (id: string, activate: Activate, options: Partial<CatalogEntry['m
   declarations: () => ({ id, routes: [] }),
   load: async () => ({ activate }),
 });
-function fixture(entries: CatalogEntry[], retireLimit?: () => AbortSignal) {
+function fixture(
+  entries: CatalogEntry[],
+  retireLimit?: () => AbortSignal,
+  extra?: {
+    activateLimit?: (plugin?: string) => AbortSignal;
+    changed?: (doc: PluginsDocument) => void;
+    extensionHost?: ExtensionHostProvider;
+  },
+) {
   const diagnostics: [string, string][] = [];
   const activate = new AbortController(),
     retire = new AbortController();
@@ -46,15 +60,17 @@ function fixture(entries: CatalogEntry[], retireLimit?: () => AbortSignal) {
   const runtime = new PluginRuntime({
     kernel,
     hubId: 'hub',
-    deadline: (stage) => {
+    extensionHost: extra?.extensionHost,
+    deadline: (stage, plugin) => {
       if (stage === 'retire') {
         draining.resolve();
         if (retireLimit) return retireLimit();
       }
+      if (stage === 'activate' && extra?.activateLimit) return extra.activateLimit(plugin);
       const limit = stage === 'activate' ? activate : retire;
       return limit.signal.aborted ? new AbortController().signal : limit.signal;
     },
-    changed: () => {},
+    changed: (doc) => extra?.changed?.(doc),
     report: (id, error) => diagnostics.push([id, String(error)]),
   });
   const state = (id: string) => runtime.document().plugins.find((p) => p.id === id)!.state;
@@ -159,34 +175,39 @@ test('a stuck activation retains its required providers without taking healthy s
   const entered = Promise.withResolvers<void>(),
     late = Promise.withResolvers<void>();
   let disposed = 0;
-  const { start, runtime, state, activate, retire, request, draining } = fixture([
-    plugin(
-      'a',
-      async () => {
-        entered.resolve();
-        await late.promise;
-      },
-      { requires: ['b'] },
-    ),
-    plugin(
-      'b',
-      (ctx) =>
+  const stuckActivate = new AbortController();
+  const { start, runtime, state, retire, request, draining } = fixture(
+    [
+      plugin(
+        'a',
+        async () => {
+          entered.resolve();
+          await late.promise;
+        },
+        { requires: ['b'] },
+      ),
+      plugin(
+        'b',
+        (ctx) =>
+          ctx.dispose(() => {
+            disposed++;
+          }),
+        { requires: ['d'] },
+      ),
+      plugin('c', () => {}, { requires: ['b'] }),
+      plugin('d', (ctx) =>
         ctx.dispose(() => {
           disposed++;
         }),
-      { requires: ['d'] },
-    ),
-    plugin('c', () => {}, { requires: ['b'] }),
-    plugin('d', (ctx) =>
-      ctx.dispose(() => {
-        disposed++;
-      }),
-    ),
-    plugin('other', () => {}),
-  ]);
+      ),
+      plugin('other', () => {}),
+    ],
+    undefined,
+    { activateLimit: (id) => (id === 'a' ? stuckActivate.signal : new AbortController().signal) },
+  );
   const starting = start();
   await entered.promise;
-  activate.abort();
+  stuckActivate.abort();
   await draining.promise;
   retire.abort();
   await starting;
@@ -956,4 +977,268 @@ test('a removed machine drains its body and channel before reuse, even when the 
   adopt();
   expect(opens).toBe(1);
   expect(state('sample').kind).toBe('active');
+});
+
+test('initial boot batches publish and HTTP rebuilds once while post-boot switches and changes keep per-plugin updates', async () => {
+  const docs: PluginsDocument[] = [];
+  const routeA = { path: '/api/p/a', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const routeB = { path: '/api/p/b', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const routeC = { path: '/api/p/c', method: 'GET', kind: 'http', owner: 'backend' } as const;
+  const { start, runtime, state } = fixture(
+    [
+      {
+        ...plugin('a', (ctx) => ctx.http.handle(routeA, (c) => c.text('a'))),
+        declarations: () => ({ id: 'a', routes: [routeA] }),
+      },
+      {
+        ...plugin('b', (ctx) => ctx.http.handle(routeB, (c) => c.text('b')), { requires: ['a'] }),
+        declarations: () => ({ id: 'b', routes: [routeB] }),
+      },
+    ],
+    undefined,
+    { changed: (doc) => docs.push(doc) },
+  );
+  const http = runtime.http({ guard: new Guard(), audit: memoryAudit().audit, logger: discard, machine: () => undefined });
+  await start();
+  // Initial empty-catalog boot emits exactly one publish after both levels activate.
+  expect(docs).toHaveLength(1);
+  expect(docs[0]!.plugins.map((p) => [p.id, p.state.kind])).toEqual([
+    ['a', 'active'],
+    ['b', 'active'],
+  ]);
+  expect(await (await http.current.app.request('/api/p/a', {}, { desktop: true })).text()).toBe('a');
+  expect(await (await http.current.app.request('/api/p/b', {}, { desktop: true })).text()).toBe('b');
+
+  // Post-boot change is never batched (publishes install, activating, active, reconcile).
+  const beforeChange = docs.length;
+  await runtime.change({
+    add: [
+      {
+        ...plugin('c', (ctx) => ctx.http.handle(routeC, (c) => c.text('c'))),
+        declarations: () => ({ id: 'c', routes: [routeC] }),
+      },
+    ],
+  });
+  expect(docs.length - beforeChange).toBeGreaterThan(1);
+  expect(state('c').kind).toBe('active');
+  expect(await (await http.current.app.request('/api/p/c', {}, { desktop: true })).text()).toBe('c');
+
+  // Post-boot hot switch emits intermediate states as well.
+  const beforeSwitch = docs.length;
+  await runtime.set('c', false);
+  expect(docs.length - beforeSwitch).toBeGreaterThan(1);
+  expect((await http.current.app.request('/api/p/c', {}, { desktop: true })).status).toBe(404);
+});
+
+test('same-level plugins prepare concurrently and commit sequentially in deterministic catalog order before the next level', async () => {
+  const tokenA: ServiceToken<string> = { id: 'a.api', pluginId: 'a' };
+  const tokenB: ServiceToken<string> = { id: 'b.api', pluginId: 'b' };
+  const bothEntered = Promise.withResolvers<void>();
+  const releaseA = Promise.withResolvers<void>();
+  const events: string[] = [];
+  const seqs = new Map<string, number>();
+  let entered = 0;
+  const markEntered = () => {
+    if (++entered === 2) bothEntered.resolve();
+  };
+  const { start, runtime } = fixture([
+    {
+      manifest: { id: 'a', order: 1, hub: { provides: ['api'] } },
+      declarations: () => ({ id: 'a', routes: [] }),
+      load: async () => ({
+        async activate(ctx) {
+          seqs.set('a', ctx.activation.seq);
+          events.push('prepare:a:start');
+          markEntered();
+          await bothEntered.promise;
+          await releaseA.promise;
+          ctx.provide(tokenA, 'from-a');
+          ctx.start(async () => {
+            events.push('commit:a');
+          });
+          events.push('prepare:a:end');
+        },
+      }),
+    },
+    {
+      manifest: { id: 'b', order: 2, hub: { provides: ['api'] } },
+      declarations: () => ({ id: 'b', routes: [] }),
+      load: async () => ({
+        async activate(ctx) {
+          seqs.set('b', ctx.activation.seq);
+          events.push('prepare:b:start');
+          markEntered();
+          await bothEntered.promise;
+          ctx.provide(tokenB, 'from-b');
+          ctx.start(async () => {
+            events.push('commit:b');
+          });
+          events.push('prepare:b:end');
+          // Let b finish preparing before releasing a so out-of-order prepare completion is exercised.
+          releaseA.resolve();
+        },
+      }),
+    },
+    {
+      manifest: { id: 'c', order: 0, hub: { requires: ['a', 'b'] } },
+      declarations: () => ({ id: 'c', routes: [] }),
+      load: async () => ({
+        activate(ctx) {
+          seqs.set('c', ctx.activation.seq);
+          events.push('prepare:c:' + ctx.required(tokenA) + '+' + ctx.required(tokenB));
+          ctx.start(async () => {
+            events.push('commit:c');
+          });
+        },
+      }),
+    },
+  ]);
+  const observed: string[] = [];
+  const offA = runtime.optional(tokenA).subscribe((v) => {
+    if (v) observed.push('obs:' + v);
+  });
+  const offB = runtime.optional(tokenB).subscribe((v) => {
+    if (v) observed.push('obs:' + v);
+  });
+  await start();
+  offA();
+  offB();
+  // Both level-0 plugins started preparing before either finished.
+  expect(events.slice(0, 2)).toEqual(['prepare:a:start', 'prepare:b:start']);
+  // b finished preparing before a, yet Phase 2 commits and observer notifications run in catalog order (a then b) before c prepares.
+  expect(events.indexOf('prepare:b:end')).toBeLessThan(events.indexOf('prepare:a:end'));
+  expect(events.slice(4)).toEqual(['commit:a', 'commit:b', 'prepare:c:from-a+from-b', 'commit:c']);
+  expect(observed).toEqual(['obs:from-a', 'obs:from-b']);
+  expect(seqs.get('a')!).toBeLessThan(seqs.get('b')!);
+  expect(seqs.get('b')!).toBeLessThan(seqs.get('c')!);
+});
+
+test('ExtensionHost coalesces concurrent level-0 activations behind one Session per generation including after peer loss', async () => {
+  const entries: CatalogEntry[] = [];
+  const moduleList: Array<[string, { readonly id: string; load(): Promise<ReturnType<typeof defineExtensionPlugin>> }]> = [];
+  for (const [idx, id] of ['exta', 'extb', 'extc'].entries()) {
+    const manifest = { id, order: idx, operation: 'hub', hub: { host: 'extension' } } as const;
+    const info = declareHub(manifest, { routes: [{ method: 'GET', path: '/api/p/' + id }] });
+    entries.push({ manifest, declarations: () => info, extension: id });
+    moduleList.push([
+      id,
+      {
+        id,
+        load: async () =>
+          defineExtensionPlugin(manifest, info, (ctx) => {
+            ctx.http.api.get('/', (c) => c.json({ id }));
+          }),
+      },
+    ]);
+  }
+  const modules: ExtensionModules = new Map(moduleList);
+  const baseHost = testExtensionHost(modules);
+  let spawns = 0;
+  let releaseExit: (() => void) | undefined;
+  let latestChild: ReturnType<ExtensionHostProvider['spawn']> | undefined;
+  const secondSpawned = Promise.withResolvers<void>();
+  const host: ExtensionHostProvider = {
+    supports: baseHost.supports,
+    spawn(log) {
+      spawns++;
+      if (spawns === 2) secondSpawned.resolve();
+      const inner = baseHost.spawn(log);
+      const exitGate = Promise.withResolvers<void>();
+      let killCalled = false;
+      const wrapped: ReturnType<ExtensionHostProvider['spawn']> = {
+        port: inner.port,
+        exited: inner.exited.then(() => (killCalled ? exitGate.promise : undefined)),
+        kill() {
+          killCalled = true;
+          inner.kill();
+        },
+      };
+      releaseExit = exitGate.resolve;
+      latestChild = wrapped;
+      return wrapped;
+    },
+  };
+  const { start, runtime, state, kernel } = fixture(entries, undefined, { extensionHost: host });
+  const http = runtime.http({ guard: new Guard(), audit: memoryAudit().audit, logger: discard, machine: () => undefined });
+  try {
+    await start();
+    expect(spawns).toBe(1);
+    for (const id of ['exta', 'extb', 'extc']) {
+      expect(state(id).kind).toBe('active');
+      expect(await (await http.current.app.request('/api/p/' + id, {}, { desktop: true })).json()).toEqual({ id });
+    }
+
+    // Kill the child with an async exit delay, then verify all 3 plugins recover into ONE new Session (2 spawns total, not 4).
+    const releaseFirst = releaseExit!;
+    latestChild!.kill();
+    releaseFirst();
+    await secondSpawned.promise;
+    await runtime.idle();
+    expect(spawns).toBe(2);
+    for (const id of ['exta', 'extb', 'extc']) {
+      expect(state(id).kind).toBe('active');
+      expect(await (await http.current.app.request('/api/p/' + id, {}, { desktop: true })).json()).toEqual({ id });
+    }
+
+    // Direct concurrent peer.closed race on ExtensionHost: 3 parallel activate() calls while previous session is still stopping.
+    const direct = new ExtensionHost();
+    let directSpawns = 0;
+    let directReleaseExit: (() => void) | undefined;
+    let directChild: ReturnType<ExtensionHostProvider['spawn']> | undefined;
+    const directSpawn: ExtensionHostProvider['spawn'] = (log) => {
+      directSpawns++;
+      const inner = baseHost.spawn(log);
+      const gate = Promise.withResolvers<void>();
+      const wrapped: ReturnType<ExtensionHostProvider['spawn']> = {
+        port: inner.port,
+        exited: inner.exited.then(() => gate.promise),
+        kill: () => inner.kill(),
+      };
+      directReleaseExit = gate.resolve;
+      directChild = wrapped;
+      return wrapped;
+    };
+    const resolved = entries.map(resolveEntry);
+    const makeCtx = (seq: number, id: string) =>
+      ({
+        activation: { generation: 1, plugin: id, seq },
+        id,
+        hubId: 'hub',
+        logger: discard,
+        audit: kernel.audit,
+        signal: new AbortController().signal,
+        dispose: () => {},
+        start: () => {},
+        broadcast: () => {},
+        http: { handle: () => {} },
+        pages: { on: () => {}, onOpen: () => {}, broadcast: () => {} },
+        host: { offline: true },
+        settings: { path: '', get: () => false, onChange: () => () => {} },
+        machines: { onForget: () => {}, subscribe: () => () => {}, captureWrites: () => async () => {} },
+      }) as unknown as import('./runtime.ts').Context;
+    try {
+      await direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(1, 'exta'), () => {});
+      expect(directSpawns).toBe(1);
+      // Close the transport and flush microtasks so peer.closed === true while exited is still held open on gate.
+      const releaseOld = directReleaseExit!;
+      directChild!.kill();
+      await Promise.resolve();
+      await Promise.resolve();
+      const racing = Promise.all([
+        direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(2, 'exta'), () => {}),
+        direct.activate(directSpawn, 'extb', resolved[1]!, makeCtx(3, 'extb'), () => {}),
+        direct.activate(directSpawn, 'extc', resolved[2]!, makeCtx(4, 'extc'), () => {}),
+      ]);
+      await Promise.resolve();
+      releaseOld();
+      await racing;
+      expect(directSpawns).toBe(2);
+    } finally {
+      directReleaseExit?.();
+      await direct.stop();
+    }
+  } finally {
+    releaseExit?.();
+    await runtime.shutdown(AbortSignal.timeout(2000));
+  }
 });

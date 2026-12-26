@@ -1,7 +1,13 @@
 import { z } from 'zod';
-import { readPackage, type CheckModule, type Distribution } from '#shared/plugins/archive.ts';
-import { installationStore, loadInstalled, type PackageWrite } from '#shared/plugins/installed.ts';
-import { compatible, HOST_API } from '#shared/plugins/package.ts';
+import { digest, readPackage, type CheckModule, type Distribution } from '#shared/plugins/archive.ts';
+import {
+  installationStore,
+  loadInstalled,
+  type InstalledRecord,
+  type PackageWrite,
+  type PendingRecord,
+} from '#shared/plugins/installed.ts';
+import { compatible, HOST_API, requireCompatible } from '#shared/plugins/package.ts';
 import { byPreference, dependencyProblem, resolveDependencies } from '#shared/plugins/dependencies.ts';
 import { removePluginCache } from '#shared/plugins/storage.ts';
 import { pluginId } from '#shared/plugins/manifest.ts';
@@ -89,42 +95,76 @@ export class PluginPackages {
   }
 
   async #initialize(report: (error: unknown) => void) {
-    const active = this.#store.list();
-    const pending = this.#store.pending();
-    const defaults = this.#bundled
+    const { active, pending, removed } = this.#store.snapshot();
+    const { defaults, verified } = this.#bundled
       ? await this.#sources.initialize(this.#base, this.#bundled, report).catch((e) => {
           report(e);
-          return [];
+          return { defaults: [] as Candidate[], verified: new Map<string, Distribution>() };
         })
-      : [];
+      : { defaults: [] as Candidate[], verified: new Map<string, Distribution>() };
     // An application upgrade can replace a module that no longer matches
     // the SDK. Keep it out of preflight and report only unresolved mismatches.
     const incompatible = new Map<string, PackageFailure>();
-    for (const [staged, rows] of [
-      [false, active],
-      [true, pending],
-    ] as const) {
-      for (const { id, digest, source } of rows) {
+    const rows: Array<{ staged: boolean; row: InstalledRecord | PendingRecord }> = [
+      ...active.map((row) => ({ staged: false, row })),
+      ...pending.map((row) => ({ staged: true, row })),
+    ];
+    type Loaded =
+      | { ok: true; staged: boolean; id: string; dist: Distribution | null }
+      | { ok: false; staged: boolean; id: string; source: string | null | undefined; error: unknown };
+    const loaded: Loaded[] = await Promise.all(
+      rows.map(async ({ staged, row }): Promise<Loaded> => {
+        const { id, digest: expectedDigest, source } = row;
         try {
           this.#reserved(id);
-          if (staged && digest === null) {
-            this.#pending.set(id, null);
-            continue;
+          if (staged && expectedDigest === null) {
+            return { ok: true, staged, id, dist: null };
           }
-          const record = this.#store.read(id, staged);
-          if (!record) throw Error('missing plugin: ' + id);
-          const dist = await loadInstalled(record, this.#check);
+          if (!row.archive || !row.version || !expectedDigest) throw Error('missing plugin: ' + id);
+          const bytes = Buffer.from(row.archive.buffer, row.archive.byteOffset, row.archive.byteLength);
+          const actual = digest(bytes);
+          if (actual !== expectedDigest) throw Error('damaged installed plugin: ' + id);
+          const hit = verified.get(actual);
+          let dist: Distribution;
+          if (
+            hit &&
+            (row.signer ?? null) === (hit.signer ?? null) &&
+            id === hit.manifest.id &&
+            row.version === hit.manifest.version &&
+            compatible(hit.manifest)
+          ) {
+            requireCompatible(hit.manifest);
+            dist = { ...hit };
+          } else {
+            dist = await loadInstalled(
+              { id, version: row.version, digest: expectedDigest, signer: row.signer, source, archive: row.archive },
+              this.#check,
+            );
+          }
           dist.shipped = this.#sources.shipped(id, dist.digest);
-          (staged ? this.#pending : this.#current).set(id, dist);
+          return { ok: true, staged, id, dist };
         } catch (error) {
-          if (!staged && source === 'builtin' && error instanceof PackageFailure && error.issue === 'incompatible')
-            incompatible.set(id, error);
-          else report(error);
+          return { ok: false, staged, id, source, error };
         }
+      }),
+    );
+    for (const outcome of loaded) {
+      if (outcome.ok) {
+        if (outcome.staged) this.#pending.set(outcome.id, outcome.dist);
+        else if (outcome.dist) this.#current.set(outcome.id, outcome.dist);
+      } else if (
+        !outcome.staged &&
+        outcome.source === 'builtin' &&
+        outcome.error instanceof PackageFailure &&
+        outcome.error.issue === 'incompatible'
+      ) {
+        incompatible.set(outcome.id, outcome.error);
+      } else {
+        report(outcome.error);
       }
     }
     if (defaults.length) {
-      const reserved = this.#store.removed();
+      const reserved = new Set(removed);
       for (const { id } of pending) reserved.add(id);
       const changes = await selectDefaults(defaults, active, reserved, this.#target(), this.#builtins, report).catch((error) => {
         report(error);

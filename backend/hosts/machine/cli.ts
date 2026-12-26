@@ -44,7 +44,7 @@ export async function nodeCommand(argv: string[]): Promise<number> {
   }
   const instance = flags.instance ?? '';
   const logger = stderrLogger(`${HUB_BIN} node: `);
-  if (sub !== '') {
+  if (sub === 'migrate-terminal-core' || (sub === 'stop' && flags['terminal-core'])) {
     await preloadNativeAddon({ instance }).catch(() => {});
   }
   switch (sub) {

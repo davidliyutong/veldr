@@ -210,13 +210,29 @@ class Session {
 
 export class ExtensionHost {
   #session?: Session;
+  #starting?: Promise<Session>;
+  #stopping?: { session: Session; done: Promise<void> };
   get pid() {
     return this.#session?.child.pid;
   }
 
+  async #ensureSession(spawn: SpawnExtensionHost, log: (text: string) => void, lost: Lost): Promise<Session> {
+    if (this.#starting) return this.#starting;
+    if (this.#session && !this.#session.peer.closed) return this.#session;
+    const start = (async () => {
+      if (this.#session?.peer.closed) await this.stop();
+      return (this.#session ??= new Session(spawn, log, lost));
+    })();
+    this.#starting = start;
+    try {
+      return await start;
+    } finally {
+      if (this.#starting === start) this.#starting = undefined;
+    }
+  }
+
   async activate(spawn: SpawnExtensionHost, source: ExtensionSource, { info }: Resolved, ctx: Context, lost: Lost) {
-    if (this.#session?.peer.closed) await this.stop();
-    const session = (this.#session ??= new Session(spawn, ctx.logger, lost));
+    const session = await this.#ensureSession(spawn, ctx.logger, lost);
     const { peer } = session;
     const { seq } = ctx.activation;
     const pages = new Map<string, Page>();
@@ -332,7 +348,12 @@ export class ExtensionHost {
   async stop() {
     const session = this.#session;
     if (!session) return;
-    await session.stop();
-    if (this.#session === session) this.#session = undefined;
+    if (this.#stopping?.session === session) return this.#stopping.done;
+    const done = session.stop().finally(() => {
+      if (this.#session === session) this.#session = undefined;
+      if (this.#stopping?.session === session) this.#stopping = undefined;
+    });
+    this.#stopping = { session, done };
+    return done;
   }
 }

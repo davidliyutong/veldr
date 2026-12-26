@@ -9,12 +9,15 @@ import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import {
   detectLinuxMusl,
+  EMBEDDED_DIGESTS_NAME,
+  embeddedDigest,
   extractEmbeddedAddon,
   isNativeAddon,
   loadNativeAddon,
   loadNativeAddonAt,
   loadNativeAddonSync,
   NATIVE_ABI_VERSION,
+  NATIVE_ADDON_EMBED_NAME,
   resetNativeAddonCache,
   resolveNativeAddon,
   resolveNativeAddonSync,
@@ -307,6 +310,100 @@ describe('native addon resolution and loading', () => {
     });
     expect(res?.source).toBe('embedded');
     expect(res?.path && existsSync(res.path)).toBe(true);
+  });
+
+  test('embedded-digests.bin skips reading and gunzipping native.node.gz on verified disk hit and verifies digest on miss', async () => {
+    const hostDir = tempDir('native-emb-digest-');
+    if (process.platform !== 'win32') chmodSync(hostDir, 0o700);
+    const payload = Buffer.from('embedded-native-addon-fast-path');
+    const gz = gzipSync(payload);
+    const digest = createHash('sha256').update(payload).digest('hex');
+
+    let gzReads = 0;
+    const digestsFile = {
+      name: EMBEDDED_DIGESTS_NAME,
+      async arrayBuffer() {
+        const b = Buffer.from(JSON.stringify({ [NATIVE_ADDON_EMBED_NAME]: digest, bad: 'not-a-sha' }));
+        return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      },
+    };
+    const addonFile = {
+      name: NATIVE_ADDON_EMBED_NAME,
+      async arrayBuffer() {
+        gzReads++;
+        return gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.byteLength);
+      },
+    };
+    const embeddedFiles = [digestsFile, addonFile];
+
+    expect(await embeddedDigest(NATIVE_ADDON_EMBED_NAME, { standalone: false, embeddedFiles })).toBeUndefined();
+    expect(await embeddedDigest(NATIVE_ADDON_EMBED_NAME, { standalone: true, embeddedFiles })).toBe(digest);
+    expect(await embeddedDigest('bad', { standalone: true, embeddedFiles })).toBeUndefined();
+
+    // Cold miss: reads and extracts native.node.gz once and verifies against embedded-digests.bin.
+    const cold = await resolveNativeAddon({
+      env: {},
+      execPath: '/nonexistent/bin',
+      hostDir,
+      standalone: true,
+      embeddedFiles,
+      exists: () => false,
+    });
+    expect(cold).toEqual({
+      path: join(hostDir, `${SLUG}-native-${digest.slice(0, 16)}.node`),
+      source: 'embedded',
+      digest,
+    });
+    expect(gzReads).toBe(1);
+
+    // Warm hit: disk file verified via O_NOFOLLOW + uid + mode + SHA-256 without reading/gunzipping native.node.gz!
+    const warm = await resolveNativeAddon({
+      env: {},
+      execPath: '/nonexistent/bin',
+      hostDir,
+      standalone: true,
+      embeddedFiles,
+      exists: () => false,
+    });
+    expect(warm).toEqual(cold);
+    expect(gzReads).toBe(1);
+
+    // Tampered disk file falls back to reading & re-extracting.
+    writeFileSync(cold!.path, 'tampered');
+    const repaired = await resolveNativeAddon({
+      env: {},
+      execPath: '/nonexistent/bin',
+      hostDir,
+      standalone: true,
+      embeddedFiles,
+      exists: () => false,
+    });
+    expect(repaired).toEqual(cold);
+    expect(gzReads).toBe(2);
+    expect(readFileSync(repaired!.path)).toEqual(payload);
+
+    // Mismatch between embedded-digests.bin and unpacked bytes is refused.
+    const badHostDir = tempDir('native-emb-mismatch-');
+    if (process.platform !== 'win32') chmodSync(badHostDir, 0o700);
+    await expect(
+      resolveNativeAddon({
+        env: {},
+        execPath: '/nonexistent/bin',
+        hostDir: badHostDir,
+        standalone: true,
+        embeddedFiles: [
+          {
+            name: EMBEDDED_DIGESTS_NAME,
+            async arrayBuffer() {
+              const b = Buffer.from(JSON.stringify({ [NATIVE_ADDON_EMBED_NAME]: '0'.repeat(64) }));
+              return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+            },
+          },
+          addonFile,
+        ],
+        exists: () => false,
+      }),
+    ).rejects.toThrow(/digest mismatch/);
   });
 
   extended('loads the compiled host .node binary and executes ping() and abiVersion()', async () => {

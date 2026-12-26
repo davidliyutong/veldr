@@ -678,14 +678,16 @@ async function existingFileDigest(path: string): Promise<string> {
   }
 }
 
-async function writeBundleAtomically(dest: string, bytes: Uint8Array, digest: string): Promise<string> {
+async function writeBundleAtomically(dest: string, bytes: Uint8Array, digest: string, skipExistingCheck = false): Promise<string> {
   const dir = posix.dirname(dest);
-  await ensurePrivateDir(dir, 'chat-host bundle directory');
+  if (!skipExistingCheck) {
+    await ensurePrivateDir(dir, 'chat-host bundle directory');
 
-  if ((await existingFileDigest(dest)) === digest) {
-    const now = new Date();
-    await utimes(dest, now, now).catch(() => {});
-    return dest;
+    if ((await existingFileDigest(dest)) === digest) {
+      const now = new Date();
+      await utimes(dest, now, now).catch(() => {});
+      return dest;
+    }
   }
 
   const tmpPrefix = `.${CHAT_HOST_BUNDLE_NAME}.tmp-`;
@@ -753,11 +755,18 @@ export async function stageChatHostBundle(hostDir: string, opts: StageChatHostBu
   // 2. Compiled executable's embedded `chat-host.mjs.gz`.
   const c = await (opts.carried ? opts.carried() : carriedFile(CHAT_HOST_EMBED_NAME));
   if (c) {
+    await ensurePrivateDir(hostDir, 'chat-host bundle directory');
+    if ((await existingFileDigest(dest)) === c.digest) {
+      const now = new Date();
+      await utimes(dest, now, now).catch(() => {});
+      return dest;
+    }
+    const gz = typeof c.gz === 'function' ? await c.gz() : c.gz;
     const { gunzipSync } = await import('node:zlib');
-    const raw = gunzipSync(c.gz, { maxOutputLength: MAX_CHAT_HOST_BUNDLE_BYTES });
+    const raw = gunzipSync(gz, { maxOutputLength: MAX_CHAT_HOST_BUNDLE_BYTES });
     const digest = sha256Hex(raw);
     if (digest !== c.digest) throw new Error('embedded chat-host.mjs.gz digest mismatch');
-    return writeBundleAtomically(dest, raw, digest);
+    return writeBundleAtomically(dest, raw, digest, true);
   }
 
   // 3. Optional dev/source pre-built bundle path (e.g. dist/chat-host.mjs).

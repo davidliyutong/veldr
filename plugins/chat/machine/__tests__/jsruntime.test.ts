@@ -267,14 +267,25 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       expect(statSync(staged!).mode & 0o777).toBe(0o600);
     }
 
-    // Embedded carried gzip path + digest mismatch refusal
+    // Embedded carried gzip path + lazy cache hit skipping gz read/gunzip + digest mismatch refusal
     const payload2 = 'import path from "node:path";\nexport const v = 2;\n';
     const gz = gzipSync(Buffer.from(payload2, 'utf8'));
-    const staged2 = await stageChatHostBundle(hostDir, {
-      env: {},
-      carried: async () => ({ gz, digest: sha256(payload2) }),
+    let lazyCalls = 0;
+    const lazyCarried = async () => ({
+      digest: sha256(payload2),
+      gz: async () => {
+        lazyCalls++;
+        return gz;
+      },
     });
+    const staged2 = await stageChatHostBundle(hostDir, { env: {}, carried: lazyCarried });
     expect(readFileSync(staged2!, 'utf8')).toBe(payload2);
+    expect(lazyCalls).toBe(1);
+
+    // Subsequent call on unchanged verified file must NOT invoke lazy gz reader or gunzipSync.
+    const stagedHit = await stageChatHostBundle(hostDir, { env: {}, carried: lazyCarried });
+    expect(stagedHit).toBe(staged2);
+    expect(lazyCalls).toBe(1);
 
     await expect(
       stageChatHostBundle(hostDir, {

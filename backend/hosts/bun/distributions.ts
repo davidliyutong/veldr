@@ -20,7 +20,5 @@ export async function shippedArchive(id: string, key?: KeyObject, opts?: PackPlu
 }
 
 export async function distributions() {
-  const result = [];
-  for (const id of distributedIds) result.push({ id, bytes: await shippedArchive(id), defaultInstall: defaultIds.has(id) });
-  return result;
+  return Promise.all(distributedIds.map(async (id) => ({ id, bytes: await shippedArchive(id), defaultInstall: defaultIds.has(id) })));
 }

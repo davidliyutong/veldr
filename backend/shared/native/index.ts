@@ -39,10 +39,16 @@ export * from './types.ts';
 
 /** Embedded asset name inside compiled executables (`backend/scripts/build.ts`). */
 export const NATIVE_ADDON_EMBED_NAME = 'native.node.gz';
+/** Embedded JSON manifest mapping gzipped embedded asset names to their
+ * uncompressed lowercase 64-hex SHA-256 digests (`backend/scripts/build.ts`).
+ * Uses `.bin` (like `plugin-rpc.bin`) because `bun build --compile` treats
+ * `.json` inputs as JS modules instead of placing them in `Bun.embeddedFiles`. */
+export const EMBEDDED_DIGESTS_NAME = 'embedded-digests.bin';
 /** Upper bound on unpacked native addon size (64 MiB). */
 export const MAX_NATIVE_ADDON_BYTES = 64 << 20;
 /** Stale atomic extraction temp files older than this are pruned. */
 const STAGING_RETENTION_MS = 60 * 60_000;
+const HEX64_RE = /^[0-9a-f]{64}$/;
 
 export type NativeAddonSource = 'explicit' | 'env' | 'sibling' | 'embedded' | 'dev';
 
@@ -91,6 +97,10 @@ export interface ResolveNativeAddonOptions {
   readonly standalone?: boolean;
   /** Explicit gzipped embedded addon bytes or reader (tests / custom host embedding). */
   readonly embeddedGz?: Uint8Array | (() => Uint8Array | null | Promise<Uint8Array | null>) | null;
+  /** Pre-known uncompressed SHA-256 digest of the embedded addon (tests / embedded-digests.bin). */
+  readonly embeddedExpectedDigest?: string | null;
+  /** Injectable embedded files list (tests). */
+  readonly embeddedFiles?: readonly EmbeddedAddonFile[];
   /** Regular-file check (injectable for tests). */
   readonly exists?: (path: string) => boolean;
 }
@@ -110,6 +120,46 @@ function runtimeHandle(): StandaloneRuntime | undefined {
 export function isStandaloneProcess(override?: boolean): boolean {
   if (override !== undefined) return override;
   return runtimeHandle()?.isStandaloneExecutable === true;
+}
+
+let embeddedDigestsCache: Promise<ReadonlyMap<string, string>> | null = null;
+
+/** Clears the cached `embedded-digests.bin` map (tests only). */
+export function resetEmbeddedDigestsCache(): void {
+  embeddedDigestsCache = null;
+}
+
+async function loadEmbeddedDigests(files: readonly EmbeddedAddonFile[] | undefined): Promise<ReadonlyMap<string, string>> {
+  const map = new Map<string, string>();
+  if (!Array.isArray(files)) return map;
+  const entry = files.find((f) => f?.name === EMBEDDED_DIGESTS_NAME);
+  if (!entry) return map;
+  try {
+    const raw = Buffer.from(await entry.arrayBuffer()).toString('utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'string' && HEX64_RE.test(v)) map.set(k, v);
+      }
+    }
+  } catch {
+    // Malformed digest table: fall back to unpacking.
+  }
+  return map;
+}
+
+/** Reads and caches the embedded uncompressed SHA-256 digest for `name` from
+ * `embedded-digests.bin` in compiled standalone executables. */
+export async function embeddedDigest(
+  name: string,
+  opts?: { readonly standalone?: boolean; readonly embeddedFiles?: readonly EmbeddedAddonFile[] },
+): Promise<string | undefined> {
+  if (!isStandaloneProcess(opts?.standalone)) return undefined;
+  if (opts?.embeddedFiles !== undefined) {
+    return (await loadEmbeddedDigests(opts.embeddedFiles)).get(name);
+  }
+  embeddedDigestsCache ??= loadEmbeddedDigests(runtimeHandle()?.embeddedFiles);
+  return (await embeddedDigestsCache).get(name);
 }
 
 /** Detects whether the current Linux process runs against musl libc (vs glibc)
@@ -247,20 +297,56 @@ function pruneSupersededAddons(hostDir: string, keepFilename: string, graceMs = 
   }
 }
 
+function tryReuseExistingAddon(
+  hostDir: string,
+  expectedDigest: string,
+  opts?: { readonly platform?: NodeJS.Platform; readonly pruneGraceMs?: number },
+): { readonly path: string; readonly digest: string; readonly extracted: false } | null {
+  if (!HEX64_RE.test(expectedDigest)) return null;
+  const platform = opts?.platform ?? process.platform;
+  const pruneGraceMs = opts?.pruneGraceMs ?? STAGING_RETENTION_MS;
+  const filename = `${SLUG}-native-${expectedDigest.slice(0, 16)}.node`;
+  const dest = join(hostDir, filename);
+
+  // Always verify/create private hostDir before checking or reusing `dest`.
+  if (platform === 'win32') {
+    mkdirSync(hostDir, { recursive: true });
+  } else {
+    ensurePrivateDirSync(hostDir, 'native addon host directory');
+  }
+
+  if (!verifyExistingAddon(dest, expectedDigest, platform)) return null;
+  try {
+    const now = new Date();
+    utimesSync(dest, now, now);
+  } catch {
+    // Best-effort touch so active builds stay within grace window.
+  }
+  pruneSupersededAddons(hostDir, filename, pruneGraceMs);
+  return { path: dest, digest: expectedDigest, extracted: false };
+}
+
 /** Atomically extracts a gzip-compressed embedded addon into
  * `<hostDir>/<slug>-native-<sha16>.node`, verifying parent directory ownership,
  * mode, and full SHA-256 digest both before reuse and after atomic rename. */
 export function extractEmbeddedAddon(
   gzBytes: Uint8Array,
   hostDir: string,
-  opts?: { readonly platform?: NodeJS.Platform; readonly pruneGraceMs?: number },
+  opts?: { readonly platform?: NodeJS.Platform; readonly pruneGraceMs?: number; readonly expectedDigest?: string },
 ): { readonly path: string; readonly digest: string; readonly extracted: boolean } {
   const platform = opts?.platform ?? process.platform;
   const pruneGraceMs = opts?.pruneGraceMs ?? STAGING_RETENTION_MS;
   if (!gzBytes.length) throw new Error('Embedded native addon payload is empty');
+  if (opts?.expectedDigest) {
+    const reused = tryReuseExistingAddon(hostDir, opts.expectedDigest, opts);
+    if (reused) return reused;
+  }
   const raw = gunzipSync(gzBytes, { maxOutputLength: MAX_NATIVE_ADDON_BYTES });
   if (!raw.length) throw new Error('Unpacked native addon payload is empty');
   const digest = sha256Hex(raw);
+  if (opts?.expectedDigest && digest !== opts.expectedDigest) {
+    throw new Error(`Embedded native addon digest mismatch: expected ${opts.expectedDigest}, got ${digest}`);
+  }
   const sha16 = digest.slice(0, 16);
   const filename = `${SLUG}-native-${sha16}.node`;
   const dest = join(hostDir, filename);
@@ -330,7 +416,7 @@ async function readEmbeddedGzAsync(opts: ResolveNativeAddonOptions, standalone: 
   if (opts.embeddedGz instanceof Uint8Array) return opts.embeddedGz;
   if (typeof opts.embeddedGz === 'function') return await opts.embeddedGz();
   if (!standalone) return null;
-  const files = runtimeHandle()?.embeddedFiles;
+  const files = opts.embeddedFiles ?? runtimeHandle()?.embeddedFiles;
   if (!Array.isArray(files)) return null;
   const entry = files.find((f) => f?.name === NATIVE_ADDON_EMBED_NAME);
   if (!entry) return null;
@@ -382,11 +468,27 @@ export async function resolveNativeAddon(opts: ResolveNativeAddonOptions = {}): 
   if (early) return early;
 
   const standalone = isStandaloneProcess(opts.standalone);
+  const files = opts.embeddedFiles ?? runtimeHandle()?.embeddedFiles;
+  const hasEmbedded =
+    opts.embeddedGz !== null &&
+    (opts.embeddedGz !== undefined || (standalone && Array.isArray(files) && files.some((f) => f?.name === NATIVE_ADDON_EMBED_NAME)));
+  const expectedDigest =
+    opts.embeddedExpectedDigest !== undefined
+      ? (opts.embeddedExpectedDigest ?? undefined)
+      : opts.embeddedGz === undefined && hasEmbedded
+        ? await embeddedDigest(NATIVE_ADDON_EMBED_NAME, { standalone, embeddedFiles: opts.embeddedFiles })
+        : undefined;
+  if (expectedDigest && hasEmbedded) {
+    const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
+    const reused = tryReuseExistingAddon(hostDir, expectedDigest);
+    if (reused) return { path: reused.path, source: 'embedded', digest: reused.digest };
+  }
+
   const gz = await readEmbeddedGzAsync(opts, standalone);
   if (gz) {
     const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
     // Extraction writes and verifies real files on the current host OS.
-    const extracted = extractEmbeddedAddon(gz, hostDir);
+    const extracted = extractEmbeddedAddon(gz, hostDir, expectedDigest ? { expectedDigest } : undefined);
     return { path: extracted.path, source: 'embedded', digest: extracted.digest };
   }
 
@@ -402,6 +504,13 @@ export function resolveNativeAddonSync(opts: ResolveNativeAddonOptions = {}): Re
   if (early) return early;
 
   const standalone = isStandaloneProcess(opts.standalone);
+  const expectedDigest = opts.embeddedExpectedDigest ?? undefined;
+  if (expectedDigest && opts.embeddedGz !== null && opts.embeddedGz !== undefined) {
+    const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
+    const reused = tryReuseExistingAddon(hostDir, expectedDigest);
+    if (reused) return { path: reused.path, source: 'embedded', digest: reused.digest };
+  }
+
   let gz: Uint8Array | null = null;
   if (opts.embeddedGz instanceof Uint8Array) {
     gz = opts.embeddedGz;
@@ -412,7 +521,7 @@ export function resolveNativeAddonSync(opts: ResolveNativeAddonOptions = {}): Re
   if (gz) {
     const hostDir = opts.hostDir ?? dirsFor(opts.instance ?? '').host;
     // Extraction writes and verifies real files on the current host OS.
-    const extracted = extractEmbeddedAddon(gz, hostDir);
+    const extracted = extractEmbeddedAddon(gz, hostDir, expectedDigest ? { expectedDigest } : undefined);
     return { path: extracted.path, source: 'embedded', digest: extracted.digest };
   }
 
@@ -425,6 +534,7 @@ const loadedByPath = new Map<string, NativeAddon>();
 export function resetNativeAddonCache(): void {
   loadedByPath.clear();
   preloadedAddon = null;
+  embeddedDigestsCache = null;
 }
 
 /** Loads the native N-API addon at `addonPath` via `process.dlopen` and checks

@@ -38,6 +38,7 @@ import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENCODER_PLATFORMS } from './deps.ts';
 import { missingEmbeddedHelper, nativeFile, readNativeSums, verified } from './native.ts';
 import { buildChatHostBundle, CHAT_HOST_EMBED_NAME, SDK_MARKER } from './chat-host-bundle.ts';
+import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { sha256Hex } from './script-utils.ts';
 
 const { values: o } = parseArgs({
@@ -78,6 +79,7 @@ entries['machine/release.json'] = Buffer.from(
   JSON.stringify({ version: o.version, key, ...(o['release-url'] ? { release: o['release-url'].replace(/\/$/, '') } : {}) }),
 );
 const hcs: Record<string, string> = {};
+const digests: Record<string, string> = {};
 if (o.hc)
   for (const name of readdirSync(o.hc).sort()) {
     const m = /^hc-([a-z0-9]+-[a-z0-9]+)\.gz$/.exec(name);
@@ -85,20 +87,29 @@ if (o.hc)
     const compressed = readFileSync(join(o.hc, name));
     const executable = gunzipSync(compressed, { maxOutputLength: MAX_EXECUTABLE });
     if (!executable.length) throw new Error(`Empty herdr-core in ${name}`);
-    hcs[m[1]!] = sha256Hex(executable);
-    if (m[1] === ownPlatform) extra['herdr-core.gz'] = compressed;
+    const sha = sha256Hex(executable);
+    hcs[m[1]!] = sha;
+    if (m[1] === ownPlatform) {
+      extra['herdr-core.gz'] = compressed;
+      digests['herdr-core.gz'] = sha;
+    }
   }
 entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
 if (key && o.native) {
   const sums = readNativeSums(o.native);
   // musl builds get the musl pty-holder, termcore, and native.node addon.
-  extra['pty-holder.gz'] = gzipSync(verified(o.native, nativeFile('pty-holder', key), sums), { level: 9 });
-  extra['termcore.gz'] = gzipSync(verified(o.native, nativeFile('termcore', key), sums), { level: 9 });
-  extra['native.node.gz'] = gzipSync(verified(o.native, nativeFile('native', key), sums), { level: 9 });
+  const embedNative = (embedName: string, file: string) => {
+    const raw = verified(o.native, file, sums);
+    extra[embedName] = gzipSync(raw, { level: 9 });
+    digests[embedName] = sha256Hex(raw);
+  };
+  embedNative('pty-holder.gz', nativeFile('pty-holder', key));
+  embedNative('termcore.gz', nativeFile('termcore', key));
+  embedNative('native.node.gz', nativeFile('native', key));
   if (ownPlatform.startsWith('linux-')) {
     const arch = ownPlatform.slice('linux-'.length);
-    extra['gui-helper.gz'] = gzipSync(verified(o.native, nativeFile('gui-helper', `linux-${arch}`), sums), { level: 9 });
+    embedNative('gui-helper.gz', nativeFile('gui-helper', `linux-${arch}`));
     extra['gpupick.so'] = verified(o.native, nativeFile('gpupick', `linux-${arch}`), sums);
   }
 } else if (key) console.warn(`${o.out}: no native helpers (--native): its node runs no terminal core of its own`);
@@ -107,6 +118,11 @@ if (key) {
   // staged to <hostDir>/chat-host.mjs at runtime when an external/managed JS runtime is used.
   const chatHostMjs = await buildChatHostBundle({ version: o.version });
   extra[CHAT_HOST_EMBED_NAME] = gzipSync(chatHostMjs, { level: 9 });
+  digests[CHAT_HOST_EMBED_NAME] = sha256Hex(chatHostMjs);
+}
+if (Object.keys(digests).length) {
+  const sorted = Object.fromEntries(Object.entries(digests).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  extra[EMBEDDED_DIGESTS_NAME] = Buffer.from(JSON.stringify(sorted));
 }
 if (o.ext) for (const name of readdirSync(o.ext)) if (name.endsWith('.vsix')) entries[`ext/${name}`] = readFileSync(join(o.ext, name));
 if (o.encoder) {
@@ -192,6 +208,10 @@ try {
   if (key && extra[CHAT_HOST_EMBED_NAME] && !image.includes(extra[CHAT_HOST_EMBED_NAME])) {
     rmSync(o.out, { force: true });
     throw new Error(`Compiled ${key} executable lacks the staged ${CHAT_HOST_EMBED_NAME}`);
+  }
+  if (key && extra[EMBEDDED_DIGESTS_NAME] && !image.includes(extra[EMBEDDED_DIGESTS_NAME])) {
+    rmSync(o.out, { force: true });
+    throw new Error(`Compiled ${key} executable lacks the staged ${EMBEDDED_DIGESTS_NAME}`);
   }
   if (image.includes(SDK_MARKER)) {
     rmSync(o.out, { force: true });

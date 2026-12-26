@@ -87,10 +87,34 @@ interface Options {
   hubId: string;
   extensionHost?: ExtensionHostProvider;
   kernel: Kernel;
-  deadline(stage: 'activate' | 'retire'): AbortSignal;
+  deadline(stage: 'activate' | 'retire', plugin?: string): AbortSignal;
   changed(document: PluginsDocument): void;
   report(plugin: string, error: unknown): void;
 }
+
+type PreparedActivation =
+  | {
+      readonly ok: true;
+      readonly entry: Resolved;
+      readonly activation: Activation;
+      readonly declarations: Resolved['info'];
+      readonly hub: Resolved['manifest']['hub'];
+      readonly pending: Map<string, (tx: Publications) => void>;
+      readonly subscriptions: Array<() => () => void>;
+      readonly contributions: Map<string, (tx: Publications) => void>;
+      readonly tasks: Array<(signal: AbortSignal) => Promise<void>>;
+      readonly handlers: Handlers;
+      readonly staged: ReturnType<typeof stageCapabilities>;
+      readonly pages: PageBindings;
+      readonly report: (error: unknown) => void;
+    }
+  | {
+      readonly ok: false;
+      readonly entry: Resolved;
+      readonly activation: Activation;
+      readonly error: unknown;
+      readonly code: 'activate_failed' | 'activate_timeout';
+    };
 
 type Slot =
   | Exclude<PluginState, { kind: 'active' }>
@@ -305,18 +329,19 @@ export class PluginRuntime {
         // failed write leaves every live binding and pending restart intact.
         const prior = this.#catalog;
         const priorPending = this.#pending;
+        const initialBatch = prior.entries.length === 0;
         const verify = new Set(
           transaction ? [...retire.filter((id) => this.#states.get(id)?.kind === 'active'), ...delta.add.map((e) => e.manifest.id)] : [],
         );
         const rollback = transaction?.stage();
         for (const id of retire) await this.#retire(id, effective.byId.has(id) ? 'restart' : 'off');
         this.#pending = next;
-        if (install) this.#install(effective, install);
+        if (install) this.#install(effective, install, undefined, initialBatch);
         else if (next) {
           this.#catalogRevision++;
           this.#publish();
         }
-        if (install) await this.#reconcile();
+        if (install) await this.#reconcile(initialBatch);
         if (rollback && install) {
           const failed = [...verify].find((id) => this.#states.get(id)?.kind === 'failed');
           if (failed) {
@@ -345,7 +370,7 @@ export class PluginRuntime {
     return prepareCatalog(catalog, this.#options.kernel, (id) => this.#states.get(id)!, this.#http?.base, this.#options.extensionHost);
   }
 
-  #install(catalog: Catalog, install: ReturnType<typeof prepareCatalog>, confirmed?: RestartRequest) {
+  #install(catalog: Catalog, install: ReturnType<typeof prepareCatalog>, confirmed?: RestartRequest, batch = false) {
     const previous = this.#catalog;
     const notify = install();
     this.#catalog = catalog;
@@ -368,8 +393,10 @@ export class PluginRuntime {
         confirmed && before && needsReload(manifest) && enableSetting(before.info) === key ? (confirmed.applied[id] ?? on) : on;
       this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'off' });
     }
-    this.#http?.prepare()();
-    this.#publish();
+    if (!batch) {
+      this.#http?.prepare()();
+      this.#publish();
+    }
     for (const signal of [notify, ...this.#observers]) {
       try {
         signal();
@@ -437,8 +464,8 @@ export class PluginRuntime {
     return { restart: id };
   }
 
-  #deadline(stage: 'activate' | 'retire') {
-    return AbortSignal.any([this.#options.deadline(stage), this.#end.signal]);
+  #deadline(stage: 'activate' | 'retire', plugin?: string) {
+    return AbortSignal.any([this.#options.deadline(stage, plugin), this.#end.signal]);
   }
 
   // A caller holds both owners until the actual work finishes, even if
@@ -526,7 +553,7 @@ export class PluginRuntime {
     }
   }
 
-  async #drain(activation: Activation, reason: Retirement, deadline = this.#deadline('retire')) {
+  async #drain(activation: Activation, reason: Retirement, deadline = this.#deadline('retire', activation.id.plugin)) {
     const { plugin, generation, seq } = activation.id;
     const identity = generation + '/' + seq;
     try {
@@ -593,42 +620,52 @@ export class PluginRuntime {
     await this.#reconcile();
   }
 
-  async #reconcile() {
+  async #reconcile(batch = false) {
     if (this.#closed) return;
     const wanted = new Set<string>();
     for (const { manifest: m } of this.#catalog.entries)
       if (this.#applied[m.id] && (m.hub.requires ?? []).every((dep) => wanted.has(dep))) wanted.add(m.id);
     for (const { manifest: m } of [...this.#catalog.entries].reverse()) if (!wanted.has(m.id)) await this.#retire(m.id, 'off');
-    for (const entry of this.#catalog.entries) {
+    for (const level of this.#catalog.levels) {
       if (this.#closed) return;
-      const { id, hub } = entry.manifest;
-      if (this.#states.get(id)?.kind === 'active') continue;
-      const missing = hub.requires?.find((dep) => this.#states.get(dep)?.kind !== 'active');
-      if (this.#blocked.has(id)) this.#states.set(id, { kind: 'blocked', by: 'hubRestart' });
-      else if (!this.#applied[id]) this.#states.set(id, { kind: 'off' });
-      else if (missing) {
-        const state = this.#states.get(missing);
-        this.#states.set(id, {
-          kind: 'blocked',
-          by: this.#blocked.has(missing) || (state?.kind === 'blocked' && state.by === 'hubRestart') ? 'hubRestart' : { plugin: missing },
-        });
-      } else if (this.#states.get(id)?.kind !== 'failed') await this.#activate(entry);
+      const runnable: Array<{ entry: Resolved; activation: Activation }> = [];
+      for (const entry of level) {
+        const { id, hub } = entry.manifest;
+        if (this.#states.get(id)?.kind === 'active') continue;
+        const missing = hub.requires?.find((dep) => this.#states.get(dep)?.kind !== 'active');
+        if (this.#blocked.has(id)) this.#states.set(id, { kind: 'blocked', by: 'hubRestart' });
+        else if (!this.#applied[id]) this.#states.set(id, { kind: 'off' });
+        else if (missing) {
+          const state = this.#states.get(missing);
+          this.#states.set(id, {
+            kind: 'blocked',
+            by: this.#blocked.has(missing) || (state?.kind === 'blocked' && state.by === 'hubRestart') ? 'hubRestart' : { plugin: missing },
+          });
+        } else if (this.#states.get(id)?.kind !== 'failed') {
+          const activation = new Activation({ generation: this.#generation, plugin: id, seq: ++this.#seq });
+          this.#states.set(id, { kind: 'activating', activation: activation.id });
+          runnable.push({ entry, activation });
+        }
+      }
+      if (!runnable.length) continue;
+      if (!batch) this.#publish();
+      const prepared = await Promise.all(runnable.map(({ entry, activation }) => this.#prepareActivation(entry, activation)));
+      for (const item of prepared) await this.#commitActivation(item, batch);
     }
+    if (this.#closed) return;
+    if (batch) this.#http?.prepare()();
     this.#publish();
   }
 
-  async #activate(entry: Resolved) {
+  async #prepareActivation(entry: Resolved, activation: Activation): Promise<PreparedActivation> {
     const { id, hub } = entry.manifest;
-    const activation = new Activation({ generation: this.#generation, plugin: id, seq: ++this.#seq });
     const { info: declarations } = entry;
     const { routes } = declarations;
     const pending = new Map<string, (tx: Publications) => void>();
     const subscriptions: Array<() => () => void> = [];
     const contributions = new Map<string, (tx: Publications) => void>();
     const tasks: Array<(signal: AbortSignal) => Promise<void>> = [];
-    this.#states.set(id, { kind: 'activating', activation: activation.id });
-    this.#publish();
-    const deadline = this.#deadline('activate');
+    const deadline = this.#deadline('activate', id);
     let preparing = true;
     const check = () => {
       if (!preparing || activation.signal.aborted || deadline.aborted) throw Error('registration_closed');
@@ -688,9 +725,6 @@ export class PluginRuntime {
         call: (invoke) => activation.run((signal) => this.#call(token, read(), invoke, { owner: activation, signal })),
       };
     };
-    let publish: (() => void) | undefined;
-    let batch: PublicationBatch;
-    let code: 'activate_failed' | 'activate_timeout' | 'commit_invalid' = 'activate_failed';
     try {
       await activation.prepare(async () => {
         const context: Context = {
@@ -799,26 +833,65 @@ export class PluginRuntime {
       }, deadline);
       deadline.throwIfAborted();
       preparing = false;
-      code = 'commit_invalid';
+      return {
+        ok: true as const,
+        entry,
+        activation,
+        declarations,
+        hub,
+        pending,
+        subscriptions,
+        contributions,
+        tasks,
+        handlers,
+        staged,
+        pages,
+        report,
+      };
+    } catch (error) {
+      preparing = false;
+      const code = deadline.aborted ? ('activate_timeout' as const) : ('activate_failed' as const);
+      activation.seal();
+      return { ok: false as const, entry, activation, error, code };
+    }
+  }
+
+  async #commitActivation(item: PreparedActivation, batch: boolean) {
+    const { id } = item.entry.manifest;
+    if (!item.ok) {
+      this.#options.report(id, item.error);
+      await this.#drain(item.activation, 'restart');
+      this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'failed', code: item.code });
+      if (!batch) this.#publish();
+      return;
+    }
+    if (this.#closed) {
+      item.activation.seal();
+      await this.#drain(item.activation, 'shutdown');
+      this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'off' });
+      return;
+    }
+    const { activation, declarations, hub, pending, subscriptions, contributions, tasks, handlers, staged, pages, report } = item;
+    let publish: (() => void) | undefined;
+    let registryBatch: PublicationBatch;
+    try {
       pages.validate();
       if (staged.agents.size !== (declarations.agentOps?.length ?? 0) || declarations.agentOps?.some((op) => !staged.agents.has(op)))
         throw Error('invalid agent op bindings');
       if (!!staged.forward !== !!declarations.forward) throw Error('invalid forward binding');
-      if (handlers.size !== routes.length) throw Error('unbound route');
+      if (handlers.size !== declarations.routes.length) throw Error('unbound route');
       if (pending.size !== (hub.provides?.length ?? 0)) throw Error('incomplete publication');
-      publish = this.#http?.prepare(id, { kind: 'active', activation, handlers });
-      batch = this.#registry.publish((tx) => {
+      publish = batch ? undefined : this.#http?.prepare(id, { kind: 'active', activation, handlers });
+      registryBatch = this.#registry.publish((tx) => {
         for (const stage of pending.values()) stage(tx);
         for (const stage of contributions.values()) stage(tx);
       });
     } catch (error) {
-      preparing = false;
-      if (deadline.aborted) code = 'activate_timeout';
       activation.seal();
       this.#options.report(id, error);
       await this.#drain(activation, 'restart');
-      this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'failed', code });
-      this.#publish();
+      this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'failed', code: 'commit_invalid' });
+      if (!batch) this.#publish();
       return;
     }
     activation.commit();
@@ -827,7 +900,7 @@ export class PluginRuntime {
     this.#states.set(id, {
       kind: 'active',
       activation,
-      batch,
+      batch: registryBatch,
       handlers,
       pages,
       agents: staged.agents,
@@ -839,8 +912,8 @@ export class PluginRuntime {
     });
     // No callback can see the candidate until every entry is live.
     staged.attach();
-    this.#publish();
-    batch.notify();
+    if (!batch) this.#publish();
+    registryBatch.notify();
     for (const subscribe of subscriptions) listeners.push(subscribe());
     const detachPages = pages.attach();
     if (detachPages) listeners.push(detachPages);
