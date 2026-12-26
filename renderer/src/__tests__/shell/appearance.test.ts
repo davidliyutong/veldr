@@ -38,7 +38,16 @@ const system = vi.hoisted(() => {
   };
 });
 
-import { initAppearance, resolveContrast, resolveMotion } from '../../core/appearance';
+import {
+  APPEARANCE_CACHE_KEY,
+  initAppearance,
+  readCachedAppearance,
+  resolveContrast,
+  resolveMotion,
+  writeCachedAppearance,
+} from '../../core/appearance';
+import { storage } from '@workspace/client-core/brand';
+import { createDesktopHost, setHostForTest } from '../../host';
 import { useWheelSteps, wheelStepsEnabled } from '../../core/prefs';
 import { useSettings } from '../../core/settings';
 
@@ -150,5 +159,99 @@ describe('wheel stepping', () => {
     expect(wheelStepsEnabled()).toBe(false);
     expect(seen.at(-1)).toBe(false);
     await act(async () => root.unmount());
+  });
+});
+
+describe('localStorage appearance mirror', () => {
+  it('applies cached theme, accent, material, opacity, uiFontSize, and density synchronously before settings load', () => {
+    setHostForTest(createDesktopHost({ materials: ['glass'] }));
+    useSettings.setState({ loaded: false, values: {} });
+    storage.set(
+      APPEARANCE_CACHE_KEY,
+      JSON.stringify({
+        theme: 'light',
+        colorTheme: 'amber',
+        material: 'glass',
+        windowOpacity: 72,
+        uiFontSize: 15,
+        density: 'comfortable',
+      }),
+    );
+
+    const stop = initAppearance();
+    try {
+      const root = document.documentElement;
+      expect(root.dataset.theme).toBe('light');
+      expect(root.dataset.accent).toBe('amber');
+      expect(root.dataset.material).toBe('glass');
+      expect(root.style.getPropertyValue('--window-opacity')).toBe('0.72');
+      expect(root.style.fontSize).toBe('15px');
+      expect(root.dataset.density).toBe('comfortable');
+
+      // Reconciles cleanly back to authoritative hub settings when settings finish loading
+      // (even when hub values match builtin defaults and prefs references don't change).
+      useSettings.setState({ loaded: true });
+      expect(root.dataset.material).toBeUndefined();
+      expect(root.dataset.density).toBeUndefined();
+      expect(root.style.fontSize).toBe('13px');
+      expect(readCachedAppearance()).toMatchObject({
+        material: 'opaque',
+        density: 'compact',
+        uiFontSize: 13,
+      });
+    } finally {
+      stop();
+      setHostForTest(undefined);
+      useSettings.setState({ loaded: false, values: {} });
+    }
+  });
+
+  it('mirrors appearance changes and degrades safely on malformed JSON or storage errors', () => {
+    storage.set(APPEARANCE_CACHE_KEY, '{corrupt');
+    expect(readCachedAppearance()).toBeUndefined();
+    storage.set(APPEARANCE_CACHE_KEY, JSON.stringify({ theme: 'invalid', windowOpacity: 500, uiFontSize: 99 }));
+    expect(readCachedAppearance()).toBeUndefined();
+
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem');
+    writeCachedAppearance({
+      theme: 'light',
+      colorTheme: 'default',
+      material: 'opaque',
+      windowOpacity: 80,
+      uiFontSize: 14,
+      density: 'comfortable',
+    });
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    // Identical snapshot skips redundant localStorage write.
+    writeCachedAppearance({
+      theme: 'light',
+      colorTheme: 'default',
+      material: 'opaque',
+      windowOpacity: 80,
+      uiFontSize: 14,
+      density: 'comfortable',
+    });
+    expect(setSpy).toHaveBeenCalledTimes(1);
+
+    setSpy.mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    expect(() =>
+      writeCachedAppearance({
+        theme: 'dark',
+        colorTheme: 'default',
+        material: 'opaque',
+        windowOpacity: 80,
+        uiFontSize: 13,
+        density: 'compact',
+      }),
+    ).not.toThrow();
+
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('SecurityError');
+    });
+    expect(readCachedAppearance()).toBeUndefined();
+    getSpy.mockRestore();
+    setSpy.mockRestore();
   });
 });

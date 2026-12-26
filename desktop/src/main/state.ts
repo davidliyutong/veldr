@@ -38,6 +38,7 @@ import type { RemoteWindowRouter } from '../remoteRouter';
 import type { RemoteVaultRouter } from '../remoteVault';
 import type { ScreenshotModeConfig } from '../screenshotMode';
 import type { StartupGate } from '../startup';
+import type { StartupBounds, StartupStateStore, StartupTheme } from '../startupState';
 import type { ShellAssets } from '../uiAssets';
 import type { Verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, type VscodeHost } from '../vscodeHost';
@@ -55,6 +56,8 @@ interface WindowEntry {
   readonly hubId: string;
   readonly win: BrowserWindow;
   disabledCommands: Set<string>;
+  revealPage?: () => void;
+  cancelReveal?: () => void;
 }
 
 export interface DetachedEntry extends WindowEntry {
@@ -63,7 +66,7 @@ export interface DetachedEntry extends WindowEntry {
   transferred?: boolean;
 }
 
-export type TrackedWindow = (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard }) | DetachedEntry;
+export type TrackedWindow = (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard; showWindow?: () => void }) | DetachedEntry;
 
 export interface MainState {
   readonly platform: Platform;
@@ -117,6 +120,7 @@ export interface MainState {
   switchingMainWindow: boolean;
   serving: boolean;
   bootGate?: StartupGate;
+  startupState?: StartupStateStore;
   quitting: boolean;
   quitAfterClose: boolean;
   quitTarget?: BrowserWindow;
@@ -127,6 +131,7 @@ export interface MainState {
   stopDevWatch: () => void;
 
   bindings: Binding[];
+  theme: StartupTheme;
   language: string;
   zoomFactor: number;
   uiFontSize: number;
@@ -184,6 +189,7 @@ export function createMainState(init: {
     stopFollowing: () => {},
     stopDevWatch: () => {},
     bindings: registry.keybindings[keys] as Binding[],
+    theme: 'system',
     language: 'auto',
     zoomFactor: 1,
     uiFontSize: tokens.font.root,
@@ -247,6 +253,15 @@ export function liveWindows(state: MainState): TrackedWindow[] {
   return [...state.windows.values()].filter(({ win }) => !win.isDestroyed());
 }
 
+/** Captures the main window's restorable geometry without clobbering normal
+ * bounds while maximized, minimized (Windows -32000 coords), or fullscreen. */
+export function captureMainWindowGeometry(win: BrowserWindow | undefined): { bounds?: StartupBounds; maximized: boolean } | undefined {
+  if (!win || win.isDestroyed()) return undefined;
+  const maximized = win.isMaximized();
+  const bounds = !win.isMinimized() && !win.isFullScreen() ? win.getNormalBounds() : undefined;
+  return { bounds, maximized };
+}
+
 export function advanceQuit(state: MainState, finish: () => void): void {
   // An unrelated close must not send a second close to the window whose
   // page is deciding. A repeated explicit Quit still does (lifecycle.ts).
@@ -297,6 +312,7 @@ export function resetWindowPage(entry: TrackedWindow): void {
 export function retireWindow(state: MainState, entry: TrackedWindow): boolean {
   const { id, win } = entry;
   if (state.windows.get(id) !== entry) return false;
+  entry.cancelReveal?.();
   state.browserHost?.destroyWindow(id);
   state.vscodeHost?.destroyWindow(id);
   state.presence?.removeWindow(id);

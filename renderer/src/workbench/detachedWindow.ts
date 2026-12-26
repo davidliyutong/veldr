@@ -268,7 +268,9 @@ function mount(target: Window, winId: string, m: string, panes: string[]) {
     if (portals.has(winId)) editor = attachEditorWindow(target);
   });
   publish();
-  target.focus();
+  // Desktop detached windows stay hidden until DetachedTab signals windows.ready
+  // after stylesheet cloning and first paint; browser popups focus immediately.
+  if (!ports.window.detached) target.focus();
 }
 
 export async function openDetachedTab(

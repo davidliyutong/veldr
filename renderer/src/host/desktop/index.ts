@@ -113,6 +113,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       isOverMain(screenX, screenY) {
         return shell.windows ? shell.windows.isOverMain(screenX, screenY) : Promise.resolve(false);
       },
+      signalReady() {
+        shell.windows?.ready?.();
+      },
       metrics() {
         return typeof shell.metrics === 'function' ? shell.metrics() : Promise.resolve(undefined);
       },

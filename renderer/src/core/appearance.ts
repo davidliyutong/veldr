@@ -11,8 +11,10 @@ import { applySystemAccess, applyThemeAttributes, resolveTheme as themeFor, syst
 // desktop app's shell reads the theme from the hub itself.
 
 import tokens from '../../../spec/tokens.json';
+import { storage } from '@workspace/client-core/brand';
 import { create } from 'zustand';
 import { getPrefs, usePrefs, type Prefs } from './prefs';
+import { useSettings } from './settings';
 import { conn } from '../lib/conn';
 import { addBundledFaces, monoCssFontFamily, namesBundledFont, uiCssFontFamily } from '@workspace/terminal/fonts';
 import type { Display } from '@workspace/terminal/connection';
@@ -195,17 +197,120 @@ function apply(p: Prefs) {
   };
 }
 
-/** Applies the current settings and follows later changes. */
+/** Storage key (prefixed with `<slug>.` via brand storage) for the synchronous
+ * cold-start appearance mirror read by initAppearance() before hub settings load. */
+export const APPEARANCE_CACHE_KEY = 'appearance';
+
+export interface AppearanceCache {
+  theme: Prefs['theme'];
+  colorTheme: string;
+  material: string;
+  windowOpacity: number;
+  uiFontSize: number;
+  density: Prefs['density'];
+}
+
+const MIRRORED_SETTING_KEYS = [
+  'appearance.theme',
+  'appearance.colorTheme',
+  'window.material',
+  'window.opacity',
+  'appearance.uiFontSize',
+  'appearance.density',
+] as const;
+
+const MATERIAL_RE = /^[a-zA-Z0-9]{1,32}$/;
+
+/** Reads and validates the synchronous appearance mirror from localStorage.
+ * Guarded against malformed JSON and storage access failures. */
+export function readCachedAppearance(): Partial<AppearanceCache> | undefined {
+  let raw: string | null;
+  try {
+    raw = storage.get(APPEARANCE_CACHE_KEY);
+  } catch {
+    return undefined;
+  }
+  if (!raw) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const rec = parsed as Record<string, unknown>;
+  const out: Partial<AppearanceCache> = {};
+  if (rec.theme === 'system' || rec.theme === 'dark' || rec.theme === 'light') out.theme = rec.theme;
+  if (typeof rec.colorTheme === 'string' && rec.colorTheme.length <= 64) out.colorTheme = rec.colorTheme;
+  if (typeof rec.material === 'string' && MATERIAL_RE.test(rec.material)) out.material = rec.material;
+  if (typeof rec.windowOpacity === 'number' && Number.isFinite(rec.windowOpacity) && rec.windowOpacity >= 0 && rec.windowOpacity <= 100) {
+    out.windowOpacity = rec.windowOpacity;
+  }
+  if (typeof rec.uiFontSize === 'number' && Number.isFinite(rec.uiFontSize) && rec.uiFontSize >= 11 && rec.uiFontSize <= 20) {
+    out.uiFontSize = rec.uiFontSize;
+  }
+  if (rec.density === 'compact' || rec.density === 'comfortable') out.density = rec.density;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Mirrors key visual appearance settings to localStorage so the next cold
+ * start applies the exact theme, material, opacity, font size, and density
+ * synchronously in initAppearance() without inline scripts. */
+export function writeCachedAppearance(p: Pick<Prefs, keyof AppearanceCache>): void {
+  const snapshot: AppearanceCache = {
+    theme: p.theme,
+    colorTheme: p.colorTheme,
+    material: p.material,
+    windowOpacity: p.windowOpacity,
+    uiFontSize: p.uiFontSize,
+    density: p.density,
+  };
+  try {
+    const serialized = JSON.stringify(snapshot);
+    if (storage.get(APPEARANCE_CACHE_KEY) === serialized) return;
+    storage.set(APPEARANCE_CACHE_KEY, serialized);
+  } catch {
+    // Storage unavailable (private mode or quota).
+  }
+}
+
+function hasAuthoritativeSettings(): boolean {
+  const state = useSettings.getState();
+  if (state.loaded) return true;
+  return MIRRORED_SETTING_KEYS.some((key) => {
+    const row = state.values[key];
+    return row !== undefined && row.source !== 'default';
+  });
+}
+
+/** Applies the current settings (seeded synchronously from the localStorage
+ * mirror before hub settings arrive) and follows later changes. */
 export function initAppearance() {
   lastApplied = undefined;
   const offMedia = media.follow(useSystemAppearance.setState);
-  apply(getPrefs());
+  let cached = hasAuthoritativeSettings() ? undefined : readCachedAppearance();
+  const effective = () => (cached ? { ...getPrefs(), ...cached } : getPrefs());
+  apply(effective());
+  if (!cached && hasAuthoritativeSettings()) writeCachedAppearance(getPrefs());
   const offPrefs = usePrefs.subscribe((s, prev) => {
-    if (s.prefs !== prev.prefs) apply(s.prefs);
+    if (s.prefs !== prev.prefs) {
+      cached = undefined;
+      apply(s.prefs);
+      writeCachedAppearance(s.prefs);
+    }
   });
-  const offSystem = useSystemAppearance.subscribe(() => apply(getPrefs()));
+  const offSettings = useSettings.subscribe((s, prev) => {
+    if (s.loaded && !prev.loaded) {
+      cached = undefined;
+      const prefs = getPrefs();
+      apply(prefs);
+      writeCachedAppearance(prefs);
+    }
+  });
+  const offSystem = useSystemAppearance.subscribe(() => apply(effective()));
   return () => {
     offSystem();
+    offSettings();
     offPrefs();
     offMedia();
     lastApplied = undefined;

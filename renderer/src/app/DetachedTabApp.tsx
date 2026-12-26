@@ -115,6 +115,26 @@ function DetachedTab({ portal }: { portal: PortalTab }) {
     portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
   );
   useLayoutEffect(() => followWindow(portal), [portal]);
+  // Reveal the hidden detached BrowserWindow once mount() has cloned stylesheets
+  // and this portal has committed its first frame (preventing blank white flash).
+  useEffect(() => {
+    let cancelled = false;
+    let raf = 0;
+    const win = !target.closed && typeof target.requestAnimationFrame === 'function' ? target : mainWindow();
+    const signal = () => {
+      if (cancelled) return;
+      portal.ports.window.signalReady();
+    };
+    if (typeof win?.requestAnimationFrame === 'function') {
+      raf = win.requestAnimationFrame(signal);
+    } else {
+      signal();
+    }
+    return () => {
+      cancelled = true;
+      if (raf && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(raf);
+    };
+  }, [portal, target]);
   useLayoutEffect(() => {
     if (found) syncPortal(portal, L.tabPanes(found.tab));
   }, [portal, found?.tab]);

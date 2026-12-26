@@ -136,14 +136,24 @@ test('permissions require both the requesting frame and top window to belong to 
   assert.equal(webPreferences.contextIsolation, true);
   assert.equal(webPreferences.nodeIntegration, false);
   assert.equal(webPreferences.webSecurity, true);
-  // The app's windows: its session, its preload in each frame (sandboxed,
-  // no Node); the main window only relaxes autoplay (notification sounds).
+  // The app's secondary windows (program/VS Code) keep subframe preload (frames.cjs).
   const app = appWindowPreferences('/app/frames.cjs');
   assert.deepEqual(app, { ...webPreferences, nodeIntegrationInSubFrames: true, partition: APP_PARTITION, preload: '/app/frames.cjs' });
   assert.equal(app.sandbox, true);
   assert.equal(app.nodeIntegration, false);
+  assert.equal('backgroundThrottling' in app, false);
+  // The main window keeps backgroundThrottling off (for shared-process detached
+  // portals), disables subframe preload (first-party UI has no iframes), and
+  // relaxes autoplay for notification sounds.
   const main = mainWindowPreferences('/app/preload.cjs');
-  assert.deepEqual({ ...main, autoplayPolicy: undefined }, { ...appWindowPreferences('/app/preload.cjs'), autoplayPolicy: undefined });
+  assert.deepEqual(main, {
+    ...webPreferences,
+    nodeIntegrationInSubFrames: false,
+    backgroundThrottling: false,
+    autoplayPolicy: 'no-user-gesture-required',
+    partition: APP_PARTITION,
+    preload: '/app/preload.cjs',
+  });
   // Native WebContentsView replaces <webview>, so webviewTag is disabled everywhere.
   assert.equal(main.webviewTag, false);
   assert.equal(webPreferences.webviewTag, false);
@@ -186,6 +196,7 @@ test('browserViewPreferences and vscodeViewPreferences harden native WebContents
   const codePrefs = vscodeViewPreferences('persist:code-local_gpu-1', '/app/frames.cjs');
   assert.equal(codePrefs.partition, 'persist:code-local_gpu-1');
   assert.equal(codePrefs.preload, '/app/frames.cjs');
+  assert.equal(codePrefs.nodeIntegrationInSubFrames, true);
   assert.equal(codePrefs.sandbox, true);
   assert.equal(codePrefs.contextIsolation, true);
   assert.equal(codePrefs.webviewTag, false);
@@ -500,6 +511,15 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   const okOver = validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: 10, y: 20 }), f.policy);
   assert.equal(okOver.ok, true);
 
+  // windows.ready is allowed for main and detached targets across local and remote modes, with void params.
+  assert.equal(validateIpcCall(channels.windowReady, 'send', f.mainEvent, [], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', f.mainEvent, f.forChild(), f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', f.mainEvent, ['extra'], f.policy).ok, false);
+  assert.deepEqual(validateIpcCall(channels.windowReady, 'send', f.mainSubframeEvent, [], f.policy), {
+    ok: false,
+    code: 'invalid_sender',
+  });
+
   // Remote mode denies local-only endpoints while permitting remote-capable endpoints.
   const remote = ipcFixture({ mode: 'remote', platform: 'darwin' });
   for (const [ch, args] of [
@@ -513,6 +533,8 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   assert.equal(validateIpcCall(channels.verifyProve, 'call', remote.mainEvent, ['n'.repeat(43)], remote.policy).ok, true);
   assert.equal(validateIpcCall(channels.notifyShow, 'call', remote.mainEvent, [{ title: 'remote alert' }], remote.policy).ok, true);
   assert.equal(validateIpcCall(channels.haptic, 'send', remote.mainEvent, [], remote.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', remote.mainEvent, [], remote.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', remote.mainEvent, remote.forChild(), remote.policy).ok, true);
 
   // Platform restrictions deny macOS-only channels on Linux and Windows.
   for (const plat of ['linux', 'win32'] as const) {

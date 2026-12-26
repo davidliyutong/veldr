@@ -336,6 +336,54 @@ describe('detached tab windows', () => {
     }
   });
 
+  it('reveals a desktop detached window via windows.ready after stylesheet cloning and rAF without premature focus', async () => {
+    const baseStyle = document.createElement('style');
+    baseStyle.textContent = '.detached-ready { color: green; }';
+    document.head.append(baseStyle);
+
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    const focusSpy = vi.spyOn(child, 'focus').mockImplementation(() => {});
+    const pendingRafs: FrameRequestCallback[] = [];
+    vi.spyOn(child, 'requestAnimationFrame').mockImplementation((cb) => {
+      pendingRafs.push(cb);
+      return pendingRafs.length;
+    });
+    vi.spyOn(child, 'cancelAnimationFrame').mockImplementation(() => {});
+    vi.spyOn(window, 'open').mockReturnValue(child);
+
+    const readySpy = vi.fn();
+    const childShell = {
+      detached: true,
+      windows: { dock: vi.fn().mockResolvedValue(true), isOverMain: vi.fn().mockResolvedValue(false), ready: readySpy },
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+    };
+    shellRef.current = { windows: { openTab: async () => 'ready-tok', auxiliary: () => childShell } };
+
+    try {
+      expect(await openDetachedTab('local', 'ws1', 0)).toBe(true);
+      // Desktop detached mount clones stylesheets without calling target.focus() prematurely.
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual(['.detached-ready { color: green; }']);
+      expect(focusSpy).not.toHaveBeenCalled();
+      expect(readySpy).not.toHaveBeenCalled();
+
+      await act(async () => root.render(createElement(DetachedTabs)));
+      // Portal committed, rAF queued, ready not sent until rAF runs.
+      expect(child.document.querySelector('.detached-app')).toBeTruthy();
+      expect(pendingRafs).toHaveLength(1);
+      expect(readySpy).not.toHaveBeenCalled();
+
+      await act(async () => pendingRafs.shift()!(16));
+      expect(readySpy).toHaveBeenCalledOnce();
+    } finally {
+      act(() => portalTabs().forEach((p) => p.dispose()));
+      frame.remove();
+      baseStyle.remove();
+    }
+  });
+
   it('hides detached tabs from the main tab bar and shows Bring All Back when all are detached', async () => {
     const layout = tabLayout();
     expect(detachedRecordForTab('local', layout.workspaces[0].tabs[0])).toBeUndefined();

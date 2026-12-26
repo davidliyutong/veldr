@@ -9,6 +9,7 @@ import {
   net,
   powerMonitor,
   safeStorage,
+  screen,
   session,
   shell,
   systemPreferences,
@@ -53,6 +54,7 @@ import {
 } from '../hub';
 import { DesktopBrowserBridge } from '../hubBridge';
 import { formatRemoteAgentNotification, RemoteHubManager } from '../hubs';
+import { DEFAULT_MATERIAL } from '../material';
 import { remoteHubPartition } from '../origin';
 import { foldersOf, hubResources, quitsWithLastWindow, uiDir } from '../platform';
 import { APP_PARTITION, blocksWebAuthn, BROWSER_PARTITION, hostResolver } from '../policy';
@@ -63,6 +65,7 @@ import { RemoteForwardsManager } from '../remoteForwards';
 import { fileRemoteForwardStore, REMOTE_FORWARDS_FILE } from '../remoteForwards/saved';
 import { RemoteVaultRouter } from '../remoteVault';
 import { startupGate } from '../startup';
+import { createStartupStateStore, readStartupState, resolveStartupBounds, STARTUP_STATE_FILE } from '../startupState';
 import { dirAssets } from '../uiAssets';
 import { unlockStore } from '../unlockStore';
 import { verifier } from '../verify';
@@ -76,6 +79,7 @@ import {
   applyBindings,
   applySettings,
   describeError,
+  drawnMaterial,
   keychainStep,
   proofPurpose,
   runPowerShell,
@@ -92,15 +96,18 @@ import {
   broadcastHubStatus,
   broadcastPairProgress,
   broadcastPresence,
+  captureMainWindowGeometry,
   liveWindows,
   advanceQuit,
   hubOfWindow,
+  MAIN_WINDOW_ID,
   type MainState,
 } from './state';
 import { appUpdates } from './updates';
 import type { WindowController } from './windows';
 
 function disposeRuntimeServices(state: MainState): void {
+  state.startupState?.dispose();
   state.extensions?.dispose();
   state.plugins?.dispose();
   state.stopDevWatch();
@@ -140,6 +147,10 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
 /** Registers OS quit, activate, second-instance, open-file, and signal handlers. */
 export function registerAppLifecycle(state: MainState, windows: WindowController): void {
   app.on('before-quit', (event) => {
+    if (!state.screenshotMode.enabled && state.startupState) {
+      const geom = captureMainWindowGeometry(state.mainWindow);
+      state.startupState.flush(geom?.bounds, geom?.maximized);
+    }
     // Close tracked windows sequentially (dirty windows first) so cancelling quit
     // on any window with unsaved changes never destroys clean windows.
     if (!state.stopped && !state.systemShutdown && liveWindows(state).length) {
@@ -380,6 +391,45 @@ export async function bootApp(
   installWindowPermissions(ses, origin, platform);
 
   const userDataDir = app.getPath('userData');
+  // Pre-seed appearance, locale, and validated window geometry from the
+  // lightweight startup cache BEFORE building the menu or creating BrowserWindow
+  // so frame 0 matches the user's theme, material, zoom, and traffic lights.
+  const startupFile = join(userDataDir, STARTUP_STATE_FILE);
+  const cachedStartup = state.screenshotMode.enabled ? undefined : readStartupState(startupFile);
+  let initialWindowOpts: { bounds?: Electron.Rectangle; maximized?: boolean } | undefined;
+  if (cachedStartup) {
+    nativeTheme.themeSource = cachedStartup.theme;
+    state.theme = cachedStartup.theme;
+    state.material = state.screenshotMode.disableMaterial ? DEFAULT_MATERIAL : cachedStartup.material;
+    state.zoomFactor = cachedStartup.zoom;
+    state.uiFontSize = cachedStartup.uiFontSize;
+    state.language = cachedStartup.language;
+    if (state.platform === 'darwin') state.adapters.browserVibrancy.setEnabled(!!drawnMaterial(state)?.vibrancy);
+    if (cachedStartup.bounds) {
+      const workArea = screen.getDisplayMatching(cachedStartup.bounds).workArea;
+      initialWindowOpts = {
+        bounds: resolveStartupBounds(cachedStartup.bounds, workArea),
+        maximized: cachedStartup.maximized,
+      };
+    } else if (cachedStartup.maximized) {
+      initialWindowOpts = { maximized: true };
+    }
+  }
+  if (!state.screenshotMode.enabled) {
+    state.startupState = createStartupStateStore(
+      startupFile,
+      {
+        theme: state.theme,
+        material: state.material,
+        zoom: state.zoomFactor,
+        uiFontSize: state.uiFontSize,
+        language: state.language,
+        ...(cachedStartup?.bounds ? { bounds: cachedStartup.bounds } : {}),
+        ...(cachedStartup?.maximized !== undefined ? { maximized: cachedStartup.maximized } : {}),
+      },
+      { persisted: cachedStartup !== undefined },
+    );
+  }
   // Where the windows' downloads were saved, for the downloads panel's Show
   // in Finder and Open (downloads.ts); a paired hub's sessions are followed
   // as they are set up (protocol.ts ensureRemoteHubRouter).
@@ -666,7 +716,9 @@ export async function bootApp(
   rebuildMenu();
   const gate = startupGate(() => {
     state.bootGate = undefined;
-    if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
+    const main = state.windows.get(MAIN_WINDOW_ID);
+    if (main?.kind === 'main' && main.showWindow) main.showWindow();
+    else if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
   });
   state.bootGate = gate;
   const followCallbacks = {
@@ -680,7 +732,7 @@ export async function bootApp(
     },
   };
   state.stopFollowing = followHub(host, state.keys, followCallbacks);
-  windows.createWindow();
+  windows.createWindow(initialWindowOpts);
   await starting;
   state.serving = true;
   if (state.quitting || state.reportingError) return;

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BrowserWindow } from 'electron';
+import { channels } from '../bridge';
 import { closeGuard } from '../closeGuard';
 import {
   advanceQuit,
+  auxiliaryTarget,
+  captureMainWindowGeometry,
   detachedWindowId,
   hubOfWindow,
   MAIN_WINDOW_ID,
@@ -93,4 +96,48 @@ test('a window opened during confirmation cannot be discarded by a hub switch', 
   main.guard.answer('close');
   assert.equal(await pending, false);
   assert.equal(state.windows.size, 2);
+});
+
+test('retireWindow cancels pending reveal gates and auxiliaryTarget accepts windows.ready for live detached windows', () => {
+  const { state, open } = shell();
+  let mainCancelled = 0;
+  let detachedCancelled = 0;
+  const main = open('main');
+  main.cancelReveal = () => mainCancelled++;
+  const det = open('detached');
+  det.cancelReveal = () => detachedCancelled++;
+
+  // windows.ready requires no closeRequest token, only a live detached window on the active hub.
+  assert.equal(auxiliaryTarget(state, det.id, undefined, channels.windowReady), det);
+  state.mainHubId = 'local';
+  assert.equal(auxiliaryTarget(state, det.id, undefined, channels.windowReady), undefined);
+  state.mainHubId = 'remote';
+
+  assert.equal(retireWindow(state, det), true);
+  assert.equal(detachedCancelled, 1);
+  // Stale retire does not re-cancel.
+  assert.equal(retireWindow(state, det), false);
+  assert.equal(detachedCancelled, 1);
+
+  assert.equal(retireWindow(state, main), true);
+  assert.equal(mainCancelled, 1);
+});
+
+test('captureMainWindowGeometry uses normal bounds and ignores minimized or fullscreen coordinates', () => {
+  const normal = { x: 100, y: 80, width: 1400, height: 900 };
+  const makeWin = (opts: { destroyed?: boolean; maximized?: boolean; minimized?: boolean; fullScreen?: boolean }) =>
+    ({
+      isDestroyed: () => Boolean(opts.destroyed),
+      isMaximized: () => Boolean(opts.maximized),
+      isMinimized: () => Boolean(opts.minimized),
+      isFullScreen: () => Boolean(opts.fullScreen),
+      getNormalBounds: () => normal,
+    }) as unknown as BrowserWindow;
+
+  assert.equal(captureMainWindowGeometry(undefined), undefined);
+  assert.equal(captureMainWindowGeometry(makeWin({ destroyed: true })), undefined);
+  assert.deepEqual(captureMainWindowGeometry(makeWin({})), { bounds: normal, maximized: false });
+  assert.deepEqual(captureMainWindowGeometry(makeWin({ maximized: true })), { bounds: normal, maximized: true });
+  assert.deepEqual(captureMainWindowGeometry(makeWin({ minimized: true })), { bounds: undefined, maximized: false });
+  assert.deepEqual(captureMainWindowGeometry(makeWin({ fullScreen: true, maximized: true })), { bounds: undefined, maximized: true });
 });

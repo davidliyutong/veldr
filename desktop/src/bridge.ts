@@ -145,6 +145,8 @@ export const channels = {
   windowDock: HOST_ENDPOINTS['windows.dock'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
   windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
+  /** page → shell: the window committed its first frame and is ready to reveal. */
+  windowReady: HOST_ENDPOINTS['windows.ready'].channel,
   /** shell → page: desktop human presence snapshot (idleMs, focused, screenLocked). */
   presenceState: HOST_ENDPOINTS['presence.state'].channel,
   /** page → shell: asks the shell to push the current desktop presence snapshot. */

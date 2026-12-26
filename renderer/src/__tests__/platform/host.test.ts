@@ -182,6 +182,7 @@ describe('host adapter layer', () => {
       h.closeConfirm.onCloseRequest(() => {})();
       h.closeConfirm.answerClose('stay');
       h.window.onPresence(() => {})();
+      h.window.signalReady();
       h.notifications.close('tag');
       h.notifications.setBadgeCount(3);
       h.notifications.onClick(() => {})();
@@ -238,6 +239,7 @@ describe('host adapter layer', () => {
         openTab: async (opts) => (calls.push(`openTab:${opts.m}:${opts.pane}`), 'token'),
         dock: async () => (calls.push('dock'), true),
         isOverMain: async (x, y) => (calls.push(`over:${x},${y}`), true),
+        ready: () => void calls.push('ready'),
         onPresence: (fn) => ((presenceCb = fn), () => (presenceCb = undefined)),
       },
     });
@@ -304,6 +306,7 @@ describe('host adapter layer', () => {
     expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe('token');
     expect(await h.window.dock()).toBe(true);
     expect(await h.window.isOverMain(10, 20)).toBe(true);
+    h.window.signalReady();
     expect(await h.window.metrics()).toEqual([{ type: 'Browser', name: '', cpu: 1, memory: 1024 }]);
     expect(await h.vault.verifyUser?.available()).toBe('touchid');
     expect(h.speech.target).toBe('local-hub');
@@ -328,6 +331,7 @@ describe('host adapter layer', () => {
       'openTab:local:t1',
       'dock',
       'over:10,20',
+      'ready',
     ]);
   });
 
