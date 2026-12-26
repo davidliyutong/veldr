@@ -907,11 +907,44 @@ export class Desktop {
               port.close();
               resolve(text);
             };
+            const dec = new TextDecoder('utf-8', { ignoreBOM: true });
             port.onmessage = (e) => {
               const d = e.data as unknown;
               if (typeof d === 'string') text += d;
-              else if (d instanceof ArrayBuffer || ArrayBuffer.isView(d)) text += new TextDecoder().decode(d as ArrayBuffer);
-              else if ((d as { t?: string } | null)?.t === 'close') done();
+              else if (d instanceof ArrayBuffer || ArrayBuffer.isView(d)) {
+                const v = d instanceof ArrayBuffer ? new Uint8Array(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+                text += dec.decode(v);
+              } else if (d && typeof d === 'object' && (d as { t?: unknown }).t === 'raw') {
+                const raw = (d as { b?: unknown }).b;
+                const b =
+                  raw instanceof ArrayBuffer
+                    ? new Uint8Array(raw)
+                    : ArrayBuffer.isView(raw)
+                      ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+                      : null;
+                if (!b) return;
+                const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+                let off = 0;
+                while (off + 5 <= b.byteLength) {
+                  const aux = b[off]!;
+                  const len = view.getUint32(off + 1, true);
+                  off += 5;
+                  if (off + len > b.byteLength) break;
+                  const slice = b.subarray(off, off + len);
+                  off += len;
+                  if (aux === 1 || aux === 2) text += dec.decode(slice);
+                  else if (aux === 0) {
+                    try {
+                      if ((JSON.parse(dec.decode(slice)) as { t?: string } | null)?.t === 'close') {
+                        done();
+                        return;
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }
+              } else if ((d as { t?: string } | null)?.t === 'close') done();
             };
             setTimeout(done, ms);
           });

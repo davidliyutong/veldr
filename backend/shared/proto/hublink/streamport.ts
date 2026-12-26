@@ -16,7 +16,7 @@ import {
   asBytes,
   type BridgeFrame,
   type ChannelControl,
-  type Port,
+  type RawPort,
 } from './bridgewire';
 
 const utf8Encoder = new TextEncoder();
@@ -42,7 +42,7 @@ function isBypassBridgeControl(payload: Uint8Array, aux: number): boolean {
 type PortState = { kind: 'waiting' } | { kind: 'listening'; closed(): void } | { kind: 'ended' | 'notified'; reason: string };
 
 /** Adapts a hublink MuxStream to the bridge's Port interface. */
-export class HublinkStreamPort implements Port {
+export class HublinkStreamPort implements RawPort {
   readonly id: number;
   readonly streamKind: StreamKind;
   private readonly role: 'client' | 'server';
@@ -94,6 +94,11 @@ export class HublinkStreamPort implements Port {
       data = utf8Encoder.encode(JSON.stringify(msg));
       aux = AUX_JSON;
     }
+    this.postRaw(aux, data);
+  }
+
+  postRaw(aux: number, data: Uint8Array): void {
+    if (!this.active) return;
     if (data.byteLength > this.limit) {
       if (aux === AUX_TEXT || aux === AUX_BYTES) this.rejectOversize();
       else this.close();
@@ -112,7 +117,7 @@ export class HublinkStreamPort implements Port {
     this.close();
   }
 
-  listen(message: (data: unknown) => void, closed: () => void): void {
+  listenRaw(onFrame: (aux: number, data: Uint8Array) => void, closed: () => void): void {
     const state = this.state;
     if (state.kind === 'notified') return;
     if (state.kind === 'ended') {
@@ -124,6 +129,12 @@ export class HublinkStreamPort implements Port {
     this.state = { kind: 'listening', closed };
     this.stream.onMessage((payload, aux) => {
       if (!this.active) return;
+      onFrame(aux, payload);
+    });
+  }
+
+  listen(message: (data: unknown) => void, closed: () => void): void {
+    this.listenRaw((aux, payload) => {
       switch (aux) {
         case AUX_TEXT:
           return message(utf8Decoder.decode(payload));
@@ -141,7 +152,7 @@ export class HublinkStreamPort implements Port {
           message(data);
         }
       }
-    });
+    }, closed);
   }
 
   close(): void {

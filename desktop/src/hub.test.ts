@@ -12,9 +12,12 @@ import { resolveNativeAddonSync } from '../../backend/shared/native/index';
 import type { HubStart, ToHub } from '../../backend/hosts/desktop/control';
 import { muxChild } from '../../backend/hosts/desktop/mux';
 import {
+  batchedElectronPort,
   nodePort,
   serveHublinkChannel as serveChannel,
   serveHublinkRequest as serveRequest,
+  type Channel as HubChannel,
+  type ElectronPort,
   type NodePort,
   type Port,
 } from '../../backend/shared/proto/hublink/bridge';
@@ -861,6 +864,149 @@ test('HubHost.request over stdioChild uses direct mux stream with zero MessageCh
   assert.equal(postRes.status, 200);
   assert.deepEqual(await postRes.json(), { method: 'POST', path: '/api/m/local/upload', bytes: payload.byteLength });
   assert.equal(pairCalls, 0, 'HubHost.request over stdioChild must not allocate any MessageChannel pair');
+
+  await host.stop();
+});
+
+test('HubHost.connect with batchedElectronPort streams raw batches over stdioChild while HubHost.channel stays decoded', async () => {
+  const toChild = new PassThrough();
+  const fromChild = new PassThrough();
+  const stderr = new PassThrough();
+  const ee = new EventEmitter();
+  const proc = Object.assign(ee, {
+    pid: 4243,
+    stdin: toChild,
+    stdout: fromChild,
+    stderr,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill() {
+      this.exitCode = 0;
+      ee.emit('close', 0, null);
+      return true;
+    },
+  }) as unknown as ChildProcess;
+
+  let rendererHubChannel: HubChannel | undefined;
+  const rendererDrained = Promise.withResolvers<void>();
+  const childMux = muxChild(toChild, fromChild);
+  childMux.on('message', (e) => {
+    const m = e.data as ToHub;
+    if (m.t === 'start') {
+      childMux.postMessage({ t: 'ready' });
+    } else if (m.t === 'channel' && e.ports[0]) {
+      const pathname = new URL(m.head.url).pathname;
+      void serveChannel(e.ports[0], m.head, async (_req, upgrade) =>
+        upgrade((ch) => {
+          if (pathname === '/renderer') {
+            rendererHubChannel = ch;
+            ch.send('你好🚀');
+            ch.send(new Uint8Array([1, 2, 3]));
+          } else {
+            ch.send('shell-plain');
+          }
+          return {
+            message(d) {
+              ch.send(d);
+            },
+            drain() {
+              if (pathname === '/renderer' && ch.buffered === 0) rendererDrained.resolve();
+            },
+          };
+        }),
+      );
+    } else if (m.t === 'stop') {
+      (proc as unknown as { exitCode: number }).exitCode = 0;
+      proc.emit('close', 0, null);
+    }
+  });
+
+  let pairCalls = 0;
+  const host = new HubHost({
+    spawner: {
+      fork: () => stdioChild(proc, (end) => nodePort(end as NodePort)),
+      pair() {
+        pairCalls++;
+        const { port1, port2 } = new MessageChannel();
+        port1.unref();
+        port2.unref();
+        return [port1, port2];
+      },
+      port: (end) => nodePort(end as NodePort),
+    },
+    start: START,
+    lost: () => assert.fail('lost'),
+  });
+
+  await host.start();
+
+  // 1. Renderer channel via batchedElectronPort uses child.openChannel directly (0 pairCalls)
+  //    and delivers raw-packed frames without Main decoding.
+  const { port1, port2 } = new MessageChannel();
+  port1.unref();
+  port2.unref();
+  const electronEnd: ElectronPort = {
+    on(event: 'message' | 'close', fn: ((e: { data: unknown }) => void) | (() => void)) {
+      if (event === 'message') port1.on('message', (data) => (fn as (e: { data: unknown }) => void)({ data }));
+      else port1.on('close', fn as () => void);
+    },
+    start() {},
+    close() {
+      port1.close();
+    },
+    postMessage(msg: unknown) {
+      port1.postMessage(msg);
+    },
+  };
+  const rawMessages: unknown[] = [];
+  const gotRenderer = Promise.withResolvers<void>();
+  port2.on('message', (data) => {
+    rawMessages.push(data);
+    gotRenderer.resolve();
+  });
+
+  await host.connect({ url: `${APP_ORIGIN}/renderer`, headers: [] }, batchedElectronPort(electronEnd));
+  assert.equal(pairCalls, 0, 'batched renderer channel must not allocate spawner.pair()');
+  await gotRenderer.promise;
+
+  // Verify the initial open + multibyte text + binary frames arrived coalesced in { t: 'raw', b }.
+  const first = rawMessages[0] as { t?: string; b?: Uint8Array };
+  assert.equal(first?.t, 'raw');
+  assert.ok(first.b instanceof Uint8Array);
+  const view = new DataView(first.b.buffer, first.b.byteOffset, first.b.byteLength);
+  const dec = new TextDecoder('utf-8', { ignoreBOM: true });
+  const unpacked: Array<{ aux: number; payload: Uint8Array }> = [];
+  for (let off = 0; off + 5 <= first.b.byteLength;) {
+    const aux = first.b[off]!;
+    const len = view.getUint32(off + 1, true);
+    off += 5;
+    unpacked.push({ aux, payload: first.b.subarray(off, off + len) });
+    off += len;
+  }
+  assert.equal(unpacked.length, 3);
+  assert.deepEqual(JSON.parse(dec.decode(unpacked[0]!.payload)), { t: 'open', protocol: '' });
+  assert.equal(dec.decode(unpacked[1]!.payload), '你好🚀');
+  assert.deepEqual([...unpacked[2]!.payload], [1, 2, 3]);
+
+  // UTF-16 str.length ('你好🚀'.length === 4) + 3 binary bytes = 7 -> ack drains hub buffered to 0!
+  assert.equal(rendererHubChannel!.buffered, 7);
+  port2.postMessage({ t: 'ack', n: 7 });
+  await rendererDrained.promise;
+  assert.equal(rendererHubChannel!.buffered, 0);
+  port2.close();
+
+  // 2. Shell's own HubHost.channel STILL receives plain decoded messages (never { t: 'raw', b }).
+  const shellMessages: Array<string | Uint8Array> = [];
+  const gotShell = Promise.withResolvers<void>();
+  const shellCh = host.channel('/shell', {
+    message(d) {
+      shellMessages.push(d);
+      gotShell.resolve();
+    },
+  });
+  await gotShell.promise;
+  assert.deepEqual(shellMessages, ['shell-plain']);
+  shellCh.close();
 
   await host.stop();
 });

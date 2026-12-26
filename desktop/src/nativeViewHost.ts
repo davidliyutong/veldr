@@ -104,8 +104,15 @@ export abstract class NativeViewHost<V extends NativeView, W extends NativeWindo
     }
     const prior = entry.life;
     if (!mounted(prior)) return false;
-    const { view, bounds: old, activity } = prior;
     const bounds = scaleBounds(rect, win.getScaleFactor());
+    if (prior.kind === 'visible') {
+      const old = prior.bounds;
+      if (old.x === bounds.x && old.y === bounds.y && old.width === bounds.width && old.height === bounds.height) return true;
+      entry.life = { ...prior, bounds };
+      prior.view.setBounds(bounds);
+      return true;
+    }
+    const { view, bounds: old, activity } = prior;
     entry.life = { kind: 'visible', view, activity, bounds, lastShownAt: this.now() };
     if (!old || old.x !== bounds.x || old.y !== bounds.y || old.width !== bounds.width || old.height !== bounds.height)
       view.setBounds(bounds);
@@ -113,7 +120,7 @@ export abstract class NativeViewHost<V extends NativeView, W extends NativeWindo
       void unfreezeWebContents(view.webContents).then(() => {
         if (entry.life.kind === 'visible' && entry.life.view === view && !view.webContents.isDestroyed()) view.setVisible(true);
       });
-    } else if (prior.kind !== 'visible') view.setVisible(true);
+    } else view.setVisible(true);
     this.sweepLifecycle();
     return true;
   }

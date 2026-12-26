@@ -6,6 +6,7 @@ import {
   booleanSchema,
   viewIdSchema,
   viewPlaceSchema,
+  decodeViewPlace,
   tabIdSchema,
   profileIdSchema,
   integerSchema,
@@ -54,6 +55,7 @@ export const VSCODE_ENDPOINTS = {
     windows: ALL_WINDOWS,
     modes: ALL_MODES,
     params: viewPlaceSchema,
+    decode: decodeViewPlace,
   },
   'vscode.destroy': {
     name: 'vscode.destroy',

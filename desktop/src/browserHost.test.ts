@@ -968,6 +968,51 @@ test('deduplicates unchanged setBounds and redundant setVisible calls and update
   verifyPlacement(f, f.createdViews, 'chatgpt');
 });
 
+test('NativeViewHost.place skips sweepLifecycle on visible bounds updates while still sweeping visibility transitions', async () => {
+  const f = await createFixture();
+  f.host.create('main', { viewId: 'b1', url: 'https://example.com' });
+  const main = f.windows.get('main')!;
+  main.scaleFactor = 1.5;
+
+  let sweeps = 0;
+  const origSweep = f.host.sweepLifecycle.bind(f.host);
+  f.host.sweepLifecycle = () => {
+    sweeps++;
+    origSweep();
+  };
+
+  // hidden -> visible: sweeps lifecycle and sets bounds.
+  assert.equal(f.host.place('main', 'b1', { x: 10, y: 20, width: 400, height: 300 }), true);
+  assert.equal(sweeps, 1);
+  assert.equal(f.createdViews[0]!.boundsCalls, 1);
+
+  // visible -> visible with identical scaled DIP bounds: skips setBounds AND sweepLifecycle.
+  assert.equal(f.host.place('main', 'b1', { x: 10.1, y: 20.1, width: 400, height: 300 }), true);
+  assert.equal(sweeps, 1);
+  assert.equal(f.createdViews[0]!.boundsCalls, 1);
+
+  // visible -> visible with changed bounds: calls setBounds, updates bounds, and SKIPS sweepLifecycle.
+  assert.equal(f.host.place('main', 'b1', { x: 40, y: 50, width: 600, height: 420 }), true);
+  assert.equal(sweeps, 1);
+  assert.equal(f.createdViews[0]!.boundsCalls, 2);
+  assert.deepEqual(f.createdViews[0]!.bounds, scaleBounds({ x: 40, y: 50, width: 600, height: 420 }, 1.5));
+
+  // visible -> hidden: sweeps lifecycle.
+  assert.equal(f.host.place('main', 'b1', null), true);
+  assert.equal(sweeps, 2);
+
+  // hidden -> hidden: no-op, skips sweepLifecycle.
+  assert.equal(f.host.place('main', 'b1', null), true);
+  assert.equal(sweeps, 2);
+
+  // Freeze while hidden, then frozen -> visible: sweeps lifecycle.
+  await f.advance(FREEZE_AFTER_MS);
+  assert.equal(f.host.inspect('b1')?.state, 'frozen');
+  const sweepsBeforeWake = sweeps;
+  assert.equal(f.host.place('main', 'b1', { x: 40, y: 50, width: 600, height: 420 }), true);
+  assert.equal(sweeps, sweepsBeforeWake + 1);
+});
+
 test('browser view reports user activity only while visible', async () => {
   const f = await createFixture();
   f.host.create('main', { viewId: 'b1', url: 'https://example.com' });
