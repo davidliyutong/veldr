@@ -76,7 +76,23 @@ export function attentionList({
       add({ kind: 'unopened', m, terminal: u.id, unopened: u, status: u.status });
     }
   }
-  return out.sort((a, b) => statusRank[b.status] - statusRank[a.status]);
+  const kindRank: Record<AttentionItem['kind'], number> = { terminal: 0, pane: 1, unopened: 2 };
+  const machineRank = new Map(activeOrder.map((id, i) => [id, i]));
+  return out.sort((a, b) => {
+    const byStatus = statusRank[b.status] - statusRank[a.status];
+    if (byStatus !== 0) return byStatus;
+    const byKind = kindRank[a.kind] - kindRank[b.kind];
+    if (byKind !== 0) return byKind;
+    const byMachine = (machineRank.get(a.m) ?? 0) - (machineRank.get(b.m) ?? 0);
+    if (byMachine !== 0) return byMachine;
+    if (a.kind === 'terminal' && b.kind === 'terminal') {
+      const ca = typeof a.record.created_ms === 'number' ? a.record.created_ms : 0;
+      const cb = typeof b.record.created_ms === 'number' ? b.record.created_ms : 0;
+      if (ca !== cb) return ca - cb;
+      return a.terminal < b.terminal ? -1 : a.terminal > b.terminal ? 1 : 0;
+    }
+    return 0;
+  });
 }
 
 // A menu and a pending Undo may both outlive the alert they describe.

@@ -43,6 +43,11 @@ export class TerminalStore {
     );
   }
 
+  /** A machine's terminal map without copying or sorting. */
+  recordsOf(machine: string): ReadonlyMap<string, TerminalRecord> | undefined {
+    return this.records.get(machine);
+  }
+
   terminal(machine: string, address: string): TerminalRecord | undefined {
     return this.records.get(machine)?.get(address);
   }

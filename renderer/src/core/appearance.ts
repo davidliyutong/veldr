@@ -10,6 +10,7 @@ import { applySystemAccess, applyThemeAttributes, resolveTheme as themeFor, syst
 // the terminal settings themselves (plugins/terminals/ui/TerminalView.tsx); the
 // desktop app's shell reads the theme from the hub itself.
 
+import tokens from '../../../spec/tokens.json';
 import { create } from 'zustand';
 import { getPrefs, usePrefs, type Prefs } from './prefs';
 import { conn } from '../lib/conn';
@@ -109,42 +110,94 @@ export function currentAppearance(): Appearance {
   return appearanceOf(getPrefs());
 }
 
+interface AppliedAppearance {
+  root: HTMLElement;
+  kind: ThemeKind;
+  colorTheme: string;
+  material: string | undefined;
+  windowOpacity: string;
+  density: string | undefined;
+  highContrast: boolean;
+  reducedMotion: boolean;
+  uiFontSize: string;
+  uiFont: string;
+  bundled: boolean;
+  monoFont: string;
+}
+
+let lastApplied: AppliedAppearance | undefined;
+
 function apply(p: Prefs) {
   const kind = resolveTheme(p.theme);
-  const root = mainWindow()?.document.documentElement;
-  applyThemeAttributes(kind, p.colorTheme, mainWindow()?.document);
+  const doc = mainWindow()?.document;
+  const root = doc?.documentElement;
+  if (!root) return;
+  const material = materialAttribute(p.material);
+  const windowOpacity = material ? String(backgroundAlpha(p.material, p.windowOpacity)) : '';
+  const density = p.density === 'comfortable' ? 'comfortable' : undefined;
+  const highContrast = resolveContrast(p.contrast) === 'high';
+  const reducedMotion = resolveMotion(p.motion) === 'reduced';
+  const uiFontSize = `${p.uiFontSize}px`;
+  const uiFont = uiCssFontFamily(p.uiFontFamily, p.uiCjkFontFamily) || '';
+  const bundled = namesBundledFont(p.uiFontFamily) || namesBundledFont(p.uiCjkFontFamily);
+  const monoFont = monoCssFontFamily(p.termFontFamily, p.termCjkFontFamily) || '';
+  const prev = lastApplied?.root === root ? lastApplied : undefined;
+
+  if (!prev || prev.kind !== kind || prev.colorTheme !== p.colorTheme) {
+    applyThemeAttributes(kind, p.colorTheme, doc);
+  }
   // A material the desktop app draws behind the page: the page's window
   // surfaces let it through (styles/material.css), the terminals as much as
   // the opacity says (backgroundAlpha).
-  const material = materialAttribute(p.material);
-  if (material) {
-    root.dataset.material = material;
-    root.style.setProperty('--window-opacity', String(backgroundAlpha(p.material, p.windowOpacity)));
-  } else {
-    delete root.dataset.material;
-    root.style.removeProperty('--window-opacity');
+  if (!prev || prev.material !== material || prev.windowOpacity !== windowOpacity) {
+    if (material) {
+      root.dataset.material = material;
+      root.style.setProperty('--window-opacity', windowOpacity);
+    } else {
+      delete root.dataset.material;
+      root.style.removeProperty('--window-opacity');
+    }
   }
   // What the base tokens are without an attribute: compact rows, standard
   // contrast, full motion (tokens.css).
-  setData(root, 'density', p.density === 'comfortable' ? 'comfortable' : undefined);
-  applySystemAccess(resolveContrast(p.contrast) === 'high', resolveMotion(p.motion) === 'reduced');
-  root.style.fontSize = `${p.uiFontSize}px`;
-  const uiFont = uiCssFontFamily(p.uiFontFamily, p.uiCjkFontFamily);
+  if (!prev || prev.density !== density) setData(root, 'density', density);
+  if (!prev || prev.highContrast !== highContrast || prev.reducedMotion !== reducedMotion) {
+    applySystemAccess(highContrast, reducedMotion);
+  }
+  if (!prev || prev.uiFontSize !== uiFontSize) root.style.fontSize = uiFontSize;
   // The bundled family is the page's own: its faces must be there to use it.
-  if (namesBundledFont(p.uiFontFamily) || namesBundledFont(p.uiCjkFontFamily)) addBundledFaces();
-  if (uiFont) root.style.fontFamily = uiFont;
-  else root.style.removeProperty('font-family');
-  const monoFont = monoCssFontFamily(p.termFontFamily, p.termCjkFontFamily);
-  if (monoFont) root.style.setProperty('--mono', monoFont);
-  else root.style.removeProperty('--mono');
-  mainWindow()
-    ?.document.querySelector('meta[name="theme-color"]')
-    ?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim());
-  conn.setTheme(kind);
+  if (bundled && (!prev || !prev.bundled)) addBundledFaces();
+  if (!prev || prev.uiFont !== uiFont) {
+    if (uiFont) root.style.fontFamily = uiFont;
+    else root.style.removeProperty('font-family');
+  }
+  if (!prev || prev.monoFont !== monoFont) {
+    if (monoFont) root.style.setProperty('--mono', monoFont);
+    else root.style.removeProperty('--mono');
+  }
+  if (!prev || prev.kind !== kind) {
+    doc.querySelector('meta[name="theme-color"]')?.setAttribute('content', tokens.color.background[kind]);
+    conn.setTheme(kind);
+  }
+  lastApplied = {
+    root,
+    kind,
+    colorTheme: p.colorTheme,
+    material,
+    windowOpacity,
+    density,
+    highContrast,
+    reducedMotion,
+    uiFontSize,
+    uiFont,
+    bundled,
+    monoFont,
+  };
 }
 
 /** Applies the current settings and follows later changes. */
 export function initAppearance() {
+  lastApplied = undefined;
   const offMedia = media.follow(useSystemAppearance.setState);
   apply(getPrefs());
   const offPrefs = usePrefs.subscribe((s, prev) => {
@@ -155,5 +208,6 @@ export function initAppearance() {
     offSystem();
     offPrefs();
     offMedia();
+    lastApplied = undefined;
   };
 }

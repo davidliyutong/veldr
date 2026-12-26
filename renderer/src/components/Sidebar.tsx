@@ -7,7 +7,7 @@ import {
   startMachineRename,
   removeMachines,
 } from '../plugin-host/machineSidebar';
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Bell, BellOff, ChevronDown, ChevronRight, Ellipsis, FolderPlus, ServerPlus, Settings, X } from 'lucide-react';
 import { RenameField } from './RenameField';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
@@ -15,7 +15,7 @@ import { terms, useTerms } from '../state/terms';
 import * as L from '../core/layout';
 import { actions, attentionList, workspaceStatus, workspaceTitle } from '../actions';
 import { coreVersion, machineCodeText, failureText, machineStatusLabel, shortPath, type MachineState } from '../lib/machine';
-import { useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugin-host/registry';
+import { leafView, useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugin-host/registry';
 import { StatusDot } from '@workspace/session-views/components/StatusDot';
 import { t } from '../i18n';
 import { commandLabel, runCommand } from '../commands/keymap';
@@ -301,15 +301,15 @@ function TreeSelectionBar() {
   return kind === 'machine' || kind === 'workspace' ? <TreeSelection kind={kind} /> : null;
 }
 
-/** The bar of a selection of machines or workspaces, read again as they
- * change under it (only while there is one). */
-function TreeSelection({ kind }: { kind: 'machine' | 'workspace' }) {
-  const sel = useMulti((s) => s.sel);
-  useStore((s) => s.machines);
-  useTerms((s) => s.machines);
+function treeSelectionData(
+  kind: 'machine' | 'workspace',
+  sel: ReturnType<typeof useMulti.getState>['sel'],
+  _machines: ReturnType<typeof useStore.getState>['machines'],
+  _termMachines: ReturnType<typeof useTerms.getState>['machines'],
+) {
   const scope = kind === 'machine' ? MACHINES : WORKSPACES;
   const ids = selectedIds(scope, sel);
-  if (ids.length < 2) return null;
+  if (ids.length < 2) return undefined;
   const actionsOf: ActionBarItem[] =
     kind === 'workspace'
       ? workspaceBatch(ids)
@@ -327,14 +327,25 @@ function TreeSelection({ kind }: { kind: 'machine' | 'workspace' }) {
                 },
               ],
         );
+  return { scope, ids, total: rowIds(scope).length, actionsOf };
+}
+
+/** The bar of a selection of machines or workspaces, read again as they
+ * change under it (only while there is one). */
+function TreeSelection({ kind }: { kind: 'machine' | 'workspace' }) {
+  const sel = useMulti((s) => s.sel);
+  const machines = useStore((s) => s.machines);
+  const termMachines = useTerms((s) => s.machines);
+  const data = treeSelectionData(kind, sel, machines, termMachines);
+  if (!data) return null;
   return (
     <SelectionBar
       className="sidebar-selection"
-      count={ids.length}
-      total={rowIds(scope).length}
-      onSelectAll={(all) => (all ? selectAllRows(scope) : clearMulti())}
+      count={data.ids.length}
+      total={data.total}
+      onSelectAll={(all) => (all ? selectAllRows(data.scope) : clearMulti())}
       onClear={clearMulti}
-      actions={actionsOf}
+      actions={data.actionsOf}
     />
   );
 }
@@ -372,10 +383,16 @@ function workspaceBatch(keys: string[]): ActionBarItem[] {
  * (swipe.ts), while the agent or workspace row picked is marked and
  * scrolled into view: which agent or workspace of how many, and how the
  * pick is taken (an agent's finished turn is marked read then). */
-function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }) {
-  const { target, ids, index } = useSwipe();
+const SidebarSwitcher = memo(function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }) {
+  const active = useSwipe((s) => s.target === 'workspace');
+  return active ? <SidebarSwitcherActive root={root} /> : null;
+});
+
+function SidebarSwitcherActive({ root }: { root: React.RefObject<HTMLElement | null> }) {
+  const ids = useSwipe((s) => s.ids);
+  const index = useSwipe((s) => s.index);
   const picked = useSidebarPick();
-  const floatRef = useFloatSurface<HTMLDivElement>(target === 'workspace');
+  const floatRef = useFloatSurface<HTMLDivElement>(true);
   useEffect(() => {
     if (!picked) return;
     const agent = agentOfKey(picked);
@@ -385,7 +402,6 @@ function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }
       : `.ws-item[data-m="${CSS.escape(m)}"][data-ws-id="${CSS.escape(ws)}"]`;
     root.current?.querySelector<HTMLElement>(row)?.scrollIntoView?.({ block: 'nearest' });
   }, [picked, root]);
-  if (target !== 'workspace') return null;
   const agents = ids.filter((id) => agentOfKey(id)).length;
   const agent = agentOfKey(ids[index]);
   const key = isMac ? '⌘' : 'Alt';
@@ -550,11 +566,16 @@ const WorkspaceItem = memo(function WorkspaceItem({
   picked: boolean;
   swipePicked: boolean;
 }) {
-  const agg = useTerms((s) => workspaceStatus(m.id, w, s.machines[m.id]?.terminals));
-  useViewStatusOf(() => workspaceStatus(m.id, w) ?? '');
-  const name = useTerms(() => workspaceTitle(m.id, w));
+  const hasPlugin = w.tabs.some((tb) => L.leavesOf(tb.root).some(L.isPluginLeaf));
+  const termAgg = useTerms((s) => workspaceStatus(m.id, w, s.machines[m.id]?.terminals));
+  const viewAgg = useViewStatusOf(() => (hasPlugin ? (workspaceStatus(m.id, w) ?? '') : ''));
+  const agg = hasPlugin ? ((viewAgg || undefined) as typeof termAgg) : termAgg;
+  const titleLeaf = w.cwd.trim() ? undefined : (L.soleLeaf(w) ?? L.focusedLeaf(w));
+  const titleView = titleLeaf ? leafView(titleLeaf) : undefined;
+  const termName = useTerms(() => (titleView ? '' : workspaceTitle(m.id, w)));
   // Named after a plugin's pane's directory, which follows its plugin's state.
-  useViewsOf(() => workspaceTitle(m.id, w));
+  const viewName = useViewsOf(() => (titleView ? workspaceTitle(m.id, w) : ''));
+  const name = titleView ? viewName : termName;
   const indicators = useWorkspaceIndicators(m.id, w.id);
   const about = [
     name,
@@ -658,18 +679,23 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
   const selM = useStore((s) => s.machineId);
   const renaming = useStore((s) => (s.renaming?.kind === 'workspace' && s.renaming.m === m.id ? s.renaming : undefined));
   const renamingMachine = useStore((s) => (s.renaming?.kind === 'machine' && s.renaming.m === m.id ? s.renaming : undefined));
-  const layout = useTerms((s) => s.machines[m.id]?.layout);
+  const layout = useTerms((s) => s.layouts[m.id]);
   const backend = useTerms((s) => s.machines[m.id]?.backend);
   const followed = useTerms(() => terms.isSubscribed(m.id));
-  const sel = useMulti((s) => s.sel);
-  const machinePicked = selectedIds(MACHINES, sel).includes(m.id);
-  const picked = new Set(
-    selectedIds(WORKSPACES, sel)
+  const machinePicked = useMulti((s) => !!s.sel && s.sel.kind === 'machine' && selectedIds(MACHINES, s.sel).includes(m.id));
+  const pickedKey = useMulti((s) => {
+    if (!s.sel || s.sel.kind !== 'workspace') return '';
+    return selectedIds(WORKSPACES, s.sel)
       .map(ofWsKey)
       .filter(([pm]) => pm === m.id)
-      .map(([, id]) => id),
-  );
-  const swipePick = useSidebarPick();
+      .map(([, id]) => id)
+      .join('\0');
+  });
+  const picked = useMemo(() => new Set(pickedKey ? pickedKey.split('\0') : []), [pickedKey]);
+  const swipePick = useSwipe((s) => {
+    const p = s.target === 'workspace' && s.open ? s.ids[s.index] : undefined;
+    return p && p.startsWith(`${m.id}\n`) ? p : undefined;
+  });
   const box = useRef<HTMLDivElement>(null);
   // One row of the list is its tab stop: the one the keyboard was on last,
   // else the workspace shown (of the machine shown).

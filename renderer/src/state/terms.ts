@@ -8,6 +8,7 @@
 // edited, edits are written one at a time with the version last read, and
 // another client's newer version wins a conflict.
 
+import { commandWindow } from '@workspace/ui/window';
 import type { SharedLayout } from '@workspace/hub-contract/layout';
 import { resumeArgv, type SessionRef } from '@workspace/client-core/agents';
 import { tabWindows } from './tabWindows';
@@ -68,6 +69,8 @@ export interface MachineTerms {
 export interface TermsState {
   connected: boolean;
   machines: Record<string, MachineTerms>;
+  /** Layout per machine; keeps reference identity across terminal metadata updates. */
+  layouts: Record<string, L.Layout | undefined>;
 }
 
 type BeforeLaunch = (machine: string, workspace: string) => void;
@@ -77,7 +80,60 @@ export function subscribeBeforeLaunch(listener: BeforeLaunch) {
   return () => void launchHooks.delete(listener);
 }
 
-export const useTerms = create<TermsState>(() => ({ connected: false, machines: {} }));
+function deriveLayouts(
+  machines: Record<string, MachineTerms>,
+  prev: Record<string, L.Layout | undefined>,
+): Record<string, L.Layout | undefined> {
+  let changed = false;
+  let prevCount = 0;
+  for (const m in prev) {
+    if (!Object.hasOwn(prev, m)) continue;
+    prevCount++;
+    if (!Object.hasOwn(machines, m)) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) {
+    let nextCount = 0;
+    for (const m in machines) {
+      if (!Object.hasOwn(machines, m)) continue;
+      nextCount++;
+      if (!Object.hasOwn(prev, m) || prev[m] !== machines[m]?.layout) {
+        changed = true;
+        break;
+      }
+    }
+    if (nextCount !== prevCount) changed = true;
+  }
+  if (!changed) return prev;
+  const next: Record<string, L.Layout | undefined> = {};
+  for (const m in machines) {
+    if (!Object.hasOwn(machines, m)) continue;
+    Object.defineProperty(next, m, { value: machines[m]?.layout, enumerable: true, configurable: true });
+  }
+  return next;
+}
+
+export const useTerms = create<TermsState>(() => ({ connected: false, machines: {}, layouts: {} }));
+
+const rawTermsSetState = useTerms.setState;
+useTerms.setState = ((partial, replace) => {
+  if (typeof partial === 'function') {
+    return rawTermsSetState((state) => {
+      const next = partial(state);
+      if (next && typeof next === 'object' && 'machines' in next && next.machines && !('layouts' in next)) {
+        return { ...next, layouts: deriveLayouts(next.machines, state.layouts) };
+      }
+      return next;
+    }, replace as never);
+  }
+  if (partial && typeof partial === 'object' && 'machines' in partial && partial.machines && !('layouts' in partial)) {
+    const cur = useTerms.getState();
+    return rawTermsSetState({ ...partial, layouts: deriveLayouts(partial.machines, cur.layouts) }, replace as never);
+  }
+  return rawTermsSetState(partial, replace as never);
+}) as typeof useTerms.setState;
 
 /** The label of a terminal whose pane was closed: when it ends (Date.now()
  * in ms); empty or absent for one that is not closing. */
@@ -134,6 +190,9 @@ export class TermModel {
    * it, and its forget timer, by machine and address. */
   private readonly agentGone = new Map<string, { since: number; timer: ReturnType<typeof setTimeout> }>();
   private started = false;
+  private readonly pendingPublish = new Set<string>();
+  private publishRaf: number | undefined;
+  private publishTimer: ReturnType<typeof setTimeout> | undefined;
   /** What shows the files a terminal asks to open (onOpen). */
   private opener: ((m: string, terminal: string, files: OpenFile[]) => void) | undefined;
 
@@ -142,6 +201,8 @@ export class TermModel {
     connection.onMessage = (msg) => this.message(msg);
     connection.onConnection = (up) => {
       if (!up) {
+        this.cancelScheduledPublish();
+        this.pendingPublish.clear();
         for (const m of [...this.layouts.keys()]) this.retireLayout(m, true);
         this.clearClosings();
         this.clearAgentGone();
@@ -252,6 +313,8 @@ export class TermModel {
     this.displays.delete(m);
     this.resetMachineSession(m);
     this.subscribed.delete(m);
+    this.pendingPublish.delete(m);
+    if (!this.pendingPublish.size) this.cancelScheduledPublish();
     this.connection.unsubscribe(m);
     this.layouts.delete(m);
     this.store.forget(m);
@@ -465,29 +528,97 @@ export class TermModel {
     return this.connection.call(m, method, params);
   }
 
-  private publish(machine?: string, placeChanged = false) {
-    const prev = useTerms.getState().machines;
-    const machines = { ...prev };
+  private cancelScheduledPublish() {
+    if (this.publishRaf !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.publishRaf);
+      this.publishRaf = undefined;
+    }
+    if (this.publishTimer !== undefined) {
+      clearTimeout(this.publishTimer);
+      this.publishTimer = undefined;
+    }
+  }
+
+  private schedulePublish(m: string) {
+    this.pendingPublish.add(m);
+    if (this.publishRaf !== undefined || this.publishTimer !== undefined) return;
+    const hidden = typeof commandWindow()?.document !== 'undefined' && commandWindow()?.document.hidden;
+    if (!hidden && typeof requestAnimationFrame === 'function') {
+      this.publishRaf = requestAnimationFrame(() => this.flushPublish());
+      // Fallback if the page hides before the next animation frame fires.
+      this.publishTimer = setTimeout(() => this.flushPublish(), 100);
+    } else {
+      this.publishTimer = setTimeout(() => this.flushPublish(), 16);
+    }
+  }
+
+  /** Flushes any frame-coalesced terminal metadata updates immediately. */
+  flushPublish() {
+    this.cancelScheduledPublish();
+    if (!this.pendingPublish.size) return;
+    const ids = [...this.pendingPublish];
+    this.pendingPublish.clear();
+    this.publish(ids);
+  }
+
+  private publish(machine?: string | readonly string[], placeChanged = false) {
+    const state = useTerms.getState();
+    const prev = state.machines;
+    const prevLayouts = state.layouts;
+    let machines: Record<string, MachineTerms> | undefined;
+    let layouts: Record<string, L.Layout | undefined> | undefined;
     let changed = placeChanged;
-    const ids = machine === undefined ? new Set([...this.subscribed, ...this.store.backends.keys(), ...Object.keys(prev)]) : [machine];
+    let layoutsChanged = false;
+    let ids: Iterable<string>;
+    if (machine === undefined) {
+      this.cancelScheduledPublish();
+      this.pendingPublish.clear();
+      ids = new Set([...this.subscribed, ...this.store.backends.keys(), ...Object.keys(prev)]);
+    } else if (typeof machine === 'string') {
+      if (this.pendingPublish.size) {
+        this.pendingPublish.add(machine);
+        ids = [...this.pendingPublish];
+        this.pendingPublish.clear();
+        this.cancelScheduledPublish();
+      } else {
+        ids = [machine];
+      }
+    } else {
+      ids = machine;
+    }
     for (const m of ids) {
       const old = Object.hasOwn(prev, m) ? prev[m] : undefined;
       const backend = this.store.backends.get(m);
       if (!this.subscribed.has(m) && !backend) {
         if (old) {
+          machines ??= { ...prev };
           delete machines[m];
           changed = true;
         }
+        if (Object.hasOwn(prevLayouts, m)) {
+          layouts ??= { ...prevLayouts };
+          delete layouts[m];
+          layoutsChanged = true;
+        }
         continue;
       }
-      const terminals: Record<string, TerminalRecord> = {};
-      for (const r of this.store.terminals(m)) terminals[r.address] = r;
+      const map = this.store.recordsOf(m);
+      const terminals = old && sameRecordsMap(old.terminals, map) ? old.terminals : mapToRecord(map);
       const layout = this.display(m).project(this.layout(m), this.syncedVersion(m) !== undefined);
-      if (old && old.backend === backend && old.layout === layout && sameRecords(old.terminals, terminals)) continue;
+      const layoutDiffers = !Object.hasOwn(prevLayouts, m) || prevLayouts[m] !== layout;
+      if (layoutDiffers) {
+        layouts ??= { ...prevLayouts };
+        Object.defineProperty(layouts, m, { value: layout, enumerable: true, configurable: true });
+        layoutsChanged = true;
+      }
+      if (old && old.backend === backend && old.layout === layout && old.terminals === terminals) continue;
+      machines ??= { ...prev };
       Object.defineProperty(machines, m, { value: { backend, terminals, layout }, enumerable: true, configurable: true });
       changed = true;
     }
-    if (changed) useTerms.setState({ machines });
+    if (changed || layoutsChanged) {
+      useTerms.setState({ machines: machines ?? { ...prev }, layouts: layouts ?? prevLayouts });
+    }
   }
 
   private message(msg: Record<string, unknown>) {
@@ -501,6 +632,14 @@ export class TermModel {
     if (!this.subscribed.has(m) || (msg.t !== 'backend' && this.store.backends.get(m)?.phase !== 'ready')) return;
     // A restart or replacement may report the same pid and start time on an older core.
     const termEvent = msg.t === 'event' && typeof msg.terminal === 'string' ? String(msg.type) : undefined;
+    const isImmediateEvent =
+      termEvent === 'doc' ||
+      termEvent === 'created' ||
+      termEvent === 'restarted' ||
+      termEvent === 'removed' ||
+      termEvent === 'finished' ||
+      termEvent === 'lost' ||
+      termEvent === 'agent';
     if (
       termEvent &&
       (termEvent === 'restarted' ||
@@ -516,7 +655,15 @@ export class TermModel {
       session?.resuming.delete(address);
       session?.replacements.delete(address);
     }
-    this.store.apply(msg);
+    const dirty = this.store.apply(msg);
+    if (msg.t === 'event' && termEvent === 'doc') {
+      const data = (msg.data ?? {}) as Record<string, unknown>;
+      if (data.name === L.LAYOUT_DOCUMENT && typeof data.version === 'number') {
+        if (this.session(m)?.announce(data.version)) this.loadLayout(m);
+      }
+      return;
+    }
+    if (msg.t === 'event' && !isImmediateEvent && !dirty) return;
     if (msg.t === 'backend') {
       if (msg.state === 'error' || (msg.state === 'starting' && !this.session(m)?.awaitingSnapshot)) this.resetMachineSession(m);
       if (msg.state === 'ready' || msg.state === 'starting') this.beginSession(m);
@@ -531,10 +678,6 @@ export class TermModel {
       if (this.session(m) === session) this.loadLayout(m);
     } else if (this.layoutSynced(m)) this.watchLabels(m, msg);
     if (msg.t === 'event') {
-      const data = (msg.data ?? {}) as Record<string, unknown>;
-      if (msg.type === 'doc' && data.name === L.LAYOUT_DOCUMENT && typeof data.version === 'number') {
-        if (this.session(m)?.announce(data.version)) this.loadLayout(m);
-      }
       const address = msg.terminal;
       // A terminal that ends with its core keeps its pane: the layout
       // brings it back when the core runs again (restore.ts).
@@ -548,7 +691,8 @@ export class TermModel {
     const restartedAddress = msg.t === 'event' && msg.type === 'restarted' && typeof msg.terminal === 'string' ? msg.terminal : undefined;
     if (this.layoutSynced(m)) this.remember(m, restartedAddress ? new Set([restartedAddress]) : undefined);
     else if (restartedAddress) this.session(m)?.pendingRestarts.add(restartedAddress);
-    this.publish(m);
+    if (msg.t === 'event' && !isImmediateEvent) this.schedulePublish(m);
+    else this.publish(m);
   }
 
   /** A machine whose layout was never written starts with a workspace to
@@ -1168,10 +1312,21 @@ export class TermModel {
   }
 }
 
-function sameRecords(a: Record<string, TerminalRecord>, b: Record<string, TerminalRecord>): boolean {
-  const ka = Object.keys(a);
-  if (ka.length !== Object.keys(b).length) return false;
-  return ka.every((k) => a[k] === b[k]);
+function sameRecordsMap(rec: Record<string, TerminalRecord>, map: ReadonlyMap<string, TerminalRecord> | undefined): boolean {
+  const size = map?.size ?? 0;
+  let count = 0;
+  for (const k in rec) {
+    if (!Object.hasOwn(rec, k)) continue;
+    count++;
+    if (!map || map.get(k) !== rec[k]) return false;
+  }
+  return count === size;
+}
+
+function mapToRecord(map: ReadonlyMap<string, TerminalRecord> | undefined): Record<string, TerminalRecord> {
+  const out: Record<string, TerminalRecord> = {};
+  if (map) for (const [k, v] of map) out[k] = v;
+  return out;
 }
 
 /** The page's model, on the hub that served it. */

@@ -10,5 +10,5 @@ export const searchManifest = {
   icon: TextSearch,
   settings: { section: 'search' },
   activationEvents: ['onService:search'],
-  panels: [{ id: 'search', title: 'search.title', icon: TextSearch, command: 'view.panel.search' }],
+  panels: [{ id: 'search', title: 'search.title', icon: TextSearch, command: 'view.panel.search', keepMounted: true }],
 } as const satisfies LazyPluginStub;

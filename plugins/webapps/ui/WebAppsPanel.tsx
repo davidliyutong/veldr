@@ -73,19 +73,27 @@ export function appPlace(url: string): string {
   }
 }
 
+type Layouts = ReturnType<typeof useTerms.getState>['layouts'];
+let openAppsCache: { layouts?: Layouts; key: string } = { key: '' };
+
 /** The Apps a tab shows now, on any machine (a row's dot). */
-const openApps = (machines: ReturnType<typeof useTerms.getState>['machines']): string =>
-  [
-    ...new Set(
-      Object.values(machines).flatMap((st) =>
-        (st?.layout?.workspaces ?? []).flatMap((ws) =>
-          L.pluginViews(ws, BROWSER_PLUGIN, BROWSER_VIEW).flatMap((e) => (typeof e.view.app === 'string' ? [e.view.app] : [])),
+const openApps = (layouts: Layouts): string => {
+  if (layouts !== openAppsCache.layouts) {
+    const key = [
+      ...new Set(
+        Object.values(layouts).flatMap((layout) =>
+          (layout?.workspaces ?? []).flatMap((ws) =>
+            L.pluginViews(ws, BROWSER_PLUGIN, BROWSER_VIEW).flatMap((e) => (typeof e.view.app === 'string' ? [e.view.app] : [])),
+          ),
         ),
       ),
-    ),
-  ]
-    .sort()
-    .join('\n');
+    ]
+      .sort()
+      .join('\n');
+    openAppsCache = { layouts, key };
+  }
+  return openAppsCache.key;
+};
 
 const failed = (e: unknown) => useStore.getState().toast(t('webapps.saveFailed', { error: errorText(e) }), undefined, undefined, 'error');
 
@@ -105,7 +113,7 @@ export function WebAppsPanel() {
   const [renaming, setRenaming] = useState<string>();
   // The form of a Web App to add, where it opens.
   const [adding, setAdding] = useState<PopoverAnchor>();
-  const open = new Set(useTerms((s) => openApps(s.machines)).split('\n'));
+  const open = new Set(useTerms((s) => openApps(s.layouts)).split('\n'));
   const mode = useSelectionMode();
   const list = useRef<HTMLDivElement>(null);
   // How the rename field closed: Enter and Escape give the row the keyboard back.

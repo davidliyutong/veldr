@@ -2502,6 +2502,13 @@ button.danger-text:not(:disabled) {
   min-height: 0;
   min-width: 0;
 }
+.ui-panel-views-body[hidden] {
+  display: none;
+  content-visibility: hidden;
+}
+.ui-panel-views-body[hidden] * {
+  animation-play-state: paused !important;
+}
 .ui-panel-views[data-stacked] .ui-panel-views-body {
   overflow: auto;
 }

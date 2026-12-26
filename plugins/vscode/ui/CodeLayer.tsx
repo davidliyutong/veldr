@@ -55,25 +55,21 @@ function usableMachines(s: { machines: Machines }): string {
   return usableOf.list;
 }
 
-type Layouts = ReturnType<typeof useTerms.getState>['machines'];
-let viewsOf: { machines?: Layouts; list: string } = { list: '' };
+type Layouts = ReturnType<typeof useTerms.getState>['layouts'];
+let viewsOf: { layouts?: Layouts; list: string } = { list: '' };
 
 /** The VS Code views of every layout read, as machine|id, one per line, and
  * the machines whose layout was read, as machine|: worked out again only
  * when a layout changes. */
-function codeViewsOfLayouts(s: { machines: Layouts }): string {
-  const changed =
-    !viewsOf.machines ||
-    Object.keys(s.machines).length !== Object.keys(viewsOf.machines).length ||
-    Object.entries(s.machines).some(([m, mt]) => viewsOf.machines![m]?.layout !== mt.layout);
-  if (changed) {
+function codeViewsOfLayouts(s: { layouts: Layouts }): string {
+  if (s.layouts !== viewsOf.layouts) {
     const out: string[] = [];
-    for (const [m, mt] of Object.entries(s.machines)) {
-      if (!mt.layout) continue;
+    for (const [m, layout] of Object.entries(s.layouts)) {
+      if (!layout) continue;
       out.push(`${m}|`);
-      for (const ws of mt.layout.workspaces) for (const v of L.codeViews(ws)) out.push(frameKey(m, v.view.id));
+      for (const ws of layout.workspaces) for (const v of L.codeViews(ws)) out.push(frameKey(m, v.view.id));
     }
-    viewsOf = { machines: s.machines, list: out.sort().join('\n') };
+    viewsOf = { layouts: s.layouts, list: out.sort().join('\n') };
   }
   return viewsOf.list;
 }

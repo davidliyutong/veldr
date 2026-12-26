@@ -9,12 +9,14 @@
 import { useSettings } from '../../core/settings';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pointer } from '@workspace/ui/testing';
-import { act, createElement } from 'react';
+import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Files, GitBranch, Search } from 'lucide-react';
 
 import { DOCK_HEIGHT, PANEL_WIDTH, panelPlace, useStore } from '../../state/store';
-import { RightBar } from '../../components/RightBar';
+import { MAX_KEPT_PANELS, RightBar } from '../../components/RightBar';
+import { definePlugins } from '../../plugin-host/registry';
+import { usePanelShown } from '@workspace/ui';
 import { railDropAt, RAIL_BOTTOM_ZONE } from '../../workbench/panelPanes';
 import { isItem, useMenu, type MenuItem } from '@workspace/ui/contextMenu';
 import { configureTooltips, TOOLTIP_TIMING } from '@workspace/ui/Tooltip';
@@ -437,6 +439,118 @@ describe('the rail', () => {
       storage.set('panelWidth', JSON.stringify('wide'));
       vi.resetModules();
       expect((await import('../../state/store')).useStore.getState().panelWidth).toBe(PANEL_WIDTH.def);
+    });
+  });
+
+  describe('PanelDef.keepMounted and usePanelShown', () => {
+    it('preserves DOM, pauses polling when hidden, evicts on place change or disable, and bounds kept panels by LRU', () => {
+      const stats = new Map<string, { mounts: number; unmounts: number; polls: number; shown: boolean }>();
+      const keptPlugin = (id: string): PluginDef => ({
+        id,
+        title: 'plugins.gui.title',
+        icon: Files,
+        panels: [
+          {
+            id,
+            title: 'plugins.gui.title',
+            icon: Files,
+            keepMounted: true,
+            component: function KeptBody() {
+              const shown = usePanelShown();
+              useEffect(() => {
+                const s = stats.get(id) ?? { mounts: 0, unmounts: 0, polls: 0, shown };
+                s.mounts++;
+                stats.set(id, s);
+                return () => {
+                  s.unmounts++;
+                };
+              }, []);
+              useEffect(() => {
+                const s = stats.get(id);
+                if (s) s.shown = shown;
+                if (!shown) return;
+                const timer = setInterval(() => {
+                  const cur = stats.get(id);
+                  if (cur) cur.polls++;
+                }, 100);
+                return () => clearInterval(timer);
+              }, [shown]);
+              return createElement('div', { className: `kept-${id}`, 'data-shown': String(shown) }, id);
+            },
+          },
+        ],
+      });
+
+      const ids = Array.from({ length: MAX_KEPT_PANELS + 1 }, (_, i) => `k${i}`);
+      definePlugins(ids.map(keptPlugin));
+      const oldValues = useSettings.getState().values;
+      try {
+        render();
+        // Open k0: mounts once and polls while shown.
+        act(() => useStore.getState().setPanel('k0'));
+        const k0El = host.querySelector('.kept-k0')!;
+        expect(k0El).not.toBeNull();
+        expect(stats.get('k0')).toMatchObject({ mounts: 1, unmounts: 0, shown: true });
+        wait(250);
+        expect(stats.get('k0')!.polls).toBe(2);
+
+        // Switch to k1: k0 stays mounted hidden/inert in .panel-kept and pauses polling.
+        act(() => useStore.getState().setPanel('k1'));
+        expect(host.querySelector('aside.panel[data-panel="k1"] .kept-k1')).not.toBeNull();
+        expect(host.querySelector('aside.panel[data-panel="k0"]')).toBeNull();
+        const k0Kept = host.querySelector<HTMLElement>('aside.panel-kept[data-panel-kept="k0"]')!;
+        expect(k0Kept.hidden).toBe(true);
+        expect(k0Kept.hasAttribute('inert')).toBe(true);
+        expect(k0Kept.querySelector('.kept-k0')).toBe(k0El);
+        expect(stats.get('k0')).toMatchObject({ mounts: 1, unmounts: 0, shown: false });
+        const k0PollsBefore = stats.get('k0')!.polls;
+        wait(300);
+        expect(stats.get('k0')!.polls).toBe(k0PollsBefore);
+        expect(stats.get('k1')!.polls).toBe(3);
+
+        // Close right sidebar: no visible aside.panel or backdrop; both k0 & k1 stay hidden/paused.
+        act(() => useStore.getState().setPanel(undefined));
+        expect(host.querySelector('aside.panel')).toBeNull();
+        expect(host.querySelector('.panel-backdrop')).toBeNull();
+        expect(host.querySelector('.kept-k0')).toBe(k0El);
+        const k1PollsBefore = stats.get('k1')!.polls;
+        wait(300);
+        expect(stats.get('k0')!.polls).toBe(k0PollsBefore);
+        expect(stats.get('k1')!.polls).toBe(k1PollsBefore);
+
+        // Returning to k0 reuses the exact DOM node and resumes polling.
+        act(() => useStore.getState().setPanel('k0'));
+        expect(host.querySelector('aside.panel[data-panel="k0"] .kept-k0')).toBe(k0El);
+        expect(stats.get('k0')).toMatchObject({ mounts: 1, unmounts: 0, shown: true });
+        wait(150);
+        expect(stats.get('k0')!.polls).toBe(k0PollsBefore + 1);
+
+        // Moving k0 to bottom evicts it from RightBar immediately (never double-mounts).
+        act(() => useStore.getState().setPanelPlace('k0', 'bottom'));
+        expect(stats.get('k0')!.unmounts).toBe(1);
+        expect(host.querySelector('.kept-k0')).toBeNull();
+
+        // Disabling k1 evicts it immediately.
+        act(() =>
+          useSettings.setState((st) => ({
+            values: { ...st.values, 'plugins.k1.enabled': { value: false, source: 'global' } },
+          })),
+        );
+        expect(stats.get('k1')!.unmounts).toBe(1);
+        expect(host.querySelector('.kept-k1')).toBeNull();
+
+        // Restore k0 to right and re-enable k1, then verify bounded LRU (MAX_KEPT_PANELS = 6).
+        act(() => {
+          useStore.getState().setPanelPlace('k0', 'right');
+          useSettings.setState({ values: oldValues });
+        });
+        for (const id of ids) act(() => useStore.getState().setPanel(id));
+        // Visiting 7 panels evicts the oldest (k0) and retains k1..k6.
+        expect(host.querySelector('.kept-k0')).toBeNull();
+        for (const id of ids.slice(1)) expect(host.querySelector(`.kept-${id}`)).not.toBeNull();
+      } finally {
+        act(() => useSettings.setState({ values: oldValues }));
+      }
     });
   });
 });

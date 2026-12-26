@@ -1,4 +1,4 @@
-import { bindHubPlugin, hasHubPlugin, useHubPlugins } from '../core/hubPlugins';
+import { activation, bindHubPlugin, hasHubPlugin, useHubPlugins } from '../core/hubPlugins';
 import { installDocumentLookup } from '../state/panes';
 // The plugins the app has and which of them are on (api.ts).
 import { createElement, memo, type ComponentType, useMemo, useSyncExternalStore } from 'react';
@@ -39,6 +39,7 @@ import {
   type WorkspaceIndicator,
 } from './api';
 import { isPluginSuspended, pluginHost, recordPluginError, safeInvoke, subscribeSuspendedPlugins, useSuspendedPlugins } from './platform';
+import { PanelShownContext } from '@workspace/ui/PanelHeader';
 import { PanelPaneBody, PanelPaneHeader } from './panelHeader';
 
 import {
@@ -189,26 +190,51 @@ function previewEnabled(preview: EditorPreview, machine: string, values = useSet
   return (state?.machines?.[machine] ?? state?.value ?? builtinDefaults[preview.setting]) !== false;
 }
 
+function editorPreviewHubKey(list: readonly PluginDef[], hub: ReturnType<typeof useHubPlugins.getState>): string {
+  let key = '';
+  for (const owner of list) {
+    if (!owner.editorPreviews?.length) continue;
+    key += `${owner.id}:${activation(owner.id, hub) ?? ''}\0`;
+  }
+  return key;
+}
+
+function matchEditorPreview(
+  list: readonly PluginDef[],
+  suspended: readonly string[],
+  values: ReturnType<typeof useSettings.getState>['values'],
+  machine: string,
+  path: string,
+  _hubKey: string,
+) {
+  const candidates = list.flatMap((owner) => {
+    if (!owner.editorPreviews || suspended.includes(owner.id) || !pluginEnabled(owner, values, machine)) return [];
+    return owner.editorPreviews.flatMap((preview) => {
+      if (!previewEnabled(preview, machine, values)) return [];
+      return [{ owner, preview, matches: (file: string) => safeInvoke(owner.id, 'preview.matches', () => preview.matches(file), false) }];
+    });
+  });
+  return previewFor(path, candidates);
+}
+
+function lifetimeOfPlugin(id: string, _hubKey: string) {
+  return pluginHost.lifetime(id);
+}
+
 /** Select only among currently available renderers. Anchor callbacks run
  * outside React's error boundaries and need the provider's fault tracker. */
 export function useEditorPreview(machine: string, path: string) {
   const list = usePluginList((s) => s.list);
   const suspended = useSuspendedPlugins();
-  useHubPlugins();
+  const hubKey = useHubPlugins((s) => editorPreviewHubKey(list, s));
   const values = useSettings((s) => s.values);
-  const match = useMemo(() => {
-    const candidates = list.flatMap((owner) => {
-      if (!owner.editorPreviews || suspended.includes(owner.id) || !pluginEnabled(owner, values, machine)) return [];
-      return owner.editorPreviews.flatMap((preview) => {
-        if (!previewEnabled(preview, machine, values)) return [];
-        return [{ owner, preview, matches: (file: string) => safeInvoke(owner.id, 'preview.matches', () => preview.matches(file), false) }];
-      });
-    });
-    return previewFor(path, candidates);
-  }, [list, suspended, values, machine, path]);
+  const match = useMemo(
+    () => matchEditorPreview(list, suspended, values, machine, path, hubKey),
+    [list, suspended, values, machine, path, hubKey],
+  );
   const owner = match?.owner;
   const preview = match?.preview;
-  const lifetime = owner && pluginHost.lifetime(owner.id);
+  const lifetime = owner ? lifetimeOfPlugin(owner.id, hubKey) : undefined;
   return useMemo(() => {
     if (!owner || !preview || !lifetime) return;
     const active = actionOwner(owner);
@@ -222,14 +248,45 @@ export function useEditorPreview(machine: string, path: string) {
   }, [owner, preview, machine, lifetime]);
 }
 
+function panelPluginsStateKey(list: readonly PluginDef[], fn: (p: PluginDef) => boolean): string {
+  let key = '';
+  for (const p of list) {
+    if (!p.panels?.length) continue;
+    key += fn(p) ? '1' : '0';
+  }
+  return key;
+}
+
 export function usePanels(): PanelDef[] {
-  const machine = useStore((s) => s.machineId);
-  return useActivePlugins(machine).flatMap(panelsHere);
+  const list = usePluginList((s) => s.list);
+  const storeKey = useStore((s) => panelPluginsStateKey(list, (p) => pluginEnabled(p, undefined, s.machineId)));
+  const hubKey = useHubPlugins(() => {
+    const machine = useStore.getState().machineId;
+    return panelPluginsStateKey(list, (p) => pluginEnabled(p, undefined, machine));
+  });
+  const settingsKey = useSettings((s) => {
+    const machine = useStore.getState().machineId;
+    return panelPluginsStateKey(list, (p) => pluginEnabled(p, s.values, machine));
+  });
+  const suspendedKey = useSyncExternalStore(subscribeSuspendedPlugins, () => panelPluginsStateKey(list, (p) => isPluginSuspended(p.id)));
+  return useMemo(() => {
+    const out: PanelDef[] = [];
+    let idx = 0;
+    for (const p of list) {
+      if (!p.panels?.length) continue;
+      if (storeKey[idx] === '1' && hubKey[idx] === '1' && settingsKey[idx] === '1' && suspendedKey[idx] === '0') {
+        out.push(...panelsHere(p));
+      }
+      idx++;
+    }
+    return out;
+  }, [list, storeKey, hubKey, settingsKey, suspendedKey]);
 }
 
 /** Reactive hook of overlays contributed by active (non-suspended) plugins. */
 export function useOverlays(): Array<{ plugin: PluginDef; overlay: OverlayDef }> {
-  return useActivePlugins().flatMap((plugin) => (plugin.overlays ?? []).map((overlay) => ({ plugin, overlay })));
+  const active = useActivePlugins();
+  return useMemo(() => active.flatMap((plugin) => (plugin.overlays ?? []).map((overlay) => ({ plugin, overlay }))), [active]);
 }
 
 // Resident features are installed for the window rather than activated
@@ -274,23 +331,21 @@ function terminalOverlayStateKey(list: readonly PluginDef[], fn: (p: PluginDef) 
  * re-render terminals. */
 export function useTerminalOverlays(machine?: string): Array<{ plugin: PluginDef; overlay: TerminalOverlayDef }> {
   const list = usePluginList((s) => s.list);
-  const key = () => terminalOverlayStateKey(list, (p) => pluginEnabled(p, undefined, machine));
-  useHubPlugins(key);
-  useSettings(key);
-  const enabledKey = key();
+  const hubKey = useHubPlugins(() => terminalOverlayStateKey(list, (p) => pluginEnabled(p, undefined, machine)));
+  const settingsKey = useSettings((s) => terminalOverlayStateKey(list, (p) => pluginEnabled(p, s.values, machine)));
   const suspendedKey = useSyncExternalStore(subscribeSuspendedPlugins, () => terminalOverlayStateKey(list, (p) => isPluginSuspended(p.id)));
   return useMemo(() => {
     const out: Array<{ plugin: PluginDef; overlay: TerminalOverlayDef }> = [];
     let idx = 0;
     for (const plugin of list) {
       if (!plugin.terminalOverlays?.length) continue;
-      if (enabledKey[idx] === '1' && suspendedKey[idx] === '0') {
+      if (hubKey[idx] === '1' && settingsKey[idx] === '1' && suspendedKey[idx] === '0') {
         for (const overlay of plugin.terminalOverlays) out.push({ plugin, overlay });
       }
       idx++;
     }
     return out;
-  }, [list, enabledKey, suspendedKey]);
+  }, [list, hubKey, settingsKey, suspendedKey]);
 }
 
 /** Renders all active plugins' terminal overlays inside isolated error boundaries. */
@@ -345,9 +400,15 @@ function panelView(p: PluginDef): PaneViewDef {
           actions: panel?.actions,
         });
       },
-      component: ({ pane, view }) => {
+      component: ({ pane, view, shown }) => {
         const panel = findPanel(view.plugin, view.panel);
-        return panel ? createElement(PanelPaneBody, { pane, id: panel.id }, createElement(panel.component)) : null;
+        return panel
+          ? createElement(
+              PanelShownContext.Provider,
+              { value: shown ?? true },
+              createElement(PanelPaneBody, { pane, id: panel.id }, createElement(panel.component)),
+            )
+          : null;
       },
     };
     panelViews.set(p, def);
@@ -897,7 +958,21 @@ export function viewOpenTarget(target: Extract<NotificationTarget, { kind: 'chat
   return false;
 }
 
-export const onViewStatus = observeContributions((p) => (p.viewStatus ? [{ key: 'viewStatus', source: p.viewStatus }] : []));
+let viewStatusVersion = 0;
+export const onViewStatus = observeContributions(
+  (p) => (p.viewStatus ? [{ key: 'viewStatus', source: p.viewStatus }] : []),
+  () => {
+    viewStatusVersion++;
+  },
+);
+
+export function getViewStatusVersion(): number {
+  return viewStatusVersion;
+}
+
+export function useViewStatusVersion(): number {
+  return useSyncExternalStore(onViewStatus, getViewStatusVersion);
+}
 
 /** A React hook: what f makes of the plugins' panes' statuses (for the
  * views that aggregate them), made again whenever they may have changed;
@@ -927,9 +1002,21 @@ export function describeView(m: string, view: PluginView) {
   };
 }
 
-export const onViewChange = observeContributions((p) =>
-  Object.entries(p.paneViews ?? {}).map(([kind, source]) => ({ key: 'paneViews.' + kind, source: paneSource(source) })),
+let viewChangeVersion = 0;
+export const onViewChange = observeContributions(
+  (p) => Object.entries(p.paneViews ?? {}).map(([kind, source]) => ({ key: 'paneViews.' + kind, source: paneSource(source) })),
+  () => {
+    viewChangeVersion++;
+  },
 );
+
+export function getViewChangeVersion(): number {
+  return viewChangeVersion;
+}
+
+export function useViewChangeVersion(): number {
+  return useSyncExternalStore(onViewChange, getViewChangeVersion);
+}
 
 /** A React hook: what f makes of plugins' panes' titles, icons, paths and
  * directories (describeView, PaneViewDef.iconFor, and what is made of them:
@@ -949,10 +1036,14 @@ export function describedView(m: string, view: PluginView): string {
   return `${d.title}\n${d.aboutTitle ?? ''}\n${d.path ?? ''}\n${d.directory ?? ''}\n${d.preview}`;
 }
 
+function describeViewFor(m: string, view: PluginView, _sig: string): ReturnType<typeof describeView> {
+  return describeView(m, view);
+}
+
 /** A React hook: describeView of a plugin's pane, kept current (useViewsOf). */
 export function useDescribeView(m: string, view: PluginView): ReturnType<typeof describeView> {
-  useViewsOf(() => describedView(m, view));
-  return describeView(m, view);
+  const sig = useViewsOf(() => describedView(m, view));
+  return describeViewFor(m, view, sig);
 }
 
 let indicatorVersion = 0;
@@ -975,14 +1066,50 @@ export function workspaceIndicators(m: string, ws: string): WorkspaceIndicator[]
   return out;
 }
 
-/** Reactive hook returning workspace indicators contributed by active plugins
- * for `(m, ws)`, automatically clearing indicators when a plugin is disabled
- * or suspended. */
-export function useWorkspaceIndicators(m: string, ws: string): WorkspaceIndicator[] {
-  const v = useSyncExternalStore(onWorkspaceIndicatorChange, () => indicatorVersion);
-  return useMemo(() => workspaceIndicators(m, ws), [v, m, ws]);
+const EMPTY_INDICATORS: WorkspaceIndicator[] = [];
+const MAX_INDICATOR_CACHE = 512;
+const indicatorSnapshots = new Map<string, { v: number; list: readonly PluginDef[]; value: WorkspaceIndicator[] }>();
+
+function sameIndicators(a: readonly WorkspaceIndicator[], b: readonly WorkspaceIndicator[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].label !== b[i].label || a[i].icon !== b[i].icon || a[i].tone !== b[i].tone) return false;
+  }
+  return true;
 }
 
-if (import.meta.env.MODE === 'test') globalThis.registerRendererReset('catalog', () => definePlugins([]));
+function subscribeWorkspaceIndicators(fn: () => void): () => void {
+  const off = onWorkspaceIndicatorChange(fn);
+  return () => {
+    off();
+    if (onWorkspaceIndicatorChange.resources().listeners === 0) indicatorSnapshots.clear();
+  };
+}
+
+function workspaceIndicatorsSnapshot(m: string, ws: string): WorkspaceIndicator[] {
+  const list = allPlugins();
+  const key = `${m}\0${ws}`;
+  const active = onWorkspaceIndicatorChange.resources().listeners > 0;
+  const cached = indicatorSnapshots.get(key);
+  if (active && cached && cached.v === indicatorVersion && cached.list === list) return cached.value;
+  const next = workspaceIndicators(m, ws);
+  const stable = next.length === 0 ? EMPTY_INDICATORS : cached && sameIndicators(cached.value, next) ? cached.value : next;
+  if (indicatorSnapshots.size >= MAX_INDICATOR_CACHE && !cached) indicatorSnapshots.clear();
+  indicatorSnapshots.set(key, { v: indicatorVersion, list, value: stable });
+  return stable;
+}
+
+/** Reactive hook returning workspace indicators contributed by active plugins
+ * for `(m, ws)`, automatically clearing indicators when a plugin is disabled
+ * or suspended, without re-rendering unrelated workspaces. */
+export function useWorkspaceIndicators(m: string, ws: string): WorkspaceIndicator[] {
+  return useSyncExternalStore(subscribeWorkspaceIndicators, () => workspaceIndicatorsSnapshot(m, ws));
+}
+
+if (import.meta.env.MODE === 'test')
+  globalThis.registerRendererReset('catalog', () => {
+    indicatorSnapshots.clear();
+    definePlugins([]);
+  });
 
 installDocumentLookup((m, view) => paneView(view.plugin, view.kind, m).def?.doc?.(m, view));

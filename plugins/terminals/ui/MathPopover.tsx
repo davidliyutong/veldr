@@ -7,7 +7,7 @@
 // closes when the pointer leaves it (the terminal then forgets the
 // formula). Its Escape is its own only while the keyboard is in it, so the
 // terminal keeps its Escape.
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { t } from '@host/i18n';
 import { CopyButton } from '@workspace/ui/CopyButton';
 import { HoverCard, type HoverCardHandle } from '@workspace/ui/HoverCard';
@@ -49,7 +49,9 @@ export function MathPopover({ math, cw, ch, host, onClosed }: Props) {
   }, [math, cw, ch, host]);
   const box = shown?.box;
   const boxRef = useRef(box);
-  boxRef.current = box;
+  useLayoutEffect(() => {
+    boxRef.current = box;
+  }, [box]);
   const ready = !!shown;
 
   useEffect(() => {

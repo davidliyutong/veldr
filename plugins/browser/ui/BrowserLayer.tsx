@@ -45,26 +45,21 @@ import { WebAppsService } from '@host/contracts';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand } from './view';
 import './browser.css';
 
-type Layouts = ReturnType<typeof useTerms.getState>['machines'];
-let viewsOf: { machines?: Layouts; list: string } = { list: '' };
+type Layouts = ReturnType<typeof useTerms.getState>['layouts'];
+let viewsOf: { layouts?: Layouts; list: string } = { list: '' };
 
 /** The browser views of every layout read, as machine|id, one per line,
  * and the machines whose layout was read, as machine|: worked out again
  * only when a layout changes. */
-function browserViewsOfLayouts(s: { machines: Layouts }): string {
-  const changed =
-    !viewsOf.machines ||
-    Object.keys(s.machines).length !== Object.keys(viewsOf.machines).length ||
-    Object.entries(s.machines).some(([m, mt]) => viewsOf.machines![m]?.layout !== mt.layout);
-  if (changed) {
+function browserViewsOfLayouts(s: { layouts: Layouts }): string {
+  if (s.layouts !== viewsOf.layouts) {
     const out: string[] = [];
-    for (const [m, mt] of Object.entries(s.machines)) {
-      if (!mt.layout) continue;
+    for (const [m, layout] of Object.entries(s.layouts)) {
+      if (!layout) continue;
       out.push(`${m}|`);
-      for (const ws of mt.layout.workspaces)
-        for (const v of L.pluginViews(ws, BROWSER_PLUGIN, BROWSER_VIEW)) out.push(frameKey(m, v.view.id));
+      for (const ws of layout.workspaces) for (const v of L.pluginViews(ws, BROWSER_PLUGIN, BROWSER_VIEW)) out.push(frameKey(m, v.view.id));
     }
-    viewsOf = { machines: s.machines, list: out.sort().join('\n') };
+    viewsOf = { layouts: s.layouts, list: out.sort().join('\n') };
   }
   return viewsOf.list;
 }

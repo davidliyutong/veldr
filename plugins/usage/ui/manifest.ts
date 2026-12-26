@@ -9,7 +9,7 @@ export const usageManifest = {
   description: 'usage.description',
   icon: Gauge,
   settings: { section: 'usage', hasLayout: true },
-  panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, command: 'view.panel.usage' }],
+  panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, command: 'view.panel.usage', keepMounted: true }],
   statusWidgets: [
     { id: 'usage.session', title: 'usage.session.title', priority: 25 },
     { id: 'usage', title: 'usage.title', setting: 'usage.statusBar', priority: 30 },

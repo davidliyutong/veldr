@@ -153,8 +153,50 @@ export const usePrefs = create<PrefState>(() => ({
   },
 }));
 
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  return a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
+}
+
+function sameTermColors(a: TermColors, b: TermColors): boolean {
+  return (
+    a === b ||
+    (a.foreground === b.foreground &&
+      a.background === b.background &&
+      a.cursor === b.cursor &&
+      a.selection === b.selection &&
+      sameStringArray(a.palette, b.palette))
+  );
+}
+
+function reconcilePrefs(prev: Prefs, next: Prefs): Prefs {
+  const dark = sameTermColors(prev.colors.dark, next.colors.dark) ? prev.colors.dark : next.colors.dark;
+  const light = sameTermColors(prev.colors.light, next.colors.light) ? prev.colors.light : next.colors.light;
+  const nextColors = dark === prev.colors.dark && light === prev.colors.light ? prev.colors : { dark, light };
+  const muted =
+    Array.isArray(prev.notifySoundMuted) &&
+    Array.isArray(next.notifySoundMuted) &&
+    sameStringArray(prev.notifySoundMuted, next.notifySoundMuted)
+      ? prev.notifySoundMuted
+      : next.notifySoundMuted;
+  let changed = nextColors !== prev.colors || muted !== prev.notifySoundMuted;
+  if (!changed) {
+    for (const field of Object.keys(prefKeys) as PrefKey[]) {
+      if (field === 'notifySoundMuted') continue;
+      if (!Object.is(prev[field], next[field])) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (!changed) return prev;
+  return { ...next, notifySoundMuted: muted, colors: nextColors };
+}
+
 useSettings.subscribe((s, prev) => {
-  if (s.values !== prev.values) usePrefs.setState({ prefs: readPrefs() });
+  if (s.values === prev.values) return;
+  const cur = usePrefs.getState().prefs;
+  const next = reconcilePrefs(cur, readPrefs());
+  if (next !== cur) usePrefs.setState({ prefs: next });
 });
 
 export function getPrefs(): Prefs {

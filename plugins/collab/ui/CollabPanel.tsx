@@ -610,7 +610,7 @@ function WorkspacesTab({
   const finishEdit = () => setEdit((current) => (current === edit ? undefined : current));
   const [selection, setSelection] = useState<SelectionStore['value']>({ selection: [] });
   const mode = useSelectionMode();
-  const layouts = useTerms((s) => s.machines);
+  const layouts = useTerms((s) => s.layouts);
   // What the popover is anchored to: the button that opened it while it is
   // there (the empty state's), else the header's New, else the panel.
   const opener = edit?.kind === 'configure' ? edit.from : null;
@@ -646,11 +646,10 @@ function WorkspacesTab({
     run(() => setWorkspaceToggles(n, w, patch));
 
   /** The workspace as the sidebar has it, once this page read its layout. */
-  const inLayout = (ws: CollabWorkspace, snapshots = layouts) =>
-    snapshots[ws.nodeId]?.layout?.workspaces.find((w) => w.id === ws.workspaceId);
+  const inLayout = (ws: CollabWorkspace, snapshots = layouts) => snapshots[ws.nodeId]?.workspaces.find((w) => w.id === ws.workspaceId);
   const beginRename = (ws: CollabWorkspace) => {
     // A row can belong to a machine other than the one currently shown.
-    const workspace = inLayout(ws, useTerms.getState().machines);
+    const workspace = inLayout(ws, useTerms.getState().layouts);
     if (!workspace) return;
     const save = actions.captureWorkspaceRename(ws.nodeId, ws.workspaceId);
     if (save)
@@ -981,7 +980,7 @@ function ConfigureWorkspace({
     scope: nodeId ?? '',
     restore: restoreOptionalString,
   });
-  const layout = useTerms((s) => (nodeId ? s.machines[nodeId]?.layout : undefined));
+  const layout = useTerms((s) => (nodeId ? s.layouts[nodeId] : undefined));
   const choices = useMemo(
     () => (nodeId ? workspaceItems(nodeId, layout, workspaces, sessions) : []),
     [nodeId, layout, workspaces, sessions],
@@ -1157,7 +1156,7 @@ function AgentsTab({ onWorkspaces }: { onWorkspaces(): void }) {
   const tree = useMemo(() => agentTree(sessions), [sessions]);
   const { names, byId } = useSessionIndex(sessions);
   // Followed, so that a workspace this page reads later becomes a link.
-  useTerms((s) => s.machines);
+  const layouts = useTerms((s) => s.layouts);
 
   useTabHeader({ selection: sessions.length === 0 ? undefined : mode });
 
@@ -1272,7 +1271,7 @@ function AgentsTab({ onWorkspaces }: { onWorkspaces(): void }) {
       {
         label: t('collab.agents.showWorkspace'),
         icon: <FolderCog />,
-        disabled: !hasWorkspace(s.nodeId, s.workspaceId),
+        disabled: !hasWorkspace(s.nodeId, s.workspaceId, layouts),
         run: () => showWorkspace(s.nodeId, s.workspaceId),
       },
       ...folderEntries(s.nodeId, s.workspaceId, s.cwd),
@@ -1435,7 +1434,7 @@ function AgentsTab({ onWorkspaces }: { onWorkspaces(): void }) {
                 <ItemSub ellipsis hint={`${where} · ${s.cwd}`}>
                   {machine}/
                   <Link
-                    onShow={hasWorkspace(s.nodeId, s.workspaceId) ? () => showWorkspace(s.nodeId, s.workspaceId) : undefined}
+                    onShow={hasWorkspace(s.nodeId, s.workspaceId, layouts) ? () => showWorkspace(s.nodeId, s.workspaceId) : undefined}
                     title={t('collab.workspaces.show')}
                     data-link="workspace"
                   >
@@ -1545,12 +1544,17 @@ function activitySubject(e: CollabActivity, names: ReadonlyMap<string, string>):
 
 /** What shows a tool call's subject: the agent's chat, the terminal's pane,
  * the file in the editor; undefined where nothing shows it. */
-function subjectShow(e: CollabActivity, byId: ReadonlyMap<string, CollabSession>, filesOn: boolean): (() => void) | undefined {
+function subjectShow(
+  e: CollabActivity,
+  byId: ReadonlyMap<string, CollabSession>,
+  filesOn: boolean,
+  layouts?: Readonly<Record<string, Layout | undefined>>,
+): (() => void) | undefined {
   if (e.agent) {
     const s = byId.get(e.agent);
     return s && shownChat(s) ? () => void showAgent(s) : undefined;
   }
-  if (e.terminal) return hasPane(e.nodeId, e.terminal) ? () => actions.focusPane(e.nodeId, e.terminal!) : undefined;
+  if (e.terminal) return hasPane(e.nodeId, e.terminal, layouts) ? () => actions.focusPane(e.nodeId, e.terminal!) : undefined;
   if (e.path && filesOn) {
     const path = fileOf(e.path, byId.get(e.sessionId)?.cwd);
     return () => void openFile(e.nodeId, path);
@@ -1575,7 +1579,7 @@ function ActivityTab() {
   const [clearedAt, setClearedAt] = usePersistentState('collab.activity.clearedAt', 0);
   const { names, byId } = useSessionIndex(sessions);
   // Followed, so that a terminal this page places later becomes a link.
-  useTerms((s) => s.machines);
+  const layouts = useTerms((s) => s.layouts);
   const mine = useMemo(() => activity.filter((e) => !agent || e.sessionId === agent || e.agent === agent), [activity, agent]);
   const shown = useMemo(
     () =>
@@ -1623,7 +1627,7 @@ function ActivityTab() {
   };
   const menuOf = (e: CollabActivity): MenuEntry[] => {
     const caller = byId.get(e.sessionId);
-    const showSubject = subjectShow(e, byId, filesOn);
+    const showSubject = subjectShow(e, byId, filesOn, layouts);
     return [
       {
         label: t('collab.activity.showCaller', { name: names.get(e.sessionId) ?? e.sessionId }),

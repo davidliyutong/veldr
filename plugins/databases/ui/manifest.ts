@@ -17,6 +17,7 @@ export const databasesManifest = {
       icon: Database,
       title: (_m, v) => databaseViewTitle(v),
       path: (_m, v) => sqlitePathOf(v),
+      keepMounted: () => 'document' as const,
     },
   },
   commands: {

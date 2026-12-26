@@ -7,7 +7,7 @@ import { useHubPlugins } from '../core/hubPlugins';
 import { useSettings } from '../core/settings';
 import type { PluginDef } from './api';
 import { DisposableStore, pluginHost, safeInvoke, subscribeSuspendedPlugins } from './platform';
-import { activePlugins, catalogReady, usePluginList } from './catalog';
+import { activePlugins, allPlugins, catalogReady, pluginEnabled, usePluginList } from './catalog';
 
 type Contribution = {
   key: string;
@@ -45,6 +45,12 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
   // A nested update can request another pass, but cannot publish a
   // partially updated set of listeners.
   let pass: { rescan: boolean; changed: boolean } | undefined;
+  let lastEnableKey = '';
+  const enableSnapshot = (values = useSettings.getState().values) => {
+    let key = '';
+    for (const p of allPlugins()) key += pluginEnabled(p, values) ? '1' : '0';
+    return key;
+  };
 
   function changed() {
     if (pass) {
@@ -66,6 +72,7 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
     try {
       do {
         current.rescan = false;
+        lastEnableKey = enableSnapshot();
         const wanted = new Map<string, Omit<Slot, 'resources'>>();
         if (listeners.size)
           for (const p of activePlugins()) {
@@ -139,7 +146,11 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
       store.addFn(usePluginList.subscribe(() => sync(true)));
       store.addFn(
         useSettings.subscribe((next, prev) => {
-          if (next.values !== prev.values) sync();
+          if (next.values === prev.values) return;
+          const nextKey = enableSnapshot(next.values);
+          if (nextKey === lastEnableKey) return;
+          lastEnableKey = nextKey;
+          sync();
         }),
       );
       store.addFn(useHubPlugins.subscribe(() => sync()));
