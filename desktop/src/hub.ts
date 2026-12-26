@@ -18,6 +18,7 @@ import { muxParent } from '../../backend/hosts/desktop/mux';
 import {
   bridgeRequest,
   channelClient,
+  isPort,
   pipePort,
   refuseChannel,
   type ChannelClient,
@@ -206,7 +207,7 @@ export function stdioChild(proc: ChildProcess, portOf: (end: unknown) => Port): 
       if (m.t === 'stop') stopping = true;
       if (m.t === 'request' || m.t === 'channel') {
         const vport = mux!.send(m, true)!;
-        if (transfer[0]) pipePort(portOf(transfer[0]), vport);
+        if (transfer[0]) pipePort(isPort(transfer[0]) ? transfer[0] : portOf(transfer[0]), vport);
         else vport.close();
         return;
       }
@@ -511,17 +512,29 @@ export class HubHost {
   /** Hands the hub one end of a channel (the other is a frame's): once it
    * serves, or the end is told the channel failed. */
   async connect(head: ChannelHead, end: unknown): Promise<void> {
+    const asPort = () => (isPort(end) ? end : this.o.spawner.port(end));
     let child: HubChild;
     try {
       child = await this.serving(head.url);
     } catch {
-      refuseChannel(this.o.spawner.port(end), 'the hub is not running');
+      refuseChannel(asPort(), 'the hub is not running');
+      return;
+    }
+    if (child.openChannel && isPort(end)) {
+      let vport: Port | undefined;
+      try {
+        vport = child.openChannel(head);
+        pipePort(end, vport);
+      } catch {
+        vport?.close();
+        refuseChannel(end, 'the hub is not running');
+      }
       return;
     }
     try {
       child.postMessage({ t: 'channel', head }, [end]);
     } catch {
-      refuseChannel(this.o.spawner.port(end), 'the hub is not running');
+      refuseChannel(asPort(), 'the hub is not running');
     }
   }
 

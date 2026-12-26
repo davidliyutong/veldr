@@ -1,7 +1,7 @@
 // Session permissions, remote hub protocol routing, web-contents navigation guards,
 // and renderer MessagePort channel dispatch for the desktop main process.
 import { app, ipcMain, MessageChannelMain, session, shell, systemPreferences, type Session } from 'electron';
-import { electronPort, refuseChannel, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
+import { batchedElectronPort, electronPort, isPort, refuseChannel, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
 import { channels } from '../bridge';
 import { channelHead, isChannelId } from '../hub';
 import { parseRemoteHubOrigin, remoteHubOrigin, remoteHubPartition } from '../origin';
@@ -46,7 +46,7 @@ export function ensureRemoteHubRouter(state: MainState, hubId: string): RemoteWi
       hubId,
       localHub: state.hub,
       remote: state.remoteHubs,
-      portOf: (end) => electronPort(end as ElectronPort),
+      portOf: (end) => (isPort(end) ? end : batchedElectronPort(end as ElectronPort)),
     });
     state.remoteRouters.set(hubId, router);
   }
@@ -124,7 +124,7 @@ export function registerOpenChannelIpc(state: MainState): void {
     const { port1, port2 } = new MessageChannelMain();
     const appHead = !code && channelHead(frame.origin, path, protocols);
     if (appHead && state.hub) {
-      void state.hub.connect(appHead, port1);
+      void state.hub.connect(appHead, batchedElectronPort(port1));
     } else {
       const remoteParsed = !code && parseRemoteHubOrigin(frame.origin);
       if (remoteParsed) {
@@ -133,15 +133,15 @@ export function registerOpenChannelIpc(state: MainState): void {
         // The window already owns its session. An IPC message cannot create
         // a partition, and a stale catalog need not retire a live router.
         const router = state.remoteRouters.get(remoteParsed.hubId);
-        if (remoteHead && router) void router.connectChannel(remoteHead, port1);
+        if (remoteHead && router) void router.connectChannel(remoteHead, batchedElectronPort(port1));
         else refuseChannel(electronPort(port1), 'refused');
       } else {
         const codeResolved = code && state.vscodeHost?.resolveChannelHead(frame.origin, path, protocols);
         if (codeResolved && codeResolved.hubId === DEFAULT_LOCAL_HUB_ID && state.hub) {
-          void state.hub.connect(codeResolved.head, port1);
+          void state.hub.connect(codeResolved.head, batchedElectronPort(port1));
         } else if (codeResolved) {
           const router = state.remoteRouters.get(codeResolved.hubId);
-          if (router) void router.dispatchBackendChannel(codeResolved.head, port1);
+          if (router) void router.dispatchBackendChannel(codeResolved.head, batchedElectronPort(port1));
           else refuseChannel(electronPort(port1), 'refused');
         } else {
           refuseChannel(electronPort(port1), 'refused');

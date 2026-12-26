@@ -2,6 +2,8 @@
 
 export {
   CONTRACT_LIMITS,
+  decodeViewPlace,
+  type DecodeResult,
   type EndpointKind,
   type EndpointSpec,
   type HostMode,

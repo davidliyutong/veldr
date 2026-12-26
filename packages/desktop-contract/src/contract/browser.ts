@@ -8,6 +8,7 @@ import {
   voidSchema,
   viewIdSchema,
   viewPlaceSchema,
+  decodeViewPlace,
   profileIdSchema,
   HEX64_RE,
   intRangeSchema,
@@ -188,6 +189,7 @@ export const BROWSER_CORE_ENDPOINTS = {
     windows: ALL_WINDOWS,
     modes: ALL_MODES,
     params: viewPlaceSchema,
+    decode: decodeViewPlace,
   },
   'browser.navigate': {
     name: 'browser.navigate',

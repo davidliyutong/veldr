@@ -21,10 +21,20 @@ export interface Port {
   pause?(): void;
   /** Optional receive-side backpressure resume (resumes underlying stream credit). */
   resume?(): void;
+  /** Optional raw-frame listener (avoids UTF-8/JSON decoding on pass-through pipes). */
+  listenRaw?(onFrame: (aux: number, data: Uint8Array) => void, closed: () => void): void;
+  /** Optional raw-frame writer (accepts pre-encoded L1 aux + bytes). */
+  postRaw?(aux: number, data: Uint8Array): void;
   /** Optional underlying hublink stream kind (selects bulk windowing when upload/download). */
   readonly streamKind?: string;
   /** Optional peer cancel/close reason for error diagnostics. */
   readonly closeReason?: string;
+}
+
+/** A port that supports raw hublink L1 `(aux, bytes)` framing without UTF-8/JSON transcoding. */
+export interface RawPort extends Port {
+  listenRaw(onFrame: (aux: number, data: Uint8Array) => void, closed: () => void): void;
+  postRaw(aux: number, data: Uint8Array): void;
 }
 
 /** A DATA frame's kind on a bridged hublink stream: a JSON control object

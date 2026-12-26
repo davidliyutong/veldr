@@ -11,7 +11,7 @@ import { HUB_PAIR_ENDPOINTS } from './hubPairing';
 import { HUB_CORE_ENDPOINTS } from './hubs';
 import { NOTIFICATION_ENDPOINTS } from './notifications';
 import type * as z from 'zod/mini';
-import type { EndpointSpec, HostMode, HostPlatform, HostWindow } from './schema';
+import type { DecodeResult, EndpointSpec, HostMode, HostPlatform, HostWindow } from './schema';
 import { VSCODE_ENDPOINTS } from './vscode';
 import { WINDOW_ENDPOINTS } from './window';
 
@@ -80,7 +80,8 @@ function decode<T>(schema: z.ZodMiniType, raw: unknown) {
     : ({ ok: false, reason: result.error.issues[0]?.code ?? 'invalid' } as const);
 }
 
-export function decodeSpecParams<E extends EndpointSpec<unknown, unknown>>(ep: E, raw: unknown) {
+export function decodeSpecParams<E extends EndpointSpec<unknown, unknown>>(ep: E, raw: unknown): DecodeResult<SpecParams<E>> {
+  if (ep.decode) return ep.decode(raw) as DecodeResult<SpecParams<E>>;
   return decode<SpecParams<E>>(ep.params, raw);
 }
 
@@ -89,8 +90,10 @@ export function decodeSpecResult<E extends EndpointSpec<unknown, unknown>>(ep: E
   return decode<SpecResult<E>>(ep.result, raw);
 }
 
-export function decodeEndpointParams<K extends EndpointName>(name: K, raw: unknown) {
-  return decode<EndpointParams<K>>(HOST_ENDPOINTS[name].params, raw);
+export function decodeEndpointParams<K extends EndpointName>(name: K, raw: unknown): DecodeResult<EndpointParams<K>> {
+  const ep: EndpointSpec<unknown, unknown> = HOST_ENDPOINTS[name];
+  if (ep.decode) return ep.decode(raw) as DecodeResult<EndpointParams<K>>;
+  return decode<EndpointParams<K>>(ep.params, raw);
 }
 
 export function decodeEndpointResult<K extends CallEndpointName>(name: K, raw: unknown) {

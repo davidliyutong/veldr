@@ -1,6 +1,7 @@
 // Each remote window routes UI settings to the built-in hub and backend
 // requests to the selected hub. Both expect the application's own origin.
 import {
+  isPort,
   openHublinkChannel as openBridgeChannel,
   openHublinkChannelPort,
   pipePort,
@@ -146,6 +147,10 @@ export class RemoteWindowRouter {
     return await this.dispatchBackendRequest(req);
   }
 
+  private portOf(end: unknown): Port {
+    return isPort(end) ? end : this.opts.portOf(end);
+  }
+
   /** Routes a WebSocket channel request from this remote Hub's window. */
   async connectChannel(head: ChannelHead, end: unknown): Promise<void> {
     let pathname: string;
@@ -154,12 +159,12 @@ export class RemoteWindowRouter {
       if (url.origin !== this.expectedOrigin) throw new Error('origin');
       pathname = url.pathname;
     } catch {
-      refuseChannel(this.opts.portOf(end), 'bad_request');
+      refuseChannel(this.portOf(end), 'bad_request');
       return;
     }
     const owner = windowPath('GET', pathname, true);
     if (!owner) {
-      refuseChannel(this.opts.portOf(end), 'bad_request');
+      refuseChannel(this.portOf(end), 'bad_request');
       return;
     }
     if (owner === 'ui') {
@@ -219,7 +224,7 @@ export class RemoteWindowRouter {
 
   /** Opens a backend WebSocket channel over the remote Hub's hublink session. */
   async dispatchBackendChannel(head: ChannelHead, end: unknown): Promise<void> {
-    const port = this.opts.portOf(end);
+    const port = this.portOf(end);
     const link = await this.backendConnection();
     if ('status' in link) {
       refuseChannel(port, link.error);

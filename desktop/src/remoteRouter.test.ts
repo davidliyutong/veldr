@@ -10,9 +10,13 @@ import test from 'node:test';
 import {
   HublinkStreamPort,
   MAX_BODY_CHUNK,
+  batchedElectronPort,
   classifyHttpStreamKind,
+  parseChannelHead,
   parseRequestHead,
+  serveHublinkChannel,
   serveHublinkRequest,
+  type ElectronPort,
 } from '../../backend/shared/proto/hublink/bridge';
 import {
   acceptServerSession,
@@ -25,8 +29,8 @@ import {
   type HublinkSession,
   type MuxStream,
 } from '../../backend/shared/proto/hublink/index';
-import { APP_ORIGIN } from './origin';
-import { sendHublinkRequest } from './remoteRouter';
+import { APP_ORIGIN, remoteHubOrigin } from './origin';
+import { RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
 
 async function openSessionPair(
   onServerStream: (stream: MuxStream) => void,
@@ -228,5 +232,55 @@ test('a paired desktop only sends protected saves over a session that negotiated
       client.close('done');
       server.close('done');
     }
+  }
+});
+
+test('RemoteWindowRouter pipes batchedElectronPort channels raw over remote hublink without decoding', async () => {
+  const { client, server } = await openSessionPair((stream) => {
+    const env = JSON.parse(Buffer.from(stream.openPayload).toString('utf8')) as { t: string; head: unknown };
+    const head = parseChannelHead(env.head);
+    assert.ok(head);
+    void serveHublinkChannel(new HublinkStreamPort('server', stream), head, async (_req, upgrade) =>
+      upgrade((ch) => {
+        ch.send('远程你好');
+        return { message: (d) => ch.send(d) };
+      }),
+    );
+  });
+
+  try {
+    const hubId = 'remote-raw';
+    const router = new RemoteWindowRouter({
+      hubId,
+      localHub: {
+        request: async () => new Response('ok'),
+        connect: async () => assert.fail('unexpected local connect'),
+      },
+      remote: {
+        snapshot: () => ({ state: 'connected', session: client }),
+      },
+      portOf: () => assert.fail('pre-wrapped batchedElectronPort should not invoke portOf'),
+    });
+
+    const posted: unknown[] = [];
+    const gotFirst = Promise.withResolvers<void>();
+    const fakeEnd: ElectronPort = {
+      on() {},
+      start() {},
+      close() {},
+      postMessage(msg) {
+        posted.push(msg);
+        gotFirst.resolve();
+      },
+    };
+    const origin = remoteHubOrigin(hubId);
+    await router.connectChannel({ url: `${origin}/ws`, headers: [] }, batchedElectronPort(fakeEnd));
+    await gotFirst.promise;
+    const first = posted[0] as { t?: string; b?: Uint8Array };
+    assert.equal(first?.t, 'raw');
+    assert.ok(first.b instanceof Uint8Array);
+  } finally {
+    client.close('done');
+    server.close('done');
   }
 });

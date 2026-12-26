@@ -18,13 +18,17 @@ export type PortSocketClass = new (url: string | URL, protocols?: string | strin
 export function installPortSocket(replace: boolean): PortSocketClass | undefined {
   /** CHANNEL_PORT of shell.ts. */
   const KEY = 'desktopChannelPort';
-  /** The bridge's ACK_BYTES and ABNORMAL. */
+  /** The bridge's ACK_BYTES, ABNORMAL and AUX_* tags. */
   const ACK_BYTES = 65536;
   const ABNORMAL = 1006;
+  const AUX_JSON = 0;
+  const AUX_TEXT = 1;
+  const AUX_BYTES = 2;
   const CONNECTING = 0;
   const OPEN = 1;
   const CLOSING = 2;
   const CLOSED = 3;
+  const dec = new TextDecoder('utf-8', { ignoreBOM: true });
 
   type Channels = { open(path: string, protocols: string[]): string };
   const g = globalThis as unknown as typeof globalThis & { desktopChannels?: Channels };
@@ -121,6 +125,17 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
       if (this._closing) port.postMessage({ t: 'close', code: this._closing.code, reason: this._closing.reason });
     }
 
+    _control(m: { t?: unknown; code?: unknown; reason?: unknown; protocol?: unknown } | null): void {
+      if (m?.t === 'open' && this.readyState === CONNECTING) {
+        this.readyState = OPEN;
+        this.protocol = typeof m.protocol === 'string' ? m.protocol : '';
+        this._fire(new Event('open'));
+      } else if (m?.t === 'close') {
+        const code = typeof m.code === 'number' ? m.code : 1005;
+        this._ended(code, typeof m.reason === 'string' ? m.reason : '', code !== ABNORMAL);
+      }
+    }
+
     _receive(d: unknown): void {
       if (this.readyState === CLOSED) return;
       if (typeof d === 'string' || d instanceof ArrayBuffer || ArrayBuffer.isView(d)) {
@@ -137,15 +152,63 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
         this._fire(new MessageEvent('message', { data, origin: g.location.origin }));
         return;
       }
-      const m = d as { t?: unknown; code?: unknown; reason?: unknown; protocol?: unknown } | null;
-      if (m?.t === 'open' && this.readyState === CONNECTING) {
-        this.readyState = OPEN;
-        this.protocol = typeof m.protocol === 'string' ? m.protocol : '';
-        this._fire(new Event('open'));
-      } else if (m?.t === 'close') {
-        const code = typeof m.code === 'number' ? m.code : 1005;
-        this._ended(code, typeof m.reason === 'string' ? m.reason : '', code !== ABNORMAL);
+      const m = d as { t?: unknown; b?: unknown; code?: unknown; reason?: unknown; protocol?: unknown } | null;
+      if (m?.t === 'raw') {
+        const raw = m.b;
+        const b =
+          raw instanceof ArrayBuffer
+            ? new Uint8Array(raw)
+            : ArrayBuffer.isView(raw)
+              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+              : null;
+        if (!b) return;
+        const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+        let off = 0;
+        const end = b.byteLength;
+        while (off + 5 <= end) {
+          if (this.readyState === CLOSED) break;
+          const aux = b[off]!;
+          const len = view.getUint32(off + 1, true);
+          off += 5;
+          if (off + len > end) break;
+          if (aux === AUX_TEXT) {
+            const str = dec.decode(b.subarray(off, off + len));
+            off += len;
+            this._unacked += str.length;
+            if (this._unacked >= ACK_BYTES) this._ack();
+            this._fire(new MessageEvent('message', { data: str, origin: g.location.origin }));
+          } else if (aux === AUX_BYTES) {
+            const ab = (b.buffer as ArrayBuffer).slice(b.byteOffset + off, b.byteOffset + off + len);
+            off += len;
+            const data = this.binaryType === 'arraybuffer' ? ab : new Blob([ab]);
+            this._unacked += len;
+            if (this._unacked >= ACK_BYTES) this._ack();
+            this._fire(new MessageEvent('message', { data, origin: g.location.origin }));
+          } else if (aux === AUX_JSON) {
+            let ctrl: { t?: unknown; code?: unknown; reason?: unknown; protocol?: unknown } | null = null;
+            try {
+              ctrl = JSON.parse(dec.decode(b.subarray(off, off + len))) as {
+                t?: unknown;
+                code?: unknown;
+                reason?: unknown;
+                protocol?: unknown;
+              } | null;
+            } catch {
+              ctrl = null;
+            }
+            off += len;
+            this._control(ctrl);
+          } else {
+            off += len;
+          }
+        }
+        if (this.readyState !== CLOSED && this._unacked > 0) {
+          if (this._unacked >= ACK_BYTES) this._ack();
+          else if (this._ackTimer === undefined) this._ackTimer = setTimeout(() => this._ack(), 0);
+        }
+        return;
       }
+      this._control(m);
     }
 
     _ack(): void {
@@ -170,8 +233,10 @@ export function installPortSocket(replace: boolean): PortSocketClass | undefined
       const port = this._port;
       if (this.readyState !== OPEN || !port) return;
       if (typeof data === 'string' || data instanceof ArrayBuffer) port.postMessage(data);
-      else if (ArrayBuffer.isView(data)) port.postMessage(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer);
-      else if (data instanceof Blob) void data.arrayBuffer().then((ab) => this.readyState === OPEN && port.postMessage(ab));
+      else if (ArrayBuffer.isView(data)) {
+        const ab = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer;
+        port.postMessage(ab, [ab]);
+      } else if (data instanceof Blob) void data.arrayBuffer().then((ab) => this.readyState === OPEN && port.postMessage(ab, [ab]));
       else port.postMessage(String(data));
     }
 
