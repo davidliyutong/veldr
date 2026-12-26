@@ -69,35 +69,68 @@ const STAT_CELLS = 100_000;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** A text diff: a file's text before (null: a new file) and after. */
-type TextDiff = { type: 'text'; path?: string; oldText: string | null; newText: string };
+type TextDiff = {
+  type: 'text';
+  path?: string;
+  oldText: string | null;
+  newText: string;
+};
 
 /** A diff of the call, read once: a text diff (v1), a patch, or a v2
  * diff's list of changes without one. */
 export type Change =
   TextDiff | { type: 'patch'; path?: string; patch: Patch } | { type: 'list'; changes: { operation: string; path: string }[] };
 
+/** Parsed diffs cached per immutable ToolDiff object so virtualized remounts
+ * avoid reparsing patch lines or re-creating TextDiff identities. */
+const parsedDiffs = new WeakMap<ToolDiff, Change>();
+
 export function readDiff(d: ToolDiff): Change {
+  const cached = parsedDiffs.get(d);
+  if (cached) return cached;
   const raw = d as unknown as Record<string, unknown>;
   const path = asText(raw.path);
   const patch = isObject(raw.patch) ? asText(raw.patch.text) : undefined;
-  if (patch !== undefined) return { type: 'patch', path, patch: patchLines(patch) };
-  if (isDiffV2(d)) {
+  let change: Change;
+  if (patch !== undefined) change = { type: 'patch', path, patch: patchLines(patch) };
+  else if (isDiffV2(d)) {
     const changes = (d.changes as unknown[]).flatMap((c) => {
       const p = isObject(c) ? asText(c.path) : undefined;
       return p === undefined ? [] : [{ operation: asText((c as Record<string, unknown>).operation) ?? '', path: p }];
     });
-    return { type: 'list', changes };
+    change = { type: 'list', changes };
+  } else {
+    change = {
+      type: 'text',
+      path,
+      oldText: asText(raw.oldText) ?? null,
+      newText: asText(raw.newText) ?? '',
+    };
   }
-  return { type: 'text', path, oldText: asText(raw.oldText) ?? null, newText: asText(raw.newText) ?? '' };
+  parsedDiffs.set(d, change);
+  return change;
 }
 
 /** The lines of text diffs compared, once each. */
 const compared = new WeakMap<TextDiff, LineDiff>();
 
+/** Collapsed +/- line counts cached per TextDiff (null when exceeding STAT_CELLS). */
+const statCache = new WeakMap<TextDiff, { added: number; removed: number } | null>();
+
 function textDiff(c: TextDiff): LineDiff {
   let d = compared.get(c);
   if (!d) compared.set(c, (d = lineDiff(c.oldText, c.newText)));
   return d;
+}
+
+function textDiffStat(c: TextDiff): { added: number; removed: number } | undefined {
+  const full = compared.get(c);
+  if (full) return full;
+  const cached = statCache.get(c);
+  if (cached !== undefined) return cached ?? undefined;
+  const stat = diffStat(c.oldText, c.newText, STAT_CELLS);
+  statCache.set(c, stat ?? null);
+  return stat;
 }
 
 export const isDiff = (c: ToolCallContent): c is ToolDiff => c.type === 'diff';
@@ -120,7 +153,7 @@ function counts(changes: readonly Change[], open: boolean): { added: number; rem
   let any = false;
   for (const c of changes) {
     if (c.type === 'text') {
-      const s = open ? textDiff(c) : (compared.get(c) ?? diffStat(c.oldText, c.newText, STAT_CELLS));
+      const s = open ? textDiff(c) : textDiffStat(c);
       if (!s) return undefined;
       added += s.added;
       removed += s.removed;
@@ -517,7 +550,7 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
   const status = item.status ?? 'pending';
   const changes = useMemo(() => item.content.filter(isDiff).map(readDiff), [item.content]);
   const stat = useMemo(() => counts(changes, open), [changes, open]);
-  const results = item.content.filter((c) => c.type !== 'diff');
+  const results = useMemo(() => item.content.filter((c) => c.type !== 'diff'), [item.content]);
   const command = kind === 'execute' ? commandOf(item.rawInput) : undefined;
   const code = kind === 'execute' ? exitCodeOf(item) : undefined;
   const stopped = kind === 'execute' && interrupted(item);
@@ -536,7 +569,10 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
     if (title) label = title;
     if (subject === title) subject = undefined;
   } else if (!subject && !item.locations.length && title && title !== kindLabel) subject = title;
-  const paths: { path: string; line?: number | null }[] = item.locations.length ? item.locations : changedPaths(changes);
+  const paths: { path: string; line?: number | null }[] = useMemo(
+    () => (item.locations.length ? item.locations : changedPaths(changes)),
+    [item.locations, changes],
+  );
   const shownPaths = paths.slice(0, 3);
 
   // What opens below it.

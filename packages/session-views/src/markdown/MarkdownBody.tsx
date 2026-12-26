@@ -224,7 +224,11 @@ const MathView = memo(function MathView({
   srcLineEnd?: number;
 }) {
   const syncHtml = cachedMath(tex, display);
-  const [asyncResult, setAsyncResult] = useState<{ tex: string; display: boolean; html: string } | null>(null);
+  const [asyncResult, setAsyncResult] = useState<{
+    tex: string;
+    display: boolean;
+    html: string;
+  } | null>(null);
   useEffect(() => {
     if (syncHtml !== undefined) return;
     let live = true;
@@ -251,7 +255,9 @@ const MathView = memo(function MathView({
   );
 });
 
-type NodeWithPos = { position?: { start?: { offset?: number }; end?: { offset?: number } } };
+type NodeWithPos = {
+  position?: { start?: { offset?: number }; end?: { offset?: number } };
+};
 
 /** The Markdown source a node was made of, if the parser said where. */
 function sourceOf(source: string, node: unknown): string | undefined {
@@ -474,7 +480,10 @@ function makeProse<T extends ProseTag>(Tag: T) {
   };
 }
 
-function readSrcLines(rest: Record<string, unknown>): { srcLine?: number; srcLineEnd?: number } {
+function readSrcLines(rest: Record<string, unknown>): {
+  srcLine?: number;
+  srcLineEnd?: number;
+} {
   const rawStart = rest['data-src-line'];
   const rawEnd = rest['data-src-line-end'];
   const srcLine = typeof rawStart === 'number' && Number.isInteger(rawStart) && rawStart >= 1 ? rawStart : undefined;
@@ -894,6 +903,29 @@ function rehypeNormalizeFileAnchors() {
 
 const MAX_PARSE_CACHE = 256;
 const MAX_PARSE_CACHE_TEXT = 200_000;
+/** Hard byte ceiling for the parsed Markdown React-tree LRU cache. */
+export const PARSE_CACHE_MAX_BYTES = 12 << 20;
+
+function estimateParseEntryBytes(value: NonNullable<ReactNode>, key: string): number {
+  let bytes = key.length * 8 + 128;
+  const stack: unknown[] = [value];
+  let visited = 0;
+  while (stack.length > 0 && visited < 512) {
+    const cur = stack.pop();
+    visited++;
+    if (typeof cur === 'string') {
+      bytes += cur.length * 2;
+    } else if (Array.isArray(cur)) {
+      bytes += 48 + cur.length * 8;
+      for (let i = cur.length - 1; i >= 0 && stack.length < 512; i--) stack.push(cur[i]);
+    } else if (isValidElement(cur)) {
+      bytes += 160;
+      const props = cur.props as { children?: unknown } | undefined;
+      if (props?.children !== undefined) stack.push(props.children);
+    }
+  }
+  return Math.max(1, bytes);
+}
 
 /** The renderer made of react-markdown and its remark/rehype plugins (GFM,
  * maths, and strict HTML parsing + sanitization). */
@@ -907,7 +939,11 @@ export function markdownBody(
     rehypePlugins.length > 0
       ? [...rehypePlugins.slice(0, -1), rehypeNormalizeFileAnchors, rehypePlugins[rehypePlugins.length - 1]]
       : rehypePlugins;
-  const parseCache = new LRUCache<string, NonNullable<ReactNode>>({ max: MAX_PARSE_CACHE });
+  const parseCache = new LRUCache<string, NonNullable<ReactNode>>({
+    max: MAX_PARSE_CACHE,
+    maxSize: PARSE_CACHE_MAX_BYTES,
+    sizeCalculation: estimateParseEntryBytes,
+  });
   const sourceLinePluginCache = new LRUCache<number, NonNullable<Options['rehypePlugins']>>({ max: 64 });
   const rehypePluginsFor = (useSourceLines: boolean, lineOffset: number): NonNullable<Options['rehypePlugins']> => {
     if (!useSourceLines) return effectiveRehypePlugins;

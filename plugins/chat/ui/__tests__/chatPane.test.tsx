@@ -36,7 +36,7 @@ import * as L from '@host/layout';
 import { FakeHub, readyMachine, settle } from '@test/hub';
 import { FakeChatHub } from './chatFake';
 import { stubPlugin, withPlugins, withoutService } from '@test/plugins';
-import { CollabLinkService, serviceRegistry } from '../../../../renderer/src/plugin-host/platform';
+import { CollabLinkService, GitRepoService, serviceRegistry } from '../../../../renderer/src/plugin-host/platform';
 import { inPanel, mockActionWidths } from '@test/panel';
 import { key, tooltipText } from '@workspace/ui/testing';
 import { pathRef } from '@workspace/ui/objects';
@@ -118,7 +118,7 @@ function captureDownloads() {
   return saved;
 }
 
-withPlugins([chatPlugin, stubPlugin('pricing')]);
+withPlugins([chatPlugin, stubPlugin('pricing'), stubPlugin('git')]);
 
 beforeEach(async () => {
   setLocale('en');
@@ -1291,6 +1291,84 @@ describe('the Chats panel', () => {
     expect(q('.empty-note button[data-action="new-chat"]')!.textContent).toBe(t('chat.new'));
     await act(async () => useStore.getState().setMachines([{ ...box, status: 'connecting' }]));
     expect(ui.host.textContent).toContain(t('chat.panel.offline'));
+  });
+  it('detaches window pointer listeners and git branch watchers while hidden and re-attaches when shown', async () => {
+    let repoWatchers = 0;
+    let branchWatchers = 0;
+    const reg = serviceRegistry.provide(GitRepoService, {
+      getReposOf: () => ({ roots: ['/home/u/proj'] }),
+      watchReposOf: () => {
+        repoWatchers++;
+        return () => {
+          repoWatchers--;
+        };
+      },
+      getRepoBranch: () => 'main',
+      watchRepoBranch: () => {
+        branchWatchers++;
+        return () => {
+          branchWatchers--;
+        };
+      },
+      openDiff: () => {},
+      readDiff: async () => ({
+        left: { exists: false, text: '', size: 0 },
+        right: { exists: false, text: '', size: 0 },
+      }),
+    });
+    onTestFinished(() => reg.dispose());
+    const origAdd = window.addEventListener.bind(window);
+    const origRemove = window.removeEventListener.bind(window);
+    const activePointerTypes = new Map<string, number>();
+    const bump = (type: string, delta: number) => activePointerTypes.set(type, (activePointerTypes.get(type) ?? 0) + delta);
+    vi.spyOn(window, 'addEventListener').mockImplementation((type, listener, opts) => {
+      if (type === 'pointerup' || type === 'pointercancel' || type === 'mouseup') bump(type, 1);
+      return origAdd(type, listener, opts);
+    });
+    vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener, opts) => {
+      if (type === 'pointerup' || type === 'pointercancel' || type === 'mouseup') bump(type, -1);
+      return origRemove(type, listener, opts);
+    });
+
+    chats.chat(A, {
+      kind: 'claude',
+      title: 'Hidden',
+      cwd: '/home/u/proj',
+      state: 'idle',
+    });
+    const v = view(A);
+    const key = L.viewKey(v.id);
+    const drawPane = async (shown: boolean) => {
+      await ui.renderAsync(
+        <div className="pane focused">
+          <PluginPane m="m" pane={key} view={v} focused shown={shown} />
+        </div>,
+      );
+      await tick();
+    };
+
+    await drawPane(true);
+    expect(activePointerTypes.get('pointerup')).toBeGreaterThanOrEqual(1);
+    expect(activePointerTypes.get('pointercancel')).toBeGreaterThanOrEqual(1);
+    expect(activePointerTypes.get('mouseup')).toBeGreaterThanOrEqual(1);
+    expect(repoWatchers).toBe(1);
+    expect(branchWatchers).toBe(1);
+
+    // Hide pane: ChatPane's 3 window listeners, useVirtualSelection's listeners, and git watchers all detach!
+    await drawPane(false);
+    expect(activePointerTypes.get('pointerup') ?? 0).toBe(0);
+    expect(activePointerTypes.get('pointercancel') ?? 0).toBe(0);
+    expect(activePointerTypes.get('mouseup') ?? 0).toBe(0);
+    expect(repoWatchers).toBe(0);
+    expect(branchWatchers).toBe(0);
+
+    // Show again: listeners and git branch watchers cleanly re-attach.
+    await drawPane(true);
+    expect(activePointerTypes.get('pointerup')).toBeGreaterThanOrEqual(1);
+    expect(activePointerTypes.get('pointercancel')).toBeGreaterThanOrEqual(1);
+    expect(activePointerTypes.get('mouseup')).toBeGreaterThanOrEqual(1);
+    expect(repoWatchers).toBe(1);
+    expect(branchWatchers).toBe(1);
   });
 });
 

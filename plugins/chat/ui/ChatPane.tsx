@@ -41,16 +41,19 @@ export { stateLabel, useChatKind };
 
 const openGitPanel = () => showPanel('git');
 
-function useChatGitBranch(m: string, cwd: string | undefined): string | undefined {
-  const git = useService(m && cwd ? GitRepoService : undefined);
+const NOOP_UNSUB = () => {};
+
+function useChatGitBranch(m: string, cwd: string | undefined, shown: boolean): string | undefined {
+  const activeCwd = shown ? cwd : undefined;
+  const git = useService(m && activeCwd ? GitRepoService : undefined);
   const root = useSyncExternalStore(
-    useCallback((update) => (git && cwd ? git.watchReposOf(m, cwd, update) : () => {}), [git, m, cwd]),
-    () => (git && cwd ? git.getReposOf(m, cwd).roots?.[0] : undefined),
+    useCallback((update) => (git && activeCwd ? git.watchReposOf(m, activeCwd, update) : NOOP_UNSUB), [git, m, activeCwd]),
+    () => (git && activeCwd ? git.getReposOf(m, activeCwd).roots?.[0] : undefined),
     () => undefined,
   );
 
   return useSyncExternalStore(
-    useCallback((update) => (git && root ? git.watchRepoBranch(m, root, update) : () => {}), [git, m, root]),
+    useCallback((update) => (git && root ? git.watchRepoBranch(m, root, update) : NOOP_UNSUB), [git, m, root]),
     () => (git && root ? git.getRepoBranch(m, root) : undefined),
     () => undefined,
   );
@@ -95,6 +98,10 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const transcriptPointer = useRef(false);
 
   useEffect(() => {
+    if (!shown) {
+      transcriptPointer.current = false;
+      return;
+    }
     const clear = () => {
       if (!transcriptPointer.current) return;
       queueMicrotask(() => {
@@ -105,14 +112,15 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     window.addEventListener('pointercancel', clear, true);
     window.addEventListener('mouseup', clear, true);
     return () => {
+      transcriptPointer.current = false;
       window.removeEventListener('pointerup', clear, true);
       window.removeEventListener('pointercancel', clear, true);
       window.removeEventListener('mouseup', clear, true);
     };
-  }, []);
+  }, [shown, window]);
   const gitEnabled = usePluginOn(GitRepoService.pluginId, m);
   const pricingEnabled = usePluginOn('pricing');
-  const branch = useChatGitBranch(m, gitEnabled ? cwd : undefined);
+  const branch = useChatGitBranch(m, gitEnabled ? cwd : undefined, shown);
   const state = live?.state ?? st?.state;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');
   const failed = !gone && live?.link === 'failed' ? live.linkError : undefined;

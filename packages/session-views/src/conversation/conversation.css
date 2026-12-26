@@ -1168,8 +1168,9 @@ button.conv-stop > .lucide {
   cursor: default;
   filter: none;
 }
-/* Markdown still arriving: keep compact block rhythm matching settled output. */
-.conv-stream > .markdown + .markdown {
+/* Markdown still arriving (and zero-unmount settled streams): keep compact block rhythm matching settled output. */
+.conv-stream > .markdown + .markdown,
+.md-settled-compact > .markdown + .markdown {
   margin-top: 0.75em;
 }
 

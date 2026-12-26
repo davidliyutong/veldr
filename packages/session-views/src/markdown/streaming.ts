@@ -152,63 +152,154 @@ function detailsDelta(line: string): number {
   return opens - closes;
 }
 
-/** The text's blocks: its parts between blank lines, keeping fenced code
- * blocks, display formulas between lines of `$$`, multi-line HTML comments
- * and `<details>` blocks whole. */
-export function streamBlocks(md: string): string[] {
-  const out: string[] = [];
-  let cur: string[] = [];
+/** Reference link or GFM footnote definition (`[id]: url` / `[^1]: note`)
+ * that can resolve against content in another block. */
+const CROSS_BLOCK_DEF = /^[ ]{0,3}\[[^\]]+\]:/;
+const SETEXT_UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*\r?$/;
+const INDENTED_CONTINUATION = /^[ \t]+\S/;
+const LIST_MARKER = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/;
+
+function firstLine(block: string): string {
+  const nl = block.indexOf('\n');
+  return nl < 0 ? block : block.slice(0, nl);
+}
+
+/** Incremental block-splitting state for streaming Markdown: holds settled
+ * prefix blocks by reference so append-only updates scan only `md.slice(tailStart)`. */
+export interface StreamBlocksState {
+  readonly text: string;
+  readonly blocks: readonly string[];
+  readonly settledCount: number;
+  readonly tailStart: number;
+  readonly hasCrossBlock: boolean;
+}
+
+/** Incrementally splits Markdown into top-level blocks at blank lines outside
+ * fenced code, display formulas (`$$`), multi-line HTML comments and `<details>`
+ * blocks. When `prev` is given and `md` appends to `prev.text`, scans only
+ * `md.slice(prev.tailStart)`, preserves exact `string` references for
+ * `prev.blocks.slice(0, prev.settledCount)`, holds back the last block and any
+ * block preceding a trailing setext underline (`---`/`===`) or list
+ * continuation, and tracks cross-block reference-link / footnote definitions. */
+export function streamBlocksIncremental(md: string, prev?: StreamBlocksState): StreamBlocksState {
+  if (prev && md === prev.text) return prev;
+  const reuse = Boolean(prev && md.startsWith(prev.text));
+  const prefixCount = reuse ? prev!.settledCount : 0;
+  const scanStart = reuse ? prev!.tailStart : 0;
+  let hasCrossBlock = reuse ? prev!.hasCrossBlock : false;
+
+  const scanned: string[] = [];
+  const starts: number[] = [];
+  let blockStart = -1;
+  let blockEnd = -1;
   let fence: string | undefined;
   let math = false;
   let comment = false;
   let details = 0;
-  for (const line of md.split('\n')) {
+
+  let pos = scanStart;
+  while (true) {
+    const nl = md.indexOf('\n', pos);
+    const lineEnd = nl < 0 ? md.length : nl;
+    const line = md.slice(pos, lineEnd);
+    const lineStart = pos;
+
     if (fence !== undefined) {
-      cur.push(line);
+      if (blockStart < 0) blockStart = lineStart;
+      blockEnd = lineEnd;
       const f = FENCE.exec(line);
       if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !f[2].trim()) fence = undefined;
-      continue;
-    }
-    if (math) {
-      cur.push(line);
+    } else if (math) {
+      if (blockStart < 0) blockStart = lineStart;
+      blockEnd = lineEnd;
       if (line.trim() === '$$') math = false;
-      continue;
-    }
-    if (comment) {
-      cur.push(line);
+    } else if (comment) {
+      if (blockStart < 0) blockStart = lineStart;
+      blockEnd = lineEnd;
       comment = trackComment(line, true);
-      continue;
+    } else {
+      const f = FENCE.exec(line);
+      if (f && !(f[1][0] === '`' && f[2].includes('`'))) {
+        fence = f[1];
+        if (blockStart < 0) blockStart = lineStart;
+        blockEnd = lineEnd;
+      } else if (line.trim() === '$$') {
+        math = true;
+        if (blockStart < 0) blockStart = lineStart;
+        blockEnd = lineEnd;
+      } else {
+        if (!hasCrossBlock && CROSS_BLOCK_DEF.test(line)) hasCrossBlock = true;
+        if (trackComment(line, false)) {
+          comment = true;
+          if (blockStart < 0) blockStart = lineStart;
+          blockEnd = lineEnd;
+        } else {
+          const nextDetails = Math.max(0, details + detailsDelta(line));
+          if (details > 0 || nextDetails > 0) {
+            details = nextDetails;
+            if (blockStart < 0) blockStart = lineStart;
+            blockEnd = lineEnd;
+          } else if (line.trim() === '') {
+            if (blockStart >= 0) {
+              scanned.push(md.slice(blockStart, blockEnd));
+              starts.push(blockStart);
+              blockStart = -1;
+            }
+          } else {
+            if (blockStart < 0) blockStart = lineStart;
+            blockEnd = lineEnd;
+          }
+        }
+      }
     }
-    const f = FENCE.exec(line);
-    if (f && !(f[1][0] === '`' && f[2].includes('`'))) {
-      fence = f[1];
-      cur.push(line);
-      continue;
-    }
-    if (line.trim() === '$$') {
-      math = true;
-      cur.push(line);
-      continue;
-    }
-    const nextComment = trackComment(line, false);
-    if (nextComment) {
-      comment = true;
-      cur.push(line);
-      continue;
-    }
-    const nextDetails = Math.max(0, details + detailsDelta(line));
-    if (details > 0 || nextDetails > 0) {
-      details = nextDetails;
-      cur.push(line);
-      continue;
-    }
-    if (line.trim() === '') {
-      if (cur.length) out.push(cur.join('\n'));
-      cur = [];
-      continue;
-    }
-    cur.push(line);
+
+    if (nl < 0) break;
+    pos = nl + 1;
   }
-  if (cur.length) out.push(cur.join('\n'));
-  return out;
+  if (blockStart >= 0) {
+    scanned.push(md.slice(blockStart, blockEnd));
+    starts.push(blockStart);
+  }
+
+  const blocks: string[] = prefixCount > 0 ? prev!.blocks.slice(0, prefixCount) : [];
+  for (let i = 0; i < scanned.length; i++) blocks.push(scanned[i]);
+
+  if (scanned.length === 0) {
+    return {
+      text: md,
+      blocks,
+      settledCount: prefixCount,
+      tailStart: prefixCount > 0 ? prev!.tailStart : 0,
+      hasCrossBlock,
+    };
+  }
+
+  let newlySettled = scanned.length - 1;
+  if (newlySettled > 0) {
+    const tailFirst = firstLine(scanned[newlySettled]);
+    if (SETEXT_UNDERLINE.test(tailFirst)) {
+      newlySettled--;
+    } else if (INDENTED_CONTINUATION.test(tailFirst)) {
+      while (newlySettled > 0 && INDENTED_CONTINUATION.test(firstLine(scanned[newlySettled]))) {
+        newlySettled--;
+      }
+    } else if (LIST_MARKER.test(tailFirst) && LIST_MARKER.test(firstLine(scanned[newlySettled - 1]))) {
+      newlySettled--;
+    }
+  }
+
+  return {
+    text: md,
+    blocks,
+    settledCount: prefixCount + newlySettled,
+    tailStart: starts[newlySettled],
+    hasCrossBlock,
+  };
+}
+
+/** The text's blocks: its parts between blank lines, keeping fenced code
+ * blocks, display formulas between lines of `$$`, multi-line HTML comments
+ * and `<details>` blocks whole. */
+export function streamBlocks(md: string): string[] {
+  return [...streamBlocksIncremental(md).blocks];
 }

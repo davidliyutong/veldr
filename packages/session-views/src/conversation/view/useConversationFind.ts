@@ -82,6 +82,67 @@ function applyCurrentMarks(marks: readonly HTMLElement[], activeHitItemId: strin
   }
 }
 
+/** Incremental match state across streaming item updates for one compiled query. */
+export interface FindMatchState {
+  readonly re: RegExp;
+  readonly items: readonly Item[];
+  readonly ids: readonly string[];
+  readonly indices: readonly number[];
+}
+
+/** Matches `re` across `items`, reusing cached prefix matches `< changeIdx`
+ * when `prev` has the same compiled query and `itemsChangeIndex(prev.items, items) > 0`.
+ * Returns the exact previous `ids` reference if the matched item list is unchanged. */
+export function matchConversationItems(
+  items: readonly Item[],
+  re: RegExp | undefined,
+  prev: FindMatchState | undefined,
+): FindMatchState | undefined {
+  if (!re) return undefined;
+  if (prev && prev.re === re) {
+    if (prev.items === items) return prev;
+    const changeIdx = itemsChangeIndex(prev.items, items);
+    if (changeIdx > 0) {
+      let keep = prev.indices.length;
+      while (keep > 0 && prev.indices[keep - 1] >= changeIdx) keep--;
+      const tailIds: string[] = [];
+      const tailIndices: number[] = [];
+      for (let i = changeIdx; i < items.length; i++) {
+        re.lastIndex = 0;
+        if (re.test(itemSearchText(items[i]))) {
+          tailIds.push(items[i].id);
+          tailIndices.push(i);
+        }
+      }
+      const prevTailLen = prev.ids.length - keep;
+      let same = prevTailLen === tailIds.length;
+      for (let k = 0; same && k < tailIds.length; k++) {
+        if (prev.ids[keep + k] !== tailIds[k] || prev.indices[keep + k] !== tailIndices[k]) same = false;
+      }
+      if (same) {
+        return { re, items, ids: prev.ids, indices: prev.indices };
+      }
+      const ids = prev.ids.slice(0, keep);
+      const indices = prev.indices.slice(0, keep);
+      for (let k = 0; k < tailIds.length; k++) {
+        ids.push(tailIds[k]);
+        indices.push(tailIndices[k]);
+      }
+      return { re, items, ids, indices };
+    }
+  }
+  const ids: string[] = [];
+  const indices: number[] = [];
+  for (let i = 0; i < items.length; i++) {
+    re.lastIndex = 0;
+    if (re.test(itemSearchText(items[i]))) {
+      ids.push(items[i].id);
+      indices.push(i);
+    }
+  }
+  return { re, items, ids, indices };
+}
+
 export function useConversationFind({
   items,
   rangeStart,
@@ -105,6 +166,7 @@ export function useConversationFind({
   listRef: RefObject<HTMLDivElement | null>;
   jumpToItem: (id: string, atTop?: boolean) => void;
 }) {
+  'use no memo';
   const [finding, setFinding] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [findCase, setFindCase] = useState(false);
@@ -113,19 +175,21 @@ export function useConversationFind({
   const [findIndex, setFindIndex] = useState<number | undefined>(undefined);
 
   const compiledFind = useMemo(
-    () => (finding && findQuery ? compileFindQuery(findQuery, { caseSensitive: findCase, regex: findRegex }) : EMPTY_COMPILED_FIND),
+    () =>
+      finding && findQuery
+        ? compileFindQuery(findQuery, {
+            caseSensitive: findCase,
+            regex: findRegex,
+          })
+        : EMPTY_COMPILED_FIND,
     [finding, findQuery, findCase, findRegex],
   );
 
+  const matchCacheRef = useRef<FindMatchState | undefined>(undefined);
   const matchedItemIds = useMemo(() => {
-    const re = compiledFind.re;
-    if (!re) return EMPTY_FIND_IDS;
-    const ids: string[] = [];
-    for (const it of items) {
-      re.lastIndex = 0;
-      if (re.test(itemSearchText(it))) ids.push(it.id);
-    }
-    return ids;
+    const next = matchConversationItems(items, compiledFind.re, matchCacheRef.current);
+    matchCacheRef.current = next;
+    return next ? next.ids : EMPTY_FIND_IDS;
   }, [compiledFind.re, items]);
 
   const effectiveFindIndex =
@@ -156,7 +220,11 @@ export function useConversationFind({
   const lastTailHighlightAtRef = useRef(0);
   const settledKeyRef = useRef('');
   const prevItemsRef = useRef<readonly Item[]>(items);
-  const latestHighlightRef = useRef<{ re?: RegExp; activeHitItemId?: string; liveTailId?: string }>({});
+  const latestHighlightRef = useRef<{
+    re?: RegExp;
+    activeHitItemId?: string;
+    liveTailId?: string;
+  }>({});
 
   useLayoutEffect(() => {
     latestHighlightRef.current = { re: compiledFind.re, activeHitItemId, liveTailId };

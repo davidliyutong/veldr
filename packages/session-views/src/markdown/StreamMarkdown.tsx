@@ -1,15 +1,19 @@
 // Streaming-friendly wrapper around the unified Markdown component: while
-// `live` is true, splits text into independent blocks (streaming.ts) so each
-// arriving increment re-renders only the trailing block, and fast-paths open
-// fenced code blocks straight to `<CodeBlock>` to skip full remark/rehype
-// parsing on every arriving token; once complete, renders the whole document
-// as one Markdown tree.
+// `live` is true, splits text incrementally into independent blocks
+// (streaming.ts) so each arriving increment re-renders only the trailing block,
+// settled prefix blocks immediately populate/hit parseCache & highlightCache,
+// and open fenced code blocks fast-path straight to `<CodeBlock>`. Once
+// streaming finishes (`live: true -> false`), keeps the exact wrapper and
+// `<StreamBlock>` children mounted (toggling `.md-stream` -> `.md-settled` with
+// zero DOM unmount / Shiki / Mermaid remount) unless the message contains
+// cross-block reference-link or footnote definitions, in which case it
+// transitions to whole-document `<Markdown>` via `startTransition`.
 
-import { memo, useMemo } from 'react';
+import { memo, startTransition, useEffect, useMemo, useRef, useState } from 'react';
 import { CodeBlock } from './CodeBlock';
 import { Markdown, type MarkdownProps } from './Markdown';
 import { sameMarkdownBodyProps } from './MarkdownBody';
-import { parseOpenFencedCode, streamBlocks } from './streaming';
+import { parseOpenFencedCode, streamBlocksIncremental, type StreamBlocksState } from './streaming';
 
 /** `live` (MarkdownProps) also splits the text into memoized blocks, so only
  * the last arriving block re-renders on each increment. */
@@ -34,7 +38,7 @@ const StreamBlock = memo(
             copyable={props.codeCopy ?? true}
             srcLine={useSourceLines ? 1 : undefined}
             srcLineEnd={useSourceLines ? openFence.lineCount : undefined}
-            live
+            live={props.live}
           />
         </div>
       );
@@ -45,13 +49,47 @@ const StreamBlock = memo(
 );
 
 export function StreamMarkdown({ text, live, streamClassName, ...rest }: StreamMarkdownProps) {
-  const blocks = useMemo(() => (live ? streamBlocks(text) : undefined), [text, live]);
-  if (!blocks) return <Markdown text={text} {...rest} />;
-  const cls = streamClassName ? `md-stream ${streamClassName}` : 'md-stream';
+  'use no memo';
+  const isLive = Boolean(live);
+  const wasLiveRef = useRef(isLive);
+  if (isLive) wasLiveRef.current = true;
+  const blocksStateRef = useRef<StreamBlocksState | undefined>(undefined);
+  const [collapseWhole, setCollapseWhole] = useState(false);
+
+  const shouldSplit = isLive || (wasLiveRef.current && !collapseWhole);
+  const state = useMemo(() => {
+    if (!shouldSplit) return undefined;
+    const next = streamBlocksIncremental(text, blocksStateRef.current);
+    blocksStateRef.current = next;
+    return next;
+  }, [shouldSplit, text]);
+
+  useEffect(() => {
+    if (isLive) {
+      if (collapseWhole) setCollapseWhole(false);
+      return;
+    }
+    if (wasLiveRef.current && state?.hasCrossBlock && !collapseWhole) {
+      startTransition(() => {
+        setCollapseWhole(true);
+      });
+    }
+  }, [isLive, state?.hasCrossBlock, collapseWhole]);
+
+  if (!state) return <Markdown text={text} {...rest} />;
+
+  const cls = isLive
+    ? streamClassName
+      ? `md-stream ${streamClassName}`
+      : 'md-stream'
+    : streamClassName
+      ? 'md-settled md-settled-compact'
+      : 'md-settled';
+  const lastIdx = state.blocks.length - 1;
   return (
-    <div className={cls} data-live>
-      {blocks.map((b, i) => (
-        <StreamBlock key={i} text={b} live {...rest} />
+    <div className={cls} data-live={isLive ? '' : undefined}>
+      {state.blocks.map((b, i) => (
+        <StreamBlock key={i} text={b} live={isLive && i === lastIdx} {...rest} />
       ))}
     </div>
   );

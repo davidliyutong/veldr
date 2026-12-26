@@ -14,10 +14,10 @@
   font: inherit;
   color: var(--ds-color-muted);
 }
-:not(.md-stream) > .markdown > :first-child {
+:not(.md-stream, .md-settled) > .markdown > :first-child {
   margin-top: 0;
 }
-:not(.md-stream) > .markdown > :last-child {
+:not(.md-stream, .md-settled) > .markdown > :last-child {
   margin-bottom: 0;
 }
 .markdown h1,
@@ -557,32 +557,39 @@
 .markdown.markdown-compact .md-math-display {
   padding: 2px 0;
 }
-:not(.md-stream) > .markdown > :first-child,
-:not(.md-stream) > .markdown.markdown-compact > :first-child {
+:not(.md-stream, .md-settled) > .markdown > :first-child,
+:not(.md-stream, .md-settled) > .markdown.markdown-compact > :first-child {
   margin-top: 0;
 }
-:not(.md-stream) > .markdown > :last-child,
-:not(.md-stream) > .markdown.markdown-compact > :last-child {
+:not(.md-stream, .md-settled) > .markdown > :last-child,
+:not(.md-stream, .md-settled) > .markdown.markdown-compact > :last-child {
   margin-bottom: 0;
 }
-/* Streaming renders one .markdown wrapper per top-level block. Making each
-   wrapper display: block lets standard CSS margin collapsing produce identical
-   inter-block and heading spacing to the settled single-.markdown tree without
-   expensive :has() + ~ sibling combinators. */
-.md-stream {
+/* Streaming (and zero-unmount settled streams) render one .markdown wrapper per
+   top-level block. Making each wrapper display: block lets standard CSS margin
+   collapsing produce identical inter-block and heading spacing to a single
+   .markdown tree without expensive :has() + ~ sibling combinators. */
+.md-stream,
+.md-settled {
   display: flow-root;
 }
-.md-stream > .markdown {
+.md-stream > .markdown,
+.md-settled > .markdown {
   display: block;
 }
-.md-stream > .markdown:empty {
+.md-stream > .markdown:empty,
+.md-settled > .markdown:empty {
   display: none;
 }
 .md-stream > .markdown:nth-child(1 of :not(:empty)) > :first-child,
-.md-stream > .markdown.markdown-compact:nth-child(1 of :not(:empty)) > :first-child {
+.md-stream > .markdown.markdown-compact:nth-child(1 of :not(:empty)) > :first-child,
+.md-settled > .markdown:nth-child(1 of :not(:empty)) > :first-child,
+.md-settled > .markdown.markdown-compact:nth-child(1 of :not(:empty)) > :first-child {
   margin-top: 0;
 }
 .md-stream > .markdown:nth-last-child(1 of :not(:empty)) > :last-child,
-.md-stream > .markdown.markdown-compact:nth-last-child(1 of :not(:empty)) > :last-child {
+.md-stream > .markdown.markdown-compact:nth-last-child(1 of :not(:empty)) > :last-child,
+.md-settled > .markdown:nth-last-child(1 of :not(:empty)) > :last-child,
+.md-settled > .markdown.markdown-compact:nth-last-child(1 of :not(:empty)) > :last-child {
   margin-bottom: 0;
 }

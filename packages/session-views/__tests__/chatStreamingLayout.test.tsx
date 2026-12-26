@@ -29,9 +29,15 @@ import { buildVirtualLayout, estimateItemHeight, updateTailVirtualLayout } from 
 import { loadMarkdownPackages } from '@workspace/session-views/markdown/packages';
 import { Markdown } from '@workspace/session-views/markdown/Markdown';
 import { StreamMarkdown } from '@workspace/session-views/markdown/StreamMarkdown';
-import { parseOpenFencedCode } from '@workspace/session-views/markdown/streaming';
+import { parseOpenFencedCode, streamBlocks, streamBlocksIncremental } from '@workspace/session-views/markdown/streaming';
+import { highlightCached, highlightIncrementalSync, lookupStreamingHandoff } from '@workspace/session-views/highlight/highlighter';
 import { useVirtualLayoutCache } from '../src/conversation/view/useItemHeightObserver';
-import { FIND_STREAM_THROTTLE_MS, itemSearchText, useConversationFind } from '../src/conversation/view/useConversationFind';
+import {
+  FIND_STREAM_THROTTLE_MS,
+  itemSearchText,
+  matchConversationItems,
+  useConversationFind,
+} from '../src/conversation/view/useConversationFind';
 
 const ui = withTestRoot();
 const txt = (text: string) => ({ type: 'text' as const, text });
@@ -531,5 +537,249 @@ describe('StreamMarkdown open fenced code block fast-path', () => {
     await act(async () => ui.draw(createElement(StreamMarkdown, { text: full, live: false, variant: 'compact' })));
     expect(ui.host.querySelector('.md-stream')).toBeNull();
     expect(ui.host.querySelector('.md-code pre')?.textContent).toBe('const a = 1;\nconst b = 2;');
+  });
+});
+
+describe('streamBlocksIncremental & StreamMarkdown zero-unmount completion', () => {
+  it('scans incrementally from tailStart, preserves settled string refs, holds back setext/list continuations, and detects cross-block defs', () => {
+    const s1 = streamBlocksIncremental('First para\n\nSecond');
+    expect(s1.blocks).toEqual(['First para', 'Second']);
+    expect(s1.settledCount).toBe(1);
+    expect(s1.tailStart).toBe('First para\n\n'.length);
+    expect(s1.hasCrossBlock).toBe(false);
+
+    // Appending preserves the exact string reference of settled block 0.
+    const s2 = streamBlocksIncremental('First para\n\nSecond para\n\nThird', s1);
+    expect(s2.blocks).toEqual(['First para', 'Second para', 'Third']);
+    expect(s2.blocks[0]).toBe(s1.blocks[0]);
+    expect(s2.settledCount).toBe(2);
+    expect(s2.tailStart).toBe('First para\n\nSecond para\n\n'.length);
+    expect(s2.hasCrossBlock).toBe(false);
+
+    // Identical text returns the exact same state object.
+    expect(streamBlocksIncremental(s2.text, s2)).toBe(s2);
+
+    // Trailing setext underline holds back the preceding block too.
+    const setext = streamBlocksIncremental('Intro\n\nHeading\n\n---');
+    expect(setext.blocks).toEqual(['Intro', 'Heading', '---']);
+    expect(setext.settledCount).toBe(1);
+    expect(setext.tailStart).toBe('Intro\n\n'.length);
+
+    // Trailing indented list continuation holds back the list item block.
+    const listCont = streamBlocksIncremental('Intro\n\n- item 1\n\n  continuation');
+    expect(listCont.blocks).toEqual(['Intro', '- item 1', '  continuation']);
+    expect(listCont.settledCount).toBe(1);
+    expect(listCont.tailStart).toBe('Intro\n\n'.length);
+
+    // Trailing sibling list item holds back the preceding list item block.
+    const listSib = streamBlocksIncremental('Intro\n\n- item 1\n\n- item 2');
+    expect(listSib.blocks).toEqual(['Intro', '- item 1', '- item 2']);
+    expect(listSib.settledCount).toBe(1);
+
+    // Cross-block reference-link & footnote definitions set hasCrossBlock = true,
+    // while lines inside fenced code blocks do NOT false-trigger.
+    const refLink = streamBlocksIncremental('See [docs][1].\n\n[1]: https://example.com');
+    expect(refLink.hasCrossBlock).toBe(true);
+    const footnote = streamBlocksIncremental('Note[^a].\n\n[^a]: Footnote body');
+    expect(footnote.hasCrossBlock).toBe(true);
+    const inFence = streamBlocksIncremental('Code:\n\n```\n[1]: not-a-ref\n```\n\nDone');
+    expect(inFence.hasCrossBlock).toBe(false);
+
+    // Non-prefix edit falls back to a clean full scan and matches streamBlocks().
+    const edited = streamBlocksIncremental('Replaced\n\nBody', refLink);
+    expect(edited.blocks).toEqual(streamBlocks('Replaced\n\nBody'));
+    expect(edited.hasCrossBlock).toBe(false);
+
+    // Parity with streamBlocks across fences, math, HTML comments, and <details>.
+    const complex = [
+      'Para 1',
+      '',
+      '```ts',
+      'const a = 1;',
+      '',
+      'const b = 2;',
+      '```',
+      '',
+      '$$',
+      'x = 1',
+      '',
+      'y = 2',
+      '$$',
+      '',
+      '<!--',
+      'hidden',
+      '',
+      'comment',
+      '-->',
+      '',
+      '<details>',
+      '<summary>More</summary>',
+      '',
+      'Inner',
+      '</details>',
+      '',
+      'Final',
+    ].join('\n');
+    let inc = streamBlocksIncremental('');
+    for (let i = 1; i <= complex.length; i += 17) {
+      inc = streamBlocksIncremental(complex.slice(0, i), inc);
+      expect(inc.blocks).toEqual(streamBlocks(complex.slice(0, i)));
+    }
+    inc = streamBlocksIncremental(complex, inc);
+    expect(inc.blocks).toEqual(streamBlocks(complex));
+  });
+
+  it('keeps wrapper and block DOM nodes mounted on live -> false without cross-block defs, and collapses via startTransition when hasCrossBlock is true', async () => {
+    await loadMarkdownPackages();
+
+    // 1. Cold historical mount renders <Markdown> directly (no .md-stream / .md-settled wrapper).
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: 'Cold para 1\n\nCold para 2',
+          live: false,
+          variant: 'compact',
+        }),
+      ),
+    );
+    expect(ui.host.querySelector('.md-stream')).toBeNull();
+    expect(ui.host.querySelector('.md-settled')).toBeNull();
+    expect(ui.host.querySelectorAll('.markdown')).toHaveLength(1);
+    await ui.unmount();
+
+    // 2. Normal streamed message settles in place with ZERO DOM unmount.
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: 'Block zero\n\nBlock one',
+          live: true,
+          variant: 'compact',
+          streamClassName: 'conv-stream',
+        }),
+      ),
+    );
+    const liveWrap = ui.host.querySelector<HTMLElement>('.md-stream.conv-stream')!;
+    expect(liveWrap).not.toBeNull();
+    expect(liveWrap.hasAttribute('data-live')).toBe(true);
+    const block0Node = liveWrap.children[0];
+    const block1Node = liveWrap.children[1];
+
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: 'Block zero\n\nBlock one final',
+          live: false,
+          variant: 'compact',
+          streamClassName: 'conv-stream',
+        }),
+      ),
+    );
+    expect(ui.host.querySelector('.md-stream')).toBeNull();
+    expect(ui.host.querySelector('.conv-stream')).toBeNull();
+    const settledWrap = ui.host.querySelector<HTMLElement>('.md-settled.md-settled-compact')!;
+    expect(settledWrap).toBe(liveWrap);
+    expect(settledWrap.hasAttribute('data-live')).toBe(false);
+    expect(settledWrap.children[0]).toBe(block0Node);
+    expect(settledWrap.children[1]).toBe(block1Node);
+    await ui.unmount();
+
+    // 3. Cross-block reference-link definition transitions to whole <Markdown> via startTransition,
+    //    resolving the link and preserving Shiki highlighting across the handoff.
+    const refMd = 'See [docs][ref].\n\n```ts\nconst answer = 42;\n```\n\n[ref]: https://example.com/docs';
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: refMd,
+          live: true,
+          variant: 'compact',
+          streamClassName: 'conv-stream',
+        }),
+      ),
+    );
+    // Warm Shiki tokenizer if not loaded yet.
+    for (
+      let i = 0;
+      i < 10 &&
+      !highlightIncrementalSync('const answer = 42;', 'typescript', undefined, {
+        cache: false,
+      });
+      i++
+    ) {
+      await act(async () => void (await Promise.resolve()));
+    }
+    expect(ui.host.querySelector('a[href="https://example.com/docs"]')).toBeNull();
+
+    await act(async () =>
+      ui.draw(
+        createElement(StreamMarkdown, {
+          text: refMd,
+          live: false,
+          variant: 'compact',
+          streamClassName: 'conv-stream',
+        }),
+      ),
+    );
+    await vi.waitFor(() => expect(ui.host.querySelector('a[href="https://example.com/docs"]')).not.toBeNull());
+    expect(ui.host.querySelector('.md-stream')).toBeNull();
+    expect(ui.host.querySelector('.md-settled')).toBeNull();
+    expect(highlightCached('const answer = 42;', 'typescript') ?? lookupStreamingHandoff('const answer = 42;', 'typescript')).toBeDefined();
+  });
+});
+
+describe('incremental useConversationFind matching', () => {
+  it('re-matches only items >= changeIdx and returns the exact previous ids reference when matches do not change', () => {
+    let conv = reduceAll(emptyConversation(), [
+      { seq: 1, t: 'user', content: [txt('alpha needle')] },
+      { seq: 2, t: 'user', content: [txt('beta other')] },
+      { seq: 3, t: 'turn', state: 'start' },
+      {
+        t: 'update',
+        live: true,
+        item: 'a1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: txt('gamma needle'),
+        },
+      },
+    ]);
+
+    const re = /needle/gi;
+    const state0 = matchConversationItems(conv.items, re, undefined)!;
+    expect(state0.ids).toEqual(['message:user:1', 'message:agent:item:a1']);
+
+    // Spy on re.test to confirm ONLY the changed tail item (index 2) is tested.
+    const testSpy = vi.spyOn(re, 'test');
+
+    // Tail chunk still contains 'needle': only 1 test call and EXACT same ids array reference!
+    conv = reduce(conv, {
+      t: 'update',
+      live: true,
+      item: 'a1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: txt(' more text'),
+      },
+    });
+    const state1 = matchConversationItems(conv.items, re, state0)!;
+    expect(testSpy).toHaveBeenCalledTimes(1);
+    expect(state1.ids).toBe(state0.ids);
+
+    // Appending a non-matching item: only 1 test call and EXACT same ids array reference!
+    testSpy.mockClear();
+    conv = reduce(conv, { seq: 4, t: 'user', content: [txt('delta plain')] });
+    const state2 = matchConversationItems(conv.items, re, state1)!;
+    expect(testSpy).toHaveBeenCalledTimes(1);
+    expect(state2.ids).toBe(state0.ids);
+
+    // Appending a matching item updates ids without re-testing prefix items.
+    testSpy.mockClear();
+    conv = reduce(conv, {
+      seq: 5,
+      t: 'user',
+      content: [txt('epsilon needle')],
+    });
+    const state3 = matchConversationItems(conv.items, re, state2)!;
+    expect(testSpy).toHaveBeenCalledTimes(1);
+    expect(state3.ids).toEqual(['message:user:1', 'message:agent:item:a1', 'message:user:5']);
   });
 });
