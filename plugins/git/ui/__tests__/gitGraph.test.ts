@@ -4,7 +4,7 @@
 // parents off the page running out of the last row.
 
 import { describe, expect, it } from 'vitest';
-import { layoutGraph, type GraphCommit } from '../graph';
+import { layoutGraph, layoutGraphIncremental, type GraphCommit, type GraphState } from '../graph';
 import { graphRows, hiddenStashes, matches, UNCOMMITTED } from '../GraphPane';
 import { badgesOf } from '../shared';
 import type { Commit, StatusFile } from '../api';
@@ -88,6 +88,62 @@ describe('layoutGraph', () => {
     const tips = Array.from({ length: 10 }, (_, i) => c(`t${i}`, 'base'));
     const g = layoutGraph([...tips, c('base')], 4);
     expect(g.rows.slice(0, 10).map((r) => r.color)).toEqual([0, 1, 2, 3, 0, 1, 2, 3, 0, 1]);
+  });
+});
+
+describe('layoutGraphIncremental', () => {
+  it('matches layoutGraph with exact parity across multi-page incremental appends (merges, octopus, parallel branches, colors)', () => {
+    const fullCommits: GraphCommit[] = [
+      c('m1', 'a3', 'f2', 'g1'), // octopus merge opening 2 lanes
+      c('g1', 'a2'),
+      c('f2', 'f1'),
+      c('a3', 'a2'),
+      c('t1', 'b2'), // parallel branch tip
+      c('t2', 'b2'),
+      c('f1', 'a2'),
+      c('a2', 'a1', 'b2'), // joins lane waiting for b2
+      c('b2', 'b1'),
+      c('a1', 'root'),
+      c('b1', 'root'),
+      c('root', 'offpage_parent'),
+    ];
+
+    for (const colors of [8, 4]) {
+      const expected = layoutGraph(fullCommits, colors);
+      let state: GraphState | undefined;
+      for (const pageEnd of [3, 6, 9, fullCommits.length]) {
+        const slice = fullCommits.slice(0, pageEnd);
+        state = layoutGraphIncremental(slice, state, colors);
+        expect(state.graph).toEqual(layoutGraph(slice, colors));
+      }
+      expect(state!.graph).toEqual(expected);
+      expect(state!.commits).toEqual(fullCommits);
+
+      // Re-invoking with identical content reuses the graph reference; identical array ref reuses exact state.
+      const again = layoutGraphIncremental(fullCommits, state, colors);
+      expect(again.graph).toBe(state!.graph);
+      expect(layoutGraphIncremental(fullCommits, again, colors)).toBe(again);
+    }
+  });
+
+  it('recomputes cleanly from scratch when prefix diverges or palette size changes', () => {
+    const page1 = [c('c3', 'c2'), c('c2', 'c1')];
+    const s1 = layoutGraphIncremental(page1, undefined, 8);
+
+    // Prepended new commit breaks prefix -> falls back to full layout matching layoutGraph.
+    const prepended = [c('c4', 'c3'), ...page1];
+    const sPrepended = layoutGraphIncremental(prepended, s1, 8);
+    expect(sPrepended.graph).toEqual(layoutGraph(prepended, 8));
+
+    // Mid-list insertion (e.g. stash spliced in) breaks prefix -> matches layoutGraph.
+    const spliced = [c('c3', 'c2'), c('stash', 'c1'), c('c2', 'c1')];
+    const sSpliced = layoutGraphIncremental(spliced, s1, 8);
+    expect(sSpliced.graph).toEqual(layoutGraph(spliced, 8));
+
+    // Different palette size resets cleanly -> matches layoutGraph with new color count.
+    const extended = [...page1, c('c1')];
+    const sColors = layoutGraphIncremental(extended, s1, 4);
+    expect(sColors.graph).toEqual(layoutGraph(extended, 4));
   });
 });
 

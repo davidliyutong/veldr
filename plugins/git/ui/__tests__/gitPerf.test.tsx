@@ -39,6 +39,7 @@ vi.mock('@workspace/ui', async (orig) => {
   };
 });
 
+import { PanelShownContext } from '@workspace/ui';
 import { withPlugins, withService } from '@test/plugins';
 import { readyMachine } from '@test/hub';
 import { useStore } from '../../../../renderer/src/state/store';
@@ -47,6 +48,7 @@ import { fileDecorationsApi } from '../../../files/ui/decorations';
 import { fileOpenerApi } from '../../../files/ui/opener';
 import { fileExplorerApi } from '../../../files/ui/ops';
 import { gitPlugin } from '..';
+import { GitPanel } from '../GitPanel';
 import { History } from '../History';
 import { panelMemory } from '../memory';
 import { repoKey, useGit } from '../state';
@@ -205,6 +207,83 @@ describe('GitPanel CommitBox isolation', () => {
         await act(async () => toggle.click());
       }
       await p.cleanup();
+      vi.stubGlobal('ResizeObserver', OrigRO);
+    }
+  });
+
+  it('uses a single section ResizeObserver in ChangesView across multiple sections and disconnects it when hidden', async () => {
+    resetPanel();
+    const observed = new Map<Element, Set<() => void>>();
+    const OrigRO = globalThis.ResizeObserver;
+    class CountingRO {
+      private els = new Set<Element>();
+      private fn: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.fn = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe(el: Element) {
+        this.els.add(el);
+        let set = observed.get(el);
+        if (!set) observed.set(el, (set = new Set()));
+        set.add(this.fn);
+      }
+      unobserve(el: Element) {
+        this.els.delete(el);
+        observed.get(el)?.delete(this.fn);
+      }
+      disconnect() {
+        for (const el of this.els) observed.get(el)?.delete(this.fn);
+        this.els.clear();
+      }
+    }
+    vi.stubGlobal('ResizeObserver', CountingRO);
+    // 4 simultaneous sections: merge, staged, changes, untracked (with separate untracked enabled).
+    const files = [
+      { path: 'conflict.ts', x: 'U', y: 'U', kind: 'unmerged' },
+      { path: 'staged.ts', x: 'M', y: '.', kind: 'changed' },
+      { path: 'work.ts', x: '.', y: 'M', kind: 'changed' },
+      { path: 'new.ts', x: '?', y: '?', kind: 'untracked' },
+    ];
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input, 'http://x');
+      const action = url.pathname.split('/').pop()!;
+      if (action === 'repo')
+        return new Response(
+          JSON.stringify({ root: ROOT, gitDir: ROOT + '/.git', commonDir: ROOT + '/.git', branch: 'main', head: 'h1', remotes: [] }),
+        );
+      if (action === 'status') return new Response(JSON.stringify({ branch: 'main', head: 'h1', ahead: 0, behind: 0, files }));
+      if (action === 'stashes') return new Response(JSON.stringify([]));
+      if (action === 'watch') return new Response(JSON.stringify({ token: 't' }));
+      return new Response('{}');
+    });
+    const s = useStore.getState();
+    s.setMachines([readyMachine('m', { home: ROOT })]);
+    s.selectMachine('m');
+
+    try {
+      await act(async () => {
+        ui.draw(createElement(PanelShownContext.Provider, { value: true }, createElement(GitPanel)));
+      });
+      await flush();
+
+      const groupsEl = ui.host.querySelector<HTMLElement>('.git-groups')!;
+      expect(ui.host.querySelectorAll('.git-rows').length).toBeGreaterThanOrEqual(3);
+      // Exactly 2 observers on .git-groups: 1 from useScrollView + 1 batched section observer in ChangesView
+      // (NOT 1 per ChangeSection!).
+      expect(observed.get(groupsEl)?.size).toBe(2);
+
+      // Hiding the panel disconnects ChangesView's section ResizeObserver (only useScrollView's remains).
+      await act(async () => {
+        ui.draw(createElement(PanelShownContext.Provider, { value: false }, createElement(GitPanel)));
+      });
+      expect(observed.get(groupsEl)?.size).toBe(1);
+
+      // Showing the panel again reconnects the single section ResizeObserver.
+      await act(async () => {
+        ui.draw(createElement(PanelShownContext.Provider, { value: true }, createElement(GitPanel)));
+      });
+      expect(observed.get(groupsEl)?.size).toBe(2);
+    } finally {
       vi.stubGlobal('ResizeObserver', OrigRO);
     }
   });

@@ -13,7 +13,7 @@ import { isHtmlElement, isDomNode, useWindow } from '@workspace/ui/window';
 // says its own part of a header (Select, New, its actions); the panel's
 // part is the same for all.
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -1112,10 +1112,25 @@ function ChangesView({
     untracked: useSectionOpen('git.untracked')[0],
   };
 
-  // Scroll anchoring & focus preservation across status updates (staging,
-  // unstaging, discarding, background polls): when a section above changes
-  // height while scrolled down, adjust scrollTop by the anchor section's shift
-  // before paint so the rows under the user's cursor stay put.
+  // Scroll anchoring, section offset batching & focus preservation across
+  // status/layout updates: one layout pass reads every section's top/height
+  // and `.git-rows` offsetTop, and one ResizeObserver (gated on `panelShown`)
+  // re-measures all offsets on container resize.
+  const [sectionOffsets, setSectionOffsets] = useState<Partial<Record<Group, number>>>({});
+  const readSectionOffsets = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    const next: Partial<Record<Group, number>> = {};
+    for (const g of GROUPS) {
+      const body = el.querySelector<HTMLElement>(`.git-section-${g} .git-rows`);
+      if (body) next[g] = body.offsetTop;
+    }
+    setSectionOffsets((prev) => {
+      for (const g of GROUPS) {
+        if ((prev[g] ?? 0) !== (next[g] ?? 0)) return next;
+      }
+      return prev;
+    });
+  }, []);
   const anchorGroupRef = useRef<Group | undefined>(undefined);
   const restoreFocusRef = useRef(false);
   const prevStatusRef = useRef(status);
@@ -1124,10 +1139,20 @@ function ChangesView({
     const el = list.current;
     if (!el) return;
     const cur: Partial<Record<Group, { top: number; height: number }>> = {};
+    const nextOffsets: Partial<Record<Group, number>> = {};
     for (const g of GROUPS) {
       const sec = el.querySelector<HTMLElement>(`.git-section-${g}`);
-      if (sec) cur[g] = { top: sec.offsetTop, height: sec.offsetHeight };
+      if (!sec) continue;
+      cur[g] = { top: sec.offsetTop, height: sec.offsetHeight };
+      const body = sec.querySelector<HTMLElement>('.git-rows');
+      if (body) nextOffsets[g] = body.offsetTop;
     }
+    setSectionOffsets((prev) => {
+      for (const g of GROUPS) {
+        if ((prev[g] ?? 0) !== (nextOffsets[g] ?? 0)) return nextOffsets;
+      }
+      return prev;
+    });
     if (prevStatusRef.current !== status) {
       prevStatusRef.current = status;
       const prev = prevLayoutRef.current;
@@ -1175,10 +1200,20 @@ function ChangesView({
     open.lastCommit,
     open.changes,
     open.untracked,
+    lists.lastCommit.length,
     rowH,
     view.top,
     view.height,
+    panelShown,
   ]);
+  useEffect(() => {
+    if (!panelShown) return;
+    const el = list.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => readSectionOffsets(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [panelShown, readSectionOffsets]);
 
   const typeahead = useMemo(() => new TypeAhead(), []);
 
@@ -1191,7 +1226,6 @@ function ChangesView({
   const navigable = GROUPS.filter((g) => shown(g) && open[g]).flatMap((g) => rows[g]);
   const byId = new Map(navigable.map((r) => [r.id, r]));
   const selected = new Set(sel.selection);
-  const sectionLayoutKey = `${rowH}\0${status?.truncated ? 1 : 0}\0${GROUPS.map((g) => (shown(g) ? (open[g] ? rows[g].length : 'c') : '-')).join(',')}`;
 
   // Leaving the changes' selection mode leaves nothing checked.
   const wasMode = useRef(mode.on);
@@ -1732,14 +1766,12 @@ function ChangesView({
             <ChangeSection
               key={g}
               group={g}
-              open={open[g]}
-              container={list}
               count={lists[g].length}
               rows={rows[g]}
               actions={groupActions(g)}
               view={scrollView}
               rowH={rowH}
-              layoutKey={sectionLayoutKey}
+              offset={sectionOffsets[g] ?? 0}
               drawRow={drawRow}
             />
           ))
@@ -1761,44 +1793,24 @@ function navRows(rows: readonly ChangeRow[]): NavRow[] {
 }
 
 /** A group of changes: a collapsible section whose rows are drawn only
- * while in view of the list (view: its scroll position and height). */
+ * while in view of the list (view: its scroll position and height, offset:
+ * where its `.git-rows` starts in `.git-groups`, batched by `ChangesView`). */
 function ChangeSection(p: {
   group: Group;
-  open: boolean;
-  container: RefObject<HTMLDivElement | null>;
   count: number;
   rows: ChangeRow[];
   actions?: ReactNode;
   view: { top: number; height: number };
   rowH: number;
-  layoutKey: string;
+  offset: number;
   drawRow(row: ChangeRow, top: number): ReactNode;
 }) {
-  const body = useRef<HTMLDivElement>(null);
-  // Where the rows start in the list, re-measured only when section layout
-  // changes (sections above open/close/resize) rather than on every scroll.
-  const [offset, setOffset] = useState(0);
-  useLayoutEffect(() => {
-    const o = body.current?.offsetTop ?? 0;
-    setOffset((prev) => (prev === o ? prev : o));
-  }, [p.layoutKey]);
-  useEffect(() => {
-    const container = p.container.current ?? body.current?.closest('.git-groups');
-    if (!container || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      if (!body.current) return;
-      const o = body.current.offsetTop;
-      setOffset((prev) => (prev === o ? prev : o));
-    });
-    ro.observe(container);
-    return () => ro.disconnect();
-  }, [p.container, p.open]);
   const n = p.rows.length;
-  const [first, end] = visibleRange(n, p.rowH, p.view.top - offset, p.view.height || n * p.rowH);
+  const [first, end] = visibleRange(n, p.rowH, p.view.top - p.offset, p.view.height || n * p.rowH);
   const last = Math.max(first, end);
   return (
     <Section id={`git.${p.group}`} className={`git-section-${p.group}`} title={t(GROUP_TITLE[p.group])} count={p.count} actions={p.actions}>
-      <div ref={body} className="git-rows" style={{ height: n * p.rowH }}>
+      <div className="git-rows" style={{ height: n * p.rowH }}>
         {p.rows.slice(first, last).map((r, i) => p.drawRow(r, (first + i) * p.rowH))}
       </div>
     </Section>

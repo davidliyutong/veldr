@@ -494,6 +494,7 @@ export function RowsGrid({
   );
   // A column of numbers is aligned to the right, its header too.
   const numeric = useMemo(() => columns.map((c) => (isNumericType(c.type) ? ' num' : '')), [columns]);
+  const colSortMap = useMemo(() => new Map(sort.map((s, i) => [s.column, { dir: s.dir, order: i }])), [sort]);
   const rowsOf = (picked: readonly string[]) => picked.map((id) => rows[Number(id)]).filter((r): r is Record<string, unknown> => !!r);
   const deleteRows = canDelete && onDeleteRows ? onDeleteRows : undefined;
   const sel = useSelection({
@@ -773,7 +774,7 @@ export function RowsGrid({
                   </th>
                 </Tooltip>
                 {columns.map((col, i) => {
-                  const dir = sort.find((s) => s.column === col.name)?.dir;
+                  const dir = colSortMap.get(col.name)?.dir;
                   const SortIcon = dir && SORT_ICONS[dir];
                   return (
                     <th
@@ -809,16 +810,14 @@ export function RowsGrid({
                         ])
                       }
                     >
-                      <Tooltip content={t('databases.sortBy', { column: col.name })} placement="bottom">
-                        <button type="button" className="db-th-btn" onClick={() => onSort(col.name)}>
-                          <span className="db-th-name">
-                            {col.primaryKey && <KeyIcon labelled />}
-                            <span className="ellipsis">{col.name}</span>
-                            {SortIcon && <SortIcon className="db-sort" />}
-                          </span>
-                          <span className="db-th-type ellipsis">{col.type}</span>
-                        </button>
-                      </Tooltip>
+                      <button type="button" className="db-th-btn" data-sort-col={col.name} onClick={() => onSort(col.name)}>
+                        <span className="db-th-name">
+                          {col.primaryKey && <KeyIcon labelled />}
+                          <span className="ellipsis">{col.name}</span>
+                          {SortIcon && <SortIcon className="db-sort" />}
+                        </span>
+                        <span className="db-th-type ellipsis">{col.type}</span>
+                      </button>
                     </th>
                   );
                 })}
@@ -846,6 +845,13 @@ export function RowsGrid({
           selector=".db-cell"
           content={(el) => (isTruncated(el) ? el.textContent : undefined)}
           longPress={false}
+        />
+        {/* One delegated hint for every sortable column header. */}
+        <TooltipTargets
+          container={wrap}
+          selector=".db-th-btn"
+          placement="bottom"
+          content={(el) => (el.dataset.sortCol ? t('databases.sortBy', { column: el.dataset.sortCol }) : undefined)}
         />
       </div>
     </>

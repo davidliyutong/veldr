@@ -8,8 +8,9 @@ import {
   startMachineRename,
   removeMachines,
 } from '../plugin-host/machineSidebar';
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Bell, BellOff, ChevronDown, ChevronRight, Ellipsis, FolderPlus, ServerPlus, Settings, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { RenameField } from './RenameField';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
@@ -180,7 +181,6 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
 
 export const Sidebar = memo(function Sidebar() {
   const order = useStore((s) => s.order);
-  const machines = useStore((s) => s.machines);
   const connected = useStore((s) => s.connected);
   // The local machine while folders from Finder are dragged over the sidebar
   // (desktop app only): dropping them creates workspaces there.
@@ -196,6 +196,7 @@ export const Sidebar = memo(function Sidebar() {
     restored.current = true;
     el.scrollTop = keptScroll();
   }, [order.length]);
+  useEffect(() => syncSidebarTabStop(scroll.current), [order]);
   // A region of F6's (ui/useRegion.ts), entered at the tree's row Tab stops at.
   const region = useRegion(root, {
     label: t('region.sidebar'),
@@ -271,7 +272,9 @@ export const Sidebar = memo(function Sidebar() {
         // menu): New Workspace and Add Machine.
         onContextMenu={(e) => !(e.target as HTMLElement).closest('input, textarea') && openMenu(e, sidebarMenu())}
       >
-        {order.map((id) => machines[id] && <MachineItem key={id} m={machines[id]} />)}
+        {order.map((id) => (
+          <MachineItem key={id} id={id} scroll={scroll} />
+        ))}
         {noMachines && (
           <div className="sidebar-empty" role="none">
             <EmptyState
@@ -565,15 +568,23 @@ const WorkspaceItem = memo(function WorkspaceItem({
   swipePicked: boolean;
 }) {
   const hasPlugin = w.tabs.some((tb) => L.leavesOf(tb.root).some(L.isPluginLeaf));
-  const termAgg = useTerms((s) => workspaceStatus(m.id, w, s.machines[m.id]?.terminals));
-  const viewAgg = useViewStatusOf(() => (hasPlugin ? (workspaceStatus(m.id, w) ?? '') : ''));
-  const agg = hasPlugin ? ((viewAgg || undefined) as typeof termAgg) : termAgg;
   const titleLeaf = w.cwd.trim() ? undefined : (L.soleLeaf(w) ?? L.focusedLeaf(w));
   const titleView = titleLeaf ? leafView(titleLeaf) : undefined;
-  const termName = useTerms(() => (titleView ? '' : workspaceTitle(m.id, w)));
+  const titleTerm = !titleView && titleLeaf && L.isTerminalLeaf(titleLeaf) ? titleLeaf.terminal : undefined;
+  const { termAgg, termName } = useTerms(
+    useShallow((s) => {
+      const mt = s.machines[m.id];
+      return {
+        termAgg: workspaceStatus(m.id, w, mt?.terminals),
+        termName: titleTerm ? workspaceTitle(m.id, w) : '',
+      };
+    }),
+  );
+  const viewAgg = useViewStatusOf(() => (hasPlugin ? (workspaceStatus(m.id, w) ?? '') : ''));
+  const agg = hasPlugin ? ((viewAgg || undefined) as typeof termAgg) : termAgg;
   // Named after a plugin's pane's directory, which follows its plugin's state.
   const viewName = useViewsOf(() => (titleView ? workspaceTitle(m.id, w) : ''));
-  const name = titleView ? viewName : termName;
+  const name = titleView ? viewName : titleTerm ? termName : workspaceTitle(m.id, w);
   const indicators = useWorkspaceIndicators(m.id, w.id);
   const about = [
     name,
@@ -661,7 +672,21 @@ const WorkspaceItem = memo(function WorkspaceItem({
   );
 });
 
-const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
+function syncSidebarTabStop(el: HTMLElement | null) {
+  const selM = useStore.getState().machineId;
+  ensureTabStop(el, selM ? `.ws-item.selected[data-m="${CSS.escape(selM)}"]` : '.ws-item.selected');
+}
+
+const MachineItem = memo(function MachineItem({ id, scroll }: { id: string; scroll: RefObject<HTMLDivElement | null> }) {
+  const m = useStore((s) => s.machines[id]);
+  const present = !!m;
+  useEffect(() => {
+    if (!present) syncSidebarTabStop(scroll.current);
+  }, [present, scroll]);
+  return m ? <MachineItemBody m={m} scroll={scroll} /> : null;
+});
+
+const MachineItemBody = memo(function MachineItemBody({ m, scroll }: { m: MachineState; scroll: RefObject<HTMLDivElement | null> }) {
   // Disabled machines start folded: their body only holds the Enable button
   // (also in the machine's menu). Disabling folds a machine and enabling
   // unfolds it; clicking the header toggles it in between.
@@ -675,12 +700,16 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
     setWasDisabled(disabled);
     setOpen(!disabled);
   }
-  const selM = useStore((s) => s.machineId);
+  const isSelected = useStore((s) => s.machineId === m.id);
   const renaming = useStore((s) => (s.renaming?.kind === 'workspace' && s.renaming.m === m.id ? s.renaming : undefined));
   const renamingMachine = useStore((s) => (s.renaming?.kind === 'machine' && s.renaming.m === m.id ? s.renaming : undefined));
-  const layout = useTerms((s) => s.layouts[m.id]);
-  const backend = useTerms((s) => s.machines[m.id]?.backend);
-  const followed = useTerms(() => terms.isSubscribed(m.id));
+  const { layout, backend, followed } = useTerms(
+    useShallow((s) => ({
+      layout: s.layouts[m.id],
+      backend: s.machines[m.id]?.backend,
+      followed: terms.isSubscribed(m.id),
+    })),
+  );
   const machinePicked = useMulti((s) => !!s.sel && s.sel.kind === 'machine' && selectedIds(MACHINES, s.sel).includes(m.id));
   const pickedKey = useMulti((s) => {
     if (!s.sel || s.sel.kind !== 'workspace') return '';
@@ -695,15 +724,10 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
     const p = s.target === 'workspace' && s.open ? s.ids[s.index] : undefined;
     return p && p.startsWith(`${m.id}\n`) ? p : undefined;
   });
-  const box = useRef<HTMLDivElement>(null);
+  const wsTabStopKey = layout ? `${layout.selected}:${layout.workspaces.map((w) => w.id).join('\0')}` : '';
   // One row of the list is its tab stop: the one the keyboard was on last,
   // else the workspace shown (of the machine shown).
-  useEffect(() =>
-    ensureTabStop(
-      box.current?.closest<HTMLElement>('.sidebar-scroll') ?? null,
-      selM ? `.ws-item.selected[data-m="${CSS.escape(selM)}"]` : '.ws-item.selected',
-    ),
-  );
+  useEffect(() => syncSidebarTabStop(scroll.current), [scroll, m.id, m.status, isSelected, open, followed, wsTabStopKey]);
   const core = m.hc?.kind
     ? t('sidebar.coreLine', {
         core: t(m.hc.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore'),
@@ -711,7 +735,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
       }).trim()
     : '';
   return (
-    <div className="machine" data-machine={m.id} ref={box}>
+    <div className="machine" data-machine={m.id}>
       <div
         className={`machine-head ${machinePicked ? 'multi' : ''}`}
         data-nav={`m:${m.id}`}
@@ -795,7 +819,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
               m={m}
               w={w}
               index={i}
-              selected={selM === m.id && layout.selected === i}
+              selected={isSelected && layout.selected === i}
               editing={renaming?.id === w.id ? renaming : undefined}
               picked={picked.has(w.id)}
               swipePicked={swipePick === workspaceKey(m.id, w.id)}

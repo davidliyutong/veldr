@@ -42,14 +42,45 @@ export interface Graph {
   width: number;
 }
 
-/** Lays out the lanes of commits (see the file's comment). colors is the
- * size of the palette lanes' colors cycle through. */
-export function layoutGraph(commits: GraphCommit[], colors = 8): Graph {
-  const lanes: (string | null)[] = [];
-  const laneColor: number[] = [];
-  let nextColor = 0;
-  let maxWidth = 0;
-  const rows: GraphRow[] = [];
+export interface GraphState {
+  readonly commits: readonly GraphCommit[];
+  readonly lanes: readonly (string | null)[];
+  readonly laneColor: readonly number[];
+  readonly nextColor: number;
+  readonly colors: number;
+  readonly graph: Graph;
+}
+
+function sameCommit(a: GraphCommit, b: GraphCommit): boolean {
+  if (a === b) return true;
+  if (a.hash !== b.hash || a.parents.length !== b.parents.length) return false;
+  for (let i = 0; i < a.parents.length; i++) if (a.parents[i] !== b.parents[i]) return false;
+  return true;
+}
+
+function matchesPrefix(commits: readonly GraphCommit[], prev: GraphState, colors: number): boolean {
+  if (prev.colors !== colors || commits.length < prev.commits.length) return false;
+  for (let i = 0; i < prev.commits.length; i++) {
+    if (!sameCommit(commits[i]!, prev.commits[i]!)) return false;
+  }
+  return true;
+}
+
+/** Incrementally lays out the lanes of commits, resuming from `prev` when
+ * `prev.commits` is an exact prefix of `commits` and palette size matches.
+ * Produces identical output to `layoutGraph(commits, colors)`. */
+export function layoutGraphIncremental(commits: readonly GraphCommit[], prev?: GraphState, colors = 8): GraphState {
+  const reuse = prev !== undefined && matchesPrefix(commits, prev, colors);
+  if (reuse && commits.length === prev.commits.length) {
+    return commits === prev.commits ? prev : { ...prev, commits };
+  }
+
+  const lanes: (string | null)[] = reuse ? [...prev.lanes] : [];
+  const laneColor: number[] = reuse ? [...prev.laneColor] : [];
+  let nextColor = reuse ? prev.nextColor : 0;
+  let maxWidth = reuse ? prev.graph.width : 0;
+  const rows: GraphRow[] = reuse ? [...prev.graph.rows] : [];
+  const start = reuse ? prev.commits.length : 0;
 
   const freeLane = (not = -1) => {
     for (let i = 0; i < lanes.length; i++) if (lanes[i] === null && i !== not) return i;
@@ -61,7 +92,8 @@ export function layoutGraph(commits: GraphCommit[], colors = 8): Graph {
     laneColor[i] = nextColor++ % colors;
   };
 
-  for (const c of commits) {
+  for (let idx = start; idx < commits.length; idx++) {
+    const c = commits[idx]!;
     const up: Segment[] = [];
     const down: Segment[] = [];
     let lane = lanes.indexOf(c.hash);
@@ -110,5 +142,18 @@ export function layoutGraph(commits: GraphCommit[], colors = 8): Graph {
     maxWidth = Math.max(maxWidth, width);
     rows.push({ lane, color, up, down, width });
   }
-  return { rows, width: maxWidth };
+  return {
+    commits,
+    lanes,
+    laneColor,
+    nextColor,
+    colors,
+    graph: { rows, width: maxWidth },
+  };
+}
+
+/** Lays out the lanes of commits (see the file's comment). colors is the
+ * size of the palette lanes' colors cycle through. */
+export function layoutGraph(commits: readonly GraphCommit[], colors = 8): Graph {
+  return layoutGraphIncremental(commits, undefined, colors).graph;
 }

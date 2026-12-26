@@ -16,7 +16,7 @@
 // a row, which the Table's windowing (rows of one height) does not allow.
 
 import { usePersistentState, restoreOptionalString } from '@workspace/ui/persistentState';
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Archive, GitBranch, GitCommitHorizontal, RefreshCw, Search, Tag as TagIcon } from 'lucide-react';
 import { loadPref, savePref, useStore } from '@host/windowState';
 import { useSettings } from '@host/settings';
@@ -29,7 +29,7 @@ import { t } from '@host/i18n';
 import * as L from '@host/layout';
 import type { PaneViewProps } from '@host/contributions';
 import type { Commit, Ref, Stash, StatusFile } from './api';
-import { layoutGraph, type Graph, type GraphCommit, type GraphRow } from './graph';
+import { layoutGraphIncremental, type Graph, type GraphCommit, type GraphRow, type GraphState } from './graph';
 import { GraphCell, LANE_COLORS, laneColor } from './GraphCell';
 import { GRAPH_MAX_BADGES, badgeRef, badgeSummary, menuAnchorOf, refOverflowEntries, splitBadges, useGitLog } from './logModel';
 import { checkoutRemote, copy, discard, deleteBranch, deleteTag, renameBranch, short, stashDrop, stashParams, stashPush } from './ops';
@@ -239,6 +239,21 @@ export function matches(r: Row, q: string): boolean {
   return false;
 }
 
+function useIncrementalGraph(commits: readonly GraphCommit[], scopeKey: string, colors: number): Graph {
+  'use no memo';
+  const prevGraphStateRef = useRef<{ scopeKey: string; state: GraphState } | undefined>(undefined);
+  const prev = prevGraphStateRef.current;
+  const nextState = useMemo(
+    () => layoutGraphIncremental(commits, prev && prev.scopeKey === scopeKey ? prev.state : undefined, colors),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [commits, scopeKey, colors],
+  );
+  useLayoutEffect(() => {
+    prevGraphStateRef.current = { scopeKey, state: nextState };
+  }, [scopeKey, nextState]);
+  return nextState.graph;
+}
+
 export function GraphPane({ m, view, shown = true }: PaneViewProps) {
   // Rows are --h-row high, which scales with the UI font size.
   const ROW_H = useSize('row');
@@ -280,13 +295,14 @@ export function GraphPane({ m, view, shown = true }: PaneViewProps) {
   // working tree: the uncommitted row comes from the status.
   const version = st?.refs ?? 0;
 
+  const logScopeKey = `${m}\u0000${repo}\u0000${filterKeyNow}\u0000${remotes}`;
   const log = useGitLog({
     m,
     repo,
     version,
     enabled: shown,
     pageSize: pageLimit,
-    scopeKey: `${m}\u0000${repo}\u0000${filterKeyNow}\u0000${remotes}`,
+    scopeKey: logScopeKey,
     branches: filter.length ? filter : undefined,
     fetchRemotes: remotes,
     badgeRemotes: remotes,
@@ -310,10 +326,10 @@ export function GraphPane({ m, view, shown = true }: PaneViewProps) {
   }, [loaded, refs]);
 
   // Separate commit/stash topology from working-tree row 0 (`st?.status`) so
-  // editing/saving files never recomputes `layoutGraph` over all commits.
+  // editing/saving files never recomputes `layoutGraphIncremental` over all commits.
   const historyRows = useMemo(() => (loaded ? commitRows(commits, stashes) : []), [loaded, commits, stashes]);
   const unplacedStashes = useMemo(() => (loaded ? hiddenStashes(stashes, commits) : []), [loaded, stashes, commits]);
-  const baseGraph = useMemo(() => layoutGraph(historyRows as GraphCommit[], LANE_COLORS), [historyRows]);
+  const baseGraph = useIncrementalGraph(historyRows as GraphCommit[], logScopeKey, LANE_COLORS);
   const headIndex = useMemo(() => (head ? historyRows.findIndex((r) => r.kind === 'commit' && r.hash === head) : -1), [historyRows, head]);
   const uncommittedFiles = useMemo(() => {
     if (!loaded) return EMPTY_FILES;

@@ -358,4 +358,112 @@ describe('a viewed program window', () => {
     expect(FakeWS.last).not.toBe(ws);
     expect(FakeWS.last.url).not.toContain('video=');
   });
+
+  it('caches stageOrigin and hostOrigin across 240Hz pointermove bursts and invalidates on resize, ResizeObserver, capture scroll, and pointerenter', async () => {
+    const roCallbacks: Array<() => void> = [];
+    const OrigRO = globalThis.ResizeObserver;
+    class StubRO {
+      constructor(private cb: ResizeObserverCallback) {
+        roCallbacks.push(() => this.cb([], this as unknown as ResizeObserver));
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', StubRO);
+
+    try {
+      const { ws } = await open();
+      const stage = host.querySelector<HTMLElement>('.gui-stage')!;
+      let stageLeft = 10;
+      let stageTop = 20;
+      let hostLeft = 5;
+      let hostTop = 15;
+      const stageRectSpy = vi.spyOn(stage, 'getBoundingClientRect').mockImplementation(() => ({
+        left: stageLeft,
+        top: stageTop,
+        right: stageLeft + 320,
+        bottom: stageTop + 240,
+        width: 320,
+        height: 240,
+        x: stageLeft,
+        y: stageTop,
+        toJSON: () => ({}),
+      }));
+      const hostRectSpy = vi.spyOn(host, 'getBoundingClientRect').mockImplementation(() => ({
+        left: hostLeft,
+        top: hostTop,
+        right: hostLeft + 320,
+        bottom: hostTop + 240,
+        width: 320,
+        height: 240,
+        x: hostLeft,
+        y: hostTop,
+        toJSON: () => ({}),
+      }));
+
+      // 100 consecutive pointermove events read getBoundingClientRect() ONLY ONCE.
+      for (let i = 0; i < 100; i++) {
+        host.dispatchEvent(new MouseEvent('pointermove', { clientX: 50 + i, clientY: 60 + i }));
+      }
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(1);
+      expect(hostRectSpy).toHaveBeenCalledTimes(1);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 50 + 99 - 10, y: 60 + 99 - 20 });
+
+      // Capture-phase window scroll (even on a nested non-bubbling scrollable ancestor) invalidates cache.
+      stageLeft = 40;
+      stageTop = 50;
+      const scroller = document.createElement('div');
+      document.body.appendChild(scroller);
+      try {
+        scroller.dispatchEvent(new Event('scroll', { bubbles: false }));
+      } finally {
+        scroller.remove();
+      }
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 100, clientY: 120 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(2);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 60, y: 70 });
+
+      // window.resize invalidates cache via fit().
+      stageLeft = 0;
+      stageTop = 0;
+      window.dispatchEvent(new Event('resize'));
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 80, clientY: 90 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(3);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 80, y: 90 });
+
+      // ResizeObserver invalidates cache via fit().
+      stageLeft = 15;
+      stageTop = 25;
+      for (const cb of roCallbacks) cb();
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 80, clientY: 90 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(4);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 65, y: 65 });
+
+      // pointerenter on host invalidates cache (e.g. after sidebar resize shifts host without resizing host).
+      stageLeft = 30;
+      stageTop = 10;
+      hostLeft = 30;
+      hostTop = 10;
+      host.dispatchEvent(new Event('pointerenter'));
+      host.dispatchEvent(new MouseEvent('pointermove', { clientX: 80, clientY: 90 }));
+      vi.advanceTimersToNextFrame();
+      expect(stageRectSpy).toHaveBeenCalledTimes(5);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pointer', x: 50, y: 80 });
+
+      // pointerdown reuses cached hostOrigin without extra getBoundingClientRect() calls.
+      host.setPointerCapture = vi.fn();
+      host.hasPointerCapture = vi.fn(() => false);
+      host.dispatchEvent(new MouseEvent('pointerdown', { clientX: 70, clientY: 50, button: 0 }));
+      expect(stageRectSpy).toHaveBeenCalledTimes(5);
+      expect(hostRectSpy).toHaveBeenCalledTimes(5);
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'button', x: 40, y: 40, button: 1, down: true });
+    } finally {
+      vi.stubGlobal('ResizeObserver', OrigRO);
+    }
+  });
 });

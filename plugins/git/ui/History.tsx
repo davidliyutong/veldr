@@ -19,7 +19,7 @@ import type { ObjectRef } from '@workspace/ui/objects';
 
 import { pluginMenuEntries } from '@host/registry';
 import { gitApi, errorText, type Change, type Commit } from './api';
-import { layoutGraph } from './graph';
+import { layoutGraphIncremental, type Graph, type GraphCommit, type GraphState } from './graph';
 import { GraphCell, laneColor } from './GraphCell';
 import { HISTORY_MAX_BADGES, badgeSummary, menuAnchorOf, refOverflowEntries, splitBadges, useGitLog } from './logModel';
 import { ago, folderOf, leafName, letterColor, type Badge } from './shared';
@@ -91,6 +91,21 @@ function visibleLanesForRange(lines: readonly Line[], graphRows: readonly { widt
     if (l.kind === 'commit') lanes = Math.max(lanes, graphRows[l.i]?.width ?? 1);
   }
   return lanes;
+}
+
+function useIncrementalGraph(commits: readonly GraphCommit[], scopeKey: string): Graph {
+  'use no memo';
+  const prevGraphStateRef = useRef<{ scopeKey: string; state: GraphState } | undefined>(undefined);
+  const prev = prevGraphStateRef.current;
+  const nextState = useMemo(
+    () => layoutGraphIncremental(commits, prev && prev.scopeKey === scopeKey ? prev.state : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [commits, scopeKey],
+  );
+  useLayoutEffect(() => {
+    prevGraphStateRef.current = { scopeKey, state: nextState };
+  }, [scopeKey, nextState]);
+  return nextState.graph;
 }
 
 /** version is the repository's refs version (state.ts): the list is read
@@ -189,7 +204,7 @@ export function History({
     };
   }, [m, root, expanded]);
 
-  const graph = useMemo(() => layoutGraph(commits), [commits]);
+  const graph = useIncrementalGraph(commits, logScopeKey);
   const lines = useMemo(() => {
     const out: Line[] = [];
     commits.forEach((c, i) => {

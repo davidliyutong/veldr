@@ -462,28 +462,37 @@ const TabItem = memo(function TabItem({
 }) {
   const focusedLeaf = L.leafOf(tb.root, tb.focused);
   const hasPlugin = L.leavesOf(tb.root).some(L.isPluginLeaf);
-  const termSt = useTerms((s) => tabStatus(m, tb, wsMuted, s.machines[m]?.terminals));
-  const viewSt = useViewStatusOf(() => (hasPlugin ? (tabStatus(m, tb, wsMuted) ?? '') : ''));
-  const st = hasPlugin ? ((viewSt || undefined) as typeof termSt) : termSt;
   // A plugin or adapted legacy pane's title follows its plugin's state too (a chat renamed).
   const focusedAdapted = focusedLeaf ? leafView(focusedLeaf) : undefined;
-  const termName = useTerms((s) => (focusedAdapted ? '' : tabName(m, tb, s.machines[m]?.terminals)));
-  const termTitle = useTerms((s) => (focusedAdapted ? '' : paneAbout(m, focusedLeaf, tb.focused, s.machines[m]?.terminals[tb.focused])));
-  const viewTabName = useViewsOf(() => (focusedAdapted ? tabName(m, tb) : ''));
-  const viewTitle = useViewsOf(() => (focusedAdapted ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
-  const name = focusedAdapted ? viewTabName : termName;
-  const title = focusedAdapted ? viewTitle : termTitle;
   const key = tb.id;
   const count = L.tabPanes(tb).length;
   const nonTermLeaf = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
   const nonTermView = nonTermLeaf ? leafView(nonTermLeaf) : undefined;
   const view = !tb.name ? nonTermLeaf : undefined;
   const viewAdapted = view ? leafView(view) : undefined;
+  const { termSt, termName, termTitle, hasCaption, captionNum, captionText } = useTerms(
+    useShallow((s) => {
+      const terminals = s.machines[m]?.terminals;
+      const cap = tb.name || nonTermLeaf ? undefined : tabCaptionParts(m, tb, index, terminals);
+      return {
+        termSt: tabStatus(m, tb, wsMuted, terminals),
+        termName: focusedAdapted ? '' : tabName(m, tb, terminals),
+        termTitle: focusedAdapted ? '' : paneAbout(m, focusedLeaf, tb.focused, terminals?.[tb.focused]),
+        hasCaption: cap !== undefined,
+        captionNum: cap?.num,
+        captionText: cap?.text,
+      };
+    }),
+  );
+  const viewSt = useViewStatusOf(() => (hasPlugin ? (tabStatus(m, tb, wsMuted) ?? '') : ''));
+  const st = hasPlugin ? ((viewSt || undefined) as typeof termSt) : termSt;
+  const viewTabName = useViewsOf(() => (focusedAdapted ? tabName(m, tb) : ''));
+  const viewTitle = useViewsOf(() => (focusedAdapted ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
+  const name = focusedAdapted ? viewTabName : termName;
+  const title = focusedAdapted ? viewTitle : termTitle;
   // An unnamed tab of terminals: its number and the program in front,
   // following it as it changes ("1 zsh").
-  const caption = useTerms(
-    useShallow((s) => (tb.name || nonTermLeaf ? undefined : tabCaptionParts(m, tb, index, s.machines[m]?.terminals))),
-  );
+  const caption = hasCaption ? { num: captionNum, text: captionText ?? '' } : undefined;
   // Its accessible name says the program, then the title its hint shows.
   const spoken = caption?.text && caption.text !== title ? `${caption.text} · ${title}` : title;
   const closeLabel = t('command.tab.close');
@@ -652,6 +661,7 @@ export const Workspace = memo(function Workspace() {
   const renaming = useStore((s) => (s.renaming?.kind === 'tab' ? s.renaming : undefined));
   // The settings tab shown: no tab of the layout is (ws.selected stays as it is).
   const settingsShown = useStore((s) => !!s.settingsTab?.active);
+  const hasSettingsTab = useStore((s) => !!s.settingsTab);
   const ws = layout ? L.selectedWorkspace(layout) : undefined;
   const wsId = ws?.id;
   const pickedKey = useMulti((s) => {
@@ -664,8 +674,6 @@ export const Workspace = memo(function Workspace() {
   // The tab a swipe under way picked (swipe.ts), marked until it is shown.
   const swipeTab = useSwipe((s) => (s.target === 'tab' ? s.ids[s.index] : undefined));
   const tabsRef = useRef<HTMLDivElement>(null);
-  // One tab is the bar's tab stop: the one focused last, else the one shown.
-  useEffect(() => ensureTabStop(tabsRef.current, '.tab.active'));
   // The layout's tab shown again in place of the settings tab gives the
   // keyboard to its focused pane, when the settings had it.
   const settingsWas = useRef(settingsShown);
@@ -695,6 +703,13 @@ export const Workspace = memo(function Workspace() {
   const selectedEntry = hasWs ? (visibleTabs.find((x) => x.i === ws.selected) ?? visibleTabs[0]) : undefined;
   const tab = selectedEntry?.tb;
   const activeTabIndex = settingsShown ? -1 : (selectedEntry?.i ?? -1);
+  const tabStopKey = useMemo(
+    () =>
+      `${m ?? ''}\0${wsId ?? ''}\0${activeTabIndex}\0${settingsShown ? 1 : 0}\0${hasSettingsTab ? 1 : 0}\0${visibleTabs.map(({ tb }) => tb.id).join('\0')}`,
+    [m, wsId, activeTabIndex, settingsShown, hasSettingsTab, visibleTabs],
+  );
+  // One tab is the bar's tab stop: the one focused last, else the one shown.
+  useEffect(() => ensureTabStop(tabsRef.current, '.tab.active'), [tabStopKey]);
   const multiSelected = pickedList.length > 1;
   const wsSelected = ws?.selected ?? 0;
   const wsMuted = !!ws?.muted;
@@ -977,12 +992,24 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
         })
       : [];
   const committed = useRef<readonly RecentPane[]>([]);
-  // A hidden pane can close on any machine without changing the visible tab.
-  const layouts = useTerms((s) => s.layouts);
-  const mounted = planMountedPanes(committed.current, shown, keptLimit, ({ m: km, pane }) => {
-    if (isDetachedElsewhere(km, pane)) return null;
-    const layout = layouts[km];
-    return layout ? L.findLeaf(layout, pane) : null;
+  const visibleKeys = new Set(shown.map(slotKey));
+  const hiddenCandidates = committed.current.filter((k) => !visibleKeys.has(slotKey(k)));
+  // Narrowly resolve only kept hidden panes so layout churn on unrelated
+  // machines or tabs never re-renders TabView.
+  const hiddenLeaves = useTerms(
+    useShallow((s) => {
+      const out: Record<string, L.Leaf | null> = {};
+      for (const k of hiddenCandidates) {
+        const key = slotKey(k);
+        const layout = s.layouts[k.m];
+        out[key] = layout ? L.findLeaf(layout, k.pane) : null;
+      }
+      return out;
+    }),
+  );
+  const mounted = planMountedPanes(committed.current, shown, keptLimit, (k) => {
+    if (isDetachedElsewhere(k.m, k.pane)) return null;
+    return hiddenLeaves[slotKey(k)] ?? null;
   });
   // A speculative render must not evict panes from the visible window.
   useLayoutEffect(() => {
