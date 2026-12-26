@@ -14,6 +14,7 @@ import {
   F_STRIKE,
   UNDERLINE_SHIFT,
   WIDE_TAIL,
+  activeRows,
   bitsOf,
   cursorStyles,
   detectRowShift,
@@ -355,29 +356,42 @@ export class TerminalRenderState {
     const dirty = vt.dv().getInt32(p, true);
     this.fnGet(this.rs, this.rdOverscan, p);
     const below: 0 | 1 = vt.dv().getUint16(p + this.offOverscanBelow, true) ? 1 : 0;
+    const capRows = rows + 1;
+    const prevBelow = frame.overscanBelow;
+    const prevActive = activeRows(frame);
     const totalRows = rows + below;
 
-    if (frame.cols !== cols || frame.rows !== rows || frame.overscanBelow !== below || frame.lines.length !== totalRows) {
+    if (
+      frame.cols !== cols ||
+      frame.rows !== rows ||
+      frame.lines.length !== capRows ||
+      frame.rowIds.length !== capRows * 4 ||
+      frame.rowHashes.length !== capRows * 2
+    ) {
       const sameCols = frame.cols === cols && frame.lines.length > 0;
       frame.cols = cols;
       frame.rows = rows;
       frame.overscanBelow = below;
       if (sameCols) {
-        while (frame.lines.length < totalRows) frame.lines.push(newRow(cols));
-        if (frame.lines.length > totalRows) frame.lines.length = totalRows;
+        while (frame.lines.length < capRows) frame.lines.push(newRow(cols));
+        if (frame.lines.length > capRows) frame.lines.length = capRows;
       } else {
-        frame.lines = Array.from({ length: totalRows }, () => newRow(cols));
+        frame.lines = Array.from({ length: capRows }, () => newRow(cols));
       }
-      frame.rowIds = new Uint32Array(totalRows * 4);
-      frame.rowHashes = new Uint32Array(totalRows * 2);
+      frame.rowIds = new Uint32Array(capRows * 4);
+      frame.rowHashes = new Uint32Array(capRows * 2);
       frame.hasRowIds = false;
       frame.dirty.clear();
       full = true;
     }
 
-    if (this.rowBaseHashes.length !== totalRows * 2) {
-      this.rowBaseHashes = new Uint32Array(totalRows * 2);
+    if (this.rowBaseHashes.length !== capRows * 2) {
+      this.rowBaseHashes = new Uint32Array(capRows * 2);
     }
+
+    const overscanChanged = !full && prevBelow !== below;
+    const belowFlippedOn = overscanChanged && below === 1;
+    frame.overscanBelow = below;
 
     // Colors: always check cheap default fg/bg/cursor (OSC 10/11/12 may not set
     // DIRTY), but skip the 256-entry palette copy+diff unless FULL or uninitialized.
@@ -428,7 +442,7 @@ export class TerminalRenderState {
       }
     }
 
-    let changed = full || dirty !== this.dirtyFalse;
+    let changed = full || overscanChanged || dirty !== this.dirtyFalse;
     if (paletteChanged || colors.fg !== fg || colors.bg !== bg || colors.cursor !== cursor) {
       colors.fg = fg;
       colors.bg = bg;
@@ -506,17 +520,35 @@ export class TerminalRenderState {
       // Partial frame: only dirty rows.
       vt.dv().setUint32(slot, this.iter, true);
       this.fnGet(this.rs, this.rdRowIter, slot);
+      let readOverscan = false;
       while (this.fnIterNextDirty(this.iter, ypos)) {
         const y = vt.dv().getUint16(ypos, true);
         if (y >= totalRows) continue;
+        if (y === rows) readOverscan = true;
         this.readRowIdAndPage(frame.rowIds, y, idBase);
         this.readRow(frame, y, frame.lines[y], frame.colors.palette, boldIsBright);
         frame.dirty.add(y);
       }
-    } else if (!full && !contentWritten && frame.hasRowIds && frame.rowIds.length === totalRows * 4) {
+      // When overscanBelow transitions 0 -> 1 on a non-FULL frame, guarantee
+      // the newly active overscan row is read from WASM and marked dirty.
+      if (belowFlippedOn && !readOverscan) {
+        vt.dv().setUint32(slot, this.iter, true);
+        this.fnGet(this.rs, this.rdRowIter, slot);
+        let y = 0;
+        while (this.fnIterNext(this.iter)) {
+          if (y === rows) {
+            this.readRowIdAndPage(frame.rowIds, rows, idBase);
+            this.readRow(frame, rows, frame.lines[rows], frame.colors.palette, boldIsBright);
+            frame.dirty.add(rows);
+            break;
+          }
+          y++;
+        }
+      }
+    } else if (!full && !contentWritten && frame.hasRowIds && frame.rowIds.length === capRows * 4) {
       // Pure viewport scroll (no PTY writes): probe Row.Ids first so unchanged
       // overlap rows can rotate in place without unpacking cells from WASM.
-      if (this.nextRowIds.length !== totalRows * 4) this.nextRowIds = new Uint32Array(totalRows * 4);
+      if (this.nextRowIds.length !== capRows * 4) this.nextRowIds = new Uint32Array(capRows * 4);
       vt.dv().setUint32(slot, this.iter, true);
       this.fnGet(this.rs, this.rdRowIter, slot);
       let rIdx = 0;
@@ -526,18 +558,26 @@ export class TerminalRenderState {
         }
         rIdx++;
       }
-      const delta = rIdx >= totalRows ? detectRowShift(frame.rowIds, this.nextRowIds, totalRows) : 0;
+      const delta = rIdx >= totalRows ? detectRowShift(frame.rowIds, this.nextRowIds, prevActive, totalRows) : 0;
       if (delta !== 0) {
-        this.rotateFrameRows(frame, totalRows, delta);
-        frame.rowIds.set(this.nextRowIds);
+        this.rotateFrameRows(frame, capRows, delta);
         vt.dv().setUint32(slot, this.iter, true);
         this.fnGet(this.rs, this.rdRowIter, slot);
         let y = 0;
         while (this.fnIterNext(this.iter)) {
           if (y < totalRows) {
-            const exposed = delta > 0 ? y < delta : y >= totalRows + delta;
-            if (exposed) {
-              this.syncPageSerial(frame.rowIds, y);
+            const oldY = y - delta;
+            const prevOff = oldY * 4;
+            const curOff = y * 4;
+            const canReuse =
+              oldY >= 0 &&
+              oldY < prevActive &&
+              frame.rowIds[prevOff] === this.nextRowIds[curOff] &&
+              frame.rowIds[prevOff + 1] === this.nextRowIds[curOff + 1] &&
+              frame.rowIds[prevOff + 2] === this.nextRowIds[curOff + 2] &&
+              frame.rowIds[prevOff + 3] === this.nextRowIds[curOff + 3];
+            if (!canReuse) {
+              this.syncPageSerial(this.nextRowIds, y);
               this.readRow(frame, y, frame.lines[y], frame.colors.palette, boldIsBright);
             } else {
               this.readRowSelection(frame.lines[y], idBase);
@@ -548,11 +588,28 @@ export class TerminalRenderState {
           }
           y++;
         }
+        frame.rowIds.set(this.nextRowIds.subarray(0, totalRows * 4));
       } else {
         this.readAllRows(frame, totalRows, boldIsBright, slot, idBase);
       }
     } else {
       this.readAllRows(frame, totalRows, boldIsBright, slot, idBase);
+    }
+
+    // Zero inactive overscan slot metadata when overscanBelow is 0 so stale
+    // Row.Ids / hashes can never false-match on a later frame.
+    if (below === 0) {
+      const idOff = rows * 4;
+      frame.rowIds[idOff] = 0;
+      frame.rowIds[idOff + 1] = 0;
+      frame.rowIds[idOff + 2] = 0;
+      frame.rowIds[idOff + 3] = 0;
+      const hOff = rows * 2;
+      frame.rowHashes[hOff] = 0;
+      frame.rowHashes[hOff + 1] = 0;
+      this.rowBaseHashes[hOff] = 0;
+      this.rowBaseHashes[hOff + 1] = 0;
+      frame.dirty.delete(rows);
     }
 
     if (cursorOnOverscan && rows < totalRows) {
@@ -575,7 +632,7 @@ export class TerminalRenderState {
     vt.dv().setUint32(slot, this.iter, true);
     this.fnGet(this.rs, this.rdRowIter, slot);
     const base = this.scratch + 128;
-    const totalRows = frame.lines.length;
+    const totalRows = activeRows(frame);
     let changed = false;
     let y = 0;
     while (this.fnIterNext(this.iter)) {

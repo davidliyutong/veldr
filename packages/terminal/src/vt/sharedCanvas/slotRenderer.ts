@@ -1,10 +1,10 @@
 // Per-terminal offscreen FBO slot renderer backed by a window's SharedWebGLHost.
 
-import { sameMetrics, textPad, type MetricPartition, type Metrics } from '../atlas';
+import { metricsKey, sameMetrics, textPad, type MetricPartition, type Metrics } from '../atlas';
 import type { Look, Overlay, Renderer } from '../renderer';
 import type { SharedWebGLHost } from '../sharedCanvas';
 import type { SlotHandle, SlotRect } from '../slotTracker';
-import { detectRowShift, type Frame } from '../terminal/types';
+import { activeRows, detectRowShift, type Frame } from '../terminal/types';
 import { STRIDE, createNearestTex, makeRowBuf, type RowInstanceBuf } from './gl';
 import { compileSlotRow } from './rowCompiler';
 
@@ -30,11 +30,6 @@ export class SharedGLSlotRenderer implements Renderer {
   fboTex: WebGLTexture | null = null;
   fboW = 0;
   fboH = 0;
-  // Secondary ping-pong FBO/texture allocated lazily for spec-compliant non-overlapping scroll blits.
-  private fboAlt: WebGLFramebuffer | null = null;
-  private fboAltTex: WebGLTexture | null = null;
-  private fboAltW = 0;
-  private fboAltH = 0;
   private bgTex: WebGLTexture | null = null;
   private bgCols = 0;
   private bgRows = 0;
@@ -58,7 +53,8 @@ export class SharedGLSlotRenderer implements Renderer {
   private prevRowHashes = new Uint32Array(0);
   private hasPrevRows = false;
   private prevCols = 0;
-  private prevTotalRows = 0;
+  private prevRows = 0;
+  private prevActiveRows = 0;
   private prevFg = -1;
   private prevCursorColor = -1;
   private prevCursorDrawnY = -1;
@@ -171,16 +167,22 @@ export class SharedGLSlotRenderer implements Renderer {
   setMetrics(m: Metrics) {
     if (sameMetrics(this.m, m) && this.partition) return;
     const prev = this.partition;
+    const nextKey = metricsKey(m);
     this.m = m;
-    this.partition = this.host.atlas.acquirePartition(m);
-    if (prev && prev !== this.partition) this.host.atlas.releasePartition(prev);
+    if (prev && prev.key !== nextKey) {
+      this.host.atlas.releasePartition(prev);
+      this.partition = undefined;
+    }
+    if (!this.partition) {
+      this.partition = this.host.atlas.acquirePartition(m);
+    }
     this.scrollOffsetPx = 0;
     this.all = true;
     this.hasPrevRows = false;
   }
 
   resize(_width: number, _height: number) {
-    // FBO dimensions track exact grid pixel size (cols * cw + textPad, totalRows * ch);
+    // FBO dimensions track exact grid pixel size (cols * cw + textPad, (rows + 1) * ch);
     // sub-cell pane size changes only recomposite via SlotTracker without redrawing glyphs.
     this.slotHandle.measureNow();
     this.host.markComposite();
@@ -192,10 +194,6 @@ export class SharedGLSlotRenderer implements Renderer {
     this.fboTex = null;
     this.fboW = 0;
     this.fboH = 0;
-    this.fboAlt = null;
-    this.fboAltTex = null;
-    this.fboAltW = 0;
-    this.fboAltH = 0;
     this.bgTex = null;
     this.bgCols = 0;
     this.bgRows = 0;
@@ -224,28 +222,25 @@ export class SharedGLSlotRenderer implements Renderer {
     if (!this.host.contextLost) {
       if (this.fbo) gl.deleteFramebuffer(this.fbo);
       if (this.fboTex) gl.deleteTexture(this.fboTex);
-      if (this.fboAlt) gl.deleteFramebuffer(this.fboAlt);
-      if (this.fboAltTex) gl.deleteTexture(this.fboAltTex);
       if (this.bgTex) gl.deleteTexture(this.bgTex);
     }
     if (this.fbo || this.fboTex) this.host.stats.fboReleases++;
     this.fbo = null;
     this.fboTex = null;
-    this.fboAlt = null;
-    this.fboAltTex = null;
     this.bgTex = null;
     this.fboW = 0;
     this.fboH = 0;
-    this.fboAltW = 0;
-    this.fboAltH = 0;
     this.bgCols = 0;
     this.bgRows = 0;
     this.all = true;
     this.hasPrevRows = false;
+    this.host.trimScratchFbo();
   }
 
   private ensureFbo(w: number, h: number): boolean {
     if (this.fbo && this.fboTex && this.fboW === w && this.fboH === h) return false;
+    const prevW = this.fboW;
+    const prevH = this.fboH;
     const gl = this.host.gl;
     if (!this.fbo) this.fbo = gl.createFramebuffer()!;
     if (!this.fboTex) this.fboTex = createNearestTex(gl);
@@ -258,22 +253,8 @@ export class SharedGLSlotRenderer implements Renderer {
     this.fboW = w;
     this.fboH = h;
     this.host.stats.fboAllocations++;
+    if (prevW > w || prevH > h) this.host.trimScratchFbo();
     return true;
-  }
-
-  private ensureAltFbo(w: number, h: number): void {
-    if (this.fboAlt && this.fboAltTex && this.fboAltW === w && this.fboAltH === h) return;
-    const gl = this.host.gl;
-    if (!this.fboAlt) this.fboAlt = gl.createFramebuffer()!;
-    if (!this.fboAltTex) this.fboAltTex = createNearestTex(gl);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboAltTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboAlt);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fboAltTex, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.fboAltW = w;
-    this.fboAltH = h;
   }
 
   private ensureRowBuf(y: number, cols: number): RowInstanceBuf {
@@ -308,7 +289,10 @@ export class SharedGLSlotRenderer implements Renderer {
     }
 
     const below: 0 | 1 = frame.overscanBelow && frame.lines.length > rows ? 1 : 0;
-    const totalRows = rows + below;
+    const capRows = rows + 1;
+    const active = Math.min(activeRows(frame), frame.lines.length);
+    const prevBelow = this.overscanBelow;
+    const prevScrollOffset = this.scrollOffsetPx;
     this.overscanBelow = below;
     this.viewHeightPx = rows * m.ch;
     if (below === 0) this.scrollOffsetPx = 0;
@@ -347,62 +331,73 @@ export class SharedGLSlotRenderer implements Renderer {
       this.all = true;
     }
 
+    // Allocate FBO and bgTex unconditionally for `rows + 1` so toggling
+    // overscanBelow (0 <-> 1) never triggers gl.texImage2D or clears prevRows.
     const fboW = Math.max(1, cols * m.cw + textPad(m));
-    const fboH = Math.max(1, totalRows * m.ch);
+    const fboH = Math.max(1, capRows * m.ch);
     const fboChanged = this.ensureFbo(fboW, fboH);
-    if (fboChanged || this.bgCols !== cols || this.bgRows !== totalRows) {
+    if (fboChanged || this.bgCols !== cols || this.bgRows !== capRows) {
       this.all = true;
       this.hasPrevRows = false;
     }
 
     const full = this.all;
-    if (!full && frame.dirty.size === 0) return;
+    if (!full && frame.dirty.size === 0) {
+      if (prevBelow !== below) {
+        if (below === 0 && this.hasPrevRows && this.prevRows === rows) {
+          this.prevActiveRows = rows;
+          if (this.prevRowIds.length >= capRows * 4) this.prevRowIds.fill(0, rows * 4, capRows * 4);
+          if (this.prevRowHashes.length >= capRows * 2) this.prevRowHashes.fill(0, rows * 2, capRows * 2);
+        }
+        if (prevScrollOffset !== this.scrollOffsetPx) this.host.markComposite();
+      }
+      return;
+    }
     this.all = false;
 
     const gl = this.host.gl;
     const cur = frame.cursor;
-    const curDrawnY = cur.visible && (ov.blinkOn || !cur.blinking || !ov.focused) && cur.y >= 0 && cur.y < totalRows ? cur.y : -1;
+    const curDrawnY = cur.visible && (ov.blinkOn || !cur.blinking || !ov.focused) && cur.y >= 0 && cur.y < active ? cur.y : -1;
 
-    // Ensure scratch arrays fit totalRows.
-    if (this.dirtyScratch.length < totalRows) {
-      const cap = Math.max(totalRows, this.dirtyScratch.length * 2);
+    // Ensure scratch arrays fit capRows.
+    if (this.dirtyScratch.length < capRows) {
+      const cap = Math.max(capRows, this.dirtyScratch.length * 2);
       this.dirtyScratch = new Int32Array(cap);
       this.dirtyFlags = new Uint8Array(cap);
       this.runStarts = new Int32Array(cap);
       this.runCounts = new Int32Array(cap);
     }
 
-    // Ensure bgPixels and bgTex match (cols, totalRows).
+    // Ensure bgPixels and bgTex match (cols, capRows).
     const rowStride = cols * 4;
-    const needBgBytes = rowStride * totalRows;
+    const needBgBytes = rowStride * capRows;
     if (this.bgPixels.length !== needBgBytes) this.bgPixels = new Uint8Array(needBgBytes);
 
     if (!this.bgTex) this.bgTex = createNearestTex(gl);
     gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    if (this.bgCols !== cols || this.bgRows !== totalRows) {
+    if (this.bgCols !== cols || this.bgRows !== capRows) {
       this.bgCols = cols;
-      this.bgRows = totalRows;
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, totalRows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.bgRows = capRows;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, capRows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     }
 
-    // Detect uniform vertical row shift via Ghostty Row.Id for spec-compliant
-    // ping-pong FBO scroll blit (never blit overlapping src/dst on the same FBO).
+    // Detect vertical row shift via Ghostty Row.Id (including overscanBelow 0 <-> 1)
+    // and shift via the host-shared scratch FBO (non-overlapping READ != DRAW).
     const scrollDelta =
       !full &&
       frame.hasRowIds &&
       this.hasPrevRows &&
       this.prevCols === cols &&
-      this.prevTotalRows === totalRows &&
+      this.prevRows === rows &&
       typeof gl.blitFramebuffer === 'function'
-        ? detectRowShift(this.prevRowIds, frame.rowIds, totalRows)
+        ? detectRowShift(this.prevRowIds, frame.rowIds, this.prevActiveRows, active)
         : 0;
 
     const dirty = this.dirtyScratch;
     let dirtyLen = 0;
 
     if (scrollDelta !== 0) {
-      this.ensureAltFbo(fboW, fboH);
       let srcY0: number;
       let srcY1: number;
       let dstY0: number;
@@ -414,7 +409,7 @@ export class SharedGLSlotRenderer implements Renderer {
         srcY1 = fboH;
         dstY0 = 0;
         dstY1 = fboH - shiftPx;
-        this.bgPixels.copyWithin(scrollDelta * rowStride, 0, (totalRows - scrollDelta) * rowStride);
+        this.bgPixels.copyWithin(scrollDelta * rowStride, 0, (capRows - scrollDelta) * rowStride);
       } else {
         // Content shifted UP by k rows (new lines at bottom / viewport scrolled down).
         const k = -scrollDelta;
@@ -423,90 +418,90 @@ export class SharedGLSlotRenderer implements Renderer {
         srcY1 = fboH - shiftPx;
         dstY0 = shiftPx;
         dstY1 = fboH;
-        this.bgPixels.copyWithin(0, k * rowStride, totalRows * rowStride);
+        this.bgPixels.copyWithin(0, k * rowStride, capRows * rowStride);
       }
 
-      gl.disable(gl.SCISSOR_TEST);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fboAlt);
-      gl.blitFramebuffer(0, srcY0, fboW, srcY1, 0, dstY0, fboW, dstY1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-
-      // Swap ping-pong FBO pair so the blitted surface becomes active.
-      const tmpFbo = this.fbo;
-      const tmpTex = this.fboTex;
-      this.fbo = this.fboAlt;
-      this.fboTex = this.fboAltTex;
-      this.fboAlt = tmpFbo;
-      this.fboAltTex = tmpTex;
+      this.host.blitScroll(this, srcY0, srcY1, dstY0, dstY1);
       this.fboScrollBlits++;
       this.host.stats.fboScrollBlits++;
 
-      this.rotateRowBufs(totalRows, cols, scrollDelta);
+      this.rotateRowBufs(capRows, cols, scrollDelta);
 
-      // Mark ONLY newly exposed rows, modified overlap rows (by 64-bit rowHash),
-      // and rows affected by cursor or overlay transitions.
+      // Mark ONLY newly exposed rows, mismatched/modified overlap rows (by Row.Id
+      // and 64-bit rowHash), and rows affected by cursor or overlay transitions.
       const flags = this.dirtyFlags;
-      flags.fill(0, 0, totalRows);
-      for (let y = 0; y < totalRows; y++) {
-        const exposed = scrollDelta > 0 ? y < scrollDelta : y >= totalRows + scrollDelta;
-        if (exposed) {
+      flags.fill(0, 0, active);
+      for (let y = 0; y < active; y++) {
+        const oldY = y - scrollDelta;
+        if (oldY < 0 || oldY >= this.prevActiveRows) {
           flags[y] = 1;
         } else {
-          const oldY = y - scrollDelta;
-          if (frame.rowHashes[y * 2] !== this.prevRowHashes[oldY * 2] || frame.rowHashes[y * 2 + 1] !== this.prevRowHashes[oldY * 2 + 1]) {
+          const curIdOff = y * 4;
+          const oldIdOff = oldY * 4;
+          if (
+            frame.rowIds[curIdOff] !== this.prevRowIds[oldIdOff] ||
+            frame.rowIds[curIdOff + 1] !== this.prevRowIds[oldIdOff + 1] ||
+            frame.rowIds[curIdOff + 2] !== this.prevRowIds[oldIdOff + 2] ||
+            frame.rowIds[curIdOff + 3] !== this.prevRowIds[oldIdOff + 3] ||
+            frame.rowHashes[y * 2] !== this.prevRowHashes[oldY * 2] ||
+            frame.rowHashes[y * 2 + 1] !== this.prevRowHashes[oldY * 2 + 1]
+          ) {
             flags[y] = 1;
           }
         }
       }
       if (this.prevCursorDrawnY >= 0) {
         const shiftedCur = this.prevCursorDrawnY + scrollDelta;
-        if (shiftedCur >= 0 && shiftedCur < totalRows) flags[shiftedCur] = 1;
+        if (shiftedCur >= 0 && shiftedCur < active) flags[shiftedCur] = 1;
       }
       if (curDrawnY >= 0) flags[curDrawnY] = 1;
       for (const oldY of this.prevOverlayRows) {
         const shifted = oldY + scrollDelta;
-        if (shifted >= 0 && shifted < totalRows) flags[shifted] = 1;
+        if (shifted >= 0 && shifted < active) flags[shifted] = 1;
       }
       for (let i = 0; i < ov.matches.length; i++) {
         const y = ov.matches[i].y;
-        if (y >= 0 && y < totalRows) flags[y] = 1;
+        if (y >= 0 && y < active) flags[y] = 1;
       }
       if (ov.hover) {
         for (let i = 0; i < ov.hover.length; i++) {
           const y = ov.hover[i].y;
-          if (y >= 0 && y < totalRows) flags[y] = 1;
+          if (y >= 0 && y < active) flags[y] = 1;
         }
       }
       if (ov.math) {
         for (let i = 0; i < ov.math.length; i++) {
           const y = ov.math[i].y;
-          if (y >= 0 && y < totalRows) flags[y] = 1;
+          if (y >= 0 && y < active) flags[y] = 1;
         }
       }
-      for (let y = 0; y < totalRows; y++) {
+      for (let y = 0; y < active; y++) {
         if (flags[y]) dirty[dirtyLen++] = y;
       }
     } else if (full) {
-      for (let y = 0; y < totalRows; y++) dirty[dirtyLen++] = y;
+      for (let y = 0; y < active; y++) dirty[dirtyLen++] = y;
     } else {
       for (const y of frame.dirty) {
-        if (y >= 0 && y < totalRows) dirty[dirtyLen++] = y;
+        if (y >= 0 && y < active) dirty[dirtyLen++] = y;
       }
       if (dirtyLen > 1) dirty.subarray(0, dirtyLen).sort();
     }
     frame.dirty.clear();
 
     // Record row IDs, hashes, cursor, and overlay rows for the next frame's blit detection.
-    if (frame.hasRowIds && frame.rowIds.length >= totalRows * 4 && frame.rowHashes.length >= totalRows * 2) {
-      if (this.prevRowIds.length !== totalRows * 4) this.prevRowIds = new Uint32Array(totalRows * 4);
-      if (this.prevRowHashes.length !== totalRows * 2) this.prevRowHashes = new Uint32Array(totalRows * 2);
-      this.prevRowIds.set(frame.rowIds.subarray(0, totalRows * 4));
-      this.prevRowHashes.set(frame.rowHashes.subarray(0, totalRows * 2));
+    if (frame.hasRowIds && frame.rowIds.length >= active * 4 && frame.rowHashes.length >= active * 2) {
+      if (this.prevRowIds.length !== capRows * 4) this.prevRowIds = new Uint32Array(capRows * 4);
+      if (this.prevRowHashes.length !== capRows * 2) this.prevRowHashes = new Uint32Array(capRows * 2);
+      this.prevRowIds.set(frame.rowIds.subarray(0, active * 4));
+      this.prevRowHashes.set(frame.rowHashes.subarray(0, active * 2));
+      if (below === 0) {
+        this.prevRowIds.fill(0, rows * 4, capRows * 4);
+        this.prevRowHashes.fill(0, rows * 2, capRows * 2);
+      }
       this.hasPrevRows = true;
       this.prevCols = cols;
-      this.prevTotalRows = totalRows;
+      this.prevRows = rows;
+      this.prevActiveRows = active;
     } else {
       this.hasPrevRows = false;
     }
@@ -514,23 +509,23 @@ export class SharedGLSlotRenderer implements Renderer {
     this.prevOverlayRows.clear();
     for (let i = 0; i < ov.matches.length; i++) {
       const y = ov.matches[i].y;
-      if (y >= 0 && y < totalRows) this.prevOverlayRows.add(y);
+      if (y >= 0 && y < active) this.prevOverlayRows.add(y);
     }
     if (ov.hover) {
       for (let i = 0; i < ov.hover.length; i++) {
         const y = ov.hover[i].y;
-        if (y >= 0 && y < totalRows) this.prevOverlayRows.add(y);
+        if (y >= 0 && y < active) this.prevOverlayRows.add(y);
       }
     }
     if (ov.math) {
       for (let i = 0; i < ov.math.length; i++) {
         const y = ov.math[i].y;
-        if (y >= 0 && y < totalRows) this.prevOverlayRows.add(y);
+        if (y >= 0 && y < active) this.prevOverlayRows.add(y);
       }
     }
 
     if (dirtyLen === 0) {
-      if (scrollDelta !== 0) this.host.markComposite();
+      if (scrollDelta !== 0 || prevScrollOffset !== this.scrollOffsetPx) this.host.markComposite();
       return;
     }
 
@@ -626,7 +621,7 @@ export class SharedGLSlotRenderer implements Renderer {
     gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
     gl.uniform1i(this.host.bgU.u_bg, 0);
     gl.uniform2f(this.host.bgU.u_cell, m.cw, m.ch);
-    gl.uniform2f(this.host.bgU.u_grid, cols, totalRows);
+    gl.uniform2f(this.host.bgU.u_grid, cols, capRows);
     gl.uniform1f(this.host.bgU.u_height, fboH);
     gl.uniform4f(this.host.bgU.u_default, ownR / 255, ownG / 255, ownB / 255, ownA / 255);
 

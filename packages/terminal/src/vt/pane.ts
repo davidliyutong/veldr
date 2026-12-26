@@ -36,6 +36,7 @@ import {
 import { PaneViewportController } from './pane/viewportController';
 import { cssColor, type Cells, type Overlay, type Renderer } from './renderer';
 import { newFrame, type Frame, type KeyInput, type Terminal } from './terminal';
+import { activeRows } from './terminal/types';
 
 export { MATH_APPROACH_MS, MATH_LEAVE_MS, MATH_SHOW_MS, rowCols, type PaneOptions, type PaneUsage, type ShownMath, type TermLink };
 
@@ -488,7 +489,7 @@ export class TermPane {
 
   /** Marks only rows touched by previous or next overlay cell spans dirty. */
   private markCellsDirty(prev: Cells[] | undefined, next: Cells[] | undefined, schedule = true) {
-    const rows = this.frame.lines.length;
+    const rows = activeRows(this.frame);
     let marked = false;
     if (prev) {
       for (let i = 0; i < prev.length; i++) {

@@ -20,6 +20,7 @@ import { lookOf, type Overlay } from '@workspace/terminal/vt/renderer';
 import { SharedGLSlotRenderer, createSharedRenderer, getSharedWebGLHost, resetSharedWebGLHost } from '@workspace/terminal/vt/sharedCanvas';
 import { resetSlotTracker } from '@workspace/terminal/vt/slotTracker';
 import { Terminal, newFrame, rowText } from '@workspace/terminal/vt/terminal';
+import { activeRows, detectRowShift } from '../src/vt/terminal/types';
 import { TermPane } from '@workspace/terminal/vt/pane';
 import { linkAtCell } from '../src/vt/pane/hoverMath';
 import { frameText, restorePaneScroll } from '../src/vt/pane/prelude';
@@ -50,6 +51,23 @@ interface RecordingGL {
   drawFbo: unknown;
   boundTex: unknown;
   scissorEnabled: boolean;
+  fbosCreated: number;
+  fbosDeleted: number;
+  texturesCreated: number;
+  texturesDeleted: number;
+  pixelStore: Record<number, unknown>;
+  texImage2DCalls: Array<{ tex: unknown; w: number; h: number }>;
+  texSubImage2DCalls: Array<{
+    tex: unknown;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    src: unknown;
+    rowLength: unknown;
+    skipPixels: unknown;
+    skipRows: unknown;
+  }>;
   uniforms: Record<string, number | number[]>;
   blits: Array<{
     readFbo: unknown;
@@ -72,6 +90,13 @@ function makeRecordingGL(): RecordingGL {
     drawFbo: null,
     boundTex: null,
     scissorEnabled: false,
+    fbosCreated: 0,
+    fbosDeleted: 0,
+    texturesCreated: 0,
+    texturesDeleted: 0,
+    pixelStore: {},
+    texImage2DCalls: [],
+    texSubImage2DCalls: [],
     uniforms: {},
     blits: [],
     bufferDataCalls: [],
@@ -84,6 +109,9 @@ function makeRecordingGL(): RecordingGL {
   const READ_FRAMEBUFFER = 0x8ca8;
   const DRAW_FRAMEBUFFER = 0x8ca9;
   const SCISSOR_TEST = 0x0c11;
+  const UNPACK_ROW_LENGTH = 0x0cf2;
+  const UNPACK_SKIP_ROWS = 0x0cf3;
+  const UNPACK_SKIP_PIXELS = 0x0cf4;
 
   const gl: Record<string, unknown> = {
     VERTEX_SHADER: 0x8b31,
@@ -110,6 +138,9 @@ function makeRecordingGL(): RecordingGL {
     READ_FRAMEBUFFER,
     DRAW_FRAMEBUFFER,
     COLOR_ATTACHMENT0: 0x8ce0,
+    UNPACK_ROW_LENGTH,
+    UNPACK_SKIP_ROWS,
+    UNPACK_SKIP_PIXELS,
     UNPACK_ALIGNMENT: 0x0cf5,
     UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
     SCISSOR_TEST,
@@ -136,18 +167,44 @@ function makeRecordingGL(): RecordingGL {
     getProgramInfoLog: () => '',
     getUniformLocation: (_p: unknown, name: string) => ({ name }),
     getAttribLocation: () => 0,
-    createTexture: () => ({ id: objId++ }),
-    deleteTexture() {},
+    createTexture: () => {
+      rec.texturesCreated++;
+      return { id: objId++ };
+    },
+    deleteTexture() {
+      rec.texturesDeleted++;
+    },
     bindTexture: (_t: number, tex: unknown) => {
       rec.boundTex = tex;
     },
     activeTexture() {},
     texParameteri() {},
-    pixelStorei() {},
-    texImage2D() {},
-    texSubImage2D() {},
-    createFramebuffer: () => ({ id: objId++ }),
-    deleteFramebuffer() {},
+    pixelStorei: (pname: number, param: unknown) => {
+      rec.pixelStore[pname] = param;
+    },
+    texImage2D: (_t: number, _l: number, _i: number, w: number, h: number) => {
+      rec.texImage2DCalls.push({ tex: rec.boundTex, w, h });
+    },
+    texSubImage2D: (_t: number, _l: number, x: number, y: number, w: number, h: number, _f: number, _ty: number, src?: unknown) => {
+      rec.texSubImage2DCalls.push({
+        tex: rec.boundTex,
+        x,
+        y,
+        w,
+        h,
+        src,
+        rowLength: rec.pixelStore[UNPACK_ROW_LENGTH],
+        skipPixels: rec.pixelStore[UNPACK_SKIP_PIXELS],
+        skipRows: rec.pixelStore[UNPACK_SKIP_ROWS],
+      });
+    },
+    createFramebuffer: () => {
+      rec.fbosCreated++;
+      return { id: objId++ };
+    },
+    deleteFramebuffer() {
+      rec.fbosDeleted++;
+    },
     bindFramebuffer: (target: number, fbo: unknown) => {
       if (target === FRAMEBUFFER) {
         rec.boundFbo = fbo;
@@ -352,19 +409,21 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     t.writeText('\x1b]8;;https://overscan.example/\x1b\\OVERSCAN-LINK\x1b]8;;\x1b\\ tail');
     const f = newFrame(32, 5);
 
-    // At live bottom: overscanBelow = 0, lines.length === rows, cursor on row 4.
+    // At live bottom: overscanBelow = 0, fixed lines.length === rows + 1, activeRows === rows, cursor on row 4.
     expect(t.update(f)).toBe(true);
     expect(f.overscanBelow).toBe(0);
-    expect(f.lines.length).toBe(5);
+    expect(f.lines.length).toBe(6);
+    expect(activeRows(f)).toBe(5);
     expect(f.cursor.visible).toBe(true);
     expect(f.cursor.y).toBe(4);
     expect(f.cursor.x).toBe('OVERSCAN-LINK tail'.length);
 
-    // Scroll up 1 row: overscanBelow = 1, lines[5] holds the bottom row, and cursor slides onto row 5!
+    // Scroll up 1 row: overscanBelow = 1, activeRows === 6, lines[5] holds the bottom row, and cursor slides onto row 5!
     t.scroll(-1);
     expect(t.update(f)).toBe(true);
     expect(f.overscanBelow).toBe(1);
     expect(f.lines.length).toBe(6);
+    expect(activeRows(f)).toBe(6);
     expect(rowText(f.lines[5]).trimEnd()).toBe('OVERSCAN-LINK tail');
     expect(f.cursor.visible).toBe(true);
     expect(f.cursor.y).toBe(5);
@@ -396,11 +455,12 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     expect(f.overscanBelow).toBe(1);
     expect(f.cursor.visible).toBe(false);
 
-    // Entering alternate screen sets overscanBelow = 0.
+    // Entering alternate screen sets overscanBelow = 0 while keeping fixed rows + 1 capacity.
     t.writeText('\x1b[?1049hALT');
     t.update(f);
     expect(f.overscanBelow).toBe(0);
-    expect(f.lines.length).toBe(5);
+    expect(f.lines.length).toBe(6);
+    expect(activeRows(f)).toBe(5);
 
     t.dispose();
   });
@@ -414,7 +474,7 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     for (let i = 0; i < 12; i++) t.writeText(`row-${i}${i < 11 ? '\r\n' : ''}`);
     const f = newFrame(20, 5);
 
-    // At bottom: overscanBelow = 0 -> FBO height = 5 * 16 = 80; scrollOffset forced 0.
+    // At bottom: overscanBelow = 0 -> FBO height is fixed (rows + 1) * 16 = 96; u_viewHeight = 80; scrollOffset forced 0.
     t.update(f);
     r.render(f, LOOK, OV);
     r.setScrollOffset(10);
@@ -424,13 +484,15 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     expect(glRec.compositeCalls.at(-1)).toMatchObject({
       scrollOffset: 0,
       viewHeight: 80,
-      fboSize: [r.fboW, 80],
+      fboSize: [r.fboW, 96],
     });
 
-    // Scrolled up 1 row: overscanBelow = 1 -> FBO height = 6 * 16 = 96, u_viewHeight stays 80!
+    // Scrolled up 1 row: overscanBelow = 1 -> FBO height stays 96 with ZERO reallocation, u_viewHeight stays 80!
+    const allocsBeforeOverscan = r.host.stats.fboAllocations;
     t.scroll(-1);
     t.update(f);
     r.render(f, LOOK, OV);
+    expect(r.host.stats.fboAllocations).toBe(allocsBeforeOverscan);
     const fboDrawsAfterScroll = r.fboDrawCount;
 
     // Sub-row scroll via setScrollOffset: ZERO FBO draws, updates u_scrollOffset and schedules composite!
@@ -627,9 +689,9 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     expect(glRec.blits[0].drawFbo).not.toBeNull();
     expect(glRec.blits[0].readFbo).not.toBe(glRec.blits[0].drawFbo);
     expect(glRec.blits[0].scissorEnabled).toBe(false);
-    // delta = -1 on 8 rows * 16px = 128px: src Y [0, 112] -> dst Y [16, 128].
-    expect(glRec.blits[0].src).toEqual([0, 0, r.fboW, 112]);
-    expect(glRec.blits[0].dst).toEqual([0, 16, r.fboW, 128]);
+    // delta = -1 on fixed (8 + 1) rows * 16px = 144px: src Y [0, 128] -> dst Y [16, 144].
+    expect(glRec.blits[0].src).toEqual([0, 0, r.fboW, 128]);
+    expect(glRec.blits[0].dst).toEqual([0, 16, r.fboW, 144]);
     expect(r.fboTex).not.toBe(prevTex);
     // Only newly exposed row 7 + old cursor row 6 were compiled/uploaded (2 << 8)!
     expect(r.dirtyRowsUploaded - uploadedBefore).toBeLessThanOrEqual(2);
@@ -645,10 +707,22 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     expect(glRec.blits).toHaveLength(1);
     expect(r.dirtyRowsUploaded - uploadedEditBefore).toBe(2); // row 6 (edited) + row 7 (new)
 
-    // 3. Pure viewport scroll up by 1 (once already scrolled up so overscanBelow stays 1 -> 1):
+    // 3. Pure viewport scroll up by 1 transitioning overscanBelow 0 -> 1:
+    // ZERO FBO reallocation, performs scroll blit into the fixed (8 + 1)-row FBO!
+    glRec.blits.length = 0;
+    const allocsBefore0To1 = r.host.stats.fboAllocations;
+    const uploaded0To1Before = r.dirtyRowsUploaded;
     t.scroll(-1);
     t.update(f);
-    r.render(f, LOOK, OV); // transitions overscanBelow 0 -> 1 (full redraw)
+    r.render(f, LOOK, OV);
+    expect(r.host.stats.fboAllocations).toBe(allocsBefore0To1);
+    expect(glRec.blits).toHaveLength(1);
+    expect(glRec.blits[0].readFbo).not.toBe(glRec.blits[0].drawFbo);
+    expect(glRec.blits[0].src).toEqual([0, 16, r.fboW, 144]);
+    expect(glRec.blits[0].dst).toEqual([0, 0, r.fboW, 128]);
+    expect(r.dirtyRowsUploaded - uploaded0To1Before).toBeLessThanOrEqual(2);
+
+    // 4. Subsequent pure viewport scroll up by 1 (overscanBelow 1 -> 1):
     glRec.blits.length = 0;
     const uploadedUpBefore = r.dirtyRowsUploaded;
     t.scroll(-1);
@@ -1119,5 +1193,396 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     hideSpy.mockRestore();
 
     pane.dispose();
+  });
+
+  it('keeps fixed rows + 1 Frame/FBO/bgTex across overscanBelow 0 <-> 1 with shift blits, inactive slot zeroing, hover guard, and bottom-edge selection drag', async () => {
+    const slot = makeSlotEl(document, { left: 0, top: 0, width: 240, height: 120 });
+    const r = createSharedRenderer(slot.el)!;
+    r.setMetrics(METRICS_A);
+
+    const t = makeTerm(32, 5);
+    t.resize(32, 5, 8, 16);
+    for (let i = 0; i < 10; i++) t.writeText(`row-${i}\r\n`);
+    t.writeText('\x1b]8;;https://bottom.example/\x1b\\BOT-LINK\x1b]8;;\x1b\\');
+    const f = newFrame(32, 5);
+    t.update(f);
+    r.render(f, LOOK, OV);
+
+    const linesRef = f.lines;
+    const rowIdsRef = f.rowIds;
+    const rowHashesRef = f.rowHashes;
+    const allocsBefore = r.host.stats.fboAllocations;
+
+    // 1. Trigger 0 -> 1 (scroll up 1): zero Frame/FBO/bgTex reallocation and shift blit!
+    const prevFboTex01 = r.fboTex;
+    const prevBgTex01 = (r as unknown as { bgTex: unknown }).bgTex;
+    glRec.texImage2DCalls.length = 0;
+    glRec.blits.length = 0;
+    const uploadedBefore01 = r.dirtyRowsUploaded;
+    t.scroll(-1);
+    expect(t.update(f)).toBe(true);
+    expect(f.overscanBelow).toBe(1);
+    expect(f.lines).toBe(linesRef);
+    expect(f.rowIds).toBe(rowIdsRef);
+    expect(f.rowHashes).toBe(rowHashesRef);
+    expect(rowText(f.lines[5]).trimEnd()).toBe('BOT-LINK');
+    expect(linkAtCell(f, t, 2, 5)?.link.text).toBe('https://bottom.example/');
+
+    r.render(f, LOOK, OV);
+    expect(r.host.stats.fboAllocations).toBe(allocsBefore);
+    // Only scratchFbo is lazily allocated once on the very first blit (never slot's prior fboTex or bgTex).
+    const slotReallocs01 = glRec.texImage2DCalls.filter((c) => c.tex === prevFboTex01 || c.tex === prevBgTex01);
+    expect(slotReallocs01).toHaveLength(0);
+    expect(glRec.blits).toHaveLength(1);
+    expect(r.dirtyRowsUploaded - uploadedBefore01).toBeLessThanOrEqual(2);
+
+    // 2. Trigger 1 -> 0 (scroll down 1 back to live bottom): zero reallocation, shift blit, and slot `rows` metadata zeroed!
+    glRec.texImage2DCalls.length = 0;
+    glRec.blits.length = 0;
+    const uploadedBefore10 = r.dirtyRowsUploaded;
+    t.scroll(1);
+    expect(t.update(f)).toBe(true);
+    expect(f.overscanBelow).toBe(0);
+    expect(f.lines).toBe(linesRef);
+    expect(f.rowIds).toBe(rowIdsRef);
+    expect(f.rowHashes).toBe(rowHashesRef);
+    // Inactive slot `rows` (5) rowIds and rowHashes are zeroed so stale IDs never false-match.
+    expect([...f.rowIds.subarray(5 * 4, 6 * 4)]).toEqual([0, 0, 0, 0]);
+    expect([...f.rowHashes.subarray(5 * 2, 6 * 2)]).toEqual([0, 0]);
+    // Hover link detection ignores inactive row 5 even though f.lines[5] exists in fixed capacity.
+    expect(linkAtCell(f, t, 2, 5)).toBeUndefined();
+
+    r.render(f, LOOK, OV);
+    expect(r.host.stats.fboAllocations).toBe(allocsBefore);
+    expect(glRec.texImage2DCalls).toHaveLength(0);
+    expect(glRec.blits).toHaveLength(1);
+    // All 5 visible rows came from blitted rows 1..5 -> at most cursor row uploaded!
+    expect(r.dirtyRowsUploaded - uploadedBefore10).toBeLessThanOrEqual(1);
+
+    // 2b. Repeat 0 -> 1 again after scratchFbo already exists: strictly 0 texImage2D calls!
+    glRec.texImage2DCalls.length = 0;
+    glRec.blits.length = 0;
+    t.scroll(-1);
+    t.update(f);
+    r.render(f, LOOK, OV);
+    expect(glRec.texImage2DCalls).toHaveLength(0);
+    expect(glRec.blits).toHaveLength(1);
+
+    // 3. Asymmetric detectRowShift unit checks (5 -> 6, 6 -> 5, DECSTBM sticky header/footer, unchanged).
+    const packIds = (ids: number[]) => {
+      const a = new Uint32Array(ids.length * 4);
+      for (let i = 0; i < ids.length; i++) {
+        a[i * 4] = 1;
+        a[i * 4 + 2] = ids[i];
+      }
+      return a;
+    };
+    expect(detectRowShift(packIds([10, 11, 12, 13, 14]), packIds([9, 10, 11, 12, 13, 14]), 5, 6)).toBe(1);
+    expect(detectRowShift(packIds([9, 10, 11, 12, 13, 14]), packIds([10, 11, 12, 13, 14]), 6, 5)).toBe(-1);
+    expect(detectRowShift(packIds([1, 10, 11, 12, 13, 99]), packIds([1, 11, 12, 13, 14, 99]), 6, 6)).toBe(-1);
+    expect(detectRowShift(packIds([10, 11, 12, 13, 14]), packIds([10, 11, 12, 13, 14]), 5, 5)).toBe(0);
+
+    t.dispose();
+    r.dispose();
+
+    // 4. Regression (#178): dragging selection past the bottom row of a TermPane when overscanBelow === 0
+    // must clamp row to `rows - 1` (activeRows), NOT `rows`, so selection extends cleanly to the last row.
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 0) as unknown as number);
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+
+    const link = new PaneLink();
+    const paneSlot = makeSlotEl(document, { left: 0, top: 0, width: 160, height: 80 });
+    const ta = document.createElement('textarea');
+    paneSlot.el.append(ta);
+    const pane = new TermPane(paneSlot.el, null, ta, link.options('t-sel-bottom'), DEFAULT_APPEARANCE);
+    await vi.advanceTimersByTimeAsync(700);
+    link.handler!.output(enc('line-0\r\nline-1\r\nline-2\r\nline-3\r\nLAST-ROW'));
+    await vi.advanceTimersByTimeAsync(700);
+
+    const internalFrame = (pane as unknown as { frame: { overscanBelow: number; rows: number } }).frame;
+    expect(internalFrame.overscanBelow).toBe(0);
+    const ch = (pane as unknown as { viewport: { metrics: Metrics } }).viewport.metrics.ch;
+
+    // Press on row 3, then drag far past the bottom edge (row > rows) at live bottom.
+    paneSlot.el.dispatchEvent(new MouseEvent('mousedown', { button: 0, buttons: 1, clientX: 2, clientY: 3 * ch + 4, bubbles: true }));
+    window.dispatchEvent(
+      new MouseEvent('mousemove', { button: 0, buttons: 1, clientX: 8 * 8, clientY: internalFrame.rows * ch + 6, bubbles: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('mouseup', { button: 0, buttons: 0, clientX: 8 * 8, clientY: internalFrame.rows * ch + 6, bubbles: true }),
+    );
+    expect(pane.selectionText()).toContain('LAST-ROW');
+    pane.dispose();
+  });
+
+  it('shares one host scratch FBO across slots (1-blit swap for equal sizes, 2-blit for mixed sizes) and trims on shrink/hide/dispose', () => {
+    const slotA = makeSlotEl(document, { left: 0, top: 0, width: 320, height: 160 });
+    const slotB = makeSlotEl(document, { left: 340, top: 0, width: 320, height: 160 });
+    const rA = createSharedRenderer(slotA.el)!;
+    const rB = createSharedRenderer(slotB.el)!;
+    rA.setMetrics(METRICS_A);
+    rB.setMetrics(METRICS_A);
+    const host = rA.host;
+
+    const tA = makeTerm(20, 8);
+    const tB = makeTerm(20, 8);
+    for (let i = 0; i < 12; i++) {
+      tA.writeText(`A-${i}${i < 11 ? '\r\n' : ''}`);
+      tB.writeText(`B-${i}${i < 11 ? '\r\n' : ''}`);
+    }
+    const fA = newFrame(20, 8);
+    const fB = newFrame(20, 8);
+    tA.update(fA);
+    tB.update(fB);
+    rA.render(fA, LOOK, OV);
+    rB.render(fB, LOOK, OV);
+
+    // 2 slot FBOs created, 0 scratch FBO yet.
+    expect(glRec.fbosCreated).toBe(2);
+    expect(host.scratchFbo).toBeNull();
+
+    // Equal-sized scroll on slot A allocates 1 shared scratch FBO and swaps (1 blit).
+    glRec.blits.length = 0;
+    const prevTexA = rA.fboTex;
+    tA.writeText('\r\nA-12');
+    tA.update(fA);
+    rA.render(fA, LOOK, OV);
+    expect(glRec.fbosCreated).toBe(3); // 2 slots + 1 shared scratch!
+    expect(glRec.blits).toHaveLength(1);
+    expect(rA.fboTex).not.toBe(prevTexA);
+    expect(host.scratchTex).toBe(prevTexA);
+
+    // Equal-sized scroll on slot B reuses the SAME shared scratch FBO (0 new FBOs, 1-blit swap!).
+    glRec.blits.length = 0;
+    const prevTexB = rB.fboTex;
+    const prevScratch = host.scratchTex;
+    tB.writeText('\r\nB-12');
+    tB.update(fB);
+    rB.render(fB, LOOK, OV);
+    expect(glRec.fbosCreated).toBe(3); // Still only 1 shared scratch FBO!
+    expect(glRec.blits).toHaveLength(1);
+    expect(rB.fboTex).toBe(prevScratch);
+    expect(host.scratchTex).toBe(prevTexB);
+
+    // Mixed split sizes: grow slot A to 40x16 (and fill all 16 rows so next newline scrolls) while slot B stays 20x8.
+    tA.resize(40, 16);
+    for (let i = 0; i < 18; i++) tA.writeText(`BIG-${i}${i < 17 ? '\r\n' : ''}`);
+    tA.update(fA);
+    rA.render(fA, LOOK, OV);
+    glRec.blits.length = 0;
+    tA.writeText('\r\nA-big');
+    tA.update(fA);
+    rA.render(fA, LOOK, OV);
+    expect(glRec.blits).toHaveLength(1); // Large slot matches scratch -> 1-blit swap!
+    expect(host.scratchW).toBe(rA.fboW);
+    expect(host.scratchH).toBe(rA.fboH);
+
+    // Small slot B scrolls while scratch is larger: 2 non-overlapping GPU blits, ZERO texImage2D thrash!
+    glRec.blits.length = 0;
+    glRec.texImage2DCalls.length = 0;
+    const smallTexBefore = rB.fboTex;
+    tB.writeText('\r\nB-small');
+    tB.update(fB);
+    rB.render(fB, LOOK, OV);
+    expect(glRec.texImage2DCalls).toHaveLength(0);
+    expect(glRec.blits).toHaveLength(2);
+    expect(glRec.blits[0].readFbo).toBe(rB.fbo);
+    expect(glRec.blits[0].drawFbo).toBe(host.scratchFbo);
+    expect(glRec.blits[1].readFbo).toBe(host.scratchFbo);
+    expect(glRec.blits[1].drawFbo).toBe(rB.fbo);
+    expect(rB.fboTex).toBe(smallTexBefore);
+
+    // Shrinking the large slot A directly triggers trimScratchFbo() when scratch area > 2x new max!
+    glRec.texImage2DCalls.length = 0;
+    tA.resize(20, 8);
+    tA.update(fA);
+    rA.render(fA, LOOK, OV);
+    expect(host.scratchW).toBe(rA.fboW);
+    expect(host.scratchH).toBe(rA.fboH);
+    expect(glRec.texImage2DCalls.some((c) => c.tex === host.scratchTex && c.w === rA.fboW && c.h === rA.fboH)).toBe(true);
+
+    // Re-grow slot A, scroll to enlarge scratch again, then hide slot A -> trims scratch down to slot B!
+    tA.resize(40, 16);
+    for (let i = 0; i < 18; i++) tA.writeText(`BIG2-${i}${i < 17 ? '\r\n' : ''}`);
+    tA.update(fA);
+    rA.render(fA, LOOK, OV);
+    tA.writeText('\r\nA-big2');
+    tA.update(fA);
+    rA.render(fA, LOOK, OV);
+    expect(host.scratchW).toBe(rA.fboW);
+    expect(host.scratchH).toBe(rA.fboH);
+
+    glRec.texImage2DCalls.length = 0;
+    rA.setVisible(false);
+    expect(host.scratchW).toBe(rB.fboW);
+    expect(host.scratchH).toBe(rB.fboH);
+    expect(glRec.texImage2DCalls.some((c) => c.tex === host.scratchTex && c.w === rB.fboW && c.h === rB.fboH)).toBe(true);
+
+    // Hiding the last active slot B deletes scratchFbo & scratchTex completely!
+    const fbosDelBefore = glRec.fbosDeleted;
+    const texDelBefore = glRec.texturesDeleted;
+    rB.setVisible(false);
+    expect(host.scratchFbo).toBeNull();
+    expect(host.scratchTex).toBeNull();
+    expect(host.scratchW).toBe(0);
+    expect(host.scratchH).toBe(0);
+    expect(glRec.fbosDeleted).toBeGreaterThanOrEqual(fbosDelBefore + 2); // slot B fbo + scratchFbo
+    expect(glRec.texturesDeleted).toBeGreaterThanOrEqual(texDelBefore + 3); // slot B fboTex + bgTex + scratchTex
+
+    tA.dispose();
+    tB.dispose();
+    rA.dispose();
+    rB.dispose();
+  });
+
+  it('reclaims SharedAtlas shelves with clearRect, compacts before doubling, shrinks back to 1024 on release-before-acquire, and uploads directly via WebGL2 UNPACK_*', () => {
+    const clearCalls: Array<[number, number, number, number]> = [];
+    const fake2d = makeFake2D();
+    const origClear = fake2d.ctx.clearRect;
+    fake2d.ctx.clearRect = ((x: number, y: number, w: number, h: number) => {
+      clearCalls.push([x, y, w, h]);
+      origClear.call(fake2d.ctx);
+    }) as typeof fake2d.ctx.clearRect;
+    (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = class {
+      constructor(
+        public width: number,
+        public height: number,
+      ) {}
+      getContext() {
+        return fake2d.ctx;
+      }
+    };
+
+    // 1. Multi-partition shelf reclamation: interior band reused with clearRect, tail band lowers usedHeight.
+    const atlas = new SharedAtlas(1024, document);
+    const pA = atlas.acquirePartition(METRICS_A); // ch = 16 -> shelf y = 0..16
+    const pB = atlas.acquirePartition(METRICS_B); // ch = 20 -> shelf y = 16..36
+    const pA2 = atlas.acquirePartition({ ...METRICS_A, fontPx: 14 }); // ch = 16 -> shelf y = 36..52
+    const pTail = atlas.acquirePartition({ ...METRICS_B, fontPx: 18 }); // ch = 20 -> shelf y = 52..72
+
+    atlas.getCodeId(pA, 0x41, 1, false, false);
+    const idB = atlas.getCodeId(pB, 0x42, 1, false, false);
+    atlas.getCodeId(pA2, 0x43, 1, false, false);
+    atlas.getCodeId(pTail, 0x44, 1, false, false);
+    expect(atlas.slotY[idB]).toBe(16);
+    expect(atlas.usedHeight).toBe(72);
+
+    // Releasing tail lowers nextShelfY immediately (72 -> 52).
+    atlas.releasePartition(pTail);
+    expect(atlas.usedHeight).toBe(52);
+
+    // Releasing interior pB puts [16, 36) into freeShelves; a new ch=20 partition reuses y=16 and calls clearRect!
+    atlas.releasePartition(pB);
+    clearCalls.length = 0;
+    const pBNew = atlas.acquirePartition({ ...METRICS_B, fontPx: 17 });
+    const idBNew = atlas.getCodeId(pBNew, 0x45, 1, false, false);
+    expect(atlas.slotY[idBNew]).toBe(16);
+    expect(clearCalls).toContainEqual([0, 16, 1024, 20]);
+
+    atlas.releasePartition(pA);
+    atlas.releasePartition(pA2);
+    atlas.releasePartition(pBNew);
+    expect(atlas.partitionCount).toBe(0);
+    expect(atlas.usedHeight).toBe(0);
+
+    // 2. Compaction before doubling: when freeHeight >= 25% of atlas height, reset() compacts at 1024 instead of growing to 2048!
+    const compactAtlas = new SharedAtlas(256, document);
+    const liveParts: ReturnType<SharedAtlas['acquirePartition']>[] = [];
+    const dropParts: ReturnType<SharedAtlas['acquirePartition']>[] = [];
+    // Allocate 12 shelves of height 20 (= 240px of 256px) alternating live/drop.
+    for (let i = 0; i < 12; i++) {
+      const m: Metrics = { ...METRICS_B, ch: 20, fontPx: 10 + i };
+      const part = compactAtlas.acquirePartition(m);
+      compactAtlas.getCodeId(part, 0x41, 1, false, false);
+      if (i % 2 === 0 && i < 10)
+        dropParts.push(part); // 5 shelves * 20 = 100px >= 64px (25% of 256)
+      else liveParts.push(part);
+    }
+    expect(compactAtlas.usedHeight).toBe(240);
+    for (const dp of dropParts) compactAtlas.releasePartition(dp);
+    expect(compactAtlas.size).toBe(256);
+    // Request a shelf of height 24 (> any 20px free band, and 240 + 24 > 256):
+    // freeHeight = 100 >= 256 * 0.25 = 64 -> compacts in place at 256 without doubling to 512!
+    const genBeforeCompact = compactAtlas.generation;
+    const tall = compactAtlas.acquirePartition({ ...METRICS_B, ch: 24, fontPx: 99 });
+    const tallId = compactAtlas.getCodeId(tall, 0x41, 1, false, false);
+    expect(compactAtlas.size).toBe(256);
+    expect(compactAtlas.generation).toBe(genBeforeCompact + 1);
+    expect(compactAtlas.slotY[tallId]).toBe(0);
+    for (const lp of liveParts) compactAtlas.releasePartition(lp);
+    compactAtlas.releasePartition(tall);
+
+    // 3. Single-pane zoom (release-before-acquire) shrinks a grown 2048 atlas & GPU atlasTex back to 1024!
+    const slot = makeSlotEl(document, { left: 0, top: 0, width: 240, height: 120 });
+    const r = createSharedRenderer(slot.el)!;
+    const host = r.host;
+    r.setMetrics({ ...METRICS_A, cw: 300, ch: 600 });
+    const t = makeTerm(10, 4);
+    t.writeText('ABCD');
+    const f = newFrame(10, 4);
+    t.update(f);
+    // Force atlas to grow to 2048 by adding glyphs taller than 1024 across shelves.
+    r.render(f, LOOK, OV);
+    expect(host.atlas.size).toBe(2048);
+
+    // Zooming the sole pane releases the old partition BEFORE acquiring the new one -> shrinks back to 1024!
+    const genBeforeZoom = host.atlas.generation;
+    glRec.texImage2DCalls.length = 0;
+    r.setMetrics(METRICS_A);
+    expect(host.atlas.size).toBe(1024);
+    expect(host.atlas.usedHeight).toBe(0);
+    expect(host.atlas.generation).toBeGreaterThan(genBeforeZoom);
+
+    // Next render uploads to the shrunk 1024x1024 GPU atlasTex via direct WebGL2 UNPACK_* with 0 getImageData calls!
+    fake2d.resetCalls();
+    glRec.texSubImage2DCalls.length = 0;
+    r.render(f, LOOK, OV);
+    expect(fake2d.calls).toBe(0);
+    expect(glRec.texImage2DCalls.some((c) => c.tex === host.atlasTex && c.w === 1024 && c.h === 1024)).toBe(true);
+    const atlasSubs = glRec.texSubImage2DCalls.filter((c) => c.tex === host.atlasTex);
+    expect(atlasSubs.length).toBeGreaterThan(0);
+    for (const sub of atlasSubs) {
+      expect(sub.src).toBe(host.atlas.canvas);
+      expect(sub.rowLength).toBe(1024);
+      expect(sub.skipPixels).toBe(sub.x);
+      expect(sub.skipRows).toBe(sub.y);
+    }
+    // CRITICAL: UNPACK_* reset to 0 after uploadAtlas() so bgTex Uint8Array uploads see stride 0!
+    expect(glRec.pixelStore[0x0cf2]).toBe(0);
+    expect(glRec.pixelStore[0x0cf3]).toBe(0);
+    expect(glRec.pixelStore[0x0cf4]).toBe(0);
+
+    // Even if texSubImage2D throws mid-upload, finally resets UNPACK_* back to 0!
+    const origSub = glRec.gl.texSubImage2D;
+    glRec.gl.texSubImage2D = () => {
+      throw new Error('simulated GL error');
+    };
+    host.atlas.markAllDirty();
+    expect(() => host.uploadAtlas()).toThrow('simulated GL error');
+    expect(glRec.pixelStore[0x0cf2]).toBe(0);
+    expect(glRec.pixelStore[0x0cf3]).toBe(0);
+    expect(glRec.pixelStore[0x0cf4]).toBe(0);
+    glRec.gl.texSubImage2D = origSub;
+
+    // Fallback when minimal mock GL lacks UNPACK_* constants: uses getImageData cleanly.
+    const savedRowLen = (glRec.gl as unknown as Record<string, unknown>).UNPACK_ROW_LENGTH;
+    delete (glRec.gl as unknown as Record<string, unknown>).UNPACK_ROW_LENGTH;
+    fake2d.resetCalls();
+    host.atlas.markAllDirty();
+    host.uploadAtlas();
+    expect(fake2d.calls).toBeGreaterThan(0);
+    (glRec.gl as unknown as Record<string, unknown>).UNPACK_ROW_LENGTH = savedRowLen;
+
+    t.dispose();
+    r.dispose();
   });
 });

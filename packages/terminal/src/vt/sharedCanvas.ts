@@ -71,6 +71,11 @@ export class SharedWebGLHost {
   glyphProg!: WebGLProgram;
   compositeProg!: WebGLProgram;
   atlasTex!: WebGLTexture;
+  // Single host-shared scratch FBO/texture for spec-compliant non-overlapping scroll blits.
+  scratchFbo: WebGLFramebuffer | null = null;
+  scratchTex: WebGLTexture | null = null;
+  scratchW = 0;
+  scratchH = 0;
   private quad!: WebGLBuffer;
   private corners!: WebGLBuffer;
   instances!: WebGLBuffer;
@@ -262,7 +267,108 @@ export class SharedWebGLHost {
 
   removeSlot(slot: SharedGLSlotRenderer) {
     if (!this.slots.delete(slot)) return;
+    this.trimScratchFbo();
     this.markComposite();
+  }
+
+  private ensureScratchFbo(w: number, h: number): void {
+    if (this.scratchFbo && this.scratchTex && this.scratchW >= w && this.scratchH >= h) return;
+    let maxActiveW = w;
+    let maxActiveH = h;
+    for (const s of this.slots) {
+      if (s.fbo && s.fboTex) {
+        if (s.fboW > maxActiveW) maxActiveW = s.fboW;
+        if (s.fboH > maxActiveH) maxActiveH = s.fboH;
+      }
+    }
+    const nextW = Math.max(Math.min(this.scratchW, maxActiveW), w);
+    const nextH = Math.max(Math.min(this.scratchH, maxActiveH), h);
+    const gl = this.gl;
+    if (!this.scratchFbo) this.scratchFbo = gl.createFramebuffer()!;
+    if (!this.scratchTex) this.scratchTex = createNearestTex(gl);
+    gl.bindTexture(gl.TEXTURE_2D, this.scratchTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, nextW, nextH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.scratchFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.scratchTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.scratchW = nextW;
+    this.scratchH = nextH;
+  }
+
+  /** Performs a spec-compliant non-overlapping vertical scroll blit for `slot`
+   * using the single host-shared scratch FBO. Equal-sized slots take a 1-blit
+   * swap fast path; mixed split sizes take 2 non-overlapping blits with zero
+   * `texImage2D` reallocation. */
+  blitScroll(slot: SharedGLSlotRenderer, srcY0: number, srcY1: number, dstY0: number, dstY1: number): void {
+    if (!slot.fbo || !slot.fboTex || slot.fboW <= 0 || slot.fboH <= 0) return;
+    const w = slot.fboW;
+    const h = slot.fboH;
+    this.ensureScratchFbo(w, h);
+    const gl = this.gl;
+    gl.disable(gl.SCISSOR_TEST);
+    if (this.scratchW === w && this.scratchH === h) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, slot.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.scratchFbo);
+      gl.blitFramebuffer(0, srcY0, w, srcY1, 0, dstY0, w, dstY1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+
+      const tmpFbo = slot.fbo;
+      const tmpTex = slot.fboTex;
+      slot.fbo = this.scratchFbo;
+      slot.fboTex = this.scratchTex;
+      this.scratchFbo = tmpFbo;
+      this.scratchTex = tmpTex;
+    } else {
+      const copyH = srcY1 - srcY0;
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, slot.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.scratchFbo);
+      gl.blitFramebuffer(0, srcY0, w, srcY1, 0, 0, w, copyH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.scratchFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, slot.fbo);
+      gl.blitFramebuffer(0, 0, w, copyH, 0, dstY0, w, dstY1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+  }
+
+  /** Deletes the host scratch FBO when no active slot FBOs remain, or shrinks
+   * it to `(maxW, maxH)` when its area exceeds 2x the largest active slot. */
+  trimScratchFbo(): void {
+    if (!this.scratchFbo && !this.scratchTex) return;
+    if (this.contextLost) {
+      this.scratchFbo = null;
+      this.scratchTex = null;
+      this.scratchW = 0;
+      this.scratchH = 0;
+      return;
+    }
+    let maxW = 0;
+    let maxH = 0;
+    for (const s of this.slots) {
+      if (s.fbo && s.fboTex && s.fboW > 0 && s.fboH > 0) {
+        if (s.fboW > maxW) maxW = s.fboW;
+        if (s.fboH > maxH) maxH = s.fboH;
+      }
+    }
+    const gl = this.gl;
+    if (maxW === 0 || maxH === 0) {
+      if (this.scratchFbo) gl.deleteFramebuffer(this.scratchFbo);
+      if (this.scratchTex) gl.deleteTexture(this.scratchTex);
+      this.scratchFbo = null;
+      this.scratchTex = null;
+      this.scratchW = 0;
+      this.scratchH = 0;
+      return;
+    }
+    if (this.scratchW * this.scratchH > 2 * maxW * maxH) {
+      gl.bindTexture(gl.TEXTURE_2D, this.scratchTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, maxW, maxH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.scratchW = maxW;
+      this.scratchH = maxH;
+    }
   }
 
   /** Ensures shared canvas pixel dimensions match exact physical backing-store
@@ -311,7 +417,9 @@ export class SharedWebGLHost {
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, bytes);
   }
 
-  /** Uploads only the newly added sub-rectangles of the shared glyph atlas. */
+  /** Uploads only the newly added sub-rectangles of the shared glyph atlas.
+   * Uses WebGL2 UNPACK_ROW_LENGTH/UNPACK_SKIP_* to upload directly from the
+   * 2D atlas canvas without `getImageData()` readbacks when supported. */
   uploadAtlas() {
     const gl = this.gl;
     const a = this.atlas;
@@ -326,17 +434,41 @@ export class SharedWebGLHost {
     const count = a.dirtyCount;
     if (count === 0) return;
     const rects = a.dirtyRects;
-    for (let i = 0; i < count; i++) {
-      const o = i * 4;
-      const x = rects[o];
-      const y = rects[o + 1];
-      const w = Math.min(rects[o + 2], a.size - x);
-      const h = Math.min(rects[o + 3], a.size - y);
-      if (w <= 0 || h <= 0) continue;
-      const img = a.ctx?.getImageData(x, y, w, h);
-      if (img) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
-        this.stats.atlasSubUploads++;
+    const directSubUpload =
+      typeof gl.UNPACK_ROW_LENGTH === 'number' && typeof gl.UNPACK_SKIP_PIXELS === 'number' && typeof gl.UNPACK_SKIP_ROWS === 'number';
+    if (directSubUpload) {
+      try {
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, a.size);
+        for (let i = 0; i < count; i++) {
+          const o = i * 4;
+          const x = rects[o];
+          const y = rects[o + 1];
+          const w = Math.min(rects[o + 2], a.size - x);
+          const h = Math.min(rects[o + 3], a.size - y);
+          if (w <= 0 || h <= 0) continue;
+          gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, x);
+          gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, a.canvas);
+          this.stats.atlasSubUploads++;
+        }
+      } finally {
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const o = i * 4;
+        const x = rects[o];
+        const y = rects[o + 1];
+        const w = Math.min(rects[o + 2], a.size - x);
+        const h = Math.min(rects[o + 3], a.size - y);
+        if (w <= 0 || h <= 0) continue;
+        const img = a.ctx?.getImageData(x, y, w, h);
+        if (img) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
+          this.stats.atlasSubUploads++;
+        }
       }
     }
     a.clearDirty();
@@ -477,6 +609,10 @@ export class SharedWebGLHost {
     this.lost = true;
     this.atlasTexSize = 0;
     this.instanceCap = 0;
+    this.scratchFbo = null;
+    this.scratchTex = null;
+    this.scratchW = 0;
+    this.scratchH = 0;
     for (const slot of this.slots) slot.invalidateGpuHandles();
   }
 
@@ -522,6 +658,12 @@ export class SharedWebGLHost {
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     if (!this.lost) {
       const gl = this.gl;
+      if (this.scratchFbo) gl.deleteFramebuffer(this.scratchFbo);
+      if (this.scratchTex) gl.deleteTexture(this.scratchTex);
+      this.scratchFbo = null;
+      this.scratchTex = null;
+      this.scratchW = 0;
+      this.scratchH = 0;
       gl.deleteTexture(this.atlasTex);
       gl.deleteBuffer(this.quad);
       gl.deleteBuffer(this.corners);

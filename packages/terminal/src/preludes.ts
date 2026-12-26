@@ -13,6 +13,10 @@ import { scopedKey, inClientScope, onForgetClientScope } from '@workspace/client
 
 /** The emulator's per-terminal replay budget. */
 export const PRELUDE_MAX_BYTES = 2 * 1024 * 1024;
+/** Maximum distinct terminal preludes retained in page memory. */
+export const PRELUDE_MAX_ENTRIES = 32;
+/** Maximum aggregate bytes retained across all terminal preludes in page memory. */
+export const PRELUDE_MAX_TOTAL_BYTES = 16 << 20;
 
 /** The most characters of a prelude's note. */
 const NOTE_MAX = 400;
@@ -45,8 +49,62 @@ export interface Prelude {
 
 const preludes = new Map<string, Prelude>();
 const listeners = new Map<string, Set<() => void>>();
+let totalBytes = 0;
 
 const keyOf = (m: string, terminal: string) => scopedKey(`${m}\n${terminal}`);
+
+function entryBytes(p: Prelude): number {
+  return p.bytes.byteLength + (p.note ? p.note.length * 2 : 0);
+}
+
+function touchPrelude(key: string, p: Prelude): void {
+  preludes.delete(key);
+  preludes.set(key, p);
+}
+
+function deletePreludeEntry(key: string): boolean {
+  const prev = preludes.get(key);
+  if (!prev) return false;
+  preludes.delete(key);
+  totalBytes -= entryBytes(prev);
+  return true;
+}
+
+function putPreludeEntry(key: string, next: Prelude): void {
+  const prev = preludes.get(key);
+  if (prev) {
+    preludes.delete(key);
+    totalBytes -= entryBytes(prev);
+  }
+  preludes.set(key, next);
+  totalBytes += entryBytes(next);
+}
+
+/** Evicts least-recently-used preludes until entry count and aggregate bytes
+ * are within bounds. Prefers entries without active listeners first, and NEVER
+ * invokes listeners (so eviction never triggers reattach() storms on live panes). */
+function evictIfNeeded(keepKey: string): void {
+  while (preludes.size > PRELUDE_MAX_ENTRIES || totalBytes > PRELUDE_MAX_TOTAL_BYTES) {
+    let victim: string | undefined;
+    for (const k of preludes.keys()) {
+      if (k === keepKey) continue;
+      if (!listeners.get(k)?.size) {
+        victim = k;
+        break;
+      }
+    }
+    if (victim === undefined) {
+      for (const k of preludes.keys()) {
+        if (k !== keepKey) {
+          victim = k;
+          break;
+        }
+      }
+    }
+    if (victim === undefined) break;
+    deletePreludeEntry(victim);
+  }
+}
 
 /** The note as one line of plain text: no control characters, bounded. */
 function plainLine(s: string): string {
@@ -83,12 +141,19 @@ export function setPrelude(m: string, terminal: string, bytes: Uint8Array | unde
   if (bytes?.length && ok) {
     const line = note === undefined ? undefined : plainLine(note);
     const g = gridOf(grid);
-    if (was && sameBytes(was.bytes, bytes) && was.note === line && was.cols === g?.cols && was.rows === g?.rows) return true;
+    if (was && sameBytes(was.bytes, bytes) && was.note === line && was.cols === g?.cols && was.rows === g?.rows) {
+      touchPrelude(key, was);
+      return true;
+    }
     next = { bytes, ...(line === undefined ? {} : { note: line }), ...g };
   }
   if (!next && !was) return ok;
-  if (next) preludes.set(key, next);
-  else preludes.delete(key);
+  if (next) {
+    putPreludeEntry(key, next);
+    evictIfNeeded(key);
+  } else {
+    deletePreludeEntry(key);
+  }
   const live = listeners.get(key);
   if (live)
     for (const notify of [...live]) {
@@ -100,7 +165,10 @@ export function setPrelude(m: string, terminal: string, bytes: Uint8Array | unde
 
 /** What terminal of machine m shows above its output, if anything. */
 export function preludeOf(m: string, terminal: string): Prelude | undefined {
-  return preludes.get(keyOf(m, terminal));
+  const key = keyOf(m, terminal);
+  const p = preludes.get(key);
+  if (p) touchPrelude(key, p);
+  return p;
 }
 
 /** Calls fn whenever the prelude of terminal of machine m appears,
@@ -117,7 +185,7 @@ export function onPrelude(m: string, terminal: string, fn: () => void): () => vo
 }
 
 onForgetClientScope((scope) => {
-  for (const id of preludes.keys()) if (inClientScope(id, scope)) preludes.delete(id);
+  for (const id of [...preludes.keys()]) if (inClientScope(id, scope)) deletePreludeEntry(id);
   for (const [id, set] of listeners)
     if (inClientScope(id, scope)) {
       set.clear();
