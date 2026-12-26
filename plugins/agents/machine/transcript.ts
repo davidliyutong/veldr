@@ -6,9 +6,11 @@
 // host filesystem paths or prose errors (error codes only).
 import { createHash } from 'node:crypto';
 import { watch as fsWatch, type FSWatcher } from 'node:fs';
+import { type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { byId, validSessionIdFor } from '../../../backend/shared/agents/kinds.ts';
+import { waitForResult } from '../../../backend/shared/lib/wait.ts';
 import {
   parseOpenCodeSession,
   tailJsonlTranscript,
@@ -29,9 +31,12 @@ import {
   fileStatProof,
   hashRowSnapshot,
   isNewlineBoundary,
+  sqliteStamp,
   verifyPrefix,
   type PrefixHash,
   type PrefixProof,
+  type PrefixVerification,
+  type SQLiteStamp,
 } from '../../../backend/machine/agents/version.ts';
 
 /** Safety timeout cap while watching parent directories for transcript growth. */
@@ -87,22 +92,59 @@ const MAX_TAIL_CURSORS = 128;
 /** Per-session verification state kept on a Resolver so forward tails detect
  * in-place rewrites before the client's cursor without breaking pure appends. */
 type TailCursorState =
-  | { readonly kind: 'jsonl'; readonly identity: string; readonly epoch: number; readonly proof: PrefixProof }
-  | { readonly kind: 'opencode'; readonly identity: string; readonly epoch: number; readonly msgDigests: readonly string[] };
+  | {
+      readonly kind: 'jsonl';
+      readonly identity: string;
+      readonly stamp: string;
+      readonly epoch: number;
+      readonly proof: PrefixProof;
+    }
+  | {
+      readonly kind: 'opencode';
+      readonly identity: string;
+      readonly dbStamp: string;
+      readonly msgCount: number;
+      readonly title?: string;
+      readonly epoch: number;
+      readonly msgDigests: readonly string[];
+    };
 
 const tailCursors = new WeakMap<Resolver, Map<string, TailCursorState>>();
 
-function cursorMap(r: Resolver): Map<string, TailCursorState> {
-  let m = tailCursors.get(r);
+interface FhHold {
+  readonly settled: boolean;
+  readonly promise: Promise<unknown>;
+}
+
+interface InFlightVerify {
+  readonly ac: AbortController;
+  promise: Promise<PrefixVerification>;
+  settled: boolean;
+  waiters: number;
+  hashTaken: boolean;
+}
+
+interface InFlightAdvance {
+  readonly ac: AbortController;
+  promise: Promise<PrefixProof | undefined>;
+  settled: boolean;
+  waiters: number;
+}
+
+const inFlightVerifies = new WeakMap<Resolver, Map<string, InFlightVerify>>();
+const inFlightAdvances = new WeakMap<Resolver, Map<string, InFlightAdvance>>();
+
+function resolverMap<V>(wm: WeakMap<Resolver, Map<string, V>>, r: Resolver): Map<string, V> {
+  let m = wm.get(r);
   if (!m) {
     m = new Map();
-    tailCursors.set(r, m);
+    wm.set(r, m);
   }
   return m;
 }
 
 function getCursor(r: Resolver, key: string): TailCursorState | undefined {
-  const m = cursorMap(r);
+  const m = resolverMap(tailCursors, r);
   const hit = m.get(key);
   if (!hit) return undefined;
   m.delete(key);
@@ -111,10 +153,116 @@ function getCursor(r: Resolver, key: string): TailCursorState | undefined {
 }
 
 function setCursor(r: Resolver, key: string, state: TailCursorState): void {
-  const m = cursorMap(r);
+  const m = resolverMap(tailCursors, r);
+  const cur = m.get(key);
+  if (cur && cur.kind === state.kind && cur.identity === state.identity && cur.epoch > state.epoch) return;
   m.delete(key);
   if (m.size >= MAX_TAIL_CURSORS) m.delete(m.keys().next().value!);
   m.set(key, state);
+}
+
+/** Coalesces concurrent `verifyPrefix` calls for the same `(cursor, stamp, proof)`
+ * per Resolver with ref-counted cancellation (only aborts the underlying verify
+ * when every waiter aborts) and hands the mutable `NativePrefixHasher` at most once. */
+async function verifyPrefixCoalesced(
+  r: Resolver,
+  key: string,
+  fh: FileHandle,
+  off: number,
+  proof: PrefixProof,
+  signal: AbortSignal | undefined,
+  holdFh: (hold: FhHold) => void,
+): Promise<PrefixVerification> {
+  signal?.throwIfAborted();
+  const map = resolverMap(inFlightVerifies, r);
+  let entry = map.get(key);
+  if (!entry) {
+    const ac = new AbortController();
+    const created: InFlightVerify = {
+      ac,
+      promise: null!,
+      settled: false,
+      waiters: 0,
+      hashTaken: false,
+    };
+    const p = verifyPrefix(fh, off, proof, { requireNewline: false, signal: ac.signal }).finally(() => {
+      created.settled = true;
+      if (map.get(key) === created) map.delete(key);
+    });
+    // Suppress unhandled rejection if all waiters abort before settlement.
+    p.catch(() => {});
+    created.promise = p;
+    entry = created;
+    map.set(key, entry);
+    holdFh(created);
+  }
+  entry.waiters++;
+  try {
+    const res = await waitForResult(entry.promise, signal);
+    if (!res.ok) return { ok: false };
+    if (res.hash && !entry.hashTaken) {
+      entry.hashTaken = true;
+      return { ok: true, hash: res.hash };
+    }
+    return { ok: true };
+  } finally {
+    entry.waiters--;
+    if (entry.waiters === 0 && !entry.settled) {
+      if (map.get(key) === entry) map.delete(key);
+      entry.ac.abort();
+    }
+  }
+}
+
+/** Coalesces concurrent `advancePrefix` calls for the same immutable target proof
+ * per Resolver so followers reuse the leader's incremental proof computation
+ * without sharing any mutable `NativePrefixHasher`. */
+async function advancePrefixCoalesced(
+  r: Resolver,
+  key: string,
+  fh: FileHandle,
+  fromOff: number,
+  toOff: number,
+  priorHash: PrefixHash | undefined,
+  maxFullPrefixBytes: number | undefined,
+  signal: AbortSignal | undefined,
+  holdFh: (hold: FhHold) => void,
+): Promise<PrefixProof | undefined> {
+  signal?.throwIfAborted();
+  const map = resolverMap(inFlightAdvances, r);
+  let entry = map.get(key);
+  if (!entry) {
+    const ac = new AbortController();
+    const created: InFlightAdvance = {
+      ac,
+      promise: null!,
+      settled: false,
+      waiters: 0,
+    };
+    const p = advancePrefix(fh, fromOff, toOff, priorHash, {
+      maxFullPrefixBytes,
+      requireNewline: false,
+      signal: ac.signal,
+    }).finally(() => {
+      created.settled = true;
+      if (map.get(key) === created) map.delete(key);
+    });
+    p.catch(() => {});
+    created.promise = p;
+    entry = created;
+    map.set(key, entry);
+    holdFh(created);
+  }
+  entry.waiters++;
+  try {
+    return await waitForResult(entry.promise, signal);
+  } finally {
+    entry.waiters--;
+    if (entry.waiters === 0 && !entry.settled) {
+      if (map.get(key) === entry) map.delete(key);
+      entry.ac.abort();
+    }
+  }
 }
 
 interface WatchTarget {
@@ -155,6 +303,28 @@ async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOption
     const cursorKey = `${ref.kind}\0${ref.session}`;
     const prevRaw = getCursor(r, cursorKey);
     const prev = prevRaw?.kind === 'opencode' && prevRaw.identity === identity ? prevRaw : undefined;
+    let dbSt: SQLiteStamp | undefined;
+    if (identity) {
+      try {
+        dbSt = await sqliteStamp(loc.path, r.files.uid);
+      } catch {
+        dbSt = undefined;
+      }
+    }
+    if (!back && from > 0 && prev && dbSt && prev.dbStamp !== '' && prev.dbStamp === dbSt.stamp && from === prev.msgCount) {
+      const fileId = st ? opaqueFileId(st.dev, st.ino, `${st.birthtimeNs}:${ref.session}:${prev.epoch}`) : '';
+      return {
+        tail: {
+          ...base,
+          ...(fileId ? { file: fileId } : {}),
+          first: from,
+          next: from,
+          ...(prev.title ? { title: prev.title } : {}),
+          events: [],
+        },
+        targetPath: loc.path,
+      };
+    }
     const rows = await readOpenCodeSessionRows(r, loc.path, ref.session, opts.signal);
     if (!rows) {
       const fileId = st ? opaqueFileId(st.dev, st.ino, `${st.birthtimeNs}:${ref.session}:${prev?.epoch ?? 0}`) : '';
@@ -209,7 +379,15 @@ async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOption
       }
     }
     if (identity) {
-      setCursor(r, cursorKey, { kind: 'opencode', identity, epoch, msgDigests });
+      setCursor(r, cursorKey, {
+        kind: 'opencode',
+        identity,
+        dbStamp: dbSt?.stamp ?? '',
+        msgCount: decodedMessages.length,
+        ...(rows.title ? { title: rows.title } : {}),
+        epoch,
+        msgDigests,
+      });
     }
     const fileId = st ? opaqueFileId(st.dev, st.ino, `${st.birthtimeNs}:${ref.session}:${epoch}`) : '';
     const page = parseOpenCodeSession(decodedMessages, effectiveFrom, back, maxBytes, opts.lim);
@@ -241,10 +419,16 @@ async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOption
   }
   const rawPath = (opened as { path?: unknown; file?: { path?: unknown } }).path ?? (opened as { file?: { path?: unknown } }).file?.path;
   const targetPath = typeof rawPath === 'string' && rawPath.startsWith('/') ? rawPath : undefined;
+  const fhHolds: FhHold[] = [];
+  const holdFh = (hold: FhHold) => {
+    fhHolds.push(hold);
+  };
   try {
     const st = await opened.fh.stat({ bigint: true });
-    const size = Number(st.size);
-    const identity = fileStatProof(st).identity;
+    const statProof = fileStatProof(st);
+    const size = statProof.size;
+    const identity = statProof.identity;
+    const stamp = statProof.stamp;
     const cursorKey = `${ref.kind}\0${ref.session}`;
     const prevRaw = getCursor(r, cursorKey);
     const prev = prevRaw?.kind === 'jsonl' && prevRaw.identity === identity ? prevRaw : undefined;
@@ -258,16 +442,43 @@ async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOption
         effectiveFrom = 0;
         epoch++;
       } else if (prev && prev.proof.off === from) {
-        const check = await verifyPrefix(opened.fh, from, prev.proof, { requireNewline: false, signal: opts.signal });
+        if (size === from && prev.stamp === stamp) {
+          return {
+            tail: {
+              ...base,
+              file: opaqueFileId(st.dev, st.ino, `${st.birthtimeNs}:${epoch}`),
+              first: from,
+              next: from,
+              events: [],
+            },
+            targetPath,
+          };
+        }
+        const verifyKey = `${cursorKey}\0${stamp}\0${prev.proof.off}\0${prev.proof.sha256}`;
+        const check = await verifyPrefixCoalesced(r, verifyKey, opened.fh, from, prev.proof, opts.signal, holdFh);
         if (!check.ok) {
           effectiveFrom = 0;
           epoch++;
         } else {
+          if (size === from) {
+            setCursor(r, cursorKey, { kind: 'jsonl', identity, stamp, epoch, proof: prev.proof });
+            return {
+              tail: {
+                ...base,
+                file: opaqueFileId(st.dev, st.ino, `${st.birthtimeNs}:${epoch}`),
+                first: from,
+                next: from,
+                events: [],
+              },
+              targetPath,
+            };
+          }
           verifiedHash = check.hash;
           reusedProof = true;
         }
       } else if (prev && prev.proof.off > 0 && prev.proof.off < from) {
-        const check = await verifyPrefix(opened.fh, prev.proof.off, prev.proof, { requireNewline: false, signal: opts.signal });
+        const verifyKey = `${cursorKey}\0${stamp}\0${prev.proof.off}\0${prev.proof.sha256}`;
+        const check = await verifyPrefixCoalesced(r, verifyKey, opened.fh, prev.proof.off, prev.proof, opts.signal, holdFh);
         const boundary = check.ok && (from === size || (await isNewlineBoundary(opened.fh, from, opts.signal)));
         if (!boundary) {
           effectiveFrom = 0;
@@ -283,15 +494,36 @@ async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOption
     const res = await tailJsonlTranscript(jsonlFmt, opened.fh, size, effectiveFrom, back, maxBytes, opts.lim, opts.signal, ref.session);
 
     if (res.next > 0 && (!back || !prev || epoch !== prev.epoch || res.next > prev.proof.off)) {
-      const nextProof =
-        reusedProof && res.next === from && prev
-          ? prev.proof
-          : await advancePrefix(opened.fh, reusedProof ? from : 0, res.next, reusedProof ? verifiedHash : undefined, {
-              maxFullPrefixBytes: opts.maxFullPrefixBytes,
-              requireNewline: false,
-              signal: opts.signal,
-            });
-      if (nextProof) setCursor(r, cursorKey, { kind: 'jsonl', identity, epoch, proof: nextProof });
+      const latestRaw = getCursor(r, cursorKey);
+      const latestProof =
+        latestRaw?.kind === 'jsonl' &&
+        latestRaw.identity === identity &&
+        latestRaw.stamp === stamp &&
+        latestRaw.epoch === epoch &&
+        latestRaw.proof.off === res.next &&
+        (opts.maxFullPrefixBytes === undefined || (latestRaw.proof.mode === 'full') === res.next <= opts.maxFullPrefixBytes)
+          ? latestRaw.proof
+          : undefined;
+      let nextProof: PrefixProof | undefined;
+      if (reusedProof && res.next === from && prev) {
+        nextProof = prev.proof;
+      } else if (latestProof) {
+        nextProof = latestProof;
+      } else {
+        const advKey = `${cursorKey}\0${stamp}\0${res.next}\0${opts.maxFullPrefixBytes ?? ''}`;
+        nextProof = await advancePrefixCoalesced(
+          r,
+          advKey,
+          opened.fh,
+          reusedProof && verifiedHash ? from : 0,
+          res.next,
+          reusedProof ? verifiedHash : undefined,
+          opts.maxFullPrefixBytes,
+          opts.signal,
+          holdFh,
+        );
+      }
+      if (nextProof) setCursor(r, cursorKey, { kind: 'jsonl', identity, stamp, epoch, proof: nextProof });
     }
 
     return {
@@ -308,7 +540,12 @@ async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOption
       targetPath,
     };
   } finally {
-    await opened.fh.close().catch(() => {});
+    const pending = fhHolds.filter((h) => !h.settled).map((h) => h.promise);
+    if (pending.length > 0) {
+      void Promise.allSettled(pending).finally(() => opened.fh.close().catch(() => {}));
+    } else {
+      await opened.fh.close().catch(() => {});
+    }
   }
 }
 

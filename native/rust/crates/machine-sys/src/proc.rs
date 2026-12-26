@@ -521,6 +521,7 @@ mod procfs {
     use std::fs::{self, File};
     use std::io::Read;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(target_os = "linux")]
     use std::sync::OnceLock;
 
@@ -591,6 +592,13 @@ mod procfs {
     }
 
     pub(super) fn boot_time_ms(root: &str) -> Option<u64> {
+        static BOOT_TIME_MS: AtomicU64 = AtomicU64::new(0);
+        if root == "/proc" {
+            let cached = BOOT_TIME_MS.load(Ordering::Relaxed);
+            if cached != 0 {
+                return Some(cached);
+            }
+        }
         let p = Path::new(root).join("stat");
         let raw = read_bounded(&p, STAT_READ_MAX)?;
         let text = String::from_utf8_lossy(&raw);
@@ -598,7 +606,11 @@ mod procfs {
             if let Some(val) = line.strip_prefix("btime ") {
                 let sec: u64 = val.trim().parse().ok()?;
                 if sec > 0 {
-                    return Some(sec * 1000);
+                    let ms = sec.checked_mul(1000)?;
+                    if root == "/proc" {
+                        BOOT_TIME_MS.store(ms, Ordering::Relaxed);
+                    }
+                    return Some(ms);
                 }
             }
         }
@@ -1207,5 +1219,38 @@ mod tests {
     fn normalize_posix_paths() {
         assert_eq!(normalize_posix("/a/b/../c//d/."), "/a/c/d");
         assert_eq!(normalize_posix("/"), "/");
+    }
+
+    #[test]
+    fn boot_time_ms_never_caches_synthetic_roots_or_zero() {
+        let base = std::env::temp_dir().join(format!("machine-sys-btime-{}", std::process::id()));
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        let root_zero = base.join("zero");
+        let _ = std::fs::remove_dir_all(&base);
+        for d in [&root_a, &root_b, &root_zero] {
+            std::fs::create_dir_all(d.join("42")).unwrap();
+            std::fs::write(
+                d.join("42").join("stat"),
+                "42 (app) S 1 42 42 0 42 0 0 0 0 0 0 0 0 0 20 0 1 0 250 0 0\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(root_a.join("stat"), "cpu 0 0 0 0\nbtime 1700000000\n").unwrap();
+        std::fs::write(root_b.join("stat"), "cpu 0 0 0 0\nbtime 1700000500\n").unwrap();
+        std::fs::write(root_zero.join("stat"), "cpu 0 0 0 0\nbtime 0\n").unwrap();
+
+        let a_ms = start_of(42, Some(root_a.to_str().unwrap())).unwrap();
+        let b_ms = start_of(42, Some(root_b.to_str().unwrap())).unwrap();
+        assert_eq!(a_ms, 1_700_000_000_000.0 + 2500.0);
+        assert_eq!(b_ms, 1_700_000_500_000.0 + 2500.0);
+        assert!(start_of(42, Some(root_zero.to_str().unwrap())).is_none());
+
+        // Modifying a synthetic root's btime must take effect immediately (no global cache).
+        std::fs::write(root_a.join("stat"), "cpu 0 0 0 0\nbtime 1700001000\n").unwrap();
+        let a_updated = start_of(42, Some(root_a.to_str().unwrap())).unwrap();
+        assert_eq!(a_updated, 1_700_001_000_000.0 + 2500.0);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

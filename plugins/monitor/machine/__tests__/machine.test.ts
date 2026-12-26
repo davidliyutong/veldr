@@ -14,6 +14,7 @@ import { machineOf, rig, type Rig } from '../../../../backend/machine/testing.ts
 import { monitorMachine, type MonitorOptions } from '../index.ts';
 import { darwinMetrics } from '../darwin.ts';
 import { Bounded } from '../io.ts';
+import { linuxMetrics, linuxProcesses } from '../linux.ts';
 import { Rates } from '../rates.ts';
 import { MONITOR_DEFAULTS, type Sampling } from '../sample.ts';
 import { monitorProtocol } from '../../protocol.ts';
@@ -218,6 +219,83 @@ describe('Linux', () => {
     expect(p1.total).toBe(1);
     writeFileSync(join(root, 'uptime'), '2000.50 1900.00\n');
     expect(await a.metrics()).toEqual(m1);
+  });
+
+  test('summary=true reuses in-flight and TTL-fresh full metrics projected to summary shape without re-sampling', async () => {
+    const root = tree(Object.fromEntries(Object.entries(proc(0)).map(([k, v]) => [`proc/${k}`, v])));
+    const sys = tree({
+      'class/hwmon/hwmon0/name': 'coretemp',
+      'class/hwmon/hwmon0/temp1_input': '52000',
+    });
+    const a = await start({ platform: 'linux', procRoot: join(root, 'proc'), sysRoot: sys, cpuGapMs: 25, sampleTtlMs: 5_000 });
+    // Concurrent full + summary: summary attaches to in-flight full and projects cleanly.
+    const [full, concSummary] = await Promise.all([a.metrics(), a.metrics(undefined, true)]);
+    expect(full.disks.length).toBeGreaterThan(0);
+    expect(full.sensors).toEqual({ temps: [{ chip: 'coretemp', label: 'temp1', tempC: 52 }] });
+    expect(full.network.rxBytes).toBe(1000);
+    expect(concSummary).toEqual({
+      ...full,
+      disks: [],
+      sensors: undefined,
+      network: { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 },
+      diskIO: { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 },
+    });
+
+    // Mutate /proc/uptime within TTL: sequential summary still reuses TTL-fresh full without re-reading /proc!
+    writeFileSync(join(root, 'proc', 'uptime'), '9999.00 9000.00\n');
+    const freshSummary = await a.metrics(undefined, true);
+    expect(freshSummary.uptimeSec).toBe(full.uptimeSec);
+    expect(freshSummary).toEqual(concSummary);
+  });
+
+  test('linuxGPUs and linuxProcesses route nvidia-smi through io.cmd and group per-PID reads under proc:<pid>', async () => {
+    const files = Object.fromEntries(Object.entries(proc(0)).map(([k, v]) => [`proc/${k}`, v]));
+    const root = tree({ ...files, passwd: `me:x:${process.getuid!()}:0::/:/bin/sh\n` });
+    const bin = tree({ 'nvidia-smi': '#!/bin/sh\necho "0, NVIDIA A100, 90, 2048, 40960, 55, 200.5, 400.0"\n' });
+    chmodSync(join(bin, 'nvidia-smi'), 0o755);
+
+    const io = new Bounded();
+    const runKeys: string[] = [];
+    const cmdCalls: string[] = [];
+    const origRun = io.run.bind(io);
+    io.run = ((key: string, ms: number, f: () => Promise<unknown>) => {
+      runKeys.push(key);
+      return origRun(key, ms, f);
+    }) as typeof io.run;
+    const origCmd = io.cmd.bind(io);
+    io.cmd = ((file: string, args: string[], o: { env: Record<string, string>; ms: number; signal?: AbortSignal }) => {
+      cmdCalls.push(file);
+      return origCmd(file, args, o);
+    }) as typeof io.cmd;
+
+    const ac = new AbortController();
+    const s: Sampling = {
+      io,
+      rates: new Rates(),
+      o: {
+        ...MONITOR_DEFAULTS,
+        platform: 'linux',
+        procRoot: join(root, 'proc'),
+        sysRoot: root,
+        passwd: join(root, 'passwd'),
+        cpuGapMs: 0,
+      },
+      env: { PATH: `${bin}:${process.env.PATH ?? ''}` },
+      signal: ac.signal,
+    };
+
+    const m = await linuxMetrics(s);
+    expect(m.gpus[0]?.name).toBe('NVIDIA A100');
+    expect(cmdCalls).toEqual(['nvidia-smi']);
+
+    cmdCalls.length = 0;
+    runKeys.length = 0;
+    const procs = await linuxProcesses(s);
+    expect(procs.total).toBe(1);
+    expect(cmdCalls).toEqual(['nvidia-smi']);
+    // All per-PID reads (stat, cmdline, uid, cwd) are grouped into one `proc:<pid>` io.run call.
+    expect(runKeys.filter((k) => k === 'proc:4242')).toHaveLength(1);
+    expect(runKeys.some((k) => k.includes('/4242/stat') || k.includes('/4242/cmdline') || k.endsWith('/4242'))).toBe(false);
   });
 
   test('metrics from /proc and /sys: CPU between samples (twice on the first), memory, rates, disks, GPUs, sensors', async () => {
@@ -427,6 +505,8 @@ describe('macOS (darwinMetrics)', () => {
     const full = await darwinMetrics(mkSample(false));
     expect(spawned.some((c) => c.startsWith('top'))).toBe(false);
     expect(spawned).toContain('sysctl -n vm.swapusage');
+    expect(spawned).toContain('ioreg -r -d 1 -c IOBlockStorageDriver -w 0');
+    expect(spawned).toContain('ioreg -rn AppleSmartBattery -d 1 -w0');
     expect(full.cpu.usagePct).toBe(75);
     expect(full.cpu.perCore).toEqual([75]);
     expect(full.memory.swapTotalBytes).toBe(4096 * 1024 ** 2);

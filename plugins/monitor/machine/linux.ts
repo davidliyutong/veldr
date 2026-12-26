@@ -2,11 +2,12 @@
 // counters, mounts, each process's stat and command line), statfs of the
 // mounted file systems, the GPUs (gpu.ts) and the hwmon sensors
 // (sensors.ts).
+import { readFile, readlink, stat } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { mapLimit } from '../../../backend/shared/lib/wait.ts';
 import { NVIDIA_APPS, NVIDIA_GPUS, drmGPUs, parseNvidiaApps, parseNvidiaGPUs } from './gpu.ts';
-import { onPath, runCmd, type Bounded } from './io.ts';
+import { onPath, type Bounded } from './io.ts';
 import { clampPct, fields, parseInt10, parseNum, parseUint, round1, truncateBytes } from './num.ts';
 import { cpuDeltaPct, type Ticks } from './rates.ts';
 import { sysfsSensors } from './sensors.ts';
@@ -396,7 +397,7 @@ async function linuxDisks(s: Sampling): Promise<Disk[]> {
 async function linuxGPUs(s: Sampling): Promise<GPU[]> {
   const out: GPU[] = [];
   if (await hasNvidia(s)) {
-    const raw = await runCmd('nvidia-smi', NVIDIA_GPUS, { env: s.env, ms: s.o.cmdTimeoutMs, signal: s.signal });
+    const raw = await s.io.cmd('nvidia-smi', NVIDIA_GPUS, { env: s.env, ms: s.o.cmdTimeoutMs, signal: s.signal });
     if (raw !== null) out.push(...parseNvidiaGPUs(raw));
   }
   out.push(...(await drmGPUs(s.io, join(s.o.sysRoot, 'class', 'drm'), out.length, s.o.readMs)));
@@ -411,7 +412,7 @@ export async function linuxProcesses(s: Sampling): Promise<Processes> {
   const now = Date.now();
   const gpuMem = (async () => {
     if (!(await hasNvidia(s))) return null;
-    const raw = await runCmd('nvidia-smi', NVIDIA_APPS, { env: s.env, ms: o.cmdTimeoutMs, signal: s.signal });
+    const raw = await io.cmd('nvidia-smi', NVIDIA_APPS, { env: s.env, ms: o.cmdTimeoutMs, signal: s.signal });
     return raw === null ? null : parseNvidiaApps(raw);
   })();
   const f = factsOf(io);
@@ -437,8 +438,25 @@ export async function linuxProcesses(s: Sampling): Promise<Processes> {
   const ticks = new Map<number, number>();
   const listed = await mapLimit(pids, 32, async (pid): Promise<Process | null> => {
     const dir = join(o.procRoot, String(pid));
-    const st = parsePidStat((await io.text(join(dir, 'stat'), o.readMs)) ?? '');
-    if (!st) return null;
+    const info = await io.run(`proc:${pid}`, o.readMs, async () => {
+      const statRaw = await readFile(join(dir, 'stat'), 'utf8').catch(() => null);
+      const st = parsePidStat(statRaw ?? '');
+      if (!st) return null;
+      const [cmd, uid] = await Promise.all([
+        readFile(join(dir, 'cmdline')).catch(() => null),
+        stat(dir).then(
+          (entry) => entry.uid,
+          () => null,
+        ),
+      ]);
+      // A terminal's processes say where they run (only the user's own can be
+      // read), which maps them to panes; others cost no read.
+      const tty = ttyName(st.ttyNr);
+      const cwd = tty && uid === ownUid() ? await readlink(join(dir, 'cwd')).catch(() => null) : null;
+      return { st, cmd, uid, tty, cwd };
+    });
+    if (!info) return null;
+    const { st, cmd, uid, tty, cwd } = info;
     const t = st.utime + st.stime;
     ticks.set(pid, t);
     let cpuPct = 0;
@@ -450,11 +468,6 @@ export async function linuxProcesses(s: Sampling): Promise<Processes> {
       if (age > 0.5) cpuPct = round1((t / CLK_TCK / age) * 100);
     }
     const rss = st.rssPages * pageSize;
-    const [cmd, uid] = await Promise.all([io.bytes(join(dir, 'cmdline'), o.readMs), io.uid(dir, o.readMs)]);
-    // A terminal's processes say where they run (only the user's own can be
-    // read), which maps them to panes; others cost no read.
-    const tty = ttyName(st.ttyNr);
-    const cwd = tty && uid === ownUid() ? await io.link(join(dir, 'cwd'), o.readMs) : null;
     return {
       ...(tty ? { tty } : {}),
       ...(cwd?.startsWith('/') ? { cwd } : {}),
