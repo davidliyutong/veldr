@@ -12,6 +12,8 @@ export interface PaneFindHost {
   getTerm(): Terminal | undefined;
   isDisposed(): boolean;
   isHidden(): boolean;
+  flushHistory(): void;
+  resetScrollOffset(): void;
   onFind(text?: string): void;
   setOverlayMatches(matches: Overlay['matches'], schedule: boolean): void;
   schedule(): void;
@@ -75,6 +77,7 @@ export class PaneFindController {
     let stepped = false;
     if (this.findPendingSelect && term.findState().total > 0) {
       stepped = term.findStep(1);
+      if (stepped) this.h.resetScrollOffset();
       this.findPendingSelect = false;
     }
     this.matchesChanged();
@@ -100,6 +103,7 @@ export class PaneFindController {
     if (st.query !== this.findQuery || !was) {
       this.cancelRaf();
       this.findQuery = st.query;
+      if (st.query) this.h.flushHistory();
       term.findStart(st.query);
       if (!st.query) {
         this.findPendingSelect = false;
@@ -110,10 +114,12 @@ export class PaneFindController {
         this.stepFind();
       }
     } else if (st.stepSeq !== prev.stepSeq) {
-      if (!term.findStep(st.step) && !term.findComplete()) {
+      let stepped = term.findStep(st.step);
+      if (!stepped && !term.findComplete()) {
         term.findTick(8);
-        term.findStep(st.step);
+        stepped = term.findStep(st.step);
       }
+      if (stepped) this.h.resetScrollOffset();
       this.findPendingSelect = false;
       this.matchesChanged();
       this.h.schedule();

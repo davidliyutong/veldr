@@ -6,7 +6,7 @@ import { displayColors, type Appearance } from '../appearance';
 import { clientScope, clientScopeSignal } from '@workspace/client-core/clientScope';
 import { retryDelay } from '@workspace/client-core/retry';
 import { onPrelude, preludeOf, type Prelude } from '../../preludes';
-import type { SyncKind } from '@workspace/hub-contract/terminal';
+import { FrameKind, type SyncKind } from '@workspace/hub-contract/terminal';
 import type { Display } from '../../connection';
 import { CORE_ENDED, TermError } from '../../protocol';
 import type { Metrics } from '../atlas';
@@ -55,6 +55,9 @@ export interface PaneStreamHost {
   isFocused(): boolean;
   getFocused(): boolean;
   onFocusChange(): void;
+  getScrollOffsetPx(): number;
+  resetScrollOffset(): void;
+  onHistoryProgress(): void;
   resetCursorAndBlink(): void;
   resetHold(): void;
   onHold(held: boolean): void;
@@ -151,6 +154,7 @@ export class PaneStreamController {
   private hiddenQueue: QueuedStreamEvent[] = [];
   private hiddenHead = 0;
   private deliverQueued?: (ev: QueuedStreamEvent, deferAck: boolean, suppressSchedule: boolean) => boolean;
+  private failCurrentStream?: (err: unknown) => void;
 
   get painting() {
     return this.replica ? !this.replica.ready : this.phase.kind === 'attaching' || typeof this.rawPaint === 'object';
@@ -254,8 +258,20 @@ export class PaneStreamController {
     if (this.phase.kind === 'idle') this.begin();
   }
 
+  /** Synchronously completes any in-flight time-sliced snapshot history decode. */
+  flushHistory(): void {
+    if (!this.replica?.loadingHistory) return;
+    try {
+      this.replica.flushHistory();
+    } catch (e) {
+      this.failCurrentStream?.(e);
+    }
+  }
+
   /** A deliberate repaint can buffer keystrokes only until this specific attempt settles. */
   reattach(): boolean {
+    if (this.phase.kind !== 'attached' || this.inactive) return false;
+    this.flushHistory();
     if (this.phase.kind !== 'attached' || this.inactive) return false;
     const { stream } = this.phase;
     this.clearHiddenQueue();
@@ -310,6 +326,7 @@ export class PaneStreamController {
       if (metrics) next.resize(next.cols, next.rows, metrics.cw, metrics.ch);
       this.configure(next);
       this.h.setFrame(newFrame(next.cols, next.rows));
+      this.h.resetScrollOffset();
       this.h.resetCursorAndBlink();
       this.h.getRenderer()?.invalidate();
     };
@@ -344,6 +361,7 @@ export class PaneStreamController {
       this.retry(failures, e);
       if (stream !== undefined) link.detach(stream);
     };
+    this.failCurrentStream = broken;
     const deliverEvent = (ev: QueuedStreamEvent, deferAck: boolean, suppressSchedule: boolean): boolean => {
       if (!active()) return false;
       if (ev.kind === 'resized') {
@@ -351,12 +369,14 @@ export class PaneStreamController {
           broken(new Error('terminal: unsequenced resize'));
           return false;
         }
+        this.h.resetScrollOffset();
         legacy().resize(ev.cols, ev.rows);
         if (!this.h.isHidden() && !suppressSchedule) this.h.schedule();
         return true;
       }
       try {
         if (ev.syncKind !== undefined && this.replica) {
+          if (ev.syncKind === FrameKind.Grid) this.h.resetScrollOffset();
           this.replica.accept(ev.syncKind, ev.data);
           announce();
         } else if (!this.replica && ev.syncKind === undefined) {
@@ -414,14 +434,20 @@ export class PaneStreamController {
                   const term = this.h.getTerm()!;
                   this.configure(term);
                   if (restored && prelude) prependPrelude(vt, term, prelude, this.h.o.scrollback());
-                  if (restored) restorePaneScroll(this.h.o.m, this.h.o.address, term, this.h.getFrame());
-                  else {
+                  if (restored) {
+                    this.h.resetScrollOffset();
+                    restorePaneScroll(this.h.o.m, this.h.o.address, term, this.h.getFrame());
+                  } else {
                     this.h.onHold(term.mode(2026));
                     this.h.o.onTitle?.(term.title);
                   }
                   this.h.getRenderer()?.invalidate();
                   this.h.schedule();
                 },
+                onHistoryProgress: () => {
+                  if (active() && !this.h.isHidden()) this.h.onHistoryProgress();
+                },
+                onError: (e) => broken(e),
               },
               resume,
             );
@@ -450,6 +476,13 @@ export class PaneStreamController {
               // Flush remaining queued output before closing so final exit text
               // and replica cursor position are preserved.
               this.flushHiddenQueue(true);
+            }
+            if (current && !this.inactive) {
+              try {
+                this.replica?.flushHistory();
+              } catch {
+                // Closing anyway; ignore corrupt tail on teardown.
+              }
             }
             this.clearHiddenQueue();
             owner = undefined;
@@ -652,6 +685,7 @@ export class PaneStreamController {
         if (this.inactive || this.rawPaint !== paint) return;
         this.rawPaint = 'viewed';
         const term = this.h.getTerm();
+        this.h.resetScrollOffset();
         restorePaneScroll(this.h.o.m, this.h.o.address, term, this.h.getFrame());
         if (this.h.getFocused() && term) this.send(term.encodeFocus(true), false);
         this.h.getRenderer()?.invalidate();
@@ -709,7 +743,8 @@ export class PaneStreamController {
     if (user) {
       userInput();
       const term = this.h.getTerm();
-      if (term && !term.atBottom) {
+      if (term && (!term.atBottom || this.h.getScrollOffsetPx() > 0)) {
+        this.h.resetScrollOffset();
         term.scroll('bottom');
         this.h.schedule();
       }
@@ -730,6 +765,11 @@ export class PaneStreamController {
   }
 
   noteScroll() {
+    try {
+      this.replica?.flushHistory();
+    } catch {
+      // Ignore corrupt tail while saving scroll position on teardown.
+    }
     // Disposal can follow the switch. Remember the old view under its own key.
     savePaneScroll(
       this.h.o.m,

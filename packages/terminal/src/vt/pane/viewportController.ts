@@ -21,6 +21,7 @@ export interface PaneViewportHost {
   orderedGrid(): boolean;
   onAttachNeeded(): void;
   configureTerm(term: Terminal): void;
+  resetScrollOffset(): void;
   redrawNow(): void;
   cancelScheduledDraw(): void;
   schedule(): void;
@@ -202,6 +203,7 @@ export class PaneViewportController {
     if (created || metricsChanged) {
       if (needForceMetrics && !created) this.renderer.invalidateAtlas?.();
       this.renderer.setMetrics(this.metrics);
+      this.h.resetScrollOffset();
       this.h.o.onCell?.(this.metrics.cw / dpr, this.metrics.ch / dpr);
     }
     const term = this.h.getTerm();
@@ -259,6 +261,7 @@ export class PaneViewportController {
     if (term && ordered) term.resize(term.cols, term.rows, m.cw, m.ch);
     else term?.resize(cols, rows, m.cw, m.ch);
     const localReflowed = changed && !ordered;
+    if (changed) this.h.resetScrollOffset();
     if (localReflowed || wasCollapsed) this.renderer.invalidate();
     const stream = this.h.getStream();
     if (stream !== undefined && sizes) {

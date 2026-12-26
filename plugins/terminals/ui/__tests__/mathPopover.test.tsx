@@ -96,3 +96,17 @@ it('tells the terminal when it closes by itself, the pointer having left it', ()
   expect(card()).toBeNull();
   expect(onClosed).toHaveBeenCalled();
 });
+
+it('subtracts sub-row scrollOffset from the math popover anchor position', () => {
+  const onClosed = vi.fn();
+  const shifted: ShownMath = { ...MATH, scrollOffset: 10 };
+  render(<Terminal math={shifted} onClosed={onClosed} />);
+  wait(HOVER_OPEN_MS);
+  const c = card()!;
+  // MATH spans y=2..3 at ch=16 on host top=50 -> base y=82..114; minus scrollOffset=10 -> y=72..104.
+  // HoverCard renders inside the viewport without jumping; moving into the shifted box keeps it open.
+  act(() => {
+    term.current!.dispatchEvent(new PointerEvent('pointermove', { clientX: 140, clientY: 74, bubbles: true }));
+  });
+  expect(card()).toBe(c);
+});

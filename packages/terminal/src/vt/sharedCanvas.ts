@@ -47,6 +47,7 @@ export class SharedWebGLHost {
   readonly stats: SharedCanvasStats = {
     composites: 0,
     fboDraws: 0,
+    fboScrollBlits: 0,
     fboAllocations: 0,
     fboReleases: 0,
     atlasSubUploads: 0,
@@ -78,7 +79,7 @@ export class SharedWebGLHost {
   vaoComposite!: WebGLVertexArrayObject;
   bgU!: Record<'u_bg' | 'u_cell' | 'u_grid' | 'u_height' | 'u_default', WebGLUniformLocation | null>;
   glyphU!: Record<'u_tex' | 'u_size' | 'u_atlas', WebGLUniformLocation | null>;
-  compU!: Record<'u_tex' | 'u_slotOrigin' | 'u_fboSize' | 'u_defaultBg', WebGLUniformLocation | null>;
+  compU!: Record<'u_tex' | 'u_slotOrigin' | 'u_fboSize' | 'u_scrollOffset' | 'u_viewHeight' | 'u_defaultBg', WebGLUniformLocation | null>;
 
   private atlasTexSize = 0;
   private instanceCap = 0;
@@ -188,7 +189,14 @@ export class SharedWebGLHost {
     this.compositeProg = compileProgram(gl, VERT_COMPOSITE, FRAG_COMPOSITE);
     this.bgU = getUniforms(gl, this.bgProg, ['u_bg', 'u_cell', 'u_grid', 'u_height', 'u_default']);
     this.glyphU = getUniforms(gl, this.glyphProg, ['u_tex', 'u_size', 'u_atlas']);
-    this.compU = getUniforms(gl, this.compositeProg, ['u_tex', 'u_slotOrigin', 'u_fboSize', 'u_defaultBg']);
+    this.compU = getUniforms(gl, this.compositeProg, [
+      'u_tex',
+      'u_slotOrigin',
+      'u_fboSize',
+      'u_scrollOffset',
+      'u_viewHeight',
+      'u_defaultBg',
+    ]);
     this.atlasTex = createNearestTex(gl);
     this.atlasTexSize = 0;
 
@@ -291,14 +299,15 @@ export class SharedWebGLHost {
     return this.stagingU8.subarray(0, byteLength);
   }
 
-  /** Uploads `bytes` to the shared glyph instance VBO, growing GPU storage only when needed. */
+  /** Uploads `bytes` to the shared glyph instance VBO, orphaning previous storage
+   * before `bufferSubData` so multi-pane frames never stall on GPU pipeline hazards. */
   uploadInstances(bytes: Uint8Array) {
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
     if (this.instanceCap < bytes.byteLength) {
       this.instanceCap = Math.max(bytes.byteLength, this.instanceCap * 2, 4096);
-      gl.bufferData(gl.ARRAY_BUFFER, this.instanceCap, gl.DYNAMIC_DRAW);
     }
+    gl.bufferData(gl.ARRAY_BUFFER, this.instanceCap, gl.STREAM_DRAW ?? gl.DYNAMIC_DRAW);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, bytes);
   }
 
@@ -440,6 +449,8 @@ export class SharedWebGLHost {
       gl.bindTexture(gl.TEXTURE_2D, slot.fboTex);
       gl.uniform2f(this.compU.u_slotOrigin, dstX, canvasH - dstTop);
       gl.uniform2f(this.compU.u_fboSize, slot.fboW, slot.fboH);
+      gl.uniform1f(this.compU.u_scrollOffset, slot.effectiveScrollOffsetPx);
+      gl.uniform1f(this.compU.u_viewHeight, slot.viewHeightPx);
       gl.uniform4f(this.compU.u_defaultBg, slot.ownR / 255, slot.ownG / 255, slot.ownB / 255, slot.ownA / 255);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }

@@ -62,16 +62,18 @@ precision highp float;
 uniform sampler2D u_tex;
 uniform vec2 u_slotOrigin;
 uniform vec2 u_fboSize;
+uniform float u_scrollOffset;
+uniform float u_viewHeight;
 uniform vec4 u_defaultBg;
 out vec4 o;
 void main() {
   float localX = gl_FragCoord.x - u_slotOrigin.x;
   float localY = u_slotOrigin.y - gl_FragCoord.y;
-  if (localX < 0.0 || localY < 0.0 || localX >= u_fboSize.x || localY >= u_fboSize.y) {
+  if (localX < 0.0 || localY < 0.0 || localX >= u_fboSize.x || localY >= u_viewHeight) {
     o = u_defaultBg;
     return;
   }
-  ivec2 tc = clamp(ivec2(int(floor(localX)), int(floor(u_fboSize.y - localY))), ivec2(0), ivec2(u_fboSize) - 1);
+  ivec2 tc = clamp(ivec2(int(floor(localX)), int(floor(u_fboSize.y - (localY + u_scrollOffset)))), ivec2(0), ivec2(u_fboSize) - 1);
   o = texelFetch(u_tex, tc, 0);
 }`;
 
@@ -172,6 +174,7 @@ export function getUniforms<K extends string>(
 export interface SharedCanvasStats {
   composites: number;
   fboDraws: number;
+  fboScrollBlits: number;
   fboAllocations: number;
   fboReleases: number;
   atlasSubUploads: number;

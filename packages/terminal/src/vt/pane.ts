@@ -69,6 +69,9 @@ export class TermPane {
   private lastBarTotal = -1;
   private lastBarOffset = -1;
   private lastBarLen = -1;
+  private readonly barScratch = { total: 0, offset: 0, len: 0 };
+  /** Sub-row vertical scroll offset in integer device pixels (0 <= px < ch). */
+  private scrollOffsetPx = 0;
   /** The terminal's background the host was given last (paintHostBackground). */
   private hostBg = -1;
   /** Ends the pane's event listeners. */
@@ -97,7 +100,9 @@ export class TermPane {
       getMetrics: () => this.viewport.metrics,
       getAppearance: () => this.viewport.appearance,
       getDpr: () => this.viewport.dpr,
+      getScrollOffsetPx: () => this.scrollOffsetPx,
       getStream: () => this.streamCtrl.stream,
+      flushHistory: () => this.streamCtrl.flushHistory(),
       send: (bytes, user) => this.send(bytes, user),
       paste: (text, opts) => this.paste(text, opts),
       type: (text) => this.type(text),
@@ -112,7 +117,8 @@ export class TermPane {
       getFrame: () => this.frame,
       getTerm: () => this.term,
       isDisposed: () => this.disposed,
-      cellAt: (x, y) => cellAtClient(this.host, this.viewport.metrics, this.viewport.dpr, x, y),
+      cellAt: (x, y) => cellAtClient(this.host, this.viewport.metrics, this.viewport.dpr, x, y, this.scrollOffsetPx),
+      getScrollOffsetCss: () => this.scrollOffsetCss,
       setHoverOverlay: (cells) => {
         const prev = this.overlay.hover;
         this.overlay = { ...this.overlay, hover: cells };
@@ -132,6 +138,11 @@ export class TermPane {
       getFrame: () => this.frame,
       getMetrics: () => this.viewport.metrics,
       getDpr: () => this.viewport.dpr,
+      getScrollOffsetPx: () => this.scrollOffsetPx,
+      setScrollOffsetPx: (px, deferComposite) => this.setScrollOffsetPx(px, deferComposite),
+      resetScrollOffset: () => this.resetScrollOffset(),
+      supportsSmoothScroll: () => typeof this.viewport.renderer?.setScrollOffset === 'function',
+      flushHistory: () => this.streamCtrl.flushHistory(),
       focus: () => this.focus(),
       send: (bytes, user) => this.send(bytes, user),
       paste: (text, opts) => this.paste(text, opts),
@@ -149,6 +160,8 @@ export class TermPane {
       getTerm: () => this.term,
       isDisposed: () => this.disposed,
       isHidden: () => this.hidden,
+      flushHistory: () => this.streamCtrl.flushHistory(),
+      resetScrollOffset: () => this.resetScrollOffset(),
       onFind: (text) => this.o.onFind(text),
       setOverlayMatches: (matches, schedule) => {
         const prev = this.overlay.matches;
@@ -169,6 +182,7 @@ export class TermPane {
         orderedGrid: () => this.streamCtrl.orderedGrid,
         onAttachNeeded: () => this.streamCtrl.retryAttach(),
         configureTerm: (term) => this.streamCtrl.configure(term),
+        resetScrollOffset: () => this.resetScrollOffset(),
         redrawNow: () => this.redrawNow(),
         cancelScheduledDraw: () => this.cancelScheduledDraw(),
         schedule: () => this.schedule(),
@@ -203,6 +217,9 @@ export class TermPane {
       isFocused: () => this.input.isFocused(),
       getFocused: () => this.input.focused,
       onFocusChange: () => this.input.onFocusChange(),
+      getScrollOffsetPx: () => this.scrollOffsetPx,
+      resetScrollOffset: () => this.resetScrollOffset(),
+      onHistoryProgress: () => this.reportScroll(),
       resetCursorAndBlink: () => {
         this.cursorX = -1;
         this.cursorY = -1;
@@ -244,6 +261,32 @@ export class TermPane {
 
   private get renderer(): Renderer | undefined {
     return this.viewport.renderer;
+  }
+
+  /** Current sub-row vertical scroll offset in CSS pixels (for DOM overlays). */
+  get scrollOffsetCss(): number {
+    return this.scrollOffsetPx > 0 ? this.scrollOffsetPx / this.viewport.dpr : 0;
+  }
+
+  private setScrollOffsetPx(px: number, deferComposite = false) {
+    const m = this.viewport.metrics;
+    const maxPx = m && this.renderer?.setScrollOffset ? Math.max(0, m.ch - 1) : 0;
+    const next = Math.min(maxPx, Math.max(0, Math.round(px)));
+    if (next === this.scrollOffsetPx) return;
+    this.scrollOffsetPx = next;
+    this.renderer?.setScrollOffset?.(next);
+    if (!deferComposite) {
+      this.input.placeTextarea();
+      this.reportScroll();
+    }
+  }
+
+  private resetScrollOffset() {
+    if (this.scrollOffsetPx === 0) return;
+    this.scrollOffsetPx = 0;
+    this.renderer?.setScrollOffset?.(0);
+    this.input.placeTextarea();
+    this.reportScroll();
   }
 
   // ---- appearance, size, and stream ----
@@ -394,6 +437,10 @@ export class TermPane {
     if (!r) return;
     if (this.waitForHold()) return;
     const changed = term.update(this.frame);
+    if (this.scrollOffsetPx !== 0 && (this.frame.overscanBelow === 0 || term.altScreen || term.atBottom)) {
+      this.scrollOffsetPx = 0;
+      r.setScrollOffset?.(0);
+    }
     this.cursorMoved();
     if (changed) this.find.onTerminalChanged();
     this.overlay.focused = this.input.focused;
@@ -417,18 +464,22 @@ export class TermPane {
   }
 
   private reportScroll() {
-    const bar = this.term?.scrollbar();
-    if (!bar) return;
-    if (bar.total === this.lastBarTotal && bar.offset === this.lastBarOffset && bar.len === this.lastBarLen) return;
+    const term = this.term;
+    if (!term) return;
+    const bar = term.readScrollbarInto(this.barScratch);
+    const m = this.viewport.metrics;
+    const frac = m && m.ch > 0 && this.scrollOffsetPx > 0 ? this.scrollOffsetPx / m.ch : 0;
+    const effectiveOffset = bar.offset + frac;
+    if (bar.total === this.lastBarTotal && effectiveOffset === this.lastBarOffset && bar.len === this.lastBarLen) return;
     this.lastBarTotal = bar.total;
-    this.lastBarOffset = bar.offset;
+    this.lastBarOffset = effectiveOffset;
     this.lastBarLen = bar.len;
-    this.o.onScroll?.(bar);
+    this.o.onScroll?.({ total: bar.total, offset: effectiveOffset, len: bar.len });
   }
 
   /** Marks only rows touched by previous or next overlay cell spans dirty. */
   private markCellsDirty(prev: Cells[] | undefined, next: Cells[] | undefined, schedule = true) {
-    const rows = this.frame.rows;
+    const rows = this.frame.lines.length;
     let marked = false;
     if (prev) {
       for (let i = 0; i < prev.length; i++) {
@@ -549,6 +600,7 @@ export class TermPane {
 
   /** Selects the screen and the scrollback (the menu's Select All). */
   selectAll() {
+    this.streamCtrl.flushHistory();
     const term = this.term;
     if (!term) return;
     forgetProgramClipboard();
@@ -559,8 +611,10 @@ export class TermPane {
   /** Only local history can be erased from a replica. The next delta can
    * depend on every active row and even a partially accepted CSI. */
   clearHistory(): boolean {
+    this.streamCtrl.flushHistory();
     const term = this.term;
     if (this.streamCtrl.loadingHistory || !term?.clearHistory(this.streamCtrl.orderedGrid)) return false;
+    this.resetScrollOffset();
     this.hideMath();
     this.renderer?.invalidate();
     this.schedule();
@@ -578,12 +632,16 @@ export class TermPane {
   }
 
   selectionText(): string | undefined {
+    this.streamCtrl.flushHistory();
     return this.term?.selectionText();
   }
 
-  /** The rows on screen as text, trailing blanks trimmed. */
+  /** The visible rows on screen as text (excluding any overscan row), trailing blanks trimmed. */
   screenText(): string {
-    return this.frame.lines.map((r) => rowCols(r).text.trimEnd()).join('\n');
+    return this.frame.lines
+      .slice(0, this.frame.rows)
+      .map((r) => rowCols(r).text.trimEnd())
+      .join('\n');
   }
 
   /** Scrolls the view to a row of the scrollback (the scrollbar). */

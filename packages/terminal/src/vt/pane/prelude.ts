@@ -58,9 +58,9 @@ function replayPrelude(term: Terminal, p: Prelude) {
   term.resize(live.cols, live.rows);
 }
 
-/** The rows a frame shows, as trimmed text lines. */
+/** The visible rows a frame shows (excluding any below-overscan row), as trimmed text lines. */
 export function frameText(frame: Frame): string[] {
-  return frame.lines.map((r) => rowCols(r).text.trimEnd());
+  return frame.lines.slice(0, frame.rows).map((r) => rowCols(r).text.trimEnd());
 }
 
 /** Notes where the view is before its emulator goes (scrollMemory.ts). */
@@ -85,6 +85,8 @@ export function restorePaneScroll(m: string, address: string, term: Terminal | u
       term.update(frame);
       return frameText(frame);
     },
+    sliceRows: (startY, count) => term.screenRowsText(startY, count),
+    searchRows: (needle) => term.searchScreenRows(needle),
   });
   show(offset);
 }

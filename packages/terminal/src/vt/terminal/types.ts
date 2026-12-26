@@ -64,9 +64,17 @@ export interface FrameColors {
 export interface Frame {
   cols: number;
   rows: number;
+  /** Whether an extra overscan row below the viewport is populated in `lines[rows]`. */
+  overscanBelow: 0 | 1;
   lines: Row[];
   /** Rows changed since the renderer last drew them. */
   dirty: Set<number>;
+  /** Ghostty row IDs (4 u32s per row: pageSerialLo, pageSerialHi, rowYLo, rowYHi). */
+  rowIds: Uint32Array;
+  /** Per-row 64-bit content+selection hashes (2 u32s per row) for scroll-blit diffing. */
+  rowHashes: Uint32Array;
+  /** True once `rowIds` and `rowHashes` have been populated from Ghostty render state. */
+  hasRowIds: boolean;
   cursor: Cursor;
   colors: FrameColors;
 }
@@ -90,8 +98,12 @@ export function newFrame(cols: number, rows: number): Frame {
   return {
     cols,
     rows,
+    overscanBelow: 0,
     lines: Array.from({ length: rows }, () => newRow(cols)),
     dirty: new Set(Array.from({ length: rows }, (_, i) => i)),
+    rowIds: new Uint32Array(rows * 4),
+    rowHashes: new Uint32Array(rows * 2),
+    hasRowIds: false,
     cursor: { x: 0, y: 0, visible: false, blinking: false, style: 'block', wideTail: false },
     colors: { fg: 0xffffff, bg: 0, cursor: -1, palette: [] },
   };
@@ -222,4 +234,42 @@ export function bitsOf(lo: number, hi: number, lsb: number, width: number): numb
   else if (lsb + width <= 32) v = lo >>> lsb;
   else v = (lo >>> lsb) | (hi << (32 - lsb));
   return width >= 32 ? v >>> 0 : v & ((1 << width) - 1);
+}
+
+function eqRowId(a: Uint32Array, ai: number, b: Uint32Array, bi: number): boolean {
+  const ao = ai * 4;
+  const bo = bi * 4;
+  return a[ao] === b[bo] && a[ao + 1] === b[bo + 1] && a[ao + 2] === b[bo + 2] && a[ao + 3] === b[bo + 3];
+}
+
+/** Detects a uniform vertical shift `delta` (`0 < |delta| < totalRows`) between
+ * `prevIds` and `curIds` (4 u32s per row). `delta > 0` means content moved DOWN
+ * (viewport scrolled up); `delta < 0` means content moved UP (new lines / scroll down).
+ * Returns 0 when unchanged or when no uniform shift covers the overlap region. */
+export function detectRowShift(prevIds: Uint32Array, curIds: Uint32Array, totalRows: number): number {
+  if (totalRows <= 1 || prevIds.length < totalRows * 4 || curIds.length < totalRows * 4) return 0;
+  if (eqRowId(curIds, 0, prevIds, 0)) return 0;
+  for (let d = 1; d < totalRows; d++) {
+    if (!eqRowId(curIds, d, prevIds, 0)) continue;
+    let ok = true;
+    for (let y = d + 1; y < totalRows; y++) {
+      if (!eqRowId(curIds, y, prevIds, y - d)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return d;
+  }
+  for (let k = 1; k < totalRows; k++) {
+    if (!eqRowId(curIds, 0, prevIds, k)) continue;
+    let ok = true;
+    for (let y = 1; y < totalRows - k; y++) {
+      if (!eqRowId(curIds, y, prevIds, y + k)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return -k;
+  }
+  return 0;
 }

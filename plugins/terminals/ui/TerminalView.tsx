@@ -52,7 +52,7 @@ function zoomedLook(steps: number) {
   return steps ? { ...a, fontSize: zoomedFont(a.fontSize, steps) } : a;
 }
 
-type LinkTipSetter = (title: string, cells?: readonly Cells[]) => void;
+type LinkTipSetter = (title: string, cells?: readonly Cells[], scrollOffset?: number) => void;
 
 interface LinkAnchorBox {
   left: number;
@@ -61,7 +61,7 @@ interface LinkAnchorBox {
   height: number;
 }
 
-function linkBoxOf(cells: readonly Cells[] | undefined, cw: number, ch: number): LinkAnchorBox | null {
+function linkBoxOf(cells: readonly Cells[] | undefined, cw: number, ch: number, scrollOffset = 0): LinkAnchorBox | null {
   if (!cells?.length) return null;
   const minFrom = Math.min(...cells.map((c) => c.from));
   const maxTo = Math.max(...cells.map((c) => c.to));
@@ -69,7 +69,7 @@ function linkBoxOf(cells: readonly Cells[] | undefined, cw: number, ch: number):
   const maxY = Math.max(...cells.map((c) => c.y));
   return {
     left: minFrom * cw,
-    top: minY * ch,
+    top: minY * ch - scrollOffset,
     width: Math.max(cw, (maxTo - minFrom) * cw),
     height: (maxY - minY + 1) * ch,
   };
@@ -100,9 +100,9 @@ const TerminalLinkTooltip = memo(function TerminalLinkTooltip({
     box: LinkAnchorBox | null;
   }>({ title: '', box: null });
   useLayoutEffect(() => {
-    setterRef.current = (nextTitle, cells) => {
+    setterRef.current = (nextTitle, cells, scrollOffset = 0) => {
       const { cw, ch } = cellRef.current;
-      const nextBox = nextTitle ? linkBoxOf(cells, cw, ch) : null;
+      const nextBox = nextTitle ? linkBoxOf(cells, cw, ch, scrollOffset) : null;
       setHoverLink((prev) => {
         if (!nextTitle) return prev.title ? { title: '', box: prev.box } : prev;
         if (prev.title === nextTitle && sameLinkBox(prev.box, nextBox)) return prev;
@@ -252,7 +252,7 @@ const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, on
         },
         setTitle: (nextTitle, cells) => {
           titleRef.current = nextTitle;
-          linkTipRef.current?.(nextTitle, cells);
+          linkTipRef.current?.(nextTitle, cells, paneRef.current?.scrollOffsetCss ?? 0);
         },
         onMath: setMath,
         onFind: (text) => openFind(m, terminal, text),
@@ -487,7 +487,7 @@ const TerminalSurface = memo(function TerminalSurface({ m, terminal, focused, on
             const bar = barRef.current;
             if (!bar) return;
             const f = Math.min(Math.max((y - track.top) / track.height, 0), 1);
-            paneRef.current?.scrollTo(Math.round(f * bar.total - bar.len / 2));
+            paneRef.current?.scrollTo(f * bar.total - bar.len / 2);
           };
           move(e.clientY);
           const onMove = (ev: MouseEvent) => move(ev.clientY);

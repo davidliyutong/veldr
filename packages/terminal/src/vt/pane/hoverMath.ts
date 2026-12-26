@@ -53,7 +53,8 @@ export function linkAtCell(frame: Frame, term: Terminal | undefined, col: number
         if (!up) break;
         cells.unshift(up);
       }
-      for (let y = row + 1; y < frame.rows; y++) {
+      const totalRows = frame.lines.length;
+      for (let y = row + 1; y < totalRows; y++) {
         const prevEnd = rowLinkEnd(frame.lines[y - 1]);
         if (prevEnd <= 0 || cells[cells.length - 1].to < prevEnd) break;
         const down = spanOf(y, 0);
@@ -64,7 +65,7 @@ export function linkAtCell(frame: Frame, term: Terminal | undefined, col: number
     }
   }
   const rowText = (y: number) => rowCols(frame.lines[y]);
-  for (const l of linksAround(row, 0, frame.rows, rowText))
+  for (const l of linksAround(row, 0, frame.lines.length, rowText))
     if (l.cells.some((c) => c.y === row && col >= c.from && col < c.to)) return { cells: l.cells, link: { kind: l.kind, text: l.text } };
 }
 
@@ -75,6 +76,7 @@ export interface PaneHoverMathHost {
   getTerm(): Terminal | undefined;
   isDisposed(): boolean;
   cellAt(clientX: number, clientY: number): { col: number; row: number; px: number; py: number };
+  getScrollOffsetCss?(): number;
   setHoverOverlay(cells: Cells[] | undefined): void;
   setMathOverlay(cells: Cells[] | undefined): void;
 }
@@ -235,8 +237,9 @@ export class PaneHoverMathController {
     const frame = this.h.getFrame();
     const c = this.h.cellAt(clientX, clientY);
     this.lastMathCell = { col: c.col, row: c.row };
-    if (c.row < 0 || c.row >= frame.rows) return this.leaveMath();
-    const found = mathAt(c.col, c.row, 0, frame.rows, (y) => rowCols(frame.lines[y]));
+    const totalRows = frame.lines.length;
+    if (c.row < 0 || c.row >= totalRows) return this.leaveMath();
+    const found = mathAt(c.col, c.row, 0, totalRows, (y) => rowCols(frame.lines[y]));
     const next = found && { cells: found.cells, tex: found.tex, display: found.display };
     if (mathKey(next) === mathKey(this.mathWant)) return;
     if (!next) return this.leaveMath();
@@ -246,6 +249,16 @@ export class PaneHoverMathController {
     this.mathLeaveTimer = undefined;
     if (mathKey(next) === mathKey(this.math)) return;
     void this.showMath(next);
+  }
+
+  /** Clears cached hover cell and link tooltip when the viewport scrolls. */
+  clearHover() {
+    this.lastHoverCell = undefined;
+    if (!this.hover) return;
+    this.hover = undefined;
+    this.h.host.style.cursor = '';
+    this.h.o.setTitle('', undefined);
+    this.h.setHoverOverlay(undefined);
   }
 
   /** Typing, clicking and scrolling move on from a formula. */
@@ -323,7 +336,8 @@ export class PaneHoverMathController {
   private async showMath(want: { cells: Cells[]; tex: string; display: boolean }) {
     const html = await renderMath(want.tex, want.display);
     if (this.h.isDisposed() || this.mathWant !== want) return;
-    this.setMath(html ? { ...want, html } : undefined);
+    const scrollOffset = this.h.getScrollOffsetCss?.() ?? 0;
+    this.setMath(html ? { ...want, html, ...(scrollOffset ? { scrollOffset } : {}) } : undefined);
   }
 
   private setMath(m: ShownMath | undefined) {

@@ -255,6 +255,8 @@ export interface Renderer {
   scheduleFrame?(cb: () => void): () => void;
   /** Optional visibility toggle (shared WebGL2 mode releases FBO on hide while keeping buffers/slot). */
   setVisible?(visible: boolean): void;
+  /** Optional sub-row vertical pixel offset (device pixels, 0 <= px < ch) for smooth scrolling without redrawing FBO. */
+  setScrollOffset?(px: number): void;
   /** Optional WebGL context loss/restore hooks (shared WebGL2 mode). */
   onContextEvents?(onRestore: () => void, onPermanentLoss?: () => void): void;
   dispose(): void;
