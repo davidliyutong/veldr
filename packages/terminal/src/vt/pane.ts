@@ -72,6 +72,8 @@ export class TermPane {
   private readonly barScratch = { total: 0, offset: 0, len: 0 };
   /** Sub-row vertical scroll offset in integer device pixels (0 <= px < ch). */
   private scrollOffsetPx = 0;
+  /** True after a row-crossing scroll until draw() renders the matching FBO. */
+  private scrollCompositeDeferred = false;
   /** The terminal's background the host was given last (paintHostBackground). */
   private hostBg = -1;
   /** Ends the pane's event listeners. */
@@ -269,21 +271,24 @@ export class TermPane {
   }
 
   private setScrollOffsetPx(px: number, deferComposite = false) {
+    const safe = Number.isFinite(px) ? px : 0;
     const m = this.viewport.metrics;
     const maxPx = m && this.renderer?.setScrollOffset ? Math.max(0, m.ch - 1) : 0;
-    const next = Math.min(maxPx, Math.max(0, Math.round(px)));
+    const next = Math.min(maxPx, Math.max(0, Math.round(safe)));
+    if (deferComposite) this.scrollCompositeDeferred = true;
     if (next === this.scrollOffsetPx) return;
     this.scrollOffsetPx = next;
-    this.renderer?.setScrollOffset?.(next);
-    if (!deferComposite) {
+    if (!this.scrollCompositeDeferred) {
+      this.renderer?.setScrollOffset?.(next);
       this.input.placeTextarea();
       this.reportScroll();
     }
   }
 
   private resetScrollOffset() {
-    if (this.scrollOffsetPx === 0) return;
+    if (this.scrollOffsetPx === 0 && !this.scrollCompositeDeferred) return;
     this.scrollOffsetPx = 0;
+    this.scrollCompositeDeferred = false;
     this.renderer?.setScrollOffset?.(0);
     this.input.placeTextarea();
     this.reportScroll();
@@ -437,10 +442,14 @@ export class TermPane {
     if (!r) return;
     if (this.waitForHold()) return;
     const changed = term.update(this.frame);
-    if (this.scrollOffsetPx !== 0 && (this.frame.overscanBelow === 0 || term.altScreen || term.atBottom)) {
+    const reducedMotion = this.host.ownerDocument?.documentElement?.dataset?.motion === 'reduced';
+    if (this.scrollOffsetPx !== 0 && (this.frame.overscanBelow === 0 || term.altScreen || term.atBottom || reducedMotion)) {
       this.scrollOffsetPx = 0;
-      r.setScrollOffset?.(0);
     }
+    // Sync compositor scroll offset atomically alongside the freshly updated FBO
+    // so deferred row-crossing scrolls never present old pixels at the new offset.
+    this.scrollCompositeDeferred = false;
+    r.setScrollOffset?.(this.scrollOffsetPx);
     this.cursorMoved();
     if (changed) this.find.onTerminalChanged();
     this.overlay.focused = this.input.focused;

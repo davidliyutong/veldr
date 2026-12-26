@@ -171,7 +171,7 @@ describe('batchedElectronPort and pipePort', () => {
     expect(isPort({})).toBe(false);
   });
 
-  it('posts a single AUX_BYTES frame directly without packing', async () => {
+  it('posts a single AUX_BYTES frame directly without packing and compacts subarray slabs', async () => {
     const fake = fakeElectronPort();
     const { clientPort, serverPort, flush } = streamPair();
     pipePort(batchedElectronPort(fake.port), clientPort);
@@ -185,6 +185,22 @@ describe('batchedElectronPort and pipePort', () => {
     expect(fake.posted.length).toBe(1);
     expect(fake.posted[0]).toBeInstanceOf(Uint8Array);
     expect([...(fake.posted[0] as Uint8Array)]).toEqual([10, 20, 30, 40]);
+
+    // A single AUX_BYTES frame backed by a slice of a larger slab must be compacted
+    // so structured cloning over Electron MessagePort never clones the whole backing buffer.
+    const fakeSub = fakeElectronPort();
+    const batched = batchedElectronPort(fakeSub.port);
+    const slab = new Uint8Array(1024);
+    slab.set([10, 20, 30, 40], 100);
+    batched.postRaw!(AUX_BYTES, slab.subarray(100, 104));
+    await Promise.resolve();
+    expect(fakeSub.posted.length).toBe(1);
+    const posted = fakeSub.posted[0] as Uint8Array;
+    expect(posted).toBeInstanceOf(Uint8Array);
+    expect([...posted]).toEqual([10, 20, 30, 40]);
+    expect(posted.byteOffset).toBe(0);
+    expect(posted.byteLength).toBe(4);
+    expect(posted.buffer.byteLength).toBe(4);
   });
 
   it('coalesces multi-frame bursts into one { t: "raw", b } IPC message per microtask without Main decoding', async () => {

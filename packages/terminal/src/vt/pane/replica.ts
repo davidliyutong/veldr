@@ -14,12 +14,25 @@ import type { Terminal } from '../terminal';
 /** Per-frame CPU budget for time-sliced history decoding once READY is mounted. */
 export const HISTORY_SLICE_BUDGET_MS = 4;
 
+/** Maximum buffered live Output bytes while time-sliced history decoding is active
+ * before flushing remaining history synchronously to bound memory. */
+const PENDING_OUTPUT_FLUSH_BYTES = 64 * 1024;
+
 type Phase =
   | { kind: 'waiting' }
   | { kind: 'catchingUp' | 'live'; seq: bigint }
   | { kind: 'screen'; image: Checkpoint }
   | { kind: 'history'; image: Checkpoint; decoder: SnapshotDecoder }
-  | { kind: 'decoding'; image: Checkpoint; decoder: SnapshotDecoder; seq: bigint; raf?: number };
+  | {
+      kind: 'decoding';
+      image: Checkpoint;
+      decoder: SnapshotDecoder;
+      seq: bigint;
+      pendingOutput: Array<{ seq: bigint; bytes: Uint8Array }>;
+      pendingSeq: bigint;
+      pendingBytes: number;
+      raf?: number;
+    };
 
 export interface ReplicaHost {
   current(): Terminal;
@@ -72,6 +85,21 @@ export class TerminalReplica {
     return this.phase.kind === 'history' || this.phase.kind === 'decoding';
   }
 
+  private finishDecoding(decoding: Extract<Phase, { kind: 'decoding' }>) {
+    if (this.phase !== decoding) return;
+    decoding.decoder.dispose();
+    const pending = decoding.pendingOutput;
+    this.phase = { kind: 'live', seq: decoding.seq };
+    this.host.complete(true);
+    for (let i = 0; i < pending.length; i++) {
+      if (this.phase.kind !== 'live') return;
+      const chunk = pending[i]!;
+      this.host.current().write(chunk.bytes);
+      if (this.phase.kind !== 'live') return;
+      this.phase.seq = chunk.seq;
+    }
+  }
+
   /** Synchronously finishes any in-flight time-sliced history decode so
    * immediate scroll, search, copy, selection, or resize sees complete scrollback. */
   flushHistory(): void {
@@ -91,10 +119,7 @@ export class TerminalReplica {
       }
       throw err;
     }
-    if (this.phase !== phase) return;
-    phase.decoder.dispose();
-    this.phase = { kind: 'live', seq: phase.seq };
-    this.host.complete(true);
+    this.finishDecoding(phase);
   }
 
   private advanceHistory(decoding: Extract<Phase, { kind: 'decoding' }>, fromRaf: boolean) {
@@ -114,9 +139,7 @@ export class TerminalReplica {
     }
     if (this.phase !== decoding) return;
     if (done) {
-      decoding.decoder.dispose();
-      this.phase = { kind: 'live', seq: decoding.seq };
-      this.host.complete(true);
+      this.finishDecoding(decoding);
       return;
     }
     this.host.onHistoryProgress?.();
@@ -161,6 +184,9 @@ export class TerminalReplica {
       image,
       decoder: phase.decoder,
       seq: image.seq,
+      pendingOutput: [],
+      pendingSeq: image.seq,
+      pendingBytes: 0,
     };
     this.phase = decoding;
     this.advanceHistory(decoding, false);
@@ -191,6 +217,14 @@ export class TerminalReplica {
       this.host.current().resize(cols, rows);
     } else {
       const bytes = data.subarray(CURSOR_BYTES);
+      if (phase.kind === 'decoding') {
+        if (!bytes.length || seq !== phase.pendingSeq + BigInt(bytes.length)) throw new Error('terminal: output gap');
+        phase.pendingOutput.push({ seq, bytes: bytes.slice() });
+        phase.pendingSeq = seq;
+        phase.pendingBytes += bytes.length;
+        if (phase.pendingBytes >= PENDING_OUTPUT_FLUSH_BYTES) this.flushHistory();
+        return;
+      }
       if (!bytes.length || seq !== phase.seq + BigInt(bytes.length)) throw new Error('terminal: output gap');
       this.host.current().write(bytes);
     }

@@ -453,6 +453,8 @@ export class TerminalRenderState {
     let nWideTail = inView && d.getUint8(p + this.offCursorWideTail) !== 0;
     let cursorOnOverscan = false;
 
+    const c = frame.cursor;
+    const prevWideTail = c.wideTail;
     if (!inView && below === 1 && rawVis) {
       if (this.fnTermGet(this.t, this.tdScrollbar, p) === SUCCESS) {
         const d2 = vt.dv();
@@ -467,14 +469,15 @@ export class TerminalRenderState {
             nx = cx;
             ny = rows;
             nVis = true;
-            nWideTail = false;
+            // Preserve prior wideTail on idle frames while cursor stays at the
+            // same overscan cell; recomputed from frame.lines[rows] when changed.
+            nWideTail = c.y === rows && c.x === cx && c.visible ? prevWideTail : false;
             cursorOnOverscan = true;
           }
         }
       }
     }
 
-    const c = frame.cursor;
     if (c.x !== nx || c.y !== ny || c.visible !== nVis || c.blinking !== nBlink || c.style !== nStyle || c.wideTail !== nWideTail) {
       if (c.y >= 0 && c.y < totalRows) frame.dirty.add(c.y);
       if (ny >= 0 && ny < totalRows) frame.dirty.add(ny);
@@ -793,7 +796,9 @@ export class TerminalRenderState {
         flagArr[i] = fl;
         bgs[i] = bg;
         h1 = Math.imul(h1 ^ code ^ (fl << 16) ^ (wide << 28) ^ (link << 30), 0x01000193);
-        h2 = Math.imul(h2 ^ fg ^ bg ^ ul, 0x85ebca6b);
+        h2 = Math.imul(h2 ^ fg, 0x85ebca6b);
+        h2 = Math.imul(h2 ^ bg, 0x01000193);
+        h2 = Math.imul(h2 ^ ul, 0x27d4eb2d);
         if (grapheme !== undefined) {
           for (let j = 0; j < grapheme.length; j++) h1 = Math.imul(h1 ^ grapheme.charCodeAt(j), 0x01000193);
         }
@@ -848,7 +853,9 @@ export class TerminalRenderState {
         flagArr[i] = fl;
         bgs[i] = bg;
         h1 = Math.imul(h1 ^ code ^ (fl << 16) ^ (wide << 28) ^ (link << 30), 0x01000193);
-        h2 = Math.imul(h2 ^ fg ^ bg ^ ul, 0x85ebca6b);
+        h2 = Math.imul(h2 ^ fg, 0x85ebca6b);
+        h2 = Math.imul(h2 ^ bg, 0x01000193);
+        h2 = Math.imul(h2 ^ ul, 0x27d4eb2d);
         if (grapheme !== undefined) {
           for (let j = 0; j < grapheme.length; j++) h1 = Math.imul(h1 ^ grapheme.charCodeAt(j), 0x01000193);
         }

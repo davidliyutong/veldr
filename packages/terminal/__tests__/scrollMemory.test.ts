@@ -104,4 +104,24 @@ describe('scroll memory', () => {
     // Nothing above the screen now: the end.
     expect(findPlace(was, history(numbered(1, 10)))).toBe(0);
   });
+
+  it('matches rowsAt fallback in sliceRows/searchRows fast path when a near-bottom anchor shifts past last within the first screen', () => {
+    const rows = numbered(1, 100);
+    const was: Place = { total: 100, offset: 55, len: LEN, rows: rows.slice(55, 55 + ANCHOR_ROWS) };
+    // Shift original rows 56..58 down by 10 rows to index 65..67 (> last = 60, <= near + len - anchor = 92).
+    const shifted = [...numbered(9001, 9010), ...rows.slice(0, 90)];
+    const fallback = history(shifted);
+    const fast: View = {
+      bar: fallback.bar,
+      rowsAt: fallback.rowsAt,
+      sliceRows: (offset, count) => shifted.slice(offset, offset + count),
+      searchRows: (needle) => {
+        const out: number[] = [];
+        for (let i = 0; i < shifted.length; i++) if (shifted[i].includes(needle)) out.push(i);
+        return out;
+      },
+    };
+    expect(findPlace(was, fallback)).toBe(60);
+    expect(findPlace(was, fast)).toBe(60);
+  });
 });

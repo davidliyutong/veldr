@@ -854,4 +854,270 @@ describe('Wave 3A: Ghostty overscan, sub-pixel smooth scroll, GPU acceleration, 
     updateSpy.mockRestore();
     t.dispose();
   });
+
+  it('buffers mid-decode live output until history completes so \\x1b[3J clears scrollback cleanly, and flushes eagerly at 64 KiB', () => {
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback; cancelled: boolean }> = [];
+    let nextRafId = 1;
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const entry = { id: nextRafId++, cb, cancelled: false };
+      rafQueue.push(entry);
+      return entry.id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      const e = rafQueue.find((x) => x.id === id);
+      if (e) e.cancelled = true;
+    });
+
+    // Multi-page snapshot (~2400 rows -> multiple Ghostty history pages).
+    const src = makeTerm(80, 24);
+    const block = ('0123456789abcdef'.repeat(4) + '\r\n').repeat(400);
+    for (let i = 0; i < 6; i++) src.writeText(block);
+    const image = snapshot(vt, (src as unknown as { t: number }).t);
+    src.dispose();
+
+    const clearAndTail = enc('\x1b[3JAFTER-CLEAR');
+
+    // Reference: synchronous decode followed by \x1b[3J + live text.
+    let refTerm: Terminal | undefined;
+    const refReplica = new TerminalReplica(vt, 'ep-ref', {
+      current: () => refTerm!,
+      begin: () => {},
+      install: (decoder, prefix) => {
+        refTerm = new Terminal(vt, 1, 1, {}, { decoder, prefix });
+      },
+      complete: () => {},
+    });
+    refReplica.accept(FrameKind.Snapshot, snapshotPayload(100n, image, 0, image.bytes.length));
+    refReplica.flushHistory();
+    refReplica.accept(FrameKind.Output, deltaPayload(100n + BigInt(clearAndTail.length), clearAndTail));
+    const refTotal = refTerm!.scrollbar().total;
+    expect(refTotal).toBeLessThanOrEqual(30);
+    refReplica.dispose();
+    refTerm!.dispose();
+
+    // Time-sliced decode: \x1b[3J arrives mid-decode and must NOT be resurrected by later history slices.
+    let curTerm: Terminal | undefined;
+    let completed = false;
+    const replica = new TerminalReplica(
+      vt,
+      'ep1',
+      {
+        current: () => curTerm!,
+        begin: () => {},
+        install: (decoder, prefix) => {
+          curTerm = new Terminal(vt, 1, 1, {}, { decoder, prefix });
+        },
+        complete: (restored) => {
+          if (restored) completed = true;
+        },
+      },
+      undefined,
+      { historyBudgetMs: 0, historyMaxSteps: 1 },
+    );
+
+    replica.accept(FrameKind.Snapshot, snapshotPayload(100n, image, 0, image.bytes.length));
+    expect(replica.loadingHistory).toBe(true);
+    replica.accept(FrameKind.Output, deltaPayload(100n + BigInt(clearAndTail.length), clearAndTail));
+    expect(replica.loadingHistory).toBe(true);
+    expect(replica.cursor).toBeUndefined();
+
+    let steps = 0;
+    while (!completed) {
+      const next = rafQueue.shift();
+      expect(next).toBeDefined();
+      if (!next!.cancelled) {
+        steps++;
+        next!.cb(16 * steps);
+      }
+    }
+    expect(steps).toBeGreaterThan(1);
+    expect(replica.loadingHistory).toBe(false);
+    expect(replica.cursor).toEqual({ epoch: 'ep1', seq: String(100n + BigInt(clearAndTail.length)) });
+    expect(curTerm!.scrollbar().total).toBe(refTotal);
+    curTerm!.selectAll();
+    expect(curTerm!.selectionText()).toContain('AFTER-CLEAR');
+    replica.dispose();
+    curTerm!.dispose();
+
+    // 64 KiB cap flushes remaining history synchronously and preserves exact seq continuity.
+    rafQueue.length = 0;
+    let capTerm: Terminal | undefined;
+    let capCompleted = false;
+    const capReplica = new TerminalReplica(
+      vt,
+      'ep2',
+      {
+        current: () => capTerm!,
+        begin: () => {},
+        install: (decoder, prefix) => {
+          capTerm = new Terminal(vt, 1, 1, {}, { decoder, prefix });
+        },
+        complete: (restored) => {
+          if (restored) capCompleted = true;
+        },
+      },
+      undefined,
+      { historyBudgetMs: 0, historyMaxSteps: 1 },
+    );
+    capReplica.accept(FrameKind.Snapshot, snapshotPayload(100n, image, 0, image.bytes.length));
+    const chunk1 = new Uint8Array(40 * 1024).fill(0x41);
+    const chunk2 = new Uint8Array(30 * 1024).fill(0x42);
+    const seq1 = 100n + BigInt(chunk1.length);
+    const seq2 = seq1 + BigInt(chunk2.length);
+    capReplica.accept(FrameKind.Output, deltaPayload(seq1, chunk1));
+    expect(capReplica.loadingHistory).toBe(true);
+    expect(capCompleted).toBe(false);
+    capReplica.accept(FrameKind.Output, deltaPayload(seq2, chunk2));
+    expect(capReplica.loadingHistory).toBe(false);
+    expect(capCompleted).toBe(true);
+    expect(capReplica.cursor).toEqual({ epoch: 'ep2', seq: String(seq2) });
+    expect(rafQueue.every((r) => r.cancelled)).toBe(true);
+    const tail = enc('TAIL');
+    capReplica.accept(FrameKind.Output, deltaPayload(seq2 + BigInt(tail.length), tail));
+    expect(capReplica.cursor).toEqual({ epoch: 'ep2', seq: String(seq2 + BigInt(tail.length)) });
+    capReplica.dispose();
+    capTerm!.dispose();
+  });
+
+  it('does not loop idle update() when cursor sits on WIDE_TAIL of overscan.below, and still reacts to wide-cell edits', () => {
+    const t = makeTerm(20, 5);
+    for (let i = 0; i < 8; i++) t.writeText(`line-${i}\r\n`);
+    // Place a wide CJK glyph at row 4 cols 0..1 and park cursor on its trailing WIDE_TAIL cell (col 1).
+    t.writeText('中\x1b[5;2H');
+    const f = newFrame(20, 5);
+
+    expect(t.update(f)).toBe(true);
+    expect(f.cursor).toMatchObject({ visible: true, y: 4, x: 1, wideTail: true });
+
+    // Scroll up 1 row: cursor projects onto overscan.below (row 5) with wideTail === true.
+    t.scroll(-1);
+    expect(t.update(f)).toBe(true);
+    expect(f.overscanBelow).toBe(1);
+    expect(f.cursor).toMatchObject({ visible: true, y: 5, x: 1, wideTail: true });
+
+    // Idle update() MUST return false with no dirty rows (no perpetual redraw loop!).
+    f.dirty.clear();
+    expect(t.update(f)).toBe(false);
+    expect(f.dirty.size).toBe(0);
+
+    // Replacing the wide glyph with ASCII while cursor stays at (5, 1) recomputes wideTail -> false.
+    t.writeText('\x1b[5;1Hab\x1b[5;2H');
+    expect(t.update(f)).toBe(true);
+    expect(f.cursor).toMatchObject({ visible: true, y: 5, x: 1, wideTail: false });
+    f.dirty.clear();
+    expect(t.update(f)).toBe(false);
+
+    t.dispose();
+  });
+
+  it('uses a non-commutative row hash so fg/bg swaps and equal-color changes invalidate FBO scroll blits', () => {
+    const t = makeTerm(20, 4);
+    const f = newFrame(20, 4);
+
+    // Swapping fg and bg on identical text must yield distinct row hashes.
+    t.writeText('\x1b[1;1H\x1b[38;2;10;20;30m\x1b[48;2;40;50;60mX');
+    t.update(f);
+    const [h1A, h2A] = [f.rowHashes[0], f.rowHashes[1]];
+
+    t.writeText('\x1b[1;1H\x1b[38;2;40;50;60m\x1b[48;2;10;20;30mX');
+    t.update(f);
+    const [h1B, h2B] = [f.rowHashes[0], f.rowHashes[1]];
+    expect(h1A !== h1B || h2A !== h2B).toBe(true);
+
+    // Equal fg === bg for two different colors must also yield distinct row hashes.
+    t.writeText('\x1b[1;1H\x1b[38;2;10;20;30m\x1b[48;2;10;20;30mX');
+    t.update(f);
+    const [h1C1, h2C1] = [f.rowHashes[0], f.rowHashes[1]];
+
+    t.writeText('\x1b[1;1H\x1b[38;2;90;80;70m\x1b[48;2;90;80;70mX');
+    t.update(f);
+    const [h1C2, h2C2] = [f.rowHashes[0], f.rowHashes[1]];
+    expect(h1C1 !== h1C2 || h2C1 !== h2C2).toBe(true);
+
+    t.dispose();
+  });
+
+  it('defers compositor scrollOffset across row crossings while DEC 2026 held, guards NaN, hides math on scrollTo, and resets on reduced motion in draw()', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 0) as unknown as number);
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+
+    const mathEvents: Array<unknown> = [];
+    const link = new PaneLink();
+    const slot = makeSlotEl(document, { left: 0, top: 0, width: 320, height: 160 });
+    const ta = document.createElement('textarea');
+    slot.el.append(ta);
+    const pane = new TermPane(slot.el, null, ta, { ...link.options('t-defer'), onMath: (m) => mathEvents.push(m) }, DEFAULT_APPEARANCE);
+
+    await vi.advanceTimersByTimeAsync(700);
+    let burst = '';
+    for (let i = 0; i < 40; i++) burst += `line-${String(i).padStart(2, '0')}\r\n`;
+    link.handler!.output(enc(burst));
+    await vi.advanceTimersByTimeAsync(700);
+
+    const renderer = (pane as unknown as { renderer: SharedGLSlotRenderer }).renderer;
+    const term = pane.term!;
+    const ch = (pane as unknown as { viewport: { metrics: Metrics } }).viewport.metrics.ch;
+    const maxOffset = term.scrollbar().offset;
+
+    // NaN guards on both renderer.setScrollOffset and pane.scrollTo.
+    renderer.setScrollOffset(Number.NaN);
+    expect(renderer.effectiveScrollOffsetPx).toBe(0);
+    pane.scrollTo(Number.NaN);
+    expect(pane.scrollOffsetCss).toBe(0);
+    expect(term.scrollbar().offset).toBe(maxOffset);
+
+    // Move to a scrolled-up fractional position: offset = maxOffset - 1, scrollOffsetPx = ch - 4.
+    slot.el.dispatchEvent(new WheelEvent('wheel', { deltaY: -4, deltaMode: 0, bubbles: true, cancelable: true }));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(term.scrollbar().offset).toBe(maxOffset - 1);
+    expect(renderer.effectiveScrollOffsetPx).toBe(ch - 4);
+
+    // Enter DEC 2026 synchronized output hold, then cross a row boundary AND follow with a sub-row tick.
+    // The compositor scrollOffset MUST stay frozen at ch - 4 until DEC 2026 ends and draw() updates the FBO!
+    link.handler!.output(enc('\x1b[?2026h'));
+    await vi.advanceTimersByTimeAsync(10);
+    slot.el.dispatchEvent(new WheelEvent('wheel', { deltaY: -(ch - 2), deltaMode: 0, bubbles: true, cancelable: true }));
+    expect(term.scrollbar().offset).toBe(maxOffset - 2);
+    expect(pane.scrollOffsetCss).toBe(ch - 2);
+    expect(renderer.effectiveScrollOffsetPx).toBe(ch - 4);
+    slot.el.dispatchEvent(new WheelEvent('wheel', { deltaY: -2, deltaMode: 0, bubbles: true, cancelable: true }));
+    expect(pane.scrollOffsetCss).toBe(ch - 4);
+    expect(renderer.effectiveScrollOffsetPx).toBe(ch - 4);
+
+    // End DEC 2026 hold -> draw() commits FBO + new scrollOffset atomically!
+    slot.el.dispatchEvent(new WheelEvent('wheel', { deltaY: -3, deltaMode: 0, bubbles: true, cancelable: true }));
+    expect(pane.scrollOffsetCss).toBe(ch - 7);
+    expect(renderer.effectiveScrollOffsetPx).toBe(ch - 4);
+    link.handler!.output(enc('\x1b[?2026l'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(renderer.effectiveScrollOffsetPx).toBe(ch - 7);
+
+    // Toggling reduced motion between renders clears scrollOffsetPx inside draw().
+    document.documentElement.dataset.motion = 'reduced';
+    link.handler!.output(enc('tick'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(pane.scrollOffsetCss).toBe(0);
+    expect(renderer.effectiveScrollOffsetPx).toBe(0);
+    delete document.documentElement.dataset.motion;
+
+    // scrollTo() calls hideMath() on the hover/math controller.
+    const hoverMath = (pane as unknown as { hoverMath: { hideMath(): void } }).hoverMath;
+    const hideSpy = vi.spyOn(hoverMath, 'hideMath');
+    pane.scrollTo(maxOffset - 3.5);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(hideSpy).toHaveBeenCalledTimes(1);
+    expect(renderer.effectiveScrollOffsetPx).toBe(Math.round(0.5 * ch));
+    hideSpy.mockRestore();
+
+    pane.dispose();
+  });
 });

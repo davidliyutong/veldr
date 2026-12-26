@@ -94,7 +94,7 @@ export function findPlace(was: Place, view: View): number {
   if (view.sliceRows && view.searchRows) {
     const atNear = view.sliceRows(near, anchor.length);
     if (atNear.length >= anchor.length && here(atNear, 0)) return near;
-    const maxFirstScreen = Math.min(last, near + Math.max(0, now.len - anchor.length));
+    const maxFirstScreen = Math.min(Math.max(0, now.total - anchor.length), near + Math.max(0, now.len - anchor.length));
     const minOffset = Math.max(0, near - (MAX_SCREENS - 1) * step);
     const hits = view.searchRows(anchor[anchorIdx].trim());
     const down: number[] = [];

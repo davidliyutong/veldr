@@ -120,8 +120,9 @@ export class SharedGLSlotRenderer implements Renderer {
    * compositor pass ONLY (zero WASM calls, zero FBO redraws). */
   setScrollOffset(px: number) {
     if (this.disposed) return;
+    const safe = Number.isFinite(px) ? px : 0;
     const maxPx = this.m ? Math.max(0, this.m.ch - 1) : 0;
-    const next = Math.min(maxPx, Math.max(0, Math.round(px)));
+    const next = Math.min(maxPx, Math.max(0, Math.round(safe)));
     if (next === this.scrollOffsetPx) return;
     this.scrollOffsetPx = next;
     if (this.visibleFlag && this.fboTex) this.host.markComposite();

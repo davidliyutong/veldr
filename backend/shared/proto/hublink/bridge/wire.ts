@@ -136,7 +136,7 @@ export function batchedElectronPort(p: ElectronPort): Port {
       const only = queue[0]!.data;
       queue = [];
       queuedBytes = 0;
-      p.postMessage(only);
+      p.postMessage(compact(only));
       return;
     }
     const items = queue;

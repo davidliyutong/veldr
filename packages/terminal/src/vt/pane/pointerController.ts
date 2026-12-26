@@ -38,7 +38,10 @@ export interface PanePointerHost {
 }
 
 export class PanePointerController {
+  /** Remainder in CSS px for discrete bypass wheelLines(). */
   private wheelAccum = 0;
+  /** Remainder in device px for sub-row smooth wheel scrolling. */
+  private smoothWheelAccum = 0;
   private drag?: { kind: 'mouse'; button: number; lastCol?: number; lastRow?: number } | { kind: 'select'; x: number; y: number };
   private lastMoveCell?: { col: number; row: number };
   private autoTimer?: number;
@@ -60,7 +63,9 @@ export class PanePointerController {
 
   /** Scrolls the view to a (possibly fractional) row of the scrollback (the scrollbar). */
   scrollTo(offset: number) {
+    if (!Number.isFinite(offset)) return;
     this.h.flushHistory();
+    this.h.hoverMath.hideMath();
     const term = this.h.getTerm();
     if (!term) return;
     const bar = term.scrollbar();
@@ -71,6 +76,7 @@ export class PanePointerController {
     if (!m || reducedMotion || !this.h.supportsSmoothScroll() || term.altScreen || maxOffset === 0) {
       const intOffset = Math.round(clamped);
       this.wheelAccum = 0;
+      this.smoothWheelAccum = 0;
       this.h.resetScrollOffset();
       if (intOffset !== bar.offset) {
         term.scroll(intOffset - bar.offset);
@@ -83,6 +89,7 @@ export class PanePointerController {
     const nextOffset = Math.min(maxOffset, Math.floor(posPx / ch));
     const nextSub = nextOffset >= maxOffset ? 0 : posPx - nextOffset * ch;
     this.wheelAccum = 0;
+    this.smoothWheelAccum = 0;
     if (nextOffset !== bar.offset) {
       this.h.hoverMath.clearHover();
       this.h.setScrollOffsetPx(nextSub, true);
@@ -252,17 +259,19 @@ export class PanePointerController {
     const bypass =
       (term.mouseTracking && !ev.shiftKey) || (term.altScreen && !ev.shiftKey) || reducedMotion || !this.h.supportsSmoothScroll();
     if (bypass) {
+      this.smoothWheelAccum = 0;
       this.h.resetScrollOffset();
       const step = wheelLines(ev, lineHeightCss, term.rows, this.wheelAccum);
       this.wheelAccum = step.accum;
       this.wheel(step.lines, ev.clientX, ev.clientY, modsOf(ev), ev.shiftKey);
       return;
     }
+    this.wheelAccum = 0;
     this.h.flushHistory();
     const bar = term.scrollbar();
     const maxOffset = Math.max(0, bar.total - bar.len);
     if (maxOffset === 0) {
-      this.wheelAccum = 0;
+      this.smoothWheelAccum = 0;
       this.h.resetScrollOffset();
       return;
     }
@@ -273,10 +282,10 @@ export class PanePointerController {
     const ch = m.ch;
     const curSub = this.h.getScrollOffsetPx();
     const maxPos = maxOffset * ch;
-    const rawPos = bar.offset * ch + curSub + this.wheelAccum + deltaPx;
+    const rawPos = bar.offset * ch + curSub + this.smoothWheelAccum + deltaPx;
     const clampedPos = Math.max(0, Math.min(maxPos, rawPos));
     const snappedPos = Math.min(maxPos, Math.max(0, Math.round(clampedPos)));
-    this.wheelAccum = rawPos <= 0 || rawPos >= maxPos ? 0 : clampedPos - snappedPos;
+    this.smoothWheelAccum = rawPos <= 0 || rawPos >= maxPos ? 0 : clampedPos - snappedPos;
     const nextOffset = Math.min(maxOffset, Math.floor(snappedPos / ch));
     const nextSub = nextOffset >= maxOffset ? 0 : snappedPos - nextOffset * ch;
     if (nextOffset !== bar.offset) {
