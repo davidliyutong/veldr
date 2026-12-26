@@ -8,7 +8,7 @@ import { commandWindow } from '@workspace/ui/window';
 
 import { captureLayoutWrite } from './layoutTarget';
 import { dockCurrentTab, isDetachedWindow } from './detachedWindow';
-import { trackDrag, edgeBox, isOutsideWindow, type Box, type DragStart } from './drag';
+import { trackDrag, edgeBox, elementAtPoint, isOutsideWindow, type Box, type DragStart } from './drag';
 import { host } from '../host';
 import { terms } from '../state/terms';
 import * as L from '../core/layout';
@@ -42,7 +42,7 @@ export function dropZone(r: Box, x: number, y: number): Zone {
  * m's panes would go: a pane other than skip.pane, a tab not holding it,
  * the new-tab button, or a workspace other than skip.ws in the sidebar. */
 export function dropTargetAt(m: string, x: number, y: number, skip: { pane?: string; ws?: string } = {}): DropTarget | undefined {
-  const el = commandWindow()?.document.elementFromPoint(x, y) as HTMLElement | null;
+  const el = elementAtPoint(x, y) as HTMLElement | null;
   const pane = el?.closest<HTMLElement>('.pane[data-pane]');
   if (pane && pane.dataset.m === m && !L.isHeld(pane.dataset.pane) && pane.dataset.pane !== skip.pane) {
     const rect = pane.getBoundingClientRect();

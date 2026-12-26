@@ -11,7 +11,7 @@ import { act } from 'react';
 vi.mock('../../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {} } }));
 
 import '../../i18n';
-import { trackDrag, edgeScroll } from '../../workbench/drag';
+import { trackDrag, edgeScroll, elementAtPoint } from '../../workbench/drag';
 import { near, insertSlot } from '../../workbench/reorderDrag';
 import { paneDropText, dropZone } from '../../workbench/paneDrag';
 
@@ -29,6 +29,7 @@ afterEach(() => {
 
 describe('a pointer drag', () => {
   it('says under its ghost what releasing on the target does, and only there', async () => {
+    vi.useFakeTimers();
     const drop = vi.fn(async () => {});
     trackDrag<string>(
       { clientX: 10, clientY: 10, screenX: 10, screenY: 10, pointerId: 1 },
@@ -49,14 +50,98 @@ describe('a pointer drag', () => {
     expect(hint()?.textContent).toBe('Swap with this pane');
     // Under the ghost (its corner 12 px right of the pointer).
     expect(hint()?.style.transform).toMatch(/^translate\(162px, /);
-    // A target the marker says enough about: no line.
+    // A target the marker says enough about: no line (coalesced to next animation frame).
     pointer('pointermove', 80, 40);
+    vi.advanceTimersToNextFrame();
     expect(hint()?.hidden).toBe(true);
+    // Pending move is flushed on pointerup even before the next frame.
     pointer('pointermove', 150, 40);
     pointer('pointerup', 150, 40);
     expect(hint()?.hidden).toBe(true);
     await act(async () => {});
     expect(drop).toHaveBeenCalledWith('pane');
+  });
+
+  it('coalesces pointermove to rAF, caches ghost/hint measurements, and transforms .drop-marker', () => {
+    vi.useFakeTimers();
+    let ghostHeightReads = 0;
+    let hintWidthReads = 0;
+    const find = vi.fn((x: number) => (x > 150 ? 'right' : 'left'));
+    trackDrag<'left' | 'right'>(
+      { clientX: 10, clientY: 10, screenX: 10, screenY: 10, pointerId: 1 },
+      {
+        label: 'zsh',
+        find,
+        marker: (tg) => ({
+          box: tg === 'left' ? { left: 0, top: 0, width: 200, height: 100 } : { left: 200, top: 0, width: 200, height: 100 },
+          zone: tg,
+        }),
+        describe: (tg) => (tg === 'left' ? 'Move left' : 'Move right'),
+        drop: async () => {},
+      },
+    );
+    pointer('pointermove', 60, 40);
+    const ghost = document.querySelector<HTMLElement>('.drag-ghost')!;
+    const marker = document.querySelector<HTMLElement>('.drop-marker')!;
+    const hintEl = hint()!;
+    expect(marker.style.transform).toMatch(/^translate3d\(0px, 0px, 0(px)?\)$/);
+    expect(marker.style.left).toBe('');
+    expect(marker.style.top).toBe('');
+
+    Object.defineProperty(ghost, 'offsetHeight', {
+      configurable: true,
+      get: () => {
+        ghostHeightReads++;
+        return 24;
+      },
+    });
+    Object.defineProperty(hintEl, 'offsetWidth', {
+      configurable: true,
+      get: () => {
+        hintWidthReads++;
+        return 90;
+      },
+    });
+    const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+    marker.animate = animate;
+
+    // 10 rapid moves within one frame over the same zone: coalesced into 1 update,
+    // 0 additional offsetHeight/offsetWidth reads because text did not change.
+    find.mockClear();
+    for (let i = 0; i < 10; i++) pointer('pointermove', 60 + i * 2, 40 + i);
+    expect(find).not.toHaveBeenCalled();
+    vi.advanceTimersToNextFrame();
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(ghostHeightReads).toBe(0);
+    expect(hintWidthReads).toBe(0);
+    expect(animate).not.toHaveBeenCalled();
+
+    // Crossing into a new zone updates marker via compositor transform + WAAPI scale,
+    // and re-measures hint once because its text changed.
+    pointer('pointermove', 220, 40);
+    vi.advanceTimersToNextFrame();
+    expect(marker.style.transform).toMatch(/^translate3d\(200px, 0px, 0(px)?\)$/);
+    expect(animate).toHaveBeenCalledTimes(1);
+    expect(hintWidthReads).toBe(1);
+    expect(ghostHeightReads).toBe(0);
+    pointer('pointercancel', 220, 40);
+  });
+
+  it('looks past the fixed body cursor shield via elementsFromPoint', () => {
+    const target = document.createElement('div');
+    document.body.append(target);
+    const origFrom = document.elementFromPoint;
+    const origAll = document.elementsFromPoint;
+    try {
+      document.elementFromPoint = () => document.body;
+      document.elementsFromPoint = () => [document.body, target, document.documentElement];
+      expect(elementAtPoint(50, 50, document)).toBe(target);
+      document.elementFromPoint = () => target;
+      expect(elementAtPoint(50, 50, document)).toBe(target);
+    } finally {
+      document.elementFromPoint = origFrom;
+      document.elementsFromPoint = origAll;
+    }
   });
 
   it('names what a pane’s drop does by its target', () => {

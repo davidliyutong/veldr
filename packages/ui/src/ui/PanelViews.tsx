@@ -59,6 +59,7 @@ import { DragClass } from './dragClass';
 import { t } from '../i18n/kit';
 import { ActionBar } from './ActionBar';
 import { hideDropHint, showDropHint } from './DropTarget';
+import { registerFloat } from './overlay';
 import { PanelActionsSlot } from './PanelActions';
 import {
   createPanelHeaderStore,
@@ -293,11 +294,23 @@ function trackViewDrag(
   const targetWindow = e.currentTarget.ownerDocument.defaultView ?? commandWindow();
   const start = { x: e.screenX, y: e.screenY, pointer: e.pointerId };
   let ghost: HTMLDivElement | undefined;
+  let ghostHeight = 0;
+  let offFloat: (() => void) | undefined;
   let target: ViewTarget | undefined;
+  let pendingEv: PointerEvent | undefined;
+  let raf: number | undefined;
   const mark = (next: ViewTarget | undefined) => {
     if (target && (target.el !== next?.el || target.zone !== next.zone)) delete target.el.dataset.viewDrop;
     if (next) next.el.dataset.viewDrop = next.zone;
     target = next;
+  };
+  const applyMove = (ev: PointerEvent) => {
+    if (!ghost) return;
+    ghost.style.transform = `translate(${ev.clientX + 12}px, ${ev.clientY + 8}px)`;
+    const next = find(ev.clientX, ev.clientY);
+    mark(next);
+    if (next) showDropHint(next.text, ev.clientX + 12, ev.clientY + 8 + ghostHeight + 4, { at: true, owner: ghost });
+    else hideDropHint(ghost);
   };
   const move = (ev: PointerEvent) => {
     if (!ghost) {
@@ -308,18 +321,35 @@ function trackViewDrag(
       ghost.dataset.float = '';
       ghost.textContent = label;
       targetWindow?.document.body.append(ghost);
+      offFloat = registerFloat(ghost);
+      ghostHeight = ghost.offsetHeight;
+      applyMove(ev);
+      return;
     }
-    ghost.style.transform = `translate(${ev.clientX + 12}px, ${ev.clientY + 8}px)`;
-    const next = find(ev.clientX, ev.clientY);
-    mark(next);
-    if (next) showDropHint(next.text, ev.clientX + 12, ev.clientY + 8 + ghost.offsetHeight + 4, { at: true, owner: ghost });
-    else hideDropHint(ghost);
+    pendingEv = ev;
+    if (raf === undefined) {
+      raf = targetWindow.requestAnimationFrame(() => {
+        raf = undefined;
+        const next = pendingEv;
+        pendingEv = undefined;
+        if (next) applyMove(next);
+      });
+    }
   };
   const end = (release?: PointerEvent) => {
+    if (raf !== undefined) {
+      targetWindow.cancelAnimationFrame(raf);
+      raf = undefined;
+    }
+    const pending = pendingEv;
+    pendingEv = undefined;
     if (!ghost) return;
+    if (release && pending) applyMove(pending);
     const done = target;
     mark(undefined);
     hideDropHint(ghost);
+    offFloat?.();
+    offFloat = undefined;
     ghost.remove();
     targetWindow?.document.body.classList.remove(DragClass.Dragging);
     if (!release) return;
@@ -626,19 +656,47 @@ export function PanelViews<Id extends string>({
     const total = ha + hb;
     const least = (el: HTMLElement) => parseFloat(getComputedStyle(el).minHeight) || 0;
     const [minA, minB] = [least(ea), least(eb)];
+    const ownerWin = e.currentTarget.ownerDocument.defaultView ?? commandWindow();
     const w = weight(order[a]) + weight(order[b]);
     const from = e.clientY;
     let preview: { sizes: Record<string, number>; top: string; bottom: string } | undefined;
-    const onMove = (ev: PointerEvent) => {
+    let lastDy: number | undefined;
+    let pendingY: number | undefined;
+    let raf: number | undefined;
+    const applyAt = (clientY: number) => {
       if (total <= 0) return;
-      const na = Math.max(minA, Math.min(total - minB, ha + ev.clientY - from));
+      const dy = Math.round(clientY - from);
+      if (dy === lastDy) return;
+      lastDy = dy;
+      const na = Math.max(minA, Math.min(total - minB, ha + dy));
       const sizes = { [order[a]]: (w * na) / total, [order[b]]: (w * (total - na)) / total };
       ea.style.flexGrow = String(sizes[order[a]]);
       eb.style.flexGrow = String(sizes[order[b]]);
       // CSS can round the preview. Only undo inline styles we still own.
       preview = { sizes, top: ea.style.flexGrow, bottom: eb.style.flexGrow };
     };
+    const flush = () => {
+      raf = undefined;
+      if (pendingY !== undefined) {
+        const y = pendingY;
+        pendingY = undefined;
+        applyAt(y);
+      }
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (total <= 0) return;
+      const dy = Math.round(ev.clientY - from);
+      if (dy === lastDy && pendingY === undefined) return;
+      pendingY = ev.clientY;
+      if (raf === undefined) raf = ownerWin.requestAnimationFrame(flush);
+    };
     const onEnd = (release?: PointerEvent) => {
+      if (raf !== undefined) {
+        ownerWin.cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      if (release && (pendingY !== undefined || lastDy !== undefined)) applyAt(release.clientY);
+      pendingY = undefined;
       document.body.classList.remove(DragClass.ResizingRow);
       if (!preview) return;
       const now = blocks();

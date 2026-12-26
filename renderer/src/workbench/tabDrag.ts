@@ -13,7 +13,7 @@ import { isHtmlElement, commandWindow } from '@workspace/ui/window';
 import { actions } from '../actions';
 import { captureLayoutWrite } from './layoutTarget';
 import { shownTabs, openDetachedTab, useDetachedTabs } from './detachedWindow';
-import { trackDrag, edgeBox, isOutsideWindow, type DragStart } from './drag';
+import { trackDrag, edgeBox, elementAtPoint, isOutsideWindow, type DragStart } from './drag';
 import { blockSlot, insertSlot, near, type Slot } from './reorderDrag';
 import { terms } from '../state/terms';
 import * as L from '../core/layout';
@@ -129,7 +129,7 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
   const label = many ? t('drag.tabs', { n: indexes.length }) : src.label;
   let spring: { index: number; timer: number; x: number; y: number } | undefined;
   const hovered = (x: number, y: number, ws: L.Workspace) => {
-    const el = commandWindow()?.document.elementFromPoint(x, y)?.closest<HTMLElement>('.tab[data-tab]');
+    const el = elementAtPoint(x, y)?.closest<HTMLElement>('.tab[data-tab]');
     return el && strip.contains(el) ? tabAt(el, src, ws) : undefined;
   };
   const rest = (x: number, y: number, ws: L.Workspace) => {
@@ -163,7 +163,7 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
       const slot = many ? blockSlot(list.boxes, slots, block, x, y, 'x') : insertSlot(list.boxes, visible.indexOf(src.index), x, y, 'x');
       return slot && { kind: 'slot', ...slot, index: visibleSlotToLayoutSlot(slots, slot.index) };
     }
-    const pane = commandWindow()?.document.elementFromPoint(x, y)?.closest<HTMLElement>('.pane[data-pane]');
+    const pane = elementAtPoint(x, y)?.closest<HTMLElement>('.pane[data-pane]');
     if (many || !pane || pane.dataset.m !== src.m || !pane.dataset.pane || !accepts(w, pane.dataset.pane)) return;
     const rect = pane.getBoundingClientRect();
     return { kind: 'pane', pane: pane.dataset.pane, zone: L.nearestEdge((x - rect.left) / rect.width, (y - rect.top) / rect.height), rect };

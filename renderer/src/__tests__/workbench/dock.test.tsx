@@ -268,33 +268,50 @@ describe('the dock', () => {
     });
 
     it('drags its height by its top edge, hides when dragged far down, and gets the default back on a double click', () => {
-      useStore.getState().setPanelPlace('git', 'bottom');
-      useStore.getState().setDock('git');
-      renderDock();
-      const app = ui.host.querySelector<HTMLElement>('.app')!;
-      const sash = () => ui.host.querySelector<HTMLElement>('.dock-resizer')!;
-      const at = (type: string, clientY: number, target: EventTarget = window) =>
-        act(() => void target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientY })));
+      vi.useFakeTimers();
+      try {
+        useStore.getState().setPanelPlace('git', 'bottom');
+        useStore.getState().setDock('git');
+        renderDock();
+        const app = ui.host.querySelector<HTMLElement>('.app')!;
+        const sash = () => ui.host.querySelector<HTMLElement>('.dock-resizer')!;
+        const at = (type: string, clientY: number, target: EventTarget = window) =>
+          act(
+            () => void target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientY })),
+          );
 
-      at('pointerdown', 500, sash());
-      at('pointermove', 400);
-      // Followed without a render; kept on release.
-      expect(app.style.getPropertyValue('--dock-h')).toBe(`${DOCK_HEIGHT.def + 100}px`);
-      expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
-      expect(sash().hasAttribute('data-dragging')).toBe(true);
-      at('pointerup', 400);
-      expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def + 100);
-      expect(saved('dockHeight')).toBe(DOCK_HEIGHT.def + 100);
-      expect(sash().hasAttribute('data-dragging')).toBe(false);
+        const setPropSpy = vi.spyOn(app.style, 'setProperty');
+        at('pointerdown', 500, sash());
+        at('pointermove', 450);
+        at('pointermove', 400);
+        // Coalesced to one rAF write per frame.
+        expect(setPropSpy).toHaveBeenCalledTimes(0);
+        act(() => void vi.advanceTimersToNextFrame());
+        expect(setPropSpy).toHaveBeenCalledTimes(1);
+        // Followed without a render; kept on release.
+        expect(app.style.getPropertyValue('--dock-h')).toBe(`${DOCK_HEIGHT.def + 100}px`);
+        expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
+        expect(sash().hasAttribute('data-dragging')).toBe(true);
+        // Sub-pixel move that rounds to the same integer skips DOM writes.
+        at('pointermove', 400.2);
+        act(() => void vi.advanceTimersToNextFrame());
+        expect(setPropSpy).toHaveBeenCalledTimes(1);
+        at('pointerup', 400);
+        expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def + 100);
+        expect(saved('dockHeight')).toBe(DOCK_HEIGHT.def + 100);
+        expect(sash().hasAttribute('data-dragging')).toBe(false);
 
-      act(() => void sash().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
-      expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
+        act(() => void sash().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+        expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
 
-      // Far down: hidden, its height as it was.
-      at('pointerdown', 500, sash());
-      at('pointermove', 900);
-      at('pointerup', 900);
-      expect(useStore.getState()).toMatchObject({ dock: undefined, dockHeight: DOCK_HEIGHT.def });
+        // Far down: hidden, its height as it was.
+        at('pointerdown', 500, sash());
+        at('pointermove', 900);
+        at('pointerup', 900);
+        expect(useStore.getState()).toMatchObject({ dock: undefined, dockHeight: DOCK_HEIGHT.def });
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('on a narrow window lies over the panes: a press beside it or Escape hides it; on a wide one Escape is the panes’', () => {

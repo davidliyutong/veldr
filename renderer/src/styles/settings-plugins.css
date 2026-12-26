@@ -143,6 +143,10 @@
   font: var(--fs-sm)/1.5 var(--mono);
   user-select: text;
 }
+html.select-scoped :is(.package-directory, .package-digest code):not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 .package-review code {
   max-width: 32ch;
 }

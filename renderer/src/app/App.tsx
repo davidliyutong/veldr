@@ -46,6 +46,7 @@ import { Popover, usePopoverTrigger } from '@workspace/ui/Popover';
 import { Truncate } from '@workspace/ui/Truncate';
 import { NotificationHistoryButton } from '@workspace/ui/NotificationHistory';
 import { duration, since } from '@workspace/ui/time';
+import { useFloatSurface } from '@workspace/ui/overlay';
 import { useRegion } from '@workspace/ui/useRegion';
 import { followSwipe } from '../commands/swipe';
 import { followPinch } from '../core/zoom';
@@ -103,6 +104,7 @@ export function App() {
   });
   const paletteOpen = useWindowUI((s) => !!s.mode);
   const dialogOpen = useDialog((s) => !!s.current);
+  const sidebarBackdropRef = useFloatSurface<HTMLDivElement>(sidebarOpen);
 
   useEffect(() => {
     const offConnection = startWindowConnection(notifyAgent);
@@ -141,7 +143,7 @@ export function App() {
     <div className={grid.className} style={grid.style}>
       {sidebarOpen && <Sidebar />}
       {/* On a narrow screen the sidebar lies over the panes: a press beside it closes it. */}
-      {sidebarOpen && <div className="sidebar-backdrop" data-float="" onClick={() => actions.toggleSidebar()} />}
+      {sidebarOpen && <div ref={sidebarBackdropRef} className="sidebar-backdrop" data-float="" onClick={() => actions.toggleSidebar()} />}
       <Workspace />
       <WorkbenchPanels focusSource={focusShownPane} />
       <PanelSwitcher />

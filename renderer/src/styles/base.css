@@ -24,29 +24,37 @@ body,
   overflow: hidden;
 }
 
+/* Fixed viewport cursor shield during column/row resize: O(1) style recalc
+   with no universal * selector; inherits user-select: none across the document. */
 body.resizing,
-body.resizing * {
-  cursor: col-resize !important;
+body.resizing-row {
+  -webkit-user-select: none;
   user-select: none;
 }
-body.resizing-row,
-body.resizing-row * {
-  cursor: row-resize !important;
-  user-select: none;
+body.resizing::after,
+body.resizing-row::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--ds-layer-drag) - 1);
+  -webkit-app-region: no-drag;
+}
+body.resizing::after {
+  cursor: col-resize;
+}
+body.resizing-row::after {
+  cursor: row-resize;
 }
 /* A drag that began in a selection scope (selectionScope.ts) selects
    nothing outside it: while it lasts, only the scope's text can be
-   selected. */
-html.select-scoped *:not([data-select-active], [data-select-active] *) {
-  -webkit-user-select: none !important;
-  user-select: none !important;
+   selected. Inheritance disables selection document-wide without a *
+   selector; explicit user-select: text rules override themselves outside
+   [data-select-active]. */
+html.select-scoped {
+  -webkit-user-select: none;
+  user-select: none;
 }
 html.select-scoped [data-select-active] {
   -webkit-user-select: text !important;
   user-select: text !important;
-}
-body.resizing iframe,
-body.resizing-row iframe,
-body.dragging iframe {
-  pointer-events: none;
 }

@@ -6,6 +6,7 @@
 import { tabCaptionParts, tabName } from '../actions';
 import { t } from '../i18n';
 import { isMac } from '@workspace/input/keys';
+import { useFloatSurface } from '@workspace/ui/overlay';
 import { useViewsOf } from '../plugin-host/registry';
 import { useTerms } from '../state/terms';
 import { SETTINGS_TAB_ID, useSwipe } from '../commands/swipe';
@@ -13,6 +14,7 @@ import type * as L from '../core/layout';
 
 export function TabSwitcher({ m, ws }: { m: string; ws: L.Workspace }) {
   const { target, ids, index } = useSwipe();
+  const floatRef = useFloatSurface<HTMLDivElement>(target === 'tab');
   const at = target === 'tab' ? ws.tabs.findIndex((tb) => tb.id === ids[index]) : -1;
   const tab = at >= 0 ? ws.tabs[at] : undefined;
   // Its caption in the bar, the number said before it (tabCaptionParts);
@@ -29,7 +31,7 @@ export function TabSwitcher({ m, ws }: { m: string; ws: L.Workspace }) {
   const settings = ids[index] === SETTINGS_TAB_ID;
   return (
     <div className="tab-switcher-anchor">
-      <div className="tab-switcher" data-float="" role="status">
+      <div ref={floatRef} className="tab-switcher" data-float="" role="status">
         <span className="tab-switcher-at">{t('workspace.tabSwitcher', { n: index + 1, total: ids.length })}</span>
         {(tab || settings) && <span className="tab-switcher-name ellipsis">{settings ? t('settings.title') : name}</span>}
         <span className="tab-switcher-hint">{t('app.swipeHint', { key: isMac ? '⌘' : 'Alt' })}</span>

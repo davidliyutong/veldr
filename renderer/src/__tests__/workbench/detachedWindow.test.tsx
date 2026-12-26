@@ -458,4 +458,94 @@ describe('detached tab windows', () => {
       offRoute();
     }
   });
+
+  it('syncs allowlisted html attributes and head stylesheets incrementally, ignoring body.resizing and html.select-scoped', async () => {
+    const baseStyle = document.createElement('style');
+    baseStyle.textContent = '.base { color: red; }';
+    const monacoStyle = document.createElement('style');
+    monacoStyle.className = 'monaco-colors';
+    monacoStyle.textContent = '.mtk1 { color: blue; }';
+    document.head.append(baseStyle, monacoStyle);
+    document.documentElement.dataset.theme = 'dark';
+    document.documentElement.dataset.accent = 'teal';
+    document.documentElement.dataset.titlebar = 'mac';
+    document.documentElement.classList.add('select-scoped');
+    document.body.classList.add('resizing', 'dragging');
+
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    vi.spyOn(child, 'focus').mockImplementation(() => {});
+    vi.spyOn(window, 'open').mockReturnValue(child);
+    try {
+      expect(await openDetachedTab('local', 'ws1', 0)).toBe(true);
+      const childHtml = child.document.documentElement;
+      const childBody = child.document.body;
+
+      // Initial sync copies allowlisted visual attributes and non-monaco sheets,
+      // never data-titlebar, html.select-scoped, or body drag/resize classes.
+      expect(childHtml.dataset.theme).toBe('dark');
+      expect(childHtml.dataset.accent).toBe('teal');
+      expect(childHtml.dataset.titlebar).toBeUndefined();
+      expect(childHtml.classList.contains('select-scoped')).toBe(false);
+      expect(childBody.className).toBe('');
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual(['.base { color: red; }']);
+
+      const removeAttrSpy = vi.spyOn(childHtml, 'removeAttribute');
+      const setAttrSpy = vi.spyOn(childHtml, 'setAttribute');
+
+      // Transient body/html interaction classes never propagate or touch detached attributes.
+      document.body.classList.remove('resizing', 'dragging');
+      document.body.classList.add('resizing-row');
+      document.documentElement.classList.remove('select-scoped');
+      document.documentElement.classList.add('select-scoped');
+      document.documentElement.dataset.fullscreen = 'true';
+      await Promise.resolve();
+      expect(childBody.className).toBe('');
+      expect(childHtml.classList.contains('select-scoped')).toBe(false);
+      expect(childHtml.dataset.fullscreen).toBeUndefined();
+      expect(removeAttrSpy).not.toHaveBeenCalled();
+      expect(setAttrSpy).not.toHaveBeenCalled();
+
+      // Changing data-theme updates ONLY data-theme without wiping untouched attributes.
+      document.documentElement.dataset.theme = 'light';
+      await Promise.resolve();
+      expect(childHtml.dataset.theme).toBe('light');
+      expect(childHtml.dataset.accent).toBe('teal');
+      expect(removeAttrSpy).not.toHaveBeenCalled();
+      expect(setAttrSpy).toHaveBeenCalledTimes(1);
+      expect(setAttrSpy).toHaveBeenCalledWith('data-theme', 'light');
+
+      // Incremental <head> sync: adding, updating, and removing a <style> touches only that sheet.
+      const extraStyle = document.createElement('style');
+      extraStyle.textContent = '.extra { display: block; }';
+      document.head.append(extraStyle);
+      await Promise.resolve();
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual([
+        '.base { color: red; }',
+        '.extra { display: block; }',
+      ]);
+
+      extraStyle.textContent = '.extra { display: flex; }';
+      await Promise.resolve();
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual([
+        '.base { color: red; }',
+        '.extra { display: flex; }',
+      ]);
+
+      extraStyle.remove();
+      await Promise.resolve();
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual(['.base { color: red; }']);
+    } finally {
+      act(() => portalTabs().forEach((p) => p.dispose()));
+      frame.remove();
+      baseStyle.remove();
+      monacoStyle.remove();
+      delete document.documentElement.dataset.theme;
+      delete document.documentElement.dataset.accent;
+      delete document.documentElement.dataset.titlebar;
+      delete document.documentElement.dataset.fullscreen;
+      document.documentElement.classList.remove('select-scoped');
+      document.body.classList.remove('resizing', 'resizing-row', 'dragging');
+    }
+  });
 });

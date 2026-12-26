@@ -435,6 +435,10 @@
   font-size: var(--fs-sm);
   user-select: text;
 }
+html.select-scoped :is(.vault-value code, .vault-snippet pre):not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 
 /* ---- biometrics (the vault's page of Settings) ---- */
 /* A row's passphrase or label with its buttons: one line, the fields

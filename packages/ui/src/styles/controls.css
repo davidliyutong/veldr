@@ -123,12 +123,18 @@ textarea.input {
   padding: 4px 6px;
   line-height: 1.45;
 }
-/* Editable fields always allow text selection, even inside user-select: none chrome. */
+/* Editable fields always allow text selection, even inside user-select: none chrome,
+   except while a selection drag is scoped to another region (base.css). */
 input,
 textarea,
 [contenteditable]:not([contenteditable='false']) {
   -webkit-user-select: text;
   user-select: text;
+}
+html.select-scoped
+  :is(input, textarea, [contenteditable]:not([contenteditable='false'])):not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
 }
 select:focus-visible,
 .input:focus,

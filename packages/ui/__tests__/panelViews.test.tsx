@@ -292,6 +292,7 @@ describe('PanelViews', () => {
             }),
           ),
       );
+    const frame = () => act(async () => new Promise<void>((r) => requestAnimationFrame(() => r())));
     const hint = () => document.querySelector<HTMLElement>('.ui-drop-hint');
     /** Lays the parts out from y = 100, each 200 high, the tabs' row (of
      * the header or the tab area) at 40 to 70. */
@@ -314,6 +315,7 @@ describe('PanelViews', () => {
       expect(hint()!.hidden).toBe(false);
       expect(hint()!.textContent).toBe(t('ui.views.belowTabs'));
       await pointer('pointermove', window, 60, 120);
+      await frame();
       expect(parts()[0].dataset.viewDrop).toBe('above');
       expect(hint()!.textContent).toBe(t('ui.views.aboveTabs'));
       // The release, and the click that follows it at once, which chooses
@@ -341,8 +343,10 @@ describe('PanelViews', () => {
       expect(hint()?.hidden ?? true).toBe(true);
       // Above the next part is where it stands: no target either.
       await pointer('pointermove', window, 50, 590);
+      await frame();
       expect(parts()[2].dataset.viewDrop).toBeUndefined();
       await pointer('pointermove', window, 50, 650);
+      await frame();
       expect(parts()[2].dataset.viewDrop).toBe('below');
       expect(hint()!.textContent).toBe(t('ui.views.below', { name: 'Stashes' }));
       await pointer('pointerup', window, 50, 650);
@@ -352,6 +356,7 @@ describe('PanelViews', () => {
       layOut();
       await pointer('pointerdown', head('stashes'), 50, 310);
       await pointer('pointermove', window, 50, 55);
+      await frame();
       const row = ui.host.querySelector<HTMLElement>('[data-view-tabs]')!;
       expect(row.dataset.viewDrop).toBe('tabs');
       expect(hint()!.textContent).toBe(t('ui.views.dropToTabs'));
@@ -411,6 +416,7 @@ describe('PanelViews', () => {
       await pointer('pointermove', window, 50, 340, 2);
       expect(parts().map((el) => el.style.flexGrow)).toEqual(['1', '1']);
       await pointer('pointermove', window, 50, 350);
+      await frame();
       await pointer('pointerup', window, 50, 350, 2);
       expect(parts().map((el) => el.style.flexGrow)).toEqual(['1.25', '0.75']);
       await act(async () => void window.dispatchEvent(new Event('blur')));

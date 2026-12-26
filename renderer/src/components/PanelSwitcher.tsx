@@ -4,15 +4,17 @@
 // event, before any step, so that the swipe is seen to be taken.
 import { t } from '../i18n';
 import { isMac } from '@workspace/input/keys';
+import { useFloatSurface } from '@workspace/ui/overlay';
 import { usePanels } from '../plugin-host/registry';
 import { useSwipe } from '../commands/swipe';
 
 export function PanelSwitcher() {
   const { target, ids, index, open } = useSwipe();
   const panels = usePanels();
+  const floatRef = useFloatSurface<HTMLDivElement>(target === 'panel');
   if (target !== 'panel') return null;
   return (
-    <div className="panel-switcher" data-float="" role="listbox" aria-label={t('plugins.switcher')}>
+    <div ref={floatRef} className="panel-switcher" data-float="" role="listbox" aria-label={t('plugins.switcher')}>
       {ids.map((id, i) => {
         const panel = panels.find((p) => p.id === id);
         if (!panel) return null;

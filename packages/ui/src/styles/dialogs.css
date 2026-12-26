@@ -34,6 +34,10 @@
   background: var(--field);
   border: 1px solid var(--line);
 }
+html.select-scoped .dialog-comparison pre:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 .dialog-comparison del {
   background: color-mix(in srgb, var(--error) 16%, transparent);
   text-decoration: underline dotted var(--error);
