@@ -55,6 +55,33 @@ export function fileOf(decodedPath: string): string | undefined {
   return segs.join('/');
 }
 
+const APP_CSP = appCSP();
+
+/** Maximum verified `assets/*` path mappings cached per `dirAssets` instance. */
+const MAX_CACHED_ASSET_PATHS = 512;
+
+export interface DirAssetsFs {
+  readonly realpath: (path: string, cb: (err: NodeJS.ErrnoException | null, resolvedPath: string) => void) => void;
+  readonly stat: (path: string, cb: (err: NodeJS.ErrnoException | null, stats: fs.Stats) => void) => void;
+  readonly readFile: (path: string, cb: (err: NodeJS.ErrnoException | null, data: Buffer) => void) => void;
+}
+
+export interface DirAssetsOptions {
+  readonly fs?: DirAssetsFs;
+  readonly maxCachedPaths?: number;
+}
+
+const DEFAULT_FS: DirAssetsFs = {
+  realpath: (path, cb) => fs.realpath(path, cb),
+  stat: (path, cb) => fs.stat(path, cb),
+  readFile: (path, cb) => fs.readFile(path, cb),
+};
+
+/** Zero-copy Uint8Array view over a Node Buffer's exact slice. */
+export function bufferView(body: Buffer): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(body.buffer as ArrayBuffer, body.byteOffset, body.byteLength);
+}
+
 const call = <T>(f: (cb: (err: NodeJS.ErrnoException | null, v: T) => void) => void): Promise<T> =>
   new Promise((resolve, reject) => f((err, v) => (err ? reject(err) : resolve(v))));
 
@@ -66,22 +93,50 @@ function refusal(status: number, error: string, message: string): Response {
 /** The UI's files below root, a directory of the file system (Electron
  * reads app.asar's as one). The fs calls are the callback ones, which
  * Electron's asar support covers. */
-export function dirAssets(root: string): ShellAssets {
+export function dirAssets(root: string, options: DirAssetsOptions = {}): ShellAssets {
+  const fsOps = options.fs ?? DEFAULT_FS;
+  const maxCachedPaths = options.maxCachedPaths ?? MAX_CACHED_ASSET_PATHS;
+  const verifiedAssetPaths = new Map<string, string>();
   let realRoot: Promise<string> | undefined;
   const rootOf = () =>
-    (realRoot ??= call<string>((cb) => fs.realpath(root, cb)).catch((e: unknown) => {
+    (realRoot ??= call<string>((cb) => fsOps.realpath(root, cb)).catch((e: unknown) => {
       realRoot = undefined;
       throw e;
     }));
+  const rememberAssetPath = (name: string, real: string) => {
+    if (maxCachedPaths <= 0) return;
+    verifiedAssetPaths.delete(name);
+    verifiedAssetPaths.set(name, real);
+    while (verifiedAssetPaths.size > maxCachedPaths) {
+      const oldest = verifiedAssetPaths.keys().next().value;
+      if (oldest === undefined) break;
+      verifiedAssetPaths.delete(oldest);
+    }
+  };
   /** The bytes of a regular file below the root, or undefined. */
-  const read = async (name: string): Promise<Buffer | undefined> => {
+  const read = async (name: string, immutable: boolean): Promise<Buffer | undefined> => {
+    if (immutable) {
+      const cachedReal = verifiedAssetPaths.get(name);
+      if (cachedReal !== undefined) {
+        verifiedAssetPaths.delete(name);
+        verifiedAssetPaths.set(name, cachedReal);
+        try {
+          return await call<Buffer>((cb) => fsOps.readFile(cachedReal, cb));
+        } catch {
+          if (verifiedAssetPaths.get(name) === cachedReal) verifiedAssetPaths.delete(name);
+          return undefined;
+        }
+      }
+    }
     try {
       const base = await rootOf();
-      const real = await call<string>((cb) => fs.realpath(join(base, ...name.split('/')), cb));
+      const real = await call<string>((cb) => fsOps.realpath(join(base, ...name.split('/')), cb));
       if (!real.startsWith(base.endsWith(sep) ? base : base + sep)) return undefined;
-      const st = await call<fs.Stats>((cb) => fs.stat(real, cb));
+      const st = await call<fs.Stats>((cb) => fsOps.stat(real, cb));
       if (!st.isFile()) return undefined;
-      return await call<Buffer>((cb) => fs.readFile(real, cb));
+      const body = await call<Buffer>((cb) => fsOps.readFile(real, cb));
+      if (immutable) rememberAssetPath(name, real);
+      return body;
     } catch {
       return undefined;
     }
@@ -96,15 +151,16 @@ export function dirAssets(root: string): ShellAssets {
     if (!target) return refusal(400, 'bad_request', 'invalid path');
     if (target !== 'navigation' && target !== 'file') return refusal(404, 'not_found', 'no such file');
     const name = target === 'navigation' ? 'index.html' : fileOf(decodeURIComponent(new URL(req.url).pathname));
-    const body = name && (await read(name));
+    const immutable = Boolean(name?.startsWith('assets/'));
+    const body = name && (await read(name, immutable));
     if (!name || !body) return refusal(404, 'not_found', 'no such file');
     const headers = new Headers({
       'Content-Type': mimeOf(name),
       'Content-Length': String(body.byteLength),
-      'Content-Security-Policy': appCSP(),
-      'Cache-Control': name.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'Content-Security-Policy': APP_CSP,
+      'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
       ...SECURITY_HEADERS,
     });
-    return new Response(method === 'HEAD' ? null : new Uint8Array(body), { status: 200, headers });
+    return new Response(method === 'HEAD' ? null : bufferView(body), { status: 200, headers });
   };
 }

@@ -56,8 +56,9 @@ import { DesktopBrowserBridge } from '../hubBridge';
 import { formatRemoteAgentNotification, RemoteHubManager } from '../hubs';
 import { DEFAULT_MATERIAL } from '../material';
 import { remoteHubPartition } from '../origin';
+import { sweepReclaimStagingDirs } from '../partition';
 import { foldersOf, hubResources, quitsWithLastWindow, uiDir } from '../platform';
-import { APP_PARTITION, blocksWebAuthn, BROWSER_PARTITION, hostResolver } from '../policy';
+import { APP_PARTITION, blocksWebAuthn, hostResolver } from '../policy';
 import { DesktopPresenceMonitor } from '../presence';
 import { serveApp } from '../protocol';
 import { RemoteBrowserLinks } from '../remoteBrowser';
@@ -106,7 +107,31 @@ import {
 import { appUpdates } from './updates';
 import type { WindowController } from './windows';
 
+const postReadyCancels = new WeakMap<MainState, () => void>();
+
+/** Schedules non-critical post-ready startup work via `setImmediate`, cancelling
+ * it if the app quits, shuts down, or enters fatal error teardown before it runs. */
+function schedulePostReady(state: MainState, task: () => void): void {
+  postReadyCancels.get(state)?.();
+  if (state.quitting || state.reportingError || state.systemShutdown) return;
+  let active = true;
+  const id = setImmediate(() => {
+    if (!active) return;
+    active = false;
+    postReadyCancels.delete(state);
+    if (state.quitting || state.reportingError || state.systemShutdown) return;
+    task();
+  });
+  postReadyCancels.set(state, () => {
+    if (!active) return;
+    active = false;
+    clearImmediate(id);
+    postReadyCancels.delete(state);
+  });
+}
+
 function disposeRuntimeServices(state: MainState): void {
+  postReadyCancels.get(state)?.();
   state.startupState?.dispose();
   state.extensions?.dispose();
   state.plugins?.dispose();
@@ -433,6 +458,18 @@ export async function bootApp(
       { persisted: cachedStartup !== undefined },
     );
   }
+  // Create the hidden main window immediately after protocol and startup state
+  // setup so Chromium renderer boot and asset loading overlap initializing the
+  // remaining main-process services and the built-in hub.
+  const gate = startupGate(() => {
+    state.bootGate = undefined;
+    const main = state.windows.get(MAIN_WINDOW_ID);
+    if (main?.kind === 'main' && main.showWindow) main.showWindow();
+    else if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
+  });
+  state.bootGate = gate;
+  windows.createWindow(initialWindowOpts);
+
   // Where the windows' downloads were saved, for the downloads panel's Show
   // in Finder and Open (downloads.ts); a paired hub's sessions are followed
   // as they are set up (protocol.ts ensureRemoteHubRouter).
@@ -638,7 +675,6 @@ export async function bootApp(
     },
   });
   state.browserHost = browserHost;
-  browserHost.configureSession(BROWSER_PARTITION);
 
   const browserExtractor = new BrowserExtractor({ host: browserHost, origin });
   const browserCdp = new BrowserCdpController({ host: browserHost, origin });
@@ -717,13 +753,6 @@ export async function bootApp(
   let lookedForUpdate = false;
   const rebuildMenu = () => buildAppMenu(state, windows.showMain);
   rebuildMenu();
-  const gate = startupGate(() => {
-    state.bootGate = undefined;
-    const main = state.windows.get(MAIN_WINDOW_ID);
-    if (main?.kind === 'main' && main.showWindow) main.showWindow();
-    else if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
-  });
-  state.bootGate = gate;
   const followCallbacks = {
     bindings: (b: Parameters<typeof applyBindings>[1]) => applyBindings(state, b, rebuildMenu),
     settings: (s: Parameters<typeof applySettings>[1]) => {
@@ -735,43 +764,45 @@ export async function bootApp(
     },
   };
   state.stopFollowing = followHub(host, state.keys, followCallbacks);
-  windows.createWindow(initialWindowOpts);
   await starting;
+  if (state.quitting || state.reportingError || state.systemShutdown) return;
   state.serving = true;
-  if (state.quitting || state.reportingError) return;
-  // Startup discovers registrations. Only explicit removals authorize cleanup.
-  profiles.sync();
-  void hubsManager.start();
-  if (debugPort.kind === 'enabled') {
-    const endpoint = readDevToolsEndpoint(userDataDir);
-    if (endpoint) process.stderr.write(`[dev] CDP endpoint: ${endpoint.httpUrl}\n`);
-  }
-  if (devMode.watchBackendDir) {
-    const restarter = createDevHubRestarter({
-      hub: host,
-      getWindows: () => liveWindows(state).map(({ win }) => win),
-      onReattached: () => {
-        state.stopFollowing();
-        state.stopFollowing = followHub(host, state.keys, followCallbacks);
-      },
-      log: (line) => process.stderr.write(line),
-    });
-    const unwatch = watchBackendSources(devMode.watchBackendDir, (file) => restarter.schedule(file), {
-      log: (line) => process.stderr.write(line),
-    });
-    const unwatchPackages = watchBackendSources(
-      join(devMode.watchBackendDir, '..', 'plugins'),
-      (file) => restarter.schedule('plugins/' + file),
-      {
-        accepts: isPluginServerSource,
-        log: (line) => process.stderr.write(line),
-      },
-    );
-    state.stopDevWatch = () => {
-      unwatchPackages();
-      unwatch();
-      restarter.dispose();
-    };
-  }
   gate.hubReady();
+  schedulePostReady(state, () => {
+    // Startup discovers registrations. Only explicit removals authorize cleanup.
+    profiles.sync();
+    void hubsManager.start();
+    if (debugPort.kind === 'enabled') {
+      const endpoint = readDevToolsEndpoint(userDataDir);
+      if (endpoint) process.stderr.write(`[dev] CDP endpoint: ${endpoint.httpUrl}\n`);
+    }
+    if (devMode.watchBackendDir) {
+      const restarter = createDevHubRestarter({
+        hub: host,
+        getWindows: () => liveWindows(state).map(({ win }) => win),
+        onReattached: () => {
+          state.stopFollowing();
+          state.stopFollowing = followHub(host, state.keys, followCallbacks);
+        },
+        log: (line) => process.stderr.write(line),
+      });
+      const unwatch = watchBackendSources(devMode.watchBackendDir, (file) => restarter.schedule(file), {
+        log: (line) => process.stderr.write(line),
+      });
+      const unwatchPackages = watchBackendSources(
+        join(devMode.watchBackendDir, '..', 'plugins'),
+        (file) => restarter.schedule('plugins/' + file),
+        {
+          accepts: isPluginServerSource,
+          log: (line) => process.stderr.write(line),
+        },
+      );
+      state.stopDevWatch = () => {
+        unwatchPackages();
+        unwatch();
+        restarter.dispose();
+      };
+    }
+    sweepReclaimStagingDirs(userDataDir);
+  });
 }
