@@ -15,6 +15,66 @@ const DETAILS_CLOSE = /<\/details\s*>/gi;
 const OPEN_FENCE = /^[ \t>]*(`{3,}|~{3,})/;
 const CLOSE_FENCE = /^[ \t>]*(`{3,}|~{3,})[ \t]*$/;
 
+/** Top-level CommonMark fenced code block opening/closing lines (0-3 spaces indent). */
+const TOP_OPEN_FENCE = /^( {0,3})(`{3,}|~{3,})([^\r]*)$/;
+const TOP_CLOSE_FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+/** Languages with dedicated non-CodeBlock renderers (MermaidBlock, MathView). */
+const SPECIAL_FENCE_INFO = /^(?:mermaid|math)$/i;
+
+export interface OpenFencedCode {
+  /** First whitespace-delimited info token (matching remark's `language-<info>`). */
+  info: string;
+  /** Unclosed code body with fence indentation stripped and one trailing newline trimmed. */
+  code: string;
+  /** 1-based ending line count of the segment for optional `sourceLines` sync. */
+  lineCount: number;
+}
+
+/** Fast-path parser for a single top-level open fenced code block while
+ * streaming (`live === true`). Returns `undefined` for non-fence prose,
+ * closed fences, special renderers (`mermaid`/`math`), info strings with
+ * escapes/entities, 4+ space indented code blocks, or single-line openings
+ * before the first newline, so those go through the full Markdown pipeline. */
+export function parseOpenFencedCode(segment: string): OpenFencedCode | undefined {
+  const nl = segment.indexOf('\n');
+  if (nl < 0) return undefined;
+  const firstLine = nl > 0 && segment.charCodeAt(nl - 1) === 13 ? segment.slice(0, nl - 1) : segment.slice(0, nl);
+  const open = TOP_OPEN_FENCE.exec(firstLine);
+  if (!open) return undefined;
+  const indent = open[1].length;
+  const fence = open[2];
+  const rawInfo = open[3];
+  // CommonMark §4.5: backtick code fence info strings cannot contain backticks.
+  if (fence[0] === '`' && rawInfo.includes('`')) return undefined;
+  // Defer backslash escapes or HTML character references in info strings to remark.
+  if (rawInfo.includes('\\') || rawInfo.includes('&')) return undefined;
+  const trimmedInfo = rawInfo.trim();
+  const info = trimmedInfo ? trimmedInfo.split(/[ \t]+/, 1)[0] : '';
+  if (SPECIAL_FENCE_INFO.test(info)) return undefined;
+
+  const rawBody = segment.slice(nl + 1).replace(/\r\n/g, '\n');
+  const lines = rawBody.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const close = TOP_CLOSE_FENCE.exec(lines[i]);
+    if (close && close[1][0] === fence[0] && close[1].length >= fence.length) return undefined;
+  }
+  if (indent > 0) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.charCodeAt(0) === 9) return undefined;
+      let strip = 0;
+      while (strip < indent && strip < line.length && line.charCodeAt(strip) === 32) strip++;
+      if (strip > 0) lines[i] = line.slice(strip);
+    }
+  }
+  // Strip one trailing newline after de-indenting, matching CommonMark + MarkdownBody's MdPre.
+  return {
+    info,
+    code: lines.join('\n').replace(/\n$/, ''),
+    lineCount: 1 + lines.length,
+  };
+}
+
 /** Whether the Markdown source of a code block is a fenced block not closed
  * yet: text still arriving that has not reached its closing fence. */
 export function isOpenFence(segment: string): boolean {

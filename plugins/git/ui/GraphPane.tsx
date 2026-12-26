@@ -16,7 +16,7 @@
 // a row, which the Table's windowing (rows of one height) does not allow.
 
 import { usePersistentState, restoreOptionalString } from '@workspace/ui/persistentState';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, GitBranch, GitCommitHorizontal, RefreshCw, Search, Tag as TagIcon } from 'lucide-react';
 import { loadPref, savePref, useStore } from '@host/windowState';
 import { useSettings } from '@host/settings';
@@ -29,7 +29,7 @@ import { t } from '@host/i18n';
 import * as L from '@host/layout';
 import type { PaneViewProps } from '@host/contributions';
 import type { Commit, Ref, Stash, StatusFile } from './api';
-import { layoutGraph, type GraphCommit } from './graph';
+import { layoutGraph, type Graph, type GraphCommit, type GraphRow } from './graph';
 import { GraphCell, LANE_COLORS, laneColor } from './GraphCell';
 import { GRAPH_MAX_BADGES, badgeRef, badgeSummary, menuAnchorOf, refOverflowEntries, splitBadges, useGitLog } from './logModel';
 import { checkoutRemote, copy, discard, deleteBranch, deleteTag, renameBranch, short, stashDrop, stashParams, stashPush } from './ops';
@@ -106,11 +106,12 @@ export type Row =
   | { kind: 'commit'; hash: string; parents: string[]; c: Commit }
   | { kind: 'stash'; hash: string; parents: string[]; s: Stash };
 
-/** The graph's rows: the working tree's changes (always visible at the top
- * when non-ignored changes exist, linked to HEAD when present in commits else
- * standalone parent []), the commits, and the stashes whose base is shown,
- * each above the first commit older than it and never below its base. */
-export function graphRows(commits: Commit[], stashes: Stash[], head: string | undefined, changes: StatusFile[]): Row[] {
+const EMPTY_FILES: readonly StatusFile[] = [];
+const EMPTY_HITS: number[] = [];
+
+/** The commits and placed stashes without working-tree changes, so commit
+ * graph topology stays independent of `st?.status` edits. */
+export function commitRows(commits: Commit[], stashes: Stash[]): Row[] {
   const rows: Row[] = commits.map((c) => ({ kind: 'commit', hash: c.hash, parents: c.parents, c }));
   const index = new Map(commits.map((c, i) => [c.hash, i]));
   const placed = [...stashes]
@@ -123,12 +124,98 @@ export function graphRows(commits: Commit[], stashes: Stash[], head: string | un
     })
     .sort((a, b) => b.at - a.at || a.s.index - b.s.index);
   for (const { at, s } of placed) rows.splice(at, 0, { kind: 'stash', hash: s.hash, parents: [s.base], s });
+  return rows;
+}
+
+/** The graph's rows: the working tree's changes (always visible at the top
+ * when non-ignored changes exist, linked to HEAD when present in commits else
+ * standalone parent []), the commits, and the stashes whose base is shown,
+ * each above the first commit older than it and never below its base. */
+export function graphRows(commits: Commit[], stashes: Stash[], head: string | undefined, changes: StatusFile[]): Row[] {
+  const rows = commitRows(commits, stashes);
   const shown = changes.filter((f) => f.kind !== 'ignored');
   if (shown.length) {
-    const parents = head && index.has(head) ? [head] : [];
-    rows.unshift({ kind: 'uncommitted', hash: UNCOMMITTED, parents, files: shown });
+    const hasHead = !!head && commits.some((c) => c.hash === head);
+    rows.unshift({ kind: 'uncommitted', hash: UNCOMMITTED, parents: hasHead ? [head] : [], files: shown });
   }
   return rows;
+}
+
+export interface UncommittedGraphOverlay {
+  /** GraphRow for visual row 0 (the uncommitted working-tree entry). */
+  readonly topRow: GraphRow;
+  /** Replacement GraphRows for `baseGraph.rows[0..headIndex]` carrying the
+   * connector from row 0 down into HEAD (empty when HEAD is absent). */
+  readonly patched: readonly GraphRow[];
+  /** Effective max lane width across the uncommitted row and `baseGraph`. */
+  readonly width: number;
+}
+
+/** Builds an O(headIndex + 1) overlay prepending the working-tree row onto a
+ * precomputed commit/stash `baseGraph`, avoiding full `layoutGraph` rebuilds
+ * over hundreds or thousands of commits whenever working-tree status changes. */
+export function buildUncommittedOverlay(baseGraph: Graph, headIndex: number, colors = LANE_COLORS): UncommittedGraphOverlay {
+  if (headIndex < 0 || headIndex >= baseGraph.rows.length) {
+    return {
+      topRow: { lane: 0, color: 0, up: [], down: [], width: 1 },
+      patched: [],
+      width: Math.max(baseGraph.width, 1),
+    };
+  }
+  const headRow = baseGraph.rows[headIndex];
+  const usedAbove = new Set<number>();
+  for (let i = 0; i < headIndex; i++) {
+    const r = baseGraph.rows[i];
+    usedAbove.add(r.lane);
+    for (const s of r.up) {
+      usedAbove.add(s.from);
+      usedAbove.add(s.to);
+    }
+    for (const s of r.down) {
+      usedAbove.add(s.from);
+      usedAbove.add(s.to);
+    }
+  }
+  let lane = headRow.lane;
+  let color = headRow.color;
+  if (usedAbove.has(lane)) {
+    lane = 0;
+    while (usedAbove.has(lane)) lane++;
+    color = (headRow.color + 1) % colors;
+  }
+  const topWidth = lane + 1;
+  const topRow: GraphRow = {
+    lane,
+    color,
+    up: [],
+    down: [{ from: lane, to: lane, color }],
+    width: topWidth,
+  };
+  const patched: GraphRow[] = [];
+  let maxWidth = Math.max(baseGraph.width, topWidth);
+  const passSeg = { from: lane, to: lane, color };
+  for (let i = 0; i < headIndex; i++) {
+    const r = baseGraph.rows[i];
+    const w = Math.max(r.width, topWidth);
+    maxWidth = Math.max(maxWidth, w);
+    patched.push({
+      lane: r.lane,
+      color: r.color,
+      up: [...r.up, passSeg],
+      down: [...r.down, passSeg],
+      width: w,
+    });
+  }
+  const headWidth = Math.max(headRow.width, lane + 1, headRow.lane + 1);
+  maxWidth = Math.max(maxWidth, headWidth);
+  patched.push({
+    lane: headRow.lane,
+    color: headRow.color,
+    up: [...headRow.up, { from: lane, to: headRow.lane, color }],
+    down: headRow.down,
+    width: headWidth,
+  });
+  return { topRow, patched, width: maxWidth };
 }
 
 /** Stashes whose base commit is not present in the currently loaded/filtered commits. */
@@ -175,6 +262,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
   // kept for this pane in this window.
   const [remotes, setRemotes] = usePersistentState('git.graph.remotes', true);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [selected, setSelected] = usePersistentState<string | undefined>('git.graph.selected', undefined, {
     restore: restoreOptionalString,
     backing: 'session',
@@ -220,13 +308,46 @@ export function GraphPane({ m, view }: PaneViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, refs]);
 
-  const rows = useMemo(
-    () => (loaded ? graphRows(commits, stashes, head, st?.status?.files ?? []) : []),
-    [loaded, commits, stashes, head, st?.status],
-  );
+  // Separate commit/stash topology from working-tree row 0 (`st?.status`) so
+  // editing/saving files never recomputes `layoutGraph` over all commits.
+  const historyRows = useMemo(() => (loaded ? commitRows(commits, stashes) : []), [loaded, commits, stashes]);
   const unplacedStashes = useMemo(() => (loaded ? hiddenStashes(stashes, commits) : []), [loaded, stashes, commits]);
-  const graph = useMemo(() => layoutGraph(rows as GraphCommit[], LANE_COLORS), [rows]);
-  const hits = useMemo(() => (query ? rows.flatMap((r, i) => (matches(r, query) ? [i] : [])) : []), [rows, query]);
+  const baseGraph = useMemo(() => layoutGraph(historyRows as GraphCommit[], LANE_COLORS), [historyRows]);
+  const headIndex = useMemo(() => (head ? historyRows.findIndex((r) => r.kind === 'commit' && r.hash === head) : -1), [historyRows, head]);
+  const uncommittedFiles = useMemo(() => {
+    if (!loaded) return EMPTY_FILES;
+    const shown = (st?.status?.files ?? EMPTY_FILES).filter((f) => f.kind !== 'ignored');
+    return shown.length ? shown : EMPTY_FILES;
+  }, [loaded, st?.status]);
+  const uncommittedRow = useMemo<Row | undefined>(
+    () =>
+      uncommittedFiles.length
+        ? { kind: 'uncommitted', hash: UNCOMMITTED, parents: headIndex >= 0 ? [head!] : [], files: uncommittedFiles as StatusFile[] }
+        : undefined,
+    [uncommittedFiles, headIndex, head],
+  );
+  const hasUncommitted = uncommittedRow !== undefined;
+  const rowOffset = hasUncommitted ? 1 : 0;
+  const rowCount = historyRows.length + rowOffset;
+  const uncommittedOverlay = useMemo(
+    () => (hasUncommitted ? buildUncommittedOverlay(baseGraph, headIndex, LANE_COLORS) : undefined),
+    [hasUncommitted, baseGraph, headIndex],
+  );
+  const graphWidth = uncommittedOverlay ? uncommittedOverlay.width : baseGraph.width;
+  const rowAt = (i: number): Row => (hasUncommitted ? (i === 0 ? uncommittedRow : historyRows[i - 1]) : historyRows[i]);
+  const graphRowAt = (i: number): GraphRow => {
+    if (!uncommittedOverlay) return baseGraph.rows[i];
+    if (i === 0) return uncommittedOverlay.topRow;
+    const hi = i - 1;
+    return hi < uncommittedOverlay.patched.length ? uncommittedOverlay.patched[hi] : baseGraph.rows[hi];
+  };
+  // Search matches only commits and stashes (`matches` is false for uncommitted),
+  // deferred so typing in PaneFindBar stays instant on large histories.
+  const baseHits = useMemo(
+    () => (deferredQuery ? historyRows.flatMap((r, i) => (matches(r, deferredQuery) ? [i] : [])) : EMPTY_HITS),
+    [historyRows, deferredQuery],
+  );
+  const hits = useMemo(() => (rowOffset && baseHits.length ? baseHits.map((i) => i + rowOffset) : baseHits), [baseHits, rowOffset]);
   const [hit, setHit] = useState(0);
 
   /** Opens the find bar (the keyboard in its field), with seed found. */
@@ -257,10 +378,19 @@ export function GraphPane({ m, view }: PaneViewProps) {
   });
 
   // Layout: rows of ROW_H, the selected row's details under it.
-  const selIndex = selected ? rows.findIndex((r) => r.hash === selected) : -1;
+  const selIndex = !selected
+    ? -1
+    : selected === UNCOMMITTED
+      ? hasUncommitted
+        ? 0
+        : -1
+      : (() => {
+          const idx = historyRows.findIndex((r) => r.hash === selected);
+          return idx >= 0 ? idx + rowOffset : -1;
+        })();
   const top = (i: number) => i * ROW_H + (selIndex >= 0 && i > selIndex ? DETAIL_H : 0);
-  const total = rows.length * ROW_H + (selIndex >= 0 ? DETAIL_H : 0);
-  const graphW = Math.min(graph.width, 24) * LANE_W + 4;
+  const total = rowCount * ROW_H + (selIndex >= 0 ? DETAIL_H : 0);
+  const graphW = Math.min(graphWidth, 24) * LANE_W + 4;
 
   const scrollTo = (i: number) => {
     const el = listRef.current;
@@ -273,14 +403,22 @@ export function GraphPane({ m, view }: PaneViewProps) {
   const jump = useGraphJump((s) => s.jump);
   useEffect(() => {
     if (!jump || jump.m !== m || jump.repo !== repo || !loaded) return;
-    const i = rows.findIndex((r) => r.hash === jump.hash);
+    const i =
+      jump.hash === UNCOMMITTED
+        ? hasUncommitted
+          ? 0
+          : -1
+        : (() => {
+            const idx = historyRows.findIndex((r) => r.hash === jump.hash);
+            return idx >= 0 ? idx + rowOffset : -1;
+          })();
     requestJump(undefined);
     if (i < 0) return;
     setCompare(undefined);
     setSelected(jump.hash);
     scrollTo(i);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jump, m, repo, loaded, rows]);
+  }, [jump, m, repo, loaded, historyRows, hasUncommitted, rowOffset]);
   useEffect(() => {
     if (hits.length) scrollTo(hits[Math.min(hit, hits.length - 1)]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -301,7 +439,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
 
   const first = Math.max(0, Math.floor((scroll.top - (selIndex >= 0 && scroll.top > top(selIndex) ? DETAIL_H : 0)) / ROW_H) - 10);
   const visible: number[] = [];
-  for (let i = first; i < rows.length && top(i) < scroll.top + scroll.height + 10 * ROW_H; i++) visible.push(i);
+  for (let i = first; i < rowCount && top(i) < scroll.top + scroll.height + 10 * ROW_H; i++) visible.push(i);
 
   const remoteList = st?.info?.remotes;
   const refItems = useMemo(() => filterItems(refs, remoteList ?? []), [refs, remoteList]);
@@ -460,8 +598,8 @@ export function GraphPane({ m, view }: PaneViewProps) {
    * Show All Branches. */
   const stashesEntries = (): MenuEntry[] => {
     const placedIndex = new Map<string, number>();
-    rows.forEach((r, i) => {
-      if (r.kind === 'stash') placedIndex.set(r.hash, i);
+    historyRows.forEach((r, i) => {
+      if (r.kind === 'stash') placedIndex.set(r.hash, i + rowOffset);
     });
     const entries: MenuEntry[] = stashes.map((s) => {
       const idx = placedIndex.get(s.hash);
@@ -572,12 +710,13 @@ export function GraphPane({ m, view }: PaneViewProps) {
       <PaneHeaderActions config={{ actions: headerItems }} label={t('pane.actions')} />
       {error && <ErrorState onRetry={() => void changed(m, repo, { all: true })}>{error}</ErrorState>}
       {!loaded && !error && <LoadingState>{t('git.loading')}</LoadingState>}
-      {loaded && !rows.length && <EmptyState>{t('git.noCommits')}</EmptyState>}
+      {loaded && !rowCount && <EmptyState>{t('git.noCommits')}</EmptyState>}
       <div className="git-graph-list" ref={setList} tabIndex={-1} onScroll={scroll.onScroll}>
         <div style={{ height: total, position: 'relative' }}>
           {visible.map((i) => {
-            const r = rows[i];
-            const dim = finding && !!query && !matches(r, query);
+            const r = rowAt(i);
+            const gRow = graphRowAt(i);
+            const dim = finding && !!deferredQuery && !matches(r, deferredQuery);
             const sel = r.hash === selected || r.hash === compare;
             const kind = r.kind === 'uncommitted' ? 'uncommitted' : r.kind === 'stash' ? 'stash' : r.hash === head ? 'head' : 'commit';
             const allBadges = r.kind === 'commit' ? (badges.get(r.hash) ?? []) : [];
@@ -600,7 +739,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
                   }
                 >
                   <span className="git-graph-lanes" style={{ width: graphW }}>
-                    <GraphCell row={graph.rows[i]} width={graph.width} height={ROW_H} lane={LANE_W} kind={kind} />
+                    <GraphCell row={gRow} width={graphWidth} height={ROW_H} lane={LANE_W} kind={kind} />
                   </span>
                   <span className="git-graph-desc ellipsis">
                     {r.kind === 'commit' &&
@@ -608,7 +747,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
                         <RefBadge
                           key={b.kind + b.name}
                           b={b}
-                          color={laneColor(graph.rows[i].color)}
+                          color={laneColor(gRow.color)}
                           onContextMenu={(e) => badgeMenu(e, b)}
                           onDoubleClick={(e) => (e.stopPropagation(), b.kind === 'branch' && run('checkout', { name: b.name }))}
                           hint={b.kind === 'branch' && !b.current ? t('git.graph.checkoutHint') : undefined}
@@ -628,9 +767,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
                         </button>
                       </Tooltip>
                     )}
-                    {r.kind === 'stash' && (
-                      <RefBadge b={{ kind: 'stash', name: `stash@{${r.s.index}}` }} color={laneColor(graph.rows[i].color)} />
-                    )}
+                    {r.kind === 'stash' && <RefBadge b={{ kind: 'stash', name: `stash@{${r.s.index}}` }} color={laneColor(gRow.color)} />}
                     <span className={r.kind === 'uncommitted' ? 'muted' : ''}>
                       {r.kind === 'commit'
                         ? r.c.subject
@@ -649,7 +786,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
               i === selIndex ? (
                 <div key={'detail'} className="git-graph-detail" style={{ top: top(i) + ROW_H, height: DETAIL_H }}>
                   <span className="git-graph-lanes" style={{ width: graphW }}>
-                    <GraphCell row={graph.rows[i]} width={graph.width} height={DETAIL_H} lane={LANE_W} through />
+                    <GraphCell row={gRow} width={graphWidth} height={DETAIL_H} lane={LANE_W} through />
                   </span>
                   <Detail
                     m={m}

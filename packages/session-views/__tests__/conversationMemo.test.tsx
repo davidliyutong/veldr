@@ -80,3 +80,40 @@ it('draws a message that streams a block at a time, once a frame, and whole at i
     vi.useRealTimers();
   }
 });
+
+it('fast-paths open fenced code blocks while streaming without invoking Markdown on every token', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask'] });
+  try {
+    const source = new FakeSource();
+    await render(<Conversation source={source} kind="claude" />);
+    const live = (text: string): ChatEvent => ({
+      t: 'update',
+      live: true,
+      item: 'm:code',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+    });
+    const frame = () => act(async () => void vi.advanceTimersToNextFrame());
+
+    await act(async () => source.emit(live('Intro.\n\n```ts\nconst a = 1;')));
+    await frame();
+    // Only the prose block invoked Markdown; the open code fence rendered directly via CodeBlock!
+    expect(rendered).toEqual(['Intro.']);
+    expect(q('.md-code-lang')?.textContent).toBe('ts');
+    expect(q('.md-code pre')?.textContent).toBe('const a = 1;');
+
+    // Streaming 5 more lines into the open code fence invokes Markdown 0 additional times.
+    for (let i = 2; i <= 6; i++) {
+      await act(async () => source.emit(live(`\nconst x${i} = ${i};`)));
+      await frame();
+    }
+    expect(rendered).toEqual(['Intro.']);
+    expect(q('.md-code pre')?.textContent).toContain('const x6 = 6;');
+
+    // Once the fence closes, Markdown renders the settled block.
+    await act(async () => source.emit(live('\n```')));
+    await frame();
+    expect(rendered).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});

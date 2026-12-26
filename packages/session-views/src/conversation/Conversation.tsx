@@ -10,7 +10,7 @@
 // increments at most once a frame; hidden panes pause flushing and catch up in
 // one commit when shown again.
 
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { t } from '@workspace/session-i18n';
 import type { MarkdownBase } from '../markdown/links';
 import { selectScope } from '../selectionScope';
@@ -23,11 +23,15 @@ import { ItemView } from './items';
 import { agentKind, chatAdapter } from '@workspace/client-core/agents';
 import { Minimap } from './Minimap';
 import {
-  blockingWaitingItems,
-  hasClientMessage,
+  blockingWaitingItemSet,
+  conversationUserPrompts,
+  deliveredClientIds,
+  hasAgentReply,
   itemById,
+  lastUserSeqOf,
   NO_CAPABILITIES,
-  waitingItems,
+  questionSourceItemsOf,
+  waitingItemSet,
   type QueuedMessage,
 } from '@workspace/conversation/model';
 import { answeredOf, AnsweringContext, TimelineActionsContext, type Answering, type ItemContext, type TimelineActions } from './parts';
@@ -92,7 +96,7 @@ export interface ConversationProps extends ConversationExtras {
   ref?: Ref<ConversationHandle>;
 }
 
-export function Conversation({
+export const Conversation = memo(function Conversation({
   source,
   kind,
   shown: isShown = true,
@@ -181,11 +185,10 @@ export function Conversation({
   const open = !viewOnly && (state === undefined || state === 'working' || state === 'waiting');
   /** An async question stays answerable across turn end unless closed/failed. */
   const openAsync = !viewOnly && state !== 'closed' && state !== 'failed';
-  // The cards that wait: the same set while they are the same.
-  const waitingKey = useMemo(() => waitingItems(conv).join('\n'), [conv]);
-  const waitingSet = useMemo(() => new Set(waitingKey ? waitingKey.split('\n') : []), [waitingKey]);
-  const blockingKey = useMemo(() => blockingWaitingItems(conv).join('\n'), [conv]);
-  const blockingSet = useMemo(() => new Set(blockingKey ? blockingKey.split('\n') : []), [blockingKey]);
+  // O(1) cached sets from the conversation model: reference-stable across
+  // streaming text/thought ticks so zero full-list scans run per frame.
+  const waitingSet = waitingItemSet(conv);
+  const blockingSet = blockingWaitingItemSet(conv);
   const answering = useMemo<Answering>(
     () => ({
       open,
@@ -214,27 +217,14 @@ export function Conversation({
   const nativePartialFork = !!caps.fork && chatAdapter(kind) !== 'acp';
   const canStopTask = !viewOnly && !!caps.stopTask && !!source.stopTask;
 
-  // The user's prompts, the same array while they are the same (an agent's
-  // streamed text changes the items, not them).
-  const promptsRef = useRef<string[]>([]);
-  const prompts = useMemo(() => {
-    const next = userPrompts(conv.items);
-    const prev = promptsRef.current;
-    if (next.length === prev.length && next.every((p, i) => p === prev[i])) return prev;
-    promptsRef.current = next;
-    return next;
-  }, [conv.items]);
+  // O(1) cached derivations backed by structural model buckets: identical
+  // references across live agent text/thought streaming ticks.
+  const prompts = conversationUserPrompts(conv);
   useEffect(() => {
     onUserPrompts?.(prompts);
   }, [prompts, onUserPrompts]);
 
-  const lastUserSeq = useMemo(() => {
-    for (let i = conv.items.length - 1; i >= 0; i--) {
-      const it = conv.items[i];
-      if (it.kind === 'message' && it.role === 'user' && it.seq !== undefined) return it.seq;
-    }
-    return undefined;
-  }, [conv.items]);
+  const lastUserSeq = lastUserSeqOf(conv);
 
   const tasksByToolCall = useMemo<ReadonlyMap<string, BackgroundTask>>(() => {
     const map = new Map<string, BackgroundTask>();
@@ -244,17 +234,7 @@ export function Conversation({
     return map;
   }, [conv.chat?.tasks]);
 
-  const questionSourceKey = useMemo(() => {
-    const ids: string[] = [];
-    for (const it of conv.items) {
-      if (it.kind === 'question' && it.sourceItem) ids.push(`message:agent:item:${it.sourceItem}`);
-    }
-    return ids.join('\n');
-  }, [conv.items]);
-  const questionSourceItems = useMemo<ReadonlySet<string>>(
-    () => new Set(questionSourceKey ? questionSourceKey.split('\n') : []),
-    [questionSourceKey],
-  );
+  const questionSourceItems = questionSourceItemsOf(conv);
 
   const prefillComposer = useCallback(
     (value: string) => {
@@ -299,17 +279,8 @@ export function Conversation({
   );
 
   const activeTasks = useMemo(() => activeBackgroundTasks(conv, kind), [conv, kind]);
-  const deliveredIdsKey = useMemo(() => {
-    const ids: string[] = [];
-    for (const it of conv.items) if (it.id.startsWith('message:user:c:')) ids.push(it.id);
-    for (const q of conv.queued ?? EMPTY_QUEUED) if (q.clientId) ids.push(`q:${q.clientId}`);
-    return ids.join('\n');
-  }, [conv.items, conv.queued]);
-  const delivered = useCallback(
-    (clientId: string) => hasClientMessage(convRef.current, clientId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [deliveredIdsKey],
-  );
+  const deliveredIds = deliveredClientIds(conv);
+  const delivered = useCallback((clientId: string) => !!clientId && deliveredIds.has(clientId), [deliveredIds]);
 
   useImperativeHandle(
     ref,
@@ -332,17 +303,17 @@ export function Conversation({
     setRewindTarget({ source, ...rewindRequest });
   }, [rewindRequest, canRewind, conv.items, source, vs.clearRestore, vs.jumpToItem]);
 
-  const waitingSetsRef = useRef({ blockingSet, waitingSet });
-  waitingSetsRef.current = { blockingSet, waitingSet };
-  const jumpToItemRef = useRef(vs.jumpToItem);
-  jumpToItemRef.current = vs.jumpToItem;
+  const waitingNavRef = useRef({ blockingSet, waitingSet, jumpToItem: vs.jumpToItem });
+  useLayoutEffect(() => {
+    waitingNavRef.current = { blockingSet, waitingSet, jumpToItem: vs.jumpToItem };
+  });
 
   /** Shows the card that waits for the user, and gives it the keyboard. */
   const showWaiting = useCallback(() => {
-    const { blockingSet: b, waitingSet: w } = waitingSetsRef.current;
+    const { blockingSet: b, waitingSet: w, jumpToItem } = waitingNavRef.current;
     const id = Array.from(b).at(-1) ?? Array.from(w).at(-1);
     if (id === undefined) return;
-    jumpToItemRef.current(id);
+    jumpToItem(id);
   }, []);
 
   const stopTask = useCallback((taskId: string) => latest.current.source.stopTask!(taskId), []);
@@ -373,7 +344,7 @@ export function Conversation({
 
   // Side chats (`/btw`): a fork through the newest finished reply, also
   // while a later one runs; the agent's own fork of its session or none.
-  const hasReply = useMemo(() => conv.items.some((it) => it.kind === 'message' && it.role === 'agent'), [conv.items]);
+  const hasReply = hasAgentReply(conv);
   const canSide = !!onSideChat && !viewOnly;
   const side = useMemo<SideChat | undefined>(
     () =>
@@ -529,4 +500,4 @@ export function Conversation({
       )}
     </div>
   );
-}
+});

@@ -53,6 +53,7 @@ export function useVirtualSelection({
   listRef: RefObject<HTMLDivElement | null>;
   onReset: () => void;
 }) {
+  'use no memo';
   const window = useWindow();
   const document = window?.document;
 

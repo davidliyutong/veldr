@@ -1,5 +1,6 @@
 // Copy-on-write batch state, item indexing, streaming live overlay, and subagent work tracking.
 import { toolItemId, withAt } from './decode';
+import { DIRTY_ALL, itemDirtyMask } from './meta';
 import {
   emptyConversation,
   type ChatEvent,
@@ -64,6 +65,12 @@ export interface Work {
   changed: boolean;
   /** Stored seq of the event currently being stepped, undefined for live/synthetic events. */
   curSeq?: number;
+  /** Initial items array for delta tracking (cleared on reset). */
+  fromItems?: readonly Item[];
+  /** Lowest item index added or replaced in this batch (relative to `fromItems`). */
+  firstChanged: number;
+  /** Bitmask of structural derivation buckets invalidated in this batch. */
+  dirty: number;
   /** The works of subagents' conversations this batch changed, by the
    * tool call that runs each: put into their calls once the batch is
    * taken (flush). */
@@ -76,6 +83,9 @@ export const work = (state: Conversation): Work => ({
   own: false,
   ownLive: false,
   changed: false,
+  fromItems: state.items,
+  firstChanged: Infinity,
+  dirty: 0,
 });
 
 export function items(w: Work): Item[] {
@@ -99,6 +109,8 @@ export function put(w: Work, i: number, item: Item) {
   }
   const first = prev.id === item.id ? storedSeq(prev) : undefined;
   items(w)[i] = withSeq(item, first ?? w.curSeq);
+  if (i < w.firstChanged) w.firstChanged = i;
+  w.dirty |= itemDirtyMask(prev, item);
 }
 
 export function add(w: Work, item: Item) {
@@ -108,6 +120,8 @@ export function add(w: Work, item: Item) {
   items(w).push(withSeq(item, w.curSeq));
   c.byId[item.id] = n;
   served.set(c.byId, n + 1);
+  if (n < w.firstChanged) w.firstChanged = n;
+  w.dirty |= itemDirtyMask(undefined, item);
 }
 
 export function unknown(w: Work) {
@@ -222,9 +236,23 @@ export function flush(w: Work) {
  * both operations see every increment from the current batch. */
 export function finishLive(w: Work, mode: 'settle' | 'reattach') {
   flush(w);
+  const prevItems = w.c.items;
   const next = resolveLive(w.c, mode);
   if (next === w.c) return;
-  if (next.items !== w.c.items) w.own = true;
+  if (next.items !== prevItems) {
+    w.own = true;
+    if (mode === 'reattach' || next.items.length !== prevItems.length) {
+      w.firstChanged = 0;
+      w.dirty = DIRTY_ALL;
+    } else {
+      for (let k = 0; k < next.items.length; k++) {
+        if (next.items[k] !== prevItems[k]) {
+          if (k < w.firstChanged) w.firstChanged = k;
+          w.dirty |= itemDirtyMask(prevItems[k], next.items[k]);
+        }
+      }
+    }
+  }
   w.c = next;
   w.ownLive = false;
   w.changed = true;

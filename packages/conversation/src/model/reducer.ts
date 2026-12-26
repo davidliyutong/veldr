@@ -46,6 +46,7 @@ import {
   work,
   type Work,
 } from './liveOverlay';
+import { commitBuckets, DIRTY_ALL, DIRTY_DELIVERED, DIRTY_TOOLS, DIRTY_WAITING, recordItemsDelta } from './meta';
 import {
   CHAT_NOTICES,
   emptyConversation,
@@ -321,6 +322,7 @@ function queued(w: Work, ev: ChatEvent) {
   const content = Array.isArray(ev.content) ? ev.content.filter(isBlock) : [];
   const client = nonEmpty(ev.clientId) ?? (at >= 0 ? list[at].clientId : undefined);
   w.changed = true;
+  w.dirty |= DIRTY_DELIVERED;
   if (ev.state === 'queued') {
     const q: QueuedMessage = { message, content: content.length || at < 0 ? content : list[at].content };
     if (client) q.clientId = client;
@@ -345,6 +347,7 @@ function turn(w: Work, ev: ChatEvent) {
   const c = w.c;
   if (ev.state === 'start') {
     c.turn = 'working';
+    if (c.turnStart !== c.items.length) w.dirty |= DIRTY_WAITING;
     c.turnStart = c.items.length;
     c.head ??= c.items.length;
     c.turnSeen = true;
@@ -460,8 +463,10 @@ function info(w: Work, ev: ChatEvent) {
   if (!chat) return unknown(w);
   const c = w.c;
   c.chat = chat;
+  w.dirty |= DIRTY_TOOLS;
   if (chat.title) c.title = chat.title;
   if (chat.state) {
+    if (c.state !== chat.state) w.dirty |= DIRTY_WAITING;
     c.state = chat.state;
     if (chat.error) c.stateError = chat.error;
     else delete c.stateError;
@@ -477,6 +482,7 @@ function state(w: Work, ev: ChatEvent) {
   const c = w.c;
   const error = readError(ev.error);
   const was = c.state;
+  if (was !== s) w.dirty |= DIRTY_WAITING;
   c.state = s;
   if (error) c.stateError = error;
   else delete c.stateError;
@@ -527,6 +533,9 @@ function step(w: Work, ev: SourceEvent) {
     w.own = true;
     w.ownLive = false;
     w.changed = true;
+    w.fromItems = undefined;
+    w.firstChanged = 0;
+    w.dirty = DIRTY_ALL;
     return;
   }
   if (ev.t === 'reattach') return finishLive(w, 'reattach');
@@ -590,7 +599,12 @@ export function reduceAll(state: Conversation, events: readonly SourceEvent[]): 
   const w = work(state);
   for (const ev of events) step(w, ev);
   flush(w);
-  return w.changed ? w.c : state;
+  if (!w.changed) return state;
+  if (w.fromItems !== undefined && w.c.items !== w.fromItems) {
+    recordItemsDelta(w.c.items, w.fromItems, w.firstChanged);
+  }
+  commitBuckets(state, w.c, w.dirty);
+  return w.c;
 }
 
 /** The conversation after an event (reduceAll). */
