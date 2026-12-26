@@ -21,7 +21,7 @@ import { DirWatches, NETWORK_FS_TYPES, WatchRefused, type DirWatcher } from '../
 import { darwinIsWatchableFs } from '../../../backend/machine/sys/fs.ts';
 import { folders } from '../../../backend/machine/sys/dirnames.ts';
 import { GitWatchError, MAX_GIT_WATCH, type GitWatchEvent } from '../protocol.ts';
-import { watch as readWatchTokens } from './read.ts';
+import { hashConfig, hashIndexState, hashRefs, hex12, watch as readWatchTokens } from './read.ts';
 import { gitDirs } from './repo.ts';
 import { SKIPPED_DIRS } from './repos.ts';
 
@@ -80,6 +80,12 @@ interface WatchedRepo {
   readonly recursive: WatchDisposerSlot;
   readonly metaTask: CoalescedTask;
   readonly worktreeTask: CoalescedTask;
+  gitDirs?: { gitDir: string; common: string };
+  lastRefsSum?: Buffer;
+  lastConfigSum?: Buffer;
+  dirtyRefs: boolean;
+  dirtyConfig: boolean;
+  dirtyIndex: boolean;
   degraded: boolean;
   worktreeRev: number;
   lastSentKey?: string;
@@ -89,9 +95,11 @@ interface WatchedRepo {
 export class GitWatchSession {
   private readonly repos = new Map<string, WatchedRepo>();
   private readonly o: Required<GitWatchSessionOptions>;
+  private readonly customReadTokens: boolean;
 
   constructor(o: GitWatchSessionOptions) {
     const platform = o.platform ?? process.platform;
+    this.customReadTokens = o.readTokens !== undefined;
     this.o = {
       maxRepos: MAX_GIT_WATCH,
       maxLinuxWorktreeDirs: MAX_LINUX_WORKTREE_DIRS,
@@ -101,7 +109,7 @@ export class GitWatchSession {
       worktreeThrottleMs: WORKTREE_THROTTLE_MS,
       clock: systemWatchClock,
       platform,
-      readTokens: async (abs) => (await readWatchTokens(abs)) as { token: string; refs: string; config: string },
+      readTokens: (abs) => readWatchTokens(abs),
       resolveGitDirs: (abs) => gitDirs(abs),
       recursiveWatch: defaultRecursiveWatch,
       isRecursiveSupported: async (abs) => {
@@ -156,6 +164,9 @@ export class GitWatchSession {
           throttleMs: this.o.worktreeThrottleMs,
         },
       ),
+      dirtyRefs: true,
+      dirtyConfig: true,
+      dirtyIndex: true,
       degraded: false,
       worktreeRev: 0,
     };
@@ -170,6 +181,7 @@ export class GitWatchSession {
     }
     if (!w.scope.active) return;
     if (!gd.gitDir) return this.fail(w, GitWatchError.NotRepo);
+    w.gitDirs = gd;
 
     // 1. Attach .git metadata directory watches.
     const metaErr = await this.attachMetaWatches(w, gd.gitDir, gd.common);
@@ -240,8 +252,7 @@ export class GitWatchSession {
         const off = await this.o.dirs.subscribe(
           dir,
           w.scope.guard((name) => {
-            // Ignore git's transient read locks unless they replace a ref/index.
-            if (name && name.endsWith('.lock')) return;
+            if (!this.classifyMetaEvent(w, dir, name)) return;
             w.metaTask.trigger();
           }),
         );
@@ -251,6 +262,53 @@ export class GitWatchSession {
       }
     }
     return undefined;
+  }
+
+  /** Marks only the affected token components dirty for a .git watcher callback.
+   * Returns false for ignored transient lock or unrelated files. */
+  private classifyMetaEvent(w: WatchedRepo, dir: string, name: string | null): boolean {
+    if (name === null || name === '') {
+      // OS overflow / coalesced event: recompute all three components fail-safe.
+      w.dirtyRefs = true;
+      w.dirtyConfig = true;
+      w.dirtyIndex = true;
+      return true;
+    }
+    // Ignore git's transient read locks unless they replace a ref/index.
+    if (name.endsWith('.lock')) return false;
+    const gd = w.gitDirs;
+    if (this.customReadTokens || !gd) {
+      w.dirtyRefs = true;
+      w.dirtyConfig = true;
+      w.dirtyIndex = true;
+      return true;
+    }
+    const { gitDir, common } = gd;
+    const top = name.includes('/') ? name.slice(0, name.indexOf('/')) : name;
+    if (dir === posix.join(common, 'worktrees')) {
+      w.dirtyConfig = true;
+      return true;
+    }
+    if (dir === gitDir || dir === common) {
+      if (
+        (dir === gitDir && (top === 'index' || top.endsWith('_HEAD') || top.startsWith('rebase-'))) ||
+        (dir === common && top === 'FETCH_HEAD')
+      ) {
+        w.dirtyIndex = true;
+        return true;
+      }
+      if (top === 'config' || top === 'config.worktree' || top === 'worktrees') {
+        w.dirtyConfig = true;
+        return true;
+      }
+      if (top === 'HEAD' || top === 'packed-refs' || top === 'refs' || top === 'logs' || top === 'reftable') {
+        w.dirtyRefs = true;
+        return true;
+      }
+      return false;
+    }
+    w.dirtyRefs = true;
+    return true;
   }
 
   private async attachWorktreeWatches(w: WatchedRepo): Promise<void> {
@@ -346,12 +404,60 @@ export class GitWatchSession {
 
   private async checkMeta(w: WatchedRepo, ctx: CoalescedRunContext): Promise<void> {
     if (!ctx.isCurrent()) return;
+    if (this.customReadTokens) {
+      try {
+        const tk = await this.o.readTokens(w.abs);
+        if (!ctx.isCurrent()) return;
+        w.lastTokens = tk;
+        this.emitIfChanged(w, ctx.immediate);
+      } catch (e) {
+        if (!ctx.isCurrent()) return;
+        if (ctx.immediate) {
+          this.fail(w, e instanceof Fail ? e.code : GitWatchError.NotRepo);
+        }
+      }
+      return;
+    }
+    const gd = w.gitDirs;
+    if (!gd) return;
+    const needRefs = w.dirtyRefs || !w.lastRefsSum;
+    const needConfig = w.dirtyConfig || !w.lastConfigSum;
+    const needIndex = w.dirtyIndex || needRefs || needConfig || !w.lastTokens;
+    if (!needIndex) return;
+    w.dirtyRefs = false;
+    w.dirtyConfig = false;
+    w.dirtyIndex = false;
     try {
-      const tk = await this.o.readTokens(w.abs);
-      if (!ctx.isCurrent()) return;
-      w.lastTokens = tk;
+      let refsSum = w.lastRefsSum;
+      let configSum = w.lastConfigSum;
+      if (needRefs && needConfig) {
+        [refsSum, configSum] = await Promise.all([hashRefs(gd.gitDir, gd.common), hashConfig(w.abs, gd.gitDir, gd.common)]);
+      } else if (needRefs) {
+        refsSum = await hashRefs(gd.gitDir, gd.common);
+      } else if (needConfig) {
+        configSum = await hashConfig(w.abs, gd.gitDir, gd.common);
+      }
+      if (!ctx.isCurrent() || !refsSum || !configSum) {
+        w.dirtyRefs ||= needRefs;
+        w.dirtyConfig ||= needConfig;
+        w.dirtyIndex ||= needIndex;
+        return;
+      }
+      const token = await hashIndexState(gd.gitDir, gd.common, refsSum, configSum);
+      if (!ctx.isCurrent()) {
+        w.dirtyRefs ||= needRefs;
+        w.dirtyConfig ||= needConfig;
+        w.dirtyIndex ||= needIndex;
+        return;
+      }
+      w.lastRefsSum = refsSum;
+      w.lastConfigSum = configSum;
+      w.lastTokens = { token, refs: hex12(refsSum), config: hex12(configSum) };
       this.emitIfChanged(w, ctx.immediate);
     } catch (e) {
+      w.dirtyRefs ||= needRefs;
+      w.dirtyConfig ||= needConfig;
+      w.dirtyIndex ||= needIndex;
       if (!ctx.isCurrent()) return;
       if (ctx.immediate) {
         this.fail(w, e instanceof Fail ? e.code : GitWatchError.NotRepo);

@@ -403,25 +403,60 @@ export class Store {
     return true;
   }
 
-  /** Removes the generations that expired (expired with days); the number
-   * of terminals that lost one (a removal that failed loses nothing). */
+  /** Removes the snapshots of every terminal in addrs in one transaction;
+   * returns how many terminals were removed (0 when none matched or the
+   * removal failed, leaving memory untouched). */
+  removeMany(addrs: readonly string[]): number {
+    const present: string[] = [];
+    const seen = new Set<string>();
+    for (const addr of addrs) {
+      if (seen.has(addr) || !this.terms.has(addr)) continue;
+      seen.add(addr);
+      present.push(addr);
+    }
+    if (present.length === 0) return 0;
+    try {
+      this.change(false, (tx) => {
+        for (const addr of present) tx.run('DELETE FROM history_snapshots WHERE terminal = ?', addr);
+      });
+    } catch {
+      return 0;
+    }
+    for (const addr of present) this.terms.delete(addr);
+    return present.length;
+  }
+
+  /** Removes the generations that expired (expired with days) in one
+   * transaction; the number of terminals that lost one (a removal that
+   * failed loses nothing). */
   pruneAge(now: number, days: number): number {
-    let removed = 0;
-    for (const [addr, st] of [...this.terms]) {
-      let lost = false;
+    const targets: Array<{ addr: string; prev: boolean }> = [];
+    for (const [addr, st] of this.terms) {
       for (const prev of [false, true]) {
         const m = st.gen(prev);
-        if (!m || !expired(m, now, days)) continue;
-        try {
-          this.removeGen(addr, prev);
-          lost = true;
-        } catch {
-          // stays
-        }
+        if (m && expired(m, now, days)) targets.push({ addr, prev });
       }
-      if (lost) removed++;
     }
-    return removed;
+    if (targets.length === 0) return 0;
+    try {
+      this.change(false, (tx) => {
+        for (const { addr, prev } of targets) {
+          tx.run('DELETE FROM history_snapshots WHERE terminal = ? AND prev = ?', addr, prev ? 1 : 0);
+        }
+      });
+    } catch {
+      return 0;
+    }
+    const lost = new Set<string>();
+    for (const { addr, prev } of targets) {
+      const st = this.terms.get(addr);
+      if (!st) continue;
+      if (prev) st.prev = null;
+      else st.cur = null;
+      if (!st.cur && !st.prev) this.terms.delete(addr);
+      lost.add(addr);
+    }
+    return lost.size;
   }
 
   /** The bytes of every generation. */
@@ -521,11 +556,11 @@ export class Store {
    * previous one. With clearPid, the rotated generation's pid is cleared
    * to 0 so a new process that reused the same pid after a host reboot is
    * not mistaken for the one before it. */
-  rotate(addr: string, o?: { clearPid?: boolean }): void {
+  rotate(addr: string, o?: { clearPid?: boolean; durable?: boolean }): void {
     const st = this.terms.get(addr);
     if (!st?.cur) return;
     const pid = o?.clearPid ? 0 : st.cur.pid;
-    this.change(true, (tx) => {
+    this.change(o?.durable ?? true, (tx) => {
       tx.run('DELETE FROM history_snapshots WHERE terminal = ? AND prev = 1', addr);
       tx.run('UPDATE history_snapshots SET prev = 1, pid = ? WHERE terminal = ? AND prev = 0', pid, addr);
     });
@@ -562,12 +597,12 @@ export class Store {
   }
 
   /** Writes addr's current generation. */
-  write(meta: Meta, data: Uint8Array): void {
+  write(meta: Meta, data: Uint8Array, durable = true): void {
     const m: Meta = { ...meta, bytes: data.length };
     let st = this.terms.get(m.terminal);
     if (!st) this.terms.set(m.terminal, (st = new Stored()));
     try {
-      this.change(true, (tx) => {
+      this.change(durable, (tx) => {
         tx.run(
           `INSERT INTO history_snapshots (terminal, prev, pid, at, lines, cols, grid_rows, bytes, hash, days, restored, data)
 			VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -593,6 +628,12 @@ export class Store {
       throw e;
     }
     st.cur = m;
+  }
+
+  /** Commits a durable lease renewal under PRAGMA synchronous = FULL so SQLite
+   * fsyncs the WAL for all preceding non-durable transactions in one sync. */
+  syncDurable(): void {
+    this.change(true, () => {});
   }
 
   /** Removes every terminal's snapshots; how many terminals had some. One

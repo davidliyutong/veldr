@@ -4,30 +4,15 @@
 // "--", over several runs when there are many; revisions and names never
 // start with "-" and no option is taken from the request.
 import { randomBytes } from 'node:crypto';
-import {
-  constants,
-  copyFileSync,
-  fchmodSync,
-  fstatSync,
-  fsyncSync,
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { close, constants, fchmod, fstat, fsync, read, write } from 'node:fs';
+import { copyFile, lstat, mkdtemp, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { posix } from 'node:path';
+import { promisify } from 'node:util';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { failFromSystemError } from '../../../backend/shared/lib/syserr.ts';
 import { fileStamp } from '../../../backend/machine/sys/file-stamp.ts';
-import { closeQuietly, openNoLinks } from '../../../backend/machine/sys/fs.ts';
+import { openNoLinks } from '../../../backend/machine/sys/fs.ts';
 import type { Params, Write, WriteIndexResult, WorktreeSync } from '../protocol.ts';
 import { FULL_HASH, MAX_PATHS, badParams, cleanPath, cleanPaths, literal, pathArgs, plainName } from './check.ts';
 import { MAX_BLOB } from './read.ts';
@@ -291,9 +276,22 @@ function indexInfoPath(rel: string): string {
   return out + '"';
 }
 
-function writeAllSync(fd: number, buf: Buffer): void {
+const readAsync = promisify(read);
+const writeAsync = promisify(write);
+const fstatAsync = promisify(fstat);
+const fchmodAsync = promisify(fchmod);
+const fsyncAsync = promisify(fsync);
+const closeAsync = promisify(close);
+
+async function closeQuietlyAsync(fd: number): Promise<void> {
+  await closeAsync(fd).catch(() => {});
+}
+
+async function writeAllAsync(fd: number, buf: Buffer): Promise<void> {
   for (let off = 0; off < buf.length;) {
-    off += writeSync(fd, buf, off, buf.length - off);
+    const { bytesWritten } = await writeAsync(fd, buf, off, buf.length - off, off);
+    if (bytesWritten <= 0) throw new Error('short write');
+    off += bytesWritten;
   }
 }
 
@@ -301,7 +299,7 @@ type WorktreeRead = { kind: 'file'; bytes: Buffer; mode: number; size: number; m
 
 /** Verifies that `rel` has no `.git` segment and that no intermediate directory
  * under `rootReal` is a symbolic link or non-directory. */
-function verifyNoSymlinkParents(rootReal: string, rel: string): 'ok' | 'missing' | 'unsafe' {
+async function verifyNoSymlinkParents(rootReal: string, rel: string): Promise<'ok' | 'missing' | 'unsafe'> {
   const parts = rel.split('/');
   if (parts.some((s) => s === '' || s === '.' || s === '..' || s.toLowerCase() === '.git')) {
     return 'unsafe';
@@ -310,7 +308,7 @@ function verifyNoSymlinkParents(rootReal: string, rel: string): 'ok' | 'missing'
   for (let i = 0; i < parts.length - 1; i++) {
     cur = posix.join(cur, parts[i]);
     try {
-      const st = lstatSync(cur);
+      const st = await lstat(cur);
       if (st.isSymbolicLink() || !st.isDirectory()) return 'unsafe';
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
@@ -321,7 +319,7 @@ function verifyNoSymlinkParents(rootReal: string, rel: string): 'ok' | 'missing'
 }
 
 /** Opens a regular worktree file without following symlinks and reads up to MAX_BLOB bytes. */
-function readWorktreeRegular(fullPath: string): WorktreeRead {
+async function readWorktreeRegular(fullPath: string): Promise<WorktreeRead> {
   let fd: number;
   try {
     fd = openNoLinks(fullPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY);
@@ -331,23 +329,23 @@ function readWorktreeRegular(fullPath: string): WorktreeRead {
     return { kind: 'unsafe' };
   }
   try {
-    const st = fstatSync(fd);
+    const st = await fstatAsync(fd);
     if (!st.isFile() || st.size > MAX_BLOB) return { kind: 'unsafe' };
     const parts: Buffer[] = [];
     let total = 0;
     const chunk = Buffer.allocUnsafe(Math.min(256 << 10, Math.max(st.size, 4096)));
     for (;;) {
-      const n = readSync(fd, chunk, 0, Math.min(chunk.length, MAX_BLOB + 1 - total), null);
-      if (n <= 0) break;
-      parts.push(Buffer.from(chunk.subarray(0, n)));
-      total += n;
+      const { bytesRead } = await readAsync(fd, chunk, 0, Math.min(chunk.length, MAX_BLOB + 1 - total), total);
+      if (bytesRead <= 0) break;
+      parts.push(Buffer.from(chunk.subarray(0, bytesRead)));
+      total += bytesRead;
       if (total > MAX_BLOB) return { kind: 'unsafe' };
     }
     return { kind: 'file', bytes: Buffer.concat(parts, total), mode: st.mode & 0o777, size: total, mtime: Math.floor(st.mtimeMs) };
   } catch {
     return { kind: 'unsafe' };
   } finally {
-    closeQuietly(fd);
+    await closeQuietlyAsync(fd);
   }
 }
 
@@ -419,16 +417,16 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
     let indexExists = false;
     let indexMode = 0o666 & ~process.umask();
     try {
-      const st = statSync(realIndexPath);
+      const st = await stat(realIndexPath);
       indexExists = true;
       indexMode = st.mode & 0o777;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
 
-    idxTmpDir = mkdtempSync(posix.join(tmpdir(), 'git-idx-'));
+    idxTmpDir = await mkdtemp(posix.join(tmpdir(), 'git-idx-'));
     const tmpIndex = posix.join(idxTmpDir, 'index');
-    if (indexExists) copyFileSync(realIndexPath, tmpIndex);
+    if (indexExists) await copyFile(realIndexPath, tmpIndex);
 
     // Read current stage entries from tmpIndex under the lock.
     const stageRes = await r.git({
@@ -500,35 +498,28 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
       await hooks.beforeIndexCommit({ repo: r.root, path: rel, indexPath: realIndexPath, lockPath });
     }
 
-    const updatedIndexBytes = readFileSync(tmpIndex);
-    writeAllSync(lockFd, updatedIndexBytes);
+    const updatedIndexBytes = await readFile(tmpIndex);
+    await writeAllAsync(lockFd, updatedIndexBytes);
     try {
-      fchmodSync(lockFd, indexMode);
+      await fchmodAsync(lockFd, indexMode);
     } catch {
       // ignore chmod failures on restricted filesystems
     }
-    fsyncSync(lockFd);
-    closeQuietly(lockFd);
+    await fsyncAsync(lockFd);
+    const fdToClose = lockFd;
     lockFd = undefined;
-    renameSync(lockPath, realIndexPath);
+    await closeQuietlyAsync(fdToClose);
+    await rename(lockPath, realIndexPath);
     lockCommitted = true;
   } catch (e) {
     throw failFromSystemError(e, 'failed');
   } finally {
-    if (lockFd !== undefined) closeQuietly(lockFd);
+    if (lockFd !== undefined) await closeQuietlyAsync(lockFd);
     if (lockAcquired && !lockCommitted) {
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // already removed
-      }
+      await unlink(lockPath).catch(() => {});
     }
     if (idxTmpDir) {
-      try {
-        rmSync(idxTmpDir, { recursive: true, force: true });
-      } catch {
-        // best effort
-      }
+      await rm(idxTmpDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -550,12 +541,12 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
   } catch {
     return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
   }
-  const parentCheck = verifyNoSymlinkParents(rootReal, rel);
+  const parentCheck = await verifyNoSymlinkParents(rootReal, rel);
   if (parentCheck === 'missing') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
   if (parentCheck !== 'ok') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
   const fullPath = posix.join(rootReal, rel);
   const parentDir = posix.dirname(fullPath);
-  const wt = readWorktreeRegular(fullPath);
+  const wt = await readWorktreeRegular(fullPath);
   if (wt.kind === 'missing') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
   if (wt.kind !== 'file') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
 
@@ -565,14 +556,16 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
     pendingBytes = newBytes;
     syncKind = 'synced_equal';
   } else {
-    const mergeDir = mkdtempSync(posix.join(tmpdir(), 'git-merge-'));
+    const mergeDir = await mkdtemp(posix.join(tmpdir(), 'git-merge-'));
     try {
       const wtTmp = posix.join(mergeDir, 'worktree');
       const baseTmp = posix.join(mergeDir, 'base');
       const newTmp = posix.join(mergeDir, 'new');
-      writeFileSync(wtTmp, wt.bytes, { mode: 0o600 });
-      writeFileSync(baseTmp, oldIndexBytes, { mode: 0o600 });
-      writeFileSync(newTmp, newBytes, { mode: 0o600 });
+      await Promise.all([
+        writeFile(wtTmp, wt.bytes, { mode: 0o600 }),
+        writeFile(baseTmp, oldIndexBytes, { mode: 0o600 }),
+        writeFile(newTmp, newBytes, { mode: 0o600 }),
+      ]);
       const mergeRes = await r.git({
         args: ['merge-file', '-p', wtTmp, baseTmp, newTmp],
         ok: MERGE_CONFLICT_CODES,
@@ -587,11 +580,7 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
     } catch {
       return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_overlap' };
     } finally {
-      try {
-        rmSync(mergeDir, { recursive: true, force: true });
-      } catch {
-        // best effort
-      }
+      await rm(mergeDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -600,10 +589,10 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
   }
 
   // Re-verify parent directories and worktree content right before atomic writeback.
-  if (verifyNoSymlinkParents(rootReal, rel) !== 'ok') {
+  if ((await verifyNoSymlinkParents(rootReal, rel)) !== 'ok') {
     return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
   }
-  const wtAgain = readWorktreeRegular(fullPath);
+  const wtAgain = await readWorktreeRegular(fullPath);
   if (wtAgain.kind !== 'file' || !wtAgain.bytes.equals(wt.bytes)) {
     return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
   }
@@ -617,21 +606,22 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NOCTTY,
       0o600,
     );
-    writeAllSync(tmpFd, pendingBytes);
+    await writeAllAsync(tmpFd, pendingBytes);
     try {
-      fchmodSync(tmpFd, wtAgain.mode);
+      await fchmodAsync(tmpFd, wtAgain.mode);
     } catch {
       // ignore on filesystems that disallow fchmod
     }
-    fsyncSync(tmpFd);
-    closeQuietly(tmpFd);
+    await fsyncAsync(tmpFd);
+    const fdToClose = tmpFd;
     tmpFd = undefined;
-    if (verifyNoSymlinkParents(rootReal, rel) !== 'ok') {
+    await closeQuietlyAsync(fdToClose);
+    if ((await verifyNoSymlinkParents(rootReal, rel)) !== 'ok') {
       return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
     }
-    renameSync(tmpWtPath, fullPath);
+    await rename(tmpWtPath, fullPath);
     wtRenamed = true;
-    const finalSt = lstatSync(fullPath);
+    const finalSt = await lstat(fullPath);
     return {
       oid: newOid,
       mode: targetMode,
@@ -641,13 +631,9 @@ export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: W
   } catch {
     return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
   } finally {
-    if (tmpFd !== undefined) closeQuietly(tmpFd);
+    if (tmpFd !== undefined) await closeQuietlyAsync(tmpFd);
     if (!wtRenamed) {
-      try {
-        unlinkSync(tmpWtPath);
-      } catch {
-        // best effort
-      }
+      await unlink(tmpWtPath).catch(() => {});
     }
   }
 }

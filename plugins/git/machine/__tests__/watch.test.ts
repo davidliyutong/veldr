@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { chmodSync, mkdirSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fakeWatch, tempHome } from '../../../../backend/machine/testing.ts';
 import { DirWatchError, DirWatches } from '../../../../backend/machine/dirwatch.ts';
+import { folders } from '../../../../backend/machine/sys/dirnames.ts';
 import type { TimerHandle, WatchClock } from '../../../../backend/shared/lib/watch-scheduler.ts';
 import { GitWatchError, type GitWatchEvent } from '../../protocol.ts';
+import { hashConfig, hashIndexState, hashRefs, hex12, watch as readWatchTokens } from '../read.ts';
 import { GitWatchSession } from '../watchStream.ts';
 
 function fakeClock() {
@@ -370,5 +372,87 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     expect(sent[3]!.token).not.toBe(sent[2]!.token);
 
     s.close();
+  });
+
+  test('index-only and op-state changes skip refs/ walk while HEAD, refs, config and null-overflow update tokens identically to watch()', async () => {
+    const root = makeRepoDir();
+    const gitDir = join(root, '.git');
+    mkdirSync(join(gitDir, 'refs', 'heads', 'feat'), { recursive: true });
+    writeFileSync(join(gitDir, 'refs', 'heads', 'feat', 'x'), '3333333333333333333333333333333333333333\n');
+    writeFileSync(join(gitDir, 'index'), 'idx-v1');
+    writeFileSync(join(gitDir, 'config'), '[core]\n\tbare = false\n');
+
+    const { s, sent, fake, clock, nextEvent } = session();
+    const listSpy = spyOn(folders, 'list');
+    try {
+      await s.add(root);
+      expect(sent).toHaveLength(1);
+
+      // Composable helpers match watch() bit-for-bit.
+      const full0 = await readWatchTokens(root);
+      const [refs0, cfg0] = await Promise.all([hashRefs(gitDir, gitDir), hashConfig(root, gitDir, gitDir)]);
+      const tok0 = await hashIndexState(gitDir, gitDir, refs0, cfg0);
+      expect({ token: tok0, refs: hex12(refs0), config: hex12(cfg0) }).toEqual(full0);
+      expect({ token: sent[0]!.token, refs: sent[0]!.refs, config: sent[0]!.config }).toEqual(full0);
+
+      // 1. Index-only change updates token without walking refs/ or worktrees/.
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'index'), 'idx-v2-staged');
+      const idxEv = nextEvent();
+      fake.fire(gitDir, 'index');
+      clock.advance(0);
+      await idxEv;
+      expect(listSpy).toHaveBeenCalledTimes(0);
+      expect(sent[1]!.token).not.toBe(sent[0]!.token);
+      expect(sent[1]!.refs).toBe(sent[0]!.refs);
+      expect(sent[1]!.config).toBe(sent[0]!.config);
+      expect({ token: sent[1]!.token, refs: sent[1]!.refs, config: sent[1]!.config }).toEqual(await readWatchTokens(root));
+
+      // 2. Operation-state file (MERGE_HEAD) also skips refs/ walk.
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'MERGE_HEAD'), '4444444444444444444444444444444444444444\n');
+      const mergeEv = nextEvent();
+      fake.fire(gitDir, 'MERGE_HEAD');
+      clock.advance(0);
+      await mergeEv;
+      expect(listSpy).toHaveBeenCalledTimes(0);
+      expect(sent[2]!.token).not.toBe(sent[1]!.token);
+      expect(sent[2]!.refs).toBe(sent[1]!.refs);
+      expect(sent[2]!.config).toBe(sent[1]!.config);
+
+      // 3. Unrelated file in .git does not schedule a meta refresh.
+      fake.fire(gitDir, 'COMMIT_EDITMSG');
+      expect(clock.pending()).toBe(0);
+
+      // 4. HEAD change walks refs/ and updates refs & token (not config).
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'HEAD'), 'ref: refs/heads/feat/x\n');
+      const headEv = nextEvent();
+      fake.fire(gitDir, 'HEAD');
+      clock.advance(0);
+      await headEv;
+      expect(listSpy.mock.calls.some((c) => String(c[0]).includes('refs'))).toBe(true);
+      expect(sent[3]!.refs).not.toBe(sent[2]!.refs);
+      expect(sent[3]!.token).not.toBe(sent[2]!.token);
+      expect(sent[3]!.config).toBe(sent[2]!.config);
+      expect({ token: sent[3]!.token, refs: sent[3]!.refs, config: sent[3]!.config }).toEqual(await readWatchTokens(root));
+
+      // 5. OS overflow / coalesced event (name === null) recomputes all 3 components fail-safe.
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'refs', 'heads', 'feat', 'x'), '5555555555555555555555555555555555555555\n');
+      writeFileSync(join(gitDir, 'config'), '[core]\n\tbare = false\n[remote "o"]\n\turl = /x\n');
+      writeFileSync(join(gitDir, 'index'), 'idx-v3-overflow');
+      const overflowEv = nextEvent();
+      fake.fire(gitDir, null);
+      clock.advance(0);
+      await overflowEv;
+      expect(sent[4]!.refs).not.toBe(sent[3]!.refs);
+      expect(sent[4]!.config).not.toBe(sent[3]!.config);
+      expect(sent[4]!.token).not.toBe(sent[3]!.token);
+      expect({ token: sent[4]!.token, refs: sent[4]!.refs, config: sent[4]!.config }).toEqual(await readWatchTokens(root));
+    } finally {
+      listSpy.mockRestore();
+      s.close();
+    }
   });
 });
