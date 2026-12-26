@@ -237,7 +237,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     return bindEditor({ machine: m, path, pane, editor, readOnly: () => file.locked, save: file.save });
   }, [m, path, pane, file.isTextReady, showEditor, paneShown, focused, file.locked, file.save, editorTick]);
 
-  const changed = useQuickDiff(m, path, edRef, file.isTextReady && showEditor, editorTick);
+  const changed = useQuickDiff(m, path, edRef, file.isTextReady && showEditor, editorTick, paneShown);
 
   // Find and replace in the text (the app's find bar, not Monaco's).
   const editorFind = useMonacoFind({
@@ -337,7 +337,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
           </PluginBoundary>
         )}
       </div>
-      <CursorStatus ed={edRef} active={file.isTextReady && showEditor} tick={editorTick} />
+      <CursorStatus ed={edRef} active={file.isTextReady && showEditor} tick={editorTick} shown={paneShown} />
       {editorFind}
     </div>
   );

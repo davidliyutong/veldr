@@ -558,3 +558,5 @@ export const PanelShownContext = createContext<boolean>(true);
 export function usePanelShown(): boolean {
   return useContext(PanelShownContext);
 }
+
+export { useWhenShown, type SubscribableStore } from './whenShown';

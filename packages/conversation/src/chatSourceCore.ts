@@ -83,10 +83,14 @@ export const PAGE_EVENTS = 200;
 /** Safety flush interval during replay so very slow/large legacy replays
  * still make visible progress rather than waiting indefinitely. */
 export const REPLAY_PROGRESS_MS = 1_500;
-/** The most stored events a source keeps for subscribers that come later,
- * and the most live increments. */
+/** The most stored events and approximate bytes a source keeps for subscribers
+ * that come later (always retaining at least MIN_STORED_TAIL newest stored
+ * events), and the bounds for retained live increments. */
 export const MAX_STORED = 20_000;
+export const MAX_STORED_BYTES = 16 << 20;
+export const MIN_STORED_TAIL = 50;
 export const MAX_LIVE = 4_000;
+export const MAX_LIVE_BYTES = 4 << 20;
 /** How long a command waits for the chat to be attached. */
 export const ATTACH_WAIT_MS = 15_000;
 /** The waits before attaching again after the hub ended a subscription. */
@@ -115,6 +119,41 @@ function approxSize(v: unknown, depth = 0): number {
     return n;
   }
   return 16;
+}
+
+const TEXT_CHUNK_UPDATES: ReadonlySet<string> = new Set(['agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk']);
+
+interface PlainTextChunkInfo {
+  parent: string | undefined;
+  item: string | undefined;
+  sessionUpdate: string;
+  messageId: string | undefined;
+  text: string;
+}
+
+interface LiveEntry {
+  ev: Event;
+  bytes: number;
+  chunk?: PlainTextChunkInfo;
+  textParts?: string[];
+  at?: string;
+}
+
+function plainTextLiveChunk(ev: Event): PlainTextChunkInfo | undefined {
+  if (ev.t !== 'update' || ev.live !== true) return undefined;
+  const u = ev.update;
+  if (!isObject(u) || typeof u.sessionUpdate !== 'string' || !TEXT_CHUNK_UPDATES.has(u.sessionUpdate)) return undefined;
+  if (u._meta !== undefined) return undefined;
+  const content = u.content;
+  if (!isObject(content) || content.type !== 'text' || typeof content.text !== 'string') return undefined;
+  if (content.annotations !== undefined) return undefined;
+  return {
+    parent: typeof ev.parent === 'string' && ev.parent ? ev.parent : undefined,
+    item: typeof ev.item === 'string' && ev.item ? ev.item : undefined,
+    sessionUpdate: u.sessionUpdate,
+    messageId: typeof u.messageId === 'string' && u.messageId ? u.messageId : undefined,
+    text: content.text,
+  };
 }
 
 /** The usage after an update of the agent's (usage_update): its tokens and
@@ -170,8 +209,10 @@ export class ChatSourceCore implements ChatSource {
    * composer shows them queued. */
   private headQueued: Event[] = [];
   private stored: Event[] = [];
+  private storedSizes: number[] = [];
   private approxBytes = 0;
-  private liveEvents: Event[] = [];
+  private liveEntries: LiveEntry[] = [];
+  private liveBytes = 0;
   /** The last stored seq taken. */
   private last = 0;
   /** Lowest seq in the currently loaded window, and lowest seq on the host. */
@@ -214,8 +255,9 @@ export class ChatSourceCore implements ChatSource {
     if (cached && (!anchor || (cached.windowFirst !== undefined && anchor >= cached.windowFirst && anchor <= cached.last))) {
       this.latestInfo = cached.latestInfo;
       this.headQueued = cached.headQueued;
-      this.stored = cached.stored;
-      this.approxBytes = cached.approxBytes;
+      this.stored = cached.stored.slice();
+      this.storedSizes = this.stored.map((ev) => approxSize(ev));
+      this.approxBytes = this.storedSizes.reduce((sum, sz) => sum + sz, 0);
       this.last = cached.last;
       this.windowFirst = cached.windowFirst;
       this.hostFirst = cached.hostFirst;
@@ -335,11 +377,151 @@ export class ChatSourceCore implements ChatSource {
     };
   }
 
+  /** Replays the current retained snapshot to `fn` without altering the caller's
+   * subscription state. */
+  resync(fn: Subscriber): void {
+    this.snapshot(fn);
+  }
+
   private snapshot(fn: Subscriber) {
     if (this.latestInfo) fn(this.latestInfo);
     for (const ev of this.headQueued) fn(ev);
     for (const ev of this.stored) fn(ev);
-    for (const ev of this.liveEvents) fn(ev);
+    for (const entry of this.liveEntries) fn(this.materializeLive(entry));
+  }
+
+  private materializeLive(entry: LiveEntry): Event {
+    if (!entry.textParts || entry.textParts.length <= 1) return entry.ev;
+    const text = entry.textParts.join('');
+    entry.textParts = [text];
+    const u = entry.ev.update as Record<string, unknown>;
+    const c = u.content as Record<string, unknown>;
+    const merged: Event = {
+      ...entry.ev,
+      ...(entry.ev.at === undefined && entry.at !== undefined ? { at: entry.at } : {}),
+      update: {
+        ...u,
+        content: { ...c, text },
+      } as Event['update'],
+    };
+    entry.ev = merged;
+    return merged;
+  }
+
+  private clearLive() {
+    this.liveEntries = [];
+    this.liveBytes = 0;
+  }
+
+  private dropLiveByItem(item: string, parent: unknown) {
+    if (this.liveEntries.length === 0) return;
+    const p = typeof parent === 'string' && parent ? parent : undefined;
+    const kept: LiveEntry[] = [];
+    let bytes = 0;
+    for (const entry of this.liveEntries) {
+      const ep = typeof entry.ev.parent === 'string' && entry.ev.parent ? entry.ev.parent : undefined;
+      if (entry.ev.item === item && ep === p) continue;
+      kept.push(entry);
+      bytes += entry.bytes;
+    }
+    this.liveEntries = kept;
+    this.liveBytes = bytes;
+  }
+
+  private dropLiveByParent(parent: string) {
+    if (this.liveEntries.length === 0) return;
+    const kept: LiveEntry[] = [];
+    let bytes = 0;
+    for (const entry of this.liveEntries) {
+      if (entry.ev.parent === parent) continue;
+      kept.push(entry);
+      bytes += entry.bytes;
+    }
+    this.liveEntries = kept;
+    this.liveBytes = bytes;
+  }
+
+  private pushLive(ev: Event) {
+    const chunk = plainTextLiveChunk(ev);
+    if (chunk && this.liveEntries.length > 0) {
+      const last = this.liveEntries[this.liveEntries.length - 1];
+      if (
+        last.chunk &&
+        last.chunk.parent === chunk.parent &&
+        last.chunk.item === chunk.item &&
+        last.chunk.sessionUpdate === chunk.sessionUpdate &&
+        last.chunk.messageId === chunk.messageId
+      ) {
+        if (!last.textParts) last.textParts = [last.chunk.text];
+        last.textParts.push(chunk.text);
+        if (last.at === undefined && typeof ev.at === 'string') last.at = ev.at;
+        const added = chunk.text.length * 2;
+        last.bytes += added;
+        this.liveBytes += added;
+        this.trimLive();
+        return;
+      }
+    }
+    const bytes = approxSize(ev);
+    this.liveEntries.push({
+      ev,
+      bytes,
+      ...(chunk ? { chunk, textParts: [chunk.text] } : {}),
+      ...(typeof ev.at === 'string' ? { at: ev.at } : {}),
+    });
+    this.liveBytes += bytes;
+    this.trimLive();
+  }
+
+  private trimLive() {
+    while (this.liveEntries.length > MAX_LIVE || this.liveBytes > MAX_LIVE_BYTES) {
+      let dropIdx = -1;
+      for (let i = 0; i < this.liveEntries.length; i++) {
+        if (this.liveEntries[i].ev.t !== 'state') {
+          dropIdx = i;
+          break;
+        }
+      }
+      if (dropIdx < 0) {
+        if (this.liveEntries.length <= 1) break;
+        dropIdx = 0;
+      }
+      const [dropped] = this.liveEntries.splice(dropIdx, 1);
+      this.liveBytes = Math.max(0, this.liveBytes - dropped.bytes);
+    }
+  }
+
+  private trimStoredFront(): boolean {
+    let drop = 0;
+    const n = this.stored.length;
+    let bytes = this.approxBytes;
+    while (n - drop > MAX_STORED || (bytes > MAX_STORED_BYTES && n - drop > MIN_STORED_TAIL)) {
+      bytes = Math.max(0, bytes - this.storedSizes[drop]);
+      drop++;
+    }
+    if (drop === 0) return false;
+    const priorFirst = this.windowFirst ?? this.stored[0]?.seq;
+    this.stored.splice(0, drop);
+    this.storedSizes.splice(0, drop);
+    this.approxBytes = bytes;
+    this.windowFirst = this.stored[0]?.seq;
+    if (this.hostFirst === undefined && priorFirst !== undefined) this.hostFirst = priorFirst;
+    return true;
+  }
+
+  private trimStoredBack(minKeep: number): void {
+    const floor = Math.max(MIN_STORED_TAIL, minKeep);
+    let keep = this.stored.length;
+    let bytes = this.approxBytes;
+    while (keep > MAX_STORED || (bytes > MAX_STORED_BYTES && keep > floor)) {
+      keep--;
+      bytes = Math.max(0, bytes - this.storedSizes[keep]);
+    }
+    if (keep === this.stored.length) return;
+    this.stored.splice(keep);
+    this.storedSizes.splice(keep);
+    this.approxBytes = bytes;
+    if (this.stored.length > 0) this.last = this.stored[this.stored.length - 1].seq!;
   }
 
   /** Fetches one page of earlier stored events strictly before the loaded
@@ -359,14 +541,14 @@ export class ChatSourceCore implements ChatSource {
         const older = page.events.filter((e): e is Event => typeof e.seq === 'number' && e.seq < before);
         if (older.length > 0) {
           this.windowFirst = older[0].seq!;
+          const olderSizes = older.map((ev) => approxSize(ev));
           this.stored = [...older, ...this.stored];
-          for (const ev of older) this.approxBytes += approxSize(ev);
-          if (this.position.kind === 'history' && this.stored.length > MAX_STORED) {
+          this.storedSizes = [...olderSizes, ...this.storedSizes];
+          for (const sz of olderSizes) this.approxBytes += sz;
+          if (this.position.kind === 'history') {
             // While browsing a historical window, bound memory by trimming from the far tail
-            // (never from the front we just prepended).
-            const dropped = this.stored.splice(MAX_STORED);
-            for (const d of dropped) this.approxBytes = Math.max(0, this.approxBytes - approxSize(d));
-            if (this.stored.length > 0) this.last = this.stored[this.stored.length - 1].seq!;
+            // (never from the front we just prepended, and never while attached to the live tail).
+            this.trimStoredBack(older.length);
           }
           for (const ev of older) this.emit(ev);
           if (this.attachment !== owner) return false;
@@ -412,14 +594,12 @@ export class ChatSourceCore implements ChatSource {
             this.last = ev.seq!;
             this.windowFirst ??= ev.seq!;
             this.track(ev);
+            const sz = approxSize(ev);
             this.stored.push(ev);
-            this.approxBytes += approxSize(ev);
+            this.storedSizes.push(sz);
+            this.approxBytes += sz;
           }
-          if (this.stored.length > MAX_STORED) {
-            const dropped = this.stored.splice(0, this.stored.length - MAX_STORED);
-            for (const d of dropped) this.approxBytes = Math.max(0, this.approxBytes - approxSize(d));
-            this.windowFirst = this.stored[0]?.seq;
-          }
+          this.trimStoredFront();
           for (const ev of newer) this.emit(ev);
         }
         if (this.attachment !== owner) return false;
@@ -615,7 +795,7 @@ export class ChatSourceCore implements ChatSource {
     if (replacing) {
       this.clearWindow();
     } else if (again && this.position.kind !== 'upgrade') {
-      this.liveEvents = [];
+      this.clearLive();
       this.emit({ t: 'reattach' });
     }
     this.position = win?.hasLater ? { kind: 'history' } : { kind: 'tail' };
@@ -700,8 +880,9 @@ export class ChatSourceCore implements ChatSource {
     this.clearReplay();
     this.headQueued = [];
     this.stored = [];
+    this.storedSizes = [];
     this.approxBytes = 0;
-    this.liveEvents = [];
+    this.clearLive();
     this.last = 0;
     this.windowFirst = undefined;
     this.hostFirst = undefined;
@@ -748,15 +929,17 @@ export class ChatSourceCore implements ChatSource {
       this.windowFirst ??= ev.seq!;
       this.track(ev);
       // What arrived live for this item is replaced by it.
-      if (typeof ev.item === 'string' && ev.item) this.liveEvents = this.liveEvents.filter((x) => x.item !== ev.item);
-      if (ev.t === 'turn' && ev.state !== 'start') this.liveEvents = [];
+      if (typeof ev.item === 'string' && ev.item) this.dropLiveByItem(ev.item, ev.parent);
+      if (ev.t === 'turn' && ev.state !== 'start') {
+        if (typeof ev.parent === 'string' && ev.parent) this.dropLiveByParent(ev.parent);
+        else this.clearLive();
+      }
       this.keep(ev);
       return;
     }
     if (ev.t === 'ack') return;
     if (this.replay.kind === 'buffering') this.flushReplay();
-    this.liveEvents.push(ev);
-    if (this.liveEvents.length > MAX_LIVE) this.liveEvents.splice(0, this.liveEvents.length - MAX_LIVE);
+    this.pushLive(ev);
     this.emit(ev);
   }
 
@@ -784,18 +967,17 @@ export class ChatSourceCore implements ChatSource {
   /** Keeps a stored event for subscribers that come later, and gives it to
    * those there (or buffers it during initial/reset replay). */
   private keep(ev: Event) {
+    const sz = approxSize(ev);
     this.stored.push(ev);
-    this.approxBytes += approxSize(ev);
-    if (this.stored.length > MAX_STORED) {
-      const dropped = this.stored.splice(0, this.stored.length - MAX_STORED);
-      for (const d of dropped) this.approxBytes = Math.max(0, this.approxBytes - approxSize(d));
-      this.windowFirst = this.stored[0]?.seq;
-    }
+    this.storedSizes.push(sz);
+    this.approxBytes += sz;
+    const trimmed = this.trimStoredFront();
     if (this.replay.kind === 'buffering') {
       this.replay.batch.push(ev);
       if (ev.seq! >= this.replay.target) this.flushReplay();
       return;
     }
+    if (trimmed) this.notifyWindow();
     this.emit(ev);
   }
 
@@ -847,7 +1029,7 @@ export class ChatSourceCore implements ChatSource {
         // Use the same retained history as the card, including pages read
         // outside the live subscription and restored detached snapshots.
         const matches = (event: Event) => event.id === cmd.request && (event.t === 'permission' || event.t === 'permission_done');
-        const latest = this.stored.findLast(matches) ?? this.liveEvents.findLast(matches);
+        const latest = this.stored.findLast(matches) ?? this.liveEntries.findLast((entry) => matches(entry.ev))?.ev;
         if (latest?.t === 'permission_done') throw new CommandError('not_found');
         await this.host.conn.command(this.m, this.chat, cmd, latest);
       } else await this.host.conn.command(this.m, this.chat, cmd);

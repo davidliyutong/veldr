@@ -12,13 +12,21 @@
 // locked to a background machine still track that machine's active workspace
 // directory without subscribing to unrelated store updates).
 import { useContext, useEffect, useState } from 'react';
+import { useWhenShown } from '@workspace/ui/PanelHeader';
 import { getDetachedCurrent, isDetachedWindow, shownTabs } from './detachedWindow';
 import { recentSpots } from '../core/paneHistory';
-import { describeView, leafView, useViewsOf } from '../plugin-host/registry';
+import { describeView, getViewChangeVersion, leafView, onViewChange } from '../plugin-host/registry';
 import * as L from '../core/layout';
 import { PanelInstance, SIDEBAR, panelScopeKey } from '../state/panelInstance';
 import { useStore, type PanelScopePin } from '../state/store';
 import { terms, useTerms, type MachineTerms } from '../state/terms';
+
+const appStore = useStore;
+const termsStore = useTerms;
+const viewChangeStore = {
+  getState: getViewChangeVersion,
+  subscribe: onViewChange,
+};
 
 export { PanelInstance, SIDEBAR, panelScopeKey } from '../state/panelInstance';
 export type { PanelScopePin } from '../state/store';
@@ -75,6 +83,9 @@ export interface WorkbenchTargetOptions {
    * `scope.m` (used by GitPanel when pinned to a repo while still discovering
    * followed repos on the active machine). */
   followOnly?: boolean;
+  /** When false, freezes internal store reads and suppresses state updates
+   * while the enclosing `keepMounted` panel is hidden (defaults to `true`). */
+  enabled?: boolean;
 }
 
 const nonEmpty = (s: unknown): string | undefined => (typeof s === 'string' && s ? s : undefined);
@@ -199,21 +210,30 @@ export function recentDirectory(
 }
 
 /** What panel's instance acts on now (see the header); the instance is the
- * one the body is drawn as (PanelInstance) unless given. */
-export function usePanelScope(panel: string, given?: string): PanelScope {
+ * one the body is drawn as (PanelInstance) unless given. When `enabled` is
+ * false, store subscriptions freeze until shown again. */
+export function usePanelScope(panel: string, given?: string, enabled?: boolean): PanelScope;
+export function usePanelScope(panel: string, enabled: boolean): PanelScope;
+export function usePanelScope(panel: string, givenOrEnabled?: string | boolean, enabledArg?: boolean): PanelScope {
+  const given = typeof givenOrEnabled === 'string' ? givenOrEnabled : undefined;
+  const enabled = typeof givenOrEnabled === 'boolean' ? givenOrEnabled : (enabledArg ?? true);
   const drawn = useContext(PanelInstance);
   const instance = given ?? drawn;
   const key = panelScopeKey(panel, instance);
-  const pinned = useStore((s) => s.panelScopes[key]);
-  const shownMachine = useStore((s) => s.machineId);
-  const known = useStore((s) => (pinned ? !!s.machines[pinned.m] : false));
+  const pinned = useWhenShown(appStore, (s) => s.panelScopes[key], enabled);
+  const shownMachine = useWhenShown(appStore, (s) => s.machineId, enabled);
+  const known = useWhenShown(appStore, (s) => (pinned ? !!s.machines[pinned.m] : false), enabled);
   // The pane's machine and workspace, for a panel in a pane; else the
   // workspace selected on this device.
-  const home = useTerms((s) => (instance === SIDEBAR ? undefined : paneHome(s.machines, instance)));
-  const selected = useTerms((s) => {
-    const layout = shownMachine ? s.machines[shownMachine]?.layout : undefined;
-    return layout ? L.selectedWorkspace(layout)?.id : undefined;
-  });
+  const home = useWhenShown(termsStore, (s) => (instance === SIDEBAR ? undefined : paneHome(s.machines, instance)), enabled);
+  const selected = useWhenShown(
+    termsStore,
+    (s) => {
+      const layout = shownMachine ? s.machines[shownMachine]?.layout : undefined;
+      return layout ? L.selectedWorkspace(layout)?.id : undefined;
+    },
+    enabled,
+  );
   const followed = home
     ? { m: home.slice(0, home.indexOf('\0')), ws: home.slice(home.indexOf('\0') + 1) }
     : { m: shownMachine, ws: selected };
@@ -249,12 +269,14 @@ export function useMachineDirectory(
 ): string | undefined {
   const paneKinds = opts.paneKinds ?? 'any';
   const enabled = opts.enabled ?? true;
-  const encoded = useTerms((s) => (enabled && m ? targetKey(s.machines[m], m, opts.wsId, paneKinds) : ''));
-  const viewEncoded = useViewsOf(() =>
-    enabled && paneKinds === 'any' && m ? targetKey(useTerms.getState().machines[m], m, opts.wsId, paneKinds) : '',
+  const encoded = useWhenShown(termsStore, (s) => (enabled && m ? targetKey(s.machines[m], m, opts.wsId, paneKinds) : ''), enabled);
+  const viewEncoded = useWhenShown(
+    viewChangeStore,
+    () => (enabled && paneKinds === 'any' && m ? targetKey(useTerms.getState().machines[m], m, opts.wsId, paneKinds) : ''),
+    enabled && paneKinds === 'any',
   );
   if (!enabled || !m) return undefined;
-  const { focusedDir, recentDir } = decodeTargetKey(viewEncoded || encoded);
+  const { focusedDir, recentDir } = decodeTargetKey((paneKinds === 'any' ? viewEncoded : '') || encoded);
   return focusedDir ?? recentDir;
 }
 
@@ -264,21 +286,28 @@ export function useMachineDirectory(
  * machine B, tracks machine B's selected workspace and focused/recent pane
  * directory instead of falling back to `~`. */
 export function useWorkbenchTarget(panel: string, opts: WorkbenchTargetOptions = {}): WorkbenchTargetScope {
-  const scope = usePanelScope(panel, opts.instance);
+  const enabled = opts.enabled ?? true;
+  const scope = usePanelScope(panel, opts.instance, enabled);
   const paneKinds = opts.paneKinds ?? 'workspace';
   const targetM = opts.followOnly ? scope.followed.m : scope.m;
   const targetWs = opts.followOnly ? scope.followed.ws : scope.ws;
-  const home = useStore((s) => (targetM ? s.machines[targetM]?.info?.home : undefined));
-  const encoded = useTerms((s) => targetKey(targetM ? s.machines[targetM] : undefined, targetM, targetWs, paneKinds));
-  const viewEncoded = useViewsOf(() =>
-    paneKinds === 'any' && targetM ? targetKey(useTerms.getState().machines[targetM], targetM, targetWs, paneKinds) : '',
+  const home = useWhenShown(appStore, (s) => (targetM ? s.machines[targetM]?.info?.home : undefined), enabled);
+  const encoded = useWhenShown(
+    termsStore,
+    (s) => targetKey(targetM ? s.machines[targetM] : undefined, targetM, targetWs, paneKinds),
+    enabled,
   );
-  const { wsId, focusedDir, recentDir } = decodeTargetKey(viewEncoded || encoded);
+  const viewEncoded = useWhenShown(
+    viewChangeStore,
+    () => (paneKinds === 'any' && targetM ? targetKey(useTerms.getState().machines[targetM], targetM, targetWs, paneKinds) : ''),
+    enabled && paneKinds === 'any',
+  );
+  const { wsId, focusedDir, recentDir } = decodeTargetKey((paneKinds === 'any' ? viewEncoded : '') || encoded);
   const place = targetM ? `${targetM}\0${wsId ?? ''}` : '';
   const [last, setLast] = useState<{ place: string; dir: string }>();
   useEffect(() => {
-    if (focusedDir && place) setLast({ place, dir: focusedDir });
-  }, [focusedDir, place]);
+    if (enabled && focusedDir && place) setLast({ place, dir: focusedDir });
+  }, [enabled, focusedDir, place]);
   const stable = focusedDir ?? (last?.place === place ? last.dir : undefined) ?? recentDir ?? home;
   return {
     ...scope,

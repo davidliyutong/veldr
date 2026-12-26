@@ -110,6 +110,7 @@ import {
   usePanelHeader,
   usePanelShown,
   useSelectionMode,
+  useWhenShown,
   type ActionBarItem,
   type DisabledReason,
   type PanelHeaderConfig,
@@ -295,13 +296,16 @@ const CHANGE_LABELS: Record<string, [MessageKey, MessageKey]> = {
   'agent.handTo': ['git.change.handTo', 'git.change.handToMany'],
   'basket.add': ['git.change.addToBasket', 'git.change.addToBasketMany'],
 };
+const appStore = useStore;
+const gitStore = useGit;
+
 export function GitPanel() {
   const shown = usePanelShown();
   // What it shows (docs/features/31-git.md): the repository of the pane it
   // follows (via unified WorkbenchTargetScope), or the one pinned in its
   // header's scope row (including repositories on other machines).
-  const scope = useWorkbenchTarget('git', { paneKinds: 'any', followOnly: true });
-  const machines = useStore((s) => s.machines);
+  const scope = useWorkbenchTarget('git', { paneKinds: 'any', followOnly: true, enabled: shown });
+  const machines = useWhenShown(appStore, (s) => s.machines, shown);
   // The machine followed: the pane's.
   const fm = scope.followed.m ?? undefined;
   const followHome = scope.home;
@@ -312,7 +316,7 @@ export function GitPanel() {
   }, []);
   const shownDir = scope.cwd;
   const { roots, error } = useShownRepos(fm, scope.place, shownDir, shown);
-  const reposMap = useGit((s) => s.repos);
+  const reposMap = useWhenShown(gitStore, (s) => s.repos, shown);
   const { allRoots, worktreesMap } = useMemo(() => {
     if (!fm || !roots?.length) return { allRoots: roots, worktreesMap: {} as Record<string, WorktreeInfo> };
     const seen = new Set(roots);

@@ -48,6 +48,7 @@ import {
   LoadingState,
   usePanelHeader,
   usePanelShown,
+  useWhenShown,
   type ActionBarItem,
   type DisabledReason,
 } from '@workspace/ui';
@@ -60,6 +61,9 @@ export const DEBOUNCE_MS = 300;
 /** Debounce window before auto-refreshing active search results after external file activity. */
 export const FILE_ACTIVITY_DEBOUNCE_MS = 500;
 
+const searchStore = useSearch;
+const appStore = useStore;
+
 export function SearchPanel() {
   const shown = usePanelShown();
   // Warm lazy explorer/decorations services when Search mounts so file context
@@ -70,10 +74,10 @@ export function SearchPanel() {
   // Target machine and workspace directory from the unified platform scope:
   // tracks the target machine's active workspace directory even when locked
   // to a background machine.
-  const scope = useWorkbenchTarget('search');
-  const s = useSearch();
+  const scope = useWorkbenchTarget('search', { enabled: shown });
+  const s = useWhenShown(searchStore, (st) => st, shown);
   const requested = s.scope?.m;
-  const target = useStore((st) => (requested ? st.machines[requested] : undefined));
+  const target = useWhenShown(appStore, (st) => (requested ? st.machines[requested] : undefined), shown);
   const m = requested ? target?.id : scope.m;
   const home = requested ? target?.info?.home : scope.home;
   const followed = scope.cwd;
