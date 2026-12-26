@@ -52,6 +52,17 @@ import {
 /** Try again later: the page is too far behind. */
 const TRY_AGAIN_LATER = 1013;
 
+const ACK_PREFIX_BUF = Buffer.from(`{"t":"${chat.EventType.Ack}"`, 'utf8');
+const ACK_TOKEN_BUF = Buffer.from(`"${chat.EventType.Ack}"`, 'utf8');
+const ACK_FALLBACK_MAX_BYTES = 4096;
+
+function mayBeAck(line: Buffer): boolean {
+  if (line.length >= ACK_PREFIX_BUF.length && line.compare(ACK_PREFIX_BUF, 0, ACK_PREFIX_BUF.length, 0, ACK_PREFIX_BUF.length) === 0) {
+    return true;
+  }
+  return line.length <= ACK_FALLBACK_MAX_BYTES && line.includes(ACK_TOKEN_BUF);
+}
+
 const bytes = (s: string) => Buffer.byteLength(s);
 
 /** An id a page gives: present and at most MAX_PAGE_ID bytes. */
@@ -658,17 +669,24 @@ export class Sub {
         } catch {
           return undefined;
         }
-        if (line.length === 0 || line[0] !== 0x7b) continue;
-        const text = line.toString('utf8');
-        let head: Record<string, unknown>;
-        try {
-          head = JSON.parse(text);
-        } catch {
-          continue;
-        }
-        if (head.t === chat.EventType.Ack) {
-          this.acked(typeof head.id === 'string' ? head.id : '', readError(head.error));
-          continue;
+        let end = line.length;
+        while (end > 0 && (line[end - 1] === 0x20 || line[end - 1] === 0x09 || line[end - 1] === 0x0d)) end--;
+        if (end < 2 || line[0] !== 0x7b || line[end - 1] !== 0x7d) continue;
+        const frame = end === line.length ? line : line.subarray(0, end);
+        const text = frame.toString('utf8');
+        if (mayBeAck(frame)) {
+          let head: unknown;
+          try {
+            head = JSON.parse(text);
+          } catch {
+            continue;
+          }
+          if (typeof head !== 'object' || head === null) continue;
+          const obj = head as Record<string, unknown>;
+          if (obj.t === chat.EventType.Ack) {
+            this.acked(typeof obj.id === 'string' ? obj.id : '', readError(obj.error));
+            continue;
+          }
         }
         if (this.lifecycle.phase !== 'attached') continue;
         pg.enqueue(prefix + text + '}', this);

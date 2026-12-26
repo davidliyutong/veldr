@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { withShared } from '#shared/store/index.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Access, MAX_PENDING_PAIR_REQUESTS, PAIR_REQUEST_TTL_MS, sanitizeDeviceName, sanitizeRemote } from './index.ts';
@@ -132,6 +133,35 @@ describe('pending pairing requests', () => {
       expect(live.listPendingPairRequests()).toEqual([]);
       expect(() => live.submitPairRequest(req)).toThrow('read-only');
       expect(db.all('SELECT id FROM access_pending_pair_requests')).toEqual([{ id: req.id }]);
+    });
+  });
+
+  test('listPendingPairRequests is read-only and does not take a write lock or delete expired rows', () => {
+    const dbPath = join(tempDir('pair-'), 'pair-read.db');
+    let now = 1_700_000_000_000;
+    const access = Access.open(dbPath, { now: () => now });
+    const req = access.submitPairRequest({ pubkey: pubkey(30), deviceName: 'Reader', deviceClass: 'desktop' });
+    now = req.expiresAt + 1;
+
+    // Hold a shared handle open so openShared reuses the connection without
+    // re-running PRAGMA journal_mode = WAL, and hold an external write lock:
+    // listPendingPairRequests must neither take a write lock nor delete rows.
+    withShared(dbPath, () => {
+      const writer = new DatabaseSync(dbPath, { timeout: 100 });
+      try {
+        writer.exec('BEGIN IMMEDIATE');
+        expect(access.listPendingPairRequests()).toEqual([]);
+        expect(writer.prepare('SELECT id FROM access_pending_pair_requests').all()).toEqual([{ id: req.id }]);
+      } finally {
+        writer.exec('ROLLBACK');
+        writer.close();
+      }
+    });
+
+    // The next durable submission prunes the expired row.
+    const fresh = access.submitPairRequest({ pubkey: pubkey(31), deviceName: 'Fresh', deviceClass: 'mobile' });
+    withShared(dbPath, (db) => {
+      expect(db.all('SELECT id FROM access_pending_pair_requests')).toEqual([{ id: fresh.id }]);
     });
   });
 });

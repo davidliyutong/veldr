@@ -101,6 +101,17 @@ describe('messages in SQLite', () => {
 
       now += MESSAGE_RETENTION_MS + 1000;
       expect(store.listReceived('s_cap')).toEqual([]);
+      expect(store.listSent('s1')).toEqual([]);
+      expect(store.getMessage(ids[1]!)).toBeUndefined();
+      expect(store.getMessageByDeliveryId('s1', 's3', 'deliv-1')).toBeUndefined();
+      expect(store.hasQueued('s_cap')).toBe(false);
+      expect(store.listQueued('s_cap')).toEqual([]);
+      expect(store.sessionsWithQueued()).toEqual([]);
+      expect(store.repliesTo([ids[1]!]).size).toBe(0);
+      expect(store.pendingSubjectsTo(['s1'], 's_cap')).toEqual([]);
+      // Read paths filter expired rows without deleting them; pruning removes them.
+      expect(store.oldestMessageAt()).toBeDefined();
+      expect(store.pruneExpiredMessages()).toBeGreaterThan(0);
       expect(store.oldestMessageAt()).toBeUndefined();
     } finally {
       store.close();

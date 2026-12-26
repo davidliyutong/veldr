@@ -23,7 +23,13 @@ import { whiteboardPlugin } from '../index.ts';
 import { pluginPaths, forgetPluginMachine } from '../../../../backend/shared/plugins/storage.ts';
 import { MemoryWhiteboardStore, WhiteboardStore, prepareBoardStorage } from '../store.ts';
 import { WorkerWhiteboardStore } from '../store-worker.ts';
-import { WHITEBOARD_MAX_PAYLOAD_BYTES, WHITEBOARD_MAX_TITLE_CHARS, type WhiteboardRecord, type WhiteboardSummary } from '../types.ts';
+import {
+  whiteboardDataSchema,
+  WHITEBOARD_MAX_PAYLOAD_BYTES,
+  WHITEBOARD_MAX_TITLE_CHARS,
+  type WhiteboardRecord,
+  type WhiteboardSummary,
+} from '../types.ts';
 
 const SWITCH = 'plugins.whiteboard.enabled';
 
@@ -523,6 +529,74 @@ describe('whiteboard SQLite persistence across restarts', () => {
       expect(store.get(id)?.data).toEqual(data);
       expect(store.save(id, { version, data })).toMatchObject({ ok: true, board: { version: version + 1 } });
     } finally {
+      db.close();
+    }
+  });
+
+  test('verified digest fast-path skips full schema re-parse on repeat saves while still blocking same-length 1-byte corruption', () => {
+    const path = join(tempDir(), 'hub-verified.db');
+    const store = new WhiteboardStore(path, discard);
+    const parseSpy = spyOn(whiteboardDataSchema, 'safeParse');
+    const db = openShared(path);
+    try {
+      const made = store.create({ title: 'Fast', data: { elements: [{ id: 'e1' }], appState: {}, files: {} } });
+      if (!made.ok) throw Error('create failed');
+      const { id } = made.board;
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+
+      // Repeated saves on the same store hit the verified digest fast-path (no full parseData).
+      const s2 = store.save(id, { version: 1, data: { elements: [{ id: 'e1' }, { id: 'e2' }], appState: {}, files: {} } });
+      expect(s2).toMatchObject({ ok: true, board: { version: 2 } });
+      const s3 = store.save(id, { version: 2, data: { elements: [{ id: 'e3' }], appState: {}, files: {} } });
+      expect(s3).toMatchObject({ ok: true, board: { version: 3 } });
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+
+      // Cold store misses the digest cache once, verifies via parseData, then hits fast-path on next save.
+      const cold = new WhiteboardStore(path, discard);
+      const s4 = cold.save(id, { version: 3, data: { elements: [{ id: 'e4' }], appState: {}, files: {} } });
+      expect(s4).toMatchObject({ ok: true, board: { version: 4 } });
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      const s5 = cold.save(id, { version: 4, data: { elements: [{ id: 'e5' }], appState: {}, files: {} } });
+      expect(s5).toMatchObject({ ok: true, board: { version: 5 } });
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      // Same-length 1-byte external corruption keeping identical version AND bytes MUST miss digest
+      // and throw 'invalid stored whiteboard scene' without overwriting the corrupted row.
+      const before = db.get<{ data: string; bytes: number; version: number }>(
+        'SELECT data, bytes, version FROM whiteboards WHERE id = ?',
+        id,
+      )!;
+      expect(before.version).toBe(5);
+      // 1-byte semantic corruption ("elements" -> "xlements"): valid JSON, identical byte length and version.
+      const semanticCorrupt = before.data.replace('"elements"', '"xlements"');
+      expect(semanticCorrupt).not.toBe(before.data);
+      expect(Buffer.byteLength(semanticCorrupt, 'utf8')).toBe(before.bytes);
+      db.run('UPDATE whiteboards SET data = ? WHERE id = ?', semanticCorrupt, id);
+      expect(() => cold.save(id, { version: 5, data: { elements: [] } })).toThrow('invalid stored whiteboard scene');
+      expect(parseSpy).toHaveBeenCalledTimes(2);
+      expect(db.get<{ data: string; version: number }>('SELECT data, version FROM whiteboards WHERE id = ?', id)).toEqual({
+        data: semanticCorrupt,
+        version: 5,
+      });
+
+      // 1-byte syntax corruption (flip opening '{' to '['): identical byte length and version.
+      const syntaxCorrupt = '[' + before.data.slice(1);
+      expect(Buffer.byteLength(syntaxCorrupt, 'utf8')).toBe(before.bytes);
+      db.run('UPDATE whiteboards SET data = ? WHERE id = ?', syntaxCorrupt, id);
+      expect(() => cold.save(id, { version: 5, data: { elements: [] } })).toThrow('invalid stored whiteboard scene');
+      expect(db.get<{ data: string; version: number }>('SELECT data, version FROM whiteboards WHERE id = ?', id)).toEqual({
+        data: syntaxCorrupt,
+        version: 5,
+      });
+
+      // Repairing back to valid scene allows save to resume cleanly.
+      db.run('UPDATE whiteboards SET data = ? WHERE id = ?', before.data, id);
+      expect(cold.save(id, { version: 5, data: { elements: [{ id: 'repaired' }] } })).toMatchObject({
+        ok: true,
+        board: { version: 6 },
+      });
+    } finally {
+      parseSpy.mockRestore();
       db.close();
     }
   });

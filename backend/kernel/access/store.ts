@@ -99,12 +99,15 @@ export function pendingRequest(input: SubmitPairRequestInput, now: number, curre
   };
 }
 
-function pendingRequests(db: DB, now: number, writable: boolean): PendingPairRequest[] {
-  if (writable) db.run('DELETE FROM access_pending_pair_requests WHERE expires_at <= ?', now);
+function listActivePending(db: DB, now: number): PendingPairRequest[] {
   return db
     .all<PairRequestRow>('SELECT * FROM access_pending_pair_requests WHERE expires_at > ? ORDER BY created_at, id', now)
     .map(mapPairRequest)
     .filter((r) => r !== null);
+}
+
+function prunePendingRequests(db: DB, now: number): void {
+  db.run('DELETE FROM access_pending_pair_requests WHERE expires_at <= ?', now);
 }
 
 function deletePending(db: DB, id: string, pubkey: string): void {
@@ -124,12 +127,13 @@ export class AccessStore extends PairingTables {
   }
 
   listPendingPairRequests(now: number): PendingPairRequest[] {
-    return this.withDB(({ db, version, writable }) => (version < 2 ? [] : pendingRequests(db, now, writable)), 'update');
+    return this.withDB(({ db, version }) => (version < 2 ? [] : listActivePending(db, now)));
   }
 
   submitPairRequest(input: SubmitPairRequestInput, now: number): PendingPairRequest {
     return this.durable((db) => {
-      const saved = pendingRequest(input, now, pendingRequests(db, now, true));
+      prunePendingRequests(db, now);
+      const saved = pendingRequest(input, now, listActivePending(db, now));
       db.run(
         `INSERT INTO access_pending_pair_requests (id, pubkey, device_name, device_class, remote, created_at, expires_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)

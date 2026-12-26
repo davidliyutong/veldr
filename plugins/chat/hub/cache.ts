@@ -32,7 +32,7 @@ export const machinePrefix = (m: string): string => `${m}\0`;
 export function overlaySessionChats(
   sessions: readonly chat.Session[],
   kind: string,
-  states: readonly chat.ChatState[] | undefined,
+  states: Iterable<Readonly<chat.ChatState>> | undefined,
 ): chat.Session[] {
   if (!states) return sessions.map((s) => ({ ...s }));
   const bySession = new Map<string, string>();

@@ -3,7 +3,7 @@
 // version. Scenes are written only by a board's live session (live.ts),
 // whose version check here is an assertion. The workspace set has its own
 // concurrency check.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { trackMachines, unbindMachine } from './machines.ts';
 import type { SQLInputValue } from 'node:sqlite';
 import { Fail } from '../../../backend/plugin-api/errors.ts';
@@ -102,6 +102,10 @@ export function prepareBoardStorage(settingsFile: string, file: string) {
   );
 }
 
+function sha256Utf8(raw: string): Buffer {
+  return createHash('sha256').update(raw, 'utf8').digest();
+}
+
 function serializeData(data: WhiteboardData): { json: string; bytes: number } {
   const json = JSON.stringify(data);
   return { json, bytes: Buffer.byteLength(json, 'utf8') };
@@ -176,6 +180,10 @@ export class WhiteboardStore {
   readonly #log: (line: string) => void;
   readonly #maxPayloadBytes: number;
   readonly #maxBoards: number;
+  // Bounded by WHITEBOARD_MAX_BOARDS; caches the last verified on-disk scene
+  // digest per board so repeat saves prove byte-for-byte integrity without
+  // re-parsing a multi-megabyte JSON scene.
+  readonly #verified = new Map<string, { version: number; bytes: number; sha256: Buffer }>();
 
   constructor(file: string, log: (line: string) => void, opts: WhiteboardStoreOptions = {}) {
     this.#tables = sharedFeature(file, FEATURE, MIGRATIONS, (e) =>
@@ -255,13 +263,24 @@ export class WhiteboardStore {
   }
 
   get(id: string): WhiteboardRecord | undefined {
-    return this.#use((connection) =>
-      connection.snapshot((db) => {
-        const row = db.get<BoardFullRow>('SELECT * FROM whiteboards WHERE id = ?', id);
-        if (!row) return undefined;
-        return { ...summary(row, this.#workspacesByBoard(db, [id]).get(id) ?? []), data: parseData(row.data, row.bytes) };
-      }),
-    );
+    let verified: { version: number; bytes: number; sha256: Buffer } | undefined;
+    try {
+      const record = this.#use((connection) =>
+        connection.snapshot((db) => {
+          const row = db.get<BoardFullRow>('SELECT * FROM whiteboards WHERE id = ?', id);
+          if (!row) return undefined;
+          const data = parseData(row.data, row.bytes);
+          verified = { version: Number(row.version), bytes: Number(row.bytes), sha256: sha256Utf8(row.data) };
+          return { ...summary(row, this.#workspacesByBoard(db, [id]).get(id) ?? []), data };
+        }),
+      );
+      if (record && verified) this.#verified.set(id, verified);
+      else this.#verified.delete(id);
+      return record;
+    } catch (e) {
+      this.#verified.delete(id);
+      throw e;
+    }
   }
 
   summary(id: string): WhiteboardSummary | undefined {
@@ -282,8 +301,8 @@ export class WhiteboardStore {
     const title = sanitizeTitle(input.title ?? '');
     const workspaces = normalizeWorkspaces(input.workspaces);
     const now = input.nowMs ?? Date.now();
-    return this.#use((db, writable) => {
-      if (!writable) return { ok: false, reason: 'read_only' };
+    const res = this.#use((db, writable) => {
+      if (!writable) return { ok: false, reason: 'read_only' } satisfies CreateBoardResult;
       return db.update(() => {
         const count = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM whiteboards')?.n ?? 0;
         if (Number(count) >= this.#maxBoards) {
@@ -327,6 +346,10 @@ export class WhiteboardStore {
         } satisfies CreateBoardResult;
       });
     });
+    if (res.ok) {
+      this.#verified.set(res.board.id, { version: res.board.version, bytes, sha256: sha256Utf8(json) });
+    }
+    return res;
   }
 
   save(id: string, input: SaveBoardInput): SaveBoardResult {
@@ -335,11 +358,14 @@ export class WhiteboardStore {
       return { ok: false, reason: 'payload_too_large', bytes: serialized.bytes, maxBytes: this.#maxPayloadBytes };
     }
     const now = input.nowMs ?? Date.now();
-    return this.#use((db, writable) => {
-      if (!writable) return { ok: false, reason: 'read_only' };
+    const res = this.#use((db, writable) => {
+      if (!writable) return { ok: false, reason: 'read_only' } satisfies SaveBoardResult;
       return db.update(() => {
         const row = db.get<BoardFullRow>('SELECT * FROM whiteboards WHERE id = ?', id);
-        if (!row) return { ok: false, reason: 'not_found' } satisfies SaveBoardResult;
+        if (!row) {
+          this.#verified.delete(id);
+          return { ok: false, reason: 'not_found' } satisfies SaveBoardResult;
+        }
         const currentVersion = Number(row.version);
         if (currentVersion !== input.version) {
           return {
@@ -351,7 +377,18 @@ export class WhiteboardStore {
         }
         // A scene that became unreadable is kept until it is repaired: the
         // session that writes over it could not have read it.
-        parseData(row.data, row.bytes);
+        const known = this.#verified.get(id);
+        const rowBytes = Number(row.bytes);
+        if (
+          known === undefined ||
+          known.version !== currentVersion ||
+          known.bytes !== rowBytes ||
+          typeof row.data !== 'string' ||
+          !sha256Utf8(row.data).equals(known.sha256)
+        ) {
+          this.#verified.delete(id);
+          parseData(row.data, row.bytes);
+        }
         db.run(
           `UPDATE whiteboards SET revision = revision + 1, data = ?, bytes = ?, version = ?, updated_at = ?
            WHERE id = ? AND version = ?`,
@@ -368,6 +405,10 @@ export class WhiteboardStore {
         } satisfies SaveBoardResult;
       });
     });
+    if (res.ok) {
+      this.#verified.set(id, { version: res.board.version, bytes: serialized.bytes, sha256: sha256Utf8(serialized.json) });
+    }
+    return res;
   }
 
   setWorkspaces(id: string, { workspaces, expectedBindingsVersion, nowMs = Date.now() }: BindWorkspacesInput): BindWorkspacesResult {
@@ -422,15 +463,17 @@ export class WhiteboardStore {
   }
 
   delete(id: string): DeleteBoardResult {
-    return this.#use((db, writable) => {
-      if (!writable) return { ok: false, reason: 'read_only' };
+    const res = this.#use((db, writable) => {
+      if (!writable) return { ok: false, reason: 'read_only' } satisfies DeleteBoardResult;
       return db.update(() => {
         db.run('DELETE FROM whiteboard_workspaces WHERE board_id = ?', id);
-        const res = db.run('DELETE FROM whiteboards WHERE id = ?', id);
-        if (Number(res.changes) === 0) return { ok: false, reason: 'not_found' } satisfies DeleteBoardResult;
+        const deleted = db.run('DELETE FROM whiteboards WHERE id = ?', id);
+        if (Number(deleted.changes) === 0) return { ok: false, reason: 'not_found' } satisfies DeleteBoardResult;
         return { ok: true, id } satisfies DeleteBoardResult;
       });
     });
+    if (res.ok || res.reason === 'not_found') this.#verified.delete(id);
+    return res;
   }
 
   forgetMachine(machine: string): number {

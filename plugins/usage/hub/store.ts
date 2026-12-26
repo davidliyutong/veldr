@@ -29,6 +29,7 @@ const MIGRATIONS = [
 		machine TEXT NOT NULL,
 		entry BLOB NOT NULL
 	);`,
+  `CREATE INDEX idx_usage_machine_costs_machine ON usage_machine_costs (machine);`,
 ];
 
 /** The hub's database beside settingsFile (settings.json →

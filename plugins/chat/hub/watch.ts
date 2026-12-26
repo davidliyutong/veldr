@@ -233,6 +233,25 @@ export class Watcher {
     this.o.broadcast(this.data(w, [state], false), m);
   }
 
+  /** Whether the hub has read machine m's chat states at least once. */
+  isKnown(m: string): boolean {
+    return this.records.get(m)?.known ?? false;
+  }
+
+  /** The last known state of chat id on machine m (O(1)), or undefined if
+   * machine m is not yet known or has no such chat. */
+  stateOf(m: string, id: string): Readonly<chat.ChatState> | undefined {
+    const w = this.records.get(m);
+    return w?.known ? w.states.get(id) : undefined;
+  }
+
+  /** The last known states of machine m (unordered, O(1)), or undefined if
+   * machine m has not yet been read. */
+  statesOf(m: string): Iterable<Readonly<chat.ChatState>> | undefined {
+    const w = this.records.get(m);
+    return w?.known ? w.states.values() : undefined;
+  }
+
   snapshot(): StatesSnapshot {
     const machines: Record<string, StatesData> = {};
     for (const [m, w] of this.records) if (w.known) machines[m] = this.data(w, sorted(w.states.values()), true);
