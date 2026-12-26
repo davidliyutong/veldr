@@ -265,7 +265,9 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 onOpenShortcuts={(q) => setView({ page: KEYS_PAGE, query: q })}
               />
             ) : current === MACHINE_PAGE && machine && Overview ? (
-              <Overview m={machine} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
+              <Suspense fallback={null}>
+                <Overview m={machine} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
+              </Suspense>
             ) : current === PLUGINS_PAGE && !machine ? (
               <PluginsPage onOpen={go} />
             ) : Core ? (
@@ -291,7 +293,11 @@ function SettingsBody({ view }: { view: SettingsView }) {
                       withSwitch={!machine && !defs.some((d) => d.section === current && d.key === enableSetting(currentPlugin))}
                     />
                   )) ||
-                  (Header && <Header />)
+                  (Header && (
+                    <Suspense fallback={null}>
+                      <Header />
+                    </Suspense>
+                  ))
                 }
                 footer={
                   (CurrentExtra && currentPlugin && (
@@ -303,7 +309,11 @@ function SettingsBody({ view }: { view: SettingsView }) {
                       <CurrentExtra machine={machine?.id} />
                     </PluginSettingsBoundary>
                   )) ||
-                  (Footer && <Footer key={footerRev} />)
+                  (Footer && (
+                    <Suspense fallback={null}>
+                      <Footer key={footerRev} />
+                    </Suspense>
+                  ))
                 }
               />
             )}

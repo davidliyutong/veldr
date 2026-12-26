@@ -7,14 +7,23 @@ import { withTestRoot } from '@test/teardown';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Puzzle } from 'lucide-react';
 import { useAccess } from '../../platform/access';
+import { storage } from '@workspace/client-core/brand';
+import type { LocalPackage } from '@workspace/hub-contract/plugins';
 import {
   cachedFontWeight,
+  cachedLocale,
   loadConfig,
   rememberFontWeight,
+  rememberLocale,
   resetBootstrapForTests,
   retryFailedBootstrap,
   startBootstrap,
 } from '../../app/bootstrap';
+import { workbenchPackage, workbenchPanelPackage } from '../../app/workbenchPackages';
+import { conn } from '../../lib/conn';
+import * as transport from '../../host/transport';
+import { terms } from '../../state/terms';
+import { setLocale, t, type MessageKey } from '../../i18n';
 import { initUpdateCheck } from '../../shell/update';
 import { FileTitle } from '../../components/PluginPane';
 import { FileWatchService, serviceRegistry } from '../../plugin-host/platform';
@@ -175,6 +184,238 @@ describe('startBootstrap', () => {
     expect(cachedFontWeight()).toBe(500);
     rememberFontWeight(400);
     expect(cachedFontWeight()).toBe(400);
+  });
+
+  it('caches locale so mountReady resolves without waiting on /api/backend/settings or /api/ui/settings', async () => {
+    const resolveMap = new Map<string, (r: Response) => void>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (input: string | URL) =>
+          new Promise<Response>((resolve) => {
+            resolveMap.set(String(input), resolve);
+          }),
+      ),
+    );
+    try {
+      // First-ever boot (no cached locale): mountReady waits for /api/ui/settings, NOT /api/backend/settings.
+      storage.remove('locale');
+      expect(cachedLocale()).toBeUndefined();
+      const first = startBootstrap();
+      let firstReady = false;
+      void first.mountReady.then(() => {
+        firstReady = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(firstReady).toBe(false);
+
+      resolveMap.get('/api/ui/settings')!(
+        Response.json({
+          defsRev: 0,
+          definitions: [
+            { key: 'appearance.language', owner: 'ui', scope: 'app', type: 'enum', default: 'auto', section: 'appearance', order: 1 },
+          ],
+          sections: [],
+          values: { 'appearance.language': { value: 'zh-CN', source: 'global' } },
+          problems: [],
+        }),
+      );
+      await first.mountReady;
+      expect(firstReady).toBe(true);
+      expect(cachedLocale()).toBe('zh-CN');
+
+      // Subsequent boot (cached locale hit): mountReady resolves immediately without waiting on EITHER settings fetch!
+      resetBootstrapForTests();
+      resolveMap.clear();
+      const second = startBootstrap();
+      await second.mountReady;
+      expect(resolveMap.has('/api/ui/settings')).toBe(true);
+      expect(resolveMap.has('/api/backend/settings')).toBe(true);
+
+      rememberLocale('en');
+      expect(cachedLocale()).toBe('en');
+      rememberLocale('invalid-locale');
+      expect(cachedLocale()).toBe('en');
+    } finally {
+      storage.remove('locale');
+      setLocale('auto');
+      for (const resolve of resolveMap.values()) resolve(Response.json({}));
+    }
+  });
+
+  it('preconnects /ws and /api/v1/term in parallel when connect: true', () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    const preconnectSpy = vi.spyOn(conn, 'preconnect').mockImplementation(() => {});
+    const termsStartSpy = vi.spyOn(terms, 'start').mockImplementation(() => {});
+    startBootstrap({ connect: true });
+    expect(preconnectSpy).toHaveBeenCalledTimes(1);
+    expect(termsStartSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('conn preconnect buffering', () => {
+  it('buffers incoming frames while preconnecting, delivers onConnection and flushes in order on start', () => {
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onclose: ((ev?: CloseEvent) => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      readyState: number;
+    }> = [];
+    const openSpy = vi.spyOn(transport, 'openChannel').mockImplementation(() => {
+      const ws = { onopen: null, onclose: null, onmessage: null, send: vi.fn(), close: vi.fn(), readyState: 1 };
+      sockets.push(ws);
+      return ws as unknown as WebSocket;
+    });
+    try {
+      conn.close();
+      conn.preconnect();
+      expect(sockets).toHaveLength(1);
+      sockets[0]!.onopen?.();
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ t: 'machines', list: [{ id: 'm1' }] }) } as MessageEvent);
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ t: 'plugins', document: { rev: 2 } }) } as MessageEvent);
+      // Flushing while no listener is attached must retain buffered frames.
+      conn.flushIncoming();
+
+      const events: string[] = [];
+      const stop = conn.start({
+        onConnection: (up) => events.push(`conn:${up}`),
+        onMachines: (list) => events.push(`machines:${list.length}`),
+        onMachine: () => {},
+        onAgent: () => {},
+        onPlugins: (doc) => events.push(`plugins:${(doc as { rev: number }).rev}`),
+      });
+      expect(events).toEqual(['conn:true', 'machines:1', 'plugins:2']);
+      stop();
+
+      // Frames buffered on a socket that closes before a listener attaches are discarded.
+      conn.close();
+      conn.preconnect();
+      expect(sockets).toHaveLength(2);
+      sockets[1]!.onopen?.();
+      sockets[1]!.onmessage?.({ data: JSON.stringify({ t: 'machines', list: [{ id: 'stale' }] }) } as MessageEvent);
+      sockets[1]!.onclose?.({ code: 1006 } as CloseEvent);
+
+      const afterDrop: string[] = [];
+      const stop2 = conn.start({
+        onConnection: (up) => afterDrop.push(`conn:${up}`),
+        onMachines: (list) => afterDrop.push(`machines:${list.length}`),
+        onMachine: () => {},
+        onAgent: () => {},
+      });
+      expect(afterDrop).toEqual([]);
+      stop2();
+    } finally {
+      conn.close();
+      openSpy.mockRestore();
+    }
+  });
+});
+
+describe('workbenchPackages lazy loading', () => {
+  it('mounts workbench.panel plugins synchronously with zero ui.mjs fetch until opened and cleans up on dispose', async () => {
+    let imports = 0;
+    const PanelView = () => createElement('div', { className: 'stub-panel-body' }, 'loaded');
+    const pack: LocalPackage = {
+      id: 'panelstub',
+      digest: 'a'.repeat(64),
+      version: '1.0.0',
+      ui: true,
+      extension: false,
+      workspace: false,
+      toggle: null,
+      title: { en: 'Panel Stub', 'zh-CN': '面板桩' },
+      description: { en: 'Stub description' },
+      commands: [],
+      workbench: {
+        shipped: false,
+        imports: ['@workspace/ui/Chart'],
+        manifestImports: [],
+        panel: 'Sigma',
+        panelIcon: { name: 'sigma', size: 24, node: [['path', { d: 'M18 7V5', key: 'k' }]] },
+        panelLabel: { en: 'Show Panel Stub' },
+      },
+    };
+    const entry = workbenchPanelPackage(pack, async () => {
+      imports++;
+      return {
+        panelIcon: Puzzle,
+        loadPanel: async () => PanelView,
+        messagesEn: { 'panelstub.extra': 'Extra Text' },
+        stylesheet: '.panelstub-marker { color: red; }',
+      };
+    });
+    try {
+      expect(imports).toBe(0);
+      expect(t('panelstub.title' as MessageKey)).toBe('Panel Stub');
+      expect(t('panelstub.description' as MessageKey)).toBe('Stub description');
+      expect(t('command.view.panel.panelstub' as MessageKey)).toBe('Show Panel Stub');
+      expect(entry.plugin.panels?.[0]?.icon).toBeDefined();
+
+      definePlugins([entry.plugin]);
+      const real = await ensurePluginLoaded('panelstub');
+      expect(imports).toBe(1);
+      expect(real?.panels?.[0]?.component).toBe(PanelView);
+      expect(t('panelstub.extra' as MessageKey)).toBe('Extra Text');
+      expect([...document.head.querySelectorAll('style')].some((s) => s.textContent?.includes('.panelstub-marker'))).toBe(true);
+    } finally {
+      entry.dispose();
+    }
+    expect([...document.head.querySelectorAll('style')].some((s) => s.textContent?.includes('.panelstub-marker'))).toBe(false);
+    expect(t('panelstub.extra' as MessageKey)).toBe('panelstub.extra');
+  });
+
+  it('defers heavy runtime workbench.imports until loadPlugin for mode: lazy packages', async () => {
+    const sdk = (globalThis as Record<symbol, { get(name: string): unknown }>)[Symbol.for('workbench.sdk')]!;
+    const pack: LocalPackage = {
+      id: 'lazysplit',
+      digest: 'b'.repeat(64),
+      version: '1.0.0',
+      ui: true,
+      extension: false,
+      workspace: false,
+      toggle: null,
+      commands: [],
+      workbench: {
+        shipped: false,
+        mode: 'lazy',
+        manifestImports: ['@host/icons'],
+        imports: ['@host/icons', '@host/editor'],
+      },
+    };
+    let runtimeResolvedBeforeLoad: boolean | undefined;
+    let runtimeResolvedInsideLoad: boolean | undefined;
+    const mount = await workbenchPackage(pack, async () => {
+      // @host/icons is in manifestImports (and core), so available immediately:
+      expect(sdk.get('@host/icons')).toBeDefined();
+      try {
+        sdk.get('@host/editor');
+        runtimeResolvedBeforeLoad = true;
+      } catch {
+        runtimeResolvedBeforeLoad = false;
+      }
+      return {
+        manifest: { id: 'lazysplit', title: 'files.title', icon: Puzzle },
+        loadPlugin: async () => {
+          runtimeResolvedInsideLoad = Boolean(sdk.get('@host/editor'));
+          return { id: 'lazysplit', title: 'files.title', icon: Puzzle };
+        },
+      };
+    });
+    const entry = mount();
+    try {
+      expect(runtimeResolvedBeforeLoad).toBe(false);
+      definePlugins([entry.plugin!]);
+      await ensurePluginLoaded('lazysplit');
+      expect(runtimeResolvedInsideLoad).toBe(true);
+    } finally {
+      entry.dispose();
+    }
   });
 });
 

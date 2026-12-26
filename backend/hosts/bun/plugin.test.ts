@@ -402,6 +402,84 @@ extended('panel icons are checked at pack time and a named icon does not ship th
   await expect(packPlugin(dir)).rejects.toThrow('NonexistentPanelIcon');
 });
 
+extended('packPlugin splits manifestImports for lazy plugins and embeds panel metadata for zero-fetch panel stubs', async () => {
+  const panelDir = tempDir('pkg-panel-meta-');
+  writeFileSync(
+    join(panelDir, 'manifest.json'),
+    JSON.stringify({
+      id: 'samplepanel',
+      api: 'workbench',
+      version: '1.0.0',
+      engines: { host: '^1' },
+      entrypoints: { ui: 'ui/package.ts' },
+      panel: 'Sigma',
+    }),
+  );
+  write(join(panelDir, 'ui/package.ts'), "export const loadPanel = () => import('./index').then((m) => m.default);\n", {
+    private: true,
+    lock: false,
+  });
+  write(
+    join(panelDir, 'ui/index.tsx'),
+    "import { Chart } from '@workspace/ui/Chart'; export default function Panel() { return Chart; }\n",
+    { private: true, lock: false },
+  );
+  write(
+    join(panelDir, 'ui/i18n/en.ts'),
+    "export const en = { 'samplepanel.title': 'Sample Panel', 'samplepanel.description': 'Inspect sample data.', 'command.view.panel.samplepanel': 'Show Sample Panel' };\n",
+    { private: true, lock: false },
+  );
+  write(
+    join(panelDir, 'ui/i18n/zh-CN.ts'),
+    "export const zhCN = { 'samplepanel.title': '示例面板', 'samplepanel.description': '检查示例数据。', 'command.view.panel.samplepanel': '显示示例面板' };\n",
+    { private: true, lock: false },
+  );
+  const packedPanel = await packPlugin(panelDir);
+  expect(packedPanel.manifest.manifestImports).toEqual([]);
+  expect(packedPanel.manifest.imports).toContain('@workspace/ui/Chart');
+  expect(packedPanel.manifest.panelIcon).toMatchObject({ name: 'sigma', size: 24 });
+  expect(packedPanel.manifest.title).toEqual({ en: 'Sample Panel', 'zh-CN': '示例面板' });
+  expect(packedPanel.manifest.description).toEqual({ en: 'Inspect sample data.', 'zh-CN': '检查示例数据。' });
+  expect(packedPanel.manifest.panelLabel).toEqual({ en: 'Show Sample Panel', 'zh-CN': '显示示例面板' });
+
+  const lazyDir = tempDir('pkg-lazy-imports-');
+  writeFileSync(
+    join(lazyDir, 'manifest.json'),
+    JSON.stringify({
+      id: 'samplelazy',
+      api: 'workbench',
+      version: '1.0.0',
+      engines: { host: '^1' },
+      entrypoints: { ui: 'ui/package.ts' },
+      ui: 'lazy',
+    }),
+  );
+  write(
+    join(lazyDir, 'ui/package.ts'),
+    "export { manifest } from './manifest'; export const loadPlugin = () => import('./index').then((m) => m.plugin);\n",
+    { private: true, lock: false },
+  );
+  write(
+    join(lazyDir, 'ui/manifest.ts'),
+    "import { Activity } from 'lucide-react'; import { actions } from '@host/workspace'; export const manifest = { id: 'samplelazy', icon: Activity, commands: { 'samplelazy.open': { enabled: () => !!actions } } };\n",
+    { private: true, lock: false },
+  );
+  write(
+    join(lazyDir, 'ui/index.ts'),
+    "import { Chart } from '@workspace/ui/Chart'; import { manifest } from './manifest'; export const plugin = { ...manifest, Chart };\n",
+    { private: true, lock: false },
+  );
+  const packedLazy = await packPlugin(lazyDir);
+  expect(packedLazy.manifest.manifestImports).toEqual(['@host/icons', '@host/workspace']);
+  expect(packedLazy.manifest.imports).toEqual(expect.arrayContaining(['@host/icons', '@host/workspace', '@workspace/ui/Chart']));
+  expect(() =>
+    checkModule('ui', 'export const manifest={};export const loadPlugin=async()=>({});', {
+      ...packedLazy.manifest,
+      manifestImports: ['@host/owned/private'],
+    }),
+  ).toThrow('unknown workbench export');
+});
+
 extended('a build-only installation choice cannot change a signed release or its imported manifest', async () => {
   const dir = tempDir('pkg-policy-');
   const path = join(dir, 'manifest.json');

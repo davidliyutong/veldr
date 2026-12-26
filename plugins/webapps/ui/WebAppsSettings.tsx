@@ -17,7 +17,7 @@
 // (the icons to pick from, the swatches) under it, why a text is no value
 // as the row's note.
 
-import { ColorDot } from '@workspace/ui';
+import { ColorDot } from '@workspace/ui/Badge';
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { ExternalLink, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
@@ -28,25 +28,18 @@ import { useStore } from '@host/windowState';
 import { host } from '@host/desktop';
 import { errorText } from '@host/http';
 import { t } from '@host/i18n';
-import {
-  ActionBar,
-  disabledTriggerProps,
-  EmptyState,
-  ErrorState,
-  FileField,
-  IconButton,
-  List,
-  LoadingState,
-  RowContent,
-  Section,
-  Segmented,
-  Select,
-  Switch,
-  Tooltip,
-  type ActionBarItem,
-  type DisabledReason,
-  type SelectItem,
-} from '@workspace/ui';
+import { ActionBar, type ActionBarItem } from '@workspace/ui/ActionBar';
+import { List } from '@workspace/ui/Collection';
+import { disabledTriggerProps, type DisabledReason } from '@workspace/ui/disabled';
+import { FileField } from '@workspace/ui/FileField';
+import { IconButton } from '@workspace/ui/IconButton';
+import { RowContent } from '@workspace/ui/ListRow';
+import { Section } from '@workspace/ui/Section';
+import { Segmented } from '@workspace/ui/Segmented';
+import { Select, type SelectItem } from '@workspace/ui/Select';
+import { EmptyState, ErrorState, LoadingState } from '@workspace/ui/States';
+import { Switch } from '@workspace/ui/Switch';
+import { Tooltip } from '@workspace/ui/Tooltip';
 import { AppIcon, iconFromFile, WEB_APP_ICON_FILE_TYPES, WEB_APP_LUCIDE_ICONS } from './appIcons';
 import {
   DEFAULT_WEB_APP_USER_AGENT,

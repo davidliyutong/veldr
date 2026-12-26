@@ -210,6 +210,13 @@ const nativeArtifactEntry = z.strictObject({
   size: z.int().positive().max(MAX_PLUGIN_NATIVE_BYTES),
 });
 
+const panelIconSchema = z.strictObject({
+  name: z.string().min(1).max(128),
+  size: z.int().positive().max(256),
+  node: z.array(z.tuple([z.string().min(1).max(32), z.record(z.string().max(64), z.string().max(2048))])).max(64),
+  aliases: z.array(z.string().max(128)).max(32).optional(),
+});
+
 export const sourceManifest = projectManifest.superRefine(check);
 export const packageManifest = projectManifest
   .omit({ defaultInstall: true })
@@ -217,6 +224,10 @@ export const packageManifest = projectManifest
     format: z.literal(1),
     signingKey: z.string().length(60).optional(),
     imports: z.array(z.string().max(162)).max(512).optional(),
+    manifestImports: z.array(z.string().max(162)).max(512).optional(),
+    panelIcon: panelIconSchema.optional(),
+    description: localized.optional(),
+    panelLabel: localized.optional(),
     integrity: z.partialRecord(side, z.string().regex(/^[0-9a-f]{64}$/)),
     nativeArtifacts: z.partialRecord(nativePlatformSchema, nativeArtifactEntry).optional(),
   })
@@ -224,6 +235,18 @@ export const packageManifest = projectManifest
   .superRefine((m, ctx) => {
     if (m.imports && (!m.api || !m.entrypoints.ui || new Set(m.imports).size !== m.imports.length))
       ctx.addIssue({ code: 'custom', message: 'invalid workbench imports' });
+    if (m.manifestImports) {
+      const all = new Set(m.imports ?? []);
+      if (
+        !m.api ||
+        !m.entrypoints.ui ||
+        new Set(m.manifestImports).size !== m.manifestImports.length ||
+        m.manifestImports.some((key) => !all.has(key))
+      )
+        ctx.addIssue({ code: 'custom', message: 'invalid workbench manifestImports' });
+    }
+    if ((m.panelIcon || m.panelLabel) && (!m.api || !m.panel))
+      ctx.addIssue({ code: 'custom', message: 'panel metadata requires a workbench panel declaration' });
     for (const part of sides) {
       const entry = m.entrypoints[part];
       if (!!entry !== !!m.integrity[part] || (entry && entry !== modulePath(part)))

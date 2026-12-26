@@ -1,10 +1,11 @@
 import { createPrivateKey, generateKeyPairSync, type KeyObject } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { publicBytes, signatureFile, signPlugin } from '#shared/plugins/signing.ts';
 import { workbenchExports, workbenchLibraries } from './workbench-exports.ts';
 import { workbenchBuild } from './workbench-build.ts';
+import { iconSource } from './workbench-icons.ts';
 import { isBuiltin } from 'node:module';
-import { join, relative, isAbsolute, resolve } from 'node:path';
+import { dirname, join, relative, isAbsolute, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { ZipFile } from 'yazl';
 import { readRegular } from '#shared/host/regular.ts';
@@ -63,6 +64,8 @@ export const checkModule: CheckModule = (side, source, manifest) => {
   const incompatible = (message: string) => new PackageFailure('incompatible', manifest.id + ': ' + message);
   if (side === 'ui') {
     for (const key of manifest.imports ?? []) if (!workbenchExports.has(key)) throw incompatible('unknown workbench export: ' + key);
+    for (const key of manifest.manifestImports ?? [])
+      if (!workbenchExports.has(key)) throw incompatible('unknown workbench export: ' + key);
     for (const key of manifest.libraries ?? []) if (!workbenchLibraries.has(key)) throw incompatible('unknown workbench library: ' + key);
   }
   const web = side === 'extension' || side === 'ui';
@@ -104,12 +107,127 @@ export async function openSigningKey(path: string) {
   }
 }
 
+const WORKBENCH_SPEC = /^(?:@host\/|@workspace\/|react(?:$|\/)|react-dom(?:$|\/)|zustand(?:$|\/))/;
+const LOCAL_EXTENSIONS = ['', '.ts', '.tsx', '.mjs', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.mjs', '/index.js'];
+
+function resolveLocalModule(root: string, fromFile: string, specifier: string): string | undefined {
+  const base = resolve(dirname(fromFile), specifier);
+  const candidates = [base, ...LOCAL_EXTENSIONS.slice(1).map((ext) => base + ext)];
+  if (/\.[cm]?js$/.test(base)) {
+    const stem = base.replace(/\.[cm]?js$/, '');
+    candidates.push(stem + '.ts', stem + '.tsx');
+  }
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const real = realpathSync(candidate);
+      const rel = relative(root, real);
+      if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) continue;
+      if (statSync(real).isFile()) return real;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+function transpilerLoader(file: string): 'ts' | 'tsx' | 'js' | 'jsx' {
+  if (file.endsWith('.tsx')) return 'tsx';
+  if (file.endsWith('.ts') || file.endsWith('.mts') || file.endsWith('.cts')) return 'ts';
+  if (file.endsWith('.jsx')) return 'jsx';
+  return 'js';
+}
+
+/** Collects workbench SDK specifiers reachable via static imports from `entry`
+ * (ignoring dynamic `import()` edges such as `loadPlugin()`). Intersected with
+ * `allImports` collected by `Bun.build` so erased type-only imports are omitted. */
+function staticWorkbenchImports(root: string, entry: string, allImports: ReadonlySet<string>): string[] {
+  const visited = new Set<string>([entry]);
+  const i18nEn = resolveLocalModule(root, entry, './i18n/en.ts');
+  const i18nZh = resolveLocalModule(root, entry, './i18n/zh-CN.ts');
+  if (i18nEn) visited.add(i18nEn);
+  if (i18nZh) visited.add(i18nZh);
+  const found = new Set<string>();
+  const scanners = {
+    ts: new Bun.Transpiler({ loader: 'ts' }),
+    tsx: new Bun.Transpiler({ loader: 'tsx' }),
+    js: new Bun.Transpiler({ loader: 'js' }),
+    jsx: new Bun.Transpiler({ loader: 'jsx' }),
+  };
+  for (const file of visited) {
+    const src = readFileSync(file, 'utf8');
+    for (const { path, kind } of scanners[transpilerLoader(file)].scanImports(src)) {
+      if (kind === 'dynamic-import') continue;
+      if (path === 'lucide-react') {
+        found.add('@host/icons');
+        continue;
+      }
+      if (WORKBENCH_SPEC.test(path)) {
+        found.add(path);
+        continue;
+      }
+      if (path.startsWith('.')) {
+        const next = resolveLocalModule(root, file, path);
+        if (next) visited.add(next);
+      }
+    }
+  }
+  return [...found].filter((key) => allImports.has(key)).sort();
+}
+
+async function extractPanelIconData(name: string): Promise<PackageManifest['panelIcon']> {
+  const src = await iconSource();
+  const aliasMatch = new RegExp(`export \\{([A-Za-z0-9_]+) as ${name}\\};`).exec(src);
+  const canonical = aliasMatch ? aliasMatch[1]! : name;
+  const marker = `export const ${canonical}=/* @__PURE__ */createLucideIcon(`;
+  const start = src.indexOf(marker);
+  if (start < 0) return undefined;
+  const jsonStart = start + marker.length;
+  const end = src.indexOf(');', jsonStart);
+  if (end < 0) return undefined;
+  return JSON.parse(src.slice(jsonStart, end)) as PackageManifest['panelIcon'];
+}
+
+/** Reads static string literal entries from a plugin's i18n file without
+ * executing plugin code. */
+function readStaticStringDict(file: string): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!existsSync(file)) return out;
+  const src = readFileSync(file, 'utf8');
+  const pair = /(['"])((?:\\.|(?!\1)[^\\\r\n])+)\1\s*:\s*(['"])((?:\\.|(?!\3)[^\\\r\n])+)\3/g;
+  const decode = (quote: string, body: string): string | undefined => {
+    try {
+      return JSON.parse(quote === '"' ? `"${body}"` : `"${body.replace(/\\'/g, "'").replace(/(?<!\\)"/g, '\\"')}"`);
+    } catch {
+      return undefined;
+    }
+  };
+  for (const match of src.matchAll(pair)) {
+    const key = decode(match[1]!, match[2]!);
+    const val = decode(match[3]!, match[4]!);
+    if (key && val) out.set(key, val);
+  }
+  return out;
+}
+
+function readLocalizedEntry(
+  en: ReadonlyMap<string, string>,
+  zh: ReadonlyMap<string, string>,
+  key: string,
+): { en: string; 'zh-CN'?: string } | undefined {
+  const enVal = en.get(key)?.trim();
+  if (!enVal || enVal.length > 160) return undefined;
+  const zhVal = zh.get(key)?.trim();
+  return zhVal && zhVal.length <= 160 ? { en: enVal, 'zh-CN': zhVal } : { en: enVal };
+}
+
 export async function packPlugin(directory: string, signingKey?: KeyObject, packOpts?: PackPluginOptions) {
   const root = realpathSync(directory);
   const data = await readRegular(join(root, 'manifest.json'), MAX_MANIFEST, { noFollow: true });
   if (!data) throw Error('missing manifest.json');
   const source = sourceManifest.parse(JSON.parse(data.toString()));
   const imports = new Set<string>();
+  let uiEntryPath: string | undefined;
   // Preinstallation belongs to the application's catalog, never to the downloaded ZIP.
   const { defaultInstall: _, ...release } = source;
   const manifest: PackageManifest = { ...release, format: 1, entrypoints: {}, integrity: {} };
@@ -120,6 +238,7 @@ export async function packPlugin(directory: string, signingKey?: KeyObject, pack
     const entry = source.entrypoints[side];
     if (!entry) continue;
     const path = realpathSync(join(root, entry));
+    if (side === 'ui') uiEntryPath = path;
     const local = relative(root, path);
     if (isAbsolute(local) || local.startsWith('..')) throw Error('entry outside plugin: ' + entry);
     const build = await Bun.build({
@@ -194,6 +313,26 @@ export async function packPlugin(directory: string, signingKey?: KeyObject, pack
     }
   }
   if (imports.size) manifest.imports = [...imports].sort();
+  if (source.api && uiEntryPath) {
+    if (source.panel) {
+      manifest.manifestImports = [];
+      const iconData = await extractPanelIconData(source.panel);
+      if (iconData) manifest.panelIcon = iconData;
+      const i18nDir = join(dirname(uiEntryPath), 'i18n');
+      const en = readStaticStringDict(join(i18nDir, 'en.ts'));
+      const zh = readStaticStringDict(join(i18nDir, 'zh-CN.ts'));
+      if (!manifest.title) {
+        const title = readLocalizedEntry(en, zh, source.id + '.title');
+        if (title) manifest.title = title;
+      }
+      const description = readLocalizedEntry(en, zh, source.id + '.description');
+      if (description) manifest.description = description;
+      const panelLabel = readLocalizedEntry(en, zh, 'command.view.panel.' + source.id);
+      if (panelLabel) manifest.panelLabel = panelLabel;
+    } else if (source.ui === 'lazy') {
+      manifest.manifestImports = staticWorkbenchImports(root, uiEntryPath, imports);
+    }
+  }
   if (signingKey) manifest.signingKey = publicBytes(signingKey).toString('base64');
   const raw = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
   zip.addBuffer(raw, 'manifest.json', options);

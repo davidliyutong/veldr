@@ -8,7 +8,7 @@ import { locale } from '../i18n';
 import { packageLabel } from '../i18n/runtime';
 import { useStore } from '../state/store';
 import type { PluginDef } from '../plugin-host/api';
-import { workbenchPackage } from './workbenchPackages';
+import { workbenchPackage, workbenchPanelPackage } from './workbenchPackages';
 import { mountResidents, type ResidentInstaller } from '../plugin-host/platform/resident';
 import { currentPlugin } from '../plugin-host/catalog';
 import { changePlugins } from '../plugin-host/registry';
@@ -218,6 +218,7 @@ export function followPackages(
       const install = pack.workbench?.shipped ? residents.get(id) : undefined;
       try {
         if (plugin || install) mount(() => ({ plugin, digest, dispose: install ? mountResidents(install) : () => {} }));
+        else if (pack.workbench?.panel) mount(() => workbenchPanelPackage(pack));
         else if (pack.workbench) void workbenchPackage(pack).then(mount).catch(failed);
         else mount(() => register(pack, load));
       } catch (err) {

@@ -64,7 +64,8 @@ import { anyString, oneOf, useSettingsMemory } from '@host/settingsMemory';
 import type { CorePageProps } from '@host/settingsPages';
 import { SettingItem } from '@host/settingItem';
 
-export const AI_PAGE = 'aiproviders';
+import { AI_PAGE } from './pages';
+export { AI_PAGE };
 type Tab = 'providers' | 'purposes';
 const TABS: readonly Tab[] = ['providers', 'purposes'];
 

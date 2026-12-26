@@ -1,4 +1,4 @@
-import { ColorDot } from '@workspace/ui';
+import { ColorDot } from '@workspace/ui/Badge';
 import { commandWindow } from '@workspace/ui/window';
 // The menu of a web app's row, the same in the sidebar's list and on the
 // settings page: open it (with a profile of the user's choosing), outside

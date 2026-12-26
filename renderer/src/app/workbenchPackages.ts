@@ -1,8 +1,10 @@
 import { followWindows } from '@workspace/ui/window';
+import { Puzzle } from 'lucide-react';
 import type { ComponentType } from 'react';
-import { localModulePath, type LocalPackage } from '@workspace/hub-contract/plugins';
+import { localModulePath, type LocalizedLabel, type LocalPackage } from '@workspace/hub-contract/plugins';
 import { bindHubPlugin } from '../core/hubPlugins';
 import { packageLabel, type MessageKey } from '../i18n/runtime';
+import { createLucideIcon } from '../plugin-host/icons';
 import { lazyPlugin, manifestBase, type LazyPluginStub } from '../plugin-host/lazy';
 import type { PluginDef } from '../plugin-host/api';
 import { mountResidents, type ResidentInstaller } from '../plugin-host/platform/resident';
@@ -41,34 +43,112 @@ async function load(names: readonly string[]) {
 }
 Object.defineProperty(globalThis, Symbol.for('workbench.sdk'), { configurable: true, value: Object.freeze({ get }) });
 
-export async function workbenchPackage(pack: LocalPackage) {
+function attachStylesheet(css: string) {
+  return followWindows((target) => {
+    const style = target.document.createElement('style');
+    style.textContent = css;
+    target.document.head.append(style);
+    return () => style.remove();
+  });
+}
+
+/** Builds a lazy panel plugin synchronously from `LocalPackage` metadata so
+ * startup does zero fetch/eval of `dist/ui.mjs` or lazy SDK chunk loading
+ * until the panel is opened. */
+export function workbenchPanelPackage(
+  pack: LocalPackage,
+  importModule: (url: string) => Promise<Module> = (url) => import(/* @vite-ignore */ url),
+) {
+  const { id, digest, workbench } = pack;
+  if (!workbench?.panel) throw Error('missing workbench panel entry');
+  const title = (id + '.title') as MessageKey;
+  const description = (id + '.description') as MessageKey;
+  const command = 'view.panel.' + id;
+  const icon: PluginDef['icon'] = workbench.panelIcon ? createLucideIcon(workbench.panelIcon as never) : Puzzle;
+  const labels: Array<{ dispose(): void }> = [];
+  const addLabel = (key: string, label: LocalizedLabel | undefined) => {
+    if (label) labels.push(packageLabel(key, label, true));
+  };
+  addLabel(title, pack.title);
+  addLabel(description, pack.description);
+  addLabel('command.' + command, workbench.panelLabel);
+  if (pack.toggle === `plugins.${id}.enabled`) {
+    addLabel(`settings.plugins.${id}.enabled`, pack.title);
+    addLabel(`settings.plugins.${id}.enabled.desc`, pack.description);
+  }
+  let disposed = false;
+  let removeStyles: (() => void) | undefined;
+  let moduleLoad: Promise<Module> | undefined;
+  const panel = { id, title, command, icon, editorExtensions: workbench.editorExtensions };
+  const stub: LazyPluginStub = {
+    id,
+    title,
+    description,
+    icon,
+    enableSetting: pack.toggle,
+    panels: [panel],
+  };
+  const plugin = lazyPlugin(stub, async () => {
+    await load(workbench.imports);
+    if (disposed) throw Error('workbench package disposed');
+    const url = localModulePath(id, digest, 'ui');
+    moduleLoad ??= importModule(url).then((mod) => {
+      if (!mod.panelIcon || typeof mod.loadPanel !== 'function') throw Error('invalid plugin panel');
+      if (disposed) throw Error('workbench package disposed');
+      for (const [key, en] of Object.entries(mod.messagesEn ?? {})) {
+        labels.push(packageLabel(key, { en, 'zh-CN': mod.messagesZh?.[key] }, true));
+      }
+      if (mod.stylesheet && !removeStyles) removeStyles = attachStylesheet(mod.stylesheet);
+      return mod;
+    });
+    let mod: Module;
+    try {
+      mod = await moduleLoad;
+    } catch (err) {
+      moduleLoad = undefined;
+      throw err;
+    }
+    const component = await mod.loadPanel!();
+    if (disposed) throw Error('workbench package disposed');
+    const resolvedIcon = mod.panelIcon ?? icon;
+    return { ...manifestBase(stub), icon: resolvedIcon, panels: [{ ...panel, icon: resolvedIcon, component }] };
+  });
+  if (pack.workspace) bindHubPlugin(plugin);
+  return {
+    plugin,
+    digest,
+    dispose() {
+      disposed = true;
+      removeStyles?.();
+      removeStyles = undefined;
+      for (const label of labels) label.dispose();
+      labels.length = 0;
+    },
+  };
+}
+
+export async function workbenchPackage(
+  pack: LocalPackage,
+  importModule: (url: string) => Promise<Module> = (url) => import(/* @vite-ignore */ url),
+) {
   const { id, digest, workbench } = pack;
   if (!workbench) throw Error('missing workbench entry');
-  await load(workbench.imports);
+  if (workbench.panel) return () => workbenchPanelPackage(pack, importModule);
+  const upfront = workbench.mode === 'lazy' ? (workbench.manifestImports ?? workbench.imports) : workbench.imports;
+  await load(upfront);
   const url = localModulePath(id, digest, 'ui');
-  const mod: Module = await import(/* @vite-ignore */ url);
+  const mod: Module = await importModule(url);
   const resident = workbench.mode === 'resident' || workbench.mode === 'settings';
   let plugin: PluginDef | undefined;
   if (resident) {
     if (typeof mod.install !== 'function') throw Error('missing resident installer');
-  } else if (workbench.panel) {
-    const icon = mod.panelIcon;
-    const title = (id + '.title') as MessageKey;
-    const { loadPanel } = mod;
-    if (!icon || typeof loadPanel !== 'function') throw Error('invalid plugin panel');
-    const panel = { id, title, command: 'view.panel.' + id, icon, editorExtensions: workbench.editorExtensions };
-    const stub: LazyPluginStub = {
-      id,
-      title,
-      description: (id + '.description') as MessageKey,
-      icon,
-      enableSetting: pack.toggle,
-      panels: [panel],
-    };
-    plugin = lazyPlugin(stub, async () => ({ ...manifestBase(stub), panels: [{ ...panel, component: await loadPanel() }] }));
   } else if (workbench.mode === 'lazy') {
     if (mod.manifest?.id !== id || typeof mod.loadPlugin !== 'function') throw Error('invalid lazy entry');
-    plugin = lazyPlugin({ ...mod.manifest }, mod.loadPlugin);
+    const loadPlugin = mod.loadPlugin;
+    plugin = lazyPlugin({ ...mod.manifest }, async () => {
+      await load(workbench.imports);
+      return loadPlugin();
+    });
   } else {
     if (mod.plugin?.id !== id) throw Error('workbench identity mismatch');
     // Reinstallation may use the browser's cached ES module. Give each
@@ -86,15 +166,7 @@ export async function workbenchPackage(pack: LocalPackage) {
       for (const label of labels) label.dispose();
     };
     try {
-      if (mod.stylesheet) {
-        const css = mod.stylesheet;
-        removeStyles = followWindows((target) => {
-          const style = target.document.createElement('style');
-          style.textContent = css;
-          target.document.head.append(style);
-          return () => style.remove();
-        });
-      }
+      if (mod.stylesheet) removeStyles = attachStylesheet(mod.stylesheet);
       if (resident) detach = mountResidents(mod.install!);
       return { plugin, digest, dispose };
     } catch (err) {

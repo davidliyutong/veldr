@@ -1,10 +1,29 @@
-import { uiResolve, uiRuntime } from '@workspace/ui/vite';
+import { sharedVendorAliases, uiResolve, uiRuntime } from '@workspace/ui/vite';
 import { clientBoundaries } from '../scripts/client-boundaries.mts';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { katexWoff2, monacoWithoutMaps } from '@workspace/terminal/vite';
+import { katexWoff2, monacoWithoutMaps, preloadWasm } from '@workspace/terminal/vite';
 import { fillIndexHtml, webManifest } from './src/app/manifest.ts';
+
+// The mobile build loads only the active locale chunk dynamically
+// (src/i18n/renderer.ts), while Vitest keeps the synchronous entry.
+function dynamicLocale(): Plugin {
+  const path = (name: string) => fileURLToPath(new URL('./src/i18n/' + name, import.meta.url)).replaceAll('\\', '/');
+  const entry = path('index.ts');
+  const renderer = path('renderer.ts');
+  return {
+    name: 'dynamic-locale',
+    enforce: 'pre',
+    async resolveId(source, importer, options) {
+      if (process.env.VITEST) return null;
+      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+      if (resolved?.id.replaceAll('\\', '/') === entry) return renderer;
+      return null;
+    },
+  };
+}
 
 /** The installed app's manifest, and index.html's name, description and
  * bar colors (src/app/manifest.ts). */
@@ -35,12 +54,14 @@ export default defineConfig({
   plugins: [
     clientBoundaries(resolve(import.meta.dirname, '..'), 'mobile'),
     uiRuntime(),
+    dynamicLocale(),
     react(),
     mobilePwaManifest(),
     katexWoff2(),
     monacoWithoutMaps(),
+    preloadWasm(),
   ],
-  resolve: uiResolve(import.meta.dirname),
+  resolve: uiResolve(import.meta.dirname, [], sharedVendorAliases()),
   server: {
     host: '127.0.0.1',
     port: 5175,

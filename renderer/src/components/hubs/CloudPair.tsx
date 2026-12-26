@@ -5,7 +5,11 @@ import type { DesktopCloudResult, PairedHubSummary } from '@workspace/desktop-co
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { safeWebUrl } from '@workspace/client-core/webUrl';
 import { cloudUrlRefusal, normalizeCloudUrl } from '@workspace/hub-contract/remote';
-import { IconButton, ListRow, NoticeBar, Spinner, StatusDot } from '@workspace/ui';
+import { StatusDot } from '@workspace/ui/Badge';
+import { IconButton } from '@workspace/ui/IconButton';
+import { ListRow } from '@workspace/ui/ListRow';
+import { NoticeBar } from '@workspace/ui/NoticeBar';
+import { Spinner } from '@workspace/ui/Spinner';
 import { useSecondTick } from '@workspace/ui/scheduler';
 import { t } from '../../i18n';
 import { codeText } from '../../lib/api';

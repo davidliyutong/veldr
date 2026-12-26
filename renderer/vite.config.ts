@@ -1,16 +1,15 @@
 import { rendererBoundaries } from '../scripts/client-boundaries.mts';
 import { hostExports, lazySdkGroups, sdkModule } from '../scripts/lib/workspace.mts';
-import { uiResolve, uiRuntime, uiTestServer } from '@workspace/ui/vite';
+import { sharedVendorAliases, uiResolve, uiRuntime, uiTestServer } from '@workspace/ui/vite';
 import { readdirSync, readFileSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import type { Plugin } from 'vite';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import babel from '@rolldown/plugin-babel';
 import { APP_NAME } from '@workspace/client-core/brand';
-import { katexWoff2, monacoWithoutMaps } from '@workspace/terminal/vite';
+import { katexWoff2, monacoWithoutMaps, preloadWasm } from '@workspace/terminal/vite';
 import { builds, pluginImports } from './builtins.build.ts';
 // The dev server serves the desktop app's windows only (make dev-desktop,
 // scripts/dev-desktop.sh): its shell answers the UI's files from it.
@@ -258,33 +257,6 @@ function transforms(optimizer = false): Plugin[] {
   ];
 }
 
-// Preloads the terminal emulator WebAssembly binary in index.html so the
-// browser fetches it in parallel with the entry script rather than waiting
-// until TerminalView mounts and evaluates the wasm URL.
-function preloadWasm(): Plugin {
-  return {
-    name: 'preload-wasm',
-    transformIndexHtml: {
-      order: 'post',
-      handler(html, ctx) {
-        if (!ctx.bundle) return html;
-        const wasm = Object.keys(ctx.bundle).find((name) => /(?:^|\/)ghostty-vt-[^/]+\.wasm$/.test(name));
-        if (!wasm) return html;
-        return {
-          html,
-          tags: [
-            {
-              tag: 'link',
-              attrs: { rel: 'preload', href: `/${wasm}`, as: 'fetch', crossorigin: '' },
-              injectTo: 'head',
-            },
-          ],
-        };
-      },
-    },
-  };
-}
-
 // The UI's build loads only the active locale chunk dynamically
 // (src/i18n/renderer.ts and src/i18n/kit.renderer.ts), while the desktop
 // shell (Node) and Vitest keep the synchronous entries.
@@ -328,10 +300,13 @@ export default defineConfig({
   resolve: uiResolve(
     import.meta.dirname,
     ['vitest', 'zod', 'uqr', 'monaco-editor', ...builds.flatMap((entry) => (entry.dependency ? [entry.dependency] : []))],
-    [...hostExports(resolve(import.meta.dirname, '..'))].map(([name, file]) => ({
-      find: new RegExp('^' + name + '$'),
-      replacement: resolve(import.meta.dirname, '..', file).replaceAll('\\', '/'),
-    })),
+    [
+      ...sharedVendorAliases(),
+      ...[...hostExports(resolve(import.meta.dirname, '..'))].map(([name, file]) => ({
+        find: new RegExp('^' + name + '$'),
+        replacement: resolve(import.meta.dirname, '..', file).replaceAll('\\', '/'),
+      })),
+    ],
   ),
   plugins: [
     uiRuntime(),
@@ -391,17 +366,12 @@ export default defineConfig({
     },
   },
   test: {
-    // The diagram tests replace the engine used by the shared views. Resolve
-    // it from its owner so the mock and the dynamic import have one identity.
-    alias: {
-      ...Object.fromEntries(
-        Array.from(hostExports(resolve(import.meta.dirname, '..'), 'test'), ([name, path]) => [
-          name,
-          resolve(import.meta.dirname, '..', path),
-        ]),
-      ),
-      mermaid: createRequire(new URL('../packages/session-views/package.json', import.meta.url)).resolve('mermaid'),
-    },
+    alias: Object.fromEntries(
+      Array.from(hostExports(resolve(import.meta.dirname, '..'), 'test'), ([name, path]) => [
+        name,
+        resolve(import.meta.dirname, '..', path),
+      ]),
+    ),
     include: ['src/**/*.test.{ts,tsx}', '../plugins/*/ui/__tests__/**/*.test.{ts,tsx}'],
     setupFiles: ['src/__tests__/setup.ts'],
     server: { deps: { inline: [...uiTestServer().deps.inline, /monaco-editor\/esm\/vs\/base\/browser\/(dom|domStylesheets)\.js$/] } },
