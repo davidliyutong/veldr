@@ -62,7 +62,7 @@ export class SharedGLSlotRenderer implements Renderer {
     readonly host: SharedWebGLHost,
     readonly hostEl: HTMLElement,
     readonly slotId: string,
-    onResize?: () => void,
+    onResize?: (entry?: ResizeObserverEntry) => void,
   ) {
     this.slotHandle = host.tracker.register(slotId, hostEl, {
       visible: true,

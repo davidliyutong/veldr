@@ -79,12 +79,25 @@ export interface PaneHoverMathHost {
   setMathOverlay(cells: Cells[] | undefined): void;
 }
 
+function cellsContains(cells: readonly Cells[], col: number, row: number): boolean {
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    if (c.y === row && col >= c.from && col < c.to) return true;
+  }
+  return false;
+}
+
+const mathKey = (x?: { cells: Cells[]; tex: string }) => (x ? `${cellsKey(x.cells)} ${x.tex}` : '');
+
 export class PaneHoverMathController {
   private hover?: PaneLink;
+  private lastHoverCell?: { col: number; row: number };
   private math?: ShownMath;
   private mathWant?: { cells: Cells[]; tex: string; display: boolean };
   private mathTimer?: number;
+  private mathLeaveTimer?: number;
   private mathFrom?: { x: number; y: number };
+  private lastMathCell?: { col: number; row: number };
   private lastPointer?: { x: number; y: number; popover?: boolean };
 
   constructor(private readonly h: PaneHoverMathHost) {}
@@ -99,6 +112,7 @@ export class PaneHoverMathController {
 
   onModifier = (ev: KeyboardEvent) => {
     if (ev.key !== 'Meta' && ev.key !== 'Control') return;
+    this.lastHoverCell = undefined;
     const p = this.lastPointer;
     if (!p) return;
     const at = { clientX: p.x, clientY: p.y, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey };
@@ -106,11 +120,26 @@ export class PaneHoverMathController {
     if (!p.popover) this.updateMath(at);
   };
 
-  /** Underlines the link under the pointer while Cmd/Ctrl is held. */
-  updateHover(ev: { clientX: number; clientY: number; metaKey: boolean; ctrlKey: boolean; target?: EventTarget | null }) {
+  /** Underlines the link under the pointer while Cmd/Ctrl is held. Skips
+   * getBoundingClientRect() completely unless Cmd/Ctrl is pressed. */
+  updateHover(
+    ev: { clientX: number; clientY: number; metaKey: boolean; ctrlKey: boolean; target?: EventTarget | null },
+    cachedCell?: { col: number; row: number; px: number; py: number },
+  ) {
     this.lastPointer = { x: ev.clientX, y: ev.clientY, popover: overPopover(ev.target) };
-    const c = this.h.cellAt(ev.clientX, ev.clientY);
-    const next = ev.metaKey || ev.ctrlKey ? this.linkAt(c.col, c.row) : undefined;
+    if (!ev.metaKey && !ev.ctrlKey) {
+      this.lastHoverCell = undefined;
+      if (!this.hover) return;
+      this.hover = undefined;
+      this.h.host.style.cursor = '';
+      this.h.o.setTitle('', undefined);
+      this.h.setHoverOverlay(undefined);
+      return;
+    }
+    const c = cachedCell ?? this.h.cellAt(ev.clientX, ev.clientY);
+    if (this.lastHoverCell && this.lastHoverCell.col === c.col && this.lastHoverCell.row === c.row) return;
+    this.lastHoverCell = { col: c.col, row: c.row };
+    const next = this.linkAt(c.col, c.row);
     if (cellsKey(next?.cells) === cellsKey(this.hover?.cells)) return;
     this.hover = next;
     this.h.host.style.cursor = next ? 'pointer' : '';
@@ -119,52 +148,127 @@ export class PaneHoverMathController {
   }
 
   /** Shows the formula under the pointer, rendered, once the pointer rests
-   * on it; not while Cmd/Ctrl shows links. Over the popover the formula
-   * stays; moving off it hides it after MATH_LEAVE_MS. */
-  updateMath(ev: { clientX: number; clientY: number; metaKey?: boolean; ctrlKey?: boolean; target?: EventTarget | null }) {
+   * on it; not while Cmd/Ctrl shows links. Defers the multi-row mathAt() scan
+   * into the MATH_SHOW_MS stillness timer so mouse sweeps stay O(1). */
+  updateMath(
+    ev: { clientX: number; clientY: number; metaKey?: boolean; ctrlKey?: boolean; target?: EventTarget | null },
+    cachedCell?: { col: number; row: number; px: number; py: number },
+  ) {
     if (!this.h.o.onMath) return;
+    const win = windowOf(this.h.host);
     const from = this.mathFrom;
     this.mathFrom = { x: ev.clientX, y: ev.clientY };
     if (overPopover(ev.target)) {
-      windowOf(this.h.host).clearTimeout(this.mathTimer);
+      this.clearMathTimers();
       this.mathWant = this.math;
       return;
     }
     // On the way to the popover the pointer crosses rows of other formulas:
     // the one shown stays, as long as the pointer keeps heading for it.
     if (this.math && from && this.towardPopover(from, ev.clientX, ev.clientY)) {
-      windowOf(this.h.host).clearTimeout(this.mathTimer);
+      this.clearMathTimers();
       this.mathWant = this.math;
-      this.mathTimer = windowOf(this.h.host).setTimeout(() => this.hideMath(), MATH_APPROACH_MS);
+      this.mathLeaveTimer = win.setTimeout(() => this.hideMath(), MATH_APPROACH_MS);
       return;
     }
+    if (ev.metaKey || ev.ctrlKey || !this.h.o.mathHover()) {
+      this.lastMathCell = undefined;
+      win.clearTimeout(this.mathTimer);
+      this.mathTimer = undefined;
+      this.leaveMath();
+      return;
+    }
+    // When a formula is already shown, track cell transitions cheaply so staying
+    // inside the shown formula needs zero scans and moving off starts one leave
+    // deadline while probing the destination only once the pointer settles.
+    if (this.math) {
+      const c = cachedCell ?? this.h.cellAt(ev.clientX, ev.clientY);
+      if (this.lastMathCell && this.lastMathCell.col === c.col && this.lastMathCell.row === c.row) return;
+      this.lastMathCell = { col: c.col, row: c.row };
+      if (cellsContains(this.math.cells, c.col, c.row)) {
+        this.clearMathTimers();
+        this.mathWant = this.math;
+        return;
+      }
+      this.mathWant = undefined;
+      if (this.mathLeaveTimer === undefined) {
+        this.mathLeaveTimer = win.setTimeout(() => {
+          this.mathLeaveTimer = undefined;
+          this.setMath(undefined);
+        }, MATH_LEAVE_MS);
+      }
+      win.clearTimeout(this.mathTimer);
+      const { clientX, clientY } = ev;
+      this.mathTimer = win.setTimeout(() => {
+        this.mathTimer = undefined;
+        this.probeMathAt(clientX, clientY);
+      }, MATH_SHOW_MS);
+      return;
+    }
+    // No formula shown yet: avoid getBoundingClientRect() and mathAt() while the
+    // pointer is moving; run a single probe once it rests for MATH_SHOW_MS.
+    if (cachedCell) {
+      if (this.lastMathCell && this.lastMathCell.col === cachedCell.col && this.lastMathCell.row === cachedCell.row) return;
+      this.lastMathCell = { col: cachedCell.col, row: cachedCell.row };
+    } else {
+      this.lastMathCell = undefined;
+    }
+    this.mathWant = undefined;
+    win.clearTimeout(this.mathTimer);
+    const { clientX, clientY } = ev;
+    this.mathTimer = win.setTimeout(() => {
+      this.mathTimer = undefined;
+      this.probeMathAt(clientX, clientY);
+    }, MATH_SHOW_MS);
+  }
+
+  private probeMathAt(clientX: number, clientY: number) {
+    if (this.h.isDisposed() || !this.h.o.onMath || !this.h.o.mathHover()) return;
     const frame = this.h.getFrame();
-    const c = this.h.cellAt(ev.clientX, ev.clientY);
-    const want = !ev.metaKey && !ev.ctrlKey && this.h.o.mathHover() && c.row >= 0 && c.row < frame.rows;
-    const found = want ? mathAt(c.col, c.row, 0, frame.rows, (y) => rowCols(frame.lines[y])) : undefined;
+    const c = this.h.cellAt(clientX, clientY);
+    this.lastMathCell = { col: c.col, row: c.row };
+    if (c.row < 0 || c.row >= frame.rows) return this.leaveMath();
+    const found = mathAt(c.col, c.row, 0, frame.rows, (y) => rowCols(frame.lines[y]));
     const next = found && { cells: found.cells, tex: found.tex, display: found.display };
-    const key = (x?: { cells: Cells[]; tex: string }) => (x ? `${cellsKey(x.cells)} ${x.tex}` : '');
-    if (key(next) === key(this.mathWant)) return;
+    if (mathKey(next) === mathKey(this.mathWant)) return;
     if (!next) return this.leaveMath();
     this.mathWant = next;
-    windowOf(this.h.host).clearTimeout(this.mathTimer);
-    if (key(next) === key(this.math)) return;
-    this.mathTimer = windowOf(this.h.host).setTimeout(() => void this.showMath(next), this.math ? 0 : MATH_SHOW_MS);
+    const win = windowOf(this.h.host);
+    win.clearTimeout(this.mathLeaveTimer);
+    this.mathLeaveTimer = undefined;
+    if (mathKey(next) === mathKey(this.math)) return;
+    void this.showMath(next);
   }
 
   /** Typing, clicking and scrolling move on from a formula. */
   hideMath() {
-    windowOf(this.h.host).clearTimeout(this.mathTimer);
+    this.clearMathTimers();
     this.mathWant = undefined;
+    this.lastMathCell = undefined;
     this.setMath(undefined);
   }
 
   onMouseLeave = (ev: MouseEvent) => {
-    if (!overPopover(ev.relatedTarget)) this.leaveMath();
+    this.lastHoverCell = undefined;
+    this.lastMathCell = undefined;
+    if (!overPopover(ev.relatedTarget)) {
+      const win = windowOf(this.h.host);
+      win.clearTimeout(this.mathTimer);
+      this.mathTimer = undefined;
+      this.leaveMath();
+    }
   };
 
   dispose() {
-    windowOf(this.h.host).clearTimeout(this.mathTimer);
+    this.clearMathTimers();
+  }
+
+  private clearMathTimers() {
+    const win = windowOf(this.h.host);
+    win.clearTimeout(this.mathTimer);
+    this.mathTimer = undefined;
+    win.clearTimeout(this.mathLeaveTimer);
+    this.mathLeaveTimer = undefined;
   }
 
   private towardPopover(from: { x: number; y: number }, x: number, y: number): boolean {
@@ -200,8 +304,12 @@ export class PaneHoverMathController {
 
   private leaveMath() {
     this.mathWant = undefined;
-    windowOf(this.h.host).clearTimeout(this.mathTimer);
-    if (this.math) this.mathTimer = windowOf(this.h.host).setTimeout(() => this.setMath(undefined), MATH_LEAVE_MS);
+    if (this.math && this.mathLeaveTimer === undefined) {
+      this.mathLeaveTimer = windowOf(this.h.host).setTimeout(() => {
+        this.mathLeaveTimer = undefined;
+        this.setMath(undefined);
+      }, MATH_LEAVE_MS);
+    }
   }
 
   private async showMath(want: { cells: Cells[]; tex: string; display: boolean }) {

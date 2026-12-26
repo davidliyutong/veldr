@@ -34,7 +34,8 @@ export interface PanePointerHost {
 
 export class PanePointerController {
   private wheelAccum = 0;
-  private drag?: { kind: 'mouse'; button: number } | { kind: 'select'; x: number; y: number };
+  private drag?: { kind: 'mouse'; button: number; lastCol?: number; lastRow?: number } | { kind: 'select'; x: number; y: number };
+  private lastMoveCell?: { col: number; row: number };
   private autoTimer?: number;
 
   constructor(private readonly h: PanePointerHost) {}
@@ -44,7 +45,7 @@ export class PanePointerController {
     host.addEventListener('mousedown', this.onMouseDown, { signal });
     host.addEventListener('wheel', this.onWheel, { passive: false, signal });
     host.addEventListener('contextmenu', this.onContextMenu, { signal });
-    host.addEventListener('mouseleave', this.h.hoverMath.onMouseLeave, { signal });
+    host.addEventListener('mouseleave', this.onHostLeave, { signal });
     host.addEventListener('mousemove', this.onHostMove, { signal });
     windowOf(this.h.host).addEventListener('mousemove', this.onMouseMove, { signal });
     windowOf(this.h.host).addEventListener('mouseup', this.onMouseUp, { signal });
@@ -99,7 +100,7 @@ export class PanePointerController {
     if (this.mouseToProgram(ev)) {
       term.clearSelection();
       const button = mouseButton(ev.button);
-      this.drag = { kind: 'mouse', button };
+      this.drag = { kind: 'mouse', button, lastCol: c.col, lastRow: c.row };
       userInput();
       this.h.send(term.encodeMouse({ action: 'press', button, mods: modsOf(ev), x: c.px, y: c.py }), false);
       return;
@@ -117,7 +118,12 @@ export class PanePointerController {
     if (!d || !term) return;
     const c = this.cellAt(ev.clientX, ev.clientY);
     if (d.kind === 'mouse') {
-      this.h.send(term.encodeMouse({ action: 'motion', button: d.button, mods: modsOf(ev), x: c.px, y: c.py, held: true }), false);
+      const sameCell = d.lastCol === c.col && d.lastRow === c.row;
+      d.lastCol = c.col;
+      d.lastRow = c.row;
+      if (!sameCell || term.mode(1016)) {
+        this.h.send(term.encodeMouse({ action: 'motion', button: d.button, mods: modsOf(ev), x: c.px, y: c.py, held: true }), false);
+      }
       return;
     }
     if (!(ev.buttons & 1)) return this.onMouseUp(ev);
@@ -171,17 +177,32 @@ export class PanePointerController {
     if (this.h.o.copyOnSelect()) this.h.copySelection();
   };
 
+  private onHostLeave = (ev: MouseEvent) => {
+    this.lastMoveCell = undefined;
+    this.h.hoverMath.onMouseLeave(ev);
+  };
+
   /** Moves over the terminal without a button: programs tracking every
    * motion get it; links and formulas follow the pointer. */
   private onHostMove = (ev: MouseEvent) => {
     if (this.drag || overOverlay(ev.target)) return;
+    const term = this.h.getTerm();
+    const sendMouse = !!(term && this.mouseToProgram(ev) && term.mode(1003));
+    const needCell = ev.metaKey || ev.ctrlKey || sendMouse;
+    if (needCell) {
+      const cell = this.cellAt(ev.clientX, ev.clientY);
+      const sameCell = !!this.lastMoveCell && this.lastMoveCell.col === cell.col && this.lastMoveCell.row === cell.row;
+      this.lastMoveCell = { col: cell.col, row: cell.row };
+      this.h.hoverMath.updateHover(ev, cell);
+      this.h.hoverMath.updateMath(ev, cell);
+      if (sendMouse && (!sameCell || term.mode(1016))) {
+        this.h.send(term.encodeMouse({ action: 'motion', button: 0, mods: modsOf(ev), x: cell.px, y: cell.py }), false);
+      }
+      return;
+    }
+    this.lastMoveCell = undefined;
     this.h.hoverMath.updateHover(ev);
     this.h.hoverMath.updateMath(ev);
-    const term = this.h.getTerm();
-    if (term && this.mouseToProgram(ev) && term.mode(1003)) {
-      const c = this.cellAt(ev.clientX, ev.clientY);
-      this.h.send(term.encodeMouse({ action: 'motion', button: 0, mods: modsOf(ev), x: c.px, y: c.py }), false);
-    }
   };
 
   private onWheel = (ev: WheelEvent) => {

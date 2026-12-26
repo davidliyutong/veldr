@@ -58,6 +58,17 @@ export const SEND_QUEUE_MAX = 64 * 1024;
 // After a pane resizes (or recovers from a collapsed width), re-verify once
 // that the remote terminal core received and applied the settled size.
 export const RESIZE_SETTLE_MS = 120;
+// Trailing debounce for PTY resize RPCs during active layout drags or rapid
+// consecutive resize bursts (prevents termcore from serializing full Snapshots
+// on every intermediate column/row step).
+export const RESIZE_DEBOUNCE_MS = 80;
+export const RESIZE_BURST_MS = 100;
+// Low-frequency, bounded drain budget for kept-alive hidden terminals so
+// background output floods never starve visible 60fps panes (ack credit is
+// deferred until bytes are actually drained, applying natural backpressure).
+export const HIDDEN_DRAIN_INTERVAL_MS = 150;
+export const HIDDEN_DRAIN_BUDGET_MS = 3;
+export const HIDDEN_DRAIN_MAX_BYTES = 16 * 1024;
 
 /** Where a terminal's stream comes from: the hub's terminal protocol
  * (@workspace/terminal/connection), or a PTY of the hub host (plugins/machines/ui/AuthDialog.tsx). */

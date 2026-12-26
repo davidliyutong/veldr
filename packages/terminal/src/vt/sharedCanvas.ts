@@ -142,8 +142,12 @@ export class SharedWebGLHost {
           this.observedDeviceH = 0;
         }
         if (this.ensureCanvasSize()) {
-          this.needsComposite = true;
-          if (!this.inBatch) this.composite();
+          if (!this.inBatch) {
+            this.needsComposite = false;
+            this.composite();
+          } else {
+            this.needsComposite = true;
+          }
         }
       });
       try {
@@ -157,10 +161,22 @@ export class SharedWebGLHost {
 
     this.offFrame = this.tracker.onFrame((changed) => {
       if (this.disposed) return;
+      if (this.inBatch) {
+        if (changed) this.needsComposite = true;
+        return;
+      }
       const resized = this.ensureCanvasSize();
-      if (changed || resized) {
-        this.needsComposite = true;
-        if (!this.inBatch) this.composite();
+      if (changed || resized || this.needsComposite) {
+        if (this.pendingDraws.size === 0) {
+          this.needsComposite = false;
+          if (this.raf !== undefined) {
+            this.cancelRaf(this.raf);
+            this.raf = undefined;
+          }
+          this.composite();
+        } else {
+          this.needsComposite = true;
+        }
       }
     });
   }
@@ -230,7 +246,7 @@ export class SharedWebGLHost {
   }
 
   /** Creates a terminal slot renderer backed by this shared host. */
-  createSlot(hostEl: HTMLElement, opts?: { onResize?: () => void }): SharedGLSlotRenderer {
+  createSlot(hostEl: HTMLElement, opts?: { onResize?: (entry?: ResizeObserverEntry) => void }): SharedGLSlotRenderer {
     const slot = new SharedGLSlotRenderer(this, hostEl, `term-${nextSlotId++}`, opts?.onResize);
     this.slots.add(slot);
     return slot;
@@ -238,8 +254,7 @@ export class SharedWebGLHost {
 
   removeSlot(slot: SharedGLSlotRenderer) {
     if (!this.slots.delete(slot)) return;
-    this.needsComposite = true;
-    if (!this.inBatch && !this.disposed) this.composite();
+    this.markComposite();
   }
 
   /** Ensures shared canvas pixel dimensions match exact physical backing-store
@@ -341,15 +356,25 @@ export class SharedWebGLHost {
     return () => this.pendingDraws.delete(cb);
   }
 
-  /** Marks that the shared canvas needs compositing (runs immediately outside a batch). */
+  /** Marks that the shared canvas needs compositing on the shared rAF loop. */
   markComposite() {
+    if (this.disposed) return;
     this.needsComposite = true;
-    if (!this.inBatch && !this.disposed) this.composite();
+    if (!this.inBatch && this.raf === undefined) {
+      this.raf = this.scheduleRaf(() => {
+        this.raf = undefined;
+        this.flushFrame();
+      });
+    }
   }
 
   /** Runs one coordinated animation frame: sync slots -> draw dirty FBOs -> composite once. */
   flushFrame() {
     if (this.disposed) return;
+    if (this.raf !== undefined) {
+      this.cancelRaf(this.raf);
+      this.raf = undefined;
+    }
     this.inBatch = true;
     try {
       const moved = this.tracker.syncNow();
@@ -369,10 +394,11 @@ export class SharedWebGLHost {
     }
   }
 
-  /** Composites all visible terminal FBOs onto the shared canvas (1 quad per slot). */
+  /** Composites all visible terminal FBOs onto the shared canvas (1 quad per slot).
+   * Callers size the canvas via ensureCanvasSize() before any DOM writes so
+   * compositing after batched draws never triggers a forced synchronous layout. */
   composite() {
     if (this.disposed || this.contextLost) return;
-    this.ensureCanvasSize();
     const canvasW = this.canvas.width;
     const canvasH = this.canvas.height;
     if (canvasW <= 0 || canvasH <= 0) return;
@@ -454,6 +480,8 @@ export class SharedWebGLHost {
       return;
     }
     this.stats.contextRestores++;
+    // Size the canvas before restoreAfterContextLoss() runs any DOM writes.
+    this.ensureCanvasSize();
     // Rebuild shared glyph atlas and trigger full FBO recreation + redraw on every visible slot.
     this.atlas.reset();
     this.inBatch = true;
@@ -521,7 +549,10 @@ export function getSharedWebGLHost(doc: Document = mainWindow()?.document): Shar
 }
 
 /** Creates a SharedGLSlotRenderer on `hostEl`'s window; null when WebGL2 is unavailable. */
-export function createSharedRenderer(hostEl: HTMLElement, opts?: { onResize?: () => void }): SharedGLSlotRenderer | null {
+export function createSharedRenderer(
+  hostEl: HTMLElement,
+  opts?: { onResize?: (entry?: ResizeObserverEntry) => void },
+): SharedGLSlotRenderer | null {
   const doc = hostEl.ownerDocument ?? (typeof mainWindow()?.document !== 'undefined' ? mainWindow()?.document : undefined);
   if (!doc) return null;
   const host = getSharedWebGLHost(doc);

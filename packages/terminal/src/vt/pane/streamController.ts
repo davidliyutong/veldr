@@ -6,6 +6,7 @@ import { displayColors, type Appearance } from '../appearance';
 import { clientScope, clientScopeSignal } from '@workspace/client-core/clientScope';
 import { retryDelay } from '@workspace/client-core/retry';
 import { onPrelude, preludeOf, type Prelude } from '../../preludes';
+import type { SyncKind } from '@workspace/hub-contract/terminal';
 import type { Display } from '../../connection';
 import { CORE_ENDED, TermError } from '../../protocol';
 import type { Metrics } from '../atlas';
@@ -20,6 +21,9 @@ import {
   ATTACH_RETRIES,
   ATTACH_RETRY_MAX_MS,
   ATTACH_RETRY_MIN_MS,
+  HIDDEN_DRAIN_BUDGET_MS,
+  HIDDEN_DRAIN_INTERVAL_MS,
+  HIDDEN_DRAIN_MAX_BYTES,
   PAINT_BULK,
   PAINT_MAX_MS,
   PAINT_ONE_CREDIT,
@@ -68,6 +72,65 @@ type Attachment =
   | StreamOwner
   | { kind: 'ended'; program?: Program; coreEnded: boolean };
 
+type QueuedStreamEvent = { kind: 'output'; data: Uint8Array; syncKind?: SyncKind } | { kind: 'resized'; cols: number; rows: number };
+
+// Shared round-robin hidden-pane drain scheduler: caps total CPU time and bytes
+// spent ingesting ALL hidden keptTerminals combined so background floods never
+// starve visible 60fps terminals.
+const hiddenDrainQueue = new Set<PaneStreamController>();
+let hiddenDrainTimer: number | undefined;
+
+function scheduleHiddenDrain(ctrl: PaneStreamController) {
+  hiddenDrainQueue.add(ctrl);
+  if (hiddenDrainTimer !== undefined) return;
+  hiddenDrainTimer = mainWindow().setTimeout(runHiddenDrainTick, HIDDEN_DRAIN_INTERVAL_MS);
+}
+
+function unscheduleHiddenDrain(ctrl: PaneStreamController) {
+  hiddenDrainQueue.delete(ctrl);
+  if (hiddenDrainQueue.size === 0 && hiddenDrainTimer !== undefined) {
+    mainWindow().clearTimeout(hiddenDrainTimer);
+    hiddenDrainTimer = undefined;
+  }
+}
+
+function runHiddenDrainTick() {
+  hiddenDrainTimer = undefined;
+  if (hiddenDrainQueue.size === 0) return;
+  const start = performance.now();
+  let totalBytes = 0;
+  let steps = 0;
+  const touched = new Set<PaneStreamController>();
+  const ring = [...hiddenDrainQueue];
+  let idx = 0;
+  while (ring.length > 0) {
+    if (steps > 0 && (totalBytes >= HIDDEN_DRAIN_MAX_BYTES || performance.now() - start >= HIDDEN_DRAIN_BUDGET_MS)) {
+      break;
+    }
+    if (idx >= ring.length) idx = 0;
+    const ctrl = ring[idx];
+    if (!hiddenDrainQueue.has(ctrl)) {
+      ring.splice(idx, 1);
+      continue;
+    }
+    const remaining = Math.max(1, HIDDEN_DRAIN_MAX_BYTES - totalBytes);
+    const bytes = ctrl.drainHiddenStep(remaining);
+    touched.add(ctrl);
+    totalBytes += bytes;
+    steps++;
+    if (!ctrl.hasHiddenPending()) {
+      hiddenDrainQueue.delete(ctrl);
+      ring.splice(idx, 1);
+    } else {
+      idx++;
+    }
+  }
+  for (const ctrl of touched) ctrl.flushHiddenAck();
+  if (hiddenDrainQueue.size > 0 && hiddenDrainTimer === undefined) {
+    hiddenDrainTimer = mainWindow().setTimeout(runHiddenDrainTick, HIDDEN_DRAIN_INTERVAL_MS);
+  }
+}
+
 // @state terminal-pane-stream | Client visit and mounted terminal | Stream closure, core exit or unmount | Reconnect or await a different program | Detach the viewer and drop pending input | Terminal pane
 // @state-input client-scope | A change of hub ends the old attachment even when stream IDs repeat
 // @state-input terminal-prelude | A different history snapshot requires a new emulator
@@ -84,6 +147,10 @@ export class PaneStreamController {
   private replica?: TerminalReplica;
   // Only unsequenced hc streams need to infer the end of their initial paint.
   private rawPaint?: 'viewed' | { bytes: number; timer?: number; end: number; limit: number };
+  // Bounded-budget FIFO queue for hidden kept-alive panes (ack is deferred until drained).
+  private hiddenQueue: QueuedStreamEvent[] = [];
+  private hiddenHead = 0;
+  private deliverQueued?: (ev: QueuedStreamEvent, deferAck: boolean, suppressSchedule: boolean) => boolean;
 
   get painting() {
     return this.replica ? !this.replica.ready : this.phase.kind === 'attaching' || typeof this.rawPaint === 'object';
@@ -209,6 +276,7 @@ export class PaneStreamController {
     const resume = !bufferInput && prelude === this.preludeShown ? this.replica?.cursor : undefined;
     const keepInput = bufferInput && !this.replica;
     this.noteScroll();
+    this.clearHiddenQueue();
     this.replica?.dispose();
     this.replica = undefined;
     let owner: StreamOwner | undefined = {
@@ -268,12 +336,39 @@ export class PaneStreamController {
     };
     const broken = (e: unknown) => {
       if (!active()) return;
+      this.clearHiddenQueue();
       this.replica?.dispose();
       this.replica = undefined;
       const stream = this.stream;
       this.retry(failures, e);
       if (stream !== undefined) link.detach(stream);
     };
+    const deliverEvent = (ev: QueuedStreamEvent, deferAck: boolean, suppressSchedule: boolean): boolean => {
+      if (!active()) return false;
+      if (ev.kind === 'resized') {
+        if (this.replica) {
+          broken(new Error('terminal: unsequenced resize'));
+          return false;
+        }
+        legacy().resize(ev.cols, ev.rows);
+        if (!this.h.isHidden() && !suppressSchedule) this.h.schedule();
+        return true;
+      }
+      try {
+        if (ev.syncKind !== undefined && this.replica) {
+          this.replica.accept(ev.syncKind, ev.data);
+          announce();
+        } else if (!this.replica && ev.syncKind === undefined) {
+          legacy().write(ev.data);
+        } else throw new Error('terminal: inconsistent stream format');
+        if (active()) this.output(ev.data.length, deferAck, suppressSchedule);
+        return active();
+      } catch (e) {
+        broken(e);
+        return false;
+      }
+    };
+    this.deliverQueued = deliverEvent;
     // A pane that does not size its terminal attaches without a size, which
     // both terminal cores take as a viewer that leaves the size as it is
     // (docs/features/22-terminal-protocol.md), and tells nothing of its
@@ -332,30 +427,32 @@ export class PaneStreamController {
           },
           output: (data, kind) => {
             if (!active()) return;
-            try {
-              if (kind !== undefined && this.replica) {
-                this.replica.accept(kind, data);
-                announce();
-              } else if (!this.replica && kind === undefined) {
-                legacy().write(data);
-              } else throw new Error('terminal: inconsistent stream format');
-              if (active()) this.output(data.length);
-            } catch (e) {
-              broken(e);
+            if (this.h.isHidden() || this.hasHiddenPending()) {
+              this.enqueueHidden({ kind: 'output', data, syncKind: kind });
+              return;
             }
+            deliverEvent({ kind: 'output', data, syncKind: kind }, false, false);
           },
           resized: (cols, rows) => {
             if (!active()) return;
-            if (this.replica) return broken(new Error('terminal: unsequenced resize'));
-            legacy().resize(cols, rows);
-            if (!this.h.isHidden()) this.h.schedule();
+            if (this.h.isHidden() || this.hasHiddenPending()) {
+              this.enqueueHidden({ kind: 'resized', cols, rows });
+              return;
+            }
+            deliverEvent({ kind: 'resized', cols, rows }, false, false);
           },
           closed: (reason, exitCode) => {
             // The link can close and reuse the number before attach resolves,
             // even after disposal. No stream is left for that reply to detach.
             const current = active();
+            if (current && !this.inactive && this.hasHiddenPending()) {
+              // Flush remaining queued output before closing so final exit text
+              // and replica cursor position are preserved.
+              this.flushHiddenQueue(true);
+            }
+            this.clearHiddenQueue();
             owner = undefined;
-            if (!current) return;
+            if (!current || this.phase.kind === 'idle' || this.phase.kind === 'backoff' || this.phase.kind === 'exhausted') return;
             if (reason !== 'disconnected' || !this.replica?.cursor) {
               this.replica?.dispose();
               this.replica = undefined;
@@ -435,14 +532,100 @@ export class PaneStreamController {
     this.transition({ kind: 'backoff', timer });
   }
 
-  private output(bytes: number) {
+  private output(bytes: number, deferAck = false, suppressSchedule = false) {
     const phase = this.phase;
     if (phase.kind !== 'attached' && phase.kind !== 'attaching') return;
     phase.unacked += bytes;
-    if (!this.painting && !this.h.isHidden()) return this.h.schedule();
-    // History needs credit to finish painting. Hidden panes never draw.
-    this.ack();
+    if (!this.painting && !this.h.isHidden()) {
+      if (!suppressSchedule) this.h.schedule();
+      return;
+    }
+    // History needs credit to finish painting; hidden panes ack only after
+    // draining their bounded slice (never synchronously in onmessage).
+    if (!deferAck) this.ack();
     if (!this.replica) this.awaitRawPaint(bytes);
+  }
+
+  /** True when hidden-pane output or resize events are still queued. */
+  hasHiddenPending(): boolean {
+    return this.hiddenHead < this.hiddenQueue.length;
+  }
+
+  private enqueueHidden(ev: QueuedStreamEvent) {
+    if (ev.kind === 'output' && ev.data.buffer.byteLength > ev.data.byteLength + 1024) {
+      ev.data = ev.data.slice();
+    }
+    this.hiddenQueue.push(ev);
+    scheduleHiddenDrain(this);
+  }
+
+  private clearHiddenQueue() {
+    this.hiddenQueue.length = 0;
+    this.hiddenHead = 0;
+    this.deliverQueued = undefined;
+    unscheduleHiddenDrain(this);
+  }
+
+  /** Drains one queued chunk (slicing oversized raw chunks to `maxBytes`)
+   * during a low-frequency hidden drain tick. Returns bytes drained. */
+  drainHiddenStep(maxBytes: number): number {
+    if (!this.hasHiddenPending() || !this.deliverQueued || this.inactive) {
+      this.clearHiddenQueue();
+      return 0;
+    }
+    const ev = this.hiddenQueue[this.hiddenHead];
+    let toDeliver: QueuedStreamEvent;
+    let drainedBytes = 0;
+    if (ev.kind === 'output' && ev.syncKind === undefined && ev.data.length > maxBytes) {
+      const slice = ev.data.subarray(0, maxBytes);
+      ev.data = ev.data.subarray(maxBytes);
+      toDeliver = { kind: 'output', data: slice };
+      drainedBytes = slice.length;
+    } else {
+      this.hiddenHead++;
+      if (this.hiddenHead === this.hiddenQueue.length) {
+        this.hiddenQueue.length = 0;
+        this.hiddenHead = 0;
+      } else if (this.hiddenHead >= 64 && this.hiddenHead * 2 >= this.hiddenQueue.length) {
+        this.hiddenQueue = this.hiddenQueue.slice(this.hiddenHead);
+        this.hiddenHead = 0;
+      }
+      toDeliver = ev;
+      drainedBytes = ev.kind === 'output' ? ev.data.length : 0;
+    }
+    if (!this.deliverQueued(toDeliver, true, true)) return drainedBytes;
+    return drainedBytes;
+  }
+
+  /** Sends batched credit ack for bytes drained during a hidden tick. */
+  flushHiddenAck() {
+    if (!this.inactive) this.ack();
+  }
+
+  /** Flushes all queued hidden events synchronously when transitioning back to
+   * visible so tab switches immediately show fresh output with zero lost bytes. */
+  onShown() {
+    if (!this.hasHiddenPending()) return;
+    this.flushHiddenQueue(true);
+  }
+
+  private flushHiddenQueue(suppressSchedule: boolean) {
+    unscheduleHiddenDrain(this);
+    const deliver = this.deliverQueued;
+    if (!deliver) {
+      this.hiddenQueue.length = 0;
+      this.hiddenHead = 0;
+      return;
+    }
+    while (this.hiddenHead < this.hiddenQueue.length) {
+      const ev = this.hiddenQueue[this.hiddenHead++];
+      if (!deliver(ev, true, suppressSchedule)) break;
+    }
+    this.hiddenQueue.length = 0;
+    this.hiddenHead = 0;
+    // Return credit immediately when painting or hidden; when visible and live,
+    // the upcoming draw() will return credit once painted.
+    if (this.painting || this.h.isHidden()) this.ack();
   }
 
   private cancelRawPaint() {
@@ -560,6 +743,7 @@ export class PaneStreamController {
   dispose = () => {
     if (this.phase.kind === 'disposed') return;
     this.visit.removeEventListener('abort', this.dispose);
+    this.clearHiddenQueue();
     this.noteScroll();
     const stream = this.stream;
     this.transition({ kind: 'disposed' });

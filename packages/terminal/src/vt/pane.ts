@@ -297,8 +297,8 @@ export class TermPane {
     this.hidden = !shown;
     this.startBlink();
     if (shown) {
-      this.viewport.resetForShow();
-      this.setAppearance(this.viewport.appearance);
+      this.streamCtrl.onShown();
+      this.viewport.restoreOnShow();
       this.find.onShown();
       return;
     }
@@ -312,7 +312,7 @@ export class TermPane {
 
   /** What the pane holds, for the settings' Performance page. */
   get usage(): PaneUsage {
-    return { hidden: this.hidden, attached: this.streamCtrl.ready, renderer: this.renderer?.kind };
+    return { hidden: this.hidden, attached: this.streamCtrl.ready, renderer: this.hidden ? undefined : this.renderer?.kind };
   }
 
   // ---- drawing ----
@@ -352,6 +352,7 @@ export class TermPane {
       });
       return;
     }
+    if (!this.renderer) return;
     this.raf = requestAnimationFrame(() => {
       this.raf = undefined;
       this.draw();

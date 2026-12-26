@@ -21,7 +21,7 @@ export interface SlotRegistration {
   onChange(rect: SlotRect | null): void;
   /** Optional immediate callback when this slot's own ResizeObserver fires
    * (lets terminal panes update their PTY grid without waiting a frame). */
-  onResize?(): void;
+  onResize?(entry?: ResizeObserverEntry): void;
 }
 
 export interface SlotHandle {
@@ -80,7 +80,13 @@ interface SlotEntry {
   visible: boolean;
   rect: SlotRect | null;
   readonly onChange: (rect: SlotRect | null) => void;
-  readonly onResize?: () => void;
+  readonly onResize?: (entry?: ResizeObserverEntry) => void;
+  tabPanes?: Element;
+  pane?: Element;
+}
+
+interface ContainerWatch {
+  refs: number;
   ro?: ResizeObserver;
   mo?: MutationObserver;
 }
@@ -88,11 +94,15 @@ interface SlotEntry {
 /** Coordinates slot rectangle tracking for one Document / Window. */
 export class SlotTracker {
   private readonly slots = new Map<string, SlotEntry>();
+  private readonly elToSlots = new Map<Element, Set<SlotEntry>>();
+  private readonly tabPanesWatchers = new Map<Element, ContainerWatch>();
+  private readonly paneWatchers = new Map<Element, ContainerWatch>();
   private readonly frameListeners = new Set<(changed: boolean) => void>();
   private readonly resizeListeners = new Set<() => void>();
   private readonly win: (Window & typeof globalThis) | undefined;
   private readonly rootRo?: ResizeObserver;
   private readonly appMo?: MutationObserver;
+  private slotRo?: ResizeObserver;
   private raf?: number;
   private windowResizePending = false;
   private lastWinW = 0;
@@ -109,16 +119,26 @@ export class SlotTracker {
       this.win.addEventListener('resize', this.onWinResize, { passive: true });
       this.win.addEventListener('scroll', this.onScroll, { capture: true, passive: true });
     }
-    if (typeof ResizeObserver !== 'undefined' && doc.documentElement) {
-      this.rootRo = new ResizeObserver(() => this.scheduleSync());
+    const RO = this.resizeObserverCtor();
+    if (RO && doc.documentElement) {
+      this.rootRo = new RO(() => this.scheduleSync());
       this.rootRo.observe(doc.documentElement);
     }
     // Watch layout root (.app / .detached-app) style/class changes (e.g. CSS
     // variable sidebar/panel drags) without watching subtree mutations.
-    if (typeof MutationObserver !== 'undefined') {
-      this.appMo = new MutationObserver(() => this.scheduleSync());
+    const MO = this.mutationObserverCtor();
+    if (MO) {
+      this.appMo = new MO(() => this.scheduleSync());
       this.observeLayoutRoot();
     }
+  }
+
+  private resizeObserverCtor(): typeof ResizeObserver | undefined {
+    return this.win?.ResizeObserver ?? (typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined);
+  }
+
+  private mutationObserverCtor(): typeof MutationObserver | undefined {
+    return this.win?.MutationObserver ?? (typeof MutationObserver !== 'undefined' ? MutationObserver : undefined);
   }
 
   private observeLayoutRoot() {
@@ -146,9 +166,167 @@ export class SlotTracker {
     this.scheduleSync();
   };
 
-  private onScroll = () => {
-    if (this.slots.size > 0) this.scheduleSync();
+  private hasVisibleSlot(): boolean {
+    for (const entry of this.slots.values()) {
+      if (entry.visible) return true;
+    }
+    return false;
+  }
+
+  private anyVisibleSlotIn(target: Node): boolean {
+    for (const entry of this.slots.values()) {
+      if (!entry.visible) continue;
+      if (target === entry.el || target.contains(entry.el)) return true;
+    }
+    return false;
+  }
+
+  private onScroll = (ev: Event) => {
+    if (this.slots.size === 0) return;
+    const target = ev.target;
+    if (!target || target === this.doc || target === this.win) {
+      if (this.hasVisibleSlot()) this.scheduleSync();
+      return;
+    }
+    // Ignore scrolls inside unrelated containers (sidebar, chat, Monaco, git)
+    // so terminal slots never force getBoundingClientRect() during panel scrolls.
+    if (
+      typeof (target as Node).nodeType === 'number' &&
+      typeof (target as Node).contains === 'function' &&
+      this.anyVisibleSlotIn(target as Node)
+    ) {
+      this.scheduleSync();
+    }
   };
+
+  private observeSlotElement(entry: SlotEntry) {
+    const RO = this.resizeObserverCtor();
+    if (!RO) return;
+    if (!this.slotRo) {
+      this.slotRo = new RO((entries) => {
+        if (this.disposed) return;
+        let shouldSync = false;
+        if (entries && entries.length > 0) {
+          for (let i = 0; i < entries.length; i++) {
+            const re = entries[i];
+            const bucket = this.elToSlots.get(re.target);
+            if (!bucket) continue;
+            for (const slot of bucket) {
+              if (slot.visible) {
+                slot.onResize?.(re);
+                shouldSync = true;
+              } else if (slot.rect !== null) {
+                shouldSync = true;
+              }
+            }
+          }
+        } else {
+          // Synthetic test callbacks invoked without entries: notify all visible slots.
+          for (const slot of this.slots.values()) {
+            if (slot.visible) {
+              slot.onResize?.(undefined);
+              shouldSync = true;
+            }
+          }
+        }
+        if (shouldSync) this.scheduleSync();
+      });
+    }
+    let bucket = this.elToSlots.get(entry.el);
+    if (!bucket) {
+      bucket = new Set();
+      this.elToSlots.set(entry.el, bucket);
+      try {
+        this.slotRo.observe(entry.el, { box: 'device-pixel-content-box' });
+      } catch {
+        this.slotRo.observe(entry.el);
+      }
+    }
+    bucket.add(entry);
+  }
+
+  private unobserveSlotElement(entry: SlotEntry) {
+    const bucket = this.elToSlots.get(entry.el);
+    if (!bucket) return;
+    bucket.delete(entry);
+    if (bucket.size === 0) {
+      this.elToSlots.delete(entry.el);
+      this.slotRo?.unobserve?.(entry.el);
+      if (this.elToSlots.size === 0) {
+        this.slotRo?.disconnect();
+        this.slotRo = undefined;
+      }
+    }
+  }
+
+  private watchTabPanes(container: Element, observeResize: boolean) {
+    let watch = this.tabPanesWatchers.get(container);
+    if (watch) {
+      watch.refs++;
+      if (observeResize && !watch.ro) {
+        const RO = this.resizeObserverCtor();
+        if (RO) {
+          watch.ro = new RO(() => {
+            if (!this.disposed) this.scheduleSync();
+          });
+          watch.ro.observe(container);
+        }
+      }
+      return;
+    }
+    const RO = observeResize ? this.resizeObserverCtor() : undefined;
+    const MO = this.mutationObserverCtor();
+    const ro = RO
+      ? new RO(() => {
+          if (!this.disposed) this.scheduleSync();
+        })
+      : undefined;
+    ro?.observe(container);
+    const mo = MO
+      ? new MO(() => {
+          if (!this.disposed) this.scheduleSync();
+        })
+      : undefined;
+    mo?.observe(container, { attributes: true, attributeFilter: ['hidden', 'style', 'class'] });
+    this.tabPanesWatchers.set(container, { refs: 1, ro, mo });
+  }
+
+  private unwatchTabPanes(container: Element) {
+    const watch = this.tabPanesWatchers.get(container);
+    if (!watch) return;
+    watch.refs--;
+    if (watch.refs <= 0) {
+      watch.ro?.disconnect();
+      watch.mo?.disconnect();
+      this.tabPanesWatchers.delete(container);
+    }
+  }
+
+  private watchPane(pane: Element) {
+    const existing = this.paneWatchers.get(pane);
+    if (existing) {
+      existing.refs++;
+      return;
+    }
+    const MO = this.mutationObserverCtor();
+    const mo = MO
+      ? new MO(() => {
+          if (!this.disposed) this.scheduleSync();
+        })
+      : undefined;
+    mo?.observe(pane, { attributes: true, attributeFilter: ['style', 'class'] });
+    this.paneWatchers.set(pane, { refs: 1, mo });
+  }
+
+  private unwatchPane(pane: Element) {
+    const watch = this.paneWatchers.get(pane);
+    if (!watch) return;
+    watch.refs--;
+    if (watch.refs <= 0) {
+      watch.mo?.disconnect();
+      this.paneWatchers.delete(pane);
+    }
+  }
 
   /** Registers an element as a tracked slot. */
   register(id: string, el: HTMLElement, opts: SlotRegistration): SlotHandle {
@@ -166,25 +344,17 @@ export class SlotTracker {
       onResize: opts.onResize,
     };
 
-    if (typeof ResizeObserver !== 'undefined') {
-      entry.ro = new ResizeObserver(() => {
-        if (this.disposed || this.slots.get(id) !== entry) return;
-        entry.onResize?.();
-        this.scheduleSync();
-      });
-      entry.ro.observe(el);
-      const tabPanes = el.closest?.('.tab-panes');
-      if (tabPanes && tabPanes !== el) entry.ro.observe(tabPanes);
-    }
+    this.observeSlotElement(entry);
 
-    if (typeof MutationObserver !== 'undefined') {
-      entry.mo = new MutationObserver(() => {
-        if (!this.disposed) this.scheduleSync();
-      });
-      const pane = el.closest?.('.pane');
-      if (pane) entry.mo.observe(pane, { attributes: true, attributeFilter: ['style', 'class'] });
-      const tabPanes = el.closest?.('.tab-panes');
-      if (tabPanes) entry.mo.observe(tabPanes, { attributes: true, attributeFilter: ['hidden', 'style', 'class'] });
+    const pane = el.closest?.('.pane');
+    if (pane) {
+      entry.pane = pane;
+      this.watchPane(pane);
+    }
+    const tabPanes = el.closest?.('.tab-panes');
+    if (tabPanes) {
+      entry.tabPanes = tabPanes;
+      this.watchTabPanes(tabPanes, tabPanes !== el);
     }
 
     this.slots.set(id, entry);
@@ -240,8 +410,15 @@ export class SlotTracker {
   }
 
   private teardownEntry(entry: SlotEntry) {
-    entry.ro?.disconnect();
-    entry.mo?.disconnect();
+    this.unobserveSlotElement(entry);
+    if (entry.pane) {
+      this.unwatchPane(entry.pane);
+      entry.pane = undefined;
+    }
+    if (entry.tabPanes) {
+      this.unwatchTabPanes(entry.tabPanes);
+      entry.tabPanes = undefined;
+    }
   }
 
   /** Subscribes to be called once per animation frame after all slots sync. */
@@ -269,6 +446,10 @@ export class SlotTracker {
    * notifies listeners whose rects changed. Returns true if anything changed. */
   syncNow(): boolean {
     if (this.disposed) return false;
+    if (this.raf !== undefined) {
+      this.cancelRaf(this.raf);
+      this.raf = undefined;
+    }
     const dpr = this.dpr();
     const winW = this.win?.innerWidth ?? 0;
     const winH = this.win?.innerHeight ?? 0;
@@ -318,7 +499,18 @@ export class SlotTracker {
     }
     this.rootRo?.disconnect();
     this.appMo?.disconnect();
-    for (const entry of this.slots.values()) this.teardownEntry(entry);
+    this.slotRo?.disconnect();
+    this.slotRo = undefined;
+    for (const watch of this.tabPanesWatchers.values()) {
+      watch.ro?.disconnect();
+      watch.mo?.disconnect();
+    }
+    this.tabPanesWatchers.clear();
+    for (const watch of this.paneWatchers.values()) {
+      watch.mo?.disconnect();
+    }
+    this.paneWatchers.clear();
+    this.elToSlots.clear();
     this.slots.clear();
     this.frameListeners.clear();
     this.resizeListeners.clear();
