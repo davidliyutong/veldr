@@ -15,7 +15,7 @@ export function Meter({ pct, color, level, small }: { pct: number; color: string
   const fillColor = level === 'hot' ? 'var(--error)' : level === 'warn' ? 'var(--warning)' : color;
   return (
     <div className={`monitor-meter${small ? ' small' : ''}`}>
-      <i style={{ width: `${clamped}%`, background: fillColor }} />
+      <i style={{ transform: `scaleX(${clamped / 100})`, background: fillColor }} />
     </div>
   );
 }

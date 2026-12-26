@@ -14,10 +14,10 @@
   font: inherit;
   color: var(--ds-color-muted);
 }
-.markdown > :first-child {
+:not(.md-stream) > .markdown > :first-child {
   margin-top: 0;
 }
-.markdown > :last-child {
+:not(.md-stream) > .markdown > :last-child {
   margin-bottom: 0;
 }
 .markdown h1,
@@ -557,34 +557,32 @@
 .markdown.markdown-compact .md-math-display {
   padding: 2px 0;
 }
-.markdown > :first-child,
-.markdown.markdown-compact > :first-child {
+:not(.md-stream) > .markdown > :first-child,
+:not(.md-stream) > .markdown.markdown-compact > :first-child {
   margin-top: 0;
 }
-.markdown > :last-child,
-.markdown.markdown-compact > :last-child {
+:not(.md-stream) > .markdown > :last-child,
+:not(.md-stream) > .markdown.markdown-compact > :last-child {
   margin-bottom: 0;
+}
+/* Streaming renders one .markdown wrapper per top-level block. Making each
+   wrapper display: block lets standard CSS margin collapsing produce identical
+   inter-block and heading spacing to the settled single-.markdown tree without
+   expensive :has() + ~ sibling combinators. */
+.md-stream {
+  display: flow-root;
+}
+.md-stream > .markdown {
+  display: block;
 }
 .md-stream > .markdown:empty {
   display: none;
 }
-.md-stream > .markdown:not(:empty) ~ .markdown:not(:empty) {
-  margin-top: 1em;
+.md-stream > .markdown:nth-child(1 of :not(:empty)) > :first-child,
+.md-stream > .markdown.markdown-compact:nth-child(1 of :not(:empty)) > :first-child {
+  margin-top: 0;
 }
-.md-stream > .markdown.markdown-compact:not(:empty) ~ .markdown.markdown-compact:not(:empty) {
-  margin-top: 0.75em;
-}
-.md-stream > .markdown:not(:empty):has(> :last-child:is(h1, h2, h3, h4, h5, h6)) + .markdown:not(:empty) {
-  margin-top: 0.6em;
-}
-.md-stream > .markdown.markdown-compact:not(:empty):has(> :last-child:is(h1, h2, h3, h4, h5, h6)) + .markdown.markdown-compact:not(:empty) {
-  margin-top: 0.45em;
-}
-.md-stream > .markdown:not(:empty) ~ .markdown:not(:empty):has(> :first-child:is(h1, h2, h3, h4, h5, h6)) {
-  margin-top: 1.5em;
-}
-.md-stream
-  > .markdown.markdown-compact:not(:empty)
-  ~ .markdown.markdown-compact:not(:empty):has(> :first-child:is(h1, h2, h3, h4, h5, h6)) {
-  margin-top: 1.1em;
+.md-stream > .markdown:nth-last-child(1 of :not(:empty)) > :last-child,
+.md-stream > .markdown.markdown-compact:nth-last-child(1 of :not(:empty)) > :last-child {
+  margin-bottom: 0;
 }

@@ -20,6 +20,24 @@
   flex-direction: column;
   max-height: calc(100vh - 8px);
 }
+.context-menu[data-overlay][data-state='open'] {
+  animation: ui-menu-in var(--ds-motion-enter) var(--ds-motion-easing-enter);
+}
+.context-menu[data-overlay][data-state='closed'] {
+  animation: ui-menu-out var(--ds-motion-exit) var(--ds-motion-easing-exit) forwards;
+}
+@keyframes ui-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+@keyframes ui-menu-out {
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
 .context-list {
   min-height: 0;
   overflow-y: auto;

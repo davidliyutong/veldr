@@ -29,6 +29,7 @@
   overflow-y: auto;
   overflow-anchor: none;
   scrollbar-gutter: stable;
+  contain: layout style;
 }
 .conv-list {
   display: flex;

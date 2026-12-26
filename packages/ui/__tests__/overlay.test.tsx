@@ -27,7 +27,7 @@ import {
   type CloseReason,
   type OverlayLayer,
 } from '@workspace/ui/overlay';
-import { exitDuration, parseDuration, Presence, usePresence } from '@workspace/ui/presence';
+import { exitDuration, MOTION_EXIT_MS, parseDuration, Presence, usePresence } from '@workspace/ui/presence';
 import { closeTopDialog, openDialogs } from '@workspace/ui/dialogClose';
 import { Dropdown } from '@workspace/ui/Dropdown';
 
@@ -410,15 +410,52 @@ describe('the kit Dialog in the stack', () => {
 });
 
 describe('exits', () => {
-  it('reads the exit from the tokens, none with reduced motion', () => {
-    expect(parseDuration('100ms')).toBe(100);
-    expect(parseDuration('0.14s')).toBe(140);
-    expect(parseDuration('')).toBe(0);
-    expect(exitDuration()).toBe(0);
-    document.documentElement.style.setProperty('--ds-motion-exit', '100ms');
-    expect(exitDuration()).toBe(100);
-    document.documentElement.dataset.motion = 'reduced';
-    expect(exitDuration()).toBe(0);
+  it('derives the exit statically without calling getComputedStyle, returning 0 with reduced motion', () => {
+    const computedSpy = vi.spyOn(window, 'getComputedStyle');
+    const styleEl = document.createElement('style');
+    try {
+      expect(parseDuration('100ms')).toBe(100);
+      expect(parseDuration('0.14s')).toBe(140);
+      expect(parseDuration('')).toBe(0);
+      // Without stylesheets or opt-in: 0 (unit tests unmount immediately), even
+      // when unrelated third-party styles (e.g. Monaco colors) are present.
+      expect(exitDuration()).toBe(0);
+      styleEl.textContent = '.monaco-colors { color: red; }';
+      document.head.append(styleEl);
+      expect(exitDuration()).toBe(0);
+      // With tokens.css loaded: static tokens.motion.exit without getComputedStyle.
+      styleEl.textContent = ':root { --ds-motion-exit: 100ms; }';
+      expect(exitDuration()).toBe(MOTION_EXIT_MS);
+      // Explicit data-motion="reduced" forces instant exit.
+      document.documentElement.dataset.motion = 'reduced';
+      expect(exitDuration()).toBe(0);
+      delete document.documentElement.dataset.motion;
+      // System prefers-reduced-motion also forces instant exit unless data-motion="full".
+      const origMatchMedia = window.matchMedia;
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: (q: string) => ({ matches: q === '(prefers-reduced-motion: reduce)', media: q }),
+      });
+      try {
+        expect(exitDuration()).toBe(0);
+        document.documentElement.dataset.motion = 'full';
+        expect(exitDuration()).toBe(MOTION_EXIT_MS);
+      } finally {
+        if (origMatchMedia) Object.defineProperty(window, 'matchMedia', { configurable: true, value: origMatchMedia });
+        else delete (window as { matchMedia?: unknown }).matchMedia;
+        delete document.documentElement.dataset.motion;
+      }
+      // Inline --ds-motion-exit overrides duration without getComputedStyle.
+      styleEl.remove();
+      document.documentElement.style.setProperty('--ds-motion-exit', '100ms');
+      expect(exitDuration()).toBe(100);
+      document.documentElement.dataset.motion = 'reduced';
+      expect(exitDuration()).toBe(0);
+      expect(computedSpy).not.toHaveBeenCalled();
+    } finally {
+      styleEl.remove();
+      computedSpy.mockRestore();
+    }
   });
 
   it('keeps a closing overlay mounted, closed and out of the stack, for the exit, then unmounts it', () => {

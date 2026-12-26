@@ -64,6 +64,7 @@ describe('a long task', () => {
     pass(1000);
     act(() => h.update({ done: 1000, detail: 'notes.zip' }));
     expect(bar.getAttribute('aria-valuenow')).toBe('25');
+    expect($('.ui-task-fill')!.style.transform).toBe('scaleX(0.25)');
     expect($('.ui-task-percent')!.textContent).toBe('25%');
     // 1000 bytes in a second: 1 KB/s, 3 s left.
     const detail = $('[data-detail]')!.textContent!;

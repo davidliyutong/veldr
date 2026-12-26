@@ -46,6 +46,7 @@
   overflow: auto;
   flex: 1;
   padding-bottom: 12px;
+  contain: layout style;
 }
 /* The sidebar's right edge, dragged to set its width. */
 .sidebar-resizer {
@@ -205,7 +206,7 @@
   box-shadow: 0 8px 24px var(--shadow);
   font-size: var(--fs-sm);
   pointer-events: none;
-  animation: sidebar-switcher-in 90ms ease-out;
+  animation: sidebar-switcher-in 90ms var(--ds-motion-easing-enter);
 }
 @keyframes sidebar-switcher-in {
   from {

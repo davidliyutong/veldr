@@ -143,7 +143,6 @@ function MenuList({
   /** Why an item cannot run, while it is the active one and says. */
   const whyShown = (e: MenuItem, i: number) =>
     e.disabled && e.disabledReason !== undefined && i === active ? disabledReasonText(e.disabledReason) : undefined;
-  const [pos, setPos] = useState<{ left: number; top: number; width?: number }>({ left: x, top: y });
   const [sub, setSub] = useState<{ index: number; x: number; y: number; flipX: number }>();
   const subRef = useRef<HTMLDivElement>(null);
   const items = useRef<(HTMLDivElement | null)[]>([]);
@@ -169,21 +168,25 @@ function MenuList({
     },
   });
 
-  // Keep the menu inside the window, then take the keyboard.
+  // Keep the menu inside the window in a single layout pass before paint
+  // (no state re-render), then take the keyboard.
+  const anchorTop = anchor?.top;
   useLayoutEffect(() => {
     const el = ref.current!;
+    el.style.minWidth = '';
     const r = el.getBoundingClientRect();
-    const left = x + r.width > window.innerWidth - 4 && flipX !== undefined ? flipX - r.width : x;
+    const rawLeft = x + r.width > window.innerWidth - 4 && flipX !== undefined ? flipX - r.width : x;
     // At an element: above it when it does not fit below and does above.
-    const top = anchor && y + r.height > window.innerHeight - 4 && anchor.top - r.height - 2 >= 4 ? anchor.top - r.height - 2 : y;
+    const rawTop =
+      anchorTop !== undefined && y + r.height > window.innerHeight - 4 && anchorTop - r.height - 2 >= 4 ? anchorTop - r.height - 2 : y;
+    const left = Math.max(4, Math.min(rawLeft, window.innerWidth - r.width - 4));
+    const top = Math.max(4, Math.min(rawTop, window.innerHeight - r.height - 4));
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
     // The width found first stays while the filter narrows the items.
-    setPos({
-      left: Math.max(4, Math.min(left, window.innerWidth - r.width - 4)),
-      top: Math.max(4, Math.min(top, window.innerHeight - r.height - 4)),
-      width: r.width || undefined,
-    });
+    if (r.width) el.style.minWidth = `${r.width}px`;
     (field.current ?? el).focus({ preventScroll: true });
-  }, [x, y]);
+  }, [x, y, flipX, anchorTop]);
 
   // The field appears with the first key typed and takes the keyboard.
   useEffect(() => {
@@ -442,7 +445,6 @@ function MenuList({
         role="menu"
         tabIndex={-1}
         aria-activedescendant={active >= 0 && isItem(list[active]) ? `${reasonId}-item${active}` : undefined}
-        style={{ left: pos.left, top: pos.top, minWidth: pos.width }}
         onKeyDown={onKeyDown}
         onContextMenu={(e) => e.preventDefault()}
         onMouseDown={(e) => e.target !== field.current && e.preventDefault()}

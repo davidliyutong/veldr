@@ -29,16 +29,23 @@ export function positionNativeHint(el: HTMLElement, trigger: HTMLElement): () =>
  * Translate independently of React Aria's top/bottom/left coordinates. */
 function fitHint(el: HTMLElement, trigger: HTMLElement, views: readonly ViewRect[]) {
   const { style } = el;
-  style.translate = '';
-  style.maxWidth = '';
-  style.visibility = '';
+  // Short-circuit when no native views are mounted so tooltips never mutate
+  // inline styles or force synchronous clientHeight/scrollHeight reads.
+  if (!views.length) {
+    if (style.translate) style.translate = '';
+    if (style.maxWidth) style.maxWidth = '';
+    if (style.visibility) style.visibility = '';
+    return;
+  }
+  if (style.translate) style.translate = '';
+  if (style.maxWidth) style.maxWidth = '';
+  if (style.visibility) style.visibility = '';
   // React Aria constrains the overlay box. Its text can still be taller
   // than the box when a trigger sits in the middle of a narrow viewport.
   if (el.clientHeight > 0 && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)) {
     style.visibility = 'hidden';
     return;
   }
-  if (!views.length) return;
   const overlaps = (x: number, y: number, w: number, h: number) =>
     views.some((r) => x < r.x + r.width && x + w > r.x && y < r.y + r.height && y + h > r.y);
   let box = el.getBoundingClientRect();

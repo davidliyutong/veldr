@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { commandWindow, inWindow, windowLocal, WindowContext } from '../window';
+import { commandWindow, windowLocal, WindowContext } from '../window';
 import { exitDuration, PresenceContext } from './presence';
 import { UiProvider } from './UiProvider';
 
@@ -36,7 +36,7 @@ export function mountPicker<R>(render: (settle: (r: R) => void) => ReactNode, ca
       owner.removeEventListener('pagehide', cancel);
       if (slot.cancel === cancel) slot.cancel = undefined;
       resolve(r);
-      const ms = owner.closed ? 0 : inWindow(owner, exitDuration);
+      const ms = owner.closed ? 0 : exitDuration(owner.document);
       if (!ms) return void queueMicrotask(end);
       root.render(view('closed'));
       setTimeout(end, ms);

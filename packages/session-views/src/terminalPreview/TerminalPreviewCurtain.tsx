@@ -71,7 +71,7 @@ import { cyclePreview, hasCurtain, takeSendFocus } from './cycle';
 import { offeredMode, useCurtainForm } from './form';
 import { runningProgram } from '@workspace/terminal/protocol';
 import { terminalPreviewHost, type PreviewRoutes } from './host';
-import { animateSpring, resolveSnapTarget, SNAP_CLOSE_THRESHOLD } from './spring';
+import { animateSpring, prefersReducedMotion, resolveSnapTarget, SNAP_CLOSE_THRESHOLD } from './spring';
 import { SessionPicker } from './SessionPicker';
 import { CurtainMode, DEFAULT_SPLIT_RATIO, previewKey, useTerminalPreviewState } from './state';
 import { createTerminalComposerSource } from './terminalComposer';
@@ -99,6 +99,11 @@ export interface TerminalPreviewCurtainProps {
 /** The layer's CSS variable of the fraction of the pane the curtain covers
  * (terminalPreview.css). */
 export const FRACTION_VAR = '--tp-f';
+/** The layer's committed layout height fraction (kept fixed while dragging or
+ * springing so the embedded Conversation never reflows per frame). */
+export const HEIGHT_VAR = '--tp-h';
+/** The layer's GPU-composited translateY offset for the curtain during motion. */
+export const OFFSET_VAR = '--tp-y';
 /** The labels of the forms' buttons, in the cycle's order (CurtainMode). */
 const MODE_LABELS: Readonly<Record<CurtainMode, MessageKey>> = {
   [CurtainMode.Cli]: 'terminalPreview.mode.cli',
@@ -141,6 +146,12 @@ function fractionForMode(mode: CurtainMode, splitRatio: number): number {
   if (mode === CurtainMode.Cli) return 0;
   if (mode === CurtainMode.Fullscreen) return 1;
   return splitRatio;
+}
+
+function offsetFor(fraction: number, height: number): string {
+  if (fraction <= DRAWN_FRACTION) return '-100%';
+  if (Math.abs(fraction - height) < 0.0005) return '0%';
+  return `${(fraction / height - 1) * 100}%`;
 }
 
 export const TerminalPreviewCurtain = memo(function TerminalPreviewCurtain(props: TerminalPreviewCurtainProps) {
@@ -217,13 +228,24 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
   const switchTarget = host.switchToChat ? switcher.target(record) : undefined;
 
   // The fraction (0..1) of the pane the curtain covers, and how fast it
-  // moves, while dragged or settling: written to the layer's --tp-f each
-  // frame (applyFraction), not drawn by React. React draws again only when
-  // the curtain starts or stops being drawn (drawn).
+  // moves, while dragged or settling: written to the layer's --tp-f and
+  // compositor --tp-y each frame (applyFraction) while layout height (--tp-h)
+  // stays fixed until settle, so the virtualized Conversation never reflows
+  // per frame. React draws again only when the curtain starts or stops being
+  // drawn (drawn).
   const targetFraction = fractionForMode(mode, splitRatio);
+  const initialLayoutHeight = targetFraction > DRAWN_FRACTION ? targetFraction : splitRatio || 1;
   const fracRef = useRef(targetFraction);
+  const heightRef = useRef(initialLayoutHeight);
   const velRef = useRef(0);
-  const [initialFraction] = useState(targetFraction);
+  const [initialStyle] = useState(
+    () =>
+      ({
+        [FRACTION_VAR]: targetFraction,
+        [HEIGHT_VAR]: initialLayoutHeight,
+        [OFFSET_VAR]: offsetFor(targetFraction, initialLayoutHeight),
+      }) as CSSProperties,
+  );
   const [drawn, setDrawn] = useState(targetFraction > DRAWN_FRACTION);
   const drawnRef = useRef(drawn);
   const [dragging, setDragging] = useState(false);
@@ -238,16 +260,32 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
   // those sent from here (conversation/inputHistory.ts), by terminal.
   const [prompts, setPrompts] = useState<readonly string[]>(NO_PROMPTS);
 
-  const applyFraction = useCallback((v: number, velocity: number) => {
-    fracRef.current = v;
-    velRef.current = velocity;
-    layerRef.current?.style.setProperty(FRACTION_VAR, String(v));
-    const now = v > DRAWN_FRACTION;
-    if (now !== drawnRef.current) {
-      drawnRef.current = now;
-      setDrawn(now);
-    }
+  const setMotionHeight = useCallback((h: number) => {
+    const next = Math.min(Math.max(h, DRAWN_FRACTION), 1);
+    if (Math.abs(next - heightRef.current) < 0.0005) return;
+    heightRef.current = next;
+    layerRef.current?.style.setProperty(HEIGHT_VAR, String(next));
   }, []);
+
+  const applyFraction = useCallback(
+    (v: number, velocity: number) => {
+      fracRef.current = v;
+      velRef.current = velocity;
+      // Never allow visible fraction to exceed layout height (no top gap).
+      if (v > heightRef.current + 0.0005) setMotionHeight(1);
+      const style = layerRef.current?.style;
+      if (style) {
+        style.setProperty(FRACTION_VAR, String(v));
+        style.setProperty(OFFSET_VAR, offsetFor(v, heightRef.current));
+      }
+      const now = v > DRAWN_FRACTION;
+      if (now !== drawnRef.current) {
+        drawnRef.current = now;
+        setDrawn(now);
+      }
+    },
+    [setMotionHeight],
+  );
 
   /** Where the running spring goes; undefined while none runs. */
   const springToRef = useRef<number | undefined>(undefined);
@@ -258,26 +296,52 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
     (to: number, velocity?: number) => {
       if (velocity === undefined && springToRef.current === to) return;
       cancelSpringRef.current?.();
+      cancelSpringRef.current = null;
+      const startVel = velocity ?? velRef.current;
+      const commitSettled = () => {
+        layerRef.current?.removeAttribute('data-animating');
+        if (to > DRAWN_FRACTION) setMotionHeight(to);
+        applyFraction(to, 0);
+      };
+      if (
+        (Math.abs(to - fracRef.current) < 0.001 && Math.abs(startVel) < 0.01) ||
+        prefersReducedMotion() ||
+        typeof requestAnimationFrame !== 'function'
+      ) {
+        springToRef.current = undefined;
+        commitSettled();
+        return;
+      }
+      // Fix layout height once before starting rAF frames so every frame
+      // animates GPU-composited translateY only; commit final height on settle.
+      const motionH = startVel > 0 && to < 1 ? 1 : Math.max(heightRef.current, fracRef.current, to);
+      setMotionHeight(motionH);
+      layerRef.current?.setAttribute('data-animating', 'true');
       springToRef.current = to;
-      cancelSpringRef.current = animateSpring({
+      let settled = false;
+      const cancel = animateSpring({
         from: fracRef.current,
         to,
         // 0 once a spring settled or a drag holds it.
-        velocity: velocity ?? velRef.current,
+        velocity: startVel,
         onUpdate: applyFraction,
         onComplete: () => {
+          settled = true;
           cancelSpringRef.current = null;
           springToRef.current = undefined;
+          commitSettled();
         },
       });
+      if (!settled) cancelSpringRef.current = cancel;
     },
-    [applyFraction],
+    [applyFraction, setMotionHeight],
   );
   const stopSpring = useCallback(() => {
     cancelSpringRef.current?.();
     cancelSpringRef.current = null;
     springToRef.current = undefined;
     velRef.current = 0;
+    layerRef.current?.removeAttribute('data-animating');
   }, []);
 
   // Synchronize external mode/ratio changes (e.g. header toggle or store updates).
@@ -413,6 +477,11 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
         layerRef.current?.ownerDocument.body.classList.add(DragClass.ResizingRow);
       }
       const nextFrac = Math.min(Math.max(drag.startFrac + dy / hostH, 0), 1);
+      // Lock curtain layout height to full pane once when dragging from folded
+      // or past the current height, so every drag frame animates translateY only.
+      if (drag.startFrac <= DRAWN_FRACTION || nextFrac > heightRef.current + 0.0005) {
+        setMotionHeight(1);
+      }
       const now = performance.now();
       const dt = (now - drag.lastTime) / 1000;
       if (dt > 0.001) {
@@ -426,7 +495,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
       applyFraction(nextFrac, 0);
       setDragFolds(nextFrac <= SNAP_CLOSE_THRESHOLD);
     },
-    [applyFraction],
+    [applyFraction, setMotionHeight],
   );
 
   /** Ends the drag: a press without a drag selects its click mode, a drag
@@ -584,25 +653,27 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, routes, source
       className="tp-layer"
       data-curtain-mode={mode}
       data-dragging={dragging ? 'true' : 'false'}
-      // Where the curtain starts; then applyFraction writes it each frame.
-      style={{ [FRACTION_VAR]: initialFraction } as CSSProperties}
+      // Where the curtain starts; then applyFraction writes --tp-f / --tp-y each frame.
+      style={initialStyle}
     >
-      <Tooltip content={pillShown ? t('terminalPreview.pullHint', { agent: agentTitle }) : undefined} placement="bottom">
-        <button
-          type="button"
-          className="tp-pull-pill"
-          data-term-overlay=""
-          data-shown={pillShown ? 'true' : 'false'}
-          aria-hidden={pillShown ? undefined : true}
-          aria-label={t('terminalPreview.open', { agent: agentTitle })}
-          tabIndex={-1}
-          onPointerDown={(e) => pillShown && startDrag(e, clickMode)}
-        >
-          <AgentIcon kind={agent} />
-          <span data-pull-title="">{agentTitle}</span>
-          <ChevronDown aria-hidden />
-        </button>
-      </Tooltip>
+      <div className="tp-pill-track">
+        <Tooltip content={pillShown ? t('terminalPreview.pullHint', { agent: agentTitle }) : undefined} placement="bottom">
+          <button
+            type="button"
+            className="tp-pull-pill"
+            data-term-overlay=""
+            data-shown={pillShown ? 'true' : 'false'}
+            aria-hidden={pillShown ? undefined : true}
+            aria-label={t('terminalPreview.open', { agent: agentTitle })}
+            tabIndex={-1}
+            onPointerDown={(e) => pillShown && startDrag(e, clickMode)}
+          >
+            <AgentIcon kind={agent} />
+            <span data-pull-title="">{agentTitle}</span>
+            <ChevronDown aria-hidden />
+          </button>
+        </Tooltip>
+      </div>
 
       {!curtainDrawn && blockedAutoHidden && (
         <div className="tp-blocked-toast" role="status" data-blocked-notice="true" data-term-overlay="">

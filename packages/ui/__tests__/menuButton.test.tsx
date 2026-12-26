@@ -71,6 +71,26 @@ describe('a menu button', () => {
     });
     await act(async () => button.click());
     expect(menu()!.style.top).toBe(`${window.innerHeight - 30 - 200 - 2}px`);
+    expect(menu()!.style.minWidth).toBe('160px');
+  });
+
+  it('clamps its position in one layout pass without re-measuring on open', async () => {
+    const button = render(() => [{ label: 'One', run: () => {} }]);
+    vi.spyOn(button, 'getBoundingClientRect').mockReturnValue(rect(window.innerWidth - 10, 50, 24, 24));
+    let measures = 0;
+    const own = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('context-menu')) {
+        measures++;
+        return rect(0, 0, 220, 120);
+      }
+      return own.call(this);
+    });
+    await act(async () => button.click());
+    expect(measures).toBe(1);
+    expect(menu()!.style.left).toBe(`${window.innerWidth - 220 - 4}px`);
+    expect(menu()!.style.top).toBe('76px');
+    expect(menu()!.style.minWidth).toBe('220px');
   });
 
   it('runs an item from the keyboard, naming the active one, and gives the keyboard back', async () => {

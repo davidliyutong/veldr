@@ -27,6 +27,7 @@ import {
   type TooltipProps,
 } from '@workspace/ui';
 import tokens from '../../../spec/tokens.json';
+import { positionNativeHint, publishNativeRects } from '@workspace/ui/nativeHints';
 
 const EXIT = tokens.motion.exit;
 
@@ -597,6 +598,58 @@ describe('ControlledTooltip', () => {
 
     wait(EXIT);
     expect(tip()).toBeUndefined();
+  });
+});
+
+describe('nativeHints short-circuit', () => {
+  it('skips style resets and layout reads when no native views are mounted', () => {
+    const el = document.createElement('div');
+    const trigger = document.createElement('button');
+    document.body.append(el, trigger);
+    const clientHeightSpy = vi.spyOn(el, 'clientHeight', 'get');
+    const scrollHeightSpy = vi.spyOn(el, 'scrollHeight', 'get');
+    const scrollWidthSpy = vi.spyOn(el, 'scrollWidth', 'get');
+    const rectSpy = vi.spyOn(el, 'getBoundingClientRect');
+    const setTranslate = vi.spyOn(el.style, 'translate', 'set');
+    const setMaxWidth = vi.spyOn(el.style, 'maxWidth', 'set');
+    const setVisibility = vi.spyOn(el.style, 'visibility', 'set');
+    try {
+      publishNativeRects(document, []);
+      const stop = positionNativeHint(el, trigger);
+      publishNativeRects(document, []);
+      expect(clientHeightSpy).not.toHaveBeenCalled();
+      expect(scrollHeightSpy).not.toHaveBeenCalled();
+      expect(scrollWidthSpy).not.toHaveBeenCalled();
+      expect(rectSpy).not.toHaveBeenCalled();
+      expect(setTranslate).not.toHaveBeenCalled();
+      expect(setMaxWidth).not.toHaveBeenCalled();
+      expect(setVisibility).not.toHaveBeenCalled();
+      stop();
+    } finally {
+      el.remove();
+      trigger.remove();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('does not re-run Bubble native-hint positioning when transitioning to exiting phase', () => {
+    publishNativeRects(document, [{ x: 900, y: 900, width: 100, height: 100 }]);
+    try {
+      render(tt({ content: 'Hint' }, button('save')));
+      const trigger = b('save');
+      enter(trigger);
+      wait(TOOLTIP_TIMING.delay);
+      const hint = tip();
+      const rectSpy = vi.spyOn(hint, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 60, 20));
+      leave(trigger);
+      expect(hint.hasAttribute('data-exiting')).toBe(true);
+      expect(rectSpy).not.toHaveBeenCalled();
+      wait(EXIT);
+      expect(tip()).toBeUndefined();
+    } finally {
+      publishNativeRects(document, []);
+      vi.restoreAllMocks();
+    }
   });
 });
 

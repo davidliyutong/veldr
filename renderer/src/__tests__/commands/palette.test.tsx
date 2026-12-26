@@ -48,6 +48,17 @@ const key = (k: string) =>
   act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })));
 
 describe('palette', () => {
+  it('focuses its search input synchronously on open without macrotask delay', async () => {
+    before.focus();
+    await act(async () => useStore.getState().setPalette('commands'));
+    const input = host.querySelector<HTMLInputElement>('.palette input')!;
+    expect(input).not.toBeNull();
+    expect(document.activeElement).toBe(input);
+    await key('Escape');
+    expect(host.querySelector('.palette')).toBeNull();
+    expect(document.activeElement).toBe(before);
+  });
+
   it('lists every item, drawing those in view, and keeps the keyboard’s item in view', async () => {
     before.focus();
     await act(async () => useStore.getState().setPalette('workspaces'));

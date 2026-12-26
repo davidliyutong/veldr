@@ -168,13 +168,14 @@ interface Drawn {
  * plays (--ds-motion-exit, presence.tsx), each where it was; with reduced
  * motion, or no stylesheet, one that leaves is gone at once. */
 function useLeaving(toasts: readonly KitToast[]): Drawn[] {
+  const doc = useWindow()?.document;
   const [drawn, setDrawn] = useState<Drawn[]>(() => toasts.map((toast) => ({ toast })));
   const [seen, setSeen] = useState(toasts);
   if (seen !== toasts) {
     // Decided in the render that removes it, so it never vanishes for a frame.
     setSeen(toasts);
     const now = new Map(toasts.map((x) => [x.id, x]));
-    const ms = exitDuration();
+    const ms = exitDuration(doc);
     const at = Date.now();
     const next: Drawn[] = [];
     for (const d of drawn) {
@@ -191,7 +192,7 @@ function useLeaving(toasts: readonly KitToast[]): Drawn[] {
   useEffect(() => {
     const left = drawn.flatMap((d) => (d.left === undefined ? [] : [d.left]));
     if (!left.length) return;
-    const ms = exitDuration();
+    const ms = exitDuration(doc);
     const timer = setTimeout(
       () => {
         const at = Date.now();
@@ -200,7 +201,7 @@ function useLeaving(toasts: readonly KitToast[]): Drawn[] {
       Math.max(0, Math.min(...left) + ms - Date.now()),
     );
     return () => clearTimeout(timer);
-  }, [drawn]);
+  }, [drawn, doc]);
   return drawn;
 }
 

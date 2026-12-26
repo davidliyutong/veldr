@@ -142,7 +142,8 @@
 }
 
 .whiteboard-landing-new:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--accent) 90%, var(--on-accent));
+  border-color: color-mix(in srgb, var(--accent) 90%, var(--on-accent));
 }
 
 .whiteboard-landing-new:disabled {

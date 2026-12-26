@@ -156,7 +156,7 @@ export function AiRuntimeCard({ runtime }: { runtime: RuntimeInstallStatus }) {
       {working && (
         <div className="ai-model-progress-row">
           <div className="ai-model-progress">
-            <div className="ai-model-progress-bar" style={{ width: `${runtime.state === 'verifying' ? 100 : pct}%` }} />
+            <div className="ai-model-progress-bar" style={{ transform: `scaleX(${(runtime.state === 'verifying' ? 100 : pct) / 100})` }} />
           </div>
           <span className="small muted">
             {runtime.state === 'verifying'
@@ -280,7 +280,10 @@ export function LocalModelsPanel(_props: ProviderPanelProps) {
                 {working && (
                   <div className="ai-model-progress-row">
                     <div className="ai-model-progress">
-                      <div className="ai-model-progress-bar" style={{ width: `${m.state === 'verifying' ? 100 : pct}%` }} />
+                      <div
+                        className="ai-model-progress-bar"
+                        style={{ transform: `scaleX(${(m.state === 'verifying' ? 100 : pct) / 100})` }}
+                      />
                     </div>
                     <span className="small muted">
                       {m.state === 'verifying' ? t('ai.models.state.verifying') : `${pct}% · ${formatBytes(total)}`}

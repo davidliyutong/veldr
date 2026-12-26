@@ -100,9 +100,10 @@ export interface Tokens {
    * the lowest: a layer always covers the ones below it, whichever opened
    * last, so each is one distinct number. */
   layer: Record<string, number>;
-  /** How long, in milliseconds, what appears takes to enter and to leave;
-   * no time at all when the user asks for reduced motion. */
-  motion: Record<string, number>;
+  /** How long, in milliseconds, what appears takes to enter and to leave,
+   * and the easing curves they move along; durations drop to 0 when the user
+   * asks for reduced motion. */
+  motion: { duration: Record<string, number>; easing: Record<string, string> };
   /** The densities other than the base one (compact, the sizes of `size`):
    * the sizes each one changes, in the same pixels. */
   density: Record<string, Record<string, number>>;
@@ -122,6 +123,8 @@ export const REDUCED_MOTION = 'reduced';
 
 const HEX = /^#[0-9a-f]{6}$/;
 const TOKEN_NAME = /^[a-z][a-zA-Z0-9]*$/;
+const EASING_KEYWORD = /^(linear|ease|ease-in|ease-out|ease-in-out)$/;
+const CUBIC_BEZIER = /^cubic-bezier\(\s*([^,\s]+)\s*,\s*([^,\s]+)\s*,\s*([^,\s]+)\s*,\s*([^,\s]+)\s*\)$/;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const show = (v: unknown) => JSON.stringify(v);
@@ -162,6 +165,18 @@ function group<T>(v: unknown, what: string, item: (v: unknown, what: string) => 
 function number(v: unknown, what: string): number {
   if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${what} is not a number`);
   return v;
+}
+
+function easing(v: unknown, what: string): string {
+  if (typeof v !== 'string') throw new Error(`${what} is not a string`);
+  const s = v.trim();
+  if (EASING_KEYWORD.test(s)) return s;
+  const m = CUBIC_BEZIER.exec(s);
+  if (!m) throw new Error(`${what}: ${show(v)} is not a CSS easing keyword or cubic-bezier(x1, y1, x2, y2)`);
+  const pts = m.slice(1).map(Number);
+  if (pts.some((p) => !Number.isFinite(p))) throw new Error(`${what}: ${show(v)} has non-finite control points`);
+  if (pts[0]! < 0 || pts[0]! > 1 || pts[2]! < 0 || pts[2]! > 1) throw new Error(`${what}: ${show(v)} x1 and x2 must be between 0 and 1`);
+  return `cubic-bezier(${pts.map(num).join(', ')})`;
 }
 
 function terminal(v: unknown, what: string): Terminal {
@@ -207,6 +222,8 @@ export function parse(text: string): Tokens {
   const font = object(raw.font ?? {}, 'font', ['root', 'portalRoot', 'size']);
   const touch = object(raw.touch ?? {}, 'touch', ['root', 'size']);
   const term = object(raw.terminal ?? {}, 'terminal', ['light', 'dark']);
+  if (raw.motion !== undefined && !isObject(raw.motion)) throw new Error('motion is not an object');
+  const { easing: rawMotionEasing, ...rawMotionDurations } = (raw.motion ?? {}) as Record<string, unknown>;
   if (!Array.isArray(raw.themes ?? [])) throw new Error('themes is not a list');
   if (!Array.isArray(raw.materials ?? [])) throw new Error('materials is not a list');
   const t: Tokens = {
@@ -233,7 +250,10 @@ export function parse(text: string): Tokens {
       size: group(font.size, 'font.size', number),
     },
     layer: group(raw.layer, 'layer', number),
-    motion: group(raw.motion, 'motion', number),
+    motion: {
+      duration: group(rawMotionDurations, 'motion', number),
+      easing: group(rawMotionEasing, 'motion.easing', easing),
+    },
     density: group(raw.density, 'density', (v, what) => group(v, what, number)),
     contrast: group(raw.contrast, 'contrast', (v, what) => ({ color: group(object(v, what, ['color']).color, `${what}.color`, themed) })),
   };
@@ -249,7 +269,8 @@ export function parse(text: string): Tokens {
     'touch.size': t.touch.size,
     'font.size': t.font.size,
     layer: t.layer,
-    motion: t.motion,
+    motion: t.motion.duration,
+    'motion.easing': t.motion.easing,
     ...Object.fromEntries(Object.entries(t.density).map(([d, sizes]) => [`density.${d}`, sizes])),
     ...Object.fromEntries(Object.entries(t.contrast).map(([c, level]) => [`contrast.${c}.color`, level.color])),
   };
@@ -266,7 +287,7 @@ export function parse(text: string): Tokens {
     for (const n of names) if (!TOKEN_NAME.test(n)) throw new Error(`${g}.${n}: names are camelCase letters and digits`);
   for (const [n, c] of Object.entries(t.syntax))
     if (c.light.alpha !== 1 || c.dark.alpha !== 1) throw new Error(`syntax.${n}: syntax colors are opaque`);
-  for (const g of [t.metric, t.size, t.touch.size, t.font.size, t.layer, t.motion, ...Object.values(t.density)])
+  for (const g of [t.metric, t.size, t.touch.size, t.font.size, t.layer, t.motion.duration, ...Object.values(t.density)])
     for (const [n, v] of Object.entries(g)) if (v <= 0) throw new Error(`${n} must be positive`);
   const layers = new Map<number, string>();
   for (const n of keys(t.layer)) {
@@ -404,7 +425,8 @@ export function renderCSS(t: Tokens): string {
       b += `  --ds-touch-root: ${num(t.touch.root)}px;\n`;
       for (const n of keys(t.touch.size)) b += `  --ds-touch-${kebab(n)}: ${rem(t.touch.size[n]!, t.touch.root)};\n`;
       for (const n of keys(t.layer)) b += `  --ds-layer-${kebab(n)}: ${num(t.layer[n]!)};\n`;
-      for (const n of keys(t.motion)) b += `  --ds-motion-${kebab(n)}: ${num(t.motion[n]!)}ms;\n`;
+      for (const n of keys(t.motion.duration)) b += `  --ds-motion-${kebab(n)}: ${num(t.motion.duration[n]!)}ms;\n`;
+      for (const n of keys(t.motion.easing)) b += `  --ds-motion-easing-${kebab(n)}: ${t.motion.easing[n]!};\n`;
     }
     b += '}\n';
   };
@@ -444,7 +466,7 @@ export function renderCSS(t: Tokens): string {
   // What enters or leaves does so at once; a rule that animates takes its
   // duration from these, so it needs no media query of its own.
   b += `:root[data-motion='${REDUCED_MOTION}'] {\n`;
-  for (const n of keys(t.motion)) b += `  --ds-motion-${kebab(n)}: 0ms;\n`;
+  for (const n of keys(t.motion.duration)) b += `  --ds-motion-${kebab(n)}: 0ms;\n`;
   b += '}\n';
   return b;
 }
