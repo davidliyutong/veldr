@@ -41,8 +41,10 @@ it('draws only the message a chunk changed', async () => {
   expect(messages()).toEqual(['first', 'second and more']);
 });
 
-it('draws a message that streams a block at a time, once a frame, and whole at its end', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask'] });
+it('draws a message that streams a block at a time, once a frame, and settles in place without remounting block 0', async () => {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask'],
+  });
   try {
     const source = new FakeSource();
     await render(<Conversation source={source} kind="claude" />);
@@ -59,11 +61,13 @@ it('draws a message that streams a block at a time, once a frame, and whole at i
     await frame();
     expect(rendered).toEqual(['One.', 'Two']);
     expect(q('.conv-stream')).not.toBeNull();
+    const block0El = qa('.md-mock')[0];
     await act(async () => source.emit(live(' and')));
     await frame();
     // The first block is not drawn again.
     expect(rendered).toEqual(['One.', 'Two', 'Two and']);
-    // Whole: one text.
+    // Completion without cross-block definitions settles in place: block 0 is
+    // NOT re-rendered or unmounted, and .md-stream/.conv-stream disappear.
     await act(async () => {
       source.emit({
         seq: 1,
@@ -73,9 +77,12 @@ it('draws a message that streams a block at a time, once a frame, and whole at i
       });
       await vi.runAllTimersAsync();
     });
-    expect(rendered.at(-1)).toBe('One.\n\nTwo and three.');
+    expect(rendered).toEqual(['One.', 'Two', 'Two and', 'Two and three.']);
+    expect(qa('.md-mock')[0]).toBe(block0El);
+    expect(q('.md-stream')).toBeNull();
     expect(q('.conv-stream')).toBeNull();
-    expect(messages()).toEqual(['One.\n\nTwo and three.']);
+    expect(q('.md-settled.md-settled-compact')).not.toBeNull();
+    expect(messages()).toEqual(['One.', 'Two and three.']);
   } finally {
     vi.useRealTimers();
   }

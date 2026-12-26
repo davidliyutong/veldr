@@ -1291,10 +1291,15 @@ describe('the conversation view’s list', () => {
     expect(q('.conv-later')).toBeNull();
     expect(host.textContent).toContain('newer');
 
-    // Scrolling away records scrollState with sessionStorage persistence.
+    // Scrolling away records scrollState with debounced sessionStorage persistence.
     const log = mockLog({ top: 250 });
     await log.scroll();
-    expect(peekSavedScroll('chat-window-1')).toMatchObject({ atEnd: false, scrollTop: 250 });
+    await vi.waitFor(() =>
+      expect(peekSavedScroll('chat-window-1')).toMatchObject({
+        atEnd: false,
+        scrollTop: 250,
+      }),
+    );
 
     // Scrolling upward near top auto-triggers loadEarlier.
     await act(async () => s.setWindow({ hasEarlier: true }));

@@ -81,6 +81,7 @@ export function useObserveMountedItems({
   listRef,
   convRef,
   shownRef,
+  isShown,
   atEndRef,
   restoreActiveRef,
   items,
@@ -92,12 +93,14 @@ export function useObserveMountedItems({
   listRef: RefObject<HTMLDivElement | null>;
   convRef: RefObject<State>;
   shownRef: RefObject<boolean>;
+  isShown?: boolean;
   atEndRef: RefObject<boolean>;
   restoreActiveRef: RefObject<unknown>;
   items: State['items'];
   range: VirtualRange;
   sourceKey?: unknown;
 }) {
+  const active = isShown ?? shownRef.current;
   const { measuredRef, recordMeasured } = cache;
   const itemObserverRef = useRef<ResizeObserver | undefined>(undefined);
   const observedElsRef = useRef<Set<Element>>(new Set());
@@ -131,7 +134,7 @@ export function useObserveMountedItems({
   // grow or scroll out of the window, without forcing extra React renders or
   // synchronous layout reads on every streaming frame.
   useLayoutEffect(() => {
-    if (typeof ResizeObserver === 'undefined') return;
+    if (!active || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       const el = scrollRef.current;
       const needAnchor = !!el && !atEndRef.current && shownRef.current && el.clientHeight > 0;
@@ -177,7 +180,7 @@ export function useObserveMountedItems({
       marginBySig.clear();
       if (itemObserverRef.current === ro) itemObserverRef.current = undefined;
     };
-  }, [scrollRef, convRef, shownRef, atEndRef, restoreActiveRef, measuredRef, recordMeasured, readMarginTop]);
+  }, [active, scrollRef, convRef, shownRef, atEndRef, restoreActiveRef, measuredRef, recordMeasured, readMarginTop]);
 
   // Identity of the currently mounted item IDs in the virtualized window:
   // unchanged while streaming text into an existing item, so the effect below
@@ -189,6 +192,7 @@ export function useObserveMountedItems({
   }
 
   useLayoutEffect(() => {
+    if (!active) return;
     const list = listRef.current;
     const ro = itemObserverRef.current;
     const observed = observedElsRef.current;
@@ -225,5 +229,5 @@ export function useObserveMountedItems({
         observed.delete(prevEl);
       }
     }
-  }, [range.start, range.end, windowKey, sourceKey, listRef, scrollRef, shownRef, measuredRef, recordMeasured, readMarginTop]);
+  }, [active, range.start, range.end, windowKey, sourceKey, listRef, scrollRef, shownRef, measuredRef, recordMeasured, readMarginTop]);
 }

@@ -73,11 +73,90 @@ function join(pieces: Piece[]): Piece[] {
 }
 
 const MAX_CACHE_CODE = 100_000;
-const highlightCache = new LRUCache<string, Piece[][]>({ max: 256 });
+/** Hard byte ceiling for the settled syntax-highlight LRU cache. */
+export const HIGHLIGHT_CACHE_MAX_BYTES = 8 << 20;
+/** Maximum cold code block length highlighted synchronously on mount. */
+export const COLD_SYNC_MAX_CHARS = 4_000;
+/** Maximum newly added lines highlighted synchronously when extending an incremental state. */
+export const INCREMENTAL_SYNC_MAX_NEW_LINES = 40;
+/** Per-slice main-thread budget (ms) for async cold large Shiki tokenization. */
+const SLICE_BUDGET_MS = 4;
+
+function highlightEntryBytes(lines: Piece[][], key: string): number {
+  let bytes = key.length * 2 + 64;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    bytes += 64;
+    for (let j = 0; j < line.length; j++) {
+      bytes += 48 + line[j].text.length * 2;
+    }
+  }
+  return Math.max(1, bytes);
+}
+
+const highlightCache = new LRUCache<string, Piece[][]>({
+  max: 256,
+  maxSize: HIGHLIGHT_CACHE_MAX_BYTES,
+  sizeCalculation: highlightEntryBytes,
+});
+/** Separate handoff cache for live streaming `<Code>` incremental state so
+ * fence-close / cross-block remounts adopt prior Shiki rule stacks without
+ * writing transient prefixes into `highlightCache`. */
+const streamingHandoffCache = new LRUCache<string, IncrementalHighlightState>({
+  max: 16,
+});
 const highlightKey = (lang: string, code: string) => `${lang}\0${code}`;
 
 function putCached(lang: string, code: string, lines: Piece[][]) {
   if (code.length <= MAX_CACHE_CODE) highlightCache.set(highlightKey(lang, code), lines);
+}
+
+/** Stashes a live `<Code>` block's incremental Shiki state into the separate
+ * handoff cache (replacing any previous transient key for that block). */
+export function stashStreamingHandoff(code: string, id: string | undefined, state: IncrementalHighlightState, prevCode?: string): void {
+  const l = langOf(id);
+  if (!l || code.length > MAX_HIGHLIGHT) return;
+  if (prevCode !== undefined && prevCode !== code) streamingHandoffCache.delete(highlightKey(l.id, prevCode));
+  streamingHandoffCache.set(highlightKey(l.id, code), state);
+}
+
+/** Looks up a matching or prefix-compatible incremental Shiki state from the
+ * streaming handoff cache so remounted blocks adopt prior line stacks. */
+export function lookupStreamingHandoff(code: string, id: string | undefined): IncrementalHighlightState | undefined {
+  const l = langOf(id);
+  if (!l || code.length > MAX_HIGHLIGHT) return undefined;
+  const exact = streamingHandoffCache.get(highlightKey(l.id, code));
+  if (exact) return exact;
+  if (streamingHandoffCache.size === 0) return undefined;
+  let best: IncrementalHighlightState | undefined;
+  let bestPrefix = 0;
+  let rawLines: string[] | undefined;
+  for (const entry of streamingHandoffCache.values()) {
+    if (entry.lang !== l.id || entry.rawLines.length === 0) continue;
+    const first = entry.rawLines[0];
+    if (first.length > 0 ? !code.startsWith(first) : code.length > 0 && code[0] !== '\n' && code[0] !== '\r') continue;
+    rawLines ??= code.split(/\r?\n/);
+    const limit = Math.min(entry.rawLines.length, rawLines.length);
+    let prefix = 0;
+    while (prefix < limit && entry.rawLines[prefix] === rawLines[prefix]) prefix++;
+    if (prefix > bestPrefix && prefix >= entry.rawLines.length - 1) {
+      best = entry;
+      bestPrefix = prefix;
+    }
+  }
+  return best;
+}
+
+/** Returns how many lines would need tokenizing to highlight `code` starting
+ * from `prev` (or `Infinity` when `prev` is absent or for another language). */
+export function countIncrementalNewLines(code: string, id: string | undefined, prev?: IncrementalHighlightState): number {
+  const l = langOf(id);
+  if (!l || !prev || prev.lang !== l.id) return Infinity;
+  const rawLines = code.split(/\r?\n/);
+  const limit = Math.min(prev.rawLines.length, rawLines.length);
+  let prefix = 0;
+  while (prefix < limit && prev.rawLines[prefix] === rawLines[prefix]) prefix++;
+  return rawLines.length - prefix;
 }
 
 /** Synchronous cache lookup for previously highlighted code so remounted blocks
@@ -257,4 +336,186 @@ export async function highlightIncremental(
   const tok = await lineTokenizer(l.id);
   if (!tok) return undefined;
   return runIncremental(l.id, code, tok, prev, options?.cache ?? true);
+}
+
+interface SliceJob {
+  readonly lang: string;
+  readonly code: string;
+  readonly tok: LineTokenizer;
+  readonly rawLines: string[];
+  readonly lines: Piece[][];
+  readonly states: unknown[];
+  readonly canReuse: boolean;
+  readonly prev?: IncrementalHighlightState;
+  readonly cache: boolean;
+  state: unknown;
+  index: number;
+  aborted: boolean;
+  readonly onDone: (res: IncrementalHighlightState) => void;
+}
+
+const sliceQueue: SliceJob[] = [];
+let sliceScheduled = false;
+let sliceChannel: MessageChannel | undefined;
+
+function closeSliceChannelIfIdle() {
+  if (sliceQueue.length === 0 && !sliceScheduled && sliceChannel) {
+    sliceChannel.port1.onmessage = null;
+    sliceChannel.port1.close();
+    sliceChannel.port2.close();
+    sliceChannel = undefined;
+  }
+}
+
+function scheduleSliceDrain() {
+  if (sliceScheduled) return;
+  sliceScheduled = true;
+  if (typeof MessageChannel !== 'undefined') {
+    if (!sliceChannel) {
+      sliceChannel = new MessageChannel();
+      sliceChannel.port1.onmessage = () => drainSliceQueue();
+      (sliceChannel.port1 as { unref?: () => void }).unref?.();
+      (sliceChannel.port2 as { unref?: () => void }).unref?.();
+    }
+    sliceChannel.port2.postMessage(undefined);
+    return;
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => drainSliceQueue());
+  } else {
+    setTimeout(drainSliceQueue, 0);
+  }
+}
+
+function drainSliceQueue() {
+  sliceScheduled = false;
+  const deadline = performance.now() + SLICE_BUDGET_MS;
+  while (sliceQueue.length > 0) {
+    const job = sliceQueue[0];
+    if (job.aborted) {
+      sliceQueue.shift();
+      continue;
+    }
+    while (job.index < job.rawLines.length) {
+      if (job.aborted) break;
+      const i = job.index;
+      const lineText = job.rawLines[i];
+      if (job.canReuse && job.prev && i < job.prev.rawLines.length && job.prev.rawLines[i] === lineText) {
+        const prevIn = i > 0 ? job.prev.states[i - 1] : job.tok.initial;
+        if (job.tok.same(job.state, prevIn)) {
+          job.lines.push(job.prev.lines[i]);
+          job.state = job.prev.states[i];
+          job.states.push(job.state);
+          job.index++;
+          if (performance.now() >= deadline) break;
+          continue;
+        }
+      }
+      const r = job.tok.line(lineText, job.state);
+      job.lines.push(tokensToPieces(lineText, r.tokens));
+      job.state = r.state;
+      job.states.push(job.state);
+      job.index++;
+      if (performance.now() >= deadline) break;
+    }
+    if (job.aborted) {
+      sliceQueue.shift();
+      continue;
+    }
+    if (job.index >= job.rawLines.length) {
+      sliceQueue.shift();
+      const result: IncrementalHighlightState = {
+        lang: job.lang,
+        rawLines: job.rawLines,
+        states: job.states,
+        lines: job.lines,
+      };
+      if (job.cache) putCached(job.lang, job.code, result.lines);
+      job.onDone(result);
+    }
+    if (performance.now() >= deadline) break;
+  }
+  if (sliceQueue.length > 0) scheduleSliceDrain();
+  else closeSliceChannelIfIdle();
+}
+
+/** Schedules large cold or heavy incremental tokenization across 4ms
+ * main-thread slices, returning a synchronous abort function for unmount /
+ * scroll-away cleanup. */
+export function scheduleHighlightSliced(
+  code: string,
+  id: string | undefined,
+  prev: IncrementalHighlightState | undefined,
+  options: HighlightIncrementalOptions | undefined,
+  onDone: (res: IncrementalHighlightState | undefined) => void,
+): () => void {
+  const l = langOf(id);
+  if (!l || code.length > MAX_HIGHLIGHT) return () => {};
+  const cache = options?.cache ?? true;
+  let aborted = false;
+  let job: SliceJob | undefined;
+
+  const enqueue = (tok: LineTokenizer) => {
+    if (aborted) return;
+    const rawLines = code.split(/\r?\n/);
+    const canReuse = Boolean(prev && prev.lang === l.id);
+    let prefix = 0;
+    if (canReuse && prev) {
+      const limit = Math.min(prev.rawLines.length, rawLines.length);
+      while (prefix < limit && prev.rawLines[prefix] === rawLines[prefix]) prefix++;
+      if (prefix === rawLines.length && rawLines.length === prev.rawLines.length) {
+        if (cache) putCached(l.id, code, prev.lines);
+        onDone(prev);
+        return;
+      }
+    }
+    const lines: Piece[][] = canReuse && prev ? prev.lines.slice(0, prefix) : [];
+    const states: unknown[] = canReuse && prev ? prev.states.slice(0, prefix) : [];
+    const state = prefix > 0 ? states[prefix - 1] : tok.initial;
+    job = {
+      lang: l.id,
+      code,
+      tok,
+      rawLines,
+      lines,
+      states,
+      canReuse,
+      prev,
+      cache,
+      state,
+      index: prefix,
+      aborted: false,
+      onDone,
+    };
+    sliceQueue.push(job);
+    scheduleSliceDrain();
+  };
+
+  const ready = tokenizers.get(l.id);
+  if (ready?.kind === 'ready') {
+    enqueue(ready.value);
+  } else {
+    void lineTokenizer(l.id).then(
+      (tok) => {
+        if (aborted) return;
+        if (!tok) {
+          onDone(undefined);
+          return;
+        }
+        enqueue(tok);
+      },
+      () => {},
+    );
+  }
+
+  return () => {
+    aborted = true;
+    if (job) {
+      job.aborted = true;
+      const idx = sliceQueue.indexOf(job);
+      if (idx >= 0) sliceQueue.splice(idx, 1);
+      job = undefined;
+      closeSliceChannelIfIdle();
+    }
+  };
 }

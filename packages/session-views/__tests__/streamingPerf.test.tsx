@@ -5,17 +5,39 @@
 // 2. `<Pieces>` memoizes each line (`CodeLine`) so unchanged prefix lines skip reconciliation.
 // 3. `useObserveMountedItems` does not re-measure unchanged items or call `getComputedStyle` on streaming tail updates.
 
-import { act, createElement, useRef } from 'react';
-import { describe, expect, it, vi } from 'vitest';
-import type { Conversation as State, Item } from '@workspace/conversation/model';
+import { act, createElement, createRef, useRef } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Conversation as State, ImageContent, Item, ToolDiff, ToolItem } from '@workspace/conversation/model';
+import { clearSavedScrolls, peekSavedScroll } from '@workspace/conversation/scrollState';
+import { FakeSource, prompt } from '@workspace/conversation/testing/fakeSource';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
+import { Conversation, type ConversationHandle } from '@workspace/session-views/conversation/Conversation';
+import * as convDiff from '@workspace/session-views/conversation/diff';
+import { Blocks, clearBlobUrlPool, MAX_BLOB_URLS, type ItemContext } from '@workspace/session-views/conversation/parts';
+import { readDiff, ToolCallView } from '@workspace/session-views/conversation/ToolCall';
 import { Code, Pieces } from '@workspace/session-views/highlight/Code';
-import { highlight, highlightCached, highlightIncrementalSync, type Piece } from '@workspace/session-views/highlight/highlighter';
+import {
+  COLD_SYNC_MAX_CHARS,
+  highlight,
+  highlightCached,
+  highlightIncrementalSync,
+  type Piece,
+} from '@workspace/session-views/highlight/highlighter';
 import { markdownBody } from '@workspace/session-views/markdown/MarkdownBody';
 import { useObserveMountedItems, useVirtualLayoutCache } from '../src/conversation/view/useItemHeightObserver';
+import { SCROLL_SAVE_DEBOUNCE_MS } from '../src/conversation/view/useVirtualSelection';
 import type { VirtualRange } from '../src/conversation/virtual';
 
 const ui = withTestRoot();
+
+afterEach(async () => {
+  await ui.unmount();
+  clearBlobUrlPool();
+  clearSavedScrolls();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe('streaming cache eviction guards', () => {
   it('does not write or evict settled parseCache entries while live === true', async () => {
@@ -244,5 +266,452 @@ describe('useObserveMountedItems', () => {
       csSpy.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('disconnects ResizeObserver when hidden and re-observes & re-measures when shown again', async () => {
+    let disconnects = 0;
+    const observed = new Set<Element>();
+    class FakeResizeObserver {
+      observe(el: Element) {
+        observed.add(el);
+      }
+      unobserve(el: Element) {
+        observed.delete(el);
+      }
+      disconnect() {
+        disconnects++;
+        observed.clear();
+      }
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    let itemHeight = 40;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      () =>
+        ({
+          top: 0,
+          bottom: itemHeight,
+          left: 0,
+          right: 400,
+          width: 400,
+          height: itemHeight,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+    vi.spyOn(window, 'getComputedStyle').mockImplementation(() => ({ marginTop: '10px' }) as unknown as CSSStyleDeclaration);
+
+    const items = [{ id: 'm:0', kind: 'agent', text: 'hello' }] as unknown as Item[];
+    let measuredOut: Map<string, number> | undefined;
+    function Harness({ isShown }: { isShown: boolean }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const listRef = useRef<HTMLDivElement>(null);
+      const convRef = useRef<State>({
+        items,
+        byId: new Map(items.map((it) => [it.id, it])),
+        unknown: false,
+      } as unknown as State);
+      const shownRef = useRef(isShown);
+      shownRef.current = isShown;
+      const atEndRef = useRef(true);
+      const restoreRef = useRef(undefined);
+      const cache = useVirtualLayoutCache(convRef);
+      measuredOut = cache.measuredRef.current;
+      useObserveMountedItems({
+        cache,
+        scrollRef,
+        listRef,
+        convRef,
+        shownRef,
+        isShown,
+        atEndRef,
+        restoreActiveRef: restoreRef,
+        items,
+        range: { start: 0, end: 1 },
+      });
+      return createElement(
+        'div',
+        {
+          ref: (el: HTMLDivElement | null) => {
+            scrollRef.current = el;
+            if (el)
+              Object.defineProperty(el, 'clientHeight', {
+                value: 600,
+                configurable: true,
+              });
+          },
+        },
+        createElement('div', { ref: listRef }, createElement('div', { className: 'conv-item', 'data-item': 'm:0' })),
+      );
+    }
+
+    await act(async () => ui.draw(createElement(Harness, { isShown: true })));
+    expect(observed.size).toBe(1);
+    expect(measuredOut?.get('m:0')).toBe(50);
+
+    // Hide: ResizeObserver disconnects and clears observed nodes.
+    await act(async () => ui.draw(createElement(Harness, { isShown: false })));
+    expect(disconnects).toBe(1);
+    expect(observed.size).toBe(0);
+
+    // Item resized while hidden; showing again re-observes and re-measures immediately.
+    itemHeight = 95;
+    await act(async () => ui.draw(createElement(Harness, { isShown: true })));
+    expect(observed.size).toBe(1);
+    expect(measuredOut?.get('m:0')).toBe(105);
+  });
+});
+
+describe('byte-capped parseCache & highlightCache', () => {
+  it('evicts oldest parseCache entries once the 12 MiB byte cap is exceeded even well under 256 entries', async () => {
+    const calls: string[] = [];
+    const SpyRenderer = ((props: { children?: string | null }) => {
+      const text = props.children ?? '';
+      calls.push(text);
+      return createElement('p', null, text);
+    }) as unknown as Parameters<typeof markdownBody>[0];
+
+    const Body = markdownBody(SpyRenderer, [], []);
+    // Each 160,000-char block estimates ~1.6 MiB in parseCache; 10 blocks (~16 MiB) exceed 12 MiB with count 10 << 256.
+    const blocks = Array.from({ length: 10 }, (_, i) => `block-${i}-${'x'.repeat(160_000)}`);
+    for (const b of blocks) {
+      await act(async () => ui.draw(createElement(Body, { text: b, variant: 'compact' })));
+    }
+    expect(calls).toHaveLength(10);
+
+    // Newest block is still cached (0 new Renderer calls).
+    calls.length = 0;
+    await act(async () => ui.draw(createElement(Body, { text: blocks[9], variant: 'compact' })));
+    expect(calls).toHaveLength(0);
+
+    // Oldest block was evicted by the 12 MiB byte ceiling (forces re-parse).
+    await act(async () => ui.draw(createElement(Body, { text: blocks[0], variant: 'compact' })));
+    expect(calls).toHaveLength(1);
+  });
+
+  it('evicts oldest highlightCache entries once the 8 MiB byte cap is exceeded even well under 256 entries', async () => {
+    // Each ~90 KiB block has ~2,500 lines and ~1.5 MiB estimated Piece[][] footprint; 8 blocks (~12 MiB) exceed 8 MiB.
+    const makeBigCode = (tag: number) => Array.from({ length: 2400 }, (_, i) => `const v_${tag}_${i} = "${i}"; // note`).join('\n');
+    const codes = Array.from({ length: 8 }, (_, idx) => makeBigCode(idx));
+    for (const c of codes) {
+      const lines = await highlight(c, 'typescript');
+      expect(lines).toBeDefined();
+    }
+    expect(highlightCached(codes[7], 'typescript')).toBeDefined();
+    expect(highlightCached(codes[0], 'typescript')).toBeUndefined();
+  });
+});
+
+describe('async cold large Code rendering & abort-on-unmount', () => {
+  it('renders plain <code class="md-code-plain"> synchronously with 0 CLS, highlights asynchronously, and aborts on unmount', async () => {
+    // Ensure the TypeScript line tokenizer is already loaded so sync path WOULD run if not gated.
+    await act(async () => {
+      ui.draw(createElement(Code, { text: 'const warm = 1;', lang: 'typescript' }));
+    });
+    for (
+      let i = 0;
+      i < 15 &&
+      !highlightIncrementalSync('const warm = 1;', 'typescript', undefined, {
+        cache: false,
+      });
+      i++
+    ) {
+      await act(async () => void (await Promise.resolve()));
+    }
+    expect(
+      highlightIncrementalSync('const warm = 1;', 'typescript', undefined, {
+        cache: false,
+      }),
+    ).toBeDefined();
+
+    // 1. Cold large block (> 4,000 chars) renders plain synchronously in identical <pre><code> geometry.
+    const largeCode = Array.from({ length: 220 }, (_, i) => `export const value_${i}: number = ${i} * 2;`).join('\n');
+    expect(largeCode.length).toBeGreaterThan(COLD_SYNC_MAX_CHARS);
+    expect(highlightCached(largeCode, 'typescript')).toBeUndefined();
+
+    // Synchronous act commits render + useEffect without flushing the async MessageChannel slice yet.
+    act(() => {
+      ui.draw(createElement(Code, { text: largeCode, lang: 'typescript' }));
+    });
+    expect(ui.host.querySelector('pre code.md-code-plain')?.textContent).toBe(largeCode);
+    expect(ui.host.querySelector('pre code span.syn-keyword')).toBeNull();
+    expect(highlightCached(largeCode, 'typescript')).toBeUndefined();
+
+    // Slice queue drains asynchronously and commits highlighted spans via startTransition.
+    for (let i = 0; i < 20 && !highlightCached(largeCode, 'typescript'); i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 5));
+      });
+    }
+    expect(ui.host.querySelector('pre code span.syn-keyword')).not.toBeNull();
+    expect(ui.host.querySelector('code.md-code-plain')).toBeNull();
+    expect(ui.host.querySelector('pre code')?.textContent).toBe(largeCode);
+    expect(highlightCached(largeCode, 'typescript')).toBeDefined();
+
+    // 2. Remounting the now-cached large block hits highlightCache synchronously on frame 1 (no .md-code-plain).
+    await ui.unmount();
+    act(() => {
+      ui.draw(createElement(Code, { text: largeCode, lang: 'typescript' }));
+    });
+    expect(ui.host.querySelector('code.md-code-plain')).toBeNull();
+    expect(ui.host.querySelector('pre code span.syn-keyword')).not.toBeNull();
+
+    // 3. Unmounting a fresh cold large block immediately aborts its queued slice job (never populates highlightCache).
+    const abortedCode = Array.from({ length: 600 }, (_, i) => `const aborted_${i}: string = "line_${i}";`).join('\n');
+    expect(abortedCode.length).toBeGreaterThan(COLD_SYNC_MAX_CHARS);
+    expect(highlightCached(abortedCode, 'typescript')).toBeUndefined();
+
+    await ui.unmount();
+    act(() => {
+      ui.draw(createElement(Code, { text: abortedCode, lang: 'typescript' }));
+    });
+    expect(ui.host.querySelector('pre code.md-code-plain')?.textContent).toBe(abortedCode);
+    await ui.unmount();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(highlightCached(abortedCode, 'typescript')).toBeUndefined();
+  });
+});
+
+describe('ToolCall WeakMap diff cache across remount', () => {
+  it('caches readDiff and collapsed diffStat across virtualized unmount and remount', async () => {
+    const diffObj: ToolDiff = {
+      type: 'diff',
+      path: '/repo/src/app.ts',
+      oldText: 'const a = 1;\nconst b = 2;\n',
+      newText: 'const a = 1;\nconst b = 3;\nconst c = 4;\n',
+    };
+    const item: ToolItem = {
+      kind: 'tool',
+      id: 'tool:edit-cache',
+      title: 'Edit app.ts',
+      toolKind: 'edit',
+      status: 'completed',
+      locations: [{ path: '/repo/src/app.ts' }],
+      content: [diffObj],
+    };
+    const ctx: ItemContext = { agent: 'Claude' };
+    const statSpy = vi.spyOn(convDiff, 'diffStat');
+
+    // readDiff returns identical Change reference across repeated calls.
+    const c1 = readDiff(diffObj);
+    const c2 = readDiff(diffObj);
+    expect(c2).toBe(c1);
+
+    // Mount -> unmount -> remount ToolCallView: diffStat runs ONCE total!
+    await act(async () => ui.draw(createElement(ToolCallView, { item, ctx })));
+    expect(ui.host.querySelector('.conv-stat')?.textContent).toBe('+2 −1');
+    expect(statSpy).toHaveBeenCalledTimes(1);
+
+    await ui.unmount();
+    await act(async () => ui.draw(createElement(ToolCallView, { item, ctx })));
+    expect(ui.host.querySelector('.conv-stat')?.textContent).toBe('+2 −1');
+    expect(statSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Base64Image ref-counted Blob URL pool', () => {
+  const ctx: ItemContext = { agent: 'Claude' };
+  const makeImgBlock = (i: number): ImageContent => ({
+    type: 'image',
+    mimeType: 'image/png',
+    data: btoa(`fake-png-bytes-${i}`),
+  });
+
+  it('caches base64 validation, uses ref-counted LRU Blob URLs, never revokes mounted images, and falls back to data URLs', async () => {
+    const created: string[] = [];
+    const revoked: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => {
+      const url = `blob:pool/${created.length}`;
+      created.push(url);
+      return url;
+    });
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revoked.push(url);
+    });
+    try {
+      // 1. WeakMap caches base64 validation per ImageContent instance; img has decoding="async" loading="lazy".
+      let dataReads = 0;
+      const trackedImg: ImageContent = {
+        type: 'image',
+        mimeType: 'image/png',
+        get data() {
+          dataReads++;
+          return btoa('cached-img');
+        },
+      };
+      await act(async () => ui.draw(createElement(Blocks, { blocks: [trackedImg], ctx })));
+      const imgEl = ui.host.querySelector<HTMLImageElement>('img.conv-image')!;
+      expect(imgEl.getAttribute('src')).toBe('blob:pool/0');
+      expect(imgEl.getAttribute('decoding')).toBe('async');
+      expect(imgEl.getAttribute('loading')).toBe('lazy');
+      // First render reads data for validation + render; subsequent renders skip regex validation.
+      const readsAfterFirst = dataReads;
+      await act(async () => ui.draw(createElement(Blocks, { blocks: [trackedImg], ctx })));
+      expect(dataReads - readsAfterFirst).toBe(1);
+      await ui.unmount();
+      clearBlobUrlPool();
+      created.length = 0;
+      revoked.length = 0;
+
+      // 2. Mounting > MAX_BLOB_URLS (35) images simultaneously revokes ZERO while all are mounted!
+      const manyBlocks = Array.from({ length: MAX_BLOB_URLS + 3 }, (_, i) => makeImgBlock(i));
+      await act(async () => ui.draw(createElement(Blocks, { blocks: manyBlocks, ctx })));
+      expect(created).toHaveLength(MAX_BLOB_URLS + 3);
+      expect(revoked).toHaveLength(0);
+
+      // Unmounting all 35 drops refCount -> 0 and immediately evicts the 3 oldest down to MAX_BLOB_URLS (32).
+      await ui.unmount();
+      expect(revoked).toEqual(['blob:pool/0', 'blob:pool/1', 'blob:pool/2']);
+
+      // Mounting a 36th distinct image evicts the next LRU unreferenced entry (blob:pool/3).
+      await act(async () => ui.draw(createElement(Blocks, { blocks: [makeImgBlock(999)], ctx })));
+      expect(revoked).toEqual(['blob:pool/0', 'blob:pool/1', 'blob:pool/2', 'blob:pool/3']);
+      await ui.unmount();
+
+      // 3. Fallback to data: URL when URL.createObjectURL is unavailable.
+      (URL as unknown as { createObjectURL?: unknown }).createObjectURL = undefined;
+      const fallbackBlock = makeImgBlock(500);
+      await act(async () => ui.draw(createElement(Blocks, { blocks: [fallbackBlock], ctx })));
+      expect(ui.host.querySelector('img.conv-image')?.getAttribute('src')).toBe(`data:image/png;base64,${fallbackBlock.data}`);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+});
+
+describe('useVirtualSelection virtual-offset debounced scroll & hidden listener detachment', () => {
+  it('computes scroll anchor with 0 getBoundingClientRect calls, debounces setSavedScroll 120ms, flushes on hide/toEnd/unmount, and detaches listeners when hidden', async () => {
+    vi.useFakeTimers();
+    const observedEls = new Set<Element>();
+    class TrackingResizeObserver {
+      readonly own = new Set<Element>();
+      observe(el: Element) {
+        this.own.add(el);
+        observedEls.add(el);
+      }
+      unobserve(el: Element) {
+        this.own.delete(el);
+        observedEls.delete(el);
+      }
+      disconnect() {
+        for (const el of this.own) observedEls.delete(el);
+        this.own.clear();
+      }
+    }
+    vi.stubGlobal('ResizeObserver', TrackingResizeObserver);
+
+    const winAdd = vi.spyOn(window, 'addEventListener');
+    const winRemove = vi.spyOn(window, 'removeEventListener');
+    const docAdd = vi.spyOn(document, 'addEventListener');
+    const docRemove = vi.spyOn(document, 'removeEventListener');
+
+    const source = new FakeSource('chat-debounced-scroll');
+    for (let i = 0; i < 30; i++) source.emit(prompt(`turn ${i}`));
+    const handleRef = createRef<ConversationHandle>();
+
+    await act(async () =>
+      ui.draw(
+        createElement(Conversation, {
+          ref: handleRef,
+          source,
+          kind: 'claude',
+          shown: true,
+        }),
+      ),
+    );
+    const log = ui.host.querySelector<HTMLElement>('[role="log"]')!;
+    let scrollTop = 320;
+    Object.defineProperties(log, {
+      scrollHeight: { configurable: true, get: () => 2400 },
+      clientHeight: { configurable: true, get: () => 500 },
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = v;
+        },
+      },
+    });
+
+    // Scroll away into the browsing slice, then verify active scrolling invokes ZERO getBoundingClientRect() calls!
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    const bcrSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+    scrollTop = 340;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    scrollTop = 360;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(bcrSpy).toHaveBeenCalledTimes(0);
+
+    // Debounced 120ms: NOT persisted at 50ms, persisted at 120ms with virtual anchorItemId.
+    vi.advanceTimersByTime(50);
+    expect(peekSavedScroll('chat-debounced-scroll')).toBeUndefined();
+    vi.advanceTimersByTime(SCROLL_SAVE_DEBOUNCE_MS);
+    const saved = peekSavedScroll('chat-debounced-scroll');
+    expect(saved).toMatchObject({ atEnd: false, scrollTop: 360 });
+    expect(saved?.anchorItemId).toBeTruthy();
+
+    // New scroll flushed immediately on shown: true -> false (before 120ms debounce!).
+    scrollTop = 640;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(peekSavedScroll('chat-debounced-scroll')?.scrollTop).toBe(360);
+
+    const list = ui.host.querySelector<HTMLElement>('.conv-list')!;
+    expect(observedEls.has(log)).toBe(true);
+    expect(observedEls.has(list)).toBe(true);
+    expect([...observedEls].some((el) => el.hasAttribute('data-item'))).toBe(true);
+    winRemove.mockClear();
+    docRemove.mockClear();
+    await act(async () =>
+      ui.draw(
+        createElement(Conversation, {
+          ref: handleRef,
+          source,
+          kind: 'claude',
+          shown: false,
+        }),
+      ),
+    );
+    expect(peekSavedScroll('chat-debounced-scroll')?.scrollTop).toBe(640);
+    // Scroll/list/item ResizeObservers disconnected and window/document listeners removed while hidden!
+    expect(observedEls.has(log)).toBe(false);
+    expect(observedEls.has(list)).toBe(false);
+    expect([...observedEls].some((el) => el.hasAttribute('data-item'))).toBe(false);
+    expect(winRemove.mock.calls.map((c) => c[0])).toEqual(expect.arrayContaining(['pointerup', 'pointercancel', 'blur']));
+    expect(docRemove.mock.calls.map((c) => c[0])).toContain('selectionchange');
+
+    // Showing again re-attaches listeners and ResizeObservers; toEnd() flushes immediately.
+    winAdd.mockClear();
+    docAdd.mockClear();
+    await act(async () =>
+      ui.draw(
+        createElement(Conversation, {
+          ref: handleRef,
+          source,
+          kind: 'claude',
+          shown: true,
+        }),
+      ),
+    );
+    expect(observedEls.has(log)).toBe(true);
+    expect(observedEls.has(list)).toBe(true);
+    expect([...observedEls].some((el) => el.hasAttribute('data-item'))).toBe(true);
+    expect(winAdd.mock.calls.map((c) => c[0])).toEqual(expect.arrayContaining(['pointerup', 'pointercancel', 'blur']));
+    expect(docAdd.mock.calls.map((c) => c[0])).toContain('selectionchange');
+
+    await act(async () => handleRef.current!.scrollToEnd());
+    expect(peekSavedScroll('chat-debounced-scroll')?.atEnd).toBe(true);
+
+    // Pending scroll change flushes immediately on unmount without waiting 120ms.
+    scrollTop = 180;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(peekSavedScroll('chat-debounced-scroll')?.atEnd).toBe(true);
+    await ui.unmount();
+    expect(peekSavedScroll('chat-debounced-scroll')).toMatchObject({
+      atEnd: false,
+      scrollTop: 180,
+    });
   });
 });
