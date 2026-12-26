@@ -190,6 +190,7 @@ export class Chat {
       spec: (k) => h.spec(k),
       env: (sig) => h.env(sig),
       emit: (ev) => void this.emit(ev),
+      emitBatch: (evs) => void this.emitBatch(evs),
       emitInfo: () => this.emitInfo(),
       madeSeq: () => this.madeSeq(),
       save: () => this.save(),
@@ -445,6 +446,9 @@ export class Chat {
   }
   emit(ev: chat.Event): Emitted {
     return this.flow.emit(ev);
+  }
+  emitBatch(evs: readonly chat.Event[]): Emitted {
+    return this.flow.emitBatch(evs);
   }
   live(ev: chat.Event): void {
     this.flow.live(ev);

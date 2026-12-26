@@ -233,6 +233,81 @@ describe('the checks (unit)', () => {
     }
   });
 
+  test('async writeIndex commits via index.lock, preserves worktree mode & stat, and blocks symlinked parents', async () => {
+    const dir = tempDir('git-writeindex-async-');
+    const gitDir = join(dir, '.git');
+    const subDir = join(dir, 'sub');
+    const outsideDir = tempDir('git-writeindex-outside-');
+    mkdirSync(gitDir, { recursive: true });
+    mkdirSync(subDir, { recursive: true });
+    const indexPath = join(gitDir, 'index');
+    const wtPath = join(subDir, 'run.sh');
+    writeFileSync(indexPath, 'old-index-bytes', { mode: 0o644 });
+    writeFileSync(wtPath, '#!/bin/sh\necho old\n', { mode: 0o755 });
+
+    const oldOid = 'a'.repeat(40);
+    const newOid = 'b'.repeat(40);
+    let currentOid = oldOid;
+    let currentBlob = '#!/bin/sh\necho old\n';
+
+    const repo = new Repo(
+      {
+        run: (_d, _r, rn) => {
+          const [cmd] = rn.args;
+          const ok = (out = '') => Promise.resolve({ out: Buffer.from(out), err: Buffer.alloc(0), code: 0, cut: false });
+          if (cmd === 'hash-object') return ok(newOid + '\n');
+          if (cmd === 'rev-parse') return ok(indexPath + '\n');
+          if (cmd === 'ls-files') return ok(`100755 ${currentOid} 0\tsub/run.sh\0`);
+          if (cmd === 'update-index') {
+            if (rn.indexFile) writeFileSync(rn.indexFile, `updated-index:${rn.stdin ?? ''}`);
+            return ok('');
+          }
+          if (cmd === 'cat-file') return ok(currentBlob);
+          return Promise.reject(new Fail('git_failed', 400, `unexpected ${cmd}`));
+        },
+        expand: (p) => p,
+      },
+      dir,
+      false,
+    );
+
+    const events: string[] = [];
+    const res = await writeIndex(repo, { path: 'sub/run.sh', text: '#!/bin/sh\necho new\n', expectedOid: oldOid }, 5000, {
+      beforeIndexCommit: async ({ lockPath }) => {
+        await Promise.resolve();
+        expect(existsSync(lockPath)).toBe(true);
+        events.push('beforeIndexCommit');
+      },
+      beforeWorktreeWrite: async () => {
+        await Promise.resolve();
+        expect(existsSync(`${indexPath}.lock`)).toBe(false);
+        events.push('beforeWorktreeWrite');
+      },
+    });
+    expect(events).toEqual(['beforeIndexCommit', 'beforeWorktreeWrite']);
+    expect(res.oid).toBe(newOid);
+    expect(res.mode).toBe('100755');
+    expect(res.worktreeSync).toBe('synced_equal');
+    expect(res.worktreeStat?.stamp).toMatch(/^[a-f0-9]{32}$/);
+    expect(readFileSync(indexPath, 'utf8')).toContain(`100755 blob ${newOid}\tsub/run.sh`);
+    expect(readFileSync(wtPath, 'utf8')).toBe('#!/bin/sh\necho new\n');
+    expect(statSync(wtPath).mode & 0o777).toBe(0o755);
+
+    // Replacing parent directory with a symlink before writeback is caught asynchronously.
+    currentOid = newOid;
+    currentBlob = '#!/bin/sh\necho new\n';
+    const outsideTarget = join(outsideDir, 'run.sh');
+    writeFileSync(outsideTarget, 'outside-untouched\n');
+    const symRes = await writeIndex(repo, { path: 'sub/run.sh', text: '#!/bin/sh\necho evil\n', expectedOid: newOid }, 5000, {
+      beforeWorktreeWrite: () => {
+        rmSync(subDir, { recursive: true, force: true });
+        symlinkSync(outsideDir, subDir);
+      },
+    });
+    expect(symRes.worktreeSync).toBe('index_only_changed');
+    expect(readFileSync(outsideTarget, 'utf8')).toBe('outside-untouched\n');
+  });
+
   test('without git the actions fail git_missing', async () => {
     g = await gitRig({ git: () => null });
     const dir = join(realpathSync(g.home), 'repo');

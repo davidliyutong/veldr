@@ -22,7 +22,7 @@ import { HCError, type Conn, type Stream, type Terminal } from '../../../backend
 import { dialHC } from '../../../backend/machine/hidden.ts';
 import type { Memory } from './memory.ts';
 import { PAINT_END, endOf, restoredByCore, screenHash, stripTitles } from './paint.ts';
-import { BusyError, NewerTablesError, Store, clamp, screenKey, type Meta } from './store.ts';
+import { BusyError, LeaseLostError, NewerTablesError, Store, clamp, screenKey, type Meta } from './store.ts';
 
 /** The bounds of a capture's waits. */
 export interface Timing {
@@ -160,20 +160,34 @@ export async function capture(env: CaptureEnv, p: HistoryCaptureParams, signal: 
     throw storeError(e);
   }
   const s = opened.store;
+  const state = { dirty: false };
   try {
     res.removed = opened.removed + s.pruneAge(env.now(), lim.days);
-    await run(env, s, lim, res, signal);
+    await run(env, s, lim, res, signal, state);
     return res;
   } finally {
-    res.bytes = s.total();
-    s.close();
+    try {
+      if (state.dirty) s.syncDurable();
+    } catch (e) {
+      if (!(e instanceof LeaseLostError)) throw storeError(e);
+    } finally {
+      res.bytes = s.total();
+      s.close();
+    }
   }
 }
 
 /** A capture once the store is open: what the terminal core's records say
  * no longer belongs goes, the limits apply, then each capturable terminal
  * is captured, those captured longest ago first. */
-async function run(env: CaptureEnv, s: Store, lim: Limits, res: HistoryCaptureResult, signal: AbortSignal): Promise<void> {
+async function run(
+  env: CaptureEnv,
+  s: Store,
+  lim: Limits,
+  res: HistoryCaptureResult,
+  signal: AbortSignal,
+  state: { dirty: boolean },
+): Promise<void> {
   let conn: Conn;
   try {
     conn = await dialHC(env.hcSocket, signal);
@@ -191,19 +205,21 @@ async function run(env: CaptureEnv, s: Store, lim: Limits, res: HistoryCaptureRe
     const byAddr = new Map(terminals.map((t) => [t.address, t]));
     const mem = env.memory;
     const now = env.now();
+    const toRemove: string[] = [];
     for (const addr of [...s.terms.keys()]) {
       const t = byAddr.get(addr);
       if (t && finishedForGood(t)) {
-        if (s.remove(addr)) res.removed++;
+        toRemove.push(addr);
       } else if (t) mem.vanished.forget(addr);
       else {
         // Gone from the records: kept for the grace, in which a page may
         // give them to the terminal that took its place (adopt).
         const since = mem.vanished.get(addr);
         if (since === undefined) mem.vanished.set(addr, now);
-        else if (now - since >= env.timing.goneGraceMs && s.remove(addr)) res.removed++;
+        else if (now - since >= env.timing.goneGraceMs) toRemove.push(addr);
       }
     }
+    if (toRemove.length > 0) res.removed += s.removeMany(toRemove);
     mem.vanished.keepOnly(new Set(s.terms.keys()));
     res.evicted += s.fit(lim.terminals, lim.total);
     const todo = terminals.filter(capturable);
@@ -215,7 +231,9 @@ async function run(env: CaptureEnv, s: Store, lim: Limits, res: HistoryCaptureRe
     };
     const order = new Map(todo.map((t) => [t.address, lastTried(t.address)]));
     todo.sort((a, b) => order.get(a.address)! - order.get(b.address)! || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
-    const c = new Capturer(conn, s, lim, env);
+    const c = new Capturer(conn, s, lim, env, () => {
+      state.dirty = true;
+    });
     for (const t of todo) {
       let code = 'timeout';
       let evicted = 0;
@@ -265,15 +283,17 @@ class Capturer {
   private readonly s: Store;
   private readonly lim: Limits;
   private readonly env: CaptureEnv;
+  private readonly markDirty: () => void;
   /** The terminals captured in this capture, which its later terminals do
    * not evict. */
   private readonly written = new Set<string>();
 
-  constructor(conn: Conn, s: Store, lim: Limits, env: CaptureEnv) {
+  constructor(conn: Conn, s: Store, lim: Limits, env: CaptureEnv, markDirty: () => void) {
     this.conn = conn;
     this.s = s;
     this.lim = lim;
     this.env = env;
+    this.markDirty = markDirty;
   }
 
   /** Captures terminal t: "" when it wrote a new current generation,
@@ -299,7 +319,8 @@ class Capturer {
     const fromEarlierBoot = predatesBoot(before?.cur?.at, this.env.bootedAt?.());
     if (before?.cur && (before.cur.pid !== pid || fromEarlierBoot)) {
       try {
-        s.rotate(addr, { clearPid: fromEarlierBoot });
+        s.rotate(addr, { clearPid: fromEarlierBoot, durable: false });
+        this.markDirty();
       } catch {
         return { code: 'write', evicted: 0 };
       }
@@ -364,7 +385,8 @@ class Capturer {
       rows: p.rows,
     };
     try {
-      s.write(m, data);
+      s.write(m, data, false);
+      this.markDirty();
     } catch {
       return { code: 'write', evicted: room.evicted };
     }

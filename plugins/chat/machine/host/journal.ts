@@ -108,6 +108,8 @@ export const MIGRATIONS: readonly string[] = [
   // preamble_injected: whether the ACP first-turn managed preamble was sent.
   `ALTER TABLE chats ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
 	ALTER TABLE chats ADD COLUMN preamble_injected INTEGER NOT NULL DEFAULT 0;`,
+  // Covering index for type-filtered queries (eventsOf, clientIDs).
+  `CREATE INDEX IF NOT EXISTS events_chat_t_seq ON events (chat, t, seq);`,
 ];
 
 /** What the journal keeps of a chat. */
@@ -355,28 +357,45 @@ export class Journal {
   /** Stores an event of a chat with what it changes of the chat's row:
    * only after the chat's event before it (prev, the row's seq), so that a
    * log never has a hole (JournalError with gap otherwise). */
-  async appendEvent(chatId: string, prev: number, e: Stored, row: AppendRow): Promise<void> {
-    const b = Buffer.from(e.line, 'utf8');
-    this.queued += b.length;
+  appendEvent(chatId: string, prev: number, e: Stored, row: AppendRow): Promise<void> {
+    return this.appendEvents(chatId, prev, [e], row);
+  }
+
+  /** Stores a contiguous batch of events of a chat with what the batch
+   * changes of the chat's row, in one transaction: only after the chat's
+   * event before the first one (firstPrev, the row's seq), so that a log
+   * never has a hole (JournalError with gap otherwise). */
+  async appendEvents(chatId: string, firstPrev: number, events: readonly Stored[], finalRow: AppendRow): Promise<void> {
+    if (events.length === 0) return;
+    const buffers = events.map((e) => Buffer.from(e.line, 'utf8'));
+    let totalBytes = 0;
+    for (const b of buffers) totalBytes += b.length;
+    const last = events[events.length - 1]!;
+    this.queued += totalBytes;
+    let prev = firstPrev;
     if (this.failAppends > 0) {
       this.failAppends--;
       // A statement the worker refuses: the transaction fails there.
       prev = -1;
     }
+    const steps: Step[] = [
+      {
+        sql: 'UPDATE chats SET seq = ?, updated = ?, turn_end = ?, history_after = ?, bytes = bytes + ?, fresh = ? WHERE id = ? AND seq = ?',
+        params: [last.seq, finalRow.updated, finalRow.turnEnd, finalRow.historyAfter, totalBytes, finalRow.fresh ? 1 : 0, chatId, prev],
+        expect: 1,
+      },
+    ];
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i]!;
+      steps.push({
+        sql: 'INSERT INTO events (chat, seq, t, item, at, json) VALUES (?, ?, ?, ?, ?, ?)',
+        params: [chatId, e.seq, e.t, e.item, e.at, buffers[i]!],
+      });
+    }
     try {
-      await this.tx(
-        {
-          sql: 'UPDATE chats SET seq = ?, updated = ?, turn_end = ?, history_after = ?, bytes = bytes + ?, fresh = ? WHERE id = ? AND seq = ?',
-          params: [e.seq, row.updated, row.turnEnd, row.historyAfter, b.length, row.fresh ? 1 : 0, chatId, prev],
-          expect: 1,
-        },
-        {
-          sql: 'INSERT INTO events (chat, seq, t, item, at, json) VALUES (?, ?, ?, ?, ?, ?)',
-          params: [chatId, e.seq, e.t, e.item, e.at, b],
-        },
-      );
+      await this.tx(...steps);
     } finally {
-      this.queued -= b.length;
+      this.queued -= totalBytes;
     }
   }
 

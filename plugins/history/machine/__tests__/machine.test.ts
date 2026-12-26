@@ -1,7 +1,7 @@
 // The history feature's machine side, driven through the wire as the hub
 // drives it (the kernel's call, the protocol's schemas), against a fake
 // terminal core (testdata/fakecore.ts).
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -18,7 +18,19 @@ import { limitsOf, type Timing } from '../capture.ts';
 import { parseRestoreScreen, restoreScreen, MAX_CONFIG } from '../config.ts';
 import { Memory } from '../memory.ts';
 import { endOf, paintText, restoredByCore, stripTitles } from '../paint.ts';
-import { COLUMNS, FEATURE, HOSTNAME, PROCESS_ID, Store, dbPath, openDB, scanMeta, type Meta, type MetaRow } from '../store.ts';
+import {
+  COLUMNS,
+  FEATURE,
+  HOSTNAME,
+  LeaseLostError,
+  PROCESS_ID,
+  Store,
+  dbPath,
+  openDB,
+  scanMeta,
+  type Meta,
+  type MetaRow,
+} from '../store.ts';
 import { historyProtocol } from '../../protocol.ts';
 import { FakeCore, finished, live } from '../../tests/fixtures/testdata/fakecore.ts';
 
@@ -754,6 +766,77 @@ describe('capture', () => {
     f.setText('t1', 'b');
     f.setPaint('t1', painter(10, 10, 'b'));
     expect((await capture(e)).captured).toBe(1);
+  });
+
+  test('batched capture defers durability to one trailing syncDurable(), skips sync when clean, and persists on rotation or timeout', async () => {
+    const e = await setup({ start: Date.now() });
+    const { f } = e;
+    const addrs = ['t1', 't2', 't3', 't4', 't5'];
+    f.set(...addrs.map((a, i) => live(a, 100 + i)));
+    plain(f, ...addrs);
+
+    const writeSpy = spyOn(Store.prototype, 'write');
+    const rotateSpy = spyOn(Store.prototype, 'rotate');
+    const syncSpy = spyOn(Store.prototype, 'syncDurable');
+    try {
+      // 1. Five live terminals captured -> 5 non-durable writes + exactly 1 trailing syncDurable().
+      let res = await capture(e);
+      expect(res.captured).toBe(5);
+      expect(writeSpy).toHaveBeenCalledTimes(5);
+      for (const callArgs of writeSpy.mock.calls) expect(callArgs[2]).toBe(false);
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+      for (const a of addrs) expect(metaOf(e, a)).not.toBeNull();
+
+      // 2. Quiet capture (all skipped) -> 0 writes and 0 syncDurable() calls.
+      writeSpy.mockClear();
+      syncSpy.mockClear();
+      res = await capture(e);
+      expect([res.captured, res.skipped]).toEqual([0, 5]);
+      expect(writeSpy).toHaveBeenCalledTimes(0);
+      expect(syncSpy).toHaveBeenCalledTimes(0);
+
+      // 3. Rotation-only capture (pid changed, new grab fails) still runs 1 trailing syncDurable().
+      rotateSpy.mockClear();
+      syncSpy.mockClear();
+      f.set(live('t1', 999), ...addrs.slice(1).map((a, i) => live(a, 101 + i)));
+      f.setText('t1', 'new-shell');
+      f.setPaint('t1', () => null);
+      res = await capture(e);
+      expect([res.captured, res.failed]).toEqual([0, 1]);
+      expect(rotateSpy).toHaveBeenCalledTimes(1);
+      expect(rotateSpy.mock.calls[0]?.[1]).toMatchObject({ durable: false });
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+      expect(metaOf(e, 't1', true)?.pid).toBe(100);
+      expect(metaOf(e, 't1')).toBeNull();
+
+      // 4. Timeout partial progress: captured terminal before abort is still durably synced once.
+      const e2 = await setup({ timing: { captureMs: 80, firstByteMs: 120 } });
+      e2.f.set(live('a1', 1), live('a2', 2), live('a3', 3));
+      plain(e2.f, 'a1', 'a2', 'a3');
+      e2.f.setPaint('a2', () => null);
+      writeSpy.mockClear();
+      syncSpy.mockClear();
+      const partial = await capture(e2);
+      expect(partial.captured).toBe(1);
+      expect(partial.failed).toBe(2);
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+      expect(metaOf(e2, 'a1')).not.toBeNull();
+
+      // 5. Store.removeMany batches removals and Store.syncDurable enforces LeaseLostError.
+      const { store } = await Store.open(e.base, new Memory(), { wait: false });
+      try {
+        expect(store.removeMany(['t2', 't3', 't3', 'missing'])).toBe(2);
+        expect([metaOf(e, 't2'), metaOf(e, 't3'), metaOf(e, 't4') !== null]).toEqual([null, null, true]);
+        hold(e, 'other-owner', HOSTNAME, process.pid, Date.now() + 3600_000);
+        expect(() => store.syncDurable()).toThrow(LeaseLostError);
+      } finally {
+        store.close();
+      }
+    } finally {
+      writeSpy.mockRestore();
+      rotateSpy.mockRestore();
+      syncSpy.mockRestore();
+    }
   });
 });
 

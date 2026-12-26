@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Adapter as AdapterKind } from '../../../../../backend/shared/agents/kinds.ts';
@@ -7,7 +7,8 @@ import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { hostFile, open } from '../../../../../backend/shared/store/index.ts';
 import { acpAdapter } from '../../acp/adapter.ts';
 import { OPTION_ALLOW_ONCE, OPTION_REJECT_ONCE, type Adapter } from '../../adapter.ts';
-import { DB_NAME, MIGRATIONS } from '../../host/journal.ts';
+import { DB_NAME, JournalError, MIGRATIONS, type Stored } from '../../host/journal.ts';
+import { HISTORY_BATCH_MAX_BYTES, HISTORY_BATCH_MAX_EVENTS } from '../../host/chat/history.ts';
 import { Client, fakeSpecs, FAKE_KIND, type TestHost, eventually, testHosts, text } from './testing.ts';
 import { extended } from '../../../../../backend/shared/testdata/extended.ts';
 
@@ -2099,5 +2100,140 @@ describe('collaborating chats', () => {
     const h = await host();
     await h.newChat({ collab: true });
     expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+  });
+
+  test('batched history import commits exact seq/bytes in bounded transactions, flushes before title info, and rolls back atomically on failure', async () => {
+    const h = await host();
+
+    // 1. Verify append-only migration created events_chat_t_seq index.
+    const db = open(hostFile(h.base, DB_NAME), { migrations: MIGRATIONS });
+    try {
+      const idx = db.get<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'events_chat_t_seq'");
+      expect(idx?.name).toBe('events_chat_t_seq');
+    } finally {
+      db.close();
+    }
+
+    // 2. Import 260 events with a mid-stream title Info event after 150 events:
+    //    flushes at 128, flushes remaining 22 before Info, emits Info, then flushes 110.
+    const past: chat.Event[] = [];
+    for (let i = 1; i <= 150; i++) {
+      past.push({
+        t: 'update',
+        item: `m-${i}`,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `msg-${i}` } },
+      });
+    }
+    past.push({ t: 'info', chat: { title: 'Batched Title' } as chat.Chat });
+    for (let i = 151; i <= 260; i++) {
+      past.push({
+        t: 'update',
+        item: `m-${i}`,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `msg-${i}` } },
+      });
+    }
+    h.fake.past = past;
+
+    const batchSizes: number[] = [];
+    const appendSpy = spyOn(h.host.journal, 'appendEvents');
+    appendSpy.mockImplementation(async function (this: typeof h.host.journal, chatId, firstPrev, events, finalRow) {
+      batchSizes.push(events.length);
+      return await Object.getPrototypeOf(h.host.journal).appendEvents.call(this, chatId, firstPrev, events, finalRow);
+    });
+    try {
+      const res = await h.request({ op: chat.Op.New, kind: FAKE_KIND, cwd: h.cwd, resume: 'sess-batch', import: true });
+      await h.fake.session();
+      const id = res.chat!.id;
+      await eventually('batch import stored', () => h.chat(id).r.chat.seq >= 261 && h.chat(id).r.chat.title === 'Batched Title');
+      await h.chat(id).flush();
+
+      // At least one full 128-event batch, flushed before Info (22), then Info (1), then remaining 110.
+      expect(batchSizes.slice(0, 4)).toEqual([HISTORY_BATCH_MAX_EVENTS, 22, 1, 110]);
+
+      // Verify exact contiguous seq, event order around Info, and exact bytes accounting in SQLite.
+      const stored = await h.host.journal.allEvents(id);
+      const imported = stored.slice(0, 261);
+      expect(imported.map((e) => e.seq)).toEqual(Array.from({ length: 261 }, (_, i) => i + 1));
+      expect(imported[149]!.item).toBe('m-150');
+      expect(imported[150]!.t).toBe('info');
+      expect(imported[151]!.item).toBe('m-151');
+      const totalBytes = stored.reduce((sum, e) => sum + Buffer.byteLength(e.line, 'utf8'), 0);
+      expect(h.chat(id).r.bytes).toBe(totalBytes);
+      expect(h.chat(id).r.historyAfter).toBe('m-260');
+
+      // 3. Direct Journal.appendEvents CAS mismatch & failAppends roll back atomically without leaking backlog.
+      const beforeSeq = h.chat(id).r.chat.seq;
+      const beforeBytes = h.chat(id).r.bytes;
+      const beforeCount = stored.length;
+      const bogus: Stored[] = [
+        {
+          seq: beforeSeq + 1,
+          t: 'update',
+          item: 'bad-1',
+          at: Date.now(),
+          line: JSON.stringify({ seq: beforeSeq + 1, t: 'update', item: 'bad-1' }),
+        },
+        {
+          seq: beforeSeq + 2,
+          t: 'update',
+          item: 'bad-2',
+          at: Date.now(),
+          line: JSON.stringify({ seq: beforeSeq + 2, t: 'update', item: 'bad-2' }),
+        },
+      ];
+      // Wrong firstPrev (CAS mismatch).
+      const casErr = await h.host.journal
+        .appendEvents(id, beforeSeq + 99, bogus, { updated: Date.now(), turnEnd: 0, historyAfter: 'bad-2', fresh: false })
+        .catch((e) => e);
+      expect(casErr).toBeInstanceOf(JournalError);
+      expect((casErr as JournalError).gap).toBe(true);
+      expect(h.host.journal.backlog).toBe(0);
+      expect((await h.host.journal.allEvents(id)).length).toBe(beforeCount);
+
+      // failAppends rollback.
+      h.host.journal.failAppends = 1;
+      const failErr = await h.host.journal
+        .appendEvents(id, beforeSeq, bogus, { updated: Date.now(), turnEnd: 0, historyAfter: 'bad-2', fresh: false })
+        .catch((e) => e);
+      expect(failErr).toBeInstanceOf(JournalError);
+      expect((failErr as JournalError).gap).toBe(true);
+      expect(h.host.journal.backlog).toBe(0);
+      const loaded = (await h.host.journal.loadChats()).find((r) => r.chat.id === id)!;
+      expect(loaded.chat.seq).toBe(beforeSeq);
+      expect(loaded.bytes).toBe(beforeBytes);
+      expect((await h.host.journal.allEvents(id)).length).toBe(beforeCount);
+
+      // 4. Byte-threshold flush (> 512 KiB) splits fewer than 128 large events into multiple batches.
+      batchSizes.length = 0;
+      const bigText = 'x'.repeat(200 << 10);
+      h.fake.past = Array.from({ length: 5 }, (_, i) => ({
+        t: 'update',
+        item: `big-${i + 1}`,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: bigText } },
+      }));
+      const bigRes = await h.request({ op: chat.Op.New, kind: FAKE_KIND, cwd: h.cwd, resume: 'sess-big', import: true });
+      await h.fake.session();
+      await eventually('big batch stored', () => h.chat(bigRes.chat!.id).r.chat.seq >= 5);
+      // Each 200 KiB event pairs to 400 KiB <= 512 KiB, so 5 events flush as [2, 2, 1].
+      expect(HISTORY_BATCH_MAX_BYTES).toBe(512 << 10);
+      expect(batchSizes.slice(0, 3)).toEqual([2, 2, 1]);
+
+      // 5. Batched import with failAppends = 1 rolls back the entire batch atomically and fails the chat without holes.
+      h.fake.past = Array.from({ length: 12 }, (_, i) => ({
+        t: 'update',
+        item: `rb-${i + 1}`,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `rb-${i + 1}` } },
+      }));
+      h.host.journal.failAppends = 1;
+      const rbRes = await h.request({ op: chat.Op.New, kind: FAKE_KIND, cwd: h.cwd, resume: 'sess-rb', import: true });
+      const rbId = rbRes.chat!.id;
+      await eventually('rollback chat failed', () => h.chat(rbId).r.chat.state === 'failed');
+      await h.chat(rbId).flush();
+      const rbEvents = await h.host.journal.allEvents(rbId);
+      expect(rbEvents.some((e) => e.item.startsWith('rb-'))).toBe(false);
+      expect(rbEvents.map((e) => e.seq)).toEqual(Array.from({ length: rbEvents.length }, (_, i) => i + 1));
+    } finally {
+      appendSpy.mockRestore();
+    }
   });
 });
