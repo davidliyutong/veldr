@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDownAZ, Check, Clock, CopyPlus, ExternalLink, Pencil, PenTool, Plus, SearchX, Trash2 } from 'lucide-react';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
+import { useMinuteClock } from '@workspace/ui/scheduler';
 import { useWindow } from '@workspace/ui/window';
 import { BoardRename } from './BoardRename';
 import { storage } from '@workspace/client-core/brand';
@@ -260,7 +261,7 @@ export function WhiteboardsPanel() {
     filter: { value: query, onChange: setQuery, label: t('whiteboard.panel.filter') },
   });
 
-  const now = Date.now();
+  const now = useMinuteClock(shown.length > 0);
   return (
     <div className="whiteboard-panel">
       <List<WhiteboardSummary>

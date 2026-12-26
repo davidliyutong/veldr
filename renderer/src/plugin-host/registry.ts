@@ -1079,7 +1079,11 @@ function sameIndicators(a: readonly WorkspaceIndicator[], b: readonly WorkspaceI
 }
 
 function subscribeWorkspaceIndicators(fn: () => void): () => void {
+  const wasIdle = onWorkspaceIndicatorChange.resources().listeners === 0;
   const off = onWorkspaceIndicatorChange(fn);
+  // Indicators may have changed between the initial unsubscribed render and
+  // subscription start (where sync() runs with initial=true and does not bump).
+  if (wasIdle) indicatorVersion++;
   return () => {
     off();
     if (onWorkspaceIndicatorChange.resources().listeners === 0) indicatorSnapshots.clear();

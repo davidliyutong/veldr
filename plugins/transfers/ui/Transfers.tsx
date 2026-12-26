@@ -11,7 +11,7 @@ import { useStore } from '@host/windowState';
 import { actions } from '@host/workspace';
 import { t } from '@host/i18n';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
-import { FileOpenerService, serviceRegistry } from '@host/services';
+import { FileOpenerService, serviceRegistry, useService } from '@host/services';
 import { copyWithFeedback, IconButton } from '@workspace/ui';
 import { formatSize } from '@host/files';
 import { shortPath } from '@host/machine';
@@ -137,7 +137,7 @@ function Actions({ x }: { x: Transfer }) {
   const fileGen = useFileGeneration(x.m);
   const path = x.status === 'done' ? x.path : undefined;
   const resumable = x.status === 'failed' && canResumeUpload(x.id, fileGen);
-  const explorer = !!serviceRegistry.peek(FileOpenerService);
+  const explorer = !!useService(FileOpenerService);
   return (
     <>
       {resumable && (

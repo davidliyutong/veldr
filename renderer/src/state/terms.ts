@@ -631,9 +631,10 @@ export class TermModel {
     }
     if (!this.subscribed.has(m) || (msg.t !== 'backend' && this.store.backends.get(m)?.phase !== 'ready')) return;
     // A restart or replacement may report the same pid and start time on an older core.
-    const termEvent = msg.t === 'event' && typeof msg.terminal === 'string' ? String(msg.type) : undefined;
+    const eventType = msg.t === 'event' ? String(msg.type) : undefined;
+    const termEvent = msg.t === 'event' && typeof msg.terminal === 'string' ? eventType : undefined;
     const isImmediateEvent =
-      termEvent === 'doc' ||
+      eventType === 'doc' ||
       termEvent === 'created' ||
       termEvent === 'restarted' ||
       termEvent === 'removed' ||
@@ -656,7 +657,7 @@ export class TermModel {
       session?.replacements.delete(address);
     }
     const dirty = this.store.apply(msg);
-    if (msg.t === 'event' && termEvent === 'doc') {
+    if (msg.t === 'event' && eventType === 'doc') {
       const data = (msg.data ?? {}) as Record<string, unknown>;
       if (data.name === L.LAYOUT_DOCUMENT && typeof data.version === 'number') {
         if (this.session(m)?.announce(data.version)) this.loadLayout(m);

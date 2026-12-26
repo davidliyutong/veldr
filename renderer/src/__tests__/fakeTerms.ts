@@ -259,7 +259,7 @@ export class FakeHub {
             fm.version++;
             fm.layout = JSON.parse(JSON.stringify(params.value));
             res({ name: 'layout', version: fm.version });
-            return this.push({ t: 'event', m, type: 'doc', terminal: '', data: { name: 'layout', version: fm.version } });
+            return this.push({ t: 'event', m, type: 'doc', data: { name: 'layout', version: fm.version } });
           case 'terminal.run': {
             const rec = FakeHub.term(`t${this.next++}`, { cwd: params.cwd ?? '/home/u', argv: params.argv ?? ['/bin/zsh'] });
             fm.terminals.push(rec);

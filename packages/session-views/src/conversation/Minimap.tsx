@@ -159,6 +159,7 @@ function sameMinimapProps(a: MinimapProps, b: MinimapProps): boolean {
   const n = b.items.length;
   if (n === 0 || a.items.length !== n) return false;
   if (a.layout.totalHeight <= 0 || b.layout.totalHeight <= 0) return false;
+  if (a.layout.prefixVersion !== b.layout.prefixVersion) return false;
   if (itemsChangeIndex(a.items, b.items) < n - 1) return false;
   const aLast = a.items[n - 1];
   const bLast = b.items[n - 1];

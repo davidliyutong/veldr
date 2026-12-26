@@ -239,11 +239,11 @@ export function matches(r: Row, q: string): boolean {
   return false;
 }
 
-export function GraphPane({ m, view }: PaneViewProps) {
+export function GraphPane({ m, view, shown = true }: PaneViewProps) {
   // Rows are --h-row high, which scales with the UI font size.
   const ROW_H = useSize('row');
   const repo = String(view.repo ?? '');
-  const st = useRepo(m, repo);
+  const st = useRepo(m, repo, shown);
 
   // The refs shown (none: every branch), kept per repository.
   const [filter, setFilterNow] = useState<string[]>(() => loadPref<string[]>(filterKey(m, repo), []));
@@ -284,6 +284,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
     m,
     repo,
     version,
+    enabled: shown,
     pageSize: pageLimit,
     scopeKey: `${m}\u0000${repo}\u0000${filterKeyNow}\u0000${remotes}`,
     branches: filter.length ? filter : undefined,
@@ -370,12 +371,17 @@ export function GraphPane({ m, view }: PaneViewProps) {
     setHit(0);
     listRef.current?.focus({ preventScroll: true });
   };
-  useFindTarget(paneFindKey(m, L.viewKey(view.id)), rootRef, {
-    open: openFind,
-    next: () => step(1),
-    previous: () => step(-1),
-    close: closeFind,
-  });
+  useFindTarget(
+    paneFindKey(m, L.viewKey(view.id)),
+    rootRef,
+    {
+      open: openFind,
+      next: () => step(1),
+      previous: () => step(-1),
+      close: closeFind,
+    },
+    shown,
+  );
 
   // Layout: rows of ROW_H, the selected row's details under it.
   const selIndex = !selected

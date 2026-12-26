@@ -2007,6 +2007,24 @@ describe('plugin lifecycle regressions (suspended UX, lazy replay & subscription
       expect(viewNotified).toHaveBeenCalledTimes(1);
       expect(indNotified).toHaveBeenCalledTimes(1);
       expect([statusSubCount, viewSubCount, indSubCount]).toEqual([0, 0, 0]);
+
+      // Re-enable globally, then flip a per-machine override: must still notify listeners!
+      setValue('plugins.files.enabled', true);
+      statusNotified.mockClear();
+      viewNotified.mockClear();
+      indNotified.mockClear();
+      useSettings.setState((prev) => ({
+        values: {
+          ...prev.values,
+          'plugins.files.enabled': {
+            ...(prev.values['plugins.files.enabled'] ?? { value: true, source: 'default', default: true }),
+            machines: { m1: false },
+          },
+        },
+      }));
+      expect(statusNotified).toHaveBeenCalledTimes(1);
+      expect(viewNotified).toHaveBeenCalledTimes(1);
+      expect(indNotified).toHaveBeenCalledTimes(1);
     } finally {
       off1();
       off2();

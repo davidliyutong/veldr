@@ -36,9 +36,10 @@ export interface OpenFencedCode {
  * escapes/entities, 4+ space indented code blocks, or single-line openings
  * before the first newline, so those go through the full Markdown pipeline. */
 export function parseOpenFencedCode(segment: string): OpenFencedCode | undefined {
-  const nl = segment.indexOf('\n');
+  const normalized = segment.includes('\r') ? segment.replace(/\r\n?/g, '\n') : segment;
+  const nl = normalized.indexOf('\n');
   if (nl < 0) return undefined;
-  const firstLine = nl > 0 && segment.charCodeAt(nl - 1) === 13 ? segment.slice(0, nl - 1) : segment.slice(0, nl);
+  const firstLine = normalized.slice(0, nl);
   const open = TOP_OPEN_FENCE.exec(firstLine);
   if (!open) return undefined;
   const indent = open[1].length;
@@ -52,7 +53,7 @@ export function parseOpenFencedCode(segment: string): OpenFencedCode | undefined
   const info = trimmedInfo ? trimmedInfo.split(/[ \t]+/, 1)[0] : '';
   if (SPECIAL_FENCE_INFO.test(info)) return undefined;
 
-  const rawBody = segment.slice(nl + 1).replace(/\r\n/g, '\n');
+  const rawBody = normalized.slice(nl + 1);
   const lines = rawBody.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const close = TOP_CLOSE_FENCE.exec(lines[i]);
@@ -61,9 +62,9 @@ export function parseOpenFencedCode(segment: string): OpenFencedCode | undefined
   if (indent > 0) {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (line.charCodeAt(0) === 9) return undefined;
       let strip = 0;
       while (strip < indent && strip < line.length && line.charCodeAt(strip) === 32) strip++;
+      if (strip < indent && strip < line.length && line.charCodeAt(strip) === 9) return undefined;
       if (strip > 0) lines[i] = line.slice(strip);
     }
   }

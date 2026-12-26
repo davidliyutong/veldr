@@ -218,7 +218,7 @@ export function DatabasePane(props: PaneViewProps) {
   return <DatabaseSource key={JSON.stringify([m, pane, sqlitePathOf(view), connIdOf(view)])} {...props} />;
 }
 
-function DatabaseSource({ m, pane, view }: PaneViewProps) {
+function DatabaseSource({ m, pane, view, shown: paneShown = true }: PaneViewProps) {
   const access = useAccess();
   const toast = useStore((s) => s.toast);
 
@@ -373,9 +373,12 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     void loadDatabaseConnections().catch(() => {});
   }, [isSqlite]);
 
-  // React to external SQLite file or WAL directory writes while open.
+  const staleWhileHiddenRef = useRef(false);
+  const wasPaneShownRef = useRef(paneShown);
+
+  // React to external SQLite file or WAL directory writes while visible.
   useEffect(() => {
-    if (!isSqlite || !sqlitePath || !watch) return;
+    if (!paneShown || !isSqlite || !sqlitePath || !watch) return;
     let firstFile = true;
     let firstDir = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -411,7 +414,19 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
       offFile();
       offDir();
     };
-  }, [isSqlite, m, sqlitePath, watch]);
+  }, [paneShown, isSqlite, m, sqlitePath, watch]);
+
+  // Refresh once when a kept hidden pane becomes visible again and either
+  // SQLite file watching was paused or a hub event arrived while hidden.
+  useEffect(() => {
+    const becameShown = paneShown && !wasPaneShownRef.current;
+    wasPaneShownRef.current = paneShown;
+    if (!becameShown) return;
+    if (staleWhileHiddenRef.current || (isSqlite && sqlitePath)) {
+      staleWhileHiddenRef.current = false;
+      if (hasSource) setReloadTick((n) => n + 1);
+    }
+  }, [paneShown, isSqlite, sqlitePath, hasSource]);
 
   // Refresh SQLite schema/rows when machine transitions back to ready.
   const prevMachineStatusRef = useRef(machineStatus);
@@ -419,9 +434,10 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     const prev = prevMachineStatusRef.current;
     prevMachineStatusRef.current = machineStatus;
     if (isSqlite && prev !== undefined && prev !== 'ready' && machineStatus === 'ready') {
-      setReloadTick((n) => n + 1);
+      if (paneShown) setReloadTick((n) => n + 1);
+      else staleWhileHiddenRef.current = true;
     }
-  }, [isSqlite, machineStatus]);
+  }, [isSqlite, machineStatus, paneShown]);
 
   // React to /ws table/session/reconnect broadcasts from other tabs or hub.
   const prevEventSeqRef = useRef(lastDbEvent?.seq ?? 0);
@@ -429,16 +445,21 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     if (!lastDbEvent || lastDbEvent.seq === prevEventSeqRef.current) return;
     prevEventSeqRef.current = lastDbEvent.seq;
     if (mutatingRow) return;
+    const triggerReload = () => {
+      if (!hasSource) return;
+      if (paneShown) setReloadTick((n) => n + 1);
+      else staleWhileHiddenRef.current = true;
+    };
     if (lastDbEvent.kind === 'reconnect') {
-      if (hasSource) setReloadTick((n) => n + 1);
+      triggerReload();
       return;
     }
     if (lastDbEvent.kind === 'table' || lastDbEvent.kind === 'sessions') {
       if (isSqlite ? !lastDbEvent.m || lastDbEvent.m === m : !lastDbEvent.sessionId || lastDbEvent.sessionId === selectedConnId) {
-        if (hasSource) setReloadTick((n) => n + 1);
+        triggerReload();
       }
     }
-  }, [lastDbEvent, mutatingRow, hasSource, isSqlite, m, selectedConnId]);
+  }, [lastDbEvent, mutatingRow, hasSource, isSqlite, m, selectedConnId, paneShown]);
 
   // Load schema whenever the active source (SQLite path or connId) changes.
   useEffect(() => {
@@ -926,6 +947,7 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
       <div className="db-layout">
         <Navigator
           hidden={!sideOpen}
+          paneShown={paneShown}
           sqlitePath={sqlitePath}
           sqliteAllowWrite={sqliteAllowWrite}
           connections={connections}

@@ -7,7 +7,7 @@ import { useHubPlugins } from '../core/hubPlugins';
 import { useSettings } from '../core/settings';
 import type { PluginDef } from './api';
 import { DisposableStore, pluginHost, safeInvoke, subscribeSuspendedPlugins } from './platform';
-import { activePlugins, allPlugins, catalogReady, pluginEnabled, usePluginList } from './catalog';
+import { activePlugins, allPlugins, catalogReady, enableSetting, pluginEnabled, usePluginList } from './catalog';
 
 type Contribution = {
   key: string;
@@ -47,9 +47,22 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
   let pass: { rescan: boolean; changed: boolean } | undefined;
   let lastEnableKey = '';
   const enableSnapshot = (values = useSettings.getState().values) => {
-    let key = '';
-    for (const p of allPlugins()) key += pluginEnabled(p, values) ? '1' : '0';
-    return key;
+    const parts: string[] = [];
+    for (const p of allPlugins()) {
+      const on = pluginEnabled(p, values) ? '1' : '0';
+      const key = enableSetting(p);
+      const machines = key ? values[key]?.machines : undefined;
+      if (machines) {
+        const entries = Object.entries(machines)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([m, v]) => `${m}=${v === false ? '0' : '1'}`)
+          .join(',');
+        parts.push(`${p.id}:${on}:${entries}`);
+      } else {
+        parts.push(`${p.id}:${on}`);
+      }
+    }
+    return parts.join(';');
   };
 
   function changed() {
@@ -150,7 +163,7 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
           const nextKey = enableSnapshot(next.values);
           if (nextKey === lastEnableKey) return;
           lastEnableKey = nextKey;
-          sync();
+          sync(true);
         }),
       );
       store.addFn(useHubPlugins.subscribe(() => sync()));

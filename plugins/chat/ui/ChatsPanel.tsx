@@ -38,6 +38,7 @@ import {
   Settings,
   Trash2,
 } from 'lucide-react';
+import { useMinuteClock } from '@workspace/ui/scheduler';
 import { openMenu, openMenuAt, type MenuEntry } from '@workspace/ui/contextMenu';
 import { commandItem, commandsFor } from '@host/commands';
 import { confirmDialog } from '@workspace/ui/dialogState';
@@ -232,9 +233,9 @@ export function ChatsPanel() {
     scope: <MachineScope scope={scope} />,
     filter: { value: query, onChange: setQuery, label: t('chat.panel.filter') },
   });
+  const now = useMinuteClock(!!m && all.length > 0);
   if (!m) return <EmptyState icon={<MessagesSquare />}>{t('chat.panel.noMachine')}</EmptyState>;
 
-  const now = Date.now();
   const total = all.length;
   return (
     <div

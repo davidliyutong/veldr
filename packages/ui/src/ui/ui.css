@@ -2503,8 +2503,13 @@ button.danger-text:not(:disabled) {
   min-width: 0;
 }
 .ui-panel-views-body[hidden] {
-  display: none;
+  display: flex;
+  position: absolute;
+  inset: 0;
   content-visibility: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
 }
 .ui-panel-views-body[hidden] * {
   animation-play-state: paused !important;

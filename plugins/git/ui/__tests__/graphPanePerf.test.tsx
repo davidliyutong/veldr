@@ -13,8 +13,9 @@ import { withTestRoot } from '@test/teardown';
 import { settle } from '@test/hub';
 
 const layoutSpy = vi.hoisted(() => ({ calls: 0 }));
+const connSend = vi.hoisted(() => vi.fn());
 
-vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
+vi.mock('../../../../renderer/src/lib/conn', () => ({ conn: { setTheme: () => {}, send: connSend, connected: true } }));
 vi.mock('../../../../renderer/src/editor/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 vi.mock('../graph', async (orig) => {
   const mod = await orig<typeof import('../graph')>();
@@ -203,5 +204,69 @@ describe('GraphPane working-tree separation', () => {
     expect(rows()[0]!.querySelector('.git-graph-desc')!.textContent).toBe('maincommit 0');
 
     expect(layoutSpy.calls).toBe(0);
+  });
+
+  it('pauses repo watch and git log fetches while shown=false and resumes on shown=true', async () => {
+    useStore.setState({ connected: true });
+    connSend.mockClear();
+    let logFetches = 0;
+    let statusFetches = 0;
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input, 'http://x');
+      const action = url.pathname.split('/').pop()!;
+      if (action === 'log') {
+        logFetches++;
+        return new Response(
+          JSON.stringify({
+            commits: [makeCommit('c000', 1_700_000_000, 'init')],
+            more: false,
+            refs: [{ name: 'refs/heads/main', hash: 'c000' }],
+            stashes: [],
+            head: 'c000',
+            branch: 'main',
+          }),
+        );
+      }
+      if (action === 'status') {
+        statusFetches++;
+        return new Response(JSON.stringify({ branch: 'main', head: 'c000', ahead: 0, behind: 0, files: [] }));
+      }
+      if (action === 'repo') {
+        return new Response(JSON.stringify({ root: ROOT, branch: 'main', head: 'c000', ahead: 0, behind: 0, remotes: [] }));
+      }
+      return new Response('{}');
+    });
+
+    await act(async () =>
+      ui.draw(
+        createElement(GraphPane, {
+          m: 'm',
+          pane: 'view:gp',
+          view: { id: 'gp', plugin: 'git', kind: 'graph', repo: ROOT },
+          focused: false,
+          shown: false,
+        }),
+      ),
+    );
+    await flush();
+    expect(logFetches).toBe(0);
+    expect(statusFetches).toBe(0);
+    expect(connSend).not.toHaveBeenCalledWith(expect.objectContaining({ t: 'git.watch', m: 'm', repos: [ROOT] }));
+
+    await act(async () =>
+      ui.draw(
+        createElement(GraphPane, {
+          m: 'm',
+          pane: 'view:gp',
+          view: { id: 'gp', plugin: 'git', kind: 'graph', repo: ROOT },
+          focused: true,
+          shown: true,
+        }),
+      ),
+    );
+    await flush();
+    expect(logFetches).toBeGreaterThanOrEqual(1);
+    expect(statusFetches).toBeGreaterThanOrEqual(1);
+    expect(connSend).toHaveBeenCalledWith(expect.objectContaining({ t: 'git.watch', m: 'm', repos: [ROOT] }));
   });
 });

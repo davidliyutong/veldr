@@ -6,6 +6,7 @@ import { dailyDetails, dayOf, money, providerName, spendText, tokens, type CostR
 import { providerColor } from '@workspace/session-views/components/AgentIcon';
 import { KINDS, kindColor, shownProviders } from './shared';
 
+import { usePanelShown } from '@workspace/ui';
 import { BarChart, tipPosition } from '@workspace/ui/Chart';
 import { useFloatSurface } from '@workspace/ui/overlay';
 import { useMinuteClock } from '@workspace/ui/scheduler';
@@ -26,7 +27,7 @@ export function DailyBars({
   metric?: Metric;
 }) {
   const isTokens = metric === 'tokens';
-  const now = useMinuteClock(true, 30_000);
+  const now = useMinuteClock(usePanelShown(), 30_000);
   const todayKey = dayOf(new Date(now));
   const [hoverIdx, setHoverIdx] = useState<number>();
 

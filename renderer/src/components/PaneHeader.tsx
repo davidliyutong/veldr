@@ -193,7 +193,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
         </>
       ) : adapted ? (
         <PanelPanePlace.Provider value={place ?? null}>
-          <PluginHeading m={m} pane={pane} view={adapted} home={home} contentStatus={status} />
+          <PluginHeading m={m} pane={pane} view={adapted} home={home} contentStatus={status} activePlugin={activePlugin} />
         </PanelPanePlace.Provider>
       ) : L.isPreviewLeaf(leaf) ? (
         <>
@@ -337,9 +337,9 @@ function TerminalHeading({
   viewStatus: readonly React.ReactNode[];
 }) {
   const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
+  const cwd = useTerms(() => terms.directory(m, terminal));
   const agent = agentOf(record);
   const status = agentStatus(record);
-  const cwd = terms.directory(m, terminal);
   return (
     <>
       {status && <StatusDot status={status} />}
@@ -378,21 +378,23 @@ function PluginHeading({
   view,
   home,
   contentStatus = [],
+  activePlugin,
 }: {
   m: string;
   pane: string;
   view: L.PluginView;
   home?: string;
   contentStatus?: readonly React.ReactNode[];
+  activePlugin?: PluginDef;
 }) {
-  const { def, on } = paneView(view.plugin, view.kind, m);
+  const resolved = activePlugin ? paneView(activePlugin.id, view.kind, m) : undefined;
   const d = useDescribeView(m, view);
   const status = useViewStatus(m, view);
-  if (on && def?.header) {
-    const Header = def.header;
+  if (resolved?.on && resolved.def?.header) {
+    const Header = resolved.def.header;
     return (
       <>
-        <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} compact resetKey={JSON.stringify(view)}>
+        <PluginBoundary plugin={pluginName(activePlugin!.id)} pluginId={view.plugin} compact resetKey={JSON.stringify(view)}>
           <Header m={m} pane={pane} view={view} home={home} />
         </PluginBoundary>
         <PaneHeaderStatus status={contentStatus} />

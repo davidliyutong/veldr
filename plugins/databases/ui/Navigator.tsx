@@ -77,6 +77,8 @@ const SideNote = ({ children }: { children: ReactNode }) => <div className="db-s
 
 export interface NavigatorProps {
   hidden: boolean;
+  /** False while the parent kept-alive DatabasePane is hidden in another tab. */
+  paneShown?: boolean;
   /** The SQLite file the pane opened, or '' for saved connections. */
   sqlitePath: string;
   sqliteAllowWrite: boolean;
@@ -290,7 +292,7 @@ function Objects(p: NavigatorProps & { sideRef: RefObject<HTMLElement | null> })
         if (query) setQuery('');
       },
     },
-    !p.hidden,
+    !p.hidden && p.paneShown !== false,
   );
   const objects = p.schema?.objects ?? [];
   const groups = useMemo(() => groupObjects(objects, query), [objects, query]);

@@ -20,9 +20,15 @@ export interface VirtualRange {
 
 export interface VirtualLayout {
   /** Cumulative prefix sums of item heights: length === items.length + 1. */
-  offsets: Float64Array;
-  totalHeight: number;
+  readonly offsets: Float64Array;
+  readonly totalHeight: number;
+  /** Monotonic version incremented whenever any item before the tail (`< n - 1`)
+   * changes height or item count/order changes; stays stable across pure tail
+   * streaming updates so Minimap can safely skip non-structural updates. */
+  readonly prefixVersion: number;
 }
+
+let nextPrefixVersion = 1;
 
 const estimatedHeights = new WeakMap<Item, number>();
 
@@ -79,16 +85,15 @@ export function buildVirtualLayout(items: readonly Item[], measured: ReadonlyMap
     y += h > 0 ? h : 32;
     offsets[i + 1] = y;
   }
-  return { offsets, totalHeight: y };
+  return { offsets, totalHeight: y, prefixVersion: nextPrefixVersion++ };
 }
 
 /** Incrementally updates cumulative pixel offsets from `fromIndex` to the tail.
- * When `items` keeps the same length (`prev.offsets.length === items.length + 1`),
- * updates `prev.offsets` in place in O(items.length - fromIndex) without allocating
- * a new `Float64Array`, returning `prev` unchanged when no offset moved. When
- * items were appended past the tail, copies the unchanged prefix and computes only
- * the suffix starting at `fromIndex`. Falls back to `buildVirtualLayout` if
- * `fromIndex <= 0` or the list shrank. */
+ * Copy-on-write: never mutates `prev.offsets` in place (safe for concurrent
+ * rendering, React Compiler memoization, and stale-layout comparisons). Returns
+ * `prev` unchanged with zero allocations when no offset moved. Keeps
+ * `prefixVersion` unchanged only when the list length is unchanged and solely
+ * the trailing item (`n - 1`) changed height. */
 export function updateTailVirtualLayout(
   prev: VirtualLayout,
   items: readonly Item[],
@@ -102,20 +107,28 @@ export function updateTailVirtualLayout(
   }
   if (n === prevLen) {
     if (fromIndex >= n) return prev;
-    const offsets = prev.offsets;
-    let y = offsets[fromIndex];
-    let changed = false;
+    let offsets: Float64Array | undefined;
+    let firstChanged = -1;
+    let y = prev.offsets[fromIndex];
     for (let i = fromIndex; i < n; i++) {
       const it = items[i];
       const h = measured.get(it.id) ?? estimateItemHeight(it);
       y += h > 0 ? h : 32;
-      if (offsets[i + 1] !== y) {
+      if (offsets) {
         offsets[i + 1] = y;
-        changed = true;
+      } else if (prev.offsets[i + 1] !== y) {
+        offsets = prev.offsets.slice();
+        offsets[i + 1] = y;
+        firstChanged = i;
       }
     }
-    if (!changed && prev.totalHeight === y) return prev;
-    return { offsets, totalHeight: y };
+    if (!offsets && prev.totalHeight === y) return prev;
+    const prefixChanged = firstChanged >= 0 && firstChanged < n - 1;
+    return {
+      offsets: offsets ?? prev.offsets,
+      totalHeight: y,
+      prefixVersion: prefixChanged ? nextPrefixVersion++ : prev.prefixVersion,
+    };
   }
   const offsets = new Float64Array(n + 1);
   offsets.set(prev.offsets.subarray(0, fromIndex + 1));
@@ -126,7 +139,7 @@ export function updateTailVirtualLayout(
     y += h > 0 ? h : 32;
     offsets[i + 1] = y;
   }
-  return { offsets, totalHeight: y };
+  return { offsets, totalHeight: y, prefixVersion: nextPrefixVersion++ };
 }
 
 /** Binary search for the item index containing vertical coordinate `y` (clamped to `[0, n - 1]`). */

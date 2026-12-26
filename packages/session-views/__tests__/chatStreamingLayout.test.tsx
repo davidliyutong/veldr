@@ -70,7 +70,7 @@ describe('estimateItemHeight WeakMap cache & O(1) updateTailVirtualLayout', () =
     expect(estimateItemHeight(nextItem)).toBeGreaterThan(first);
   });
 
-  it('reuses Float64Array in place for same-length tail updates and matches full buildVirtualLayout', () => {
+  it('uses copy-on-write Float64Array on tail growth, keeps prefixVersion stable on pure tail updates, and matches full buildVirtualLayout', () => {
     const items: Item[] = Array.from({ length: 120 }, (_, i) => ({
       kind: 'message',
       id: `m:${i}`,
@@ -79,11 +79,14 @@ describe('estimateItemHeight WeakMap cache & O(1) updateTailVirtualLayout', () =
     }));
     const measured = new Map<string, number>([
       ['m:0', 77],
+      ['m:50', 90],
       ['m:119', 110],
     ]);
 
     const initial = buildVirtualLayout(items, measured);
     const offsetsRef = initial.offsets;
+    const initialTotal = initial.totalHeight;
+    const initialLastOffset = initial.offsets[120];
 
     // Stream token into last item while its measured height hasn't changed yet:
     // returns the EXACT same VirtualLayout reference with zero allocations.
@@ -91,28 +94,41 @@ describe('estimateItemHeight WeakMap cache & O(1) updateTailVirtualLayout', () =
     const unchanged = updateTailVirtualLayout(initial, tailUpdated, measured, 119);
     expect(unchanged).toBe(initial);
     expect(unchanged.offsets).toBe(offsetsRef);
+    expect(unchanged.prefixVersion).toBe(initial.prefixVersion);
 
-    // Tail grows via ResizeObserver measurement: updates offsets[120] in place without reallocating Float64Array.
+    // Tail grows via ResizeObserver measurement: copy-on-write leaves initial.offsets untouched
+    // and keeps prefixVersion stable because only the trailing item changed.
     measured.set('m:119', 260);
     const grown = updateTailVirtualLayout(initial, tailUpdated, measured, 119);
     expect(grown).not.toBe(initial);
-    expect(grown.offsets).toBe(offsetsRef);
-    expect(grown.totalHeight).toBe(initial.totalHeight + 150);
+    expect(grown.offsets).not.toBe(offsetsRef);
+    expect(initial.offsets[120]).toBe(initialLastOffset);
+    expect(initial.totalHeight).toBe(initialTotal);
+    expect(grown.prefixVersion).toBe(initial.prefixVersion);
+    expect(grown.totalHeight).toBe(initialTotal + 150);
 
     // Full parity with buildVirtualLayout across every single prefix offset.
     const expected = buildVirtualLayout(tailUpdated, measured);
     expect(grown.totalHeight).toBe(expected.totalHeight);
     expect(Array.from(grown.offsets)).toEqual(Array.from(expected.offsets));
 
-    // Appending a new item copies prefix and computes only the suffix accurately.
+    // Non-tail item height change (index 50 < 119) clones offsets and bumps prefixVersion.
+    measured.set('m:50', 120);
+    const midGrown = updateTailVirtualLayout(grown, tailUpdated, measured, 50);
+    expect(midGrown.offsets).not.toBe(grown.offsets);
+    expect(midGrown.prefixVersion).not.toBe(grown.prefixVersion);
+    expect(Array.from(midGrown.offsets)).toEqual(Array.from(buildVirtualLayout(tailUpdated, measured).offsets));
+
+    // Appending a new item copies prefix, computes suffix accurately, and bumps prefixVersion.
     const appended: Item[] = [...tailUpdated, { kind: 'tool', id: 'tool:1', title: 'bash', content: [], locations: [] }];
-    const withAppended = updateTailVirtualLayout(grown, appended, measured, 120);
+    const withAppended = updateTailVirtualLayout(midGrown, appended, measured, 120);
     const expectedAppended = buildVirtualLayout(appended, measured);
+    expect(withAppended.prefixVersion).not.toBe(midGrown.prefixVersion);
     expect(withAppended.totalHeight).toBe(expectedAppended.totalHeight);
     expect(Array.from(withAppended.offsets)).toEqual(Array.from(expectedAppended.offsets));
   });
 
-  it('useVirtualLayoutCache uses incremental tail updates for reducer live streaming ticks', async () => {
+  it('useVirtualLayoutCache uses incremental copy-on-write tail updates for reducer live streaming ticks', async () => {
     let conv = reduceAll(emptyConversation(), [
       { seq: 1, t: 'user', content: [txt('write code')] },
       { seq: 2, t: 'turn', state: 'start' },
@@ -129,10 +145,11 @@ describe('estimateItemHeight WeakMap cache & O(1) updateTailVirtualLayout', () =
 
     await act(async () => ui.draw(createElement(Harness, { state: conv })));
     const layout0 = cacheRef.getLayout();
-    const offsets0 = layout0.offsets;
+    const initialPrefix = layout0.prefixVersion;
+    const initialLastOffset = layout0.offsets[2];
 
     // Stream 10 live chunks into the trailing agent message:
-    // itemsChangeIndex reports index 1, so Float64Array is reused in place!
+    // itemsChangeIndex reports index 1, prefixVersion stays stable, and prior layout0 is never mutated.
     for (let i = 2; i <= 11; i++) {
       const prevItems = conv.items;
       conv = reduce(conv, {
@@ -144,15 +161,23 @@ describe('estimateItemHeight WeakMap cache & O(1) updateTailVirtualLayout', () =
       expect(itemsChangeIndex(prevItems, conv.items)).toBe(1);
       await act(async () => ui.draw(createElement(Harness, { state: conv })));
       const nextLayout = cacheRef.getLayout();
-      expect(nextLayout.offsets).toBe(offsets0);
+      expect(nextLayout.prefixVersion).toBe(initialPrefix);
+      expect(layout0.offsets[2]).toBe(initialLastOffset);
       expect(nextLayout.totalHeight).toBe(buildVirtualLayout(conv.items, cacheRef.measuredRef.current).totalHeight);
     }
 
-    // Recording a tail measurement also reuses Float64Array in place.
+    // Recording a tail measurement preserves prefixVersion while leaving prior layouts immutable.
     cacheRef.recordMeasured('message:agent:item:a1', 420);
     const afterMeasure = cacheRef.getLayout();
-    expect(afterMeasure.offsets).toBe(offsets0);
+    expect(afterMeasure.prefixVersion).toBe(initialPrefix);
+    expect(layout0.offsets[2]).toBe(initialLastOffset);
     expect(afterMeasure.totalHeight).toBe(buildVirtualLayout(conv.items, cacheRef.measuredRef.current).totalHeight);
+
+    // Recording an earlier item measurement bumps prefixVersion.
+    cacheRef.recordMeasured('message:user:1', 150);
+    const afterEarlierMeasure = cacheRef.getLayout();
+    expect(afterEarlierMeasure.prefixVersion).not.toBe(initialPrefix);
+    expect(afterEarlierMeasure.totalHeight).toBe(buildVirtualLayout(conv.items, cacheRef.measuredRef.current).totalHeight);
   });
 });
 
@@ -244,15 +269,17 @@ describe('Minimap streaming throttle', () => {
     // Minimap's useEffect(update) calls root.toggleAttribute('data-fits', ...) on every commit.
     const toggleSpy = vi.spyOn(HTMLElement.prototype, 'toggleAttribute');
 
-    const draw = (c: typeof conv, tailH: number) =>
+    let prevLayout: ReturnType<typeof buildVirtualLayout> | undefined;
+    const draw = (c: typeof conv, tailH: number, userH = 500, fromIndex = 1) =>
       act(async () => {
-        const layout = buildVirtualLayout(
-          c.items,
-          new Map([
-            ['message:user:1', 500],
-            ['message:agent:item:a1', tailH],
-          ]),
-        );
+        const measured = new Map([
+          ['message:user:1', userH],
+          ['message:agent:item:a1', tailH],
+        ]);
+        const layout = prevLayout
+          ? updateTailVirtualLayout(prevLayout, c.items, measured, fromIndex)
+          : buildVirtualLayout(c.items, measured);
+        prevLayout = layout;
         ui.draw(
           createElement(Minimap, {
             items: c.items,
@@ -282,14 +309,20 @@ describe('Minimap streaming throttle', () => {
     }
     expect(toggleSpy).toHaveBeenCalledTimes(0);
 
+    // Small height change (< 80px) on an EARLIER item (index 0) bumps prefixVersion
+    // and MUST re-render Minimap even while tail is still live.
+    await draw(conv, 560, 530, 0);
+    expect(toggleSpy).toHaveBeenCalledTimes(1);
+
     // Crossing height threshold (>= 80px) triggers a Minimap update.
+    toggleSpy.mockClear();
     conv = reduce(conv, {
       t: 'update',
       live: true,
       item: 'a1',
       update: { sessionUpdate: 'agent_message_chunk', content: txt('\nbig jump') },
     });
-    await draw(conv, 700);
+    await draw(conv, 700, 530, 1);
     expect(toggleSpy).toHaveBeenCalledTimes(1);
 
     // Settling the message (live -> false) always triggers a final Minimap render even with 0 height change.
@@ -300,7 +333,7 @@ describe('Minimap streaming throttle', () => {
       item: 'a1',
       update: { sessionUpdate: 'agent_message_chunk', content: txt('First line\nsettled') },
     });
-    await draw(conv, 700);
+    await draw(conv, 700, 530, 1);
     expect(toggleSpy).toHaveBeenCalledTimes(1);
   });
 });
@@ -438,9 +471,14 @@ describe('StreamMarkdown open fenced code block fast-path', () => {
       code: 'const a = 1;\n  const b = 2;\nconst c = 3;',
       lineCount: 4,
     });
-    // Closed fences bail out to Markdown.
+    // Closed fences bail out to Markdown (including standalone \r line endings).
     expect(parseOpenFencedCode('```ts\nconst a = 1;\n```')).toBeUndefined();
+    expect(parseOpenFencedCode('```ts\nconst a = 1;\n```\r')).toBeUndefined();
+    expect(parseOpenFencedCode('```ts\rconst a = 1;\r```')).toBeUndefined();
     expect(parseOpenFencedCode('~~~ts\nconst a = 1;\n~~~~')).toBeUndefined();
+    // Space-then-tab indent under an indented fence bails out to remark's tab expansion.
+    expect(parseOpenFencedCode('  ```js\n \tconst a = 1;')).toBeUndefined();
+    expect(parseOpenFencedCode('   ```js\n  \tconst a = 1;')).toBeUndefined();
     // 4-space indented code block, blockquotes, prose-before-fence, single-line fence, backtick in backtick info, mermaid & math bail out.
     expect(parseOpenFencedCode('    ```ts\n    const a = 1;')).toBeUndefined();
     expect(parseOpenFencedCode('> ```ts\n> const a = 1;')).toBeUndefined();
