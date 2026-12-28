@@ -1,3 +1,5 @@
+import { bindNetwork, network, type HostControl, type ServiceEvent, type Supervisor, type WorkspaceControl } from '#shared/host/network.ts';
+import { RpcError, RpcPeer, type BinaryPort, type Handlers } from '../../../packages/services/src/rpc.ts';
 import { z } from 'zod';
 import { channelPair, type ChannelHandlers } from '../channel.ts';
 import { expect, test } from 'bun:test';
@@ -1293,5 +1295,201 @@ test('ExtensionHost coalesces concurrent level-0 activations behind one Session 
   } finally {
     releaseExit?.();
     await runtime.shutdown(AbortSignal.timeout(2000));
+  }
+});
+
+function rpcPair(
+  hostHandlers: Partial<Handlers<HostControl>>,
+  onClose?: () => void,
+): { workspace: Supervisor; host: RpcPeer<WorkspaceControl, HostControl, ServiceEvent, never> } {
+  let wsRecv: ((chunk: Uint8Array) => void) | undefined;
+  let wsClosed: (() => void) | undefined;
+  let hostRecv: ((chunk: Uint8Array) => void) | undefined;
+  let hostClosed: (() => void) | undefined;
+  let closed = false;
+  const end = () => {
+    if (closed) return;
+    closed = true;
+    wsClosed?.();
+    hostClosed?.();
+    onClose?.();
+  };
+  const wsPort: BinaryPort = {
+    listen(recv, onEnd) {
+      wsRecv = recv;
+      wsClosed = onEnd;
+    },
+    send(chunk) {
+      queueMicrotask(() => {
+        if (!closed) hostRecv?.(chunk);
+      });
+    },
+    close: end,
+  };
+  const hostPort: BinaryPort = {
+    listen(recv, onEnd) {
+      hostRecv = recv;
+      hostClosed = onEnd;
+    },
+    send(chunk) {
+      queueMicrotask(() => {
+        if (!closed) wsRecv?.(chunk);
+      });
+    },
+    close: end,
+  };
+  const defaultHandlers: Handlers<HostControl> = {
+    loopback: () => ({ value: null }),
+    catalog: () => ({ value: null }),
+    claim: () => ({ value: { highest: 0 } }),
+    ready: () => ({ value: null }),
+    stdout: () => ({ value: null }),
+    rtc: () => ({ value: null }),
+    machine: () => ({ value: null }),
+    net: () => ({ value: null }),
+    ...hostHandlers,
+  };
+  const workspace: Supervisor = new RpcPeer(
+    wsPort,
+    {
+      network: (ev, { bytes }) => network!.receive(ev, bytes),
+    },
+    {
+      event: (ev) => network?.event(ev),
+    },
+  );
+  const host = new RpcPeer<WorkspaceControl, HostControl, ServiceEvent, never>(hostPort, defaultHandlers);
+  return { workspace, host };
+}
+
+test('catalog registers only routes and forward without dispatch, survives withdraw failures, and retires cleanly if closed during register', async () => {
+  const catalogOps: Array<HostControl['catalog']['input']> = [];
+  let failWithdraw = false;
+  let blockRegister: PromiseWithResolvers<void> | undefined;
+  let registerStarted: PromiseWithResolvers<void> | undefined;
+  let peerClosed = false;
+  const { workspace, host } = rpcPair(
+    {
+      async catalog(cmd) {
+        catalogOps.push(cmd);
+        if (cmd.op === 'register' && blockRegister) {
+          registerStarted?.resolve();
+          await blockRegister.promise;
+        }
+        if (cmd.op === 'withdraw' && failWithdraw) throw new RpcError('rpc_busy');
+        return { value: null };
+      },
+    },
+    () => {
+      peerClosed = true;
+    },
+  );
+  bindNetwork(workspace);
+  try {
+    let pageReceived = 0;
+    const pageHandled = Promise.withResolvers<void>();
+    let disposed = 0;
+    const manifest1 = { id: 'sample', order: 1, operation: 'hub', hub: {} } as const;
+    const entry: CatalogEntry = {
+      manifest: manifest1,
+      declarations: () =>
+        declareHub(manifest1, {
+          routes: [{ method: 'GET', path: '/api/p/sample' }],
+          wsEvents: [{ direction: 'in', type: 'sample.ping' }],
+          agentOps: ['sample.op'],
+          forward: true,
+        }),
+      load: async () => ({
+        activate(ctx) {
+          ctx.http.api.get('/', (c) => c.json({ ok: true }));
+          ctx.pages.on('sample.ping', () => {
+            pageReceived++;
+            pageHandled.resolve();
+          });
+          ctx.agentStream('sample.op', async () => {});
+          ctx.forward(async () => {
+            throw Error('unused');
+          });
+          ctx.dispose(() => {
+            disposed++;
+          });
+        },
+      }),
+    };
+    const { start, runtime, state, kernel, diagnostics } = fixture([entry]);
+    await start();
+    expect(state('sample').kind).toBe('active');
+    expect(catalogOps).toHaveLength(1);
+    expect(catalogOps[0]).toEqual({
+      op: 'register',
+      binding: { plugin: 'sample', generation: 1, seq: 1 },
+      endpoints: [{ kind: 'route', method: 'GET', path: '/api/p/sample' }, { kind: 'forward' }],
+    });
+
+    // Inbound page events never emit a catalog dispatch RPC.
+    const pair = channelPair();
+    pair.a.adopt((ch) => kernel.pages.connect(ch, { client: 'remote', who: {} }));
+    pair.b.send(JSON.stringify({ t: 'sample.ping' }));
+    await pageHandled.promise;
+    expect(pageReceived).toBe(1);
+    expect(catalogOps).toHaveLength(1);
+    pair.b.close();
+
+    // A failing catalog withdraw must not wedge the plugin in 'retiring',
+    // and rpc_busy closes the peer via checkRelease.
+    failWithdraw = true;
+    await runtime.set('sample', false);
+    expect(state('sample')).toEqual({ kind: 'off' });
+    expect(disposed).toBe(1);
+    expect(peerClosed).toBe(true);
+    expect(diagnostics.some(([id, msg]) => id === 'sample' && msg.includes('rpc_busy'))).toBe(true);
+
+    // Shutdown while register is in flight withdraws and transitions to 'off', not 'failed'.
+    const pair2 = rpcPair({
+      async catalog(cmd) {
+        catalogOps.push(cmd);
+        if (cmd.op === 'register' && blockRegister) {
+          registerStarted?.resolve();
+          await blockRegister.promise;
+        }
+        return { value: null };
+      },
+    });
+    bindNetwork(pair2.workspace);
+    try {
+      catalogOps.length = 0;
+      blockRegister = Promise.withResolvers<void>();
+      registerStarted = Promise.withResolvers<void>();
+      let disposed2 = 0;
+      const manifest2 = { id: 'closing', order: 1, operation: 'hub', hub: {} } as const;
+      const entry2: CatalogEntry = {
+        manifest: manifest2,
+        declarations: () => declareHub(manifest2, { routes: [{ method: 'GET', path: '/api/p/closing' }] }),
+        load: async () => ({
+          activate(ctx) {
+            ctx.http.api.get('/', (c) => c.json({ ok: true }));
+            ctx.dispose(() => {
+              disposed2++;
+            });
+          },
+        }),
+      };
+      const f2 = fixture([entry2]);
+      const starting = f2.start();
+      await registerStarted.promise;
+      const stopping = f2.runtime.shutdown(AbortSignal.timeout(2000));
+      blockRegister.resolve();
+      await Promise.all([starting, stopping]);
+      expect(f2.state('closing')).toEqual({ kind: 'off' });
+      expect(disposed2).toBe(1);
+      expect(catalogOps.map((c) => c.op)).toEqual(['register', 'withdraw']);
+    } finally {
+      pair2.workspace.close();
+      pair2.host.close();
+    }
+  } finally {
+    workspace.close();
+    host.close();
+    bindNetwork(undefined);
   }
 });

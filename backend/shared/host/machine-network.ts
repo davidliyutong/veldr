@@ -22,13 +22,14 @@ export type DialOptions = {
   cwd?: string;
   onStderr?: (line: string) => void;
 };
+export type TryAdoptResult = { status: 'adopted'; machine: number; kind: 'yamux' | 'quic' } | { status: 'none' | 'ambiguous' };
 export type MachineCommand =
   | { op: 'attachView'; session: number; stream: number; viewer: number; channel: number; grant: ViewerGrant }
   | { op: 'controlView'; view: number; action: ViewerAction }
+  | { op: 'tryAdopt'; identity: string }
   | ({ machine: number } & (
       | { op: 'start'; identity: string; executable: string; args: readonly string[]; env: Record<string, string>; cwd?: string }
-      | { op: 'identity' | 'close' | 'open' | 'accept' }
-      | { op: 'adopt'; identity: string }
+      | { op: 'identity' | 'close' | 'open' | 'accept' | 'drain' }
       | ({ op: 'dial'; identity: string } & DialParams)
       | { op: 'ping'; timeoutMs: number }
     ))
@@ -41,7 +42,7 @@ export type MachineCommand =
       | { op: 'copy'; destination: number; length: number; limit: number }
       | { op: 'forward'; session: number; stream: number }
     ));
-export type MachineResponse = number | string | { sent: number; received: number } | null;
+export type MachineResponse = number | string | { sent: number; received: number } | TryAdoptResult | null;
 
 type Host = NonNullable<typeof network>;
 
@@ -113,6 +114,13 @@ export class MachineChannel extends Duplex {
   }
 }
 
+type AdoptedMachine = {
+  machine: number;
+  kind: 'yamux' | 'quic';
+  identity: string;
+  onStderr?: (line: string) => void;
+};
+
 export class ServiceMachine implements StreamMux {
   private readonly owner: Host;
   private readonly machine: number;
@@ -125,27 +133,28 @@ export class ServiceMachine implements StreamMux {
   readonly ping?: (timeoutMs?: number) => Promise<number>;
 
   readonly identity: string;
-  constructor(owner: Host, options?: DialOptions, identity = '') {
-    this.identity = options?.identity ?? identity;
-    const prior = options && owner.take(this.identity);
+  static adopted(owner: Host, adopted: AdoptedMachine): ServiceMachine {
+    return new ServiceMachine(owner, undefined, adopted.identity, adopted);
+  }
+  constructor(owner: Host, options?: DialOptions, identity = '', adopted?: AdoptedMachine) {
+    this.identity = adopted?.identity ?? options?.identity ?? identity;
     this.owner = owner;
-    this.kind = prior?.kind ?? (options ? 'yamux' : 'quic');
+    this.kind = adopted?.kind ?? (options ? 'yamux' : 'quic');
+    const onStderr = adopted?.onStderr ?? options?.onStderr;
     this.machine = owner.registerMachine((event) => {
-      if (event.op === 'diagnostic') options?.onStderr?.(event.text);
+      if (event.op === 'diagnostic') onStderr?.(event.text);
       else {
         this.tail = event.tail;
         this.finish(event.status);
       }
-    }, prior?.machine);
+    }, adopted?.machine);
     if (this.kind === 'yamux') {
       this.ping = async (timeoutMs = 30000) => {
         await this.started;
         return (await owner.machine({ op: 'ping', machine: this.machine, timeoutMs })).value as number;
       };
     }
-    this.started = prior
-      ? owner.machine({ op: 'adopt', machine: this.machine, identity: this.identity }).then(() => ({ spkiSha256: '' }))
-      : this.prepare(options);
+    this.started = adopted ? Promise.resolve({ spkiSha256: '' }) : this.prepare(options);
     void this.started.catch((error) => {
       this.tail = String(error);
       this.finish(-1);
@@ -212,13 +221,17 @@ export class ServiceMachine implements StreamMux {
     if (this.closed) queueMicrotask(fn);
     else this.listeners.add(fn);
   }
+  markDraining() {
+    if (this.closed) return;
+    this.owner.drainMachine(this.machine);
+  }
   close() {
     if (this.closed) return;
     this.closed = true;
     this.listeners.clear();
-    void this.started
-      .then(async () => {
-        await this.owner.machine({ op: 'close', machine: this.machine });
+    void this.owner
+      .machine({ op: 'close', machine: this.machine })
+      .then(() => {
         if (this.kind === 'quic') this.finish(0);
       })
       .catch(() => this.finish(-1));

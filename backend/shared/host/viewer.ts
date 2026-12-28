@@ -1,9 +1,17 @@
+import { RpcError } from '../../../packages/services/src/rpc.ts';
 import type { Channel } from '../proto/channel.ts';
 import { decodeExit, openViewer, type Conn, type Stream } from '../proto/hc/conn.ts';
 import { Op, readLine, type Reply } from '../proto/agentproto/proto.ts';
 import type { Attached, AttachParams, Exit, Display } from '../proto/hc/types.ts';
 import { linkOf } from '../proto/hublink/streamport.ts';
 import { network, ServiceStream } from './network.ts';
+
+const MAX_FACTS_BYTES = 64 << 10;
+
+function isTerminalViewerError(error: unknown): boolean {
+  if (!(error instanceof RpcError)) return true;
+  return error.message !== 'invalid_view' && error.message !== 'bad_params';
+}
 
 export type ViewerEvent = { op: 'typed'; view: number } | { op: 'viewClosed'; view: number; exit: string | null };
 export type ViewerAction =
@@ -72,12 +80,13 @@ export async function attachViewer(
   }
 }
 
-class ServiceViewer {
+export class ServiceViewer {
   private readonly id: number;
   private readonly link: ServiceStream;
   private readonly result = Promise.withResolvers<Exit | null>();
   private input?: () => void;
   private retired = false;
+  private detached = false;
 
   constructor(id: number, link: ServiceStream) {
     this.id = id;
@@ -95,7 +104,9 @@ class ServiceViewer {
     return this.result.promise;
   }
   private action(action: ViewerAction, data?: Uint8Array) {
-    void network!.machine({ op: 'controlView', view: this.id, action }, data).catch(() => this.finish(null));
+    void network!.machine({ op: 'controlView', view: this.id, action }, data).catch((error) => {
+      if (isTerminalViewerError(error)) this.finish(null);
+    });
   }
   private finish(exit: Exit | null) {
     network!.unobserve(this.id);
@@ -104,20 +115,29 @@ class ServiceViewer {
     this.result.resolve(exit);
   }
   close() {
+    if (this.detached) return;
+    this.detached = true;
     this.action({ kind: 'detach' });
     this.finish(null);
   }
   discardOutput() {
+    if (this.retired) return;
     this.action({ kind: 'park' });
     this.finish(null);
   }
   resize(cols: number, rows: number) {
+    if (this.retired) return;
+    if (!Number.isInteger(cols) || cols < 1 || cols > 0xffff || !Number.isInteger(rows) || rows < 1 || rows > 0xffff) return;
     this.action({ kind: 'resize', cols, rows });
   }
   focus(focused: boolean) {
-    this.action({ kind: 'focus', focused });
+    if (this.retired) return;
+    this.action({ kind: 'focus', focused: !!focused });
   }
   facts(display: Display) {
-    this.action({ kind: 'facts' }, Buffer.from(JSON.stringify(display)));
+    if (this.retired) return;
+    const data = Buffer.from(JSON.stringify(display));
+    if (data.byteLength > MAX_FACTS_BYTES) return;
+    this.action({ kind: 'facts' }, data);
   }
 }

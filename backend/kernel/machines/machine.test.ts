@@ -402,4 +402,107 @@ describe('Machine transport state & hitless upgradeSession', () => {
     expect(quicAgent.session.closed).toBe(true);
     expect(firstAgent.session.closed).toBe(true);
   });
+
+  test('serve exits ready immediately when current session dies during a move dial, and scheduleDrain marks draining', async () => {
+    const dialGate = Promise.withResolvers<void>();
+    let dialStarted = false;
+    let dialCount = 0;
+    let firstAgent!: FakeAgent;
+    let secondAgent!: FakeAgent;
+    let drainedMarked = 0;
+
+    const states: State[] = [];
+    const m = new Machine(sshSpec('move-drop'), {
+      dial: async () => {
+        dialCount++;
+        if (dialCount === 1) {
+          const [a, b] = duplexPair();
+          const cYm = new Yamux(a, true, { keepAliveMs: 0 });
+          const sYm = new Yamux(b, false, { keepAliveMs: 0 });
+          const trackedMux: StreamMux & { markDraining(): void } = {
+            kind: 'yamux',
+            get closed() {
+              return cYm.closed;
+            },
+            open: () => cYm.open(),
+            accept: () => cYm.accept(),
+            close: () => cYm.close(),
+            onClose: (fn) => cYm.onClose(fn),
+            markDraining: () => {
+              drainedMarked++;
+            },
+          };
+          firstAgent = await fakeAgent(
+            {},
+            {
+              client: trackedMux,
+              server: {
+                kind: 'yamux',
+                get closed() {
+                  return sYm.closed;
+                },
+                open: () => sYm.open(),
+                accept: () => sYm.accept(),
+                close: () => sYm.close(),
+                onClose: (fn) => sYm.onClose(fn),
+              },
+              kill() {
+                cYm.close();
+                sYm.close();
+                a.destroy();
+                b.destroy();
+              },
+            },
+          );
+          return { session: firstAgent.session, platform: 'linux/amd64' };
+        }
+        dialStarted = true;
+        await dialGate.promise;
+        secondAgent = await makeAgent('yamux');
+        return { session: secondAgent.session, platform: 'linux/amd64' };
+      },
+      logger: () => {},
+      publish: (st) => void states.push(st),
+      streams: () => undefined,
+      localSupported: true,
+      timing: { drainGraceMs: 50, sessionRetryMs: 15 },
+    });
+
+    const ac = new AbortController();
+    const done = m.run(ac.signal);
+    await waitFor('initial ready', () => m.ready);
+
+    // Trigger a manual reconnect move; hold the replacement dial pending.
+    expect(m.reconnect()).toBe(true);
+    await waitFor('replacement dial started', () => dialStarted);
+    expect(m.ready).toBe(true);
+
+    // Kill the predecessor while replacement dial is still blocked.
+    firstAgent.kill();
+    await waitFor(
+      'exited ready immediately while move dial is still pending',
+      () => !m.ready && m.state().status === 'connecting' && !m.connected,
+    );
+
+    // Complete replacement dial -> returns to ready seamlessly on secondAgent.
+    dialGate.resolve();
+    await waitFor('recovered to ready on replacement session', () => m.ready && m.live() === secondAgent.session);
+
+    // Upgrade marks the superseded session as draining.
+    const quic = await makeAgent('quic');
+    // Also verify markDraining fires on a session with markDraining() when upgraded.
+    const third = await makeAgent('yamux');
+    const spy = third.session;
+    let spyDrained = 0;
+    spy.markDraining = () => {
+      spyDrained++;
+    };
+    expect(m.upgradeSession(spy)).toBe(true);
+    expect(m.upgradeSession(quic.session)).toBe(true);
+    expect(spyDrained).toBe(1);
+    expect(drainedMarked).toBe(0); // firstAgent was already closed before adoption
+
+    ac.abort();
+    await done;
+  });
 });

@@ -209,6 +209,9 @@ impl Network {
     pub(crate) async fn body(&self, session: Id, key: Id, direction: Direction) -> Result<Body> {
         let (send, recv) = oneshot::channel();
         self.stream(session, key, |s| {
+            if !s.lease.is_granted() {
+                return Err("invalid_grant".into());
+            }
             s.reader.attach(Reader::Body(send, direction))
         })?;
         recv.await.map_err(super::closed)

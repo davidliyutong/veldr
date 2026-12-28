@@ -7,6 +7,8 @@
 import { spawn } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ServiceMachine } from '#shared/host/machine-network.ts';
+import { network } from '#shared/host/network.ts';
 import { dialMachine } from './dial.ts';
 import { AGENT_DIR, HUB_BIN } from '#shared/lib/brand.ts';
 import { sha256File } from '#shared/host/checksum.ts';
@@ -117,8 +119,29 @@ export async function dialNode(opts: {
   const env = withoutForeignRuntimeVars(process.env);
   if (opts.sshConnection) env.SSH_CONNECTION = opts.sshConnection;
   else delete env.SSH_CONNECTION;
+  const identity = JSON.stringify(['local', opts.instance, exe]);
+  const adopted = network ? await network.tryAdopt(identity).catch(() => ({ status: 'none' as const })) : { status: 'none' as const };
+  if (adopted.status === 'adopted') {
+    const transport = ServiceMachine.adopted(network!, { ...adopted, identity, onStderr: opts.logger });
+    if (opts.signal?.aborted) {
+      transport.close();
+      opts.signal.throwIfAborted();
+    }
+    try {
+      const cancel = () => session.close();
+      const session = new Session(transport, () => opts.signal?.removeEventListener('abort', cancel));
+      if (adopted.kind === 'yamux') {
+        void transport.exited().then((code) => session.finish(new Error(`node dial exited (${code})`)));
+      }
+      opts.signal?.addEventListener('abort', cancel, { once: true });
+      return session;
+    } catch (err) {
+      transport.close();
+      throw err;
+    }
+  }
   const { process: child, mux: conn } = dialMachine({
-    identity: JSON.stringify(['local', opts.instance, exe]),
+    identity,
     executable: exe,
     args: ['node', 'dial', '--instance', opts.instance, '--client', CLIENT_ID],
     env,

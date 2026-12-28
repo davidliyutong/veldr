@@ -2,7 +2,7 @@ import type { NativeSpliceHandoff } from '../proto/mux.ts';
 import type { ActivationId } from '../../../packages/hub-contract/src/plugins.ts';
 import type { ViewerEvent, ViewerGrant } from './viewer.ts';
 import type { BodyTransfer } from '../proto/hublink/bridge/transfer.ts';
-import type { MachineCommand, MachineEvent, MachineResponse, TransferProgress } from './machine-network.ts';
+import type { MachineCommand, MachineEvent, MachineResponse, TransferProgress, TryAdoptResult } from './machine-network.ts';
 // A workspace receives application messages only. Session ids are issued
 // by the outer service. A stream id has meaning only within its session.
 import { RpcError, type Method, type Reply, type RpcPeer } from '../../../packages/services/src/rpc.ts';
@@ -93,21 +93,18 @@ interface Callbacks {
   owner?(message: Buffer): Promise<Uint8Array>;
 }
 
-type SavedMachine = { identity: string; machine: number; kind: 'yamux' | 'quic' };
 export type ServiceEvent =
   MachineEvent | { op: 'connected'; listener: number; session: number; identity: Admitted; remote: string | null; relayed: boolean };
 export type RouteEndpoint = { kind: 'route'; method: string; path: string } | { kind: 'forward' };
-type ActionEndpoint = { kind: 'agent' | 'event'; name: string };
 type Catalog = { binding: ActivationId } & (
-  | { op: 'register'; digest?: string; endpoints: (RouteEndpoint | ActionEndpoint)[] }
-  | { op: 'withdraw' }
-  | { op: 'dispatch'; endpoint: ActionEndpoint }
-  | (Target & { op: 'grant'; endpoint: RouteEndpoint })
+  { op: 'register'; endpoints: RouteEndpoint[] } | { op: 'withdraw' } | (Target & { op: 'grant'; endpoint: RouteEndpoint })
 );
 type LocalCommand =
   | { op: 'bind'; binding: ActivationId; port: number; limit: number }
   | { op: 'resolve'; listener: number; ticket: number; channel?: number }
   | { op: 'close'; listener: number };
+type LoopbackEvent = Extract<ServiceEvent, { op: 'loopback' | 'listenerFailed' }>;
+type LoopbackSlot = { kind: 'pending'; events: LoopbackEvent[] } | { kind: 'attached'; callbacks: LocalCallbacks };
 interface LocalCallbacks {
   dial(): Promise<NativeSpliceHandoff | null>;
   update(connections: number, idleMs: number): void;
@@ -121,7 +118,7 @@ export interface BoundLoopback {
 export type HostControl = {
   loopback: Method<LocalCommand, { listener: number; port: number } | null>;
   catalog: Method<Catalog, null>;
-  claim: Method<{ instance: string; files: string[]; database: string; host: string }, { highest: number; machines: SavedMachine[] }>;
+  claim: Method<{ instance: string; files: string[]; database: string; host: string }, { highest: number }>;
   ready: Method<null, null>;
   stdout: Method<null, null>;
   rtc: Method<RtcCommand, RtcReply>;
@@ -131,33 +128,32 @@ export type HostControl = {
 export type WorkspaceControl = { network: Method<Event, null> };
 export type Supervisor = RpcPeer<HostControl, WorkspaceControl, never, ServiceEvent>;
 export let network: ServiceNetwork | undefined;
-export function bindNetwork(peer: Supervisor) {
-  network = new ServiceNetwork(peer);
+export function bindNetwork(peer: Supervisor | undefined) {
+  network = peer ? new ServiceNetwork(peer) : undefined;
 }
 
 export type ServiceConnection = (hooks: NativeMuxCallbacks) => HublinkSession;
 
 class ServiceNetwork {
   private next = 0;
-  private readonly dormant = new Map<string, SavedMachine | undefined>();
-  remember({ highest, machines }: { highest: number; machines: SavedMachine[] }) {
+  remember({ highest }: { highest: number }) {
     this.next = highest;
-    for (const m of machines) {
-      // During a hand-off there can be two live transports for one spec.
-      // Neither is a safe choice without a unique owner.
-      if (m.identity) this.dormant.set(m.identity, this.dormant.has(m.identity) ? undefined : m);
-    }
   }
-  retained(identity: string) {
-    return !!this.dormant.get(identity);
+  async tryAdopt(identity: string): Promise<TryAdoptResult> {
+    if (!identity) return { status: 'none' };
+    const { value } = await this.machine({ op: 'tryAdopt', identity });
+    return value as TryAdoptResult;
   }
-  take(identity: string) {
-    const machine = this.dormant.get(identity);
-    if (machine) this.dormant.delete(identity);
-    return machine;
+  drainMachine(machine: number) {
+    void this.machine({ op: 'drain', machine }).catch(() => {});
   }
   async catalog(command: Catalog) {
-    await this.peer.call('catalog', command);
+    try {
+      await this.peer.call('catalog', command);
+    } catch (error) {
+      if (command.op === 'withdraw') this.checkRelease(error);
+      throw error;
+    }
   }
   ready() {
     return this.peer.call('ready', null);
@@ -179,26 +175,62 @@ class ServiceNetwork {
   unobserve(view: number) {
     this.viewers.delete(view);
   }
-  private readonly loopbacks = new Map<number, LocalCallbacks>();
-  async bindLoopback(binding: ActivationId, port: number, limit: number): Promise<BoundLoopback> {
-    const { value } = await this.peer.call('loopback', { op: 'bind', binding, port, limit }).catch((error) => {
-      if (error instanceof RpcError && error.message === 'EADDRINUSE') throw Object.assign(error, { code: 'EADDRINUSE' });
-      throw error;
-    });
-    if (!value) throw Error('loopback listener unavailable');
-    const { listener } = value;
-    return {
-      local: value.port,
-      attach: (handlers) => this.loopbacks.set(listener, handlers),
-      close: () => {
-        this.loopbacks.delete(listener);
-        void this.peer.call('loopback', { op: 'close', listener }).catch((error) => this.checkRelease(error));
-      },
-    };
+  private readonly loopbacks = new Map<number, LoopbackSlot>();
+  private readonly earlyLoopbacks = new Map<number, LoopbackEvent[]>();
+  private pendingLoopbackBinds = 0;
+  async bindLoopback(binding: ActivationId, port: number, limit: number, callbacks?: LocalCallbacks): Promise<BoundLoopback> {
+    this.pendingLoopbackBinds++;
+    try {
+      const { value } = await this.peer.call('loopback', { op: 'bind', binding, port, limit }).catch((error) => {
+        if (error instanceof RpcError && error.message === 'EADDRINUSE') throw Object.assign(error, { code: 'EADDRINUSE' });
+        throw error;
+      });
+      if (!value) throw Error('loopback listener unavailable');
+      const { listener } = value;
+      const early = this.earlyLoopbacks.get(listener) ?? [];
+      this.earlyLoopbacks.delete(listener);
+      this.loopbacks.set(listener, { kind: 'pending', events: early });
+      const attach = (handlers: LocalCallbacks) => {
+        const slot = this.loopbacks.get(listener);
+        if (!slot) return;
+        this.loopbacks.set(listener, { kind: 'attached', callbacks: handlers });
+        if (slot.kind === 'pending') {
+          for (const ev of slot.events) {
+            const current = this.loopbacks.get(listener);
+            if (current?.kind !== 'attached' || current.callbacks !== handlers) break;
+            this.dispatchLoopback(ev, handlers);
+          }
+        }
+      };
+      if (callbacks) attach(callbacks);
+      return {
+        local: value.port,
+        attach,
+        close: () => {
+          this.loopbacks.delete(listener);
+          void this.peer.call('loopback', { op: 'close', listener }).catch((error) => this.checkRelease(error));
+        },
+      };
+    } finally {
+      if (--this.pendingLoopbackBinds === 0) this.earlyLoopbacks.clear();
+    }
+  }
+  private dispatchLoopback(event: LoopbackEvent, callbacks: LocalCallbacks) {
+    if (event.op === 'listenerFailed') {
+      this.loopbacks.delete(event.listener);
+      callbacks.failed(Error('accept failed'));
+      return;
+    }
+    callbacks.update(event.connections, event.ticket === null ? event.idleMs : 0);
+    if (event.ticket !== null) void this.routeLocal(event.listener, event.ticket, callbacks);
   }
   private async routeLocal(listener: number, ticket: number, callbacks?: LocalCallbacks) {
     let target = await callbacks?.dial().catch(() => null);
-    if (target && (target.owner !== 'service' || target.initialReadBytes?.length || this.loopbacks.get(listener) !== callbacks)) {
+    const current = this.loopbacks.get(listener);
+    if (
+      target &&
+      (target.owner !== 'service' || target.initialReadBytes?.length || current?.kind !== 'attached' || current.callbacks !== callbacks)
+    ) {
       target.abort?.();
       target = null;
     }
@@ -222,14 +254,20 @@ class ServiceNetwork {
         });
       return;
     }
-    if (event.op === 'listenerFailed') {
-      this.loopbacks.get(event.listener)?.failed(Error('accept failed'));
-      return;
-    }
-    if (event.op === 'loopback') {
-      const callbacks = this.loopbacks.get(event.listener);
-      callbacks?.update(event.connections, event.ticket === null ? event.idleMs : 0);
-      if (event.ticket !== null) void this.routeLocal(event.listener, event.ticket, callbacks);
+    if (event.op === 'listenerFailed' || event.op === 'loopback') {
+      const slot = this.loopbacks.get(event.listener);
+      if (slot?.kind === 'attached') {
+        this.dispatchLoopback(event, slot.callbacks);
+      } else if (slot?.kind === 'pending') {
+        slot.events.push(event);
+      } else if (this.pendingLoopbackBinds > 0) {
+        let queue = this.earlyLoopbacks.get(event.listener);
+        if (!queue) {
+          queue = [];
+          this.earlyLoopbacks.set(event.listener, queue);
+        }
+        queue.push(event);
+      }
       return;
     }
     if (event.op === 'typed' || event.op === 'viewClosed') {
@@ -262,7 +300,8 @@ class ServiceNetwork {
     try {
       return await this.peer.call('machine', command, { bytes, signal });
     } catch (error) {
-      if (command.op === 'close' || command.op === 'reset' || command.op === 'controlView') this.checkRelease(error);
+      if (command.op === 'close' || command.op === 'reset' || command.op === 'controlView' || command.op === 'drain')
+        this.checkRelease(error);
       throw error;
     }
   }

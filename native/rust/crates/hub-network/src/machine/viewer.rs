@@ -7,21 +7,23 @@ use net_hublink::{InboundMessage, MuxStreamHandle, StreamSendOptions};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
 const MAX_FRAME: usize = 16 << 20;
+const PENDING_MAX_FRAMES: usize = 32;
+const PENDING_MAX_BYTES: usize = 64 << 10;
 const VIEW_CREDIT: u32 = 256 << 10;
 const AUX_BYTES: u32 = 2;
 const DATA: u8 = 0;
@@ -42,8 +44,57 @@ enum Phase {
 
 struct Input {
     kind: u8,
+    is_user_input: bool,
     payload: Bytes,
     _permit: OwnedSemaphorePermit,
+}
+
+struct PendingInput {
+    kind: u8,
+    is_user_input: bool,
+    payload: Bytes,
+}
+
+#[derive(Default)]
+struct ControlPending {
+    resize: Option<(u16, u16)>,
+    credit: u32,
+}
+
+#[derive(Default)]
+struct ControlState {
+    pending: Mutex<ControlPending>,
+    notify: Notify,
+}
+
+impl ControlState {
+    fn set_resize(&self, cols: u16, rows: u16) {
+        self.pending.lock().unwrap().resize = Some((cols, rows));
+        self.notify.notify_one();
+    }
+
+    fn add_credit(&self, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let mut p = self.pending.lock().unwrap();
+        p.credit = p.credit.saturating_add(n);
+        drop(p);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> (Option<(u16, u16)>, u32) {
+        let mut p = self.pending.lock().unwrap();
+        let resize = p.resize.take();
+        let credit = std::mem::take(&mut p.credit);
+        (resize, credit)
+    }
+
+    fn clear(&self) {
+        let mut p = self.pending.lock().unwrap();
+        p.resize = None;
+        p.credit = 0;
+    }
 }
 
 struct View {
@@ -54,10 +105,13 @@ struct View {
     automatic: bool,
     tx: mpsc::Sender<Input>,
     budget: Arc<Semaphore>,
+    control: Arc<ControlState>,
+    pending: VecDeque<PendingInput>,
+    pending_bytes: usize,
 }
 
 impl View {
-    fn push(&self, kind: u8, payload: Bytes) {
+    fn push(&self, kind: u8, is_user_input: bool, payload: Bytes) {
         let Ok(permit) = self
             .budget
             .clone()
@@ -70,6 +124,7 @@ impl View {
             .tx
             .try_send(Input {
                 kind,
+                is_user_input,
                 payload,
                 _permit: permit,
             })
@@ -77,6 +132,38 @@ impl View {
         {
             self.stop.cancel()
         }
+    }
+
+    fn enqueue(&mut self, kind: u8, is_user_input: bool, payload: Bytes) {
+        match *self.state.borrow() {
+            Phase::Pending => {
+                let next_bytes = self.pending_bytes.saturating_add(payload.len());
+                if self.pending.len() >= PENDING_MAX_FRAMES || next_bytes > PENDING_MAX_BYTES {
+                    self.stop.cancel();
+                    return;
+                }
+                self.pending_bytes = next_bytes;
+                self.pending.push_back(PendingInput {
+                    kind,
+                    is_user_input,
+                    payload,
+                });
+            }
+            Phase::Live => self.push(kind, is_user_input, payload),
+            Phase::Parked => (),
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        self.pending_bytes = 0;
+        while let Some(item) = self.pending.pop_front() {
+            self.push(item.kind, item.is_user_input, item.payload);
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
     }
 }
 
@@ -95,7 +182,9 @@ impl Registry {
     }
     pub(crate) fn release(&self, session: Id, stream: Id) {
         for view in self.views.values() {
-            if (view.route.0, view.route.1) == (session, stream) {
+            if (view.route.0, view.route.1) == (session, stream)
+                && *view.state.borrow() != Phase::Parked
+            {
                 view.stop.cancel();
             }
         }
@@ -155,6 +244,7 @@ struct Viewer {
     link: MuxStreamHandle,
     phase: watch::Receiver<Phase>,
     rx: mpsc::Receiver<Input>,
+    control: Arc<ControlState>,
     stop: CancellationToken,
     net: Network,
 }
@@ -164,39 +254,70 @@ impl Viewer {
         let mut output = wire.output.into_inner();
         let channel = self.channel;
         let outstanding = AtomicU32::new(0);
+        let mut write_phase = self.phase.clone();
+        let control = self.control.clone();
         let writing = async {
+            if write_phase
+                .wait_for(|state| *state != Phase::Pending)
+                .await
+                .is_err()
+            {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None);
+            }
             let mut last = None;
-            while let Some(item) = self.rx.recv().await {
-                match item.kind {
-                    CREDIT => {
-                        let n = u32::from_le_bytes(item.payload[..4].try_into()?);
-                        let prior = outstanding
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                                Some(v.saturating_sub(n))
-                            })
-                            .unwrap();
-                        if prior > 0 {
-                            send(&mut output, channel, CREDIT, &prior.min(n).to_le_bytes()).await?;
+            loop {
+                let notified = control.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let (resize, credit) = control.take();
+                if let Some((cols, rows)) = resize {
+                    let payload = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+                    send(&mut output, channel, RESIZE, &payload).await?;
+                }
+                if credit > 0 {
+                    let prior = outstanding
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                            Some(v.saturating_sub(credit))
+                        })
+                        .unwrap();
+                    let grant = prior.min(credit);
+                    if grant > 0 {
+                        send(&mut output, channel, CREDIT, &grant.to_le_bytes()).await?;
+                    }
+                }
+                if resize.is_some() || credit > 0 {
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    () = &mut notified => continue,
+                    item = self.rx.recv() => {
+                        let Some(item) = item else { break; };
+                        match item.kind {
+                            DATA | AUTOMATIC => {
+                                if item.is_user_input
+                                    && last.is_none_or(|t: Instant| {
+                                        t.elapsed() >= Duration::from_millis(100)
+                                    })
+                                {
+                                    let _ = self
+                                        .net
+                                        .peer
+                                        .notify(json!({"op":"typed","view":self.id}));
+                                    last = Some(Instant::now());
+                                }
+                                self.net.state.lock().unwrap().traffic.viewer_input +=
+                                    item.payload.len() as u64;
+                                for chunk in item.payload.chunks(1 << 20) {
+                                    send(&mut output, channel, item.kind, chunk).await?;
+                                }
+                            }
+                            _ => send(&mut output, channel, item.kind, &item.payload).await?,
                         }
                     }
-                    DATA | AUTOMATIC => {
-                        if item.kind == DATA
-                            && last
-                                .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(100))
-                        {
-                            let _ = self.net.peer.notify(json!({"op":"typed","view":self.id}));
-                            last = Some(Instant::now());
-                        }
-                        self.net.state.lock().unwrap().traffic.viewer_input +=
-                            item.payload.len() as u64;
-                        for chunk in item.payload.chunks(1 << 20) {
-                            send(&mut output, channel, item.kind, chunk).await?;
-                        }
-                    }
-                    _ => send(&mut output, channel, item.kind, &item.payload).await?,
                 }
             }
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None)
+            Ok(None)
         };
         let reading = async {
             loop {
@@ -276,27 +397,38 @@ impl Network {
             return Err("invalid_attachment".into());
         }
         let peer = self.peer.current()?;
-        let link = self.stream(session, stream, |s| {
-            if s.kind != net_hublink::StreamKind::Channel {
-                return Err("invalid_view".into());
-            }
-            s.viewer_frames = true;
-            Ok(s.control.clone())
-        })?;
-        if link.is_closed() || hc.stop.is_cancelled() {
-            return Err("stream_closed".into());
-        }
         let stop = hc.stop.child_token();
         let route = (session, stream, viewer);
         let (tx, rx) = mpsc::channel(256);
         let (state, phase) = watch::channel(Phase::Pending);
-        let id = self.machines(|m| {
-            let registry = &mut m.viewers;
+        let control = Arc::new(ControlState::default());
+        let (id, link) = {
+            let mut guard = self.state.lock().unwrap();
+            let guard = &mut *guard;
+            let s = guard
+                .sessions
+                .get_mut(&session)
+                .ok_or("session_closed")?
+                .streams
+                .get_mut(&stream)
+                .ok_or("stream_closed")?;
+            if !s.lease.is_granted() {
+                return Err("invalid_grant".into());
+            }
+            if s.kind != net_hublink::StreamKind::Channel {
+                return Err("invalid_view".into());
+            }
+            if s.control.is_closed() || hc.stop.is_cancelled() {
+                return Err("stream_closed".into());
+            }
+            let registry = &mut guard.machines.viewers;
             if registry.routes.contains_key(&route) || registry.views.len() >= 4096 {
                 return Err("viewer_busy".into());
             }
-            registry.next = registry.next.checked_add(1).ok_or("viewer_limit")?;
-            let id = registry.next;
+            let id = registry.next.checked_add(1).ok_or("viewer_limit")?;
+            registry.next = id;
+            s.viewer_frames = true;
+            let link = s.control.clone();
             registry.routes.insert(route, id);
             registry.views.insert(
                 id,
@@ -308,10 +440,13 @@ impl Network {
                     automatic: grant.automatic,
                     tx,
                     budget: Arc::new(Semaphore::new(MAX_FRAME + 128)),
+                    control: control.clone(),
+                    pending: VecDeque::new(),
+                    pending_bytes: 0,
                 },
             );
-            Ok(id)
-        })?;
+            (id, link)
+        };
         let job = Viewer {
             id,
             viewer,
@@ -319,6 +454,7 @@ impl Network {
             link,
             phase,
             rx,
+            control,
             stop,
             net: self.clone(),
         };
@@ -351,23 +487,36 @@ impl Network {
             if action_is_terminal(&action) {
                 views.routes.remove(&view.route);
             }
+            let phase = *view.state.borrow();
             match action {
-                Action::Play if *view.state.borrow() == Phase::Pending => {
+                Action::Play if phase == Phase::Pending => {
+                    view.flush_pending();
                     view.state.send_replace(Phase::Live);
                 }
                 Action::Park => {
+                    if phase == Phase::Pending {
+                        view.clear_pending();
+                        view.control.clear();
+                    }
                     view.state.send_replace(Phase::Parked);
                 }
-                Action::Detach => view.stop.cancel(),
-                Action::Resize { cols, rows } if !view.observe && cols > 0 && rows > 0 => view
-                    .push(
-                        RESIZE,
-                        [cols.to_le_bytes(), rows.to_le_bytes()].concat().into(),
-                    ),
-                Action::Focus { focused } if !view.observe => {
-                    view.push(FOCUS, Bytes::from(vec![u8::from(focused)]))
+                Action::Detach => {
+                    view.clear_pending();
+                    view.stop.cancel();
                 }
-                Action::Facts if !view.observe && data.len() <= 64 << 10 => view.push(FACTS, data),
+                Action::Resize { cols, rows }
+                    if phase != Phase::Parked && !view.observe && cols > 0 && rows > 0 =>
+                {
+                    view.control.set_resize(cols, rows);
+                }
+                Action::Focus { focused } if phase != Phase::Parked && !view.observe => {
+                    view.enqueue(FOCUS, false, Bytes::from(vec![u8::from(focused)]));
+                }
+                Action::Facts
+                    if phase != Phase::Parked && !view.observe && data.len() <= 64 << 10 =>
+                {
+                    view.enqueue(FACTS, false, data);
+                }
                 _ => return Err("invalid_view".into()),
             }
             Ok(empty())
@@ -386,7 +535,8 @@ impl Network {
         if message.aux != AUX_BYTES {
             return false;
         }
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let state = &mut *state;
         let Some(binding) = state
             .sessions
             .get(&session)
@@ -401,29 +551,31 @@ impl Network {
             return true;
         }
         let viewer = u32::from_le_bytes(message.data[..4].try_into().unwrap());
-        let registry = &state.machines.viewers;
-        let Some(view) = registry
-            .routes
-            .get(&(session, stream, viewer))
-            .and_then(|id| registry.views.get(id))
-        else {
+        let registry = &mut state.machines.viewers;
+        let Some(&id) = registry.routes.get(&(session, stream, viewer)) else {
             return true;
         };
-        if *view.state.borrow() != Phase::Live {
+        let Some(view) = registry.views.get_mut(&id) else {
+            return true;
+        };
+        if *view.state.borrow() == Phase::Parked {
             return true;
         }
         let kind = message.data[4];
         let payload = message.data.slice(5..);
         match kind {
-            CREDIT if payload.len() == 4 => view.push(kind, payload),
-            DATA | AUTOMATIC if !view.observe => view.push(
-                if kind == AUTOMATIC && view.automatic {
+            CREDIT if payload.len() == 4 => {
+                let n = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                view.control.add_credit(n);
+            }
+            DATA | AUTOMATIC if !view.observe => {
+                let wire_kind = if kind == AUTOMATIC && view.automatic {
                     AUTOMATIC
                 } else {
                     DATA
-                },
-                payload,
-            ),
+                };
+                view.enqueue(wire_kind, kind == DATA, payload);
+            }
             _ => (),
         }
         true
@@ -432,4 +584,343 @@ impl Network {
 
 fn action_is_terminal(action: &Action) -> bool {
     matches!(action, Action::Detach | Action::Park)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Binding, Command as CatalogCommand, Endpoint};
+    use net_hublink::{
+        memory_transport_pair, open_l1_only_session, MuxOptions, OpenStreamOptions, Role,
+        StreamKind, HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION,
+    };
+    use net_machine::Mux;
+    use net_yamux::YamuxSession;
+
+    struct ViewerFixture {
+        net: Network,
+        stream_id: Id,
+        parent_id: Id,
+        wire_id: Id,
+        _parent_srv: net_yamux::YamuxStream,
+        wire_srv: net_yamux::YamuxStream,
+        _ym_server: YamuxSession,
+        _inbox: host_rpc::Inbox,
+        _ws: host_rpc::Peer,
+        calls: host_rpc::Inbox,
+        _client: net_hublink::HublinkSession,
+        _client_stream: net_hublink::MuxStream,
+    }
+
+    async fn setup_viewer_fixture(grant_stream: bool) -> ViewerFixture {
+        let (a, b) = memory_transport_pair(Default::default());
+        let link = |io, role| {
+            open_l1_only_session(
+                io,
+                MuxOptions::new(role, false),
+                HUBLINK_PROTO_VERSION,
+                HUBLINK_API_VERSION,
+                vec![],
+            )
+            .unwrap()
+        };
+        let client = link(a, Role::Initiator);
+        let net = Network::new("desktop", || {});
+        net.register(
+            &mut net.state.lock().unwrap(),
+            0,
+            link(b, Role::Responder),
+            None,
+        );
+        let (p_a, p_b) = tokio::io::duplex(16384);
+        let (peer, inbox) = host_rpc::Peer::connect(p_a);
+        let (ws, mut calls) = host_rpc::Peer::connect(p_b);
+        net.bind(peer, 1);
+        net.restored();
+
+        let binding = || Binding::test("terminals", 1, 1);
+        net.state
+            .lock()
+            .unwrap()
+            .catalog(CatalogCommand::Register {
+                binding: binding(),
+                endpoints: vec![Endpoint::Route {
+                    method: "GET".to_string(),
+                    path: "/api/v1/term".to_string(),
+                }],
+            })
+            .unwrap();
+
+        let client_stream = client
+            .mux
+            .open_stream(OpenStreamOptions {
+                kind: StreamKind::Channel,
+                ..Default::default()
+            })
+            .unwrap();
+        let open = calls.recv().await.unwrap();
+        let stream_id = client_stream.id();
+        open.request.unwrap().answer(Ok(json!(null).into()));
+
+        if grant_stream {
+            net.state
+                .lock()
+                .unwrap()
+                .catalog(CatalogCommand::Grant {
+                    binding: binding(),
+                    endpoint: Endpoint::Route {
+                        method: "GET".to_string(),
+                        path: "/api/v1/term".to_string(),
+                    },
+                    session: 0,
+                    stream: stream_id,
+                })
+                .unwrap();
+        }
+
+        // Attach a yamux machine and open parent (hc) + wire (viewer) channels.
+        let (ya, yb) = tokio::io::duplex(65536);
+        let ym_client = YamuxSession::client(ya, Default::default()).unwrap();
+        let ym_server = YamuxSession::server(yb, Default::default()).unwrap();
+        let (owner, stop, mut guard) = net.begin_connecting(1).unwrap();
+        net.connected(&owner, &stop, 1, Mux::Ssh(ym_client), None, "m".to_string())
+            .unwrap();
+        guard.disarm();
+
+        let (parent_res, parent_srv) =
+            tokio::join!(net.open_channel(1, false), ym_server.accept_stream());
+        let parent_id = parent_res.unwrap().value.as_u64().unwrap() as Id;
+        let (wire_res, wire_srv) =
+            tokio::join!(net.open_channel(1, false), ym_server.accept_stream());
+        let wire_id = wire_res.unwrap().value.as_u64().unwrap() as Id;
+
+        ViewerFixture {
+            net,
+            stream_id,
+            parent_id,
+            wire_id,
+            _parent_srv: parent_srv.unwrap(),
+            wire_srv: wire_srv.unwrap(),
+            _ym_server: ym_server,
+            _inbox: inbox,
+            _ws: ws,
+            calls,
+            _client: client,
+            _client_stream: client_stream,
+        }
+    }
+
+    fn inbound(viewer: Id, kind: u8, payload: &[u8]) -> InboundMessage {
+        let mut data = BytesMut::with_capacity(5 + payload.len());
+        data.put_u32_le(viewer);
+        data.put_u8(kind);
+        data.extend_from_slice(payload);
+        InboundMessage {
+            aux: AUX_BYTES,
+            data: data.freeze(),
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_view_enforces_grant_and_defers_viewer_frames() {
+        let f = setup_viewer_fixture(false).await;
+        let err = f
+            .net
+            .attach_view(
+                0,
+                f.stream_id,
+                f.wire_id,
+                7,
+                Grant {
+                    parent: f.parent_id,
+                    source: std::num::NonZeroU32::new(1).unwrap(),
+                    observe: false,
+                    automatic: false,
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "invalid_grant");
+        assert!(!f.net.state.lock().unwrap().sessions[&0].streams[&f.stream_id].viewer_frames);
+        f.net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pending_buffers_input_until_play_downgraded_automatic_never_emits_typed_and_parked_survives_release(
+    ) {
+        let mut f = setup_viewer_fixture(true).await;
+
+        let view_id = f
+            .net
+            .attach_view(
+                0,
+                f.stream_id,
+                f.wire_id,
+                11,
+                Grant {
+                    parent: f.parent_id,
+                    source: std::num::NonZeroU32::new(5).unwrap(),
+                    observe: false,
+                    automatic: false, // AUTOMATIC downgrades to DATA on wire
+                },
+            )
+            .unwrap()
+            .value
+            .as_u64()
+            .unwrap() as Id;
+        assert!(f.net.state.lock().unwrap().sessions[&0].streams[&f.stream_id].viewer_frames);
+
+        // Send inbound AUTOMATIC (downgraded), CREDIT(0), Resize x2, and Focus while still Pending.
+        assert!(f
+            .net
+            .viewer_input(0, f.stream_id, &inbound(11, AUTOMATIC, b"auto")));
+        assert!(f
+            .net
+            .viewer_input(0, f.stream_id, &inbound(11, CREDIT, &0u32.to_le_bytes())));
+        f.net
+            .view_action(view_id, Action::Resize { cols: 80, rows: 24 }, Bytes::new())
+            .unwrap();
+        f.net
+            .view_action(
+                view_id,
+                Action::Resize {
+                    cols: 120,
+                    rows: 40,
+                },
+                Bytes::new(),
+            )
+            .unwrap();
+        f.net
+            .view_action(view_id, Action::Focus { focused: true }, Bytes::new())
+            .unwrap();
+
+        // Nothing should reach wire_srv before Action::Play.
+        assert!(timeout(Duration::from_millis(30), read(&mut f.wire_srv))
+            .await
+            .is_err());
+
+        // Play flushes coalesced RESIZE(120, 40), downgraded AUTOMATIC (as DATA), and FOCUS(1),
+        // without emitting CREDIT(0) or "typed".
+        f.net
+            .view_action(view_id, Action::Play, Bytes::new())
+            .unwrap();
+        let (ch, kind, payload) = timeout(Duration::from_secs(1), read(&mut f.wire_srv))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (ch, kind, payload.as_ref()),
+            (5, RESIZE, &[120, 0, 40, 0][..])
+        );
+        let (ch, kind, payload) = timeout(Duration::from_secs(1), read(&mut f.wire_srv))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ch, kind, payload.as_ref()), (5, DATA, b"auto".as_slice()));
+        let (ch, kind, payload) = timeout(Duration::from_secs(1), read(&mut f.wire_srv))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ch, kind, payload.as_ref()), (5, FOCUS, &[1][..]));
+
+        // Downgraded AUTOMATIC must NOT emit "typed".
+        assert!(timeout(Duration::from_millis(40), f.calls.recv())
+            .await
+            .is_err());
+
+        // Genuine user DATA DOES emit "typed".
+        assert!(f
+            .net
+            .viewer_input(0, f.stream_id, &inbound(11, DATA, b"hi")));
+        let (ch, kind, payload) = timeout(Duration::from_secs(1), read(&mut f.wire_srv))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ch, kind, payload.as_ref()), (5, DATA, b"hi".as_slice()));
+        let typed = timeout(Duration::from_secs(1), f.calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(typed.value, json!({"op": "typed", "view": view_id}));
+
+        // Burst of 500 Resize + 500 Credit calls must coalesce without killing the view.
+        for cols in 80..580u16 {
+            f.net
+                .view_action(view_id, Action::Resize { cols, rows: 30 }, Bytes::new())
+                .unwrap();
+            assert!(f
+                .net
+                .viewer_input(0, f.stream_id, &inbound(11, CREDIT, &16u32.to_le_bytes())));
+        }
+        // Drain until we see the final coalesced resize (579, 30).
+        let mut last_resize = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(50), read(&mut f.wire_srv)).await {
+                Ok(Ok((_, RESIZE, p))) if p.len() == 4 => {
+                    let cols = u16::from_le_bytes([p[0], p[1]]);
+                    let rows = u16::from_le_bytes([p[2], p[3]]);
+                    last_resize = Some((cols, rows));
+                    if last_resize == Some((579, 30)) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(last_resize, Some((579, 30)));
+
+        // Park the view: Resize/Focus/Facts must now fail with invalid_view,
+        // and release_viewers must NOT cancel a parked view.
+        f.net
+            .view_action(view_id, Action::Park, Bytes::new())
+            .unwrap();
+        assert_eq!(
+            f.net
+                .view_action(view_id, Action::Resize { cols: 80, rows: 24 }, Bytes::new())
+                .err()
+                .unwrap()
+                .code,
+            "invalid_view"
+        );
+        assert_eq!(
+            f.net
+                .view_action(view_id, Action::Focus { focused: false }, Bytes::new())
+                .err()
+                .unwrap()
+                .code,
+            "invalid_view"
+        );
+        assert_eq!(
+            f.net
+                .view_action(view_id, Action::Facts, Bytes::from_static(b"{}"))
+                .err()
+                .unwrap()
+                .code,
+            "invalid_view"
+        );
+
+        f.net.release_viewers(0, f.stream_id);
+        // Parked view stays registered and alive until explicit Detach.
+        {
+            let state = f.net.state.lock().unwrap();
+            let view = state.machines.viewers.views.get(&view_id).unwrap();
+            assert!(!view.stop.is_cancelled());
+        }
+
+        // Explicit Detach closes the parked view cleanly.
+        f.net
+            .view_action(view_id, Action::Detach, Bytes::new())
+            .unwrap();
+        let closed = timeout(Duration::from_secs(1), f.calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            closed.value,
+            json!({"op": "viewClosed", "view": view_id, "exit": null})
+        );
+
+        f.net.shutdown();
+    }
 }
