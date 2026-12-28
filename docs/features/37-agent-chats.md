@@ -32,7 +32,7 @@ Closing a page or replacing a service leaves the run alone. Losing the chat host
 
 Hubs of different versions can share a machine. Keep compatible newer hosts and request replacement only over the connection that proved the host older. Passive reads cannot start or replace a host.
 
-A busy host can refuse shutdown. The node watches from an initial snapshot so it catches work completed before subscription. Allow queued turns to start before retrying. Only the host can confirm idleness. A command may already be running before its first journal entry or visible state change. Treat older hosts that cannot confirm idleness as unknown. Once shutdown is accepted the node owns recovery even if the page leaves. Serialize replacement across overlapping nodes through the new host's handshake. A late restart reply cannot supersede the live watch's version and capabilities.
+A busy host can refuse shutdown. The node watches from an initial snapshot so it catches work completed before subscription. Allow queued turns to start before retrying. Only the host can confirm idleness. A command may already be running before its first journal entry or visible state change. Treat older hosts that cannot confirm idleness as unknown. Deferred upgrade watchers deduplicate via a non-blocking `<run>/chat.defer.lock` so concurrent opens do not exhaust service activation slots, and an older host whose shutdown was unconfirmed or unwatched returns a non-cacheable grant so the node does not permanently cache it. Once shutdown is accepted the node owns recovery even if the page leaves. Serialize replacement across overlapping nodes through the new host's handshake. A late restart reply cannot supersede the live watch's version and capabilities.
 
 ### Adapters
 

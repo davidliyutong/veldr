@@ -33,6 +33,6 @@ Releases before the id named per-host files and directories with the host's key,
 
 ## Invariants
 
-- A process keeps the entries it found until it ends. The node refreshes its own build, host directory and terminal database timestamps even when no machine plugin runs. Other hosts rely on those timestamps during cleanup.
+- A process keeps the entries it found until it ends. The Rust node (`native/rust/crates/host/src/paths.rs`) is the runtime authority on machines: it passes its resolved directories and `hostId` to child Bun hosts over `CORE_CONTROL_FD` (and `--host` to `chat-host`), while TypeScript (`hostid.ts`, `hostdirs.ts`, `hostentry.ts`, caching `machineID()` per process) derives paths only without a Rust parent and must stay parity-tested with Rust. The node refreshes its own build, host directory and terminal database timestamps even when no machine plugin runs. Other hosts rely on those timestamps during cleanup.
 - The runtime directory is the user's and 0700, created or checked to be so, never a link.
 - Clones with one machine id and name act as one host; a clone needs a new machine id (`systemd-machine-id-setup`).

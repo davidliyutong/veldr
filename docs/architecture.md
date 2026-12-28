@@ -38,7 +38,7 @@ The [hub network service](../native/rust/crates/hub-network) owns transports. Th
 
 The Electron shell in `desktop/` and React application in `renderer/` are siblings. The renderer assembles windows over the plugin host, workbench, state and core. State can emit a terminal launch without importing a plugin. The vault owns its warning subscription for one activation. Terminal startup always sends the workspace even when no subscriber is present.
 
-The [device registry](../native/rust/crates/device-registry) reads SQLite for Noise authentication. Final session admission checks the same key and pairing ID under a lock shared with revocation. The workspace owns pairing approval and a display snapshot. A new workspace reloads committed records. The hub and settings page share the [pairing states](../packages/hub-contract/src/pairing.ts).
+The [device registry](../native/rust/crates/device-registry) exclusively owns `paired_devices` and `access_pending_pair_requests` (schema migrations, validation, DML and revocation) and reads SQLite for Noise authentication; workspace SQL storage reserves both tables. Final session admission checks the same key and pairing ID under a lock shared only with membership mutations. The workspace owns pairing approval flow, in-memory pair codes and a display snapshot. A new workspace reloads committed records. The hub and settings page share the [pairing states](../packages/hub-contract/src/pairing.ts).
 
 Work on one resource can share a [serial queue](../backend/shared/lib/wait.ts). Cancelling a waiter must leave later work behind its predecessor. Once a task starts, it owns the resource until cleanup finishes.
 
@@ -64,7 +64,7 @@ Direct file operations, terminal service requests for the built-in core and pack
 
 The [Rust](../native/rust/crates/host-rpc/src/lib.rs) and [TypeScript](../packages/services/src/rpc.ts) RPC peers keep reading during reverse calls. Batch acknowledgements bound bytes in flight. Supervisor messages and transfer grants have explicit framing. Rust routes plugin payloads as opaque bytes. A broken control pipe ends that host generation. A missing receipt calls for reconciliation before another write, launch or input.
 
-The node [awaits machine host startup and retirement](../native/rust/crates/host/src/node.rs) in the same loop that accepts new connections and handles probes. A slow handshake can delay new clients. Established transports run in separate tasks and continue serving native requests.
+The node supervises machine host startup, retries, idle confirmation and retirement in a dedicated [host supervisor task](../native/rust/crates/host/src/node.rs) off the `node.sock` accept loop, so new connections, probes, takeovers, stops and upgrades stay responsive even during a slow handshake or shutdown. Established transports run in separate tasks and continue serving native requests.
 
 ## The hub's two halves
 

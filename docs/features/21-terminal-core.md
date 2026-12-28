@@ -18,7 +18,7 @@ Record ownership before spawning. If the database is full, refuse the launch. A 
 
 ### Whichever core answers is adopted
 
-Always adopt the core answering on `hc.sock`. A connection with an inconclusive handshake still indicates a possible owner. Never publish a replacement over an occupied socket. Serialize takeover through the instance's core lock (`termcore.lock`, handed off atomically to `termcore` via `--lock-fd`).
+Always adopt the core answering on `hc.sock`. A connection with an inconclusive handshake still indicates a possible owner; a connect `ENOENT` re-checks `hc.sock` so a removed socket is treated as absent while a replaced one still blocks takeover. Never publish a replacement over an occupied socket. Serialize takeover and delegated legacy mutating operations through the instance's core lock (`termcore.lock`, handed off atomically to `termcore` via `--lock-fd`).
 
 Three generations interoperate without losing user terminals:
 - A live `herdr-core` on `hc.sock` is always adopted and never displaced.
