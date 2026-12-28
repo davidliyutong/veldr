@@ -542,7 +542,7 @@ export const en = {
   'settings.notifications.mutedAgents.placeholder': 'Another agent',
   'settings.notifications.mobileWhenDesktop': 'Phone notifications while at desktop',
   'settings.notifications.mobileWhenDesktop.desc':
-    'Hold lock-screen notifications to your paired phones while you are active at the desktop; unhandled alerts are delivered once you lock the screen or go idle.',
+    'While you are at the desktop, notifications wait before they go to your paired phones. Using the app clears them. If you stay away or lock the screen, those still unhandled are sent.',
   'settings.notifications.mobileWhenDesktop.suppress_active': 'Pause while active (recommended)',
   'settings.notifications.mobileWhenDesktop.suppress_open': 'Disable while desktop is open',
   'settings.notifications.mobileWhenDesktop.always': 'Always send',

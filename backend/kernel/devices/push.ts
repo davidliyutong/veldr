@@ -30,6 +30,10 @@
 //     holds: the session's latest status is the one it told, and a chat was
 //     not seen further meanwhile. The layout and mute decide again;
 //     the event id is the transition's, so the Cloud drops one it relayed.
+//   - While the user is at the desktop, what a phone is not told waits
+//     (desktopHeld): using the app drops it (desktopInteraction), and without
+//     any interaction it is told once the presence lease ends, or at once when
+//     the screen locks or the desktop leaves, as far as it still holds.
 //   - Nothing is sent without a configured, signed-in Cloud. What waits for
 //     the relay is bounded (MAX_PUSH_QUEUE, oldest dropped); a request that
 //     fails is not retried; a subscription the Cloud reports gone is disabled
@@ -163,6 +167,7 @@ export class HubPushNotifier {
   private readonly layouts: LayoutCache | null;
   private readonly stopLayouts: () => void;
   private readonly stopPresence: () => void;
+  private readonly stopInteraction: () => void;
   private readonly stopDesktopInactive: () => void;
   private readonly stopMobilePresence: () => void;
   private readonly stopRevoke: () => void;
@@ -184,6 +189,7 @@ export class HubPushNotifier {
       : null;
     this.stopLayouts = src?.onChange((m) => this.layouts?.invalidate(m)) ?? (() => {});
     this.stopPresence = o.onPresence?.((id) => this.presence(id)) ?? (() => {});
+    this.stopInteraction = o.presence?.onDesktopInteraction((user, at) => this.desktopInteraction(user, at)) ?? (() => {});
     this.stopDesktopInactive = o.presence?.onDesktopInactive((user) => this.desktopInactive(user)) ?? (() => {});
     this.stopMobilePresence = o.presence?.onMobilePresence((id) => this.presence(id)) ?? (() => {});
     this.stopRevoke = o.devices.onRevoke((dev) => {
@@ -222,6 +228,20 @@ export class HubPushNotifier {
     if (inUse) return;
     this.held.delete(deviceId);
     this.enqueue([...held.values()].filter((p) => this.holds(p)));
+  }
+
+  /** The user used the app at a desktop at that time, where every alert shows:
+   * what had happened by then is not told their phones any more. Looked at,
+   * so the next block of the same session is told. */
+  desktopInteraction(user: string, at: number): void {
+    for (const [deviceId, held] of this.desktopHeld) {
+      if (this.o.devices.get(deviceId)?.user !== user) continue;
+      for (const [key, p] of held) {
+        if ((p.event.timestamp ?? 0) > at) continue;
+        held.delete(key);
+        this.dispatcher.markLookedAt(key);
+      }
+    }
   }
 
   /** A user's desktop became inactive (screen lock, lease expiry, disconnect,
@@ -281,6 +301,7 @@ export class HubPushNotifier {
     this.desktopHeld.clear();
     this.stopLayouts();
     this.stopPresence();
+    this.stopInteraction();
     this.stopDesktopInactive();
     this.stopMobilePresence();
     this.stopRevoke();

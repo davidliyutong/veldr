@@ -525,7 +525,7 @@ export const zhCN: Messages = {
   'settings.notifications.mutedAgents.placeholder': '其他智能体',
   'settings.notifications.mobileWhenDesktop': '在电脑前工作时的手机通知',
   'settings.notifications.mobileWhenDesktop.desc':
-    '在电脑前活跃时暂缓发送到已配对手机的锁屏通知；锁屏或闲置后，仍未处理的阻塞与完成通知会自动补发到手机。',
+    '在电脑前时，发往已配对手机的通知会先等待；在应用中操作即清空。长时间没有操作或锁屏后，仍未处理的通知才会发送。',
   'settings.notifications.mobileWhenDesktop.suppress_active': '电脑活跃时暂停（推荐）',
   'settings.notifications.mobileWhenDesktop.suppress_open': '电脑端打开时禁用',
   'settings.notifications.mobileWhenDesktop.always': '始终发送',
